@@ -5,6 +5,7 @@ use rusqlite::{
 };
 use std::io::{BufRead, BufReader};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 fn unsigned<T: TryFrom<i64>>(value: i64) -> rusqlite::Result<T> {
     T::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, value))
