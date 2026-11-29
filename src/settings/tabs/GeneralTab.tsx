@@ -28,7 +28,7 @@ function FontPicker({ value, systemFonts, placeholder, defaultLabel, emptyText, 
     setQuery('')
   }
   return (
-    <div className="relative w-56">
+    <div className="relative kv-ctl">
       <Input
         value={open ? query : (value || defaultLabel)}
         onChange={(v) => { setQuery(v); if (!open) setOpen(true) }}
@@ -57,7 +57,7 @@ function FontPicker({ value, systemFonts, placeholder, defaultLabel, emptyText, 
             </button>
           ))}
           {filtered.length === 0 && (
-            <div className="px-3 py-2 text-[12px] text-neutral-400">{emptyText}</div>
+            <div className="px-3 py-2 text-[12px] text-[var(--text-faint)]">{emptyText}</div>
           )}
         </div>
       )}
@@ -65,16 +65,7 @@ function FontPicker({ value, systemFonts, placeholder, defaultLabel, emptyText, 
   )
 }
 
-function AppearanceSubsection({ title, children }: { title: string; children: React.ReactNode }) {
-  return (
-    <div className="settings-appearance-subsection">
-      <div className="settings-appearance-subsection-title">{title}</div>
-      <div className="settings-appearance-subsection-body">{children}</div>
-    </div>
-  )
-}
-
-/** 通用外观：语言、界面字号、界面字体、代码字体。主题与材质由独立主题页管理。 */
+/** 界面：语言、界面字号、界面字体、代码字体。主题与材质由独立主题页管理。 */
 export function AppearanceGroup({
   settings,
   t,
@@ -95,11 +86,10 @@ export function AppearanceGroup({
   onCommitUiFontPx: (value: string, commit: boolean) => void
 }) {
   return (
-    <SettingsGroup title={lang === 'zh' ? '外观' : 'Appearance'} className="settings-appearance-group">
-      <AppearanceSubsection title={lang === 'zh' ? '界面' : 'Interface'}>
+    <SettingsGroup title={lang === 'zh' ? '界面' : 'Interface'}>
         <SettingRow label={t.language}>
           <Select
-            className="w-36"
+            className="kv-ctl"
             value={settings.settingsLanguage || 'zh'}
             onChange={(v) => onUpdateSettings({ settingsLanguage: v as 'zh' | 'en' })}
             options={[
@@ -108,10 +98,6 @@ export function AppearanceGroup({
             ]}
           />
         </SettingRow>
-      </AppearanceSubsection>
-
-
-      <AppearanceSubsection title={lang === 'zh' ? '字体' : 'Typography'}>
         <SettingRow
           label={lang === 'zh' ? '界面字号' : 'UI size'}
         >
@@ -123,9 +109,9 @@ export function AppearanceGroup({
               onBlur={() => onCommitUiFontPx(uiFontPxInput, true)}
               min={UI_FONT_PX_MIN}
               max={UI_FONT_PX_MAX}
-              className="!w-16 text-center"
+              className="kv-ctl-num"
             />
-            <span className="text-[13px] text-[var(--text-faint)]">px</span>
+            <span className="text-[12px] text-[var(--text-faint)]">px</span>
           </div>
         </SettingRow>
         <SettingRow
@@ -152,41 +138,37 @@ export function AppearanceGroup({
             onChange={(v) => onUpdateSettings({ uiFontMono: v })}
           />
         </SettingRow>
-      </AppearanceSubsection>
     </SettingsGroup>
   )
 }
 
-/** 行为：开机自启 / 启动后最小化到托盘 / 关闭时保持聊天窗口 / 回复完成通知 / 失败重试。 */
+/** 启动与窗口设置、对话完成通知。 */
 export function BehaviorGroup({
   settings,
   t,
   lang,
-  retryAttemptsInput,
   onUpdateSettings,
-  onRetryAttemptsChange,
-  onRetryAttemptsBlur,
 }: {
   settings: SettingsData
   t: I18n
   lang: Lang
-  retryAttemptsInput: string
   onUpdateSettings: (updates: Partial<SettingsData>) => void
-  onRetryAttemptsChange: (value: string) => void
-  onRetryAttemptsBlur: () => void
 }) {
   return (
-    <SettingsGroup title={lang === 'zh' ? '行为' : 'Behavior'}>
+    <>
+    <SettingsGroup title={lang === 'zh' ? '启动与窗口' : 'Startup & window'}>
       <SettingRow label={t.launchAtStartup}>
         <Toggle
           checked={settings.launchAtStartup}
           onChange={(v) => onUpdateSettings({ launchAtStartup: v })}
+          ariaLabel={t.launchAtStartup}
         />
       </SettingRow>
       <SettingRow label={t.launchMinimizedToTray} description={t.launchMinimizedToTrayDesc}>
         <Toggle
           checked={settings.launchMinimizedToTray}
           onChange={(v) => onUpdateSettings({ launchMinimizedToTray: v })}
+          ariaLabel={t.launchMinimizedToTray}
         />
       </SettingRow>
       <SettingRow label={t.keepChatWindowAlive} description={t.keepChatWindowAliveDesc}>
@@ -196,6 +178,9 @@ export function BehaviorGroup({
           ariaLabel={t.keepChatWindowAlive}
         />
       </SettingRow>
+    </SettingsGroup>
+
+    <SettingsGroup title={lang === 'zh' ? '对话' : 'Conversations'}>
       <SettingRow label={t.chatCompletionNotifications} description={t.chatCompletionNotificationsDesc}>
         <Toggle
           checked={settings.chatCompletionNotifications}
@@ -203,28 +188,8 @@ export function BehaviorGroup({
           ariaLabel={t.chatCompletionNotifications}
         />
       </SettingRow>
-      <SettingRow label={t.retryEnabled}>
-        <Toggle
-          checked={settings.retryEnabled}
-          onChange={(v) => onUpdateSettings({ retryEnabled: v })}
-          ariaLabel={t.retryEnabled}
-        />
-      </SettingRow>
-      {settings.retryEnabled && (
-        <SettingRow label={t.retryAttempts}>
-          <Input
-            type="number"
-            value={retryAttemptsInput}
-            onChange={onRetryAttemptsChange}
-            onBlur={onRetryAttemptsBlur}
-            placeholder="10"
-            min={0}
-            max={10}
-            className="!w-20 text-center"
-          />
-        </SettingRow>
-      )}
     </SettingsGroup>
+    </>
   )
 }
 
@@ -243,10 +208,11 @@ export function PermissionsGroup({
   permissionsLoading: boolean
   onOpenPermissionSettings: (target: 'accessibility' | 'screen-recording') => void
   onRefreshPermissions: () => void
-  /** Linux Wayland：点击「授权屏幕捕获」 */
+  /** Linux：Wayland 下屏幕捕获要经 xdg-desktop-portal 现场授权。 */
   onRequestScreenCapture?: () => void
   requestingScreenCapture?: boolean
 }) {
+  // Linux 没有系统设置里的「屏幕录制」开关，只能走门户授权，因此按钮文案与动作都不同。
   const isLinux = permissionStatus.platform === 'linux'
   return (
     <SettingsGroup title={t.permissions}>
@@ -273,11 +239,11 @@ export function PermissionsGroup({
           : () => onOpenPermissionSettings('screen-recording')}
       />
       {isLinux && (
-        <div className="px-4 pb-2 text-[11px] leading-relaxed text-gray-400 dark:text-gray-500">
+        <div className="px-4 pb-2 text-[11px] leading-relaxed text-[var(--text-muted)]">
           {t.screenCaptureHint}
         </div>
       )}
-      <div className="flex justify-end py-2">
+      <div className="kv-row justify-end">
         <Button
           size="sm"
           onClick={onRefreshPermissions}
