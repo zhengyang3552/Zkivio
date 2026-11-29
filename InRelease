@@ -1,35 +1,35 @@
 -----BEGIN PGP SIGNED MESSAGE-----
 Hash: SHA512
 
-Date: Sun, 29 Nov 2026 11:55:51 +0000
+Date: Sun, 29 Nov 2026 13:35:31 +0000
 Description: Kivio Desktop Linux packages
 Label: kivio-desktop
 Origin: kivio-desktop
 MD5Sum:
- 40b1cefb38c18ba09e6ee1a883b6b28c            19344 Packages
- a496752adae05f3c4d4ae442a9e3bf78             2039 Packages.gz
+ 22a4614bc8e46f307d8534d3ca24ebf4            20150 Packages
+ edfff3a39d559d3aab00c452c24ac73e             2105 Packages.gz
 SHA1:
- 6701f7f6406fce96c2bf00a04f8b79561312ae0d            19344 Packages
- fbdce2aadfa38879bdfd167b708b89e2cef50bdd             2039 Packages.gz
+ cfa528a236031530e9f52bd5718c1d71cb9afdd5            20150 Packages
+ 2cbe589287077e0e2ec2f425545a885dbac91583             2105 Packages.gz
 SHA256:
- 09f184bc0ec45b0b79032863966537b9fef47d33dc768c532111eb37411c5c30            19344 Packages
- 66567cecdb1022b464bf09bec8e822d768fa4d1460636ec5ab452d9b76ade131             2039 Packages.gz
+ ae0e3783dbc007eadf438af0feed034fa1ed66ceeaad9231d00df5c5e9d22d3e            20150 Packages
+ e2e495cf6d046385ddaf6177dd37e8741cb3b283e94d03e46ab617bb5e4bbf77             2105 Packages.gz
 SHA512:
- 9773ae18f0b563c7126193f8cdbd37f7ce4b4d52195e8a4f2e3d38a9588b7aa093354c0f67f644a69208d8ffb6797184ec9bedceda8f53603da827764ce5bfa8            19344 Packages
- 6a17f09fab0d4a8c4f3b1b24297875d7d647df32092633bc2d3db00acbd0c8c6bb0730cfdc3e3e0e1ba6fd0d8e7d7d75a7a7c18aec5efb3a462891681de068a8             2039 Packages.gz
+ 1012306cfa59c3e368d650d10870c8a1ced2c257af84f9b0126d211b0164489cef3e20e35168fc88189ad4cb9bd9906b34ee83e5983b25689bbb1bbd3bf58b13            20150 Packages
+ bf222022d32545f5120ca833b35a53f9056308e04391f98b3c9c55912ca59cedbdbe820870bc672ea434dcd598ddbd67d5c618c45fd791c7ea5747c671fa7a54             2105 Packages.gz
 -----BEGIN PGP SIGNATURE-----
 
-iQIzBAEBCgAdFiEEUOLS4OPA2rOUoNI5d0Qz6ZOwtTMFAmsMEscACgkQd0Qz6ZOw
-tTO/XBAAhW7t+ve8lsZoncO3JmH1bsxDvfuLm1nZsLnhYpR4n6O2OUju1x7s+X01
-yohVBn4NvqWqYPQ1cTrAYoPBEASyrX/nK83wEX0NmkbXhfo1b3DlSvC/alWFBr9Z
-+YR0G2K7UK80HcGhvWDrsKMOe2hoOqyoqtwHH4NqlLb/au3IVrTXaVNXy1FV85dv
-/5XzP3PX4/w9k2Wgh0vHWCeviGT+oX6VNzPPJSUR4S98NzIcIfPuOQ4oYaaKd79l
-ygj/rapwRJ5jpxZXfxNrIZUKvymsT8d/Ty7rfK4Lx+XJaZ/FdIucbupUqC8xigzY
-vw8O0rvWtwBLrZuj8hsUsH+Vi6HJ0ZwtKJCjR1ptx40RoMnBHQrA/i/GtQvVdnPU
-ytvwsH4cMtboq8dD6PfLNJyT7OslobdQ6Zc89AI8yApXBfDre2AlRLH8uHYiIbmc
-CfxQAwrIg6tN6d4lM33I6TY3OYO1PQrhX1R3Q/APRd47mf/l89X/fHo5qIw51DRM
-WK6TZnsDiQKcxCKS9UfvsGi23PpPHBtGA3DPxUPlFFPElcHoAISiDHi3PIEWNgwb
-I4+cRo2Sw5y640C5DCVty4e1R5PNtVzxe/Z/5pnDRXuFMgGEBGB4ES3wBUAfPDOx
-EnKj7fihMmOP+ajeWnXM6FFCqRhQBais0UqkJOW1bc04tGlTRg8=
-=IFFJ
+iQIzBAEBCgAdFiEEUOLS4OPA2rOUoNI5d0Qz6ZOwtTMFAmsMKiMACgkQd0Qz6ZOw
+tTPAOA/9FzYTRUgYNHQOf3NYMYw8DTo1dp0HHovq9gutPGFzz9A1u2Tij0dL1bGz
+qur3cw5rMxiZrXZw9oLsMy73DdQ9tmZ+lB/Qw9CywfaxsR1Xnb4dwpm7SCIoq43K
+cCiN9lHuUIyPJvyJXHmEV5YAWHgqSevbEnHTEL48Iglv0giq1NoKtwqfNU2ZkRqn
+8ZjLSJELz/6/awbYJgr8Qht0tC95PgKmuaJhb/EjpuHtBxfYeKuNCVJgjsIzp5nr
+WGbmNG+n1VNKGnXFvUN5eMJeRbw8g50ydyhy3bJlPu3/jXiE06IbCnE/Q3s/R1W4
+ssX/pWoBb6uc+7A/30AlihVO3Mre0GAmtaMklK1VqwSymUOljtT9UwmdXwE7ikRW
+d6LnTkraEU3XHLu/r9vxvbj0iJhES5SKwJwPDMdwaSY+OdkvaB/uFt99rQmP5QWi
+QtJ/NNjkP6pKryJR8t4O5/q7ZqcxGdS3ktsAsgKvsjT9RRKW/ZabTH3Znzrm6EpL
+KXwuCPDHawVtErY1iGrCUG+i8ofGd6ignA04yJswybC9C6GC3yTYjRgnDwBAggAM
+7I4645k0Q/BnN2/Wqd2vnOUxZsKYZGSqeWT9sL2rInXm1Jy3FdSq9DAHuJ1sRUy3
+3NzCXsaGDQ1AbPlHZCCSkniwbjr+pqXhX8UDVwIAWRi+r5oVgEA=
+=VUvQ
 -----END PGP SIGNATURE-----
