@@ -174,7 +174,7 @@ impl Dav {
         }
         // Android 必须走 crate::http::client_builder()（内置根证书），不能直接用 Client::builder()。
         let client_builder = || {
-            crate::http::client_builder()
+            crate::network_proxy::client_builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(15))
         };

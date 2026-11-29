@@ -45,7 +45,8 @@ import { MemoryTab } from './tabs/MemoryTab'
 import { ChatTab } from './tabs/ChatTab'
 import { ProvidersTab } from './tabs/ProvidersTab'
 import { HooksTab } from './tabs/HooksTab'
-import { AppearanceGroup, BehaviorGroup, PermissionsGroup } from './tabs/GeneralTab'
+import { AppearanceGroup, BehaviorGroup, PermissionsGroup, NetworkProxyGroup } from './tabs/GeneralTab'
+import type { CustomProxyDraft } from './tabs/GeneralTab'
 import { AppInfoGroup, UpdateGroup } from './tabs/AboutTab'
 import { useSettingsMemoryEditor } from './useSettingsMemoryEditor'
 import { useProviderCatalogController } from './useProviderCatalogController'
@@ -180,6 +181,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
   const compactLayout = useSyncExternalStore(subscribeCompactSettings, getCompactSettings, getCompactSettings)
   const paneNavigation = isMobilePlatform && compactLayout
   const [themeDraft, setThemeDraft] = useState<ThemeDefinition | null>(null)
+  const [customProxyDraft, setCustomProxyDraft] = useState<CustomProxyDraft | null>(null)
   const [usageView, setUsageView] = useState<'app' | 'limits' | 'calls' | 'debug'>('app')
   useEffect(() => {
     if (initialTab) setActiveTab(initialTab)
@@ -971,6 +973,14 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                   onUpdateSettings={updateSettings}
                 />
 
+                <NetworkProxyGroup
+                  settings={settings}
+                  lang={lang}
+                  customDraft={customProxyDraft}
+                  onCustomDraftChange={setCustomProxyDraft}
+                  onUpdateSettings={updateSettings}
+                />
+
                 <SettingsGroup title={lang === 'zh' ? '其他' : 'Other'}>
                   <SettingRow
                     label={lang === 'zh' ? '首次使用引导' : 'Setup wizard'}
@@ -1088,7 +1098,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                   onToggleEnabled={(v) => updateChatTools({ requestDebugEnabled: v })}
                 />
               ) : usageView === 'limits' ? (
-                <UsageLimitsPanel lang={lang} />
+                <UsageLimitsPanel lang={lang} providers={settings.providers} providerIcons={settings.providerIcons} />
               ) : (
                 <UsageStatsPanel
                   lang={lang}

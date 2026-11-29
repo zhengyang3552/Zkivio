@@ -109,6 +109,8 @@ export interface AskUserOption {
 }
 
 export interface AskUserQuestion {
+  isSecret?: boolean
+  is_secret?: boolean
   id: string
   prompt: string
   /** Historical prompts without this field remain required. */
@@ -289,6 +291,7 @@ export interface PendingAttachment {
   type: 'image' | 'file' | 'video' | 'folder'
   name: string
   path: string
+  sizeBytes?: number
   /**
    * 内存文本附件（粘贴长文本自动生成的虚拟 txt）：正文只存浏览器内存、不落盘。
    * 存在即视为虚拟附件：点击卡片打开编辑弹窗而非系统打开；提交时随消息传给后端。

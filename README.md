@@ -70,7 +70,11 @@
 
 ## 功能
 
+<<<<<<< HEAD
 完整记录见 [Releases](https://github.com/zhengyang3552/kivio-linux/releases) · 当前版本说明：[v3.1.9](docs/releases/v3.1.9.md)
+=======
+完整记录见 [Releases](https://github.com/ZMGID/kivio/releases) · [v4.0.4 发行说明](docs/releases/v4.0.4.md)
+>>>>>>> refs/tags/v4.0.4
 
 ### 聊天与 Agent
 
@@ -175,6 +179,8 @@ Wayland 下首次使用全局热键或截图时，会请求 xdg-desktop-portal �
 <summary><strong>支持哪些外部 CLI？</strong></summary>
 
 本机已安装即可作为对话后端：Claude Code、Codex、Cursor、OpenCode、Gemini、Kimi、Pi、Hermes、Grok、DeepSeek Harness。可用性按本机探测；模型列表按所选 CLI 懒加载。
+
+Hermes 的选择题需要启用原生 `clarify` 工具。在 Hermes 配置的 `platform_toolsets.acp` 列表中保留原有工具集并加入 `clarify`。使用默认 ACP 工具集时，列表可写成 `[hermes-acp, clarify]`。本机 Gemini CLI 通过 Kivio 的本地 MCP 服务提问，Windows 运行 WSL 内的 Gemini 时，此服务暂不可用。
 
 </details>
 

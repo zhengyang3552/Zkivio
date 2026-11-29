@@ -352,6 +352,8 @@ export type AskUserOption = {
 }
 
 export type AskUserQuestion = {
+  isSecret?: boolean
+  is_secret?: boolean
   id: string
   prompt: string
   required?: boolean
@@ -1018,7 +1020,7 @@ export type ProviderOAuthConfig = { provider: 'chatgpt' | 'codex' | 'kimi' | 'an
 export type ChatGPTAccount = { credentialId: string; clientId: string; subject: string | null; email?: string | null; connected: boolean; planEnabled: boolean }
 export const CHATGPT_USAGE_URL = 'https://chatgpt.com/settings/usage'
 export type ProviderOAuthAccount = { email: string | null; name: string | null; accountId: string | null }
-export type ProviderOAuthUsage = { plan: string | null; fetchedAt: number; windows: { label: string; usedPercent: number | null; used: number | null; limit: number | null; resetsAt: number | null; resetHint?: string | null }[] }
+export type ProviderOAuthUsage = { plan: string | null; fetchedAt: number; balances?: { label: string; amount: number; currency: string }[]; windows: { label: string; usedPercent: number | null; used: number | null; limit: number | null; resetsAt: number | null; resetHint?: string | null }[] }
 export type ProviderOAuthLogin = { loginId: string; userCode: string; verificationUrl: string; interval: number; expiresAt: number }
 export type ProviderOAuthPoll = { status: 'pending' | 'authorized'; interval: number; auth: ProviderOAuthConfig | null }
 
@@ -1054,8 +1056,6 @@ export type ProviderRequestConfig = {
   oauth?: ProviderOAuthConfig | null
   /** 附加到该供应商所有请求上的自定义头。同名时覆盖 CLI 身份预设。 */
   customHeaders: { key: string; value: string }[]
-  /** 是否跟随系统代理。默认 true；关掉走直连。 */
-  useSystemProxy: boolean
   /**
    * 遗留 on/off。sanitize/normalize 时迁移进 `promptCacheRetention`，新配置不再写入。
    * @deprecated 使用 promptCacheRetention
@@ -1236,6 +1236,18 @@ export type WebSearchConfig = {
   searchDepth: 'ultra-fast' | 'fast' | 'basic' | 'advanced'
 }
 
+export type NetworkProxyMode = 'system' | 'none' | 'custom'
+
+export type NetworkProxySettings = {
+  mode: NetworkProxyMode
+  /** http / https / socks5 / socks5h 代理地址，可含账号密码。切到其它模式时保留。 */
+  url: string
+  /** 不走代理的主机，逗号分隔。本机地址始终直连。 */
+  bypass: string
+}
+
+export type NetworkProxyTestResult = { latencyMs: number; status: number }
+
 export type Settings = {
   hotkey: string
   chatHotkey: string
@@ -1260,6 +1272,8 @@ export type Settings = {
   launchMinimizedToTray: boolean
   /** 关闭聊天窗口时隐藏复用（默认 false = 销毁）。下次打开无需重新加载，占用更多内存。 */
   keepChatWindowAlive?: boolean
+  /** 全局网络代理：所有出网请求、子进程与（Windows）窗口内网页内容都按它走。旧快照可省略。 */
+  networkProxy?: NetworkProxySettings
   /** 回复完成时发送系统通知，默认关闭；开启后正在查看该对话时不提醒。 */
   chatCompletionNotifications: boolean
   translatorProviderId: string
@@ -1467,6 +1481,8 @@ export type Note = {
   createdAt: string
   updatedAt: string
 }
+
+export type NoteEdit = Partial<Record<'title' | 'content' | 'folder', { before: string; after: string }>>
 
 /** 交给 Kivio AI 的安装任务（含官方 README URL + Kivio 契约） */
 export type PluginInstallBrief = {
@@ -1925,13 +1941,13 @@ export const api = {
   },
 
   providerOAuthChatGPTAccounts: () => invoke<ChatGPTAccount[]>('provider_oauth_chatgpt_accounts'),
-  providerOAuthStart: (provider: ProviderOAuthConfig['provider'], useSystemProxy = true, credentialId?: string) =>
-    invoke<ProviderOAuthLogin>('provider_oauth_start', { provider, useSystemProxy, credentialId }),
+  providerOAuthStart: (provider: ProviderOAuthConfig['provider'], credentialId?: string) =>
+    invoke<ProviderOAuthLogin>('provider_oauth_start', { provider, credentialId }),
   providerOAuthPoll: (loginId: string) => invoke<ProviderOAuthPoll>('provider_oauth_poll', { loginId }),
   providerOAuthCancel: (loginId: string) => invoke<void>('provider_oauth_cancel', { loginId }),
   providerOAuthAccount: (provider: ModelProvider) => invoke<ProviderOAuthAccount>('provider_oauth_account', { provider }),
   providerOAuthUsage: (provider: ModelProvider) => invoke<ProviderOAuthUsage>('provider_oauth_usage', { provider }),
-  providerOAuthDisconnect: (credentialId: string, useSystemProxy = true) => invoke<string | null>('provider_oauth_disconnect', { credentialId, useSystemProxy }),
+  providerOAuthDisconnect: (credentialId: string) => invoke<string | null>('provider_oauth_disconnect', { credentialId }),
   desktopPetGetEnabled: () => invoke<boolean>('desktop_pet_get_enabled'),
   desktopPetSetEnabled: (enabled: boolean) =>
     invoke<boolean>('desktop_pet_set_enabled', { enabled }),
@@ -1966,6 +1982,8 @@ export const api = {
   webdavLoad: () => invoke<WebDavConfig>('webdav_load'),
   webdavSave: (input: WebDavConfigInput) => invoke<WebDavConfig>('webdav_save', { input }),
   webdavTest: (input: WebDavConfigInput) => invoke<void>('webdav_test', { input }),
+  networkProxyTest: (settings: NetworkProxySettings) =>
+    invoke<NetworkProxyTestResult>('network_proxy_test', { settings }),
   webdavList: () => invoke<WebDavBackup[]>('webdav_list'),
   webdavUpload: (kind: WebDavBackupKind) => invoke<void>('webdav_upload', { kind }),
   webdavDownload: (name: string) => invoke<WebDavDownload>('webdav_download', { name }),
@@ -2068,17 +2086,19 @@ export const api = {
 
   /** 扩展 → 笔记 */
   notesList: () => invoke<NoteMeta[]>('notes_list'),
+  notesSearch: (query: string) => invoke<NoteMeta[]>('notes_search', { query }),
   notesRead: (id: string) => invoke<Note>('notes_read', { id }),
   notesCreate: (title: string, content: string, folder: string, origin: string) =>
     invoke<Note>('notes_create', { title, content, folder, origin }),
-  notesUpdate: (id: string, title: string, content: string, folder: string) =>
-    invoke<Note>('notes_update', { id, title, content, folder }),
+  notesUpdate: (id: string, edit: NoteEdit) => invoke<Note>('notes_update', { id, edit }),
   notesFoldersList: () => invoke<string[]>('notes_folders_list'),
   notesFolderCreate: (name: string) => invoke<string[]>('notes_folder_create', { name }),
   notesFolderRename: (oldName: string, newName: string) =>
     invoke<string[]>('notes_folder_rename', { old: oldName, new: newName }),
   notesFolderDelete: (name: string) => invoke<string[]>('notes_folder_delete', { name }),
   notesDelete: (id: string) => invoke<void>('notes_delete', { id }),
+  notesTrashList: () => invoke<NoteMeta[]>('notes_trash_list'),
+  notesRestore: (id: string) => invoke<void>('notes_restore', { id }),
   /** 在系统文件管理器里打开笔记目录（用户可直接拖入外部 .md）。返回该目录路径。 */
   notesOpenFolder: () => invoke<string>('notes_open_folder'),
   /** 笔记目录的绝对路径，用于订阅 workspace:activity 自动刷新。 */
@@ -2569,7 +2589,7 @@ export const api = {
   chatSavePastedAttachment: (name: string, dataBase64: string) =>
     invoke<ChatPastedImageResult>('chat_save_pasted_attachment', { name, dataBase64 }),
   chatInspectAttachmentPaths: (paths: string[]) =>
-    invoke<Array<{ path: string; name: string; type: 'image' | 'file' | 'video' | 'folder' }>>(
+    invoke<Array<{ path: string; name: string; type: 'image' | 'file' | 'video' | 'folder'; sizeBytes?: number }>>(
       'chat_inspect_attachment_paths',
       { paths },
     ),

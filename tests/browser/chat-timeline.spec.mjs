@@ -3,6 +3,115 @@ import { expect, test } from '@playwright/test'
 const fixture = '/scripts/fixtures/chat-timeline.html'
 const viewport = '.chat-scroll-viewport'
 
+test('keeps the chat column in place while restoring a project conversation', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.addInitScript(() => {
+    localStorage.setItem('kivio-chat-workspace-panel', 'true')
+    localStorage.setItem('kivio-chat-dev-projects', JSON.stringify([
+      { id: 'project', name: 'Project', root_path: 'C:/project', created_at: 1, updated_at: 1 },
+    ]))
+    localStorage.setItem('kivio-chat-dev-conversations', JSON.stringify(['alpha', 'bravo'].map(id => ({
+      id, title: id, revision: 1, created_at: 1, updated_at: 2, project_id: 'project', provider_id: '', model: '',
+      agent_runtime: { kind: 'external', externalAgentId: 'codex', externalModel: 'gpt-5.5' },
+      messages: [{ id: id + '-question', role: 'user', content: id + ' question', timestamp: 1 }],
+    }))))
+  })
+  await page.goto('/#chat')
+  const select = id => page.getByRole('button', { name: id, exact: true }).click()
+  const workspace = page.locator('[data-workspace-panel][data-inline]')
+  const chatLayout = () => page.locator('.chat-main-pane').evaluate(pane => {
+    const bounds = selector => {
+      const { left, width } = pane.querySelector(selector).getBoundingClientRect()
+      return { left, width }
+    }
+    return { timeline: bounds('.chat-message-list'), composer: bounds('.chat-composer-footer > div') }
+  })
+  await select('alpha')
+  await expect(page.getByText('alpha question', { exact: true })).toBeVisible()
+  await select('bravo')
+  await expect(page.getByText('bravo question', { exact: true })).toBeVisible()
+  await expect(workspace).toBeVisible()
+  const settledLayout = await chatLayout()
+
+  await page.evaluate(async () => {
+    const { chatApi } = await import('/src/chat/api.ts')
+    const sync = chatApi.syncConversation
+    chatApi.syncConversation = async (...args) => {
+      if (args[0] === 'alpha') await new Promise(resolve => { window.finishWorkspaceReplay = resolve })
+      return sync(...args)
+    }
+  })
+  await select('alpha')
+  await page.waitForFunction(() => window.finishWorkspaceReplay)
+  await expect(page.getByText('alpha question', { exact: true })).toBeVisible()
+  expect(await chatLayout()).toEqual(settledLayout)
+  await expect(workspace).toBeVisible()
+  await expect(workspace).toHaveAttribute('inert', '')
+  await page.evaluate(() => window.finishWorkspaceReplay())
+  await expect(page.getByRole('button', { name: '工作区', exact: true })).toBeEnabled()
+  await expect(workspace).not.toHaveAttribute('inert')
+  expect(await chatLayout()).toEqual(settledLayout)
+})
+
+test('keeps the target model and effort visible throughout a conversation switch', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('kivio-chat-dev-conversations', JSON.stringify(['alpha', 'bravo'].map(id => ({
+      id, title: id, revision: 1, created_at: 1, updated_at: 2, provider_id: '', model: '',
+      agent_runtime: { kind: 'external', externalAgentId: 'codex', externalModel: id, externalReasoning: 'high' },
+      messages: [{ id: id + '-question', role: 'user', content: id + ' question', timestamp: 1 }],
+    }))))
+  })
+  await page.goto('/#chat')
+  await page.getByRole('button', { name: 'alpha', exact: true }).waitFor()
+  await page.evaluate(async () => {
+    const { chatApi } = await import('/src/chat/api.ts')
+    const { externalCliSettingsApi } = await import('/src/api/externalCliSettings.ts')
+    const ready = new Promise(resolve => { window.finishDetection = resolve })
+    chatApi.detectExternalAgents = async () => {
+      if (window.pauseReturn) await ready
+      return [{
+        id: 'codex', name: 'Codex', available: true, models: [], capabilities: { account: 'native' },
+        sandboxOptions: [{ id: 'workspace-write', label: 'Workspace write' }],
+      }]
+    }
+    externalCliSettingsApi.getExternalCliAccount = async () => ({
+      agentId: 'codex', checkedAt: 1, windows: [{ name: 'five_hour', usedPercent: 25 }],
+    })
+    const sync = chatApi.syncConversation
+    chatApi.syncConversation = async (...args) => {
+      if (window.pauseReturn && args[0] === 'alpha') await new Promise(resolve => { window.finishReplay = resolve })
+      return sync(...args)
+    }
+    chatApi.detectExternalAgentModels = async (_agent, id) => {
+      if (window.pauseReturn && id === 'alpha') await new Promise(resolve => { window.finishCatalog = resolve })
+      return { models: [{ id, label: 'Model ' + id }], reasoningOptions: [{ id: 'high', label: 'High' }], source: 'probed' }
+    }
+  })
+  const pill = page.locator('.kv-agent-picker > button')
+  const select = id => page.getByRole('button', { name: id, exact: true }).click()
+  for (const id of ['alpha', 'bravo']) {
+    await select(id)
+    await expect(pill).toContainText('Model ' + id)
+    await expect(pill).toContainText('High')
+  }
+  await page.evaluate(() => { window.pauseReturn = true })
+  await select('alpha')
+  await page.waitForFunction(() => window.finishReplay)
+  await expect(page.getByText('alpha question', { exact: true })).toBeVisible()
+  await expect(pill).toContainText('Model alpha')
+  await expect(pill).toContainText('High')
+  await expect(page.locator('button[title*="Workspace write"]')).toBeVisible()
+  await expect(page.locator('button[title="剩余 75%"]')).toBeVisible()
+  await page.evaluate(() => window.finishReplay())
+  await page.waitForFunction(() => window.finishCatalog)
+  await expect(pill).toContainText('Model alpha')
+  await expect(pill).toContainText('High')
+  await expect(pill.locator('.reasoning-shimmer-text')).toHaveCount(0)
+  await page.evaluate(() => { window.finishCatalog(); window.finishDetection() })
+  await expect(pill).toContainText('Model alpha')
+})
+
 async function open(page) {
   await page.goto(fixture)
   await page.waitForFunction(() => window.chatTimeline)
