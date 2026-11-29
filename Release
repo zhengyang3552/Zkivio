@@ -1,16 +1,16 @@
-Date: Sun, 29 Nov 2026 13:35:31 +0000
+Date: Sun, 29 Nov 2026 14:05:14 +0000
 Description: Kivio Desktop Linux packages
 Label: kivio-desktop
 Origin: kivio-desktop
 MD5Sum:
- 22a4614bc8e46f307d8534d3ca24ebf4            20150 Packages
- edfff3a39d559d3aab00c452c24ac73e             2105 Packages.gz
+ 1e767eeeb3bf39953fc49c7350aa628b            20956 Packages
+ 9cd7a766a93714be15c2dbfad2542ea3             2167 Packages.gz
 SHA1:
- cfa528a236031530e9f52bd5718c1d71cb9afdd5            20150 Packages
- 2cbe589287077e0e2ec2f425545a885dbac91583             2105 Packages.gz
+ a0ecdc6290b01f275baa36a2d6fdc8f5d0c87277            20956 Packages
+ 6e2deb62856c5117b5709d41c670a7723171178d             2167 Packages.gz
 SHA256:
- ae0e3783dbc007eadf438af0feed034fa1ed66ceeaad9231d00df5c5e9d22d3e            20150 Packages
- e2e495cf6d046385ddaf6177dd37e8741cb3b283e94d03e46ab617bb5e4bbf77             2105 Packages.gz
+ 3cc9594444b83c67b4583d3fb07a784a9fd60883242a390ff1fcad686a6735a7            20956 Packages
+ b87514deb6bb349ce7d777c4daa30c419c582cff0cf37c87703c61178fd04cd6             2167 Packages.gz
 SHA512:
- 1012306cfa59c3e368d650d10870c8a1ced2c257af84f9b0126d211b0164489cef3e20e35168fc88189ad4cb9bd9906b34ee83e5983b25689bbb1bbd3bf58b13            20150 Packages
- bf222022d32545f5120ca833b35a53f9056308e04391f98b3c9c55912ca59cedbdbe820870bc672ea434dcd598ddbd67d5c618c45fd791c7ea5747c671fa7a54             2105 Packages.gz
+ 379b03cc1a95da7b88f6b6d163d754c3141531eab95567e651d47cf3efc8334aa758b2ec32f9399429b5d0371c469db191a62d974400238e93e760b71fb284f1            20956 Packages
+ cd99c922a9047741f34ccfb863288fbf13baf22a560eb1320ff7cc71eb8d39f12c342df20f01aa8c46b6af8fc57f42de5dc107f2dcf42bb9cb777dacb132a17d             2167 Packages.gz
