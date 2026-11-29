@@ -12,6 +12,7 @@ import { useChatRouting } from './hooks/useChatRouting'
 import { useSettingsExit } from './hooks/useSettingsExit'
 import { useSidebarLayout } from './hooks/useSidebarLayout'
 import { useKeyboardInset } from './hooks/useKeyboardInset'
+import { useConversationRunMarks } from './hooks/useConversationRunMarks'
 import { useAssistantActions } from './hooks/useAssistantActions'
 import { createChatNavigationController } from './chatNavigationController'
 import { createConversationWarmCache } from './conversationWarmCache'
@@ -72,7 +73,6 @@ import {
 } from './conversationTransitionStore'
 import type { AssistantStreamStats, MessageListProps } from './MessageList'
 import type { InputBarProps } from './InputBar'
-import { SessionUsageStrip } from './SessionUsageStrip'
 import { deriveDshPresetModes, derivePermissionModes, useDetectedExternalAgents, useDshCustomPresets } from './permissionModes'
 import { ContextIndicator } from './ContextIndicator'
 import {
@@ -452,6 +452,8 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
   const [popoutOwner] = useState(createChatPopoutOwnershipOwner)
   const popoutConversationIds = useSyncExternalStore(popoutOwner.subscribe, popoutOwner.membership)
   const conversationOccupied = Boolean(currentConversation?.id && popoutConversationIds.has(currentConversation.id))
+  const { marks: conversationRunMarks, recordOutcome: recordRunOutcome, clearMark: clearRunMark } =
+    useConversationRunMarks(chatView === 'conversation' && !conversationOccupied ? currentConversation?.id : undefined)
   const [popoutNotice, setPopoutNotice] = useState<string | null>(null)
   useEffect(() => { setExclusiveConversationIds(popoutConversationIds) }, [popoutConversationIds])
   const [sidebarProfileRefreshKey, setSidebarProfileRefreshKey] = useState(0)
@@ -1046,6 +1048,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     cancelDeletedRun: async (conversationId) => { await chatApi.cancelStream(conversationId) },
     finalizeDeletedChat: (conversationId, clearCurrentView) => {
       dropConversationLocally(conversationId)
+      clearRunMark(conversationId)
       if (clearCurrentView) {
         setAssistantStreamStatsByMessageId({})
         resetContext()
@@ -1109,7 +1112,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
       setStreamError(error.message)
     },
   }), [
-    applyConversation, clearDisplayedConversation,
+    applyConversation, clearDisplayedConversation, clearRunMark,
     dropConversationLocally, executionOwner, occupyConversationInMain, popoutOwner,
     previewOwner, readDisplayWindow, rememberDisplayedConversation, refreshSidebar, resetComposerDraftContext, resetContext, restoreStreamingPreview,
     setStreamErrorForConversation, warmConversationCache,
@@ -1342,6 +1345,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
         ? chatApi.getConversation(conversationId)
         : canPresent() ? readDisplayWindow(conversationId) : Promise.resolve(null),
       (outcome) => {
+        if (reason) recordRunOutcome(conversationId, reason)
         const conversation = outcome.kind === 'loaded' ? outcome.value : null
         const loadError = outcome.kind === 'failed' ? outcome.error : null
         if (conversation && canPresent()) {
@@ -1380,7 +1384,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     )
   }, [
     applyConversation, clearStreamSnapshot, freezeStreamSnapshot, markConversationCompacting,
-    popoutOwner, queueCommands, readDisplayWindow, refreshSidebar, setStreamErrorForConversation, settleStreamingPreview,
+    popoutOwner, queueCommands, readDisplayWindow, recordRunOutcome, refreshSidebar, setStreamErrorForConversation, settleStreamingPreview,
     streamLifecycleOwner, syncGeneratingConversationIds, wakeAfterRun,
   ])
 
@@ -1403,6 +1407,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
   }, [applyConversation, interactionInbox, settleStreamingPreview, syncGeneratingConversationIds])
 
   const settlementPorts = useMemo<Parameters<ReturnType<typeof createChatExecutionOwner>['finish']>[2]>(() => ({
+      recordOutcome: recordRunOutcome,
       completeWithConversation: finishStreamingRunWithConversation,
       completeTerminal: finishStreamingRun,
       abandonPreview: (id) => {
@@ -1413,7 +1418,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
         void wakeAfterRun()
         return delivery
       },
-    }), [clearStreamSnapshot, finishStreamingRun, finishStreamingRunWithConversation, freezeStreamSnapshot, queueCommands, wakeAfterRun])
+    }), [clearStreamSnapshot, finishStreamingRun, finishStreamingRunWithConversation, freezeStreamSnapshot, queueCommands, recordRunOutcome, wakeAfterRun])
 
   useTauriEvent(api.onChatProtocolIssue, ({ issue, conversationId }) => {
     if (issue === 'version_mismatch') {
@@ -2358,6 +2363,9 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
         model={usesExternalRuntime ? activeAgentRuntime.externalModel : activeModel}
         providerId={usesExternalRuntime ? undefined : activeProviderId}
         contextState={contextState}
+        sessionUsage={currentConversation?.history_usage}
+        usageMessages={currentConversation?.messages}
+        apiFormats={providerApiFormats}
         messageCount={displayMessages.length}
         lastMessageId={displayMessages[displayMessages.length - 1]?.id}
         loading={contextLoading}
@@ -2381,11 +2389,14 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
       contextError,
       contextLoading,
       contextState,
+      currentConversation?.history_usage,
+      currentConversation?.messages,
       displayMessages,
       handleClearContext,
       handleCompressContext,
       handleStopCompression,
       handleRefreshContext,
+      providerApiFormats,
       streamCoarse.streaming,
       activeAgentRuntime.externalAgentId,
       uiLang,
@@ -2485,7 +2496,8 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     // B3：侧栏删除时强制清掉该会话的 in-flight/快照/乐观项，
     // 使乐观合并不再保留它（删"generating"会话也能立即从侧栏消失）。
     dropConversationLocally(id)
-  }, [dropConversationLocally])
+    clearRunMark(id)
+  }, [clearRunMark, dropConversationLocally])
 
   // 侧栏真实列表 refetch 落地 → 剪掉不再生成中的乐观条目。乐观项的生命期是
   // 「发送 → settle（原地换成模型标题，SwapTitle 播打字机）→ 下一次 refetch 接管」：
@@ -2776,19 +2788,6 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     replyModels: activeReplyModels,
     onChangeReplyModels: handleChangeReplyModels,
     contextSlot: composerContextSlot,
-    usageSlot: (
-      <SessionUsageStrip
-        conversationId={currentConversation?.id}
-        generating={streamCoarse.streaming}
-        messages={displayMessages}
-        sessionUsage={currentConversation?.history_usage}
-        lang={uiLang}
-        apiFormats={providerApiFormats}
-        defaultApiFormat={currentConversation ? (providerApiFormats[currentConversation.provider_id] ?? '') : ''}
-        cacheIncludedInInput={usesExternalRuntime ? activeAgentRuntime.externalAgentId === 'codex' : undefined}
-        hideCost={usesExternalRuntime}
-      />
-    ),
     modeOptions: composerModes.options,
     modeValue: composerModes.current,
     onModeChange: handleComposerModeChange,
@@ -2810,8 +2809,6 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     composerForceKnowledgeSearch,
     composerKnowledgeBaseIds,
     composerAdditionalDirectories,
-    displayMessages,
-    providerApiFormats,
     loadInputHistory,
     conversationProject,
     currentConversation,
@@ -2956,7 +2953,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     ? <span className="truncate text-sm">{currentConversation.title}</span>
     : conversationTitlebarControls
   const showConversationDock = chatView === 'conversation' && !conversationOccupied
-    && (!usesChatRuntime || Boolean(dock.subagent.selection))
+    && (!usesChatRuntime || Boolean(dock.subagent.selection) || (dockOpen && dock.preview?.kind === 'file'))
   // 侧栏 / 右侧面板开合时，主区内容平移到新位置（只动 transform，不逐帧重排）。
   const [panelRow, setPanelRow] = useState<HTMLDivElement | null>(null)
   usePanelShiftMotion(
@@ -3002,6 +2999,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
           lang={uiLang}
           currentConversationId={currentConversation?.id}
           generatingConversationIds={generatingConversationIds}
+          conversationRunMarks={conversationRunMarks}
           optimisticConversations={optimisticSidebarConversations}
           openConversation={openSidebarConversation}
           selectedProject={selectedProject}
