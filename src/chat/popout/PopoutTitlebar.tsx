@@ -1,10 +1,8 @@
-import { conversationRuntimeLocked } from '../conversationFields'
+import type { ExternalModelChange } from '../externalModelEffort'
 import { ChatTitlebar } from '../ChatTitlebar'
-import { ModelSelector } from '../ModelSelector'
 import { PermissionPicker } from '../PermissionPicker'
 import { ExternalCliAccount } from '../ExternalCliAccount'
-import { ExternalModelSelector, RuntimePicker } from '../RuntimePicker'
-import { ThinkingLevelSelector } from '../ThinkingLevelSelector'
+import { AgentModelPicker } from '../AgentModelPicker'
 import { conversationTitleSource, displayConversationTitle } from '../conversationTitle'
 import { chatTitlebarMacInsetClass, chatTitlebarRowClass, usesNativeTitlebar } from '../platform'
 import { WorkspaceActionsMenu } from '../dock/WorkspaceActionsMenu'
@@ -20,7 +18,7 @@ type PopoutTitlebarProps = {
   approvalPolicy: string
   onRuntimeChange: (runtime: AgentRuntimeConfig) => void | Promise<void>
   onModelChange: (providerId: string, model: string) => void | Promise<void>
-  onExternalModelChange: (model: string, reasoning?: string | null, serviceTier?: string | null) => void | Promise<void>
+  onExternalModelChange: ExternalModelChange
   onThinkingLevelChange: (level: ThinkingLevel | null) => void | Promise<void>
   onApprovalPolicyChange: (policy: string) => void | Promise<void>
   onSandboxChange: (value: string) => void | Promise<void>
@@ -58,45 +56,26 @@ function TitlebarPills({
   const title = displayConversationTitle(conversation?.title, titleFallback) || 'Kivio'
   const providerId = conversation?.provider_id ?? ''
   const model = conversation?.model ?? ''
-  const locked = conversationRuntimeLocked(conversation)
   const showWorkspace = runtime.kind !== 'chat'
 
   return (
     <>
       <div className="flex min-w-0 items-center gap-1" data-popout-pills>
-        <div className="shrink-0" data-tauri-drag-region="false">
-          <RuntimePicker
+        <div className="min-w-0 max-w-full shrink" data-tauri-drag-region="false">
+          <AgentModelPicker
             agentRuntime={runtime}
-            onRuntimeChange={onRuntimeChange}
             conversationId={conversation?.id}
-            locked={locked}
+            locked={!!conversation?.runtime_locked}
+            busy={busy}
+            providerId={providerId}
+            model={model}
+            thinkingLevel={conversation?.thinking_level ?? conversation?.thinkingLevel ?? null}
+            onRuntimeChange={onRuntimeChange}
+            onModelChange={onModelChange}
+            onExternalModelChange={onExternalModelChange}
+            onThinkingLevelChange={onThinkingLevelChange}
           />
         </div>
-        <div className="min-w-0 max-w-full shrink" data-tauri-drag-region="false">
-          {usesExternalRuntime ? (
-            <ExternalModelSelector
-              agentRuntime={runtime}
-              onModelChange={onExternalModelChange}
-              conversationId={conversation?.id}
-            />
-          ) : (
-            <ModelSelector
-              currentProviderId={providerId}
-              currentModel={model}
-              onModelChange={onModelChange}
-            />
-          )}
-        </div>
-        {!usesExternalRuntime && (
-          <div className="chat-thinking-pill-wrap shrink-0" data-tauri-drag-region="false">
-            <ThinkingLevelSelector
-              currentProviderId={providerId}
-              currentModel={model}
-              value={conversation?.thinking_level ?? conversation?.thinkingLevel ?? null}
-              onChange={onThinkingLevelChange}
-            />
-          </div>
-        )}
         <div className="shrink-0" data-tauri-drag-region="false">
           <PermissionPicker
             agentRuntime={runtime}
@@ -109,7 +88,7 @@ function TitlebarPills({
         </div>
         {usesExternalRuntime && (
           <div className="shrink-0" data-tauri-drag-region="false">
-            <ExternalCliAccount agent={externalAgent} conversationId={conversation?.id} />
+            <ExternalCliAccount agent={externalAgent} conversation={conversation} />
           </div>
         )}
       </div>

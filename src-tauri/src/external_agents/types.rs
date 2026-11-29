@@ -176,6 +176,8 @@ pub enum AccountProtocol {
     ClaudeControl,
     CodexAppServer,
     GrokBilling,
+    KimiWeb,
+    AntigravityUsage,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -579,6 +581,8 @@ impl RuntimeAgentDef {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExternalCliSlashCommand {
+    #[serde(default)]
+    pub is_skill: bool,
     pub name: String,
     pub slash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -602,11 +606,12 @@ pub enum UnifiedAgentEvent {
     TextItemDelta {
         id: String,
         delta: String,
+        phase: Option<crate::chat::types::ChatMessageSegmentPhase>,
     },
     TextItemCompleted {
         id: String,
         text: String,
-        is_answer: bool,
+        phase: Option<crate::chat::types::ChatMessageSegmentPhase>,
     },
     /// The CLI has cleared this request; withdraw its existing host card and waiter.
     InteractionResolved {
@@ -618,6 +623,11 @@ pub enum UnifiedAgentEvent {
     ToolUse {
         id: String,
         name: String,
+        input: Value,
+    },
+    /// Authoritative inputs reported by the CLI before the tool's result.
+    ToolInputUpdated {
+        tool_use_id: String,
         input: Value,
     },
     /// Latest cumulative partial output of a still-running tool (snapshot, replaces previous).

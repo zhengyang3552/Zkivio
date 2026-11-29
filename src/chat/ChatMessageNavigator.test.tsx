@@ -42,6 +42,36 @@ describe('MessageNavigator', () => {
     expect(screen.getByRole('button', { name: '上下文压缩摘要' })).toBeInTheDocument()
   })
 
+  it('在长轨道滚到中段时保留原轮次编号、预览和跳转目标', () => {
+    const turns = Array.from({ length: 500 }, (_, index) => ({
+      ...nodes[0], id: String(index), title: `问题 ${index + 1}`,
+    }))
+    const navigate = vi.fn()
+    const height = vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(130)
+    try {
+      const navigator = (activeNodeId: string) => (
+        <MessageNavigator nodes={turns} activeNodeId={activeNodeId} visibleNodeIds={[]} onNavigate={navigate} />
+      )
+      const view = render(navigator('0'))
+      const rail = screen.getByLabelText('对话轮次导航').firstElementChild as HTMLElement
+      expect(screen.queryByRole('button', { name: '第 251 轮：问题 251' })).toBeNull()
+      fireEvent.wheel(rail, { deltaY: 250 * 13 })
+      fireEvent.scroll(rail)
+      // A new active turn in the transcript must not move the rail out from under the pointer.
+      view.rerender(navigator('1'))
+      expect(rail.scrollTop).toBe(250 * 13)
+      const middle = screen.getByRole('button', { name: '第 251 轮：问题 251' })
+      fireEvent.focus(middle)
+      expect(screen.getByRole('tooltip')).toHaveTextContent('问题 251')
+      fireEvent.click(middle)
+      expect(navigate).toHaveBeenCalledWith(turns[250])
+      view.rerender(navigator('2'))
+      expect(rail.scrollTop).toBe(2 * 13)
+    } finally {
+      height.mockRestore()
+    }
+  })
+
   it('点击节点定位；轨道滚轮只滚导航条，不切换消息、不冒泡', () => {
     const onNavigate = vi.fn()
     const parentWheel = vi.fn()

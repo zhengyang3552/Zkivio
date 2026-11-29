@@ -353,7 +353,7 @@ pub enum ToolCallStatus {
 }
 
 /// Chat 工具调用记录。字段保持 snake_case 存储，前端可同时兼容 camelCase 事件。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolCallRecord {
     pub id: String,
     pub name: String,
@@ -404,8 +404,9 @@ pub enum ChatMessageSegmentPhase {
     Plain,
     ToolLoop,
     Synthesis,
-    /// Explicit provider answer, including a partial answer.
+    /// Final provider answer. Older records also used this for partial answers.
     Answer,
+    PartialAnswer,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -424,9 +425,31 @@ pub struct ChatMessageSegment {
     pub tool_call_id: Option<String>,
 }
 
+/// Model selection of an admitted single-model user turn, preserved across history windows.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+pub struct TurnModel {
+    pub current: TurnModelSelection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub previous: Option<TurnModelSelection>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+pub struct TurnModelSelection {
+    pub provider: String,
+    pub provider_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub model_name: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
 /// 对话消息
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatMessage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_model: Option<Box<TurnModel>>,
     pub id: String,
     pub role: String, // "user" | "assistant"
     pub content: String,
@@ -500,7 +523,7 @@ pub struct ChatMessage {
 }
 
 /// 附件
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Attachment {
     pub id: String,
     #[serde(rename = "type")]
@@ -573,6 +596,53 @@ impl AgentRuntimeConfig {
     }
 }
 
+/// Execution identity at a conversation boundary. Names and models are display snapshots.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AgentProvider {
+    Builtin { provider_id: String },
+    Chat { provider_id: String },
+    External { agent_id: String },
+}
+
+impl AgentProvider {
+    pub(crate) fn selected(runtime: &AgentRuntimeConfig, provider_id: &str) -> Self {
+        match runtime.kind {
+            AgentRuntimeKind::External => Self::External {
+                agent_id: runtime
+                    .external_agent_id
+                    .as_deref()
+                    .unwrap_or_default()
+                    .trim()
+                    .into(),
+            },
+            AgentRuntimeKind::Chat => Self::Chat {
+                provider_id: provider_id.into(),
+            },
+            AgentRuntimeKind::Builtin => Self::Builtin {
+                provider_id: provider_id.into(),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentIdentity {
+    #[serde(flatten)]
+    pub provider: AgentProvider,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentHandoff {
+    pub after_message_id: String,
+    pub from: AgentIdentity,
+    pub to: AgentIdentity,
+}
+
 /// 会话级联网搜索模式（任务 07-23）。
 /// - `Off`：不联网。
 /// - `Builtin`：模型原生内置搜索（仅部分 provider 支持，按 `api_format` 判定）。
@@ -618,6 +688,7 @@ impl WebSearchMode {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ExternalHistoryMethod {
     NativeRewind,
+    ProviderHandoff,
     Replay,
 }
 
@@ -638,6 +709,8 @@ pub struct ExternalHistoryTransition {
     pub committed_revision: u64,
     pub through_message_id: Option<String>,
     pub method: ExternalHistoryMethod,
+    #[serde(default)]
+    pub allow_provider_resume: bool,
     pub delivery: ExternalHistoryDelivery,
 }
 
@@ -650,7 +723,17 @@ impl ExternalHistoryTransition {
                 .messages
                 .last()
                 .map(|message| message.id.clone()),
-            method,
+            method: if !conversation.agent_handoffs.is_empty()
+                || conversation
+                    .external_history
+                    .as_ref()
+                    .is_some_and(|old| old.method == ExternalHistoryMethod::ProviderHandoff)
+            {
+                ExternalHistoryMethod::ProviderHandoff
+            } else {
+                method
+            },
+            allow_provider_resume: false,
             delivery: ExternalHistoryDelivery::Ready,
         }
     }
@@ -678,10 +761,23 @@ pub struct ConversationWorktree {
 /// 完整对话数据（存储在 conversations/{id}.json）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Conversation {
+    pub id: String,
+    /// Monotonic on-disk revision maintained by `ConversationRepository`.
+    /// Keep it before the history so freshness checks read only the header.
+    /// Legacy conversation files deserialize as revision 0.
+    #[serde(default)]
+    pub revision: u64,
+    /// Keep this before both histories, including an explicit null for ordinary chats.
+    #[serde(default)]
+    pub goal_state: Option<GoalState>,
+    #[serde(default)]
+    pub agent_runtime: AgentRuntimeConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub builtin_history: Option<Box<crate::chat::session_history::BuiltinHistory>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_history: Option<ExternalHistoryTransition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_handoffs: Vec<AgentHandoff>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_cwd: Option<String>,
     /// 新对话选择「新建 worktree」后，agent 在这个独立工作树里读写。发出第一条消息前确定，之后不再改变。
@@ -690,22 +786,10 @@ pub struct Conversation {
     /// Derived at the storage boundary; never accepted from persisted JSON.
     #[serde(default, skip_deserializing)]
     pub runtime_locked: bool,
-    pub id: String,
-    /// Monotonic on-disk revision maintained by `ConversationRepository`.
-    /// Legacy conversation files deserialize as revision 0.
-    #[serde(default)]
-    pub revision: u64,
-    /// Keep this before messages, including an explicit null for ordinary chats:
-    /// restart recovery can inspect the Goal without reading the history body.
-    /// Missing in legacy files still means no Goal.
-    #[serde(default)]
-    pub goal_state: Option<GoalState>,
     pub title: String,
     pub provider_id: String,
     pub model: String,
     pub messages: Vec<ChatMessage>,
-    #[serde(default)]
-    pub agent_runtime: AgentRuntimeConfig,
     #[serde(default)]
     pub active_skill_id: Option<String>,
     #[serde(default)]
@@ -764,6 +848,57 @@ pub struct Conversation {
 }
 
 impl Conversation {
+    pub(crate) fn matches_new_expert(&self, expert: &ChatAssistantSnapshot) -> bool {
+        if self.knowledge_base_ids != expert.defaults.knowledge_base_ids {
+            return false;
+        }
+        // On a new chat every default library is mounted by the expert.
+        let mut expected = expert.clone();
+        expected
+            .mounted_default_ids
+            .clone_from(&expert.defaults.knowledge_base_ids);
+        self.assistant_snapshot.as_ref() == Some(&expected)
+    }
+
+    pub(crate) fn apply_assistant(&mut self, snapshot: Option<ChatAssistantSnapshot>) {
+        if let Some(previous) = &self.assistant_snapshot {
+            self.knowledge_base_ids
+                .retain(|id| !previous.mounted_default_ids.contains(id));
+        }
+        let mut snapshot = snapshot;
+        if let Some(next) = &mut snapshot {
+            let mut mounted = Vec::new();
+            for id in &next.defaults.knowledge_base_ids {
+                if !self.knowledge_base_ids.contains(id) {
+                    self.knowledge_base_ids.push(id.clone());
+                    mounted.push(id.clone());
+                }
+            }
+            next.mounted_default_ids = mounted;
+        }
+        self.active_skill_id = None;
+        self.assistant_id = snapshot.as_ref().map(|assistant| assistant.id.clone());
+        self.assistant_snapshot = snapshot;
+    }
+
+    pub(crate) fn set_knowledge_bases(&mut self, ids: Vec<String>) {
+        if let Some(snapshot) = &mut self.assistant_snapshot {
+            snapshot.mounted_default_ids.retain(|id| ids.contains(id));
+        }
+        self.knowledge_base_ids = ids;
+    }
+
+    pub(crate) fn attach_manual_knowledge_bases(&mut self, ids: &[String]) {
+        if let Some(snapshot) = &mut self.assistant_snapshot {
+            snapshot.mounted_default_ids.retain(|id| !ids.contains(id));
+        }
+        for id in ids {
+            if !id.is_empty() && !self.knowledge_base_ids.contains(id) {
+                self.knowledge_base_ids.push(id.clone());
+            }
+        }
+    }
+
     /// Changing a selected answer also changes the input represented by a saved
     /// summary/tail. Callers validate membership before selecting an answer.
     pub(crate) fn select_group_answer(&mut self, group_id: String, message_id: String) {
@@ -849,6 +984,9 @@ pub struct ModelRef {
 /// 全部为分叉时的快照——源对话后续改名/删除都不影响此处显示与回跳。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ForkOrigin {
+    /// Last copied message in the fork. The source anchor itself may be excluded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_after_message_id: Option<String>,
     /// 源对话 id（回跳目标）。
     pub conversation_id: String,
     /// 分叉锚点消息 id（源对话中被「建分支」的那条）。
@@ -857,9 +995,24 @@ pub struct ForkOrigin {
     pub title: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct RestartGoal {
+    pub id: String,
+    pub version: u64,
+    pub status: GoalStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct LegacyIndexHeader {
+    pub source: String,
+    pub goal: Option<RestartGoal>,
+}
+
 /// 对话列表项（index.json 中的元数据）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConversationListItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) legacy_header: Option<LegacyIndexHeader>,
     pub id: String,
     /// `None` identifies a legacy index entry that must be reconciled from the
     /// conversation file before the index can be trusted again.
@@ -996,10 +1149,56 @@ pub struct ConversationPin {
     pub row: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantToolPolicy {
+    Allowlist,
+    Preferences,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "StoredAssistantDefaults")]
+pub struct AssistantDefaults {
+    pub tool_policy: AssistantToolPolicy,
+    pub knowledge_base_ids: Vec<String>,
+}
+
+impl AssistantDefaults {
+    pub fn preferences(knowledge_base_ids: Vec<String>) -> Self {
+        Self {
+            tool_policy: AssistantToolPolicy::Preferences,
+            knowledge_base_ids,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct StoredAssistantDefaults {
+    tool_policy: Option<AssistantToolPolicy>,
+    knowledge_base_ids: Option<Vec<String>>,
+}
+
+impl From<StoredAssistantDefaults> for AssistantDefaults {
+    fn from(stored: StoredAssistantDefaults) -> Self {
+        // v4 allowlists predate the always-serialized knowledge_base_ids field.
+        let tool_policy = stored
+            .tool_policy
+            .unwrap_or(if stored.knowledge_base_ids.is_some() {
+                AssistantToolPolicy::Preferences
+            } else {
+                AssistantToolPolicy::Allowlist
+            });
+        Self {
+            tool_policy,
+            knowledge_base_ids: stored.knowledge_base_ids.unwrap_or_default(),
+        }
+    }
+}
+
 /// 可复用 Chat 助手配置。存储字段保持 snake_case，与 Conversation JSON 一致。
-/// 重建后只保留：身份(name/desc/icon/color) + 系统提示词 + 模型 + 勾选的 MCP/技能白名单。
+/// 重建后只保留：身份(name/desc/icon/color) + 系统提示词 + 模型 + MCP/技能使用偏好。
 /// 旧文件里的 author/tags/quick_commands/data_connectors/knowledge_skills 等字段由 serde 忽略未知字段容错。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatAssistant {
     pub id: String,
     pub name: String,
@@ -1017,12 +1216,14 @@ pub struct ChatAssistant {
     pub provider_id: String,
     #[serde(default)]
     pub model: String,
-    /// 该助手允许使用的 MCP 服务器 id 白名单。空 = 不可用任何 MCP。
+    /// Allowed servers for legacy experts, preferred servers for new experts.
     #[serde(default)]
     pub mcp_server_ids: Vec<String>,
-    /// 该助手允许激活的技能 id 白名单。空 = 不可用任何技能。
+    /// Interpreted with the same tool policy as mcp_server_ids.
     #[serde(default)]
     pub skill_ids: Vec<String>,
+    #[serde(flatten)]
+    pub defaults: AssistantDefaults,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default = "default_true")]
@@ -1036,7 +1237,7 @@ pub struct ChatAssistant {
 }
 
 /// 对话创建时冻结的助手配置，避免后续编辑助手静默改变旧对话行为。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatAssistantSnapshot {
     pub id: String,
     pub name: String,
@@ -1054,6 +1255,19 @@ pub struct ChatAssistantSnapshot {
     pub mcp_server_ids: Vec<String>,
     #[serde(default)]
     pub skill_ids: Vec<String>,
+    #[serde(flatten)]
+    pub defaults: AssistantDefaults,
+    /// Defaults this expert actually added, excluding libraries the user had already mounted.
+    // Older snapshots have no ownership evidence. Keep their existing mounts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounted_default_ids: Vec<String>,
+}
+
+impl ChatAssistantSnapshot {
+    pub fn restricts_tools(&self) -> bool {
+        self.defaults.tool_policy == AssistantToolPolicy::Allowlist
+            && !crate::chat::voice_orchestrator::is_brain_snapshot(self)
+    }
 }
 
 impl From<&ChatAssistant> for ChatAssistantSnapshot {
@@ -1068,6 +1282,8 @@ impl From<&ChatAssistant> for ChatAssistantSnapshot {
             model: assistant.model.clone(),
             mcp_server_ids: assistant.mcp_server_ids.clone(),
             skill_ids: assistant.skill_ids.clone(),
+            defaults: assistant.defaults.clone(),
+            mounted_default_ids: Vec::new(),
         }
     }
 }
@@ -1096,6 +1312,7 @@ impl From<&Conversation> for ConversationListItem {
             .unwrap_or_default();
 
         ConversationListItem {
+            legacy_header: None,
             id: conv.id.clone(),
             revision: Some(conv.revision),
             title: conv.title.clone(),

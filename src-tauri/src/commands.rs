@@ -1090,11 +1090,11 @@ async fn fetch_models_with_state(
         }
     }
     if oauth_provider.request.oauth.is_some() {
-        let ids = crate::provider_oauth::models(state, &oauth_provider).await?;
+        let catalog = crate::provider_oauth::models(state, &oauth_provider).await?;
         return Ok(if include_capabilities == Some(true) {
-            serde_json::json!({"models":ids,"capabilities":{}})
+            serde_json::json!({"models":catalog.models,"displayNames":catalog.display_names,"capabilities":{}})
         } else {
-            serde_json::json!(ids)
+            serde_json::json!(catalog.models)
         });
     }
 
@@ -1353,14 +1353,24 @@ pub(crate) async fn test_web_search(
     state: State<'_, AppState>,
     config: crate::settings::LensWebSearchConfig,
     query: String,
+    image_path: Option<std::path::PathBuf>,
 ) -> Result<serde_json::Value, String> {
     let query = query.trim();
-    if query.is_empty() {
+    if query.is_empty() && image_path.is_none() {
         return Ok(serde_json::json!({ "success": false, "error": "Empty query" }));
     }
     let settings = state.settings_read().clone();
     let retry_attempts = effective_retry_attempts(&settings);
-    match crate::web_search::search_web(&state, &config, query, retry_attempts, Some(&app)).await {
+    match crate::web_search::search_web(
+        &state,
+        &config,
+        query,
+        image_path.as_deref(),
+        retry_attempts,
+        Some(&app),
+    )
+    .await
+    {
         Ok(results) => Ok(serde_json::json!({
             "success": true,
             "provider": crate::web_search::provider_label(config.provider),
@@ -1564,20 +1574,20 @@ mod tests {
     async fn model_commands_require_oauth_login_even_with_api_keys() {
         let state = crate::state::test_app_state();
         let input: crate::api::ProviderConnectionInput = serde_json::from_value(json!({
-            "id": "codex",
-            "baseUrl": "https://chatgpt.com/backend-api/codex",
+            "id": "chatgpt",
+            "baseUrl": "https://api.openai.com/v1",
             "apiFormat": "openai_responses",
             "apiKeys": ["old-api-key"],
-            "request": {"oauth": {"provider": "codex"}}
+            "request": {"oauth": {"provider": "chatgpt"}}
         }))
         .unwrap();
         let error =
-            super::fetch_models_with_state(&state, "codex".into(), Some(input.clone()), None)
+            super::fetch_models_with_state(&state, "chatgpt".into(), Some(input.clone()), None)
                 .await
                 .unwrap_err();
         assert_eq!(error, "Sign in to the model provider first");
         let result =
-            super::test_provider_connection_with_state(&state, "codex".into(), Some(input))
+            super::test_provider_connection_with_state(&state, "chatgpt".into(), Some(input))
                 .await
                 .unwrap();
         assert_eq!(

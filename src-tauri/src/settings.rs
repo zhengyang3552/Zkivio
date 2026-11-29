@@ -294,6 +294,14 @@ impl ProviderApiFormat {
 }
 
 impl ModelProvider {
+    pub(crate) fn model_extra_body(&self, model: &str) -> &serde_json::Value {
+        self.model_overrides
+            .get(model)
+            .and_then(|info| info.extra_body.as_ref())
+            .filter(|value| value.is_object())
+            .unwrap_or(&serde_json::Value::Null)
+    }
+
     pub fn is_opencode_free(&self) -> bool {
         self.request.oauth.is_none()
             && self.api_format_kind() == ProviderApiFormat::OpenAiChat
@@ -306,7 +314,7 @@ impl ModelProvider {
         self.request
             .oauth
             .as_ref()
-            .is_none_or(|auth| auth.credential_id.is_some())
+            .is_none_or(|auth| auth.credential_id.is_some() && !auth.requires_reauthorization)
     }
 
     pub fn api_format_kind(&self) -> ProviderApiFormat {
@@ -381,6 +389,8 @@ impl CacheRetention {
 #[serde(rename_all = "camelCase", default)]
 pub struct ModelInfo {
     pub display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub advertised_display_name: Option<String>,
     /// Latest upstream capability; never takes precedence over an explicit override.
     pub advertised_video_input: Option<bool>,
     pub context_window: Option<u64>,
@@ -399,7 +409,7 @@ pub struct ModelInfo {
     /// `Some([..])` = 只这几档可选可下发。仅用于 model_overrides。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_efforts: Option<Vec<String>>,
-    /// 每模型额外请求体字段（原样 merge 进 chat/completions body 根部）。
+    /// 所选协议的模型级请求体默认字段。模型标识和传输模式由适配器决定。
     /// 用于给严格 OpenAI-compat 端点塞标准 schema 之外的私有旋钮，例如 NVIDIA NIM /
     /// vLLM / SGLang 的 `chat_template_kwargs`、GLM 的 thinking 开关等。仅用于 model_overrides。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -999,8 +1009,7 @@ impl Default for ChatConfig {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ExternalCliAgentConfig {
-    /// 停用后不出现在 Chat 的运行时选择器里。已绑定该 CLI 的旧会话不受影响——
-    /// 一 agent 一对话，停用是「别再新建」而不是「把历史会话弄坏」。
+    /// 停用后从 Chat 的代理选择列表隐藏，已选用该 CLI 的会话仍可继续。
     pub disabled: bool,
     /// 自定义可执行文件路径；空 = 走 PATH 探测。
     pub path: String,
@@ -4316,7 +4325,7 @@ mod tests {
         }
         provider.request.oauth = Some(
             serde_json::from_value(serde_json::json!({
-                "provider": "codex"
+                "provider": "chatgpt"
             }))
             .unwrap(),
         );

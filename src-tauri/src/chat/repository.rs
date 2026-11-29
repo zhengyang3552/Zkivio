@@ -343,7 +343,7 @@ impl ConversationRepository {
         &self,
         app: &AppHandle,
     ) -> RepositoryResult<usize> {
-        let candidates = {
+        let scan = {
             let _barrier = self.barrier.read().await;
             let app = app.clone();
             Self::spawn_storage(
@@ -353,7 +353,26 @@ impl ConversationRepository {
             .await?
         };
         let mut changed = 0;
-        for (id, candidate) in candidates {
+        if !scan.verified_rows.is_empty() {
+            let _barrier = self.barrier.read().await;
+            let _index = self.index_lock.lock().await;
+            let handle = app.clone();
+            match Self::spawn_storage(
+                move || super::storage::publish_verified_legacy_rows(&handle, scan.verified_rows),
+                "verify legacy conversation index",
+            )
+            .await
+            {
+                Ok(true) => {
+                    let _ = tauri::Emitter::emit(app, "chat-conversations-changed", ());
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    eprintln!("could not publish legacy conversation metadata: {error:?}")
+                }
+            }
+        }
+        for (id, candidate) in scan.goals {
             let _barrier = self.barrier.read().await;
             let lock = self.conversation_lock(&id);
             let _conversation = lock.lock().await;
@@ -413,7 +432,7 @@ impl ConversationRepository {
         lock
     }
 
-    async fn with_conversation_storage<T, F>(
+    pub(crate) async fn with_conversation_storage<T, F>(
         &self,
         id: &str,
         operation: F,
@@ -474,6 +493,31 @@ impl ConversationRepository {
         operation()
     }
 
+    pub(crate) async fn with_existing_conversation_storage<T>(
+        &self,
+        app: &AppHandle,
+        id: &str,
+        operation: impl FnOnce(&AppHandle, &str) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String>
+    where
+        T: Send + 'static,
+    {
+        let app = app.clone();
+        let conversation_id = id.to_owned();
+        self.with_conversation_storage(
+            id,
+            move || {
+                if !super::storage::conversation_file_path(&app, &conversation_id)?.is_file() {
+                    return Err("conversation no longer exists".to_string());
+                }
+                operation(&app, &conversation_id)
+            },
+            "update conversation storage",
+        )
+        .await
+        .map_err(repository_error)
+    }
+
     pub async fn get(&self, app: &AppHandle, id: &str) -> RepositoryResult<Conversation> {
         let _barrier = self.barrier.read().await;
         let lock = self.conversation_lock(id);
@@ -487,8 +531,8 @@ impl ConversationRepository {
         .await
     }
 
-    /// Cheap freshness probe for renderer display snapshots. The index is
-    /// updated by repository writes; no conversation body crosses IPC here.
+    /// The body is authoritative even when a crash interrupted index publication.
+    /// Only its small revision header is read and returned.
     pub async fn revision(&self, app: &AppHandle, id: &str) -> RepositoryResult<Option<u64>> {
         let _barrier = self.barrier.read().await;
         let lock = self.conversation_lock(id);
@@ -497,15 +541,8 @@ impl ConversationRepository {
         let id = id.to_string();
         Self::spawn_storage(
             move || {
-                if !super::storage::conversation_file_path(&app, &id)?.is_file() {
-                    return Ok(None);
-                }
-                let index = super::storage::load_index_or_scan(&app)?;
-                Ok(index
-                    .conversations
-                    .iter()
-                    .find(|item| item.id == id)
-                    .and_then(|item| item.revision))
+                let path = super::storage::conversation_file_path(&app, &id)?;
+                super::storage::conversation_file_revision(&path)
             },
             "read conversation revision",
         )
@@ -663,7 +700,7 @@ impl ConversationRepository {
         folder: Option<&str>,
         project_id: Option<&str>,
         set_id: Option<&str>,
-        assistant_id: Option<&str>,
+        assistant: Option<&ChatAssistantSnapshot>,
     ) -> RepositoryResult<Option<Conversation>> {
         let _barrier = self.barrier.read().await;
         let app_for_read = app.clone();
@@ -672,7 +709,7 @@ impl ConversationRepository {
         let folder = folder.map(str::to_string);
         let project_id = project_id.map(str::to_string);
         let set_id = set_id.map(str::to_string);
-        let assistant_id = assistant_id.map(str::to_string);
+        let assistant = assistant.cloned();
         let found = Self::spawn_storage(
             move || {
                 super::storage::find_reusable_blank_conversation(
@@ -682,7 +719,7 @@ impl ConversationRepository {
                     folder.as_deref(),
                     project_id.as_deref(),
                     set_id.as_deref(),
-                    assistant_id.as_deref(),
+                    assistant.as_ref(),
                 )
             },
             "find reusable blank conversation",
@@ -976,6 +1013,25 @@ impl ConversationRepository {
     where
         F: FnOnce(&mut Conversation) -> Result<(), String>,
     {
+        self.mutate_if(app, id, expected_revision, |conversation| {
+            mutation(conversation)?;
+            Ok(true)
+        })
+        .await
+        .map(|conversation| conversation.expect("unconditional conversation mutation"))
+    }
+
+    /// A rejected change keeps the current revision and leaves the index untouched.
+    pub(crate) async fn mutate_if<F>(
+        &self,
+        app: &AppHandle,
+        id: &str,
+        expected_revision: Option<u64>,
+        mutation: F,
+    ) -> RepositoryResult<Option<Conversation>>
+    where
+        F: FnOnce(&mut Conversation) -> Result<bool, String>,
+    {
         let _barrier = self.barrier.read().await;
         let lock = self.conversation_lock(id);
         let _conversation = lock.lock().await;
@@ -1000,19 +1056,53 @@ impl ConversationRepository {
             .as_ref()
             .map(|_| latest.goal_state.clone());
         let previous_runtime = latest.agent_runtime.clone();
-        let runtime_is_unbound = !latest.runtime_locked;
-        mutation(&mut latest)?;
-        crate::external_agents::commands::check_runtime_switch_allowed(
+        let previous_provider = latest.provider_id.clone();
+        let previous_model = latest.model.clone();
+        let imported = latest.runtime_locked;
+        if !mutation(&mut latest)? {
+            return Ok(None);
+        }
+        let retire_cli = super::agent_handoff::update_selection(
+            app,
+            &mut latest,
             &previous_runtime,
-            runtime_is_unbound,
-            &latest.agent_runtime,
+            &previous_provider,
+            &previous_model,
+            imported,
         )?;
         if let Some(previous_goal) = previous_goal {
             self.note_goal_change(id, previous_goal.as_ref(), latest.goal_state.as_ref());
         }
         increment_revision(&mut latest)?;
         latest.updated_at = chrono::Local::now().timestamp();
-        self.persist_locked(app, latest).await
+        let state = app.try_state::<crate::state::AppState>();
+        let _retirement = if let Some(state) = state.as_ref().filter(|_| retire_cli) {
+            Some(
+                state
+                    .external_live_sessions()
+                    .retire_conversation(id)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        let result = self.persist_locked(app, latest).await;
+        if retire_cli
+            && (result.is_ok()
+                || matches!(&result, Err(ConversationRepositoryError::Committed { .. })))
+        {
+            crate::external_agents::session::clear_history_rewound(app, id);
+            if let Err(message) = crate::external_agents::session::forget_native_session(app, id) {
+                if let Ok(chat) = &result {
+                    return Err(ConversationRepositoryError::Committed {
+                        id: id.into(),
+                        revision: chat.revision,
+                        message,
+                    });
+                }
+            }
+        }
+        result.map(Some)
     }
 
     /// pretty 序列化 + `atomic_write`（含 fsync）都是毫秒级同步 IO，全部走
@@ -1153,7 +1243,13 @@ impl ConversationRepository {
         let _barrier = self.barrier.read().await;
         let lock = self.conversation_lock(id);
         let _conversation = lock.lock().await;
-        let mut latest = super::storage::load_conversation(app, id)?;
+        let app_for_read = app.clone();
+        let id_owned = id.to_owned();
+        let mut latest = Self::spawn_storage(
+            move || super::storage::load_conversation(&app_for_read, &id_owned),
+            "load conversation context",
+        )
+        .await?;
         validate_expected_revision(id, latest.revision, Some(expected_revision))?;
         apply_context_state_update(&mut latest, state)?;
         self.persist_locked(app, latest).await
@@ -1182,8 +1278,8 @@ impl ConversationRepository {
                     assistant_id,
                     assistant_snapshot,
                 } => {
+                    conversation.apply_assistant(assistant_snapshot);
                     conversation.assistant_id = assistant_id;
-                    conversation.assistant_snapshot = assistant_snapshot;
                 }
                 ConversationMetadataMutation::Pinned(value) => conversation.pinned = value,
                 ConversationMetadataMutation::Location {
@@ -1196,7 +1292,7 @@ impl ConversationRepository {
                     conversation.set_id = set_id;
                 }
                 ConversationMetadataMutation::KnowledgeBases { ids, force_search } => {
-                    conversation.knowledge_base_ids = ids;
+                    conversation.set_knowledge_bases(ids);
                     conversation.force_knowledge_search = force_search;
                 }
                 ConversationMetadataMutation::AdditionalDirectories(value) => {

@@ -1,3 +1,7 @@
+import { useState } from 'react'
+import { act, fireEvent } from '@testing-library/react'
+import { api, providerAuthenticationReady } from '../../api/tauri'
+import { useProviderCatalogController } from '../useProviderCatalogController'
 import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
@@ -9,7 +13,10 @@ const t = i18n.zh
 
 vi.mock('../../api/tauri', async () => {
   const actual = await vi.importActual<Record<string, unknown>>('../../api/tauri')
-  return { ...actual, api: { openExternal: vi.fn() } }
+  return { ...actual, api: {
+    openExternal: vi.fn(), providerOAuthChatGPTAccounts: vi.fn(), providerOAuthStart: vi.fn(),
+    providerOAuthPoll: vi.fn(), providerOAuthDisconnect: vi.fn(), fetchModelCatalog: vi.fn(),
+  } }
 })
 
 vi.mock('../providerPresets', () => ({
@@ -47,6 +54,7 @@ function buildProps(overrides: Partial<Props> = {}): Props {
     onToggleGzipInfo: vi.fn(),
     onToggleKeyReveal: vi.fn(),
     onOpenModelPicker: vi.fn(),
+    onFetchModels: vi.fn(),
     onOpenModelTest: vi.fn(),
     onOpenModelDrawer: vi.fn(),
     onRemoveEnabledModel: vi.fn(),
@@ -103,10 +111,10 @@ describe('ProvidersTab 列表', () => {
     expect(screen.queryByText(t.baseUrl)).toBeNull()
   })
 
-  it('未填密钥的启用供应商在卡片上标出未授权', () => {
+  it('未授权的账号型供应商在卡片上标出未登录', () => {
     const provider = makeProvider({ apiKeys: [], request: { oauth: { provider: 'kimi' } } })
     renderTab({ selectedProvider: provider, settings: makeSettings({ providers: [provider] }) })
-    expect(within(screen.getByRole('button', { name: 'OpenAI' })).getByText(t.permissionMissing)).toBeTruthy()
+    expect(within(screen.getByRole('button', { name: 'OpenAI' })).getByText('未登录')).toBeInTheDocument()
   })
 
   it('供应商被删除后从详情退回列表', async () => {
@@ -307,4 +315,68 @@ describe('ProvidersTab 详情', () => {
     expect(screen.getByText(t.baseUrl)).toBeTruthy()
     expect(screen.queryByText(t.customHeaders)).toBeNull()
   })
+})
+
+it('reconnects a saved ChatGPT account, requests plan access and flags unavailable selections', async () => {
+  const saved = makeProvider({ name: 'Work account', request: { oauth: { provider: 'chatgpt', credentialId: 'saved', requiresReauthorization: true } } })
+  const original = buildProps({ selectedProvider: saved, settings: makeSettings({ providers: [saved] }) })
+  let latest = original.settings
+  const account = { credentialId: 'saved', clientId: 'app', email: 'work@example.test', subject: 'sub', connected: true, planEnabled: false }
+  let savedAccount = { ...account, connected: false }
+  vi.mocked(api.providerOAuthChatGPTAccounts).mockImplementation(async () => [savedAccount])
+  vi.mocked(api.providerOAuthStart).mockResolvedValue({ loginId: 'login', interval: 0, verificationUrl: '', userCode: '', expiresAt: 1900000000 })
+  vi.mocked(api.providerOAuthPoll).mockImplementationOnce(async () => {
+    savedAccount = account
+    return { status: 'authorized', interval: 0, auth: { provider: 'chatgpt', credentialId: 'saved', requiresReauthorization: true } }
+  }).mockImplementation(async () => {
+    savedAccount = { ...account, planEnabled: true }
+    return { status: 'authorized', interval: 0, auth: { provider: 'chatgpt', credentialId: 'saved' } }
+  })
+  vi.mocked(api.fetchModelCatalog).mockResolvedValue({ models: ['new-id'], capabilities: {}, displayNames: { 'new-id': 'New Model' } })
+  vi.mocked(api.providerOAuthDisconnect).mockImplementation(async () => {
+    savedAccount = { ...account, connected: false }
+    return 'Remote revocation could not be confirmed.'
+  })
+  function SettingsTab() {
+    const [settings, setSettings] = useState(original.settings)
+    const provider = settings.providers[0]
+    latest = settings
+    const patch: Props['onUpdateProvider'] = (id, updates) => setSettings(prev => ({
+      ...prev, providers: prev.providers.map(item => item.id === id ? { ...item, ...updates } : item),
+    }))
+    const catalog = useProviderCatalogController({ fetch: api.fetchModelCatalog, getProvider: () => provider, apply: patch })
+    return <ProvidersTab {...original} settings={settings} selectedProvider={provider} onUpdateProvider={patch} onFetchModels={catalog.fetchModels} />
+  }
+  render(<SettingsTab />)
+  const card = () => within(screen.getByRole('button', { name: 'Work account' }))
+  expect(await card().findByText('未登录')).toBeInTheDocument()
+  await openDetail('Work account')
+  expect(await screen.findByText(/账号已断开/)).toBeInTheDocument()
+  await userEvent.click(screen.getByRole('button', { name: '使用 ChatGPT 登录' }))
+  await screen.findByRole('button', { name: '授权 ChatGPT 套餐' })
+  expect(screen.getByRole('button', { name: '管理模型' })).toBeDisabled()
+  expect(providerAuthenticationReady(latest.providers[0])).toBe(false)
+  expect(api.fetchModelCatalog).not.toHaveBeenCalled()
+  await userEvent.click(screen.getByRole('button', { name: '全部供应商' }))
+  expect(await card().findByText('待授权套餐')).toBeInTheDocument()
+  expect(card().getByText('work@example.test')).toBeInTheDocument()
+  await openDetail('Work account')
+  await userEvent.click(await screen.findByRole('button', { name: '授权 ChatGPT 套餐' }))
+  expect(api.providerOAuthStart).toHaveBeenLastCalledWith('chatgpt', true, 'saved')
+  expect(await screen.findByText(/当前账号无法使用 gpt-4o/)).toBeInTheDocument()
+  expect(latest.providers[0]).toMatchObject({ id: saved.id, name: saved.name, availableModels: ['new-id'], enabledModels: ['gpt-4o'] })
+  expect(latest.screenshotTranslation.model).toBe('gpt-4o')
+  expect(screen.getByRole('button', { name: '管理模型' })).toBeEnabled()
+  await userEvent.click(screen.getByRole('button', { name: '全部供应商' }))
+  expect(await card().findByText('已登录')).toBeInTheDocument()
+  expect(card().getByText('work@example.test')).toBeInTheDocument()
+  await openDetail('Work account')
+  await screen.findByRole('button', { name: '断开授权' })
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: '断开授权' })) })
+  expect(api.providerOAuthDisconnect).toHaveBeenCalledWith('saved', true)
+  expect(screen.getByText('Remote revocation could not be confirmed.')).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: '管理模型' })).toBeDisabled()
+  await userEvent.click(screen.getByRole('button', { name: '全部供应商' }))
+  expect(await card().findByText('未登录')).toBeInTheDocument()
+  expect(card().queryByText(/work@example.test/)).not.toBeInTheDocument()
 })

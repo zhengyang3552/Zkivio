@@ -3,38 +3,38 @@ import { useT } from '../components/i18n'
 import { createPortal } from 'react-dom'
 import { Code2, ExternalLink, Eye, Loader2 } from 'lucide-react'
 import type { BlockProps, Components, UrlTransform } from 'streamdown'
-import { Block, defaultRemarkPlugins, parseMarkdownIntoBlocks, Streamdown } from 'streamdown'
+import { Block, defaultRehypePlugins, defaultRemarkPlugins, normalizeHtmlIndentation, parseMarkdownIntoBlocks, Streamdown } from 'streamdown'
 import remend, { type RemendOptions } from 'remend'
-import type { PluggableList } from 'unified'
+import type { PluggableList, Plugin } from 'unified'
+import type { Root } from 'hast'
 import { cjk } from '@streamdown/cjk'
 import remarkCjkFriendlyGfmStrikethrough from 'remark-cjk-friendly-gfm-strikethrough'
 import { code } from '@streamdown/code'
-import { createMathPlugin } from '@streamdown/math'
-import 'katex/dist/katex.min.css'
-import { mermaid } from '@streamdown/mermaid'
 import remarkBreaks from 'remark-breaks'
-import { normalizeMarkdownForRender, preserveLocalMarkdownLinks, remarkLiteralUnderscore } from './markdownUtils'
+import { markdownMathPlugin, MARKDOWN_MATH_TAG, preloadMarkdownMathWhenIdle } from './markdownMathPlugin'
+import { MarkdownMath } from './MarkdownMath'
+import { remarkLiteralUnderscore } from './markdownUtils'
 import { MarkdownErrorBoundary } from './MarkdownErrorBoundary'
 import type { ChatToolArtifact } from './types'
 import { artifactDataUrl, isImageArtifact } from './artifacts'
-import { artifactReferenceId, inlineArtifactReferenceLinks } from './artifactReferences'
+import { artifactReferenceId } from './artifactReferences'
 import { artifactId } from './artifactPresentation'
 import { ArtifactFileChip } from './GeneratedFileArtifacts'
 import { FileKindIcon } from './fileChip'
 import { SiteIcon } from './linkSiteIcon'
 import { loadArtifactDataUrl } from './attachmentPreview'
 import { openChatImageViewer } from './imageViewer'
-import { citationMapsEqual, remarkCitations, type CitationView } from './citations'
+import { citationKey, citationMapsEqual, remarkCitations, type CitationKey, type CitationView } from './citations'
 import { citationPopoverPosition, type CitationPopoverPosition } from './citationPopover'
 import { isWebCitation } from './webSearchCitations'
 import { ChatInlineImage } from './ChatInlineImage'
 import { MarkdownStreamingContext } from './markdownStreaming'
 import { LiveRevealContext, useRevealedText } from './streamReveal'
-import { getSettledMarkdownCacheEntry, getSettledMarkdownOutline, type SettledMarkdownCacheEntry } from './settledMarkdownCache'
+import { readSettledBlock, rememberSettledBlock } from './settledMarkdownBlocks'
+import { buildMarkdownEntry, getSettledMarkdownCacheEntry, getSettledMarkdownOutline, type SettledMarkdownCacheEntry } from './settledMarkdownCache'
 import {
-  markdownHeadingAnchorId,
+  outlineItemsForSource,
   type MarkdownHeadingOutlineItem,
-  parseMarkdownHeadingOutline,
 } from './markdownHeadingOutline'
 import { ChatHeavyIsland } from './ChatHeavyIsland'
 import { HtmlFrame } from './HtmlFrame'
@@ -43,9 +43,10 @@ import { useConversationTransition } from './conversationTransitionStore'
 import { api } from '../api/tauri'
 import { copyToClipboard } from '../utils/clipboard'
 import { IconButton } from '../components/Button'
+import { kbOpenSource } from './knowledgeBase'
 import { notifyError } from '../components/appNoticeStore'
 import { CliCommandReport } from './CliCommandReport'
-import { normalizeLegacyCliReport, parseCliReport } from './cliCommandReportData'
+import { parseCliReport } from './cliCommandReportData'
 import { isSvgSource, readSvgPreview } from './svgPreview'
 
 interface ChatMarkdownProps {
@@ -56,7 +57,7 @@ interface ChatMarkdownProps {
   onImageClick?: (src: string, alt: string, name?: string) => void
   variant?: 'default' | 'reasoning' | 'lens' | 'lens-muted'
   /** 引用：把答案里的 `[n]` 渲染成可点来源片段（n → KB 命中片段或联网来源）。 */
-  citations?: Map<number, CitationView>
+  citations?: Map<CitationKey, CitationView>
   /** 已完成助手回答才传入；ChatMarkdown 负责把同一份规范化 Markdown 的标题注册给消息目录。 */
   outlineSource?: ChatMarkdownOutlineSource
 }
@@ -72,7 +73,7 @@ export type MarkdownOutlineSourceUpdate = {
 export type ChatMarkdownOutlineSource = {
   ownerMessageId: string
   sourceId: string
-  onChange: (update: MarkdownOutlineSourceUpdate) => void
+  onChange?: (update: MarkdownOutlineSourceUpdate) => void
 }
 
 
@@ -362,24 +363,6 @@ export function highlightCode(code: string, language: string) {
 
 function normalizeCodeBlockText(code: string): string {
   return code.replace(/\n$/, '')
-}
-
-function errorDetailsFence(detail: string): string {
-  const longestRun = Math.max(0, ...Array.from(detail.matchAll(/`+/g), (match) => match[0].length))
-  return '`'.repeat(Math.max(3, longestRun + 1))
-}
-
-// Older external-agent failures were persisted with literal HTML. ReactMarkdown intentionally
-// does not enable raw HTML, so migrate only Kivio's exact legacy disclosure shape into the safe
-// fenced block below. Arbitrary model-authored HTML remains inert text.
-function normalizeLegacyErrorDetails(content: string): string {
-  return content.replace(
-    /<details>\s*<summary>错误详情<\/summary>\s*(`{3,})\s*\n([\s\S]*?)\n\1\s*<\/details>/g,
-    (_match, _oldFence: string, detail: string) => {
-      const fence = errorDetailsFence(detail)
-      return `${fence}kivio-error-details\n${detail}\n${fence}`
-    },
-  )
 }
 
 function ErrorDetails({ detail }: { detail: string }) {
@@ -957,9 +940,33 @@ function MarkdownPre({ children }: { children?: ReactNode }) {
   return <DeferredCodeBlock code={codeChildrenToString(children)} language="" />
 }
 
+// Streamdown owns parsing, sanitization and URL transforms. This final component
+// receives its actual rendered children and adds no DOM around the block.
+function RenderedMarkdownBlock({ source, children }: { source?: string; children?: ReactNode }) {
+  const streaming = useContext(MarkdownStreamingContext)
+  useEffect(() => {
+    if (!streaming && source) rememberSettledBlock(source, children)
+  }, [children, source, streaming])
+  return <>{children}</>
+}
+
+const renderedBlockTag = 'kivio-rendered-markdown'
+const captureMarkdownBlock: Plugin<[], Root> = () => (tree, file) => {
+  tree.children = [{
+    type: 'element', tagName: renderedBlockTag,
+    properties: { source: String(file.value) },
+    children: tree.children.filter(node => node.type !== 'doctype'),
+  }]
+}
+const streamdownRehypePlugins: PluggableList = [...Object.values(defaultRehypePlugins), captureMarkdownBlock]
+
 // streamdown Components 的 pre 签名在版本间不完全一致；功能组件只消费 children。
 const markdownComponents = {
+  [renderedBlockTag]: RenderedMarkdownBlock,
   pre: MarkdownPre,
+  [MARKDOWN_MATH_TAG]: ({ children, 'data-math': kind }: { children?: ReactNode; 'data-math'?: string }) => (
+    <MarkdownMath tex={codeChildrenToString(children)} display={kind === 'display'} />
+  ),
 
   // 表格：**每个单元格一个独立圆角块**，横竖都靠 border-spacing 的空隙分隔。
   // **没有任何边框线**，别加 border，也别给容器加外框。
@@ -1068,6 +1075,10 @@ function CitationChip({ n, hit }: { n: number; hit?: CitationView }) {
   const triggerRef = useRef<HTMLSpanElement>(null)
   const popoverRef = useRef<HTMLSpanElement>(null)
   const web = isWebCitation(hit) ? hit : null
+  const { kbId, docId } = hit && !isWebCitation(hit) ? hit : {}
+  const openSource = kbId && docId
+    ? () => void kbOpenSource(kbId, docId).catch((error) => notifyError(String(error)))
+    : undefined
 
   useLayoutEffect(() => {
     if (!open) {
@@ -1168,7 +1179,12 @@ function CitationChip({ n, hit }: { n: number; hit?: CitationView }) {
               <span className="mb-1 flex items-center gap-1 font-medium text-neutral-700">
                 <span className="shrink-0 rounded bg-[var(--accent)]/15 px-1 text-accent">[{n}]</span>
                 <span className="truncate">
-                  {hit.docName}
+                  {openSource ? (
+                    <button type="button" onClick={openSource} className="hover:underline" title={hit.docName}>
+                      {hit.docName}
+                    </button>
+                  ) : hit.docName}
+                  {hit.page ? ` · p. ${hit.page}` : ''}
                   {hit.headingPath ? ` · ${hit.headingPath}` : ''}
                 </span>
               </span>
@@ -1310,7 +1326,7 @@ function MarkdownArtifactImage({
 const MarkdownReferencesContext = createContext<{
   artifacts: ReadonlyMap<string, ChatToolArtifact>
   artifactLookup: ReadonlyMap<string, ChatToolArtifact>
-  citations?: ReadonlyMap<number, CitationView>
+  citations?: ReadonlyMap<CitationKey, CitationView>
   conversationId?: string | null
   onImageClick?: ChatMarkdownProps['onImageClick']
 }>({ artifacts: new Map(), artifactLookup: new Map() })
@@ -1336,11 +1352,10 @@ const referencedMarkdownComponents: Components = {
     const context = useContext(MarkdownReferencesContext)
     const url = decodeKivioInternalUrl(typeof href === 'string' ? href : '')
     if (url.startsWith('artifact:')) return <MarkdownArtifactReference url={url} label={codeChildrenToString(children)} image={false} />
-    const cite = /^#kb-cite-(\d{1,3})$/.exec(url)
+    const cite = /^#kb-cite-(\d{1,3}|kb:[a-f0-9]{32}-[1-9]\d?)$/.exec(url)
     if (cite) {
-      const n = Number(cite[1])
-      const hit = context.citations?.get(n)
-      return hit ? <CitationChip n={n} hit={hit} /> : <>{children}</>
+      const hit = context.citations?.get(citationKey(cite[1]))
+      return hit ? <CitationChip n={hit.n} hit={hit} /> : <>{children}</>
     }
     return <LinkAnchor href={url} conversationId={context.conversationId}>{children}</LinkAnchor>
   },
@@ -1367,8 +1382,10 @@ const streamdownPlugins = {
     )),
   },
   code,
-  math: createMathPlugin({ singleDollarTextMath: true }),
-  mermaid,
+  // 公式按需排版：解析仍由 remark-math 完成，KaTeX 由 MarkdownMath 首次遇到公式或空闲时加载。
+  math: markdownMathPlugin,
+  // 不注册 streamdown 的 mermaid 插件：代码块由 MarkdownPre 接管，MermaidBlock 按需 import('mermaid')。
+  // 该插件会静态导入 mermaid 核心（约 600 KB），使按需加载失效。
 }
 const streamdownRemarkPlugins: PluggableList = [
   // GFM 和 CJK 都注册删除线解析；两处都只允许 ~~，避免数值范围被划掉。
@@ -1409,10 +1426,44 @@ function parseStreamingBlocks(markdown: string): string[] {
   return next
 }
 
+// A CSV-style result may contain thousands of cells. Streamdown already split
+// this block from the surrounding Markdown. Only bypass inline parsing when
+// every cell is plain text and every row has exactly the declared columns.
+function renderPlainDataTable({ content, components }: BlockProps) {
+  if (content.length < 4096 || !content.startsWith('|') || !components) return null
+  const lines = content.trimEnd().split('\n')
+  if (lines.length < 3 || !lines.every(line => line.startsWith('|') && line.endsWith('|'))) return null
+  const cells = (line: string) => line.slice(1, -1).split('|').map(cell => cell.replace(/^[ \t]+|[ \t]+$/g, ''))
+  const delimiters = cells(lines[1])
+  if (!delimiters.every(cell => /^:?-+:?$/.test(cell))) return null
+  const rows = [lines[0], ...lines.slice(2)].map(cells)
+  if (!rows.every(row => row.length === delimiters.length && row.every(cell => /^[\p{L}\p{N} -]*$/u.test(cell)))) return null
+  const styles = delimiters.map(cell => {
+    const left = cell.startsWith(':')
+    if (cell.endsWith(':')) return { textAlign: left ? 'center' as const : 'right' as const }
+    return left ? { textAlign: 'left' as const } : undefined
+  })
+  const { table: Table = 'table', thead: Head = 'thead', tbody: Body = 'tbody',
+    tr: Row = 'tr', th: Header = 'th', td: Cell = 'td' } = components
+  return <Table key={content}>
+    <Head><Row>{rows[0].map((value, i) => <Header key={i} style={styles[i]}>{value}</Header>)}</Row></Head>
+    <Body>{rows.slice(1).map((row, i) => <Row key={i}>
+      {row.map((value, col) => <Cell key={col} style={styles[col]}>{value}</Cell>)}
+    </Row>)}</Body>
+  </Table>
+}
+
 // Streamdown 2.5 can leave a block stale after a non-prefix replacement. Scope
 // that recovery to the affected block: resetting the entire document also
 // destroys unchanged code, math, image and preview state on every correction.
 const ChatMarkdownBlock = memo(function ChatMarkdownBlock(props: BlockProps) {
+  const streaming = useContext(MarkdownStreamingContext)
+  // Only reuse a cached element at mount. A live reply keeps its mounted
+  // images, previews and selection when its final text is committed.
+  const [warm] = useState(() => streaming || props.isIncomplete ? null : {
+    content: props.content,
+    children: readSettledBlock(props.shouldNormalizeHtmlIndentation ? normalizeHtmlIndentation(props.content) : props.content),
+  })
   const previousContentRef = useRef(props.content)
   const revisionRef = useRef(0)
   const previous = previousContentRef.current
@@ -1421,6 +1472,10 @@ const ChatMarkdownBlock = memo(function ChatMarkdownBlock(props: BlockProps) {
     revisionRef.current += 1
   }
   previousContentRef.current = props.content
+  if (!props.content.trim()) return null
+  if (warm?.children != null && warm.content === props.content && !streaming && !props.isIncomplete) return <>{warm.children}</>
+  const table = !streaming && !props.isIncomplete && renderPlainDataTable(props)
+  if (table) return <RenderedMarkdownBlock source={props.content}>{table}</RenderedMarkdownBlock>
   return <Block key={revisionRef.current} {...props} />
 })
 
@@ -1443,28 +1498,19 @@ const MarkdownDocument = memo(function MarkdownDocument({
   const outlineOwnerMessageId = outlineSource?.ownerMessageId
   const onOutlineSourceChange = outlineSource?.onChange
   const entry = useMemo<SettledMarkdownCacheEntry>(() => {
-    const build = () => {
-      const normalizedContent = preserveLocalMarkdownLinks(
-        normalizeMarkdownForRender(inlineArtifactReferenceLinks(normalizeLegacyCliReport(normalizeLegacyErrorDetails(content)))),
-      )
-      return { normalized: normalizedContent }
-    }
+    const build = () => buildMarkdownEntry(content)
     if (streaming) return build()
     if (outlineSourceId) {
-      return getSettledMarkdownOutline(content, build, parseMarkdownHeadingOutline)
+      return getSettledMarkdownOutline(content)
     }
     return getSettledMarkdownCacheEntry(content, build)
   }, [content, outlineSourceId, streaming])
   const outlineItems = useMemo<MarkdownHeadingOutlineItem[]>(() => {
     if (!outlineSourceId || streaming || !entry.outline) return []
-    return entry.outline.map((heading) => ({
-      ...heading,
-      sourceId: outlineSourceId,
-      anchorId: markdownHeadingAnchorId(outlineSourceId, heading.ordinal),
-    }))
+    return outlineItemsForSource(outlineSourceId, entry.outline)
   }, [entry.outline, outlineSourceId, streaming])
   useLayoutEffect(() => {
-    if (!outlineSourceId || !outlineOwnerMessageId || !onOutlineSourceChange || streaming) return
+    if (!outlineSourceId || !outlineOwnerMessageId || !outlineItems.length || streaming) return
     const root = documentRoot
     if (!root) return
     let frame: number | null = null
@@ -1483,7 +1529,7 @@ const MarkdownDocument = memo(function MarkdownDocument({
       })
       if (!published) {
         published = true
-        onOutlineSourceChange({ ownerMessageId: outlineOwnerMessageId, sourceId: outlineSourceId, items: outlineItems })
+        onOutlineSourceChange?.({ ownerMessageId: outlineOwnerMessageId, sourceId: outlineSourceId, items: outlineItems })
       }
     }
     const observer = typeof MutationObserver === 'undefined'
@@ -1497,7 +1543,7 @@ const MarkdownDocument = memo(function MarkdownDocument({
     return () => {
       if (frame != null) cancelAnimationFrame(frame)
       observer?.disconnect()
-      onOutlineSourceChange({ ownerMessageId: outlineOwnerMessageId, sourceId: outlineSourceId, items: null })
+      onOutlineSourceChange?.({ ownerMessageId: outlineOwnerMessageId, sourceId: outlineSourceId, items: null })
     }
   }, [
     documentRoot,
@@ -1523,6 +1569,7 @@ const MarkdownDocument = memo(function MarkdownDocument({
       normalizeHtmlIndentation
       plugins={streamdownPlugins}
       remarkPlugins={remarkPlugins}
+      rehypePlugins={streamdownRehypePlugins}
       components={components}
       shikiTheme={['github-light', 'github-dark']}
       controls={{
@@ -1554,6 +1601,7 @@ function ChatMarkdownComponent({
   // 出字中按节奏显示新增文字；完成或停止时立即显示全文。
   const visibleContent = useRevealedText(content, useContext(LiveRevealContext))
   const [documentRoot, setDocumentRoot] = useState<HTMLDivElement | null>(null)
+  useEffect(preloadMarkdownMathWhenIdle, [])
   const artifactContext = useMemo(() => ({
     artifacts: new Map(artifacts.filter(a => artifactId(a)).map(a => [artifactId(a), a])),
     artifactLookup: buildArtifactLookup(artifacts),
