@@ -137,6 +137,7 @@ sqlite-vec = "0.1"
 croner = "4"
 # 子代理的 JSON Schema 校验（跨平台，agent SDK 也会用到）。
 jsonschema = { version = "0.60.2", default-features = false }
+jsonwebtoken = { version = "10", default-features = false, features = ["aws_lc_rs"] }
 
 # Android 专用依赖。
 #
@@ -164,7 +165,6 @@ arboard = "3"
 enigo = "0.1.3"
 oar-ocr = { version = "0.8", default-features = false, features = ["simd"] }
 ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "ndarray", "load-dynamic", "api-23"] }
-jsonwebtoken = { version = "10", default-features = false, features = ["aws_lc_rs"] }
 
 # macOS 平台特有依赖（系统 API 调用）
 [target.'cfg(target_os = "macos")'.dependencies]
