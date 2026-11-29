@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
+use flate2::read::GzDecoder;
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_RANGE, RANGE, USER_AGENT};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -39,6 +41,8 @@ const DOWNLOAD_USER_AGENT: &str =
 pub const ONNX_RUNTIME_FILE_NAME: &str = "libonnxruntime.dylib";
 #[cfg(target_os = "windows")]
 pub const ONNX_RUNTIME_FILE_NAME: &str = "onnxruntime.dll";
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub const ONNX_RUNTIME_FILE_NAME: &str = "libonnxruntime.so";
 #[cfg(target_os = "windows")]
 const PROVIDERS_SHARED_NAME: &str = "onnxruntime_providers_shared.dll";
 
@@ -241,6 +245,30 @@ const RUNTIME: ModelFile = ModelFile {
     },
 };
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const LINUX_RUNTIME_PACKAGE: NativePackage = NativePackage {
+    cache_key: "onnxruntime-linux-x64-1.24.4.tgz",
+    url: "https://github.com/microsoft/onnxruntime/releases/download/v1.24.4/onnxruntime-linux-x64-1.24.4.tgz",
+    size: 8_155_822,
+    sha256: "3a211fbea252c1e66290658f1b735b772056149f28321e71c308942cdb54b747",
+};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const RUNTIME_SOURCE: ModelSource = ModelSource::Archive {
+    package: LINUX_RUNTIME_PACKAGE,
+    // 归档里 lib/libonnxruntime.so 是符号链接(.so -> .so.1 -> .so.1.24.4),
+    // 按后缀抽条目只会拿到空链接体,所以直接抽真实文件,
+    // 安装时由 relative_path 落为 libonnxruntime.so。
+    entry: "lib/libonnxruntime.so.1.24.4",
+};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const RUNTIME: ModelFile = ModelFile {
+    component_id: "onnx-runtime",
+    relative_path: ONNX_RUNTIME_FILE_NAME,
+    installed_size: 22_159_232,
+    installed_sha256: "d132535d051344ff5c64c9c200004150559049a81ed330eb4422c1962fb6b7e4",
+    source: RUNTIME_SOURCE,
+};
+
 #[cfg(target_os = "windows")]
 const RUNTIME: ModelFile = ModelFile {
     component_id: "onnx-runtime",
@@ -265,11 +293,17 @@ const PROVIDERS_SHARED: ModelFile = ModelFile {
 };
 
 fn runtime_files() -> Vec<ModelFile> {
+    // Android：ONNX Runtime 与离线 OCR 整块不参与编译（lib.rs 模块声明），
+    // 这里没有需要校验/下载的运行时文件。
+    #[cfg(target_os = "android")]
+    {
+        Vec::new()
+    }
     #[cfg(target_os = "windows")]
     {
         vec![RUNTIME, PROVIDERS_SHARED]
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "android")))]
     {
         vec![RUNTIME]
     }
@@ -1170,7 +1204,37 @@ fn retry_delay(attempt: u8) -> Duration {
     }
 }
 
-fn extract_archive_entry(archive_path: &Path, entry: &str, output: &Path) -> Result<(), String> {
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
+fn extract_archive_entry(
+    archive_path: &Path,
+    entry_suffix: &str,
+    output: &Path,
+) -> Result<(), String> {
+    let archive_file = std::fs::File::open(archive_path).map_err(|e| e.to_string())?;
+    let reader = GzDecoder::new(archive_file);
+    let mut archive = tar::Archive::new(reader);
+    for entry in archive.entries().map_err(|e| e.to_string())? {
+        let mut entry = entry.map_err(|e| e.to_string())?;
+        if entry
+            .path()
+            .map_err(|e| e.to_string())?
+            .to_string_lossy()
+            .ends_with(entry_suffix)
+        {
+            let mut file = std::fs::File::create(output).map_err(|e| e.to_string())?;
+            std::io::copy(&mut entry, &mut file).map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+    }
+    Err(format!("{entry_suffix} not found in archive"))
+}
+
+#[cfg(target_os = "windows")]
+fn extract_archive_entry(
+    archive_path: &Path,
+    entry_suffix: &str,
+    output: &Path,
+) -> Result<(), String> {
     let archive_file = std::fs::File::open(archive_path).map_err(|e| e.to_string())?;
     let mut archive = zip::ZipArchive::new(archive_file).map_err(|e| e.to_string())?;
     let mut entry = archive
@@ -1183,6 +1247,9 @@ fn extract_archive_entry(archive_path: &Path, entry: &str, output: &Path) -> Res
 
 static ORT_INIT: OnceCell<()> = OnceCell::const_new();
 
+/// Android 不参与编译：ONNX Runtime 走 `ort` crate（见 Cargo.toml 的
+/// `cfg(not(target_os = "android"))` 依赖分区），移动端 OCR 用云端视觉模型。
+#[cfg(not(target_os = "android"))]
 pub async fn ensure_ort_init(manager: &OfflineModelManager) -> Result<(), String> {
     let dir = manager.model_dir()?;
     if runtime_files().iter().any(|file| {
@@ -1203,6 +1270,7 @@ pub async fn ensure_ort_init(manager: &OfflineModelManager) -> Result<(), String
 ///
 /// The GUI uses [`ensure_ort_init`] for its process-wide singleton. The one-shot RapidOCR worker
 /// calls this directly because it owns a fresh process and exits immediately after one inference.
+#[cfg(not(target_os = "android"))]
 pub fn init_ort_from_model_dir(dir: &Path) -> Result<(), String> {
     prepare_onnxruntime_dll_dir(dir)?;
     ort::init_from(dir.join(ONNX_RUNTIME_FILE_NAME))
