@@ -1480,12 +1480,6 @@ export type PluginInstallBrief = {
 
 export type UsageRange = 'today' | '1d' | '7d' | '30d' | '90d' | '365d' | 'all'
 
-export type ConversationCost = {
-  costUsd: number | null
-  unpricedRequests: number
-  skippedRecords: number
-}
-
 export type UsageStatsQuery = {
   range?: UsageRange
   source?: string
@@ -1978,8 +1972,6 @@ export const api = {
     normalizeSettingsSnapshot(await invoke<SettingsSnapshot>('import_settings', { path, expectedVersion, trusted })),
   usageGetStats: (query?: UsageStatsQuery) =>
     invoke<UsageStatsResponse>('usage_get_stats', { query }),
-  usageGetConversationCost: (conversationId: string) =>
-    invoke<ConversationCost>('usage_get_conversation_cost', { conversationId }),
   usageClear: () => invoke<void>('usage_clear'),
   usageSyncCli: (forcePrices = false) => invoke<UsageScanReport>('usage_sync_cli', { forcePrices }),
   getRequestDebugRecords: () =>
@@ -2031,6 +2023,8 @@ export const api = {
    */
   openLocalFile: (href: string, conversationId?: string | null) =>
     invoke<void>('open_local_file', { href, conversationId: conversationId ?? null }),
+  revealLocalFile: (path: string, conversationId?: string | null) =>
+    invoke<void>('reveal_local_file', { path, conversationId: conversationId ?? null }),
   openHtmlPreview: (html: string) => invoke<void>('open_html_preview', { html }),
   /** 用系统默认程序打开工具生成的文件。 */
   openGeneratedArtifact: (path: string) => invoke<void>('chat_open_generated_artifact', { path }),

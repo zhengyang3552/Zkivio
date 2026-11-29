@@ -392,7 +392,6 @@ pub fn run() {
                 rapidocr::RapidOcrClient::new(offline_models),
             ));
             app.manage(chat::repository::ConversationRepository::default());
-            tauri::async_runtime::spawn(chat::history_projection::backfill(app.handle().clone()));
             usage::start_price_refresh(app.handle().clone());
             app.manage(scheduled_tasks::ScheduledTasks::load(
                 app.path()
@@ -590,6 +589,7 @@ pub fn run() {
             commands::commit_translation,
             commands::open_external,
             commands::open_local_file,
+            commands::reveal_local_file,
             commands::open_data_url_file,
             commands::open_html_preview,
             html_preview::open_html_render,
@@ -634,7 +634,6 @@ pub fn run() {
             commands::replace_translation_pack_status,
             commands::replace_translation_pack_install,
             usage::usage_get_stats,
-            usage::usage_get_conversation_cost,
             usage::usage_clear,
             usage::usage_sync_cli,
             chat::commands::interaction::get_request_debug_records,
