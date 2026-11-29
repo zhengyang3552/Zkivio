@@ -1370,7 +1370,12 @@ mod tests {
     #[test]
     fn pack_size_deduplicates_shared_archives() {
         let files = rapidocr_pack(OcrModelTier::High);
-        let expected = RUNTIME_PACKAGE.size
+        // Linux 用发行包(tgz)、macOS/Windows 用 NuGet 包；两者都通过 NativePackage 描述。
+        #[cfg(target_os = "linux")]
+        let runtime_package_size = LINUX_RUNTIME_PACKAGE.size;
+        #[cfg(not(target_os = "linux"))]
+        let runtime_package_size = RUNTIME_PACKAGE.size;
+        let expected = runtime_package_size
             + HIGH_DET.source.size()
             + HIGH_REC.source.size()
             + HIGH_KEYS.source.size();
