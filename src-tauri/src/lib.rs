@@ -1086,7 +1086,6 @@ pub fn run() {
             updates::download_update_asset,
             updates::install_update_and_quit,
             usage::usage_get_stats,
-            usage::usage_get_conversation_cost,
             usage::usage_clear,
             chat::commands::interaction::get_request_debug_records,
             chat::commands::interaction::clear_request_debug_records,

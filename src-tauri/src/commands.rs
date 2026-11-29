@@ -840,7 +840,7 @@ pub(crate) async fn resolve_local_file_link(
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
             && !std::path::Path::new(trimmed).is_absolute()
     };
-    let base = if needs_base {
+    let base: Option<PathBuf> = if needs_base {
         let id = conversation_id
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
@@ -882,7 +882,16 @@ pub(crate) async fn reveal_local_file(
     conversation_id: Option<String>,
 ) -> Result<(), String> {
     let path = resolve_local_file_link(app, &path, conversation_id).await?;
-    crate::dock::fs::reveal_file_in_manager(&path)
+    // Android 没有系统文件管理器集成（Dock 模块只在桌面编译）。
+    #[cfg(not(target_os = "android"))]
+    {
+        crate::dock::fs::reveal_file_in_manager(&path)
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = path;
+        Err("手机端不支持在文件管理器中定位文件。".to_string())
+    }
 }
 
 /// data URL → 临时文件名（只保留 basename，挡住 `../` 与目录分隔符）。
