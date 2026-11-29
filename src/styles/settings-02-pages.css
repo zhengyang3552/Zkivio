@@ -904,6 +904,7 @@ input[type="search"]::-webkit-search-decoration {
   padding-left: 28px;
   padding-right: 26px;
 }
+.kv-search .kv-input::placeholder { color: var(--color-neutral-600); }
 .kv-search-clear {
   position: absolute;
   right: 4px;
@@ -916,7 +917,7 @@ input[type="search"]::-webkit-search-decoration {
   padding: 0;
   border: none;
   background: transparent;
-  color: var(--text-faint);
+  color: var(--text-muted);
   cursor: default;
   transition: background-color var(--kv-dur-fast) var(--kv-ease-out), color var(--kv-dur-fast) var(--kv-ease-out);
 }
@@ -1603,6 +1604,7 @@ html[data-focus-source="keyboard"] .kv-provider-card:focus-visible {
 .kv-provider-card-grip:hover { color: var(--text); }
 .kv-provider-card-grip:active { cursor: grabbing; }
 .kv-provider-card-icon {
+  position: relative;
   flex-shrink: 0;
   display: flex;
   align-items: center;
@@ -1613,12 +1615,41 @@ html[data-focus-source="keyboard"] .kv-provider-card:focus-visible {
   border-radius: 9px;
   background: var(--bg);
 }
+.kv-provider-card:has(.kv-provider-account-tag.ok) > .kv-provider-card-icon::after {
+  content: '';
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 10px;
+  height: 10px;
+  border: 2px solid var(--bg);
+  border-radius: 50%;
+  background: var(--success);
+  pointer-events: none;
+}
 .kv-provider-card-text {
   flex: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+.kv-provider-card-heading {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  block-size: 18px;
+}
+.kv-provider-account-tag {
+  flex: 0 0 auto;
+  gap: 4px;
+  max-inline-size: 75%;
+  min-inline-size: 0;
+}
+.kv-provider-account-tag svg { flex-shrink: 0; }
+.kv-provider-account-tag > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .kv-provider-card-name {
   font-size: 13px;
@@ -1631,14 +1662,15 @@ html[data-focus-source="keyboard"] .kv-provider-card:focus-visible {
 }
 .kv-provider-card-url {
   font-size: 12px;
-  line-height: 1.35;
+  line-height: 16px;
   color: var(--text-muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .kv-provider-card.is-off .kv-provider-card-icon,
-.kv-provider-card.is-off .kv-provider-card-text { opacity: 0.55; }
+.kv-provider-card.is-off .kv-provider-card-name,
+.kv-provider-card.is-off .kv-provider-card-url { opacity: 0.55; }
 .kv-provider-card-tags,
 .kv-provider-card-actions {
   flex-shrink: 0;
@@ -2381,7 +2413,15 @@ html[data-focus-source="keyboard"] .kv-provider-card:focus-visible {
   align-items: center;
   gap: 4px;
 }
+.kv-cli-nav-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
 .kv-cli-nav-updates {
+  flex: 1;
+  min-width: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2527,13 +2567,15 @@ html[data-focus-source="keyboard"] .kv-cli-nav-select:focus-visible {
 }
 .kv-cli-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 12px;
   margin-bottom: 14px;
 }
 .kv-cli-head .kv-cli-iconbox { border-radius: 10px; }
 .kv-cli-head-main {
-  flex: 1;
+  flex: 1 1 max-content;
+  flex-wrap: wrap;
   min-width: 0;
   display: flex;
   align-items: baseline;
@@ -2695,12 +2737,13 @@ a.kv-btn { text-decoration: none; }
 .kv-cli-section { margin-top: 22px; }
 .kv-cli-section-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   min-height: 28px;
 }
 .kv-cli-section-title {
-  flex: 1;
+  flex: 1 1 max-content;
   min-width: 0;
   margin: 0;
   font-size: 13px;
@@ -2708,7 +2751,8 @@ a.kv-btn { text-decoration: none; }
   color: var(--text);
 }
 .kv-cli-section-actions {
-  flex-shrink: 0;
+  max-width: 100%;
+  flex-wrap: wrap;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -2743,6 +2787,56 @@ a.kv-btn { text-decoration: none; }
   font-size: 12px;
   line-height: 1.5;
   color: var(--text-muted);
+}
+
+/* ---- 网络搜索页 ----
+   沿用上面的「左列表 + 右详情」。服务商列表比 CLI 长得多，左栏随页面滚动、不吸顶，
+   每行收成单行：图标、名称，右侧是承担的角色和配置状态点。 */
+.kv-websearch-nav {
+  position: static;
+  width: 232px;
+}
+.kv-websearch-defaults {
+  container: websearch-defaults / inline-size;
+}
+.kv-websearch-defaults .kv-row-control {
+  width: 240px;
+}
+@container websearch-defaults (max-width: 420px) {
+  .kv-websearch-defaults .kv-row {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: center;
+  }
+  .kv-websearch-defaults .kv-row-text { grid-column: 2; }
+  .kv-websearch-defaults .kv-row-control {
+    grid-column: 1 / -1;
+    width: 100%;
+  }
+}
+@container settings-shell (max-width: 720px) {
+  .kv-websearch-nav { width: 100%; }
+}
+.kv-websearch-nav .kv-cli-nav-select {
+  gap: 9px;
+  padding: 5px 0 5px 6px;
+}
+.kv-websearch-nav-group {
+  padding: 6px 8px 0;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-faint);
+}
+.kv-websearch-dot {
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+.kv-websearch-dot.ok {
+  background: var(--success);
+  box-shadow: none;
 }
 
 /* ---- 供应商 ---- */
@@ -3451,6 +3545,15 @@ html[data-focus-source="keyboard"] .kv-cli-entry:focus-visible {
 .kv-tag.accent {
   background: var(--accent-soft);
   color: var(--accent);
+}
+.kv-provider-account-tag.ok {
+  color: color-mix(in srgb, var(--success) 75%, var(--text));
+}
+.kv-provider-account-tag.warn {
+  color: color-mix(in srgb, var(--warn) 75%, var(--text));
+}
+.kv-provider-account-tag.accent {
+  color: color-mix(in srgb, var(--accent) 75%, var(--text));
 }
 .kv-inline-error {
   font-size: 12px;

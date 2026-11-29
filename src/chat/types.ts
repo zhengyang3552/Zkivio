@@ -44,6 +44,14 @@ export interface SkillDetail extends SkillMeta {
   updatedAt?: number
 }
 
+/** Reference supplied only by a native history window or page. */
+export interface DeferredToolResult {
+  conversationId: string
+  messageId: string
+  toolCallId: string
+  expectedHash: string
+}
+
 export interface ToolCallRecord {
   id: string
   conversationId?: string
@@ -77,6 +85,7 @@ export interface ToolCallRecord {
   output?: unknown
   result_preview?: string
   resultPreview?: string
+  deferredToolResult?: DeferredToolResult
   error?: string
   round?: number
   sensitive?: boolean
@@ -158,6 +167,7 @@ export type ChatMessageSegmentPhase = ChatSegmentPhase
 export interface DegradedAnswer {
   /** 稳定标识，前端据此选图标/措辞，不解析文案。 */
   kind:
+    | 'provider_unavailable'
     | 'rate_limited'
     | 'context_overflow'
     | 'timeout'
@@ -171,10 +181,6 @@ export interface DegradedAnswer {
   reason: string
   /** 供应商返回的原始报错（已剥壳裁剪）——真正能排查的那一句。 */
   detail?: string | null
-  /** 本轮已完成的工具调用摘要。 */
-  toolSummaries?: { name: string; preview: string }[]
-  /** 本轮全部工具调用数（包括失败调用）；旧消息可能缺省。 */
-  totalToolCalls?: number | null
   /** 纯文本版本，供不渲染卡片的场景回落。 */
   text: string
 }
@@ -192,7 +198,10 @@ export interface ChatMessageSegment {
   toolCallId?: string | null
 }
 
+export type TurnModel = import('../generated/chatProtocol').TurnModel
+
 export interface ChatMessage {
+  turn_model?: TurnModel | null
   id: string
   role: 'user' | 'assistant'
   content: string
@@ -232,6 +241,16 @@ export interface ChatMessage {
   /** 该 assistant 实际所用 model（多模型时每条各记自己的；单模型缺省回退会话级）。 */
   model?: string | null
   timestamp: number
+}
+
+/** The provider format can change after opening a window. Keep both input
+ * conventions, with per-message clamping applied before adding messages. */
+export interface ProviderTokenUsage {
+  provider_id: string | null
+  input_less_cached: number | null
+  input_plus_cache_write: number | null
+  cached: number | null
+  output: number | null
 }
 
 export interface MessageUsage {
@@ -305,6 +324,7 @@ export interface ChatSet {
 }
 
 export interface ChatAssistant {
+  tool_policy?: 'allowlist' | 'preferences'
   id: string
   name: string
   description?: string
@@ -316,12 +336,14 @@ export interface ChatAssistant {
   provider_id?: string
   providerId?: string
   model?: string
-  /** 允许使用的 MCP 服务器 id 白名单。空 = 不可用任何 MCP。 */
+  /** 优先使用的 MCP 服务器 ID。空表示无偏好。 */
   mcp_server_ids?: string[]
   mcpServerIds?: string[]
-  /** 允许激活的技能 id 白名单。空 = 不可用任何技能。 */
+  /** 优先使用的技能 ID。空表示无偏好。 */
   skill_ids?: string[]
   skillIds?: string[]
+  knowledge_base_ids?: string[]
+  knowledgeBaseIds?: string[]
   enabled?: boolean
   installed?: boolean
   archived?: boolean
@@ -334,6 +356,8 @@ export interface ChatAssistant {
 }
 
 export interface ChatAssistantSnapshot {
+  mounted_default_ids?: string[]
+  tool_policy?: 'allowlist' | 'preferences'
   id: string
   name: string
   description?: string
@@ -347,6 +371,13 @@ export interface ChatAssistantSnapshot {
   mcpServerIds?: string[]
   skill_ids?: string[]
   skillIds?: string[]
+  knowledge_base_ids?: string[]
+  knowledgeBaseIds?: string[]
+}
+
+/** v4 stored allowlists before experts gained knowledge-base preferences. */
+export function assistantToolPolicy(expert: ChatAssistantSnapshot): 'allowlist' | 'preferences' {
+  return expert.tool_policy ?? (expert.knowledge_base_ids || expert.knowledgeBaseIds ? 'preferences' : 'allowlist')
 }
 
 export type ContextUsageStatus =
@@ -547,7 +578,24 @@ export interface ConversationWorktree {
   branch: string
 }
 
+export type AgentIdentity = (
+  | { kind: 'builtin' | 'chat'; provider_id: string }
+  | { kind: 'external'; agent_id: string }
+) & { name?: string; model?: string }
+
+export interface AgentHandoff {
+  after_message_id: string
+  from: AgentIdentity
+  to: AgentIdentity
+}
+
 export interface Conversation {
+  agent_handoffs?: AgentHandoff[]
+  external_history?: {
+    method: 'ProviderHandoff' | 'NativeRewind' | 'Replay'
+    through_message_id?: string | null
+    delivery: { state: 'Ready' | 'MayHaveSent' }
+  } | null
   runtime_locked?: boolean
   id: string
   revision: number
@@ -557,7 +605,12 @@ export interface Conversation {
   messages: ChatMessage[]
   /** Renderer-only partial window metadata. Omitted on complete snapshots. */
   history_start?: number
+  history_source?: string
   history_total?: number
+  history_turn_count?: number
+  history_usage?: ProviderTokenUsage[]
+  /** Missing half-open interval between a restored reading window and the latest messages. */
+  history_gap?: { start: number; end: number }
   /** Only artifacts referenced by loaded messages but defined outside their window. */
   history_artifacts?: ChatToolArtifact[]
   history_directory?: Array<{
@@ -620,6 +673,7 @@ export interface Conversation {
 
 /** 对话分支来源快照（方案 B）。 */
 export interface ForkOrigin {
+  display_after_message_id?: string | null
   conversation_id?: string
   conversationId?: string
   message_id?: string

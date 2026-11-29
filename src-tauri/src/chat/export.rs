@@ -76,7 +76,7 @@ fn attachment_placeholder(attachment: &Attachment, labels: ExportLabels) -> Stri
 
 /// Display/export projection, independent of stored content and model replay.
 /// Kept in sync with messageBody.ts through tests/fixtures/message-body.json.
-fn message_body_text(message: &ChatMessage) -> String {
+pub(crate) fn message_body_text(message: &ChatMessage) -> String {
     if message.role != "assistant" {
         return message.content.clone();
     }
@@ -106,6 +106,7 @@ fn message_body_text(message: &ChatMessage) -> String {
                 ChatMessageSegmentPhase::Plain
                     | ChatMessageSegmentPhase::Synthesis
                     | ChatMessageSegmentPhase::Answer
+                    | ChatMessageSegmentPhase::PartialAnswer
             );
         if synthesized && text == parts.join("\n\n") {
             continue;
@@ -116,6 +117,7 @@ fn message_body_text(message: &ChatMessage) -> String {
             ChatMessageSegmentPhase::Plain
                 | ChatMessageSegmentPhase::Synthesis
                 | ChatMessageSegmentPhase::Answer
+                | ChatMessageSegmentPhase::PartialAnswer
         ) {
             final_parts.push(text);
         }
@@ -123,6 +125,7 @@ fn message_body_text(message: &ChatMessage) -> String {
     let content = message.content.trim();
     let is_content_mirror = parts.contains(&content)
         || content == parts.join("\n\n")
+        || content == parts.join("\n")
         || content == raw_parts.join("").trim()
         || content == final_parts.join("\n\n");
     if !content.is_empty() && !is_content_mirror {
@@ -271,6 +274,7 @@ mod tests {
         Conversation {
             builtin_history: None,
             external_history: None,
+            agent_handoffs: Vec::new(),
             external_cwd: None,
             worktree: None,
             runtime_locked: false,
@@ -281,6 +285,7 @@ mod tests {
             model: "gpt-test".to_string(),
             messages: vec![
                 ChatMessage {
+                    turn_model: None,
                     irc_message: None,
                     id: "user_1".to_string(),
                     role: "user".to_string(),
@@ -313,6 +318,7 @@ mod tests {
                     degraded: None,
                 },
                 ChatMessage {
+                    turn_model: None,
                     irc_message: None,
                     id: "assistant_1".to_string(),
                     role: "assistant".to_string(),
@@ -405,6 +411,7 @@ mod tests {
         let mut conversation = conversation();
         let before = render_conversation_markdown(&conversation, "en");
         conversation.messages.push(ChatMessage {
+            turn_model: None,
             irc_message: None,
             id: "assistant_empty".to_string(),
             role: "assistant".to_string(),

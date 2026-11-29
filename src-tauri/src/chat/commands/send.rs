@@ -16,8 +16,10 @@ use super::context::{
     compute_context_state, emit_chat_context_state, persist_context_state_best_effort,
 };
 use super::fan_out::run_reply_fan_out;
+use super::interaction::mark_unanswered_stop;
 use super::reply_runtime::{resolve_reply_arms, ChatSendReservation, CHAT_REPLY_BUSY_ERROR};
 use super::title::{generate_title, is_placeholder_title};
+use super::turn_model::{emit_turn_model, record_turn_model};
 
 /// Continue an already-active Goal without creating a synthetic user message.
 #[tauri::command]
@@ -230,7 +232,13 @@ fn main_recovery(conversation: &Conversation) -> Option<MainRecovery<'_>> {
         .iter()
         .rposition(|message| message.role == "user")?;
     let user = &conversation.messages[user_index];
-    if user.group_id.is_some()
+    let handed_off = conversation.agent_handoffs.last().is_some_and(|handoff| {
+        conversation.messages[user_index..]
+            .iter()
+            .any(|m| m.id == handoff.after_message_id)
+    });
+    if handed_off
+        || user.group_id.is_some()
         || user_index < super::context::context_replay_start_index(conversation)
     {
         return None;
@@ -423,6 +431,39 @@ mod recovery_tests {
 
     fn user(id: &str) -> Value {
         json!({"id": id, "role": "user", "content": "Analyze", "timestamp": 1})
+    }
+
+    #[test]
+    fn turn_model_uses_the_retained_user_turn_after_reload_and_regenerate() {
+        let mut chat = conversation(vec![user("first"), user("second"), user("third")]);
+        let settings = crate::settings::Settings::default();
+        chat.agent_runtime.kind = crate::chat::types::AgentRuntimeKind::External;
+        chat.agent_runtime.external_agent_id = Some("claude".into());
+        chat.agent_runtime.external_model = Some("claude-opus-5-5".into());
+        chat.agent_runtime.external_reasoning = Some("high".into());
+        super::record_turn_model(&mut chat, 0, &settings);
+        super::record_turn_model(&mut chat, 1, &settings);
+        assert!(chat.messages[1]
+            .turn_model
+            .as_ref()
+            .unwrap()
+            .previous
+            .is_none());
+        chat.agent_runtime.external_model = Some("claude-sonnet-5-5".into());
+        chat.agent_runtime.external_reasoning = Some("medium".into());
+        super::record_turn_model(&mut chat, 2, &settings);
+        let mut reopened: Conversation =
+            serde_json::from_slice(&serde_json::to_vec(&chat).unwrap()).unwrap();
+        let turn = reopened.messages[2].turn_model.as_ref().unwrap();
+        assert_eq!(
+            turn.previous.as_ref().unwrap().model_name.as_deref(),
+            Some("Opus 5.5")
+        );
+        assert_eq!(turn.current.model_name.as_deref(), Some("Sonnet 5.5"));
+        assert_eq!(turn.current.effort.as_deref(), Some("medium"));
+        reopened.messages.truncate(2);
+        super::record_turn_model(&mut reopened, 1, &settings);
+        assert_eq!(reopened.messages[1].turn_model, chat.messages[2].turn_model);
     }
 
     #[test]
@@ -740,6 +781,7 @@ async fn send_reserved(
 
     // 创建用户消息
     let user_message = ChatMessage {
+        turn_model: None,
         irc_message: None,
         id: user_message_id,
         role: "user".to_string(),
@@ -783,6 +825,8 @@ async fn send_reserved(
     };
     let saved = crate::chat::repository::repository(&app)
         .mutate(&app, &conversation_id, {
+            let app = app.clone();
+            let app_state = state.inner();
             let user_message = user_message.clone();
             let provisional_title = provisional_title.clone();
             let goal_started = goal_started.clone();
@@ -797,12 +841,18 @@ async fn send_reserved(
                 {
                     return Err(format!("message already exists: {}", user_message.id));
                 }
-                if !latest.agent_runtime.is_external() {
+                if latest.agent_runtime.is_external() {
+                    crate::external_agents::session::handoff::check_before_user_append(&app, latest)?;
+                } else {
                     crate::chat::session_history::ensure_migrated(latest)?;
                     crate::chat::session_history::admit_pending_reports(latest)?;
                     crate::chat::session_history::admit_input(latest, &user_message.id, vec![user_fact])?;
                 }
                 latest.messages.push(user_message);
+                if !fan_out {
+                    let index = latest.messages.len() - 1;
+                    record_turn_model(latest, index, &app_state.settings_read());
+                }
                 // 往归档对话里继续发 = 重新启用。否则侧栏排除归档后，乐观行一剪这条就消失。
                 latest.archived = false;
                 if let Some(plan) = selected_plan {
@@ -850,6 +900,13 @@ async fn send_reserved(
         }
         Err(error) => return Err(crate::chat::repository::repository_error(error)),
     };
+    if let Some(message) = conversation.messages.last().filter(|m| {
+        m.turn_model
+            .as_ref()
+            .is_some_and(|turn| turn.previous.is_some())
+    }) {
+        emit_turn_model(&app, &conversation, message);
+    }
     let resumed = state
         .sub_agents
         .resume_user_turn(&conversation_id, interruption_epoch);
@@ -860,6 +917,7 @@ async fn send_reserved(
         on_user_message_saved();
     }
     if !resumed {
+        mark_unanswered_stop(&app, &mut conversation).await?;
         strip_transcripts_for_frontend(&mut conversation);
         return Ok(
             serde_json::json!({ "success": true, "conversation": conversation, "warning": warning }),
@@ -867,36 +925,18 @@ async fn send_reserved(
     }
     #[cfg(all(debug_assertions, target_os = "windows"))]
     crate::chat::probe::log_stack("message saved; computing context");
-    match compute_context_state(
-        &app,
-        &state,
-        &conversation,
-        Some(api_content.as_str()),
-        &last_user_image_paths,
-    )
-    .await
-    {
-        Ok(context_state) => {
-            // Usage is a cache. A concurrent refresh/rename must not abort an
-            // already persisted user message or overwrite a newer summary.
-            conversation = persist_context_state_best_effort(
-                &app,
-                &conversation_id,
-                conversation,
-                context_state,
-            )
+    // Usage is a cache. A concurrent refresh/rename must not abort an
+    // already persisted user message or overwrite a newer summary.
+    let context_state = compute_context_state(&app, state.inner(), &conversation);
+    conversation =
+        persist_context_state_best_effort(&app, &conversation_id, conversation, context_state)
             .await?;
-            emit_chat_context_state(
-                &app,
-                &conversation.id,
-                conversation.revision,
-                &conversation.context_state,
-            );
-        }
-        Err(err) => {
-            eprintln!("Context usage estimate failed before send: {err}");
-        }
-    }
+    emit_chat_context_state(
+        &app,
+        &conversation.id,
+        conversation.revision,
+        &conversation.context_state,
+    );
     #[cfg(all(debug_assertions, target_os = "windows"))]
     crate::chat::probe::log_stack("context computed");
     let forced_skill_id = active_skill_id
@@ -906,6 +946,7 @@ async fn send_reserved(
         .map(str::to_string);
 
     if state.sub_agents.user_interrupted(&conversation_id) {
+        mark_unanswered_stop(&app, &mut conversation).await?;
         strip_transcripts_for_frontend(&mut conversation);
         return Ok(
             serde_json::json!({ "success": true, "conversation": conversation, "warning": warning }),
@@ -928,6 +969,9 @@ async fn send_reserved(
             forced_skill_id.as_deref(),
         )
         .await;
+        if fan_out_outcome.as_ref().is_err_and(|e| e == "cancelled") {
+            mark_unanswered_stop(&app, &mut conversation).await?;
+        }
         strip_transcripts_for_frontend(&mut conversation);
         return match fan_out_outcome {
             Ok(()) => Ok(serde_json::json!({
@@ -971,6 +1015,7 @@ async fn send_reserved(
             }))
         }
         Err(err) if err == "cancelled" => {
+            mark_unanswered_stop(&app, &mut conversation).await?;
             strip_transcripts_for_frontend(&mut conversation);
             Ok(serde_json::json!({
                 "success": true,

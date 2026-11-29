@@ -13,7 +13,7 @@ import { useScheduledTasks } from './scheduledTasks/useScheduledTasks'
 import { ChatSectionMenu } from './ChatSectionMenu'
 import { ProjectContextMenu } from './ProjectContextMenu'
 import { ProjectDialog } from './ProjectDialog'
-
+import { ProjectCreateDialog, type ProjectCreateRequest } from './ProjectCreateDialog'
 import { SetContextMenu } from './SetContextMenu'
 import { SetDialog } from './SetDialog'
 import { SidebarAccountMenu } from './SidebarAccountMenu'
@@ -201,6 +201,7 @@ export interface SidebarProps {
     scope?: ConversationSelectionScope,
   ) => void
   onNewConversation: () => void
+  onOpenInPopout?: (conversationId: string) => void | Promise<void>
   onConversationDeleted?: (id: string) => void
   onForceDropConversation?: (id: string) => void
   /** 真实会话列表 refetch 落地后回调（父组件据此剪枝乐观条目，见 visibleConversations 注释）。 */
@@ -209,10 +210,6 @@ export interface SidebarProps {
   onOpenExtensionsItem: (item: ExtensionsNavItem) => void
   onSelectLang: (lang: Lang) => void
   onOpenUsage: () => void
-  /** 打开设置「工作区」页（仅 Android）。 */
-  onOpenWorkspace?: () => void
-  /** 打开设置「记忆」页（应用内查看 / 编辑记忆）。 */
-  onOpenMemory?: () => void
   settingsActive?: boolean
   extensionsActive?: ExtensionsNavItem | null
   extensionEntries?: Array<{ id: `extension:${string}`; name: string }>
@@ -234,8 +231,6 @@ function SidebarUserFooter({
   onOpenSettings,
   onSelectLang,
   onOpenUsage,
-  onOpenWorkspace,
-  onOpenMemory,
 }: {
   profile: ChatUserProfile
   lang: Lang
@@ -243,8 +238,6 @@ function SidebarUserFooter({
   onOpenSettings: (tab?: 'about') => void
   onSelectLang: (lang: Lang) => void
   onOpenUsage: () => void
-  onOpenWorkspace?: () => void
-  onOpenMemory?: () => void
 }) {
   const [menuRect, setMenuRect] = useState<{ left: number; top: number; width: number } | null>(null)
   const rowRef = useRef<HTMLDivElement>(null)
@@ -346,8 +339,6 @@ function SidebarUserFooter({
           lang={lang}
           onSelectLang={onSelectLang}
           onOpenUsage={onOpenUsage}
-          onOpenWorkspace={onOpenWorkspace}
-          onOpenMemory={onOpenMemory}
           onClose={() => setMenuRect(null)}
         />
       )}
@@ -668,8 +659,6 @@ export const Sidebar = memo(function Sidebar({
   onOpenExtensionsItem,
   onSelectLang,
   onOpenUsage,
-  onOpenWorkspace,
-  onOpenMemory,
   settingsActive = false,
   extensionsActive = null,
   extensionEntries = [],
@@ -1187,13 +1176,21 @@ export const Sidebar = memo(function Sidebar({
     })
   }
 
-  const handleSaveProject = async (name: string, rootPath?: string | null) => {
+  const handleCreateProject = (request: ProjectCreateRequest) => saveProject(() => request.kind === 'clone'
+    ? chatApi.cloneProject(request.url, request.parentDir, request.name)
+    : request.ensureRootDir
+      ? chatApi.createProject(request.name, null, null, request.rootPath, { ensureRootDir: true })
+      : chatApi.createProject(request.name, null, null, request.rootPath))
+
+  const handleUpdateProject = (project: ChatProject, name: string, rootPath?: string | null) =>
+    saveProject(() => chatApi.updateProject(project.id, { name, rootPath }))
+
+  /** 新建与编辑共用的收尾：选中项目、刷新侧栏、关闭弹窗；失败留在弹窗里显示。 */
+  const saveProject = async (run: () => Promise<ChatProject>) => {
     setProjectSaving(true)
     setProjectError('')
     try {
-      const project = dialogProject
-        ? await chatApi.updateProject(dialogProject.id, { name, rootPath })
-        : await chatApi.createProject(name, null, null, rootPath)
+      const project = await run()
       onSelectProject(project)
       await loadSidebarData({ silent: true })
       if (flatView) setFlatScope(`project:${project.id}`)
@@ -2144,8 +2141,6 @@ export const Sidebar = memo(function Sidebar({
         onOpenSettings={onOpenSettings}
         onSelectLang={onSelectLang}
         onOpenUsage={onOpenUsage}
-        onOpenWorkspace={onOpenWorkspace}
-        onOpenMemory={onOpenMemory}
       />
 
       {projectMenuState && menuProject && (
@@ -2162,12 +2157,20 @@ export const Sidebar = memo(function Sidebar({
         />
       )}
 
-      {dialogProject !== undefined && (
+      {dialogProject === null && (
+        <ProjectCreateDialog
+          saving={projectSaving}
+          error={projectError}
+          onCreate={(request) => void handleCreateProject(request)}
+          onClose={() => setDialogProject(undefined)}
+        />
+      )}
+      {dialogProject && (
         <ProjectDialog
           project={dialogProject}
           saving={projectSaving}
           error={projectError}
-          onSave={(name, rootPath) => void handleSaveProject(name, rootPath)}
+          onSave={(name, rootPath) => void handleUpdateProject(dialogProject, name, rootPath)}
           onClose={() => setDialogProject(undefined)}
         />
       )}

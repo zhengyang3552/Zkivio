@@ -8,12 +8,12 @@ import { getCurrentWindow, LogicalSize } from '@tauri-apps/api/window'
 import {
   subscribeChatProtocol,
   subscribeChatProtocolIssues,
-  syncChatProtocol,
   type ChatProtocolDelivery,
   type ChatProtocolIssue,
 } from './chatProtocol'
 import type {
   ChatProtocolEvent,
+  ChatPendingInteractionSnapshot,
   ChatRetryStatusPayload,
   ChatRunEventEnvelope,
   ChatSegmentPayload as GeneratedChatSegmentPayload,
@@ -85,7 +85,10 @@ export type ChatStreamSegment = GeneratedChatSegmentPayload
 export type ChatStreamPayload = Extract<
   ChatRunEventEnvelope,
   { type: 'run_started' | 'text_delta' | 'text_segment_replaced' | 'reasoning_delta' | 'stream_attempt_discarded' | 'run_completed' | 'run_cancelled' | 'run_failed' }
-> & { restoredFromSnapshot?: boolean }
+> & {
+  restoredFromSnapshot?: boolean
+  snapshotPendingInteractions?: readonly ChatPendingInteractionSnapshot[]
+}
 
 export type ChatExternalSendAttachment = {
   id: string
@@ -969,6 +972,7 @@ export type ModelInfo = {
   displayName?: string
   /** Latest upstream capability, separate from the user's explicit override. */
   advertisedVideoInput?: boolean
+  advertisedDisplayName?: string
   contextWindow?: number
   maxOutput?: number
   /** 模型级采样温度；未设置时请求不发送 temperature。 */
@@ -999,7 +1003,7 @@ export type ModelInfo = {
     cacheWrite?: number
     cacheWriteLong?: number
   }
-  /** 每模型额外请求体字段（原样 merge 进 chat/completions body 根部）。用于给严格 OpenAI-compat
+  /** 所选协议的模型级请求体默认字段。模型标识和传输模式由适配器决定。用于给严格 OpenAI-compat
    *  端点塞标准 schema 之外的私有旋钮，如 NVIDIA NIM / vLLM 的 chat_template_kwargs。仅用于 modelOverrides。 */
   extraBody?: Record<string, unknown>
   /** 该模型可选的思考等级（reasoning effort）。undefined=跟随模型库；`[]`=没有等级旋钮（请求不带
@@ -1010,7 +1014,9 @@ export type ModelInfo = {
 // AI 模型提供商配置
 // apiKeys 是密钥池；activeKeyIndex 是用户点选的当前 Key。
 // 鉴权/配额失败时后端仍会自动切到池里其它 Key。
-export type ProviderOAuthConfig = { provider: 'codex' | 'kimi' | 'antigravity'; credentialId?: string }
+export type ProviderOAuthConfig = { provider: 'chatgpt' | 'codex' | 'kimi' | 'antigravity'; credentialId?: string; requiresReauthorization?: boolean }
+export type ChatGPTAccount = { credentialId: string; clientId: string; subject: string | null; email?: string | null; connected: boolean; planEnabled: boolean }
+export const CHATGPT_USAGE_URL = 'https://chatgpt.com/settings/usage'
 export type ProviderOAuthAccount = { email: string | null; name: string | null; accountId: string | null }
 export type ProviderOAuthUsage = { plan: string | null; fetchedAt: number; windows: { label: string; usedPercent: number | null; used: number | null; limit: number | null; resetsAt: number | null; resetHint?: string | null }[] }
 export type ProviderOAuthLogin = { loginId: string; userCode: string; verificationUrl: string; interval: number; expiresAt: number }
@@ -1032,7 +1038,8 @@ export function isOpenCodeFree(provider: ModelProvider): boolean {
 
 export function providerAuthenticationReady(provider: ModelProvider): boolean {
   // API keys are optional for local/anonymous endpoints; OAuth still requires login.
-  return !provider.request.oauth || Boolean(provider.request.oauth.credentialId)
+  const auth = provider.request.oauth
+  return !auth || Boolean(auth.credentialId && !auth.requiresReauthorization)
 }
 
 export type SubagentRoleSummary = {
@@ -1579,6 +1586,10 @@ export type UsageGroupStats = {
 }
 
 export type UsageStatsResponse = {
+  revision: number
+  sampledAt: number
+  validUntil: number
+  utcOffset: number
   summary: UsageSummary
   trend: UsageTrendPoint[]
   logs: UsageRecord[]
@@ -1586,6 +1597,11 @@ export type UsageStatsResponse = {
   modelStats: UsageGroupStats[]
   totalLogs: number
   skippedRecords: number
+}
+
+export type UsageScanReport = {
+  revision: number
+  sources: { id: string; label: string; files: number; records: number; skipped: number; errors: string[] }[]
 }
 
 /** 一条 provider 请求调试记录（内存环形缓冲，脱敏，仅开发者面板可见）。 */
@@ -1727,15 +1743,18 @@ export function activeKeyIndexAfterRemove(current: number, removedIdx: number, r
  * 即使协议仍是 Chat Completions，也可以开内置（请求改走 Responses 的服务端 web_search）。
  * 与 Rust 侧 `model_metadata::builtin_web_search_supported` 保持一致。
  */
-export function isOfficialDeepSeekApi(baseUrl?: string): boolean {
+function providerHostname(baseUrl?: string): string {
   const raw = (baseUrl ?? '').trim()
-  if (!raw) return false
+  if (!raw) return ''
   try {
-    const host = new URL(raw.includes('://') ? raw : `https://${raw}`).hostname.toLowerCase()
-    return host === 'api.deepseek.com'
+    return new URL(raw.includes('://') ? raw : `https://${raw}`).hostname
   } catch {
-    return false
+    return ''
   }
+}
+
+export function isOfficialDeepSeekApi(baseUrl?: string): boolean {
+  return providerHostname(baseUrl) === 'api.deepseek.com'
 }
 
 export function resolveProviderWebSearchMode<T extends 'off' | 'builtin' | 'third_party' | undefined>(mode: T, oauthProvider?: string): T | 'third_party' {
@@ -1752,7 +1771,7 @@ export function builtinWebSearchSupported(apiFormat?: string, baseUrl?: string, 
   ) {
     return true
   }
-  return apiFormat === 'openai_chat' && isOfficialDeepSeekApi(baseUrl)
+  return apiFormat === 'openai_chat' && ['api.deepseek.com', 'api.openai.com'].includes(providerHostname(baseUrl))
 }
 
 export type PromptCacheRetention = 'none' | 'short' | 'long'
@@ -1911,13 +1930,14 @@ export const api = {
     }
   },
 
-  providerOAuthStart: (provider: ProviderOAuthConfig['provider'], useSystemProxy = true) =>
-    invoke<ProviderOAuthLogin>('provider_oauth_start', { provider, useSystemProxy }),
+  providerOAuthChatGPTAccounts: () => invoke<ChatGPTAccount[]>('provider_oauth_chatgpt_accounts'),
+  providerOAuthStart: (provider: ProviderOAuthConfig['provider'], useSystemProxy = true, credentialId?: string) =>
+    invoke<ProviderOAuthLogin>('provider_oauth_start', { provider, useSystemProxy, credentialId }),
   providerOAuthPoll: (loginId: string) => invoke<ProviderOAuthPoll>('provider_oauth_poll', { loginId }),
   providerOAuthCancel: (loginId: string) => invoke<void>('provider_oauth_cancel', { loginId }),
   providerOAuthAccount: (provider: ModelProvider) => invoke<ProviderOAuthAccount>('provider_oauth_account', { provider }),
   providerOAuthUsage: (provider: ModelProvider) => invoke<ProviderOAuthUsage>('provider_oauth_usage', { provider }),
-  providerOAuthDisconnect: (credentialId: string) => invoke<void>('provider_oauth_disconnect', { credentialId }),
+  providerOAuthDisconnect: (credentialId: string, useSystemProxy = true) => invoke<string | null>('provider_oauth_disconnect', { credentialId, useSystemProxy }),
   desktopPetGetEnabled: () => invoke<boolean>('desktop_pet_get_enabled'),
   desktopPetSetEnabled: (enabled: boolean) =>
     invoke<boolean>('desktop_pet_set_enabled', { enabled }),
@@ -1967,7 +1987,7 @@ export const api = {
   usageGetConversationCost: (conversationId: string) =>
     invoke<ConversationCost>('usage_get_conversation_cost', { conversationId }),
   usageClear: () => invoke<void>('usage_clear'),
-  usageSyncCli: (forcePrices = false) => invoke<{ sources: { id: string; label: string; files: number; records: number; skipped: number; errors: string[] }[] }>('usage_sync_cli', { forcePrices }),
+  usageSyncCli: (forcePrices = false) => invoke<UsageScanReport>('usage_sync_cli', { forcePrices }),
   getRequestDebugRecords: () =>
     invoke<RequestDebugRecord[]>('get_request_debug_records'),
   clearRequestDebugRecords: () => invoke<void>('clear_request_debug_records'),
@@ -1976,18 +1996,18 @@ export const api = {
   fetchModels: (providerId: string, provider?: ProviderConnectionInput) =>
     invoke<string[]>('fetch_models', { providerId, provider }),
   fetchModelCatalog: (providerId: string, provider?: ProviderConnectionInput) =>
-    invoke<{ models: string[]; capabilities: Record<string, NonNullable<ModelInfo['capabilities']>> }>('fetch_models', { providerId, provider, includeCapabilities: true }),
+    invoke<{ models: string[]; displayNames?: Record<string, string>; capabilities: Record<string, NonNullable<ModelInfo['capabilities']>> }>('fetch_models', { providerId, provider, includeCapabilities: true }),
   testProviderConnection: (providerId: string, provider?: ProviderConnectionInput) =>
     invoke<{ success: boolean; error?: string }>('test_provider_connection', { providerId, provider }),
 
   // 测试网络搜索：用传入的（可能未保存的）配置真实跑一次搜索
-  testWebSearch: (config: NonNullable<Settings['lens']['webSearch']>, query: string) =>
+  testWebSearch: (config: NonNullable<Settings['lens']['webSearch']>, query: string, imagePath?: string) =>
     invoke<{
       success: boolean
       provider?: string
-      results?: { title: string; url: string; content: string }[]
+      results?: { title: string; url: string; content: string; imageUrl?: string }[]
       error?: string
-    }>('test_web_search', { config, query }),
+    }>('test_web_search', { config, query, imagePath }),
 
   // 权限相关（macOS）
   getPermissionStatus: () => invoke<PermissionStatus>('get_permission_status'),
@@ -2013,6 +2033,10 @@ export const api = {
   openLocalFile: (href: string, conversationId?: string | null) =>
     invoke<void>('open_local_file', { href, conversationId: conversationId ?? null }),
   openHtmlPreview: (html: string) => invoke<void>('open_html_preview', { html }),
+  /** 用系统默认程序打开工具生成的文件。 */
+  openGeneratedArtifact: (path: string) => invoke<void>('chat_open_generated_artifact', { path }),
+  /** 没有本地路径的旧产物：后端写成临时文件再交给默认程序。 */
+  openDataUrlFile: (name: string, dataUrl: string) => invoke<void>('open_data_url_file', { name, dataUrl }),
   openHtmlRender: (conversationId: string, attachmentId: string, themeCss: string) =>
     invoke<void>('open_html_render', { conversationId, attachmentId, themeCss }),
 
@@ -2180,8 +2204,20 @@ export const api = {
         || event.type === 'run_cancelled'
         || event.type === 'run_failed'
       ) {
-        listener({ ...event, restoredFromSnapshot: delivery.source === 'snapshot' })
+        listener({
+          ...event,
+          restoredFromSnapshot: delivery.source === 'snapshot',
+          snapshotPendingInteractions: event.type === 'run_started' && delivery.source === 'snapshot'
+            ? delivery.pendingInteractions
+            : undefined,
+        })
       }
+    })
+  },
+  onTurnModelUpdated: (listener: (event: Extract<ChatProtocolEvent, { type: 'turn_model_updated' }>) => void) => {
+    if (!isTauriRuntime()) return Promise.resolve(() => {})
+    return onChatProtocol(event => {
+      if (event.type === 'turn_model_updated') listener(event)
     })
   },
   onChatContext: (listener: (payload: ChatContextPayload) => void) => {
@@ -2408,7 +2444,6 @@ export const api = {
       listener({ issue, conversationId })
     }))
   },
-  chatSyncState: (conversationId: string) => syncChatProtocol(conversationId),
   onChatConversationsChanged: (listener: (payload: null) => void) => {
     if (!isTauriRuntime()) return Promise.resolve(() => {})
     return on<null>('chat-conversations-changed', listener)

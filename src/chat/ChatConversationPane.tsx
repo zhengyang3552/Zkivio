@@ -1,5 +1,5 @@
 import { lazy, memo, Profiler, Suspense, useRef, type ProfilerOnRenderCallback, type ReactNode } from 'react'
-import { GitBranch, TriangleAlert, X } from 'lucide-react'
+import { TriangleAlert, X } from 'lucide-react'
 import { ChatImageViewer } from './ChatImageViewer'
 import { ConversationLoadingState } from './ConversationLoadingState'
 import { ChatTitlebarActions } from './ChatTitlebarActions'
@@ -10,7 +10,6 @@ import { InputBar, type InputBarProps } from './InputBar'
 import { KivioBlob, type KivioBlobHandle } from './KivioBlob'
 import { useEmptyHeroJab, useEmptyHeroLine } from './emptyHero'
 import { TypewriterText } from './TypewriterText'
-import { QueuedMessages } from './QueuedMessages'
 import { IconButton } from '../components/Button'
 import type { QueuedMessage } from './hooks/useMessageQueue'
 import type { MessageListProps } from './MessageList'
@@ -93,12 +92,12 @@ export interface ChatConversationPaneProps {
   hookWarning: ChatHookPayload | null
   currentConversationId: string | null
   onDismissHookWarning: () => void
-  forkOrigin: { sourceId: string; title: string } | null
-  onSelectConversation: (id: string) => void
   importedHistoryStale: boolean
   pendingSlot: ReactNode
   goalSlot?: ReactNode
   queuedMessages: QueuedMessage[]
+  canInsertQueuedMessage: boolean
+  onInsertQueuedMessage: (id: string) => void
   onRemoveQueuedMessage: (id: string) => void
   onRestoreQueuedMessage: (messageId: string) => void
   lang: Lang
@@ -131,12 +130,12 @@ export const ChatConversationPane = memo(function ChatConversationPane({
   hookWarning,
   currentConversationId,
   onDismissHookWarning,
-  forkOrigin,
-  onSelectConversation,
   importedHistoryStale,
   pendingSlot,
   goalSlot,
   queuedMessages,
+  canInsertQueuedMessage,
+  onInsertQueuedMessage,
   onRemoveQueuedMessage,
   onRestoreQueuedMessage,
   lang,
@@ -222,20 +221,6 @@ export const ChatConversationPane = memo(function ChatConversationPane({
               </div>
             )}
 
-            {forkOrigin && (
-              <div className="chat-content-inset flex justify-center px-4 pt-2">
-                <button
-                  type="button"
-                  onClick={() => onSelectConversation(forkOrigin.sourceId)}
-                  className="inline-flex max-w-full items-center gap-1 rounded-full bg-neutral-100 px-2.5 py-1 text-[11px] text-neutral-500 transition-colors hover:bg-neutral-200 hover:text-neutral-700"
-                  title={`分叉自「${forkOrigin.title}」，点击回到源对话`}
-                >
-                  <GitBranch size={12} strokeWidth={2} className="shrink-0" />
-                  <span className="truncate">分叉自 {forkOrigin.title}</span>
-                </button>
-              </div>
-            )}
-
             {importedHistoryStale && (
               <div className="chat-content-inset flex justify-center px-4 pt-2">
                 <span
@@ -250,24 +235,16 @@ export const ChatConversationPane = memo(function ChatConversationPane({
             <Suspense fallback={<MessageListLoading />}>
               <Profiler id="MessageList" onRender={onRender}>
                 {/* 不按会话 key 重建：切换时复用同一列表，避免整块卸载重挂造成的闪烁。 */}
-                <MessageList {...messageListProps} pendingInjections={queuedMessages} waitingForBackgroundTasks={Boolean(stopBackgroundWait)} />
+                <MessageList {...messageListProps} pendingInjections={queuedMessages}
+                  canInsertQueuedMessage={canInsertQueuedMessage}
+                  onInsertQueuedMessage={onInsertQueuedMessage}
+                  onRemoveQueuedMessage={onRemoveQueuedMessage}
+                  onRestoreQueuedMessage={onRestoreQueuedMessage}
+                  waitingForBackgroundTasks={Boolean(stopBackgroundWait)} />
               </Profiler>
             </Suspense>
 
             {pendingSlot}
-
-            {queuedMessages.length > 0 && (
-              <div className="chat-content-inset shrink-0 px-6">
-                <div className="mx-auto w-full max-w-4xl">
-                  <QueuedMessages
-                    messages={queuedMessages}
-                    onRemove={onRemoveQueuedMessage}
-                    onRestore={onRestoreQueuedMessage}
-                    lang={lang}
-                  />
-                </div>
-              </div>
-            )}
 
             <VoiceComposerOrb lang={lang} conversationId={currentConversationId} />
             <InputBar {...inputBarProps} goalSlot={goalSlot} onStopBackgroundWait={stopBackgroundWait} />

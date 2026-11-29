@@ -459,6 +459,7 @@
 
 /* 编辑器外层：高度由 ComposerEditor 写成编辑器的自然高度并平滑过渡（逐行长高 / 发送后收回）。 */
 .chat-composer-editor-host {
+  position: relative;
   transition: height var(--kv-dur-normal) var(--kv-ease-standard);
 }
 .chat-composer-editor-host.is-resizing {
@@ -471,16 +472,16 @@
 /* The editor owns caret/selection geometry, including atomic command chips. */
 .chat-composer-editor {
   width: 100%;
-  min-height: 28px;
+  min-height: 2lh;
   max-height: 160px;
   overflow-y: auto;
-  padding: 6px 4px;
+  padding: 0;
   border: 0;
   outline: none;
   background: transparent;
   color: var(--text);
-  font-size: 15px;
-  line-height: 1.75;
+  font-size: 14px;
+  line-height: 1.625;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   user-select: text;
@@ -488,9 +489,12 @@
 }
 .chat-composer-editor[data-empty="true"]::before {
   content: attr(data-placeholder);
-  color: var(--text-faint);
+  color: var(--text-muted);
   pointer-events: none;
-  position: absolute;
+  float: left;
+  width: 100%;
+  margin-right: -100%;
+  user-select: none;
 }
 .chat-composer-command {
   border-radius: 4px;
@@ -502,6 +506,23 @@
   outline: none;
 }
 .chat-composer-editor .ProseMirror-separator { display: none; }
+
+.chat-composer-caret { display: none; }
+@media (forced-colors: none) and (prefers-contrast: no-preference) {
+  .chat-composer-editor:has(+ .chat-composer-caret:not([hidden])) {
+    caret-color: transparent;
+  }
+  .chat-composer-editor:focus:not(.is-optimize-out):not(.is-optimizing) + .chat-composer-caret:not([hidden]) {
+    display: block;
+    position: absolute;
+    pointer-events: none;
+    width: 1px;
+    background: var(--text);
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .chat-composer-caret { animation: kv-caret-blink 1s steps(1, end) infinite; }
+}
 
 /* ===== 输入区结构 =====
      ① .chat-composer-status  当前环境与任务，仅在有内容时渲染
@@ -549,41 +570,6 @@
   flex-basis: 8rem;
   white-space: normal;
   overflow-wrap: anywhere;
-}
-
-/* 排队中的消息使用 soft 底和 faint 字，不抢走正在生成的回答的注意力。 */
-.chat-composer-queue {
-  margin-bottom: 6px;
-  border-radius: 6px;
-  background: var(--theme-surface-soft);
-  font-size: 12px;
-  color: var(--text-faint);
-}
-
-
-
-/* 一条排队消息。动作键平时透明（不占注意力也不跳版：仍然挂载、只是不可见），
-   指针悬停或键盘聚焦到行内任意控件时才现出来。 */
-.chat-composer-queue-row:hover {
-  background: color-mix(in srgb, var(--text) 4%, transparent);
-}
-
-
-.chat-composer-queue-actions {
-  opacity: 0;
-  transition: opacity var(--kv-dur-instant) var(--kv-ease-out);
-}
-
-.chat-composer-queue-row:hover .chat-composer-queue-actions,
-.chat-composer-queue-row:focus-within .chat-composer-queue-actions {
-  opacity: 1;
-}
-
-/* 指针不可用（触屏）时没有 hover 可言，一律显形。 */
-@media (hover: none) {
-  .chat-composer-queue-actions {
-    opacity: 1;
-  }
 }
 
 /* 状态条内的一格（项目、集、知识库…）：图标 + 文字，可点则有 hover */
@@ -718,10 +704,7 @@ button.chat-composer-status-item:hover {
   pointer-events: auto;
 }
 
-.chat-heading-navigator:not(.is-expanded) .chat-heading-navigator-list {
-  scrollbar-width: none;
-}
-
+/* 收起时隐藏滚动条。只用 ::-webkit-scrollbar；标准属性 scrollbar-width 会让展开后的全局胶囊样式失效。 */
 .chat-heading-navigator:not(.is-expanded) .chat-heading-navigator-list::-webkit-scrollbar {
   display: none;
 }
@@ -825,8 +808,11 @@ button.chat-composer-status-item:hover {
   height: 100%;
   overflow-y: auto;
   overscroll-behavior: contain;
-  scrollbar-width: none;
   pointer-events: auto;
+}
+
+.chat-message-navigator-viewport::-webkit-scrollbar {
+  display: none;
 }
 
 .chat-message-navigator-track {
@@ -1132,7 +1118,7 @@ button.chat-composer-status-item:hover {
   }
 
   .chat-composer-shell {
-    padding-top: 0.375rem;
+    padding-top: 0.875rem;
     padding-bottom: 0.375rem;
   }
 }
@@ -1201,7 +1187,7 @@ button.chat-composer-status-item:hover {
   }
 
   .chat-composer-shell {
-    padding-top: 0.375rem;
+    padding-top: 0.875rem;
     padding-bottom: 0.375rem;
   }
 
@@ -1407,6 +1393,20 @@ button.chat-composer-status-item:hover {
   font-weight: 500;
 }
 
+.kv-conv-title-window {
+  container-type: inline-size;
+}
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  .kv-conv-row:hover:not(.is-dragging) .kv-conv-title-text:not(:has(.kv-title-caret)) {
+    animation: kv-conv-title-scroll var(--kv-title-scroll-duration, 1s) linear 500ms forwards;
+  }
+}
+@keyframes kv-conv-title-scroll {
+  from, to { max-width: none; }
+  from { transform: translateX(0); }
+  to { transform: translateX(min(0px, calc(100cqi - 100%))); }
+}
+
 /* 行尾交换槽：平时只显示状态标记（钉/定时/归属），悬停或键盘焦点时整体换成置顶 + 归档。
    按钮用 opacity 隐藏而非 visibility：隐藏时仍可 Tab 聚焦，聚焦后 :has(:focus-visible) 把它们亮出来。
    :has(:focus-visible) 而非 :focus-within：鼠标点击后焦点留在行内，不能让按钮常驻盖住短龄。 */
@@ -1527,9 +1527,9 @@ button.chat-composer-status-item:hover {
   margin-left: 2px;
   vertical-align: -0.12em;
   background: currentColor;
-  animation: kv-title-caret-blink 0.9s steps(1, end) infinite;
+  animation: kv-caret-blink 0.9s steps(1, end) infinite;
 }
-@keyframes kv-title-caret-blink {
+@keyframes kv-caret-blink {
   50% {
     opacity: 0;
   }
@@ -1635,6 +1635,12 @@ button.chat-composer-status-item:hover {
   border-radius: 6px;
   font-size: 12px;
   text-align: left;
+}
+
+/* 宽松一档：模型选择这类需要逐行扫读的长列表用 32px / 13px，普通操作菜单仍用 28px。 */
+.kv-menu-row--lg {
+  min-height: 32px;
+  font-size: 13px;
 }
 
 .kv-menu-item--danger {
@@ -2183,7 +2189,7 @@ button.chat-composer-status-item:hover {
 }
 
 
-.chat-compaction-divider {
+.chat-timeline-divider {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -2194,48 +2200,35 @@ button.chat-composer-status-item:hover {
   user-select: none;
 }
 
-.chat-compaction-divider--animate {
-  animation: chat-compaction-divider-in 680ms var(--kv-ease-standard) both;
+.chat-timeline-divider--animate {
+  animation: chat-timeline-divider-in 680ms var(--kv-ease-standard) both;
 }
 
-.chat-compaction-divider--pre-enter {
-  opacity: 0;
-}
-
-.chat-compaction-divider--pre-enter .chat-compaction-divider-line {
-  opacity: 0;
-  transform: scaleX(0);
-}
-
-.chat-compaction-divider--pre-enter .chat-compaction-divider-content {
-  opacity: 0;
-  transform: translateY(6px);
-}
-
-.chat-compaction-divider-line {
+.chat-timeline-divider-line {
   flex: 1;
   height: 1px;
   background: color-mix(in srgb, var(--text) 28%, transparent);
   transform-origin: center;
 }
 
-.chat-compaction-divider--animate .chat-compaction-divider-line {
+.chat-timeline-divider--animate .chat-timeline-divider-line {
   animation: chat-compaction-line-in 560ms var(--kv-ease-standard) both;
 }
 
-.chat-compaction-divider--animate .chat-compaction-divider-content {
+.chat-timeline-divider--animate .chat-timeline-divider-content {
   animation: chat-compaction-content-in 560ms 120ms var(--kv-ease-standard) both;
 }
 
-.chat-compaction-divider-line--dim {
-  opacity: 0.55;
-}
-
-.chat-compaction-divider-content {
+.chat-timeline-divider-content {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  white-space: nowrap;
+  min-width: 0;
+  max-width: 90%;
+  justify-content: center;
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+  text-align: center;
 }
 
 .chat-compaction-divider-arrow {
@@ -2251,17 +2244,39 @@ button.chat-composer-status-item:hover {
   background: var(--bg-primary, transparent);
 }
 
-.chat-compaction-progress {
-  display: flex;
+.chat-compaction-progress-label,
+.chat-compaction-highlight {
+  display: inline-flex;
   align-items: center;
-  gap: 8px;
-  padding: 12px 0 4px;
-  animation: chat-compaction-progress-in 320ms var(--kv-ease-standard) both;
+  gap: 6px;
+  white-space: nowrap;
 }
 
 .chat-compaction-progress-label {
-  font-size: 11px;
-  white-space: nowrap;
+  position: relative;
+}
+
+.chat-compaction-highlight {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  color: var(--text);
+  mask-image: linear-gradient(90deg, transparent, rgb(0 0 0 / 12%) 15%, rgb(0 0 0 / 55%) 35%, black 50%, rgb(0 0 0 / 55%) 65%, rgb(0 0 0 / 12%) 85%, transparent);
+  mask-size: 4.5rem 100%;
+  mask-repeat: no-repeat;
+  animation: chat-compaction-sweep 2.2s steps(30) infinite;
+}
+
+@keyframes chat-compaction-sweep {
+  from { mask-position: -4.5rem 0; }
+  to { mask-position: calc(100% + 4.5rem) 0; }
+}
+
+@media (prefers-reduced-motion: reduce), (forced-colors: active) {
+  .chat-compaction-highlight {
+    display: none;
+    animation: none;
+  }
 }
 
 .chat-compaction-summary {
@@ -2322,23 +2337,12 @@ button.chat-composer-status-item:hover {
   }
 }
 
-@keyframes chat-compaction-divider-in {
+@keyframes chat-timeline-divider-in {
   from {
     opacity: 0;
   }
   to {
     opacity: 1;
-  }
-}
-
-@keyframes chat-compaction-progress-in {
-  from {
-    opacity: 0;
-    transform: translateY(4px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
   }
 }
 
@@ -2442,11 +2446,9 @@ button.chat-composer-status-item:hover {
   .chat-motion-row,
   .chat-motion-soft-pulse,
   .chat-motion-search-reveal,
-  .chat-compaction-divider--pre-enter,
-  .chat-compaction-divider--animate,
-  .chat-compaction-divider--animate .chat-compaction-divider-line,
-  .chat-compaction-divider--animate .chat-compaction-divider-content,
-  .chat-compaction-progress {
+  .chat-timeline-divider--animate,
+  .chat-timeline-divider--animate .chat-timeline-divider-line,
+  .chat-timeline-divider--animate .chat-timeline-divider-content {
     animation: none;
   }
 

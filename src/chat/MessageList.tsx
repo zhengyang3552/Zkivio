@@ -1,11 +1,13 @@
 import { ErrorNotice } from '../components/AppNotice'
 import { Button } from '../components/Button'
+import { chatApi } from './api'
+import { notifyError } from '../components/appNoticeStore'
 import {
-  memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState,
+  memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore,
   type ComponentProps,
 } from 'react'
 import { flushSync } from 'react-dom'
-import { ChevronDown, RotateCw } from 'lucide-react'
+import { ChevronDown, CircleStop, GitFork, RotateCw } from 'lucide-react'
 import {
   observeElementRect as observeVirtualRect,
   useVirtualizer,
@@ -14,7 +16,8 @@ import {
   type Virtualizer,
 } from '@tanstack/react-virtual'
 import type { AgentPlanState, ChatMessage, ChatToolArtifact, Conversation, ConversationContextState, DegradedAnswer } from './types'
-import { isQueuedSubmitted, type QueuedMessage } from './hooks/useMessageQueue'
+import type { QueuedMessage } from './hooks/useMessageQueue'
+import { QueuedMessages } from './QueuedMessages'
 import { isNativeTaskToolCall, isSubagentTimelineSegment, userSteerId, userFollowUpId } from './segments'
 import { MessageBubble, type TurnWorkDisclosure } from './MessageBubble'
 import { DegradedAnswerCard } from './DegradedAnswerCard'
@@ -28,11 +31,12 @@ import { MessageContextMenu, type MessageMenuAnchor } from './MessageContextMenu
 import { AddSelectionToChat } from './AddSelectionToChat'
 import { isMobilePlatform } from './platform'
 import { copyToClipboard } from '../utils/clipboard'
+import { AgentHandoffDivider, TimelineDivider, TurnModelDivider } from './TimelineDivider'
 import { CompactionDivider } from './CompactionDivider'
 import { CompactionInProgress } from './CompactionInProgress'
 import { CompactionSummaryPanel } from './CompactionSummaryPanel'
 import { ContextClearDivider } from './ContextClearDivider'
-import { resolveCompactionBoundaries, resolvePendingCompactionAfterIndex, type CompactionBoundaryView } from './compactionBoundary'
+import { resolveCompactionBoundaries, type CompactionBoundaryView } from './compactionBoundary'
 import { resolveClearBoundaries, type ContextClearBoundaryView } from './contextClearBoundary'
 import { hasAgentPlanText } from './agentPlan'
 import { artifactId } from './artifactPresentation'
@@ -47,10 +51,11 @@ import { getSnapshot, useLiveStreamSnapshot, useStreamCoarse, useStreamSelector 
 import type { ConversationStreamSnapshot } from './conversationRuns'
 import { StreamStatusLine } from './StreamStatusLine'
 import { getActiveGroup, useGroupVersion } from './groupStreamingStore'
-import { ScrollFollowingContext, useScrollFollow } from './scroll/useScrollFollow'
+import { isNestedColumnInput, ScrollFollowingContext, useScrollFollow } from './scroll/useScrollFollow'
 import { usePresence } from './dock/workspacePanelMotion'
 import {
   chatMessageLayoutRevision,
+  chatMessageReadingRevision,
   correctCachedChatRow,
   estimateMessageRenderHeight,
   estimateMessageRenderCost,
@@ -76,7 +81,10 @@ import {
 import { createLiveRowModel } from './liveRowModel'
 import { useLiveRowMeasurement } from './hooks/useLiveRowMeasurement'
 import { useChatWidthLayout } from './hooks/useChatWidthLayout'
-import { readingGroupRowKey, recallChatReadingPosition, rememberChatReadingPosition } from './chatReadingPosition'
+import {
+  captureLiveReadingPosition, readingGroupRowKey, resolveChatReadingBlock,
+  recallChatReadingPosition, rememberChatReadingPosition, type ChatReadingBlock, type ChatReadingPosition,
+} from './chatReadingPosition'
 import { EMPTY_HISTORY_ARTIFACTS, EMPTY_HISTORY_DIRECTORY } from './conversationHistoryWindow'
 
 
@@ -106,12 +114,23 @@ export interface MessageListProps {
   conversationId?: string | null
   messages: ChatMessage[]
   pendingInjections?: QueuedMessage[]
+  canInsertQueuedMessage?: boolean
+  onInsertQueuedMessage?: (id: string) => void
+  onRemoveQueuedMessage?: (id: string) => void
+  onRestoreQueuedMessage?: (id: string) => void
+  agentHandoffs?: Conversation['agent_handoffs']
+  externalHistory?: Conversation['external_history']
+  forkOrigin?: Conversation['forked_from']
+  onOpenConversation?: (id: string) => void
+  historyGap?: Conversation['history_gap']
   historyStart?: number
+  historyRevision?: number
+  historyTurnCount?: number
   historyDirectory?: NonNullable<Conversation['history_directory']>
   historyArtifacts?: ChatToolArtifact[]
-  onLoadOlder?: () => void | Promise<void>
+  onLoadHistory?: (edge: 'older' | 'gap-start' | 'gap-end') => void | Promise<void>
   historyLoadError?: string | null
-  onFocusHistoryMessage?: (conversationId: string, messageId: string, signal: AbortSignal) => void | Promise<void>
+  onFocusHistoryMessage?: (conversationId: string, messageId: string, signal: AbortSignal, anchorMessageId?: string) => void | Promise<void>
   renderRequestId?: number
   onInitialRender?: (conversationId: string, requestId: number) => void
   agentPlanState?: AgentPlanState | null
@@ -134,15 +153,19 @@ export interface MessageListProps {
   onSetGroupSelection?: (groupId: string, messageId: string) => void
   contextState?: ConversationContextState | null
   compactionInProgress?: boolean
-  animateCompactionBoundaryId?: string | null
   animateClearBoundaryId?: string | null
   lang?: Lang
   /** 全局搜索：打开会话后滚到该消息并短暂高亮。 */
   focusMessageId?: string | null
+  focusReasoning?: boolean
   onFocusMessageHandled?: () => void
 }
 
 const LIST_EDGE_PADDING_PX = 16
+// 只在状态行已有的上内边距（StreamStatusLine 的 py-2）内缓动，保留普通消息间距。
+const STATUS_LINE_MAX_LAG_PX = 8
+// 尾部容器的下内边距（tail 的 pb-0.5）；贴底固定时墨墨停在完全滚到底时的同一位置。
+const TAIL_BOTTOM_PADDING_PX = 2
 // Per-frame cap on pre-paint row corrections; React's own limit is 50 nested updates.
 const MAX_COMMIT_ROW_CORRECTIONS = 4
 const MESSAGE_NAVIGATOR_MIN_TURNS = 2
@@ -180,9 +203,11 @@ type HistoryRenderItem =
   | { kind: 'spacer'; key: 'padding-top' | 'padding-bottom'; size: number }
   | { kind: 'message'; key: string; message: ChatMessage; sentModels?: GroupModelLabel[] }
   | { kind: 'group'; key: string; groupId: string; messages: ChatMessage[] }
-  | { kind: 'compaction-divider'; key: string; boundary: CompactionBoundaryView; animate: boolean }
+  | { kind: 'agent-handoff'; key: string; handoff: NonNullable<Conversation['agent_handoffs']>[number]; pending: boolean }
+  | { kind: 'fork-origin'; key: string; sourceId: string; title: string }
+  | { kind: 'interruption'; key: string; message: ChatMessage }
+  | { kind: 'compaction-divider'; key: string; boundary: CompactionBoundaryView }
   | { kind: 'compaction-summary'; key: string; boundary: CompactionBoundaryView }
-  | { kind: 'compaction-progress'; key: string; afterIndex: number }
   | { kind: 'context-clear-divider'; key: string; boundary: ContextClearBoundaryView; animate: boolean }
 
 type LiveBubbleState = {
@@ -203,7 +228,7 @@ type LiveRenderItem =
   }
 
 type RenderItem = HistoryRenderItem | LiveRenderItem
-  | { kind: 'error'; key: 'error'; text: string; retryMessageId: string | null }
+  | { kind: 'error'; key: 'error'; degraded: DegradedAnswer; retryMessageId: string | null }
 
 function readingRowKey(item: RenderItem): string {
   if (item.kind === 'message') return item.message.id
@@ -212,19 +237,23 @@ function readingRowKey(item: RenderItem): string {
   return item.key
 }
 
-function measurementKey(item: RenderItem): string {
+function rowRevision(item: RenderItem, messageRevision: (message: ChatMessage) => string): string {
   if (item.kind === 'message') {
-    return `${readingRowKey(item)}:${chatMessageLayoutRevision(item.message)}`
+    return `${readingRowKey(item)}:${messageRevision(item.message)}`
   }
   if (item.kind === 'group') {
     return `${readingRowKey(item)}:${item.messages.map((message) => [
       message.id,
       message.provider_id ?? message.providerId ?? '',
       message.model ?? '',
-      chatMessageLayoutRevision(message),
+      messageRevision(message),
     ].join(':')).join('|')}`
   }
   return item.key
+}
+
+function measurementKey(item: RenderItem): string {
+  return rowRevision(item, chatMessageLayoutRevision)
 }
 
 function streamErrorDegraded(error: string, t: I18n): DegradedAnswer {
@@ -336,7 +365,15 @@ function MessageListBase({
   waitingForBackgroundTasks = false,
   conversationId,
   messages: storedMessages,
+  agentHandoffs,
+  externalHistory,
+  forkOrigin,
+  onOpenConversation,
   pendingInjections,
+  canInsertQueuedMessage,
+  onInsertQueuedMessage,
+  onRemoveQueuedMessage,
+  onRestoreQueuedMessage,
   renderRequestId = 0,
   onInitialRender,
   agentPlanState = null,
@@ -353,22 +390,54 @@ function MessageListBase({
   onSaveMessageToNote,
   onExecuteAgentPlan,
   onRetryLastUser,
-  groupSelections = {},
+  groupSelections,
   onSetGroupSelection,
   contextState = null,
   compactionInProgress = false,
-  animateCompactionBoundaryId = null,
   animateClearBoundaryId = null,
   lang = 'zh',
   focusMessageId = null,
+  focusReasoning = false,
   onFocusMessageHandled,
+  historyGap,
   historyStart = 0,
-  historyDirectory = EMPTY_HISTORY_DIRECTORY,
+  historyDirectory: windowDirectory = EMPTY_HISTORY_DIRECTORY,
+  historyRevision,
+  historyTurnCount,
   historyArtifacts = EMPTY_HISTORY_ARTIFACTS,
-  onLoadOlder,
+  onLoadHistory,
   historyLoadError,
   onFocusHistoryMessage,
 }: MessageListProps) {
+  // The turn rail reads its full directory only when the reader uses it. Keep
+  // the window anchors available while a request is pending or superseded.
+  const [railInterest, setRailInterest] = useState<string | null>(null)
+  const [directory, setDirectory] = useState<{
+    id: string; revision: number; entries: NonNullable<Conversation['history_directory']>
+  }>()
+  const completeDirectory = directory && directory.id === conversationId && directory.revision === historyRevision
+    ? directory.entries : undefined
+  const historyDirectory = completeDirectory ?? windowDirectory
+  const paged = Boolean(historyGap || historyStart > 0)
+  const openRail = useCallback(() => setRailInterest(conversationId ?? null), [conversationId])
+  useEffect(() => {
+    if (!paged || !conversationId || railInterest !== conversationId
+      || historyRevision === undefined || completeDirectory) return
+    let current = true
+    void chatApi.getConversationDirectory(conversationId).then(result => {
+      if (!current) return
+      if (result.revision === historyRevision) {
+        setDirectory({ id: conversationId, revision: result.revision, entries: result.history_directory })
+      } else {
+        setRailInterest(null)
+      }
+    }).catch((error: unknown) => {
+      if (!current) return
+      setRailInterest(null)
+      notifyError(error instanceof Error ? error.message : String(error))
+    })
+    return () => { current = false }
+  }, [completeDirectory, conversationId, historyRevision, paged, railInterest])
   // Subagent reports enter model context; their visible results live in task cards.
   // Match the reserved receipt identity, not quoted report text in ordinary messages.
   const messages = useMemo(() => storedMessages.filter(message => {
@@ -444,7 +513,11 @@ function MessageListBase({
     return messages.filter((message) => !activeMessageIds.has(message.id))
   }, [liveGroup, messages, liveMessageId, streamFrozen, streaming])
 
+  const beforeGap = useMemo(() => historyGap
+    ? new Set(storedMessages.slice(0, historyGap.start - historyStart).map(message => message.id))
+    : null, [historyGap, historyStart, storedMessages])
   const [turnWorkOverrides, setTurnWorkOverrides] = useState<ReadonlyMap<string, boolean>>(() => new Map())
+  const [temporaryTurnWork, setTemporaryTurnWork] = useState<{ conversationId: typeof conversationId; key: string } | null>(null)
   const liveHasSubagentWork = liveRowActive && !liveGroupId && liveEdges.hasSubagentWork
   const { workByMessageId, liveTurnWork } = useMemo(() => {
     const visible = new Set(historyMessages.map(message => message.id))
@@ -462,11 +535,13 @@ function MessageListBase({
         || (!hasSubagentWork && !(includeLive && liveHasSubagentWork))) return
       const key = JSON.stringify([conversationId, userId])
       const active = current && ((streaming && !streamFrozen) || waitingForBackgroundTasks)
-      const open = turnWorkOverrides.get(key) ?? (active || rows.some(message =>
-        (message.stream_outcome ?? message.streamOutcome) === 'cancelled'))
+      const open = temporaryTurnWork?.key === key || (turnWorkOverrides.get(key) ?? (active || rows.some(message =>
+        (message.stream_outcome ?? message.streamOutcome) === 'cancelled')))
       const onOpenChange = (value: boolean) => {
+        setTemporaryTurnWork(current => current?.key === key ? null : current)
         setTurnWorkOverrides(previous => new Map(previous).set(key, value))
       }
+      const reveal = () => setTemporaryTurnWork({ conversationId, key })
       rows.forEach((message, index) => {
         const outcome = message.stream_outcome ?? message.streamOutcome
         workByMessageId.set(message.id, {
@@ -477,12 +552,19 @@ function MessageListBase({
             && !message.segments?.some(segment => segment.kind === 'text' && segment.phase === 'answer')
             && (!outcome || outcome === 'completed'),
           onOpenChange,
+          reveal,
         })
       })
-      if (includeLive) liveTurnWork = { active, open, showHeader: rows.length === 0, foldAnswer: false, onOpenChange }
+      if (includeLive) liveTurnWork = { active, open, showHeader: rows.length === 0, foldAnswer: false, onOpenChange, reveal }
     }
 
+    let previousBeforeGap = Boolean(beforeGap)
     for (const message of storedMessages) {
+      if (previousBeforeGap && !beforeGap?.has(message.id)) {
+        addTurn(false)
+        userId = undefined
+        previousBeforeGap = false
+      }
       const lifecycle = message.segments?.some(isSubagentTimelineSegment) ?? false
       if (message.role === 'user') {
         addTurn(false)
@@ -505,8 +587,8 @@ function MessageListBase({
     }
     addTurn(true)
     return { workByMessageId, liveTurnWork }
-  }, [conversationId, historyMessages, liveGroupId, liveHasSubagentWork, liveRowActive,
-    storedMessages, streamFrozen, streaming, turnWorkOverrides, waitingForBackgroundTasks])
+  }, [beforeGap, conversationId, historyMessages, liveGroupId, liveHasSubagentWork, liveRowActive,
+    storedMessages, streamFrozen, streaming, temporaryTurnWork, turnWorkOverrides, waitingForBackgroundTasks])
 
   // A committed answer adopts its live key for both measurements and React
   // identity. Live and historical rows share a parent in renderTail below.
@@ -679,7 +761,7 @@ function MessageListBase({
   // endNavigatorSession 的解锁 rAF 链；clear 时必须 cancel，避免卸载后 setState。
   const navigatorUnlockRafRef = useRef<number | null>(null)
   const navigatorUnlockGenerationRef = useRef(0)
-  const headingNavigationTargetRef = useRef<{ anchorId: string; targetIndex: number } | null>(null)
+  const headingNavigationTargetRef = useRef<{ anchorId: string; sourceId: string; targetIndex: number } | null>(null)
 
   // 导航「先渲染再跳」：在当前视口不动的前提下，把目标行附近强制挂进 DOM 测高。
   const [forceMountRenderIndex, setForceMountRenderIndex] = useState<number | null>(null)
@@ -693,8 +775,10 @@ function MessageListBase({
   // 跳转后 paint 前钉住。jumped=false 时只在 layout 里跳一次，避免 rAF 跳完再被测高扯。
   const navigatorHoldRef = useRef<{
     generation: number
-    targetIndex: number
+    targetIndex: number | null
     rowOffset: number | null
+    readingBlock?: ChatReadingBlock
+    focusMessageId?: string
     frames: number
     stable: number
     jumped: boolean
@@ -709,6 +793,7 @@ function MessageListBase({
     lastScrollHeight: number
   } | null>(null)
   const [navigatorHoldEpoch, setNavigatorHoldEpoch] = useState(0)
+  const [reasoningReveal, setReasoningReveal] = useState<{ messageId: string; generation: number } | null>(null)
   const [bottomHoldEpoch, setBottomHoldEpoch] = useState(0)
   // Recalculate reserve after hydrated content changes height during bottomHold.
   const [reserveEpoch, setReserveEpoch] = useState(0)
@@ -729,6 +814,7 @@ function MessageListBase({
     trackKeys: true,
     // 出字中逐行增长缓动到底；打开会话、导航与回到底部仍瞬时。
     glideGrowth: streaming && !streamFrozen,
+    glideMaxLagPx: STATUS_LINE_MAX_LAG_PX,
   })
   // 回到底部按钮：消失时收缩淡出再卸载。
   const jumpButton = usePresence(showJumpButton)
@@ -770,21 +856,32 @@ function MessageListBase({
 
   // 最后一轮回答的成员与已占用模型，整轮算一次：逐行调 isLastAssistantTurn /
   // occupiedReplyModels 是每行一次全量扫描，而且每次返回新数组，会让该行的 memo 失效。
+  const tail = useMemo(() => beforeGap ? messages.filter(message => !beforeGap.has(message.id)) : messages,
+    [beforeGap, messages])
   const lastAssistantTurn = useMemo(() => {
-    const last = messages[messages.length - 1]
+    const last = tail[tail.length - 1]
     // 最后一条是回答时，它所在的这一轮就是最后一轮。
-    const span = last ? assistantTurnSpan(messages, last.id) : null
+    const span = last ? assistantTurnSpan(tail, last.id) : null
     if (!last || !span) return null
     return {
       ids: new Set(span.siblings.map(message => message.id)),
-      occupiedModels: occupiedReplyModels(messages, last.id, sessionProviderId, sessionModel),
+      occupiedModels: occupiedReplyModels(tail, last.id, sessionProviderId, sessionModel),
     }
-  }, [messages, sessionModel, sessionProviderId])
+  }, [tail, sessionModel, sessionProviderId])
 
-  const boundaries = useMemo(
-    () => resolveCompactionBoundaries(messages, contextState),
-    [contextState, messages],
-  )
+  const boundaries = useMemo(() => {
+    const resolved = resolveCompactionBoundaries(messages, contextState)
+    if (!paged || !resolved.length) return resolved
+    // A split point can be on screen while the actual divider is in an
+    // unloaded interval. Only use a fallback confirmed by the stored directory.
+    const anchors = new Map(historyDirectory.filter(entry => entry.kind === 'compaction')
+      .map(entry => [entry.id, entry.message_id]))
+    return resolved.filter(({ record, afterIndex }) => {
+      const anchor = anchors.get(`compaction-${record.id}`) ?? record.display_after_message_id
+        ?? record.displayAfterMessageId ?? record.source_until_message_id ?? record.sourceUntilMessageId
+      return messages[afterIndex]?.id === anchor
+    })
+  }, [contextState, historyDirectory, paged, messages])
 
   const clearBoundaries = useMemo(
     () => resolveClearBoundaries(messages, contextState),
@@ -813,15 +910,6 @@ function MessageListBase({
 
   const folded = useMemo(() => foldMessageGroups(historyMessages), [historyMessages])
 
-  const pendingCompactionAfterIndex = useMemo(
-    () => (
-      compactionInProgress
-        ? resolvePendingCompactionAfterIndex(messages, contextState, animateCompactionBoundaryId)
-        : null
-    ),
-    [animateCompactionBoundaryId, compactionInProgress, contextState, messages],
-  )
-
   const appendCompactionItems = useCallback((
     list: HistoryRenderItem[],
     afterIndex: number,
@@ -834,7 +922,6 @@ function MessageListBase({
         kind: 'compaction-divider',
         key: `compaction-divider-${recordId}`,
         boundary,
-        animate: animateCompactionBoundaryId === recordId,
       })
       list.push({
         kind: 'compaction-summary',
@@ -842,25 +929,12 @@ function MessageListBase({
         boundary,
       })
     }
-  }, [animateCompactionBoundaryId, boundariesByAfterIndex])
+  }, [boundariesByAfterIndex])
 
   const appendCompactionSlot = useCallback((
     list: HistoryRenderItem[],
     afterIndex: number,
   ) => {
-    const hasBoundary = boundariesByAfterIndex.has(afterIndex)
-    if (
-      compactionInProgress
-      && pendingCompactionAfterIndex === afterIndex
-      && !hasBoundary
-    ) {
-      list.push({
-        kind: 'compaction-progress',
-        key: `compaction-progress-after-${afterIndex}`,
-        afterIndex,
-      })
-      return
-    }
     appendCompactionItems(list, afterIndex)
     const clears = clearBoundariesByAfterIndex.get(afterIndex)
     if (!clears) return
@@ -876,10 +950,7 @@ function MessageListBase({
   }, [
     appendCompactionItems,
     animateClearBoundaryId,
-    boundariesByAfterIndex,
     clearBoundariesByAfterIndex,
-    compactionInProgress,
-    pendingCompactionAfterIndex,
   ])
 
   // The row claims its stable key before the first token. Content is not part of
@@ -909,11 +980,39 @@ function MessageListBase({
   }, [error, liveGroup, liveMessageId, liveRowKey, streamFrozen, streaming])
   // 历史项只在消息/压缩边界/组模型身份变化时重建。高频流式文本不进入依赖；
   // live 行单独挂在 virtualizer 外的文档流尾部。
-  const historyItems = useMemo<HistoryRenderItem[]>(() => {
+  const { historyItems, gapIndex } = useMemo(() => {
     const list: HistoryRenderItem[] = [
       { kind: 'spacer', key: 'padding-top', size: LIST_EDGE_PADDING_PX },
     ]
 
+    const sourceId = forkOrigin?.conversation_id ?? forkOrigin?.conversationId
+    const forkRow = sourceId && forkOrigin
+      ? { kind: 'fork-origin' as const, key: `fork-${sourceId}`, sourceId, title: forkOrigin.title }
+      : null
+    const forkAnchor = forkOrigin?.display_after_message_id ?? forkOrigin?.message_id ?? forkOrigin?.messageId
+    // Old forks may exclude their source anchor. Only fall back to the top when
+    // the complete history is loaded and the anchor really is absent.
+    if (forkRow && !paged && (!forkAnchor || !messageIndexById.has(forkAnchor))) list.push(forkRow)
+
+    const handoffsByAnchor = new Map(agentHandoffs?.map(handoff => [handoff.after_message_id, handoff]))
+    // A CLI slash command can append messages without dispatching the waiting handoff.
+    const awaitingDispatch = externalHistory?.method === 'ProviderHandoff' && externalHistory.delivery.state === 'Ready'
+      ? externalHistory.through_message_id : null
+    const appendBoundaries = (index: number) => {
+      appendCompactionSlot(list, index)
+      const anchor = messages[index].id
+      const handoff = handoffsByAnchor.get(anchor)
+      if (handoff) list.push({
+        kind: 'agent-handoff', key: `handoff-${anchor}`, handoff, pending: anchor === awaitingDispatch || index === messages.length - 1,
+      })
+    }
+
+    const appendInterruption = (message: ChatMessage) => {
+      const outcome = message.stream_outcome ?? message.streamOutcome
+      if (outcome === 'cancelled' || outcome === 'interrupted') {
+        list.push({ kind: 'interruption', key: `interrupted-${message.id}`, message })
+      }
+    }
     // 多模型一问多答（任务 06-30）：把同一 group_id 的连续 assistant 消息折成一个 group item，
     // 横向并排多列；其余消息线性 push（折叠逻辑是纯函数 foldMessageGroups，便于单测）。
     // R8：先收集 group_id → 本次所发模型列表，给该组对应 user 消息加模型标签行。
@@ -941,7 +1040,12 @@ function MessageListBase({
       )
     }
 
+    // The gap is a paging boundary between real rows and has no visual height.
+    let gapIndex: number | null = null
     for (const item of folded) {
+      if (beforeGap && gapIndex === null && !beforeGap.has(item.type === 'group' ? item.messages[0].id : item.message.id)) {
+        gapIndex = list.length
+      }
       if (item.type === 'group') {
         list.push({
           kind: 'group',
@@ -951,34 +1055,51 @@ function MessageListBase({
         })
         const boundaryIndices = new Set<number>()
         for (const message of item.messages) {
+          appendInterruption(message)
+          if (forkRow && message.id === forkAnchor) list.push(forkRow)
           const index = messageIndexById.get(message.id)
           if (index != null) boundaryIndices.add(index)
         }
         for (const index of boundaryIndices) {
-          appendCompactionSlot(list, index)
+          appendBoundaries(index)
         }
       } else {
         const message = item.message
         const groupId = message.role === 'user' ? (message.group_id ?? message.groupId ?? null) : null
         const sentModels = groupId ? sentModelsByGroup.get(groupId) : undefined
         list.push({ kind: 'message', key: liveRowModel.resolveMessageKey(message.id), message, sentModels })
+        appendInterruption(message)
+        if (forkRow && message.id === forkAnchor) list.push(forkRow)
         const index = messageIndexById.get(message.id)
-        if (index != null) appendCompactionSlot(list, index)
+        if (index != null) appendBoundaries(index)
       }
     }
 
-    return list
+    return { historyItems: list, gapIndex: beforeGap ? gapIndex ?? list.length : null }
   // liveRowKey / origins intentionally omitted: settle aliases are applied when
   // historyMessages/folded change (the twin re-enters history). Token frames must
   // not rebuild committed rows.
-  }, [appendCompactionSlot, folded, liveGroupModels, liveRowModel, messageIndexById])
+  }, [agentHandoffs, appendCompactionSlot, beforeGap, externalHistory, folded, forkOrigin, messages, paged, liveGroupModels, liveRowModel, messageIndexById])
 
   const errorItem = useMemo<RenderItem | null>(() => {
-    if (!error) return null
-    const last = messages[messages.length - 1]
-    const retryMessageId = last && last.role === 'user' ? last.id : null
-    return { kind: 'error', key: 'error', text: error, retryMessageId }
-  }, [error, messages])
+    const last = tail.at(-1)
+    const retryMessageId = last?.role === 'user' ? last.id : null
+    if (error) {
+      const saved = last?.role === 'assistant' && last.stream_outcome === 'error' ? last.degraded : null
+      const degraded = saved && (saved.detail === error || saved.reason === error)
+        ? saved
+        : streamErrorDegraded(error, i18n[lang])
+      return { kind: 'error', key: 'error', degraded, retryMessageId }
+    }
+    // 只显示本轮最近的失败，下一条用户消息自然结束它的展示。
+    for (let i = tail.length - 1; i >= 0 && tail[i].role === 'assistant'; i--) {
+      const degraded = tail[i].degraded
+      if (degraded && degraded.kind !== 'collaboration_incomplete') {
+        return { kind: 'error', key: 'error', degraded, retryMessageId: null }
+      }
+    }
+    return null
+  }, [error, lang, tail])
 
   const [multiAnswerViewMode] = useMultiAnswerViewMode()
   const hasWideGroups = multiAnswerViewMode === 'columns'
@@ -988,6 +1109,8 @@ function MessageListBase({
     () => conversationId ? recallChatReadingPosition(conversationId) : null,
     [conversationId],
   )
+  const animateLiveEntrance = !liveItem || rememberedReadingPosition?.following !== false
+    || rememberedReadingPosition.rowKey !== readingRowKey(liveItem)
   const { liveRowRef, getLiveRowSize, measureRow } = useLiveRowMeasurement(layoutKey, liveRowKey)
   const measurementRevision = useMemo(
     () => historyItems.map(measurementKey).join('|'),
@@ -996,6 +1119,7 @@ function MessageListBase({
 
   // Persistent measurements apply only to history. The live handoff has one
   // temporary estimate, consumed by measureRow when the committed row mounts.
+  const viewportHeight = viewportEl?.clientHeight || 800
   const estimatedSizeByKey = useMemo(() => {
     const map = new Map<string, number>()
     for (const item of historyItems) {
@@ -1009,9 +1133,13 @@ function MessageListBase({
         map.set(item.key, cached)
         continue
       }
-      const messages = item.kind === 'message'
+      let messages = item.kind === 'message'
         ? [item.message]
         : item.kind === 'group' ? item.messages : []
+      if (item.kind === 'group' && multiAnswerViewMode === 'tabs') {
+        const active = messages.find(message => message.id === groupSelections?.[item.groupId]) ?? messages[0]
+        messages = active ? [active] : []
+      }
       let cost = 0
       let height = 0
       for (const message of messages) {
@@ -1029,7 +1157,7 @@ function MessageListBase({
           attachmentCount: (message.attachments ?? []).length,
           artifactCount,
         })
-        height += estimateMessageRenderHeight({
+        const messageHeight = estimateMessageRenderHeight({
           texts,
           // Ordinary replies keep their reading width even when a group widens the list.
           width: Math.min(contentWidth, 848),
@@ -1037,6 +1165,13 @@ function MessageListBase({
           attachmentCount: (message.attachments ?? []).length,
           artifactCount,
         })
+        height = Math.max(height, messageHeight)
+      }
+      // Columns scroll independently inside one height-limited row. A tabbed
+      // group lays out only its active answer. Both also render a model picker.
+      if (item.kind === 'group') {
+        if (multiAnswerViewMode === 'columns') height = Math.min(height, viewportHeight)
+        height += 48
       }
       const base = item.kind === 'group' ? 180 : 88
       // Mount cost decides the virtualized window; row size must be estimated in
@@ -1044,7 +1179,7 @@ function MessageListBase({
       map.set(item.key, Math.max(base, height + (cost > 800 ? 24 : 0)))
     }
     return map
-  }, [contentWidth, historyItems, layoutKey])
+  }, [contentWidth, groupSelections, historyItems, layoutKey, multiAnswerViewMode, viewportHeight])
 
   // Live is not a virtualizer row — chrome tail below carries live +
   // status/error/send-reserve, so token growth never remeasures a combined tail.
@@ -1094,7 +1229,6 @@ function MessageListBase({
     for (const item of initialMeasurementsCache) switchingVirtualizer.itemSizeCache.set(item.key, item.size)
   }
   const widthAnchorIndex = widthAnchorRef.current?.index ?? null
-  const viewportHeight = viewportEl?.clientHeight || 800
   const virtualizer = useVirtualizer<HTMLDivElement, HTMLDivElement>({
     count: itemCount,
     enabled: true,
@@ -1176,11 +1310,19 @@ function MessageListBase({
       let to = range.endIndex
       let height = 0
       while (from > 0 && range.startIndex - from < range.overscan && height < budget) {
-        height += rowHeight(--from)
+        const nextHeight = height + rowHeight(from - 1)
+        // Keep the immediate scroll neighbor, but don't mount a whole large
+        // reply beyond it just because the preceding short rows fit.
+        if (from !== range.startIndex && nextHeight > budget) break
+        height = nextHeight
+        from--
       }
       height = 0
       while (to < range.count - 1 && to - range.endIndex < range.overscan && height < budget) {
-        height += rowHeight(++to)
+        const nextHeight = height + rowHeight(to + 1)
+        if (to !== range.endIndex && nextHeight > budget) break
+        height = nextHeight
+        to++
       }
       let indexes = Array.from({ length: to - from + 1 }, (_, index) => from + index)
       // 消息导航：目标行附近强制挂载渲染测高，再一次性跳转。
@@ -1363,12 +1505,20 @@ function MessageListBase({
       if (!viewportEl) return
       if (conversationId) {
         const scrollTop = viewportEl.scrollTop
-        const anchor = virtualizer.getVirtualItems().find((row) => row.end > scrollTop && itemAt(row.index)?.kind !== 'spacer')
+        const anchor = virtualizer.getVirtualItems().find(row => {
+          const kind = itemAt(row.index)?.kind
+          return row.end > scrollTop && kind !== 'spacer'
+        })
         const item = anchor ? itemAt(anchor.index) : null
-        rememberChatReadingPosition(conversationId, {
-          following: followHandle.isFollowing(),
+        const following = followHandle.isFollowing()
+        const livePosition = following ? null : captureLiveReadingPosition(viewportEl, layoutKey)
+        rememberChatReadingPosition(conversationId, livePosition ?? {
+          following,
           rowKey: item ? readingRowKey(item) : null,
-          rowRevision: item ? measurementKey(item) : null,
+          anchorMessageId: item?.kind === 'agent-handoff' ? item.handoff.after_message_id : item?.kind === 'message' || item?.kind === 'interruption' ? item.message.id : item?.kind === 'group'
+            ? item.messages[0].id : item && 'boundary' in item ? messages[item.boundary.afterIndex]?.id
+              : undefined,
+          rowRevision: item ? rowRevision(item, chatMessageReadingRevision) : null,
           rowOffset: anchor ? scrollTop - anchor.start : 0,
           scrollTop,
           layoutKey,
@@ -1388,59 +1538,83 @@ function MessageListBase({
 
   const pageAnchorRef = useRef<{ key: string; revision: string; offset: number } | null>(null)
   const historyNavigationRef = useRef<AbortController | null>(null)
+  const wheelHistoryEdgeRef = useRef<'gap-start' | 'gap-end' | null>(null)
   const cancelHistoryNavigation = useCallback(() => {
     historyNavigationRef.current?.abort()
     historyNavigationRef.current = null
   }, [])
-  useEffect(() => cancelHistoryNavigation, [cancelHistoryNavigation, conversationId])
-  const previousHistoryRef = useRef({ conversationId, historyStart })
-  const capturePageAnchor = useCallback(() => {
-    if (!viewportEl || historyStart === 0) return
+  useEffect(() => {
+    wheelHistoryEdgeRef.current = null
+    return cancelHistoryNavigation
+  }, [cancelHistoryNavigation, conversationId])
+  const previousHistoryRef = useRef({ conversationId, historyStart, historyGap })
+  const capturePageAnchor = useCallback((edge?: 'older' | 'gap-start' | 'gap-end') => {
+    if (!viewportEl || (!historyGap && historyStart === 0)) return
     // Use the measurement at the actual offset, as ZCode does. The mounted
     // overscan window can still describe the previous position during a wheel.
     const atOffset = virtualizer.getVirtualItemForOffset(viewportEl.scrollTop)
-    const row = atOffset && itemAt(atOffset.index)?.kind !== 'spacer' ? atOffset
-      : virtualizer.measurementsCache.find((item) => item.end > viewportEl.scrollTop
-        && itemAt(item.index)?.kind !== 'spacer')
+    // A large scroll can cross the boundary in one frame. Keep the anchor on
+    // the side being extended so the new page stays within the reader's reach.
+    let row = atOffset
+    if (row && gapIndex !== null) {
+      if (edge === 'gap-start' && row.index >= gapIndex) row = virtualizer.measurementsCache[gapIndex - 1]
+      if (edge === 'gap-end' && row.index < gapIndex) row = virtualizer.measurementsCache[gapIndex]
+    }
+    if (!row || itemAt(row.index)?.kind === 'spacer') {
+      row = virtualizer.measurementsCache.find(item => item.end > viewportEl.scrollTop && itemAt(item.index)?.kind !== 'spacer')
+    }
     const item = row ? itemAt(row.index) : null
     if (row && item) pageAnchorRef.current = {
       key: item.key, revision: measurementKey(item), offset: viewportEl.scrollTop - row.start,
     }
-  }, [historyStart, itemAt, viewportEl, virtualizer])
+  }, [gapIndex, historyGap, historyStart, itemAt, viewportEl, virtualizer])
   const olderHistoryRequestRef = useRef<{ conversationId: string | null | undefined } | null>(null)
-  const requestOlderHistory = useCallback(() => {
-    if (!viewportEl || !onLoadOlder || historyStart === 0
+  const requestHistory = useCallback((edge: 'older' | 'gap-start' | 'gap-end') => {
+    if (!viewportEl || !onLoadHistory || (edge === 'older' ? historyStart === 0 : !historyGap)
       || (olderHistoryRequestRef.current && olderHistoryRequestRef.current.conversationId === conversationId)) return
     cancelHistoryNavigation()
-    capturePageAnchor()
+    capturePageAnchor(edge)
     followHandle.releaseFollow()
     const request = { conversationId }
     olderHistoryRequestRef.current = request
     void (async () => {
       try {
-        await onLoadOlder()
+        await onLoadHistory(edge)
       } finally {
         if (olderHistoryRequestRef.current === request) olderHistoryRequestRef.current = null
       }
     })()
-  }, [cancelHistoryNavigation, capturePageAnchor, conversationId, followHandle, historyStart, onLoadOlder, viewportEl])
+  }, [cancelHistoryNavigation, capturePageAnchor, conversationId, followHandle, historyGap, historyStart, onLoadHistory, viewportEl])
 
   // ZCode prefetches two viewports before the loaded history edge. Keep paging
   // out of initial bottom restoration and explicit message-navigation holds.
   const prefetchOlderHistory = useCallback((allowUnscrollable = false) => {
     if (!viewportEl || (followHandle.isFollowing() && !allowUnscrollable) || navigationLockRef.current
       || historyNavigationRef.current) return
-    if (viewportEl.scrollTop <= Math.max(64, viewportEl.clientHeight * 2)) requestOlderHistory()
-  }, [followHandle, requestOlderHistory, viewportEl])
+    const threshold = Math.max(64, viewportEl.clientHeight * 2)
+    if (historyStart > 0 && viewportEl.scrollTop <= 64) {
+      requestHistory('older')
+      return
+    }
+    if (gapIndex !== null) {
+      const boundary = virtualizer.measurementsCache[gapIndex]?.start ?? virtualizer.getTotalSize()
+      if (boundary <= viewportEl.scrollTop + viewportEl.clientHeight + threshold
+        && boundary >= viewportEl.scrollTop - threshold) {
+        requestHistory(wheelHistoryEdgeRef.current ?? (viewportEl.scrollTop <= boundary ? 'gap-start' : 'gap-end'))
+        return
+      }
+    }
+    if (viewportEl.scrollTop <= threshold) requestHistory('older')
+  }, [followHandle, gapIndex, historyStart, requestHistory, viewportEl, virtualizer])
 
   useLayoutEffect(() => {
     const previous = previousHistoryRef.current
-    previousHistoryRef.current = { conversationId, historyStart }
+    previousHistoryRef.current = { conversationId, historyStart, historyGap }
     if (previous.conversationId !== conversationId) {
       pageAnchorRef.current = null
       return
     }
-    if (historyStart >= previous.historyStart || !pageAnchorRef.current) return
+    if ((historyStart >= previous.historyStart && historyGap === previous.historyGap) || !pageAnchorRef.current) return
     const anchor = pageAnchorRef.current
     pageAnchorRef.current = null
     if (followHandle.isFollowing()) return
@@ -1453,7 +1627,7 @@ function MessageListBase({
     const start = virtualizer.measurementsCache[index]?.start
       ?? virtualizer.getOffsetForIndex(index, 'start')?.[0]
     if (start !== undefined) followHandle.restoreReadingPosition(start + anchor.offset)
-  }, [conversationId, followHandle, historyItems, historyStart, virtualizer])
+  }, [conversationId, followHandle, historyGap, historyItems, historyStart, virtualizer])
 
   useLayoutEffect(() => {
     if (!contentEl) return
@@ -1472,7 +1646,7 @@ function MessageListBase({
     return buildMessageNavigatorNodes({ folded, boundaries, clearBoundaries, renderIndexByKey })
   }, [boundaries, clearBoundaries, folded, historyItems])
   const navigatorNodes = useMemo(() => {
-    if (historyStart === 0 || historyDirectory.length === 0) return loadedNavigatorNodes
+    if ((!historyGap && historyStart === 0) || historyDirectory.length === 0) return loadedNavigatorNodes
     const loadedById = new Map(loadedNavigatorNodes.map((node) => [node.id, node]))
     const directoryNodes: MessageNavigatorNode[] = historyDirectory.map((entry) => {
       const loaded = loadedById.get(entry.id)
@@ -1488,7 +1662,7 @@ function MessageListBase({
     })
     const directoryIds = new Set(historyDirectory.map((entry) => entry.id))
     return [...directoryNodes, ...loadedNavigatorNodes.filter((node) => !directoryIds.has(node.id))]
-  }, [historyDirectory, historyStart, loadedNavigatorNodes])
+  }, [historyDirectory, historyGap, historyStart, loadedNavigatorNodes])
   const outlineItemsByOwner = useMemo(() => {
     const byOwner = new Map<string, MarkdownHeadingOutlineItem[]>()
     for (const source of outlineSources.values()) {
@@ -1514,7 +1688,7 @@ function MessageListBase({
     ? outlineItemsByOwner.get(activeOutlineOwnerId) ?? []
     : []
   navigatorNodesRef.current = loadedNavigatorNodes
-  const navigatorTurnCount = navigatorNodes.reduce(
+  const navigatorTurnCount = (paged ? historyTurnCount : undefined) ?? navigatorNodes.reduce(
     (count, node) => count + (node.kind === 'turn' ? 1 : 0),
     0,
   )
@@ -1583,6 +1757,8 @@ function MessageListBase({
 
   const endNavigatorSession = useCallback((generation: number) => {
     if (generation !== navigatorSettleGenerationRef.current) return
+    const restoredReadingPosition = navigatorHoldRef.current?.rowOffset != null
+    setReasoningReveal(reveal => reveal?.generation === generation ? null : reveal)
     const hadBottomHold = bottomHoldRef.current != null
     navigatorHoldRef.current = null
     bottomHoldRef.current = null
@@ -1595,8 +1771,14 @@ function MessageListBase({
     if (hadBottomHold) {
       setReserveEpoch((value) => value + 1)
     }
-    // force-mount 拆除后还可能有迟到测高；锁多留几帧再开。
     cancelNavigatorUnlock()
+    // A restored reader needs normal width and row compensation as soon as
+    // the hold stops aligning its row. A late ResizeObserver may run next.
+    if (restoredReadingPosition) {
+      setNavigationLock(false)
+      return
+    }
+    // force-mount 拆除后还可能有迟到测高；锁多留几帧再开。
     const unlockGeneration = navigatorUnlockGenerationRef.current
     let remaining = NAVIGATOR_UNLOCK_FRAMES
     const unlockTick = () => {
@@ -1617,6 +1799,7 @@ function MessageListBase({
     cancelNavigatorSettle()
     cancelNavigatorUnlock()
     setNavigationLock(false)
+    setReasoningReveal(null)
     const hadBottomHold = bottomHoldRef.current != null
     navigatorHoldRef.current = null
     bottomHoldRef.current = null
@@ -1647,9 +1830,12 @@ function MessageListBase({
     return true
   }, [contentEl, followHandle])
 
-  const alignViewportToHeading = useCallback((anchorId: string) => {
+  const alignViewportToHeading = useCallback((anchorId: string, sourceId: string) => {
     const el = scrollRef.current
-    const heading = contentEl?.querySelector(`#${CSS.escape(anchorId)}`) as HTMLElement | null
+    // A recycled process block reserves its height. Align there first so the
+    // observer mounts the Markdown, then the navigation hold aligns its heading.
+    const heading = contentEl?.querySelector<HTMLElement>(`#${CSS.escape(anchorId)}`)
+      ?? contentEl?.querySelector<HTMLElement>(`[data-chat-work-sources~="${CSS.escape(encodeURIComponent(sourceId))}"]`)
     if (!heading || !el) return false
     const column = heading.closest<HTMLElement>('.chat-message-group-col-body')
     if (column) {
@@ -1665,18 +1851,34 @@ function MessageListBase({
     return true
   }, [contentEl, followHandle])
 
-  const alignViewportToNavigationTarget = useCallback((targetRenderIndex: number, rowOffset: number | null = null) => {
+  const getNavigationRow = useCallback((targetRenderIndex: number | null) => contentEl?.querySelector<HTMLElement>(
+    targetRenderIndex === null ? '[data-chat-live-reading-row]' : `[data-chat-row-index="${targetRenderIndex}"]`,
+  ), [contentEl])
+
+  const alignViewportToNavigationTarget = useCallback((
+    targetRenderIndex: number | null, rowOffset: number | null = null, readingBlock?: ChatReadingBlock,
+  ) => {
     if (rowOffset !== null) {
+      const el = scrollRef.current
+      const element = getNavigationRow(targetRenderIndex)
+      if (el && element && (readingBlock || targetRenderIndex === null)) {
+        const block = readingBlock && resolveChatReadingBlock(element, readingBlock)
+        const top = (block?.element ?? element).getBoundingClientRect().top - el.getBoundingClientRect().top
+        followHandle.scrollToOffset(el.scrollTop + top + (block?.offset ?? rowOffset))
+        return true
+      }
+      if (targetRenderIndex === null) return false
       virtualizer.getTotalSize()
       const row = virtualizer.measurementsCache[targetRenderIndex]
       if (!row) return false
       followHandle.scrollToOffset(row.start + rowOffset)
       return true
     }
+    if (targetRenderIndex === null) return false
     const target = headingNavigationTargetRef.current
-    if (target?.targetIndex === targetRenderIndex && alignViewportToHeading(target.anchorId)) return true
+    if (target?.targetIndex === targetRenderIndex && alignViewportToHeading(target.anchorId, target.sourceId)) return true
     return alignViewportToRowIndex(targetRenderIndex)
-  }, [alignViewportToHeading, alignViewportToRowIndex, followHandle, virtualizer])
+  }, [alignViewportToHeading, alignViewportToRowIndex, followHandle, getNavigationRow, virtualizer])
 
   const rowHasPendingMedia = useCallback((row: HTMLElement) => {
     if (row.querySelector(NAVIGATOR_PENDING_SELECTOR)) return true
@@ -1690,11 +1892,11 @@ function MessageListBase({
   }, [])
 
 
-  const readNavigatorTargetMetrics = useCallback((targetRenderIndex: number, rowOffset: number | null = null) => {
+  const readNavigatorTargetMetrics = useCallback((
+    targetRenderIndex: number | null, rowOffset: number | null = null, readingBlock?: ChatReadingBlock,
+  ) => {
     const el = scrollRef.current
-    const row = contentEl?.querySelector(
-      `[data-chat-row-index="${targetRenderIndex}"]`,
-    ) as HTMLElement | null
+    const row = getNavigationRow(targetRenderIndex)
     if (!row || !el) {
       return { ready: false as const, height: 0, offsetPx: Number.POSITIVE_INFINITY }
     }
@@ -1713,8 +1915,11 @@ function MessageListBase({
       : null
     // Heading jumps settle at the heading, rather than waiting for the whole
     // answer's top to align (which never happens for a heading midway down it).
+    const block = readingBlock && resolveChatReadingBlock(row, readingBlock)
+    if (block?.pending) return { ready: false as const, height, offsetPx: Number.POSITIVE_INFINITY }
     const desiredOffset = rowOffset !== null
-      ? Math.max(0, Math.min(el.scrollHeight - el.clientHeight, rowRect.top - viewportRect.top + el.scrollTop + rowOffset))
+      ? Math.max(0, Math.min(el.scrollHeight - el.clientHeight, (block
+        ? block.element.getBoundingClientRect().top + block.offset : rowRect.top + rowOffset) - viewportRect.top + el.scrollTop))
       : heading
         ? Math.max(0, Math.min(el.scrollHeight - el.clientHeight,
           heading.getBoundingClientRect().top - viewportRect.top + el.scrollTop - HEADING_NAVIGATOR_TOP_INSET_PX))
@@ -1724,7 +1929,7 @@ function MessageListBase({
       height,
       offsetPx: desiredOffset == null ? Math.abs(rowRect.top - viewportRect.top) : Math.abs(el.scrollTop - desiredOffset),
     }
-  }, [contentEl, rowHasPendingMedia])
+  }, [getNavigationRow, rowHasPendingMedia])
 
   /**
    * 先渲染后跳转：
@@ -1737,6 +1942,7 @@ function MessageListBase({
   const prepareThenJumpToNavigatorNode = useCallback((
     generation: number,
     targetRenderIndex: number,
+    focusMessageId?: string,
   ) => {
     cancelNavigatorSettle()
     // 准备阶段明确解锁：force-mount 上方行测高需要 shouldAdjust 保住当前画面。
@@ -1757,6 +1963,7 @@ function MessageListBase({
         generation,
         targetIndex: targetRenderIndex,
         rowOffset: null,
+        focusMessageId,
         frames: 0,
         stable: 0,
         jumped: false,
@@ -1816,11 +2023,31 @@ function MessageListBase({
     }
 
     setNavigationLock(true)
-    alignViewportToNavigationTarget(hold.targetIndex, hold.rowOffset)
+    alignViewportToNavigationTarget(hold.targetIndex, hold.rowOffset, hold.readingBlock)
+    if (!hold.jumped && hold.focusMessageId) {
+      const target = contentEl?.querySelector<HTMLElement>(
+        `[data-message-id="${CSS.escape(hold.focusMessageId)}"]`,
+      )
+      if (target) {
+        const columns = target.closest<HTMLElement>('.chat-message-group')
+        if (columns) {
+          const area = columns.getBoundingClientRect()
+          const column = target.getBoundingClientRect()
+          if (column.left < area.left || column.right > area.right) {
+            columns.scrollLeft += column.left - area.left
+          }
+        }
+        if (target.classList.contains('kv-search-focus-flash')) {
+          target.classList.remove('kv-search-focus-flash')
+          target.getBoundingClientRect()
+        }
+        target.classList.add('kv-search-focus-flash')
+      }
+    }
     hold.jumped = true
     hold.frames += 1
 
-    const metrics = readNavigatorTargetMetrics(hold.targetIndex, hold.rowOffset)
+    const metrics = readNavigatorTargetMetrics(hold.targetIndex, hold.rowOffset, hold.readingBlock)
     const totalSize = virtualizer.getTotalSize()
     const geometryStable = metrics.ready
       && metrics.offsetPx <= NAVIGATOR_ALIGN_EPSILON_PX
@@ -1849,6 +2076,7 @@ function MessageListBase({
     return () => cancelAnimationFrame(raf)
   }, [
     alignViewportToNavigationTarget,
+    contentEl,
     endNavigatorSession,
     navigatorHoldEpoch,
     readNavigatorTargetMetrics,
@@ -1874,7 +2102,7 @@ function MessageListBase({
       if (targetId && conversationId) {
         const request = new AbortController()
         historyNavigationRef.current = request
-        void onFocusHistoryMessage?.(conversationId, targetId, request.signal)
+        void onFocusHistoryMessage?.(conversationId, targetId, request.signal, entry?.message_id)
       }
       return
     }
@@ -1908,7 +2136,7 @@ function MessageListBase({
     const generation = beginMessageNavigationHydrate()
     navigatorSettleGenerationRef.current = generation
     clearNavigatorPrepare()
-    headingNavigationTargetRef.current = { anchorId: item.anchorId, targetIndex }
+    headingNavigationTargetRef.current = { anchorId: item.anchorId, sourceId: item.sourceId, targetIndex }
     setForceMountRenderIndex(targetIndex)
     prepareThenJumpToNavigatorNode(generation, targetIndex)
   }, [
@@ -1931,91 +2159,76 @@ function MessageListBase({
     // 切换会话时清掉上一会话未完成的 settle，避免 eager / force-mount 残留；在 paint 前完成，
     // 新会话首帧不带旧会话的导航高亮、强制挂载行或右键菜单。
     clearNavigatorPrepare()
+    setTemporaryTurnWork(current => current?.conversationId === conversationId ? current : null)
     resetMessageNavigationStore()
     headingNavigationTargetRef.current = null
     updateActiveNavigatorNode(null)
     updateVisibleNavigatorNodes([])
-    setOutlineSources(new Map())
+    // Sources unregister on unmount. Clearing here would also erase the new
+    // timeline registered by child layout effects in this same commit.
     setActiveOutlineOwnerId(null)
     setActiveOutlineAnchorId(null)
     setMsgMenu(null)
   }, [clearNavigatorPrepare, conversationId, updateActiveNavigatorNode, updateVisibleNavigatorNodes])
 
-  // 全局搜索：打开会话后滚到命中消息，并短暂闪一下高亮。
-  // 「已处理 id」ref：effect deps 里有 historyItems——处理完到父级清 focusMessageId
-  // 之间若消息列表又变（落库/工具更新），不挡一道会对同一个 id 反复重跳。
-  // prop 回到 null 时重置，同一 id 之后仍可再次聚焦。
-  const handledFocusRef = useRef<string | null>(null)
+  const handledFocusRef = useRef<{ conversationId: string; messageId: string } | null>(null)
+  const [focusedGroupAnswer, setFocusedGroupAnswer] = useState<{
+    conversationId: string; groupId: string; messageId: string
+  } | null>(null)
+  const selectGroupAnswer = useCallback((groupId: string, messageId: string) => {
+    setFocusedGroupAnswer(current => current?.groupId === groupId ? null : current)
+    onSetGroupSelection?.(groupId, messageId)
+  }, [onSetGroupSelection])
   const focusedTurnWork = focusMessageId ? workByMessageId.get(focusMessageId) : undefined
+  const focusTargetIndex = useMemo(() => focusMessageId ? historyItems.findIndex(item =>
+    item.key === focusMessageId
+    || (item.kind === 'message' && item.message.id === focusMessageId)
+    || (item.kind === 'group' && item.messages.some(message => message.id === focusMessageId))
+  ) : -1, [focusMessageId, historyItems])
+  const focusWaitingForLive = Boolean(focusMessageId && (
+    (liveItem?.kind === 'streaming' && liveItem.messageId === focusMessageId)
+    || (liveItem?.kind === 'live-group' && liveGroup?.columns.some(column => column.messageId === focusMessageId))
+  ))
   useEffect(() => {
     if (!focusMessageId || !conversationId) {
       handledFocusRef.current = null
       return
     }
-    if (handledFocusRef.current === focusMessageId) return
-    if (focusedTurnWork?.foldAnswer && !focusedTurnWork.open) {
-      focusedTurnWork.onOpenChange(true)
+    if (handledFocusRef.current?.conversationId === conversationId
+      && handledFocusRef.current.messageId === focusMessageId) return
+    if (focusedTurnWork && (focusReasoning || focusedTurnWork.foldAnswer) && !focusedTurnWork.open) {
+      focusedTurnWork.reveal()
       return
     }
-    let targetIndex = -1
-    for (let i = 0; i < historyItems.length; i++) {
-      const item = historyItems[i]
-      if (item.key === focusMessageId) {
-        targetIndex = i
-        break
-      }
-      if (item.kind === 'message' && item.message.id === focusMessageId) {
-        targetIndex = i
-        break
-      }
-      if (item.kind === 'group' && item.messages.some((m) => m.id === focusMessageId)) {
-        targetIndex = i
-        break
-      }
-    }
-    if (targetIndex < 0) {
-      // 消息尚未就绪（或 id 已失效）——等 historyItems 变化再试；若始终找不到则下一轮消息变更后仍可重试。
-      // 空会话或 id 不在列表时清掉，避免卡住。
-      if (messages.length > 0) {
-        handledFocusRef.current = focusMessageId
-        onFocusMessageHandled?.()
-      }
+    if (focusTargetIndex < 0) {
+      if (focusWaitingForLive) return
+      handledFocusRef.current = { conversationId, messageId: focusMessageId }
+      onFocusMessageHandled?.()
       return
     }
 
-    handledFocusRef.current = focusMessageId
+    handledFocusRef.current = { conversationId, messageId: focusMessageId }
+    const target = historyItems[focusTargetIndex]
+    setFocusedGroupAnswer(target.kind === 'group'
+      ? { conversationId, groupId: target.groupId, messageId: focusMessageId } : null)
     followHandle.releaseFollow()
     const generation = beginMessageNavigationHydrate()
     navigatorSettleGenerationRef.current = generation
     clearNavigatorPrepare()
-    setForceMountRenderIndex(targetIndex)
-    prepareThenJumpToNavigatorNode(generation, targetIndex)
-
-    const flash = () => {
-      const el = contentEl?.querySelector(
-        `[data-message-id="${CSS.escape(focusMessageId)}"]`,
-      ) as HTMLElement | null
-      if (!el) return
-      el.classList.add('kv-search-focus-flash')
-      window.setTimeout(() => el.classList.remove('kv-search-focus-flash'), 1600)
-    }
-    // 等 force-mount + 对齐后再闪
-    const t1 = window.setTimeout(flash, 80)
-    const t2 = window.setTimeout(flash, 240)
+    if (focusReasoning) setReasoningReveal({ messageId: focusMessageId, generation })
+    setForceMountRenderIndex(focusTargetIndex)
+    prepareThenJumpToNavigatorNode(generation, focusTargetIndex, focusMessageId)
     onFocusMessageHandled?.()
-    return () => {
-      window.clearTimeout(t1)
-      window.clearTimeout(t2)
-    }
   }, [
     clearNavigatorPrepare,
-    contentEl,
     conversationId,
     focusMessageId,
+    focusReasoning,
+    focusTargetIndex,
+    focusWaitingForLive,
     focusedTurnWork,
     followHandle,
     historyItems,
-    messages.length,
     onFocusMessageHandled,
     prepareThenJumpToNavigatorNode,
   ])
@@ -2148,6 +2361,18 @@ function MessageListBase({
   ])
 
 
+  const headingLookup = useMemo(() => {
+    const byAnchor = new Map<string, MarkdownHeadingOutlineItem>()
+    const lastBySource = new Map<string, MarkdownHeadingOutlineItem>()
+    for (const items of outlineItemsByOwner.values()) {
+      for (const item of items) {
+        byAnchor.set(item.anchorId, item)
+        lastBySource.set(encodeURIComponent(item.sourceId), item)
+      }
+    }
+    return { byAnchor, lastBySource }
+  }, [outlineItemsByOwner])
+
   const syncHeadingOutlineFromDom = useCallback((readingY: number, viewportTop: number, viewportBottom: number) => {
     const el = scrollRef.current
     if (!el) return
@@ -2178,13 +2403,20 @@ function MessageListBase({
       ? column.getBoundingClientRect().top + column.clientHeight * 0.3
       : readingY
     let active: MarkdownHeadingOutlineItem | null = null
-    for (const item of items) {
-      const heading = target.querySelector(`#${CSS.escape(item.anchorId)}`) as HTMLElement | null
-      if (heading && heading.getBoundingClientRect().top <= headingReadingY) active = item
+    const byAnchor = headingLookup.byAnchor
+    for (const node of target.querySelectorAll<HTMLElement>('[data-chat-work-sources], h1[id], h2[id], h3[id]')) {
+      const bounds = node.getBoundingClientRect()
+      if (node.dataset.chatWorkSources && bounds.bottom <= headingReadingY) {
+        // Even an unmounted block above the viewport contributes its last heading.
+        const source = node.dataset.chatWorkSources.split(' ').at(-1)!
+        active = headingLookup.lastBySource.get(source) ?? active
+      } else if (node.id && bounds.top <= headingReadingY) {
+        active = byAnchor.get(node.id) ?? active
+      }
     }
     active ??= items[0] ?? null
     setActiveOutlineAnchorId((current) => current === active?.anchorId ? current : active?.anchorId ?? null)
-  }, [outlineItemsByOwner])
+  }, [headingLookup, outlineItemsByOwner])
 
   // 滚动监听：用 DOM 行几何更新导航器（兼容「上方虚拟 + 底部实挂载」）。
   // 跟随钉底由 useScrollFollow 独立处理。
@@ -2275,7 +2507,7 @@ function MessageListBase({
       } else {
         const hold = navigatorHoldRef.current
         if (hold?.jumped) {
-          alignViewportToNavigationTarget(hold.targetIndex, hold.rowOffset)
+          alignViewportToNavigationTarget(hold.targetIndex, hold.rowOffset, hold.readingBlock)
         }
       }
     }
@@ -2288,28 +2520,32 @@ function MessageListBase({
   // 下一个 scroll 事件又被 handleNavigatorScroll 的 jumpToBottom()（forceFollow）钉回，
   // gap>12 让 hold 的 stable 计数永不累积，拉锯会跑满 NAVIGATOR_HOLD_MAX_FRAMES(28)
   // + NAVIGATOR_UNLOCK_FRAMES(10) ≈ 470ms —— 体感就是「点完回底再上滚被反复拽回」。
-  // 任何以纵向为主的滚轮都直接终止当前会话：prepare 阶段取消 settle 循环，hold 阶段
-  // 走 endNavigatorSession（清 hold/force-mount、结束 eager hydrate、几帧后解锁）。
   // 阅读位置恢复也在触摸、拖动滚动条和翻页键时立即让出控制权。
   useEffect(() => {
     if (!viewportEl) return
-    const takeOver = () => {
+    const takeOver = (event: Event) => {
+      if (isNestedColumnInput(event.target, viewportEl)) return false
+      wheelHistoryEdgeRef.current = null
       cancelHistoryNavigation()
       if (navigatorHoldRef.current?.rowOffset != null) {
         clearNavigatorPrepare()
         endMessageNavigationHydrate(navigatorSettleGenerationRef.current)
       }
+      return true
     }
     const handleWheel = (event: WheelEvent) => {
-      if (Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return
-      takeOver()
+      if (event.ctrlKey || event.shiftKey || Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return
+      if (!takeOver(event)) return
+      wheelHistoryEdgeRef.current = event.deltaY > 0 ? 'gap-start' : 'gap-end'
       const sessionActive = navigationLockRef.current
         || navigatorSettleRafRef.current !== null
         || navigatorHoldRef.current !== null
         || bottomHoldRef.current !== null
       if (sessionActive) {
-        cancelNavigatorSettle()
-        endNavigatorSession(navigatorSettleGenerationRef.current)
+        // A real scroll owns the viewport immediately. Re-arming the delayed
+        // unlock on each wheel tick prevents paging during a trackpad gesture.
+        clearNavigatorPrepare()
+        endMessageNavigationHydrate(navigatorSettleGenerationRef.current)
       }
       // At the top an upward wheel may produce no scroll event; it must still
       // allow retrying a failed page (or reading a window shorter than a screen).
@@ -2332,7 +2568,7 @@ function MessageListBase({
     const handleKey = (event: KeyboardEvent) => {
       const target = event.target
       if (target instanceof HTMLElement && (target.isContentEditable || target.matches('input, textarea, select'))) return
-      if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) takeOver()
+      if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) takeOver(event)
     }
     window.addEventListener('keydown', handleKey)
     return () => {
@@ -2341,12 +2577,15 @@ function MessageListBase({
       viewportEl.removeEventListener('touchstart', takeOver)
       window.removeEventListener('keydown', handleKey)
     }
-  }, [cancelHistoryNavigation, cancelNavigatorSettle, clearNavigatorPrepare, endNavigatorSession, prefetchOlderHistory, viewportEl])
+  }, [cancelHistoryNavigation, clearNavigatorPrepare, prefetchOlderHistory, viewportEl])
 
 
   const handleDisclosureClick = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
     const button = (event.target as Element).closest<HTMLElement>('[data-chat-disclosure]')
     if (!button) return
+    // A live disclosure changes content height. Keep the current follow intent
+    // so inspecting a tool at the tail does not silently detach the next reply.
+    if (streaming && !streamFrozen && followHandle.isFollowing()) return
     cancelHistoryNavigation()
     // Capture runs before the toggle changes height, including keyboard clicks.
     // Reading details takes over from stream following and navigation holds.
@@ -2358,7 +2597,7 @@ function MessageListBase({
     disclosureAnchorRef.current = index >= 0
       ? { key: virtualizer.options.getItemKey(index), button }
       : null
-  }, [cancelHistoryNavigation, clearNavigatorPrepare, followHandle, virtualizer])
+  }, [cancelHistoryNavigation, clearNavigatorPrepare, followHandle, streamFrozen, streaming, virtualizer])
 
   // 消息区右键：读取当前选中文本 + 命中的消息，弹内置菜单。两者都空则不弹（放行给全局屏蔽）。
   const handleContextMenu = useCallback((e: React.MouseEvent) => {
@@ -2393,31 +2632,40 @@ function MessageListBase({
   const tailWrapRef = useRef<HTMLDivElement | null>(null)
   const tailSpacerRef = useRef<HTMLDivElement | null>(null)
 
-  // Switching back restores a stable row plus its offset. Search/navigation
-  // has higher priority, and a missing row falls back to the normal bottom.
+  const beginReadingRestore = useCallback((position: ChatReadingPosition, index: number | null) => {
+    const start = index === null ? null : virtualizer.measurementsCache[index]?.start
+      ?? virtualizer.getOffsetForIndex(index, 'start')?.[0]
+    clearNavigatorPrepare()
+    widthAnchorRef.current = null
+    const generation = beginMessageNavigationHydrate()
+    navigatorSettleGenerationRef.current = generation
+    navigatorHoldRef.current = {
+      generation, targetIndex: index, rowOffset: position.rowOffset, readingBlock: position.block,
+      frames: 0, stable: 0, jumped: false, lastHeight: -1, lastTotalSize: -1,
+    }
+    setForceMountRenderIndex(index)
+    setNavigationLock(true)
+    followHandle.restoreReadingPosition(start != null ? start + position.rowOffset : position.scrollTop)
+    alignViewportToNavigationTarget(index, position.rowOffset, position.block)
+    setNavigatorHoldEpoch(value => value + 1)
+  }, [alignViewportToNavigationTarget, clearNavigatorPrepare, followHandle, setNavigationLock, virtualizer, widthAnchorRef])
+
+  const restoredViewRef = useRef<{ conversationId: typeof conversationId; viewport: HTMLDivElement } | null>(null)
   useLayoutEffect(() => {
     if (!viewportEl || !widthReady) return
+    if (restoredViewRef.current?.conversationId === conversationId && restoredViewRef.current?.viewport === viewportEl) return
+    restoredViewRef.current = { conversationId, viewport: viewportEl }
+    if (focusTargetIndex >= 0 || focusWaitingForLive) return
     const saved = rememberedReadingPosition
-    if (saved && !saved.following && !focusMessageId) {
+    if (saved && !saved.following) {
       const index = historyItems.findIndex((item) => readingRowKey(item) === saved.rowKey)
-      if (index >= 0 && (!saved.rowRevision || saved.rowRevision === measurementKey(historyItems[index]))) {
-        const start = virtualizer.measurementsCache[index]?.start
-          ?? virtualizer.getOffsetForIndex(index, 'start')?.[0]
-        if (start !== undefined) {
-          clearNavigatorPrepare()
-          widthAnchorRef.current = null
-          const generation = beginMessageNavigationHydrate()
-          navigatorSettleGenerationRef.current = generation
-          navigatorHoldRef.current = {
-            generation, targetIndex: index, rowOffset: saved.rowOffset,
-            frames: 0, stable: 0, jumped: false, lastHeight: -1, lastTotalSize: -1,
-          }
-          setForceMountRenderIndex(index)
-          setNavigationLock(true)
-          followHandle.restoreReadingPosition(start + saved.rowOffset)
-          setNavigatorHoldEpoch(value => value + 1)
-          return
-        }
+      if (index >= 0 && (!saved.rowRevision || saved.rowRevision === rowRevision(historyItems[index], chatMessageReadingRevision))) {
+        beginReadingRestore(saved, index)
+        return
+      }
+      if (liveItem && readingRowKey(liveItem) === saved.rowKey) {
+        beginReadingRestore(saved, null)
+        return
       }
       if (!saved.rowKey && saved.layoutKey === layoutKey) {
         followHandle.restoreReadingPosition(saved.scrollTop)
@@ -2428,11 +2676,8 @@ function MessageListBase({
     const lastNode = navigatorNodesRef.current[navigatorNodesRef.current.length - 1]
     updateActiveNavigatorNode(lastNode?.id ?? null)
     updateVisibleNavigatorNodes(lastNode ? [lastNode.id] : [])
-  // Wait for the measured width: the initial 704px estimate can put the same
-  // row at a different offset even on a warm return. The navigation hold then
-  // keeps that row in place until its measurements settle.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [conversationId, viewportEl, widthReady])
+  }, [beginReadingRestore, conversationId, focusTargetIndex, focusWaitingForLive, followHandle, historyItems, layoutKey, liveItem,
+    rememberedReadingPosition, updateActiveNavigatorNode, updateVisibleNavigatorNodes, viewportEl, widthReady])
 
   useLayoutEffect(() => {
     if (!followHandle.isFollowing()) capturePageAnchor()
@@ -2456,22 +2701,46 @@ function MessageListBase({
   }, [conversationId, messages, followHandle, cancelHistoryNavigation])
 
   // After the row ref measures the handoff, keep following while heavy content hydrates.
-  const liveScrollHandoffRef = useRef({ conversationId, live: liveRowActive })
+  const liveScrollHandoffRef = useRef({ conversationId, live: liveRowActive, frozen: streamFrozen })
+  const [liveTransitionReading, setLiveTransitionReading] = useState<{
+    conversationId: typeof conversationId; position: ChatReadingPosition | null
+  } | null>(null)
   // WebKit can reset scrollTop when the live row leaves normal flow, before
   // layout effects run. Snapshot the detached reader before that DOM commit.
-  const handoffReadingOffset = liveScrollHandoffRef.current.live && !liveRowActive
+  const liveDisplayChanged = liveScrollHandoffRef.current.live
+    && (!liveRowActive || liveScrollHandoffRef.current.frozen !== streamFrozen)
     && liveScrollHandoffRef.current.conversationId === conversationId
-    && !followHandle.isFollowing() ? viewportEl?.scrollTop ?? null : null
+  const preserveHandoffReading = liveDisplayChanged && !followHandle.isFollowing() && viewportEl
+  const handoffReadingOffset = preserveHandoffReading ? viewportEl.scrollTop : null
+  const handoffReadingPosition = preserveHandoffReading ? captureLiveReadingPosition(viewportEl, layoutKey) : null
+  const activeReadingPosition = liveDisplayChanged ? handoffReadingPosition
+    : liveTransitionReading && liveTransitionReading.conversationId === conversationId
+      ? liveTransitionReading.position
+      : rememberedReadingPosition
   useLayoutEffect(() => {
     const previous = liveScrollHandoffRef.current
-    liveScrollHandoffRef.current = { conversationId, live: liveRowActive }
+    liveScrollHandoffRef.current = { conversationId, live: liveRowActive, frozen: streamFrozen }
     // 切换会话不是本会话的流式交接。
-    if (previous.conversationId !== conversationId || !previous.live || liveRowActive) return
-    if (!streamFollowIntentRef.current && !followHandle.isFollowing()) {
-      if (handoffReadingOffset !== null) followHandle.restoreReadingPosition(handoffReadingOffset)
-      beginStreamSettleEagerHydrate()
+    if (previous.conversationId !== conversationId) {
+      setLiveTransitionReading(null)
       return
     }
+    if (!previous.live) return
+    if (liveRowActive && previous.frozen === streamFrozen) return
+    setLiveTransitionReading({ conversationId, position: handoffReadingPosition })
+    if (!streamFollowIntentRef.current && !followHandle.isFollowing()) {
+      if (handoffReadingPosition && forceMountRenderIndexRef.current == null && !focusMessageId) {
+        const index = liveRowActive ? null : historyItems.findIndex((item) => readingRowKey(item) === handoffReadingPosition.rowKey)
+        if (index === null || index >= 0) {
+          beginReadingRestore(handoffReadingPosition, index)
+          return
+        }
+      }
+      if (handoffReadingOffset !== null) followHandle.restoreReadingPosition(handoffReadingOffset)
+      if (!liveRowActive) beginStreamSettleEagerHydrate()
+      return
+    }
+    if (liveRowActive) return
 
     cancelNavigatorSettle()
     navigatorHoldRef.current = null
@@ -2495,12 +2764,16 @@ function MessageListBase({
     }
     setBottomHoldEpoch((value) => value + 1)
   }, [
+    beginReadingRestore,
     cancelNavigatorSettle,
     conversationId,
     followHandle,
-    historyItems.length,
+    focusMessageId,
+    historyItems,
     handoffReadingOffset,
+    handoffReadingPosition,
     liveRowActive,
+    streamFrozen,
     setNavigationLock,
   ])
 
@@ -2566,17 +2839,41 @@ function MessageListBase({
     return () => observer.disconnect()
   }, [conversationId, streaming, streamFrozen, messages, historyItems, viewportEl, reserveEpoch, followHandle, virtualizer, historySize])
 
+  // 墨墨状态行：生成中贴底跟随时固定在底部（sticky），正文从它上方滚上去，不再被一行行往下挤。
+  // 离开底部、按住指针（跟随暂停）或生成结束时松开，贴着内容走。
+  const pinStatusLine = useSyncExternalStore(
+    followHandle.subscribePinning,
+    () => streaming && !streamFrozen && followHandle.isPinningBottom(),
+  )
+
   const renderItem = useCallback(
     (item: RenderItem) => {
+      const readingAnchor = activeReadingPosition?.rowKey === readingRowKey(item) ? activeReadingPosition?.block : undefined
       switch (item.kind) {
         case 'spacer':
           return <div aria-hidden="true" style={{ height: item.size }} />
+        case 'agent-handoff':
+          return <AgentHandoffDivider handoff={item.handoff} pending={item.pending} lang={lang} />
+        case 'fork-origin': {
+          const label = lang === 'zh' ? '分叉自对话' : 'Forked from conversation'
+          return <TimelineDivider label={label} action={onOpenConversation && {
+            label: `${label} · ${item.title}`, open: () => onOpenConversation(item.sourceId),
+          }}><GitFork size={13} aria-hidden="true" />{label} · {item.title}</TimelineDivider>
+        }
+        case 'interruption': {
+          const label = lang === 'zh' ? '运行已中断' : 'Run interrupted'
+          const message = item.message
+          const detail = message.degraded?.reason || ((message.group_id ?? message.groupId) && message.model)
+          return <TimelineDivider label={label}><CircleStop size={13} aria-hidden="true" />
+            {label}{detail && <span>· {detail}</span>}
+          </TimelineDivider>
+        }
         case 'message': {
           const msg = item.message
           const assistantStats = msg.role === 'assistant'
             ? assistantStreamStatsByMessageId[msg.id]
             : undefined
-          return (
+          const bubble = (
             <MessageRowBubble
               message={msg}
               conversationId={conversationId}
@@ -2586,6 +2883,8 @@ function MessageListBase({
               reasoningDurationMsBySegmentId={assistantStats?.reasoningDurationMsBySegmentId}
               sentModels={item.sentModels}
               turnWork={workByMessageId.get(msg.id)}
+              readingAnchor={readingAnchor}
+              revealReasoning={reasoningReveal?.messageId === msg.id ? reasoningReveal.generation : undefined}
               onUpdateMessage={msg.role === 'assistant' ? onUpdateMessage : undefined}
               // 编辑/重生成入口在任何 run 在飞时都不可用（AC3）。streamFrozen 也算在飞：
               // 本地取消后 send invoke 尚未返回，此窗口内触发只会被 in-flight 兜底静默吞掉
@@ -2612,9 +2911,11 @@ function MessageListBase({
               onOutlineSourceChange={handleOutlineSourceChange}
             />
           )
+          return msg.role === 'user' && msg.turn_model?.previous
+            ? <><TurnModelDivider turn={msg.turn_model} lang={lang} />{bubble}</> : bubble
         }
         case 'group': {
-          const selectedMessageId = groupSelections[item.groupId] ?? null
+          const selectedMessageId = groupSelections?.[item.groupId] ?? null
           return (
             <MessageGroup
               conversationId={conversationId}
@@ -2622,21 +2923,24 @@ function MessageListBase({
               groupId={item.groupId}
               messages={item.messages}
               selectedMessageId={selectedMessageId}
-              onSelectColumn={onSetGroupSelection}
+              focusedMessageId={focusedGroupAnswer?.conversationId === conversationId
+                && focusedGroupAnswer?.groupId === item.groupId ? focusedGroupAnswer.messageId : undefined}
+              readingAnchor={readingAnchor}
+              revealReasoning={reasoningReveal && item.messages.some(message => message.id === reasoningReveal.messageId)
+                ? reasoningReveal : undefined}
+              onSelectColumn={onSetGroupSelection || focusedGroupAnswer ? selectGroupAnswer : undefined}
               onUpdateMessage={onUpdateMessage}
               onRegenerateMessage={streaming || streamFrozen ? undefined : onRegenerateMessage}
               onReplyWithModel={
                 onReplyWithModel
                   && !streaming
                   && !streamFrozen
-                  && item.messages.some((message) => isLastAssistantTurn(messages, message.id))
+                  && item.messages.some(message => isLastAssistantTurn(tail, message.id))
                   ? onReplyWithModel
                   : undefined
               }
               replyOccupiedModels={
-                item.messages[0]
-                  ? occupiedReplyModels(messages, item.messages[0].id, sessionProviderId, sessionModel)
-                  : undefined
+                lastAssistantTurn?.ids.has(item.messages[0]?.id) ? lastAssistantTurn.occupiedModels : undefined
               }
               onForkMessage={streaming || streamFrozen ? undefined : onForkMessage}
               onDeleteMessage={streaming || streamFrozen ? undefined : onDeleteMessage}
@@ -2654,6 +2958,8 @@ function MessageListBase({
               conversationArtifactsById={conversationArtifactsById}
               groupId={item.groupId}
               messages={[]}
+              animateEntrance={animateLiveEntrance}
+              readingAnchor={readingAnchor}
               onSaveMessageToNote={onSaveMessageToNote}
             />
           )
@@ -2661,6 +2967,8 @@ function MessageListBase({
           return (
             <MessageRowBubble
               live={item.live}
+              animateEntrance={animateLiveEntrance}
+              readingAnchor={readingAnchor}
               conversationId={conversationId}
               conversationArtifactsById={conversationArtifactsById}
               turnWork={liveTurnWork}
@@ -2671,7 +2979,6 @@ function MessageListBase({
             <CompactionDivider
               boundary={item.boundary}
               lang={lang}
-              animate={item.animate}
             />
           )
         case 'compaction-summary':
@@ -2681,8 +2988,6 @@ function MessageListBase({
               lang={lang}
             />
           )
-        case 'compaction-progress':
-          return <CompactionInProgress lang={lang} />
         case 'context-clear-divider':
           return (
             <ContextClearDivider
@@ -2694,7 +2999,7 @@ function MessageListBase({
         case 'error':
           return (
             <div className="chat-motion-fade-up flex w-full min-w-0 flex-col items-start gap-2 py-3">
-              <DegradedAnswerCard degraded={streamErrorDegraded(item.text, i18n[lang])} />
+              <DegradedAnswerCard degraded={item.degraded} />
               {item.retryMessageId && onRetryLastUser && (
                 <Button size="sm" onClick={() => onRetryLastUser(item.retryMessageId!)}>
                   <RotateCw size={13} strokeWidth={2} />
@@ -2714,8 +3019,6 @@ function MessageListBase({
       onUpdateMessage,
       onRegenerateMessage,
       onReplyWithModel,
-      sessionProviderId,
-      sessionModel,
       onForkMessage,
       onRewindMessage,
       onDeleteMessage,
@@ -2723,14 +3026,20 @@ function MessageListBase({
       onSaveMessageToNote,
       onExecuteAgentPlan,
       onRetryLastUser,
+      onOpenConversation,
       streaming,
       streamFrozen,
-      messages,
       lastAssistantTurn,
+      tail,
       workByMessageId,
       liveTurnWork,
+      animateLiveEntrance,
       groupSelections,
+      focusedGroupAnswer,
+      reasoningReveal,
+      activeReadingPosition,
       onSetGroupSelection,
+      selectGroupAnswer,
       handleOutlineSourceChange,
       lang,
     ],
@@ -2756,7 +3065,7 @@ function MessageListBase({
       .flatMap(tool => [userSteerId(tool), userFollowUpId(tool)].filter(Boolean)),
   ]), [liveEdges.injectionIds, messages])
   const visibleInjections = (pendingInjections ?? []).filter(message =>
-    isQueuedSubmitted(message) && !deliveredInjectionIds.has(message.id))
+    !deliveredInjectionIds.has(message.id))
 
   const renderTail = () => (
     <div ref={tailWrapRef}>
@@ -2770,6 +3079,8 @@ function MessageListBase({
           data-chat-item-key={virtualItem ? measurementKey(item) : undefined}
           data-chat-row-index={virtualItem?.index}
           data-chat-reading-row={item.kind !== 'spacer' ? '' : undefined}
+          data-chat-live-reading-row={virtualItem ? undefined : ''}
+          data-chat-reading-key={virtualItem ? undefined : readingRowKey(item)}
           data-message-id={item.kind === 'message' ? item.message.id : item.kind === 'streaming' ? item.messageId : undefined}
           data-chat-message-list-item={item.kind}
           // `top`, not transform: layout positions snap to device pixels. A
@@ -2782,26 +3093,31 @@ function MessageListBase({
             : <div className="chat-reading-content">{renderItem(item)}</div>}
         </div>
       ))}
+      {compactionInProgress && (
+        <div className="chat-reading-content pb-0.5" data-chat-message-list-item="compaction-progress">
+          <CompactionInProgress lang={lang} />
+        </div>
+      )}
       {errorItem && (
         <div className="chat-reading-content pb-0.5" data-chat-message-list-item={errorItem.kind}>
           {renderItem(errorItem)}
         </div>
       )}
-      {(messages.length > 0 || streaming) && (
+      {/* 墨墨、排队消息和尾部留白一起贴底固定：槽位就是完全滚到底时的位置，排队消息变高也不用另算。 */}
+      <div style={pinStatusLine ? { position: 'sticky', bottom: TAIL_BOTTOM_PADDING_PX } : undefined}>
+        {(messages.length > 0 || streaming) && (
+          <div className="chat-reading-content">
+            <StreamStatusLine conversationId={conversationId} active={streaming && !streamFrozen && !liveGroup}
+              waitingInBackground={!streaming && !streamFrozen && waitingForBackgroundTasks} lang={lang} />
+          </div>
+        )}
         <div className="chat-reading-content">
-          <StreamStatusLine conversationId={conversationId} active={streaming && !streamFrozen && !liveGroup}
-            waitingInBackground={!streaming && !streamFrozen && waitingForBackgroundTasks} lang={lang} />
+          <QueuedMessages messages={visibleInjections} conversationId={conversationId} lang={lang}
+            canInsert={canInsertQueuedMessage} onInsert={onInsertQueuedMessage}
+            onRemove={onRemoveQueuedMessage} onRestore={onRestoreQueuedMessage} />
         </div>
-      )}
-      {visibleInjections.map(message => (
-        <div key={message.id} className="chat-reading-content" data-chat-message-list-item="injected-user">
-          <MessageBubble conversationId={conversationId} message={{
-            id: message.id, role: 'user', content: message.content, timestamp: 0,
-            attachments: message.attachments,
-          }} />
-        </div>
-      ))}
-      <div ref={tailSpacerRef} aria-hidden="true" style={{ height: LIST_EDGE_PADDING_PX }} />
+        <div ref={tailSpacerRef} aria-hidden="true" style={{ height: LIST_EDGE_PADDING_PX }} />
+      </div>
     </div>
   )
 
@@ -2817,7 +3133,9 @@ function MessageListBase({
       )}
       {navigatorTurnCount >= MESSAGE_NAVIGATOR_MIN_TURNS && (
         <MessageNavigator
+          key={conversationId}
           nodes={navigatorNodes}
+          onBrowse={openRail}
           activeNodeId={activeNavigatorNodeId}
           visibleNodeIds={visibleNavigatorNodeIds}
           onNavigate={navigateToNavigatorNode}
@@ -2829,6 +3147,11 @@ function MessageListBase({
         ref={setScrollEl}
         onContextMenu={handleContextMenu}
         onClickCapture={handleDisclosureClick}
+        onAnimationEndCapture={(event) => {
+          if (event.animationName === 'kv-search-focus-flash' && event.target instanceof HTMLElement) {
+            event.target.classList.remove('kv-search-focus-flash')
+          }
+        }}
         onScroll={handleNavigatorScroll}
         onScrollCapture={(event) => {
           if (event.target !== event.currentTarget) scheduleNavigatorSync()
@@ -2845,7 +3168,7 @@ function MessageListBase({
         <div ref={setContentEl} className={`chat-message-list-inner mx-auto w-full px-6 ${hasWideGroups ? 'chat-message-list-inner--wide' : 'max-w-4xl'}`}>
           <div data-chat-rows-root className="relative w-full">
             <div aria-hidden="true" style={{ height: historySize }} />
-            <div data-chat-message-list-item="tail" className="w-full pb-0.5">
+            <div data-chat-message-list-item="tail" className="w-full" style={{ paddingBottom: TAIL_BOTTOM_PADDING_PX }}>
               {renderTail()}
             </div>
           </div>

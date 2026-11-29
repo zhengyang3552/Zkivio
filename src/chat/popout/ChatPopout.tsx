@@ -56,6 +56,7 @@ function PopoutPendingSlot({
     pendingSessionConsent,
     pendingUserPrompt,
     pendingUserPromptRecord,
+    userPromptDraft,
     toolConfirmError,
     sessionConsentError,
     toolConfirmSubmitting,
@@ -73,6 +74,7 @@ function PopoutPendingSlot({
             variant="docked"
             key={pendingUserPrompt.interactionId}
             toolCall={pendingUserPromptRecord}
+            draftStorage={userPromptDraft}
             interactionId={pendingUserPrompt.interactionId}
             onResolved={dismissUserPrompt}
           />
@@ -154,7 +156,7 @@ function ChatPopoutBody({
       onSandboxChange={session.handleSandboxChange}
       busy={Boolean(session.inputBarProps.disabled)}
       workdir={session.workdir}
-      projectName={session.inputBarProps.conversationProject?.name || null}
+      projectName={session.projectName}
       historyBranches={session.conversation && !session.usesExternalRuntime ? {
         revision: session.conversation.revision,
         disabled: Boolean(session.inputBarProps.disabled),
@@ -219,7 +221,7 @@ function ChatPopoutBody({
           {pane}
         </div>
         {subagent.selection && <aside className="flex min-h-0 w-[min(48%,24rem)] shrink-0 flex-col border-l border-[var(--color-border)]">
-          <SubagentSidebar key={subagent.selection.agentId} target={subagent.selection} onBack={subagent.close} />
+          <SubagentSidebar key={subagent.selection.agentId} target={subagent.selection} conversationTitle={session.conversation?.title} onBack={subagent.close} />
         </aside>}
       </div>
     </div>

@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { BarChart3, Brain, Globe, HardDrive } from 'lucide-react'
-import { isMobilePlatform } from './platform'
+import { BarChart3, Globe, PawPrint } from 'lucide-react'
 import { useCloseAnimation } from './useCloseAnimation'
 import { i18n, type Lang } from '../components/i18n'
 import { api } from '../api/tauri'
 import { formatTokensCompact } from '../utils/tokens'
+import { Toggle } from '../settings/public/controls'
+import { ErrorNotice } from '../components/AppNotice'
 
 interface SidebarAccountMenuProps {
   /** 触发行的视口矩形：菜单开在它上方（bottom 贴 rect.top），不遮住触发行本身。 */
@@ -14,10 +15,6 @@ interface SidebarAccountMenuProps {
   onSelectLang: (lang: Lang) => void
   /** 打开设置「用量统计」页。行右侧另显示今日 token，点整行进详情。 */
   onOpenUsage: () => void
-  /** 打开设置「工作区」页（仅 Android：自带 rootfs 的按需下载 / 卸载）。 */
-  onOpenWorkspace?: () => void
-  /** 打开设置「记忆」页（在应用内查看 / 编辑 L1、L2 记忆）。 */
-  onOpenMemory?: () => void
   onClose: () => void
 }
 
@@ -26,8 +23,6 @@ export function SidebarAccountMenu({
   lang,
   onSelectLang,
   onOpenUsage,
-  onOpenWorkspace,
-  onOpenMemory,
   onClose: onCloseProp,
 }: SidebarAccountMenuProps) {
   const t = i18n[lang]
@@ -35,6 +30,60 @@ export function SidebarAccountMenu({
   const { closing, startClose, onAnimationEnd } = useCloseAnimation(onCloseProp)
   const onClose = startClose
   const [todayTokens, setTodayTokens] = useState<number | null>(null)
+  const [petEnabled, setPetEnabled] = useState<boolean | null>(null)
+  const [petBusy, setPetBusy] = useState(false)
+  const [petError, setPetError] = useState<'load' | 'save' | null>(null)
+  const petVersion = useRef(0)
+  const petActive = useRef(false)
+
+  useEffect(() => {
+    let cancelled = false
+    let unlisten: (() => void) | undefined
+    petActive.current = true
+    void (async () => {
+      try {
+        // Subscribe first so tray actions and native right-click hide cannot
+        // disappear between the initial snapshot and listener registration.
+        unlisten = await api.onDesktopPetEnabledChanged(enabled => {
+          if (cancelled) return
+          petVersion.current += 1
+          setPetEnabled(enabled)
+          setPetError(null)
+        })
+        if (cancelled) {
+          unlisten()
+          return
+        }
+        const version = petVersion.current
+        const enabled = await api.desktopPetGetEnabled()
+        if (!cancelled && version === petVersion.current) setPetEnabled(enabled)
+      } catch (error) {
+        console.error('Failed to load desktop pet visibility:', error)
+        if (!cancelled) setPetError('load')
+      }
+    })()
+    return () => {
+      cancelled = true
+      petActive.current = false
+      unlisten?.()
+    }
+  }, [])
+
+  const changePet = async (enabled: boolean) => {
+    if (petEnabled === null || petBusy) return
+    setPetBusy(true)
+    setPetError(null)
+    const version = petVersion.current
+    try {
+      const applied = await api.desktopPetSetEnabled(enabled)
+      if (petActive.current && version === petVersion.current) setPetEnabled(applied)
+    } catch (error) {
+      console.error('Failed to change desktop pet visibility:', error)
+      if (petActive.current) setPetError('save')
+    } finally {
+      if (petActive.current) setPetBusy(false)
+    }
+  }
 
   useEffect(() => {
     let cancelled = false
@@ -100,36 +149,6 @@ export function SidebarAccountMenu({
         </span>
       </button>
 
-      {onOpenMemory && (
-        <button
-          type="button"
-          role="menuitem"
-          className="kv-menu-item"
-          onClick={() => {
-            onOpenMemory()
-            onClose()
-          }}
-        >
-          <Brain strokeWidth={1.75} />
-          {t.memory}
-        </button>
-      )}
-
-      {isMobilePlatform && onOpenWorkspace && (
-        <button
-          type="button"
-          role="menuitem"
-          className="kv-menu-item"
-          onClick={() => {
-            onOpenWorkspace()
-            onClose()
-          }}
-        >
-          <HardDrive strokeWidth={1.75} />
-          {t.workspace}
-        </button>
-      )}
-
       <div className="kv-menu-sep" />
 
       {/* 语言：二选一不值一个子菜单、更不值两行。压进单行，右侧紧凑分段控件。 */}
@@ -160,6 +179,21 @@ export function SidebarAccountMenu({
           ))}
         </div>
       </div>
+
+      <div className="kv-menu-sep" />
+      <div className="kv-menu-item" style={{ cursor: 'default' }} aria-busy={petBusy || (petEnabled === null && petError === null)}>
+        <PawPrint strokeWidth={1.75} />
+        {t.desktopPet}
+        <div className="ml-auto flex shrink-0 items-center">
+          <Toggle
+            checked={petEnabled === true}
+            disabled={petEnabled === null || petBusy}
+            onChange={enabled => { void changePet(enabled) }}
+            ariaLabel={t.desktopPet}
+          />
+        </div>
+      </div>
+      <ErrorNotice message={petError && (petError === 'load' ? t.desktopPetLoadFailed : t.desktopPetSaveFailed)} />
     </div>
   )
 

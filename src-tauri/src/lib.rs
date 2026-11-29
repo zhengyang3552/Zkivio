@@ -438,11 +438,8 @@ pub fn run() {
 
             let mut settings = load_settings(&app.handle());
             external_agents::overrides::sync_from_settings(&settings);
-            // 旧版本随应用附带的内置专家已全部下线：启动时清理残留条目，并清空集里
-            // 指向已不存在助手的默认助手。用户自建专家不受影响；清理幂等，旧备份恢复后
-            // 再次出现的条目也会在下次启动被移除。
-            if let Err(err) = chat::storage::remove_builtin_assistants(&app.handle()) {
-                eprintln!("Failed to remove built-in assistants: {err}");
+            if let Err(err) = chat::storage::sync_builtin_assistants(&app.handle()) {
+                eprintln!("Failed to sync built-in assistants: {err}");
             }
             #[cfg(not(target_os = "android"))]
             if let Err(err) = initialize_launch_at_startup(&app.handle(), &mut settings) {
@@ -476,6 +473,7 @@ pub fn run() {
                 rapidocr::RapidOcrClient::new(offline_models),
             ));
             app.manage(chat::repository::ConversationRepository::default());
+            tauri::async_runtime::spawn(chat::history_projection::backfill(app.handle().clone()));
             usage::start_price_refresh(app.handle().clone());
             app.manage(scheduled_tasks::ScheduledTasks::load(
                 app.path()
@@ -646,6 +644,7 @@ pub fn run() {
             provider_oauth::provider_oauth_start,
             provider_oauth::provider_oauth_poll,
             provider_oauth::provider_oauth_cancel,
+            provider_oauth::chatgpt::provider_oauth_chatgpt_accounts,
             provider_oauth::provider_oauth_disconnect,
             provider_oauth::usage::provider_oauth_usage,
             provider_oauth::account::provider_oauth_account,
@@ -757,8 +756,9 @@ pub fn run() {
             chat::commands::catalog::chat_query_conversations,
             chat::commands::catalog::chat_get_conversation,
             chat::commands::catalog::chat_get_conversation_window,
+            chat::commands::catalog::chat_get_conversation_directory,
             chat::commands::catalog::chat_get_conversation_page,
-            chat::commands::catalog::chat_get_conversation_revision,
+            chat::commands::history_tool_results::chat_get_tool_result,
             chat::export::chat_export_conversation_markdown,
             chat::export::chat_export_set_backup,
             chat::export::chat_import_set_backup,
@@ -775,6 +775,7 @@ pub fn run() {
             chat::commands::catalog::chat_get_conversation_pins,
             chat::commands::catalog::chat_set_conversation_pins,
             chat::commands::catalog::chat_create_project,
+            chat::commands::catalog::chat_clone_project,
             chat::commands::catalog::chat_update_project,
             chat::commands::catalog::chat_delete_project,
             chat::commands::catalog::chat_project_open_folder,
@@ -850,6 +851,7 @@ pub fn run() {
             external_agents::commands::chat_detect_external_agents,
             external_agents::commands::chat_detect_external_agent_models,
             external_agents::commands::chat_external_cli_account,
+            external_agents::commands::chat_external_cli_redeem_codex_reset_credit,
             external_agents::commands::chat_list_external_cli_slash_commands,
             external_agents::commands::chat_external_cli_pi_agent_dir,
             external_agents::commands::chat_external_cli_scan_cc_switch,
@@ -972,6 +974,7 @@ pub fn run() {
             chat::knowledge_base::commands::kb_rename_library,
             chat::knowledge_base::commands::kb_delete_library,
             chat::knowledge_base::commands::kb_list_documents,
+            chat::knowledge_base::commands::kb_open_source,
             chat::knowledge_base::commands::kb_delete_document,
             chat::knowledge_base::commands::kb_retrieval_test,
             chat::knowledge_base::ingest::kb_upload_document,
