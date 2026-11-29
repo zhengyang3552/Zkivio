@@ -31,6 +31,13 @@ pub(crate) async fn chat_create_conversation_worktree(
         .filter(|path| !path.trim().is_empty())
         .ok_or_else(|| format!("项目 {} 没有配置目录。", project.name))?;
     let id = conversation_id.clone();
+    // Android 没有 Dock/Git 面板，也没有可用的 git 工作树操作后端。
+    #[cfg(target_os = "android")]
+    let (path, branch) = {
+        let _ = (&root, &id, &base_branch);
+        return Err("手机端不支持 git worktree。".to_string());
+    };
+    #[cfg(not(target_os = "android"))]
     let (path, branch) = tauri::async_runtime::spawn_blocking(move || {
         crate::dock::git::create_conversation_worktree(&root, &id, base_branch.as_deref())
     })
@@ -151,6 +158,12 @@ pub(crate) async fn chat_generate_commit_message(
     if model_can_generate_images_directly(&provider, &model) {
         return Err("生图模型不能写提交信息。".to_string());
     }
+    #[cfg(target_os = "android")]
+    let context = {
+        let _ = &workdir;
+        return Err("手机端不支持由 Git 暂存区生成提交信息。".to_string());
+    };
+    #[cfg(not(target_os = "android"))]
     let context = tauri::async_runtime::spawn_blocking(move || {
         crate::dock::git::staged_change_context(&workdir)
     })

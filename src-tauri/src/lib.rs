@@ -1061,7 +1061,6 @@ pub fn run() {
             // 备份：启动时前端要读 .backup-interface.json 才能恢复 WebView 的本地偏好，
             // 桌面与移动共用同一套实现（backup.rs 无桌面专属依赖）。缺了这条，
             // main.tsx 的启动链路会直接失败、窗口只剩一行「本地数据加载失败」。
-            backup::backup_interface,
             backup::webdav::webdav_load,
             backup::webdav::webdav_save,
             backup::webdav::webdav_test,
