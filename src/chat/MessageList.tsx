@@ -7,7 +7,7 @@ import {
   type ComponentProps,
 } from 'react'
 import { flushSync } from 'react-dom'
-import { ChevronDown, CircleStop, GitFork, RotateCw } from 'lucide-react'
+import { ChevronDown, CircleStop, GitFork, RotateCcw } from 'lucide-react'
 import {
   observeElementRect as observeVirtualRect,
   useVirtualizer,
@@ -145,8 +145,6 @@ export interface MessageListProps {
   messageDeleteLabel?: string
   onSaveMessageToNote?: (messageId: string) => Promise<boolean>
   onExecuteAgentPlan?: (messageId: string) => Promise<void> | void
-  // 失败发送后线程末尾留下的孤儿用户消息：点「重试」用它的 id 重新生成。
-  onRetryLastUser?: (messageId: string) => void
   // 多模型一问多答（任务 06-30）：多答组「选中条」映射 + 点选回调。
   groupSelections?: Record<string, string>
   onSetGroupSelection?: (groupId: string, messageId: string) => void
@@ -200,7 +198,7 @@ const OPEN_SETTLE_QUIET_MS = 80
 // 屏外的气泡连同其 KaTeX host / Markdown / 图片 DOM 真正从 DOM 卸载。
 type HistoryRenderItem =
   | { kind: 'spacer'; key: 'padding-top' | 'padding-bottom'; size: number }
-  | { kind: 'message'; key: string; message: ChatMessage; sentModels?: GroupModelLabel[] }
+  | { kind: 'message'; key: string; message: ChatMessage; sentModels?: GroupModelLabel[]; estimatedWorkDurationMs?: number }
   | { kind: 'group'; key: string; groupId: string; messages: ChatMessage[] }
   | { kind: 'agent-handoff'; key: string; handoff: NonNullable<Conversation['agent_handoffs']>[number]; pending: boolean }
   | { kind: 'fork-origin'; key: string; sourceId: string; title: string }
@@ -388,7 +386,6 @@ function MessageListBase({
   messageDeleteLabel,
   onSaveMessageToNote,
   onExecuteAgentPlan,
-  onRetryLastUser,
   groupSelections,
   onSetGroupSelection,
   contextState = null,
@@ -517,6 +514,9 @@ function MessageListBase({
     : null, [historyGap, historyStart, storedMessages])
   const [turnWorkOverrides, setTurnWorkOverrides] = useState<ReadonlyMap<string, boolean>>(() => new Map())
   const [temporaryTurnWork, setTemporaryTurnWork] = useState<{ conversationId: typeof conversationId; key: string } | null>(null)
+  const [liveTransitionReading, setLiveTransitionReading] = useState<{
+    conversationId: typeof conversationId; position: ChatReadingPosition | null
+  } | null>(null)
   const liveHasSubagentWork = liveRowActive && !liveGroupId && liveEdges.hasSubagentWork
   const { workByMessageId, liveTurnWork } = useMemo(() => {
     const visible = new Set(historyMessages.map(message => message.id))
@@ -534,11 +534,12 @@ function MessageListBase({
         || (!hasSubagentWork && !(includeLive && liveHasSubagentWork))) return
       const key = JSON.stringify([conversationId, userId])
       const active = current && ((streaming && !streamFrozen) || waitingForBackgroundTasks)
-      const open = temporaryTurnWork?.key === key || (turnWorkOverrides.get(key) ?? (active || rows.some(message =>
+      const choiceKey = includeLive || active ? `${key}:live` : key
+      const open = temporaryTurnWork?.key === key || (turnWorkOverrides.get(choiceKey) ?? (active || rows.some(message =>
         (message.stream_outcome ?? message.streamOutcome) === 'cancelled')))
       const onOpenChange = (value: boolean) => {
         setTemporaryTurnWork(current => current?.key === key ? null : current)
-        setTurnWorkOverrides(previous => new Map(previous).set(key, value))
+        setTurnWorkOverrides(previous => new Map(previous).set(choiceKey, value))
       }
       const reveal = () => setTemporaryTurnWork({ conversationId, key })
       rows.forEach((message, index) => {
@@ -1066,10 +1067,21 @@ function MessageListBase({
         const message = item.message
         const groupId = message.role === 'user' ? (message.group_id ?? message.groupId ?? null) : null
         const sentModels = groupId ? sentModelsByGroup.get(groupId) : undefined
-        list.push({ kind: 'message', key: liveRowModel.resolveMessageKey(message.id), message, sentModels })
+        const index = messageIndexById.get(message.id)
+        const previous = index != null ? messages[index - 1] : undefined
+        let estimatedWorkDurationMs: number | undefined
+        if (message.role === 'assistant' && message.run_duration_ms == null
+          && (message.run_entry ?? message.runEntry) === 'send'
+          && (message.stream_outcome ?? message.streamOutcome) === 'completed'
+          && previous?.role === 'user' && previous.timestamp > 0
+          && !(previous.group_id ?? previous.groupId) && !(previous.irc_message ?? previous.ircMessage)
+          && beforeGap?.has(previous.id) === beforeGap?.has(message.id)) {
+          const elapsed = (message.timestamp - previous.timestamp) * 1000
+          if (Number.isFinite(elapsed) && elapsed > 0) estimatedWorkDurationMs = elapsed
+        }
+        list.push({ kind: 'message', key: liveRowModel.resolveMessageKey(message.id), message, sentModels, estimatedWorkDurationMs })
         appendInterruption(message)
         if (forkRow && message.id === forkAnchor) list.push(forkRow)
-        const index = messageIndexById.get(message.id)
         if (index != null) appendBoundaries(index)
       }
     }
@@ -1082,22 +1094,28 @@ function MessageListBase({
 
   const errorItem = useMemo<RenderItem | null>(() => {
     const last = tail.at(-1)
-    const retryMessageId = last?.role === 'user' ? last.id : null
-    if (error) {
-      const saved = last?.role === 'assistant' && last.stream_outcome === 'error' ? last.degraded : null
-      const degraded = saved && (saved.detail === error || saved.reason === error)
-        ? saved
-        : streamErrorDegraded(error, i18n[lang])
-      return { kind: 'error', key: 'error', degraded, retryMessageId }
-    }
-    // 只显示本轮最近的失败，下一条用户消息自然结束它的展示。
-    for (let i = tail.length - 1; i >= 0 && tail[i].role === 'assistant'; i--) {
-      const degraded = tail[i].degraded
-      if (degraded && degraded.kind !== 'collaboration_incomplete') {
-        return { kind: 'error', key: 'error', degraded, retryMessageId: null }
+    let index = tail.length - 1
+    let degraded: DegradedAnswer | undefined
+    let hasOtherReply = false
+    // 只检查当前轮。按原问题重试会替换此后的回复，所以要保留同轮其他有效回答。
+    for (; index >= 0 && tail[index].role === 'assistant'; index--) {
+      const message = tail[index]
+      if (message.degraded && message.degraded.kind !== 'collaboration_incomplete') {
+        degraded ??= message.degraded
+      } else if ((message.stream_outcome ?? message.streamOutcome) !== 'error'
+        && !message.id.startsWith('subagent-result-') && !(message.irc_message ?? message.ircMessage)) {
+        hasOtherReply = true
       }
     }
-    return null
+    if (error) {
+      const saved = last?.role === 'assistant' && (last.stream_outcome ?? last.streamOutcome) === 'error' ? last.degraded : null
+      degraded = saved && (saved.detail === error || saved.reason === error)
+        ? saved
+        : streamErrorDegraded(error, i18n[lang])
+    }
+    if (!degraded) return null
+    const retryMessageId = hasOtherReply ? null : tail[index]?.id ?? null
+    return { kind: 'error', key: 'error', degraded, retryMessageId }
   }, [error, lang, tail])
 
   const [multiAnswerViewMode] = useMultiAnswerViewMode()
@@ -2245,6 +2263,8 @@ function MessageListBase({
    * scrollHeight 会在落地后猛涨，贴底 pin 连跳几次就是抽一下。
    */
   const handleJumpToBottom = useCallback(() => {
+    setLiveTransitionReading({ conversationId, position: null })
+    setTemporaryTurnWork(null)
     pageAnchorRef.current = null
     cancelHistoryNavigation()
     cancelNavigatorSettle()
@@ -2272,6 +2292,7 @@ function MessageListBase({
   }, [
     cancelHistoryNavigation,
     cancelNavigatorSettle,
+    conversationId,
     followHandle,
     historyItems.length,
     setNavigationLock,
@@ -2696,9 +2717,6 @@ function MessageListBase({
 
   // After the row ref measures the handoff, keep following while heavy content hydrates.
   const liveScrollHandoffRef = useRef({ conversationId, live: liveRowActive, frozen: streamFrozen })
-  const [liveTransitionReading, setLiveTransitionReading] = useState<{
-    conversationId: typeof conversationId; position: ChatReadingPosition | null
-  } | null>(null)
   // WebKit can reset scrollTop when the live row leaves normal flow, before
   // layout effects run. Snapshot the detached reader before that DOM commit.
   const liveDisplayChanged = liveScrollHandoffRef.current.live
@@ -2873,6 +2891,7 @@ function MessageListBase({
               conversationId={conversationId}
               conversationArtifactsById={conversationArtifactsById}
               tokensPerSec={assistantStats?.tokensPerSec}
+              estimatedWorkDurationMs={item.estimatedWorkDurationMs}
               reasoningDurationMs={assistantStats?.reasoningDurationMs}
               reasoningDurationMsBySegmentId={assistantStats?.reasoningDurationMsBySegmentId}
               sentModels={item.sentModels}
@@ -2990,18 +3009,20 @@ function MessageListBase({
               animate={item.animate}
             />
           )
-        case 'error':
+        case 'error': {
+          const { degraded, retryMessageId } = item
           return (
             <div className="chat-motion-fade-up flex w-full min-w-0 flex-col items-start gap-2 py-3">
-              <DegradedAnswerCard degraded={item.degraded} />
-              {item.retryMessageId && onRetryLastUser && (
-                <Button size="sm" onClick={() => onRetryLastUser(item.retryMessageId!)}>
-                  <RotateCw size={13} strokeWidth={2} />
+              <DegradedAnswerCard degraded={degraded} />
+              {retryMessageId && onRegenerateMessage && (
+                <Button size="sm" disabled={streaming || streamFrozen} onClick={() => void onRegenerateMessage(retryMessageId)}>
+                  <RotateCcw size={13} strokeWidth={2} />
                   {i18n[lang].chatRetry}
                 </Button>
               )}
             </div>
           )
+        }
       }
     },
     [
@@ -3019,7 +3040,6 @@ function MessageListBase({
       messageDeleteLabel,
       onSaveMessageToNote,
       onExecuteAgentPlan,
-      onRetryLastUser,
       onOpenConversation,
       streaming,
       streamFrozen,
