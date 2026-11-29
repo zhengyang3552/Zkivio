@@ -29,6 +29,7 @@ use crate::chat::model::{
 // 「图片追问」的图片来源是桌面 Lens 的截图浮层与 lens-history 目录；Android
 // 没有框选浮层，android.rs 给出同签名的等价实现（明确报不可用），让下面的
 // 调用点两边共用一份代码。
+use crate::chat::provider_runtime::ProviderRuntimeState;
 #[cfg(not(target_os = "android"))]
 use crate::lens_commands::resolve_explain_image_path;
 #[cfg(target_os = "android")]
@@ -332,68 +333,67 @@ pub fn effective_retry_attempts(settings: &Settings) -> usize {
     }
 }
 
+/// 翻译 / OCR / Lens 单次调用的思考选择：是否请求推理 + 可选的推理强度。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThinkingChoice {
+    pub enabled: bool,
+    pub level: Option<&'static str>,
+}
+
+impl ThinkingChoice {
+    pub const OFF: Self = Self {
+        enabled: false,
+        level: None,
+    };
+    pub const MODEL_DEFAULT: Self = Self {
+        enabled: true,
+        level: None,
+    };
+
+    /// 把设置里的推理强度（`""` 模型默认 / `"off"` / 具体档位）按模型能力解析。
+    /// 与对话不同，这里宽松处理：模型不支持的选择退回模型默认，不让截图翻译 / Lens 报错。
+    pub fn resolve(configured: &str, provider: &settings::ModelProvider, model: &str) -> Self {
+        use crate::chat::model_metadata::{thinking_capabilities_for_model, ThinkingOffMode};
+        let configured = configured.trim();
+        if configured.is_empty() {
+            return Self::MODEL_DEFAULT;
+        }
+        let capabilities = thinking_capabilities_for_model(Some(provider), model);
+        if configured == "off" {
+            return match capabilities.off_mode {
+                ThinkingOffMode::Unsupported | ThinkingOffMode::NotApplicable => {
+                    Self::MODEL_DEFAULT
+                }
+                _ => Self::OFF,
+            };
+        }
+        let level = ["minimal", "low", "medium", "high", "xhigh", "max"]
+            .into_iter()
+            .find(|level| *level == configured);
+        match level {
+            Some(level) if capabilities.levels.iter().any(|allowed| allowed == level) => Self {
+                enabled: true,
+                level: Some(level),
+            },
+            _ => Self::MODEL_DEFAULT,
+        }
+    }
+
+    fn apply(self, options: GenerateOptions) -> GenerateOptions {
+        GenerateOptions {
+            thinking_enabled: self.enabled,
+            thinking_level: self.level.map(str::to_string),
+            ..options
+        }
+    }
+}
+
 /// 从响应头中解析 Retry-After 值（秒），转换为毫秒延迟
 fn parse_retry_after(headers: &HeaderMap) -> Option<u64> {
     headers
         .get("retry-after")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok())
-}
-
-/// 判断请求错误是否可重试
-/// 包括建立连接失败、超时，以及发送请求时连接被代理/上游切断。
-pub(crate) fn is_invalid_image_error(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
-    ["image", "图片", "base64", "mime", "media type"]
-        .iter()
-        .any(|word| lower.contains(word))
-        && [
-            "invalid",
-            "decode",
-            "corrupt",
-            "format",
-            "unsupported",
-            "too large",
-            "size",
-            "dimension",
-            "exceeds",
-            "损坏",
-            "格式",
-            "超过",
-            "超出",
-        ]
-        .iter()
-        .any(|word| lower.contains(word))
-}
-
-/// Provider errors that require changing input, credentials or account state.
-/// Shared by HTTP rate-limit handling and errors delivered inside a successful SSE response.
-pub(crate) fn is_permanent_provider_error(message: &str) -> bool {
-    if is_invalid_image_error(message) {
-        return true;
-    }
-    let lower = message.to_ascii_lowercase();
-    [
-        "insufficient_quota",
-        "out of budget",
-        "quota exceeded",
-        "billing",
-        "available balance",
-        "monthly usage limit reached",
-        "gousagelimiterror",
-        "freeusagelimiterror",
-        "subscription_sharing_usage_limit_exceeded",
-        "subscription_sharing_workplace_individual_usage_limit_exceeded",
-        "invalid_request_error",
-        "invalid_argument",
-        "authentication_error",
-        "permission_denied",
-        "permission_error",
-        "invalid_api_key",
-        "unsupported_format",
-    ]
-    .iter()
-    .any(|code| lower.contains(code))
 }
 
 fn is_retryable_error(error: &reqwest::Error) -> bool {
@@ -453,36 +453,7 @@ fn retry_delay_ms(attempt: usize, retry_after: Option<u64>) -> u64 {
         .min(RETRY_MAX_DELAY_MS)
 }
 
-fn parse_leading_status_code(value: &str) -> Option<u16> {
-    let end = value
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(value.len());
-    if end == 0 {
-        return None;
-    }
-    value[..end].parse().ok()
-}
-
-/// 从 HTTP 错误信息中提取状态码
-/// 格式约定：`"{label} Error: {status} - {body}"`，
-/// status 形如 `"429 Too Many Requests"`，第一段数字即可
-/// 兼容少数防御性分支使用的 `"{label} HTTP {status}: {body}"`。
-/// 网络错误（reqwest::Error 路径）格式为 `"{label} Error: <reqwest msg>"`，无前导数字 → 返回 None
-pub fn extract_status_code(err_msg: &str) -> Option<u16> {
-    if let Some(idx) = err_msg.find(" Error: ") {
-        let rest = &err_msg[idx + " Error: ".len()..];
-        if let Some(code) = parse_leading_status_code(rest) {
-            return Some(code);
-        }
-    }
-
-    if let Some(idx) = err_msg.find(" HTTP ") {
-        let rest = &err_msg[idx + " HTTP ".len()..];
-        return parse_leading_status_code(rest);
-    }
-
-    None
-}
+pub use crate::chat::model::extract_status_code;
 
 /// 判断错误信息是否触发 key failover（外层换 key 决策）
 /// 严格按 HTTP 状态码：401/402/403/429 才换 key —— 与 key 直接相关的错误：
@@ -522,8 +493,34 @@ where
     F: Fn(&str) -> Fut,
     Fut: Future<Output = Result<reqwest::Response, reqwest::Error>>,
 {
+    send_model_with_failover(
+        state.provider_runtime(),
+        label,
+        attempts,
+        provider_id,
+        api_keys,
+        send,
+    )
+    .await
+    .map_err(|error| error.message)
+}
+
+pub(crate) async fn send_model_with_failover<F, Fut>(
+    runtime: &ProviderRuntimeState,
+    label: &str,
+    attempts: usize,
+    provider_id: &str,
+    api_keys: &[String],
+    send: F,
+) -> Result<reqwest::Response, ModelError>
+where
+    F: Fn(&str) -> Fut,
+    Fut: Future<Output = Result<reqwest::Response, reqwest::Error>>,
+{
+    #[cfg(all(debug_assertions, target_os = "windows"))]
+    crate::chat::probe::log_stack("send_model_with_failover entered");
     send_with_failover_cancelable(
-        state,
+        runtime,
         label,
         attempts,
         provider_id,
@@ -535,14 +532,14 @@ where
 }
 
 async fn send_with_failover_cancelable<F, Fut, C>(
-    state: &AppState,
+    runtime: &ProviderRuntimeState,
     label: &str,
     attempts: usize,
     provider_id: &str,
     api_keys: &[String],
     is_cancelled: C,
     send: F,
-) -> Result<reqwest::Response, String>
+) -> Result<reqwest::Response, ModelError>
 where
     F: Fn(&str) -> Fut,
     Fut: Future<Output = Result<reqwest::Response, reqwest::Error>>,
@@ -551,7 +548,7 @@ where
     with_retry_budget(
         attempts,
         send_with_failover_budgeted(
-            state,
+            runtime,
             label,
             attempts,
             provider_id,
@@ -564,14 +561,14 @@ where
 }
 
 async fn send_with_failover_budgeted<F, Fut, C>(
-    state: &AppState,
+    runtime: &ProviderRuntimeState,
     label: &str,
     attempts: usize,
     provider_id: &str,
     api_keys: &[String],
     is_cancelled: C,
     send: F,
-) -> Result<reqwest::Response, String>
+) -> Result<reqwest::Response, ModelError>
 where
     F: Fn(&str) -> Fut,
     Fut: Future<Output = Result<reqwest::Response, reqwest::Error>>,
@@ -596,16 +593,16 @@ where
         .enumerate()
         .filter_map(|(idx, key)| key.trim().is_empty().then_some(idx))
         .collect();
-    let mut last_err: Option<String> = None;
+    let mut last_err = None;
 
     while tried.len() < total {
         if is_cancelled() {
-            return Err(format!("{} cancelled", label));
+            return Err(ModelError::with_kind(
+                format!("{label} cancelled"),
+                ModelErrorKind::Cancelled,
+            ));
         }
-        let idx = match state
-            .provider_runtime()
-            .pick_active_key(provider_id, total, &tried)
-        {
+        let idx = match runtime.pick_active_key(provider_id, total, &tried) {
             Some(i) => i,
             None => break,
         };
@@ -613,8 +610,7 @@ where
         let key = api_keys[idx].as_str();
 
         // 是否还有未试过的备用 key —— 决定 429 是否在阈值处提前交回外层换 key。
-        let has_backup_key = state
-            .provider_runtime()
+        let has_backup_key = runtime
             .pick_active_key(provider_id, total, &tried)
             .is_some();
         let rate_limit_cap = if has_backup_key {
@@ -634,12 +630,12 @@ where
         .await
         {
             Ok(resp) => {
-                state.provider_runtime().mark_key_ok(provider_id, idx);
+                runtime.mark_key_ok(provider_id, idx);
                 return Ok(resp);
             }
             Err(err_msg) => {
-                if is_failover_error(&err_msg) && tried.len() < total {
-                    state.provider_runtime().mark_key_failed(provider_id, idx);
+                if matches!(err_msg.status, Some(401 | 402 | 403 | 429)) && tried.len() < total {
+                    runtime.mark_key_failed(provider_id, idx);
                     eprintln!(
                         "[failover] {} key #{}/{} failed, switching to next: {}",
                         label,
@@ -656,15 +652,20 @@ where
                     continue;
                 }
                 // 非 failover 错误（或已穷举所有 key）→ 直接返回
-                if is_failover_error(&err_msg) {
-                    state.provider_runtime().mark_key_failed(provider_id, idx);
+                if matches!(err_msg.status, Some(401 | 402 | 403 | 429)) {
+                    runtime.mark_key_failed(provider_id, idx);
                 }
                 return Err(err_msg);
             }
         }
     }
 
-    Err(last_err.unwrap_or_else(|| format!("{} Error: all {} keys exhausted", label, total)))
+    Err(last_err.unwrap_or_else(|| {
+        ModelError::with_kind(
+            format!("{label} Error: all {total} keys exhausted"),
+            ModelErrorKind::ProviderUnavailable,
+        )
+    }))
 }
 
 /// 带重试机制的 HTTP 发送函数
@@ -694,6 +695,7 @@ where
         &never_cancelled,
     )
     .await
+    .map_err(|error| error.message)
 }
 
 /// failover 内层重试策略：
@@ -729,7 +731,7 @@ async fn send_with_retry_status_policy<F, Fut>(
     send: &mut F,
     policy: FailoverRetryPolicy,
     is_cancelled: &(dyn Fn() -> bool + Send + Sync),
-) -> Result<reqwest::Response, String>
+) -> Result<reqwest::Response, ModelError>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<reqwest::Response, reqwest::Error>>,
@@ -738,9 +740,14 @@ where
     let mut rate_limit_attempts = 0;
     loop {
         if is_cancelled() {
-            return Err(format!("{label} cancelled"));
+            return Err(ModelError::with_kind(
+                format!("{label} cancelled"),
+                ModelErrorKind::Cancelled,
+            ));
         }
-        let (err_msg, retry_after, reason, retryable) = match send().await {
+        #[cfg(all(debug_assertions, target_os = "windows"))]
+        crate::chat::probe::log_stack("before transport await");
+        let (mut error, retry_after, reason, retryable) = match send().await {
             Ok(response) => {
                 let status = response.status();
                 if status.is_success() {
@@ -748,13 +755,17 @@ where
                 }
                 let retry_after = parse_retry_after(response.headers());
                 let text = response.text().await.unwrap_or_default();
-                let err_msg = format!("{label} Error: {status} - {text}");
+                let error = ModelError::from_provider_http(
+                    status.as_u16(),
+                    &text,
+                    format!("{label} Error: {status} - {text}"),
+                );
                 let is_rate_limit = status == StatusCode::TOO_MANY_REQUESTS;
                 if is_rate_limit {
                     rate_limit_attempts += 1;
                 }
                 // Gate every status: relays may wrap deterministic upstream errors in 5xx.
-                let retryable = !is_permanent_provider_error(&text)
+                let retryable = !crate::chat::model::is_permanent_provider_error(&text)
                     && if is_rate_limit {
                         policy.should_retry_rate_limit(rate_limit_attempts)
                     } else {
@@ -766,7 +777,7 @@ where
                     408 | 504 => "Request timed out",
                     _ => "Server error",
                 };
-                (err_msg, retry_after, reason, retryable)
+                (error, retry_after, reason, retryable)
             }
             Err(err) => {
                 let retryable = is_retryable_error(&err);
@@ -776,7 +787,7 @@ where
                     "Connection interrupted"
                 };
                 (
-                    format!("{label} Error: {}", format_reqwest_error(&err)),
+                    ModelError::new(format!("{label} Error: {}", format_reqwest_error(&err))),
                     None,
                     reason,
                     retryable,
@@ -785,7 +796,10 @@ where
         };
         if retryable {
             if is_cancelled() {
-                return Err(format!("{label} cancelled"));
+                return Err(ModelError::with_kind(
+                    format!("{label} cancelled"),
+                    ModelErrorKind::Cancelled,
+                ));
             }
             if let Some((retry, delay_ms)) = budget.schedule(retry_after, reason, false) {
                 eprintln!(
@@ -798,7 +812,10 @@ where
             }
         }
         let (attempt, max) = budget.attempts();
-        return Err(format!("{err_msg} (attempt {attempt}/{max})"));
+        error
+            .message
+            .push_str(&format!(" (attempt {attempt}/{max})"));
+        return Err(error);
     }
 }
 
@@ -806,11 +823,14 @@ async fn sleep_with_cancel(
     label: &str,
     delay_ms: u64,
     is_cancelled: &(dyn Fn() -> bool + Send + Sync),
-) -> Result<(), String> {
+) -> Result<(), ModelError> {
     let deadline = tokio::time::Instant::now() + Duration::from_millis(delay_ms);
     loop {
         if is_cancelled() {
-            return Err(format!("{label} cancelled"));
+            return Err(ModelError::with_kind(
+                format!("{label} cancelled"),
+                ModelErrorKind::Cancelled,
+            ));
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
@@ -870,7 +890,7 @@ pub async fn call_openai_text(
     model: &str,
     prompt: String,
     retry_attempts: usize,
-    thinking_enabled: bool,
+    thinking: ThinkingChoice,
     usage_source: &str,
     usage_operation: &str,
 ) -> Result<String, String> {
@@ -882,10 +902,7 @@ pub async fn call_openai_text(
         system: String::new(),
         messages: vec![ModelMessage::text(ModelRole::User, prompt)],
         tools: Vec::new(),
-        options: GenerateOptions {
-            thinking_enabled,
-            ..GenerateOptions::default()
-        },
+        options: thinking.apply(GenerateOptions::default()),
         metadata: legacy_request_metadata("Text API", usage_source, usage_operation),
     };
     let output = generate_with_chat_provider(state.inner(), config, retry_attempts, request)
@@ -903,7 +920,7 @@ pub async fn call_openai_ocr(
     image_path: &Path,
     prompt: &str,
     retry_attempts: usize,
-    thinking_enabled: bool,
+    thinking: ThinkingChoice,
     usage_source: &str,
     usage_operation: &str,
 ) -> Result<String, String> {
@@ -915,10 +932,7 @@ pub async fn call_openai_ocr(
         system: String::new(),
         messages: vec![ocr_image_message(image_path, prompt)?],
         tools: Vec::new(),
-        options: GenerateOptions {
-            thinking_enabled,
-            ..GenerateOptions::default()
-        },
+        options: thinking.apply(GenerateOptions::default()),
         metadata: legacy_request_metadata("OCR API", usage_source, usage_operation),
     };
     let output = generate_with_chat_provider(state.inner(), config, retry_attempts, request)
@@ -944,7 +958,7 @@ pub async fn call_vision_api(
     provider_id_override: Option<&str>,
     model_override: Option<&str>,
     system_prompt_override: Option<&str>,
-    thinking_enabled: bool,
+    thinking: ThinkingChoice,
     usage_source: &str,
     usage_operation: &str,
 ) -> Result<String, String> {
@@ -967,7 +981,7 @@ pub async fn call_vision_api(
             Some(s) => s.to_string(),
             None => default_lens_system_prompt(language, has_image),
         };
-        if !thinking_enabled {
+        if !thinking.enabled {
             format!("{}{}", base, no_think_instruction(language))
         } else {
             base
@@ -1014,10 +1028,7 @@ pub async fn call_vision_api(
         system: system_prompt_to_use,
         messages: api_messages,
         tools: Vec::new(),
-        options: GenerateOptions {
-            thinking_enabled,
-            ..GenerateOptions::default()
-        },
+        options: thinking.apply(GenerateOptions::default()),
         metadata: legacy_request_metadata("Vision API", usage_source, usage_operation),
     };
 
@@ -1072,7 +1083,7 @@ pub async fn stream_chat_call(
     system: String,
     messages: Vec<ModelMessage>,
     retry_attempts: usize,
-    thinking_enabled: bool,
+    thinking: ThinkingChoice,
     image_id: &str,
     kind: &str,
     event_name: &str,
@@ -1087,10 +1098,7 @@ pub async fn stream_chat_call(
         system,
         messages,
         tools: Vec::new(),
-        options: GenerateOptions {
-            thinking_enabled,
-            ..GenerateOptions::default()
-        },
+        options: thinking.apply(GenerateOptions::default()),
         metadata: legacy_request_metadata("Stream chat", usage_source, usage_operation),
     };
     let generation = state.lens().begin_stream();
@@ -1136,7 +1144,7 @@ pub async fn stream_translate_combined(
     system: String,
     messages: Vec<ModelMessage>,
     retry_attempts: usize,
-    thinking_enabled: bool,
+    thinking: ThinkingChoice,
     image_id: &str,
     event_name: &str,
     usage_source: &str,
@@ -1150,10 +1158,7 @@ pub async fn stream_translate_combined(
         system,
         messages,
         tools: Vec::new(),
-        options: GenerateOptions {
-            thinking_enabled,
-            ..GenerateOptions::default()
-        },
+        options: thinking.apply(GenerateOptions::default()),
         metadata: legacy_request_metadata(
             "Stream translate combined",
             usage_source,
@@ -1288,7 +1293,6 @@ impl<F: FnMut(serde_json::Value) + Send> StreamSink for LensEventSink<'_, F> {
             StreamPart::Finish { .. } => {
                 self.emit_done("done");
             }
-            StreamPart::Error { message } => return Err(ModelError::new(message)),
             // 不传 tools，ToolCall* 不会出现。
             _ => {}
         }
@@ -1498,7 +1502,6 @@ impl<F: FnMut(serde_json::Value) + Send> StreamSink for CombinedTranslateEventSi
                 self.flush_tail_emit();
                 self.emit_done("done");
             }
-            StreamPart::Error { message } => return Err(ModelError::new(message)),
             _ => {}
         }
         Ok(())
@@ -1508,6 +1511,38 @@ impl<F: FnMut(serde_json::Value) + Send> StreamSink for CombinedTranslateEventSi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screen_tool_effort_respects_model_capabilities_and_reaches_request_options() {
+        let provider: settings::ModelProvider = serde_json::from_value(serde_json::json!({
+            "id": "p", "name": "Test", "baseUrl": "https://example.invalid",
+            "apiFormat": "openai_chat", "models": [], "enabledModels": [],
+            "modelOverrides": {"gpt-5.5": {"reasoningEfforts": ["low", "high"]}}
+        }))
+        .unwrap();
+        let choice = ThinkingChoice::resolve("high", &provider, "gpt-5.5");
+        let options = choice.apply(GenerateOptions::default());
+        assert!(options.thinking_enabled);
+        assert_eq!(options.thinking_level.as_deref(), Some("high"));
+        for value in ["", "medium", "invalid"] {
+            assert_eq!(
+                ThinkingChoice::resolve(value, &provider, "gpt-5.5"),
+                ThinkingChoice::MODEL_DEFAULT
+            );
+        }
+        let off = ThinkingChoice::resolve("off", &provider, "claude-haiku-5.99-synthetic")
+            .apply(GenerateOptions::default());
+        assert!(!off.thinking_enabled);
+        assert_eq!(off.thinking_level, None);
+        assert_eq!(
+            ThinkingChoice::resolve("off", &provider, "o3"),
+            ThinkingChoice::MODEL_DEFAULT
+        );
+        assert_eq!(
+            ThinkingChoice::resolve("high", &provider, "gpt-4o"),
+            ThinkingChoice::MODEL_DEFAULT
+        );
+    }
 
     #[test]
     fn retry_after_is_capped_at_max_delay() {
@@ -1783,7 +1818,7 @@ mod tests {
             let cancelled = std::sync::atomic::AtomicBool::new(false);
             let calls = AtomicUsize::new(0);
             let result = send_with_failover_cancelable(
-                &state,
+                state.provider_runtime(),
                 "Test",
                 2,
                 "prov",
@@ -1797,7 +1832,9 @@ mod tests {
                 },
             )
             .await;
-            assert!(matches!(result, Err(err) if err == "Test cancelled"));
+            assert!(
+                matches!(result, Err(err) if err.is_cancelled() && err.message == "Test cancelled")
+            );
             assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
         }
     }
@@ -1953,7 +1990,7 @@ mod tests {
 
             let err = result.expect_err("auth error should fail");
             assert!(
-                is_failover_error(&err),
+                is_failover_error(&err.message),
                 "status {status} should be failover"
             );
             assert_eq!(
@@ -1997,7 +2034,9 @@ mod tests {
         tokio::time::advance(Duration::from_millis(250)).await;
 
         let result = (&mut task).await.expect("retry task should finish");
-        assert!(matches!(result, Err(err) if err == "Test cancelled"));
+        assert!(
+            matches!(result, Err(err) if err.is_cancelled() && err.message == "Test cancelled")
+        );
         assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
     }
 
@@ -2115,7 +2154,7 @@ mod tests {
             .unwrap();
             sink.emit(text_delta(" world")).unwrap();
             sink.emit(StreamPart::Finish {
-                reason: "done".to_string(),
+                reason: crate::chat::model::FinishReason::from_openai("done"),
                 full: "Hello world".to_string(),
             })
             .unwrap();
@@ -2309,7 +2348,7 @@ mod tests {
             sink.emit(text_delta(&format!("你好\n{TEST_SEP}\nHello")))
                 .unwrap();
             sink.emit(StreamPart::Finish {
-                reason: "done".to_string(),
+                reason: crate::chat::model::FinishReason::from_openai("done"),
                 full: String::new(),
             })
             .unwrap();

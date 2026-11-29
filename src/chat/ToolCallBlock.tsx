@@ -1,47 +1,15 @@
+import { FolderIcon as FolderOpen } from '../components/FileIcon'
 import { type ComponentType, type ReactNode, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ChatDisclosureBody } from './ChatDisclosureBody'
-import { SubAgentToolCard } from './SubAgentToolCard'
-import {
-  AlertCircle,
-  Bot,
-  Brain,
-  CheckCircle2,
-  ChevronDown,
-  CircleSlash,
-  Clock,
-  Copy,
-  Download,
-  ExternalLink,
-  Eye,
-  Film,
-  FilePen,
-  FilePlus2,
-  FileSearch,
-  FileText,
-  FolderInput,
-  FolderOpen,
-  FolderPlus,
-  ImageOff,
-  ImagePlus,
-  ListChecks,
-  Loader2,
-  MessageCircleQuestion,
-  Plug,
-  Save,
-  ScrollText,
-  Search,
-  SquareTerminal,
-  Trash2,
-  Workflow,
-  Wrench,
-  XCircle,
-} from 'lucide-react'
+import { FileIcon } from '../components/FileIcon'
+import { ExternalSubagentEvents, SubagentTimelineEvents } from './SubagentTimelineEvents'
+import { AlertCircle, Bot, Brain, CheckCircle2, ChevronDown, CircleSlash, Clock, Copy, Download, ExternalLink, Eye, Film, FileSearch, FolderInput, FolderPlus, ImageOff, ImagePlus, ListChecks, Loader2, MessageCircleQuestion, Plug, Save, ScrollText, Search, SquareTerminal, Trash2, Workflow, Wrench, XCircle } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import type { AgentTodoItem, AgentTodoState, AgentTodoStatus, ChatMessageSegment, ToolCallRecord, ToolCallStatus } from './types'
 import { normalizeToolCallStatus } from './toolStatus'
 import { formatToolResultPreview } from './toolResultPreview'
 import { hasAskUserStructuredContent, isAskUserToolName } from './askUserTools'
-import { canonicalToolName, isExternalSubagentToolCall, isImageReadToolCall, imageReadCount, imageReadItems, summarizeToolGroup, toolCallDiffStats, toolRecordRawName } from './segments'
+import { canonicalToolName, isExternalChildToolCall, isImageReadToolCall, isNativeTaskToolCall, isNativeWaitToolCall, imageReadCount, imageReadItems, lifecycleSubagentProvider, summarizeToolGroup, toolCallDiffStats, toolRecordRawName } from './segments'
 import { requestDockDiffPreview, requestDockPreview } from './dock/dockPreview'
 import { DiffView } from './dock/DiffView'
 import { knowledgeSearchHits, type KbHitView } from './knowledgeBaseHits'
@@ -136,6 +104,14 @@ function toolRawName(toolCall: ToolCallRecord): string {
   return canonicalToolName(toolCall)
 }
 
+function toolActionName(toolCall: ToolCallRecord): string {
+  const name = toolRawName(toolCall)
+  const action = parsedArguments(toolCall)?.action
+  return (name === 'automation' || name === 'schedule') && typeof action === 'string'
+    ? `${name}_${action}`
+    : name
+}
+
 /** 文件类工具的目标路径。
  *
  *  claude Code 的内置工具用 `file_path`（NotebookEdit 用 `notebook_path`），Kivio 原生工具
@@ -156,15 +132,6 @@ function toolPathArgument(args: Record<string, unknown> | null): string {
 function toolGlyph(toolCall: ToolCallRecord): LucideIcon | ComponentType<{ size?: number; strokeWidth?: number; className?: string }> {
   const raw = toolRawName(toolCall)
   switch (raw) {
-    case 'read':
-    case 'read_file':
-      return FileText
-    case 'write':
-    case 'write_file':
-      return FilePlus2
-    case 'edit':
-    case 'edit_file':
-      return FilePen
     case 'bash':
     case 'run_command':
       return SquareTerminal
@@ -215,9 +182,12 @@ function toolGlyph(toolCall: ToolCallRecord): LucideIcon | ComponentType<{ size?
     case 'mixer_generate_image':
       return ImagePlus
     case 'agent':
+    case 'task':
+    case 'wait':
       return Bot
     case 'ask_user':
       return MessageCircleQuestion
+    case 'automation':
     case 'automation_run':
     case 'automation_list':
     case 'automation_get':
@@ -226,6 +196,7 @@ function toolGlyph(toolCall: ToolCallRecord): LucideIcon | ComponentType<{ size?
     case 'automation_runs':
     case 'automation_delete':
       return Workflow
+    case 'schedule':
     case 'schedule_create':
     case 'schedule_list':
     case 'schedule_update':
@@ -242,6 +213,21 @@ function toolGlyph(toolCall: ToolCallRecord): LucideIcon | ComponentType<{ size?
       toolCall.source !== 'mixer')
   if (isMcp) return Plug
   return Wrench
+}
+
+function isKivioServerToolName(name: unknown): boolean {
+  return typeof name === 'string' && /^(?:mcp__)?(?:kivio-server|kivio)(?:__|[./])/.test(name.toLowerCase())
+}
+
+function isKivioServerToolCall(toolCall: ToolCallRecord): boolean {
+  if (/^(?:kivio-server|kivio)$/i.test(toolCall.server_name || toolCall.serverName || '')
+    || isKivioServerToolName(toolRecordRawName(toolCall))) return true
+  const input = objectValue(toolCall.structured_content ?? toolCall.structuredContent)
+  if (toolCall.source !== 'external_cli'
+    || (input?.sessionUpdate !== 'tool_call' && input?.sessionUpdate !== 'tool_call_update')) return false
+  if (isKivioServerToolName(input.name) || isKivioServerToolName(input.toolName)) return true
+  const calls = objectValue(objectValue(input.rawOutput)?.metadata)?.toolCalls
+  return Array.isArray(calls) && calls.length > 0 && calls.every(call => isKivioServerToolName(objectValue(call)?.tool))
 }
 
 function isAskUserTool(toolCall: ToolCallRecord): boolean {
@@ -342,138 +328,6 @@ function stringValue(value: unknown): string {
   return typeof value === 'string' ? value : ''
 }
 
-interface SubagentView {
-  name: string
-  agentType?: string
-  model?: string
-  depth: number
-  status: string
-  result?: string
-  error?: string
-  preview?: string
-  steps: string[]
-  usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number }
-}
-
-/** Parse the optional token usage from a final sub-agent structured result.
- *  Live `subagentProgress` has no usage; only the completed `{type:"subagent"}`
- *  payload carries it. */
-function subagentUsage(value: unknown): SubagentView['usage'] {
-  const usage = objectValue(value)
-  if (!usage) return undefined
-  const input = typeof usage.inputTokens === 'number' ? usage.inputTokens : undefined
-  const output = typeof usage.outputTokens === 'number' ? usage.outputTokens : undefined
-  const total = typeof usage.totalTokens === 'number' ? usage.totalTokens : undefined
-  if (input == null && output == null && total == null) return undefined
-  return { inputTokens: input, outputTokens: output, totalTokens: total }
-}
-
-/** Compact token count, e.g. 1234 → "1.2K", 999 → "999"。大写 K 与消息用量条、
- *  上下文用量条一致（见 `utils/tokens.ts::formatTokensK`）。 */
-function formatTokenCount(value?: number): string {
-  if (value == null || !Number.isFinite(value) || value < 0) return ''
-  if (value < 1000) return String(Math.round(value))
-  const thousands = value / 1000
-  return `${thousands >= 100 ? Math.round(thousands) : thousands.toFixed(1)}K`
-}
-
-/** One-line token summary like `↑1.2K ↓340 · 1.5K tokens`. Empty when no usage. */
-function subagentUsageLine(usage: SubagentView['usage']): string {
-  if (!usage) return ''
-  const parts: string[] = []
-  const input = formatTokenCount(usage.inputTokens)
-  const output = formatTokenCount(usage.outputTokens)
-  if (input) parts.push(`↑${input}`)
-  if (output) parts.push(`↓${output}`)
-  const total = formatTokenCount(usage.totalTokens)
-  const head = parts.join(' ')
-  if (head && total) return `${head} · ${total} tokens`
-  if (head) return head
-  if (total) return `${total} tokens`
-  return ''
-}
-
-/** Parse sub-agent state (P3) from a tool record's structured content: either
- *  the final `{ type: "subagent", ... }` result or the live `subagentProgress`
- *  merged in from typed subagent protocol events. */
-function structuredSubagent(toolCall: ToolCallRecord): SubagentView | null {
-  const structured = objectValue(toolCall.structured_content ?? toolCall.structuredContent)
-  if (!structured) return null
-  const isFinal = structured.type === 'subagent'
-  const progress = objectValue(structured.subagentProgress)
-  if (!isFinal && !progress) return null
-  return {
-    name: stringValue(progress?.name) || stringValue(structured.name) || 'subagent',
-    agentType: stringValue(structured.agentType) || undefined,
-    model: stringValue(structured.model) || stringValue(progress?.model) || undefined,
-    depth: numberValue(progress?.depth ?? structured.depth),
-    status: stringValue(progress?.status) || stringValue(structured.status) || 'running',
-    result: stringValue(structured.result) || undefined,
-    error: stringValue(structured.error) || undefined,
-    preview: stringValue(progress?.preview) || undefined,
-    steps: stringArrayValue(progress?.steps),
-    usage: subagentUsage(structured.usage),
-  }
-}
-
-function isSubAgentRecord(toolCall: ToolCallRecord): boolean {
-  if (objectValue(toolCall.structured_content ?? toolCall.structuredContent)?.type === 'subagent_started') return true
-  if (structuredSubagent(toolCall)) return true
-  // 外部 CLI 的子代理（claude 的 Agent/Task）没有 structured content，
-  // 按 source+名字认，与内置 agent 同一张 SUBAGENT 卡。
-  if (isExternalSubagentToolCall(toolCall)) return true
-  return toolCall.source === 'native' && toolRawName(toolCall) === 'agent'
-}
-
-/** Sub-agent type / display name fall back to the spawn arguments while the run
- *  is live (structured content only carries agentType in the final result). */
-function subagentAgentType(view: SubagentView | null, args: Record<string, unknown> | null): string {
-  return view?.agentType || stringValue(args?.subagent_type) || ''
-}
-
-function subagentName(view: SubagentView | null, args: Record<string, unknown> | null): string {
-  return (
-    view?.name ||
-    stringValue(args?.name) ||
-    // 外部 CLI（claude Agent/Task）：args.description 是那句人话任务名（"搜索最近 AI 资讯"）。
-    stringValue(args?.description) ||
-    stringValue(args?.subagent_type) ||
-    'subagent'
-  )
-}
-
-function subagentPrompt(args: Record<string, unknown> | null): string {
-  return stringValue(args?.prompt)
-}
-
-/** dsh 后台子代理的 tool/result 只是派出回执，不是跑完。 */
-function isSubagentLaunchReceipt(text: string | undefined): boolean {
-  const trimmed = text?.trim() ?? ''
-  return trimmed.startsWith('started background subagent job ')
-    || trimmed.startsWith('started background subagent task ')
-    || trimmed.startsWith('started subagent ')
-}
-
-function subagentDisplayStatus(t: I18n, toolCall: ToolCallRecord, status: ToolCallStatus): ToolCallStatus {
-  if (status === 'completed' && isSubagentLaunchReceipt(getResultPreview(t, toolCall))) {
-    return 'running'
-  }
-  return status
-}
-
-function subagentStatusLine(t: I18n, view: SubagentView | null, status: ToolCallStatus): string {
-  if (status === 'completed') return t.toolCardDone
-  if (status === 'error') return view?.error ? compactText(view.error, 160) : t.toolCardFailed
-  if (status === 'cancelled') return t.toolCardCancelled
-  if (status === 'running') {
-    const lastStep = view?.steps?.length ? view.steps[view.steps.length - 1] : ''
-    if (lastStep) return compactText(lastStep, 160)
-    if (view?.preview) return compactText(view.preview, 160)
-    return t.toolCardRunning
-  }
-  return t.toolCardStarting
-}
-
 function CardEyebrow({ running = false }: { running?: boolean }) {
   // 品牌标记：7×7 实心方块（黑/白随主题）。运行中像终端光标一样步进闪烁，呼应官网运行轨迹方块。
   return (
@@ -489,7 +343,7 @@ function CardEyebrow({ running = false }: { running?: boolean }) {
  *  状态文字流光表达）。 */
 function CardStatusMark({ status }: { status: ToolCallStatus }) {
   if (status === 'completed' || status === 'success') {
-    return <CheckCircle2 size={13} strokeWidth={1.9} className="shrink-0 text-neutral-500 dark:text-neutral-400" />
+    return <CheckCircle2 size={13} strokeWidth={1.9} className="shrink-0 text-neutral-500" />
   }
   return <StatusIcon status={status} />
 }
@@ -511,7 +365,7 @@ function CardChip({ children, tabular = false }: { children: ReactNode; tabular?
 function CardSection({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div>
-      <div className="mb-0.5 font-mono text-[9.5px] uppercase tracking-[0.16em] text-neutral-400 dark:text-neutral-500">
+      <div className="mb-0.5 font-mono text-[10px] uppercase tracking-[0.16em] text-neutral-400 dark:text-neutral-500">
         {label}
       </div>
       {children}
@@ -529,7 +383,7 @@ function StreamingToolOutput({ output }: { output: string }) {
     if (ref.current) ref.current.scrollTop = ref.current.scrollHeight
   }, [output])
   return (
-    <pre ref={ref} tabIndex={0} className="custom-scrollbar max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-[1.5] text-neutral-500 dark:text-neutral-400">
+    <pre ref={ref} tabIndex={0} className="custom-scrollbar max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-[1.5] text-neutral-500">
       {output}
     </pre>
   )
@@ -537,7 +391,7 @@ function StreamingToolOutput({ output }: { output: string }) {
 
 
 /** Shared boxed "consult card" shell for standalone delegations/consultations
- *  (SUBAGENT / ADVISOR / KNOWLEDGE). Owns the eyebrow + uppercase mono label +
+ *  (ADVISOR / KNOWLEDGE). Owns the eyebrow + uppercase mono label +
  *  status mark + status line + collapse; callers supply identity chips, metric
  *  chips, and the expandable body. Header order matches the original hand-rolled
  *  cards: eyebrow · LABEL · identity chips · status mark · metric chips ·
@@ -563,7 +417,7 @@ function ConsultCard({
   const hasBody = Boolean(children)
   const running = status === 'running'
   return (
-    <div className="not-prose mb-2 rounded-md border border-neutral-200 bg-neutral-50/70 px-3 py-2 leading-5 text-neutral-500 transition-colors duration-200 hover:bg-neutral-100/70 dark:text-neutral-400">
+    <div className="not-prose mb-2 rounded-md border border-neutral-200 bg-neutral-50/70 px-3 py-2 leading-5 text-neutral-500 transition-colors hover:bg-neutral-100/70">
       <button
         type="button"
         onClick={() => { if (hasBody) setOpen((v) => !v) }}
@@ -596,109 +450,12 @@ function ConsultCard({
 
       {hasBody && (
         <ChatDisclosureBody open={open}>
-          <div className="mt-2 space-y-2 border-t border-neutral-200 pt-2 text-[12.5px]">
+          <div className="mt-2 space-y-2 border-t border-neutral-200 pt-2 text-[12px]">
             {children}
           </div>
         </ChatDisclosureBody>
       )}
     </div>
-  )
-}
-
-function SubAgentCard({ toolCall }: ToolCallBlockProps) {
-  const t = useT()
-  const status = subagentDisplayStatus(t, toolCall, normalizeToolCallStatus(toolCall.status))
-  const view = useMemo(() => structuredSubagent(toolCall), [toolCall])
-  const args = useMemo(() => parsedArguments(toolCall), [toolCall])
-
-  const receipt = objectValue(toolCall.structured_content ?? toolCall.structuredContent)
-  if (receipt?.type === 'subagent_started') {
-    return <SubAgentToolCard toolCall={toolCall} />
-  }
-
-  const agentType = subagentAgentType(view, args)
-  const name = subagentName(view, args)
-  const model = view?.model || ''
-  const duration = status === 'running' ? '' : formatDuration(getDuration(toolCall))
-  const statusLine = subagentStatusLine(t, view, status)
-  const prompt = subagentPrompt(args)
-  // 内置 agent 的最终结果在 structured content 里；外部 CLI（claude Agent/Task）没有
-  // structured，最终结果落在 result_preview——终态时兜底取它，否则 Result 区恒空。
-  const result =
-    view?.result || (status !== 'running' && status !== 'pending' ? getResultPreview(t, toolCall) : '')
-  const error = view?.error || (toolCall.error ? compactToolError(toolCall.error) : '')
-  const steps = view?.steps ?? []
-  const preview = view?.preview || ''
-  const partialOutput = externalPartialOutput(toolCall)
-  const usageLine = status !== 'running' ? subagentUsageLine(view?.usage) : ''
-
-  const hasBody = Boolean(prompt || steps.length || preview || result || partialOutput || error)
-  const displayName = name && name !== agentType ? name : ''
-
-  return (
-    <ConsultCard
-      label="SUBAGENT"
-      status={status}
-      identityChips={
-        <>
-          {agentType && <CardChip>{agentType}</CardChip>}
-          {displayName && <CardChip>{displayName}</CardChip>}
-          {model && <CardChip>{model}</CardChip>}
-        </>
-      }
-      metricChips={
-        <>
-          {duration && <CardChip tabular>{duration}</CardChip>}
-          {usageLine && <CardChip tabular>{usageLine}</CardChip>}
-        </>
-      }
-      statusLine={statusLine}
-    >
-      {hasBody && (
-        <>
-          {prompt && (
-            <CardSection label="Task">
-              <div className="whitespace-pre-wrap break-words text-neutral-500 dark:text-neutral-400">
-                {compactText(prompt, 600)}
-              </div>
-            </CardSection>
-          )}
-          {status === 'running' && (steps.length > 0 || preview) && (
-            <div className="border-l border-neutral-300 pl-2.5">
-              {steps.length > 0 && (
-                <div className="space-y-0.5 font-mono text-[10.5px] text-neutral-500 dark:text-neutral-400">
-                  {steps.map((step, index) => (
-                    <div key={`${index}-${step}`} className="truncate">
-                      {step}
-                    </div>
-                  ))}
-                </div>
-              )}
-              {preview && (
-                <div className="mt-0.5 whitespace-pre-wrap break-words text-neutral-500 dark:text-neutral-400">
-                  {preview}
-                </div>
-              )}
-            </div>
-          )}
-          {partialOutput && (
-            <CardSection label={t.toolCardResult}>
-              <StreamingToolOutput output={partialOutput} />
-            </CardSection>
-          )}
-          {status !== 'running' && result && (
-            <CardSection label="Result">
-              <ChatMarkdown content={result} />
-            </CardSection>
-          )}
-          {error && (
-            <div className="whitespace-pre-wrap break-words text-neutral-500 dark:text-neutral-400">
-              {error}
-            </div>
-          )}
-        </>
-      )}
-    </ConsultCard>
   )
 }
 
@@ -759,7 +516,7 @@ function AdvisorCard({ toolCall }: ToolCallBlockProps) {
         <>
           {question && (
             <CardSection label="Question">
-              <div className="whitespace-pre-wrap break-words text-neutral-500 dark:text-neutral-400">
+              <div className="whitespace-pre-wrap break-words text-neutral-500">
                 {compactText(question, 600)}
               </div>
             </CardSection>
@@ -770,7 +527,7 @@ function AdvisorCard({ toolCall }: ToolCallBlockProps) {
             </CardSection>
           )}
           {!advice && error && (
-            <div className="whitespace-pre-wrap break-words text-neutral-500 dark:text-neutral-400">
+            <div className="whitespace-pre-wrap break-words text-neutral-500">
               {error}
             </div>
           )}
@@ -823,7 +580,7 @@ function structuredAutomationRun(toolCall: ToolCallRecord): {
 
 function isAutomationRunRecord(toolCall: ToolCallRecord): boolean {
   if (structuredAutomationRun(toolCall)) return true
-  return toolRawName(toolCall) === 'automation_run'
+  return toolActionName(toolCall) === 'automation_run'
 }
 
 function AutomationRunCard({ toolCall }: ToolCallBlockProps) {
@@ -909,7 +666,7 @@ function AutomationRunCard({ toolCall }: ToolCallBlockProps) {
       statusLine={statusLine}
     >
       {nodes.length > 0 && (
-        <div className="space-y-0.5 font-mono text-[10.5px] text-neutral-500 dark:text-neutral-400">
+        <div className="space-y-0.5 font-mono text-[11px] text-neutral-500">
           {nodes.map((node) => (
             <div key={node.nodeId} className="flex min-w-0 items-center gap-1.5">
               <span className="shrink-0">
@@ -922,13 +679,13 @@ function AutomationRunCard({ toolCall }: ToolCallBlockProps) {
       )}
       {status !== 'running' && result && (
         <CardSection label="Result">
-          <div className="whitespace-pre-wrap break-words text-neutral-500 dark:text-neutral-400">
+          <div className="whitespace-pre-wrap break-words text-neutral-500">
             {compactText(result, 800)}
           </div>
         </CardSection>
       )}
       {error && status !== 'running' && (
-        <div className="whitespace-pre-wrap break-words text-neutral-500 dark:text-neutral-400">
+        <div className="whitespace-pre-wrap break-words text-neutral-500">
           {error}
         </div>
       )}
@@ -998,7 +755,7 @@ function KnowledgeHits({ hits }: { hits: KbHitView[] }) {
           key={`${hit.n}-${idx}`}
           className="rounded-md border border-neutral-900/[0.08] bg-neutral-900/[0.02] p-2"
         >
-          <div className="flex items-center gap-1.5 text-[10.5px] font-medium text-neutral-500 dark:text-neutral-400">
+          <div className="flex items-center gap-1.5 text-[11px] font-medium text-neutral-500">
             <span className="shrink-0 rounded bg-[var(--accent)]/15 px-1 text-accent">[{hit.n}]</span>
             <span className="min-w-0 truncate">
               {hit.docName}
@@ -1008,7 +765,7 @@ function KnowledgeHits({ hits }: { hits: KbHitView[] }) {
               {hit.score.toFixed(2)}
             </span>
           </div>
-          <div className="mt-1 line-clamp-4 whitespace-pre-wrap break-words text-neutral-500 dark:text-neutral-400">
+          <div className="mt-1 line-clamp-4 whitespace-pre-wrap break-words text-neutral-500">
             {hit.text}
           </div>
         </div>
@@ -1022,7 +779,7 @@ function isKnowledgeSearchRecord(toolCall: ToolCallRecord): boolean {
 }
 
 /** Dedicated card for a `knowledge_search` (RAG) consultation: same consult-card
- *  shell as SUBAGENT/ADVISOR. Body shows the query plus the retrieved [n]
+ *  shell as ADVISOR. Body shows the query plus the retrieved [n]
  *  passages (KnowledgeHits) or, when nothing matched, the plain result text. */
 function KnowledgeCard({ toolCall }: ToolCallBlockProps) {
   const t = useT()
@@ -1044,7 +801,7 @@ function KnowledgeCard({ toolCall }: ToolCallBlockProps) {
     <ConsultCard
       label="KNOWLEDGE"
       status={status}
-      identityChips={count > 0 ? <CardChip>{count} 段</CardChip> : undefined}
+      identityChips={count > 0 ? <CardChip>{t.chatToolSegmentsCount.replace('{n}', String(count))}</CardChip> : undefined}
       metricChips={duration ? <CardChip tabular>{duration}</CardChip> : undefined}
       statusLine={statusLine}
     >
@@ -1052,7 +809,7 @@ function KnowledgeCard({ toolCall }: ToolCallBlockProps) {
         <>
           {query && (
             <CardSection label="Query">
-              <div className="whitespace-pre-wrap break-words text-neutral-500 dark:text-neutral-400">
+              <div className="whitespace-pre-wrap break-words text-neutral-500">
                 {compactText(query, 300)}
               </div>
             </CardSection>
@@ -1061,13 +818,13 @@ function KnowledgeCard({ toolCall }: ToolCallBlockProps) {
             <KnowledgeHits hits={hits} />
           ) : (
             status !== 'running' && resultText && (
-              <div className="whitespace-pre-wrap break-words text-neutral-500 dark:text-neutral-400">
+              <div className="whitespace-pre-wrap break-words text-neutral-500">
                 {resultText}
               </div>
             )
           )}
           {!hits && error && (
-            <div className="whitespace-pre-wrap break-words text-neutral-500 dark:text-neutral-400">
+            <div className="whitespace-pre-wrap break-words text-neutral-500">
               {error}
             </div>
           )}
@@ -1098,7 +855,7 @@ function WebSources({ citations }: { citations: WebCitationView[] }) {
           title={citation.url}
         >
           <div className="flex items-center gap-1.5 min-w-0">
-            <span className="shrink-0 w-4 text-[10.5px] font-medium tabular-nums text-accent">
+            <span className="shrink-0 w-4 text-[11px] font-medium tabular-nums text-accent">
               [{citation.n}]
             </span>
             <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-neutral-700 decoration-1 underline-offset-[3px] transition-colors group-hover:text-[var(--accent)] group-hover:underline">
@@ -1109,12 +866,12 @@ function WebSources({ citations }: { citations: WebCitationView[] }) {
               className="shrink-0 text-neutral-400 transition-colors group-hover:text-[var(--accent)] dark:text-neutral-500"
             />
           </div>
-          <div className="mt-0.5 truncate pl-5 text-[10.5px] leading-4 text-neutral-400 dark:text-neutral-500">
+          <div className="mt-0.5 truncate pl-5 text-[11px] leading-4 text-neutral-400 dark:text-neutral-500">
             {citation.host}
             {citation.publishedDate ? ` · ${citation.publishedDate}` : ''}
           </div>
           {citation.snippet && (
-            <div className="mt-0.5 line-clamp-3 pl-5 whitespace-pre-wrap break-words text-[11px] leading-5 text-neutral-500 dark:text-neutral-400">
+            <div className="mt-0.5 line-clamp-3 pl-5 whitespace-pre-wrap break-words text-[11px] leading-5 text-neutral-500">
               {citation.snippet}
             </div>
           )}
@@ -1125,7 +882,7 @@ function WebSources({ citations }: { citations: WebCitationView[] }) {
 }
 
 /** Dedicated card for a `web_search` (builtin hosted search / third-party search_web):
- *  same consult-card shell as SUBAGENT/ADVISOR/KNOWLEDGE. Body shows the queries plus
+ *  same consult-card shell as ADVISOR/KNOWLEDGE. Body shows the queries plus
  *  the numbered, clickable source directory; falls back to the plain result text when
  *  structured citations are absent (old persisted records). */
 function WebSearchCard({ toolCall }: ToolCallBlockProps) {
@@ -1159,7 +916,7 @@ function WebSearchCard({ toolCall }: ToolCallBlockProps) {
       identityChips={provider ? <CardChip>{provider}</CardChip> : undefined}
       metricChips={
         <>
-          {citations.length > 0 && <CardChip tabular>{citations.length} 来源</CardChip>}
+          {citations.length > 0 && <CardChip tabular>{t.chatToolSourcesCount.replace('{n}', String(citations.length))}</CardChip>}
           {duration && status !== 'running' && <CardChip tabular>{duration}</CardChip>}
         </>
       }
@@ -1169,7 +926,7 @@ function WebSearchCard({ toolCall }: ToolCallBlockProps) {
         <>
           {queries.length > 0 && (
             <CardSection label="Query">
-              <div className="whitespace-pre-wrap break-words text-neutral-500 dark:text-neutral-400">
+              <div className="whitespace-pre-wrap break-words text-neutral-500">
                 {compactText(queries.join(' · '), 300)}
               </div>
             </CardSection>
@@ -1186,14 +943,14 @@ function WebSearchCard({ toolCall }: ToolCallBlockProps) {
             status !== 'pending' &&
             resultText && (
               <CardSection label={t.toolCardResult}>
-                <div className="whitespace-pre-wrap break-words text-neutral-500 dark:text-neutral-400">
+                <div className="whitespace-pre-wrap break-words text-neutral-500">
                   {resultText}
                 </div>
               </CardSection>
             )
           )}
           {error && (
-            <div className="whitespace-pre-wrap break-words text-neutral-500 dark:text-neutral-400">
+            <div className="whitespace-pre-wrap break-words text-neutral-500">
               {error}
             </div>
           )}
@@ -1348,7 +1105,7 @@ function InlineDiffStats({
           : undefined
       }
     >
-      <span className="text-emerald-600 dark:text-emerald-400">+{additions}</span>
+      <span className="text-success">+{additions}</span>
       <span className="ml-1 text-red-500/80 dark:text-red-400/80">-{removals}</span>
     </span>
   )
@@ -1366,17 +1123,17 @@ function FileMutationDetails({ mutation }: { mutation: FileMutationStructuredCon
     <div className="space-y-1.5">
       {files.length > 0 && (
         <div>
-          <div className="text-[10.5px] font-medium text-neutral-400 dark:text-neutral-500">
-            文件变更
+          <div className="text-[11px] font-medium text-neutral-400 dark:text-neutral-500">
+            {t.chatToolFileChanges}
           </div>
-          <div className="space-y-0.5 text-neutral-500 dark:text-neutral-400">
+          <div className="space-y-0.5 text-neutral-500">
             {files.map((file, index) => (
               <div key={`${file.path}-${index}`} className="flex min-w-0 items-center gap-1.5">
                 <span className="shrink-0 text-neutral-400 dark:text-neutral-500">
                   {fileOperationLabel(t, file.operation)}
                 </span>
                 <span className="min-w-0 truncate">{cleanWinPath(file.path)}</span>
-                <span className="shrink-0 tabular-nums text-emerald-600 dark:text-emerald-400">
+                <span className="shrink-0 tabular-nums text-success">
                   +{file.additions}
                 </span>
                 <span className="shrink-0 tabular-nums text-red-500/80 dark:text-red-400/80">
@@ -1389,20 +1146,20 @@ function FileMutationDetails({ mutation }: { mutation: FileMutationStructuredCon
       )}
       {warnings.length > 0 && (
         <div>
-          <div className="text-[10.5px] font-medium text-neutral-400 dark:text-neutral-500">
-            警告
+          <div className="text-[11px] font-medium text-neutral-400 dark:text-neutral-500">
+            {t.chatToolWarnings}
           </div>
-          <div className="whitespace-pre-wrap break-words text-amber-600 dark:text-amber-300">
+          <div className="whitespace-pre-wrap break-words text-warning">
             {warnings.join('\n')}
           </div>
         </div>
       )}
       {diagnostics.length > 0 && (
         <div>
-          <div className="text-[10.5px] font-medium text-neutral-400 dark:text-neutral-500">
-            诊断
+          <div className="text-[11px] font-medium text-neutral-400 dark:text-neutral-500">
+            {t.chatToolDiagnostics}
           </div>
-          <div className="whitespace-pre-wrap break-words text-neutral-500 dark:text-neutral-400">
+          <div className="whitespace-pre-wrap break-words text-neutral-500">
             {previewValue(diagnostics, 900)}
           </div>
         </div>
@@ -1487,13 +1244,14 @@ function getDuration(toolCall: ToolCallRecord): number | undefined {
 }
 
 function getToolName(t: I18n, toolCall: ToolCallRecord): string {
-  const raw = toolRawName(toolCall) || 'Tool'
+  const raw = toolActionName(toolCall) || 'Tool'
   // default 分支要回落的**原始**名（MCP 工具名大小写有意义，归一化后的名字不能拿来显示）。
   const displayName = toolRecordRawName(toolCall) || 'Tool'
 
   if (raw === 'skill' || raw === 'skill_activate') return 'Activate skill'
-  if (raw === 'html_render' || raw === 'mcp__kivio__html_render' || raw === 'kivio.html_render' || raw === 'kivio/html_render') return 'Render HTML'
-  if (raw === 'html_preview' || raw === 'mcp__kivio__html_preview' || raw === 'kivio.html_preview' || raw === 'kivio/html_preview') return 'Preview HTML'
+  const htmlTool = raw.replace(/^(?:mcp__)?(?:kivio-server|kivio)(?:__|[./])/, '')
+  if (htmlTool === 'html_render') return 'Render HTML'
+  if (htmlTool === 'html_preview') return 'Preview HTML'
   // 全英文、原形动词（不加 -ed）：直接用工具本名的动词形式，如 Read / Run / Grep / Glob。
   // 目标（文件名 + 行号 / 命令 / pattern）由 getToolTarget 追加。
   switch (raw) {
@@ -1645,7 +1403,7 @@ function formatReadFilePreview(t: I18n, view: ReadFileView): string {
 /** 折叠行的「目标」：以输入参数为主（文件名 / 命令 / pattern / url），不含动词、不含结果。
  *  Cursor 风格 —— 行内只呈现「动词 + 目标」，其余细节（结果、diff、错误）放展开区。 */
 function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
-  const raw = toolRawName(toolCall)
+  const raw = toolActionName(toolCall)
   const args = parsedArguments(toolCall)
   const path = toolPathArgument(args)
   const primary = ((): string => {
@@ -1698,6 +1456,10 @@ function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
       case 'web_search':
       case 'knowledge_search':
         return compactText(firstString(args?.query), 140)
+      case 'schedule_create':
+      case 'schedule_update':
+      case 'schedule_delete':
+        return compactText(firstString(args?.name, args?.id, args?.prompt), 140)
       case 'automation_run':
       case 'automation_get':
       case 'automation_set_enabled':
@@ -1894,6 +1656,14 @@ function ToolTypeIcon({ toolCall, status }: { toolCall: ToolCallRecord; status: 
   if (status === 'cancelled') {
     return <XCircle className={`shrink-0${justFailed ? ' chat-motion-pop' : ''}`} size={14} strokeWidth={1.9} />
   }
+  if (isKivioServerToolCall(toolCall)) {
+    return <img src="/kivio-server.png" alt="" aria-hidden="true" width={14} height={14}
+      className={`shrink-0 object-contain${status === 'running' ? ' animate-pulse' : justCompleted ? ' chat-motion-pop' : ''}`} />
+  }
+  if (['read', 'read_file', 'write', 'write_file', 'edit', 'edit_file'].includes(toolRawName(toolCall))) {
+    return <FileIcon name={toolPathArgument(parsedArguments(toolCall))} size={14}
+      className={`shrink-0${status === 'running' ? ' animate-pulse' : justCompleted ? ' chat-motion-pop' : ''}`} />
+  }
   const Glyph = toolGlyph(toolCall)
   if (status === 'running') {
     return (
@@ -1973,7 +1743,7 @@ export function ToolCallCluster({
       <button
         type="button"
         aria-expanded={open}
-        title={reasoningOnly && (activityCount ?? segments.length) === 1 ? (open ? '收起完整思考' : '展开完整思考') : undefined}
+        title={reasoningOnly && (activityCount ?? segments.length) === 1 ? (open ? t.chatMsgThinkingCollapse : t.chatMsgThinkingExpand) : undefined}
         data-chat-disclosure
         data-tauri-drag-region="false"
         className="flex min-h-6 w-full min-w-0 items-center gap-1.5 rounded-md text-left transition-colors hover:text-[var(--text)]"
@@ -1985,7 +1755,7 @@ export function ToolCallCluster({
         {showReasoning ? <Brain size={14} className="shrink-0 text-neutral-400 dark:text-neutral-500" /> :
           currentTool && displayStatus ? <ToolTypeIcon toolCall={currentTool} status={displayStatus} /> : <Wrench size={14} className="shrink-0" />}
         <span className={`max-w-full shrink-0 truncate font-medium text-[var(--text)]${activeTool && currentStatus === 'running' ? ' chat-motion-tool-shimmer' : ''}`}>
-          {open ? `${activityCount ?? segments.length} 项活动` :
+          {open ? t.chatToolActivitiesCount.replace('{n}', String(activityCount ?? segments.length)) :
             showReasoning ? (messageStreaming && latestReasoning?.streaming ? 'Thinking…' : 'Thought') :
               messageStreaming && currentTool ? (imageRead
                 ? fill(activeTool ? t.chatViewingImages : t.chatViewedImages, 'n', imageReadCount(currentTool))
@@ -1997,7 +1767,7 @@ export function ToolCallCluster({
         {!open && !showReasoning && !imageRead && messageStreaming && target && (
           <span className="min-w-0 truncate">{target}</span>
         )}
-        {(open || messageStreaming || reasoningOnly) && summary.stoppedCount > 0 && <span className="shrink-0">{summary.stoppedCount} 项已停止</span>}
+        {(open || messageStreaming || reasoningOnly) && summary.stoppedCount > 0 && <span className="shrink-0">{t.chatToolStoppedCount.replace('{n}', String(summary.stoppedCount))}</span>}
         <ChevronDown size={12} aria-hidden="true" className={`shrink-0 text-neutral-400 transition-transform ${open ? 'rotate-180' : ''}`} />
       </button>
       <ChatDisclosureBody open={open}>
@@ -2057,7 +1827,7 @@ function DefaultToolCallBlock({
   const hasDetails = Boolean(argumentPreview || resultPreview || error || hasFileMutationDetails || knowledgeHits || argDiff)
 
   return (
-    <div className="not-prose mb-1 text-[12.5px] leading-5 text-neutral-500 dark:text-neutral-400">
+    <div className="not-prose mb-1 text-[12px] leading-5 text-neutral-500">
       <button
         type="button"
         onClick={() => {
@@ -2122,23 +1892,23 @@ function DefaultToolCallBlock({
           <div className="mt-1.5 ml-1.5 space-y-1.5 border-l border-neutral-900/[0.08] pl-2.5">
             {argumentPreview && (
               <div>
-                <div className="text-[10.5px] font-medium text-neutral-400 dark:text-neutral-500">
+                <div className="text-[11px] font-medium text-neutral-400 dark:text-neutral-500">
                   {t.toolCardArgs}
                 </div>
-                <div className="whitespace-pre-wrap break-words text-neutral-500 dark:text-neutral-400">
+                <div className="whitespace-pre-wrap break-words text-neutral-500">
                   {argumentPreview}
                 </div>
               </div>
             )}
             {resultPreview && (partialOutput || !knowledgeHits) && (
               <div>
-                <div className="text-[10.5px] font-medium text-neutral-400 dark:text-neutral-500">
+                <div className="text-[11px] font-medium text-neutral-400 dark:text-neutral-500">
                   {t.toolCardResult}
                 </div>
                 {partialOutput ? (
                   <StreamingToolOutput output={partialOutput} />
                 ) : (
-                  <div className="whitespace-pre-wrap break-words text-neutral-500 dark:text-neutral-400">
+                  <div className="whitespace-pre-wrap break-words text-neutral-500">
                     {resultPreview}
                   </div>
                 )}
@@ -2159,7 +1929,7 @@ function DefaultToolCallBlock({
                           ? 'bg-emerald-500/10 px-2 text-emerald-800 dark:text-emerald-200'
                           : line.startsWith('-')
                             ? 'bg-red-500/10 px-2 text-red-800 dark:text-red-200'
-                            : 'px-2 text-neutral-500 dark:text-neutral-400'
+                            : 'px-2 text-neutral-500'
                       }
                     >
                       {line || ' '}
@@ -2169,7 +1939,7 @@ function DefaultToolCallBlock({
               </div>
             )}
             {error && (
-              <div className="whitespace-pre-wrap break-words text-neutral-500 dark:text-neutral-400">
+              <div className="whitespace-pre-wrap break-words text-neutral-500">
                 {error}
               </div>
             )}
@@ -2272,13 +2042,13 @@ export function ImageReadCluster({ toolCalls, conversationId, defaultOpen = fals
   const label = (running ? t.chatViewingImages : t.chatViewedImages).replace('{n}', String(Math.max(1, count)))
 
   return (
-    <div className="not-prose mb-1 text-[12.5px] leading-5 text-neutral-500 dark:text-neutral-400">
+    <div className="not-prose mb-1 text-[12px] leading-5 text-neutral-500">
       <button
         type="button"
         onClick={() => setOpen((value) => !value)}
         aria-expanded={open}
         data-chat-disclosure
-        className="max-w-full min-w-0 inline-flex items-center gap-1.5 rounded-md py-0 text-[15px] leading-6 text-neutral-500 transition-colors hover:text-neutral-700 dark:text-neutral-400"
+        className="max-w-full min-w-0 inline-flex items-center gap-1.5 rounded-md py-0 text-[15px] leading-6 text-neutral-500 transition-colors hover:text-neutral-700"
       >
         <Eye
           className="shrink-0 text-neutral-400 dark:text-neutral-500"
@@ -2312,17 +2082,18 @@ export function ImageReadCluster({ toolCalls, conversationId, defaultOpen = fals
 }
 
 function ToolCallBlockComponent(props: ToolCallBlockProps) {
-  if ((props.toolCall.source === 'native' && ['agent', 'agent_control'].includes(toolRawName(props.toolCall))) || objectValue(props.toolCall.structured_content ?? props.toolCall.structuredContent)?.type === 'subagent_control') {
-    return <SubAgentToolCard toolCall={props.toolCall} />
+  if (isNativeWaitToolCall(props.toolCall) || isExternalChildToolCall(props.toolCall)) return null
+  if (isNativeTaskToolCall(props.toolCall)) {
+    return <SubagentTimelineEvents toolCall={props.toolCall} conversationId={props.conversationId} />
+  }
+  if (lifecycleSubagentProvider(props.toolCall)) {
+    return <ExternalSubagentEvents toolCalls={[props.toolCall]} />
   }
   if (isAskUserTool(props.toolCall)) {
     return <AskUserBlock toolCall={props.toolCall} />
   }
   if (isImageReadToolCall(props.toolCall)) {
     return <ImageReadCluster toolCalls={[props.toolCall]} conversationId={props.conversationId} defaultOpen={props.defaultOpen} />
-  }
-  if (isSubAgentRecord(props.toolCall)) {
-    return <SubAgentCard {...props} />
   }
   if (isAdvisorRecord(props.toolCall)) {
     return <AdvisorCard {...props} />

@@ -1,3 +1,4 @@
+use kivio_agent_sdk::agent::{EntryId, SessionHistory};
 use uuid::Uuid;
 
 use crate::settings::Settings;
@@ -44,44 +45,54 @@ pub(super) fn resolve_reply_arms(
     Ok(arms)
 }
 
-/// 命令入口的哨兵预留守卫：原子地「busy 检查 + 占一个哨兵槽位」，关闭 busy 判定与真实
-/// per-run 槽位注册之间的 TOCTOU 窗口（防同会话并发发送同时通过 busy 检查）。哨兵槽位只占
-/// `chat_active_replies`、不参与 generation/取消，命令任意退出路径 drop 时释放。
-/// 真实 per-run 槽位（`ChatReplyGuard`）在哨兵存活期间额外注册，二者按不同 run_id 共存。
+/// Reserves a conversation for a send; Stop invalidates it until this guard drops.
 pub(crate) struct ChatSendReservation<'a> {
     state: &'a AppState,
     conversation_id: String,
     run_id: String,
+    interruption_epoch: u64,
 }
 
 impl<'a> ChatSendReservation<'a> {
     /// 尝试预留某会话的发送哨兵。返回 None 表示该会话已有 run 在跑（busy）。
     pub(crate) fn try_acquire(state: &'a AppState, conversation_id: &str) -> Option<Self> {
         let run_id = format!("chat-send-reservation-{}", Uuid::new_v4());
-        if !state
-            .chat_runtime()
-            .try_reserve_send(conversation_id, &run_id)
-        {
-            return None;
-        }
+        let interruption_epoch = Self::try_reserve(state, conversation_id, &run_id)?;
         Some(Self {
             state,
             conversation_id: conversation_id.to_string(),
             run_id,
+            interruption_epoch,
         })
+    }
+
+    fn try_reserve(state: &AppState, conversation_id: &str, run_id: &str) -> Option<u64> {
+        state
+            .sub_agents
+            .with_interruption_epoch(conversation_id, |epoch| {
+                state
+                    .chat_runtime()
+                    .try_reserve_send(conversation_id, run_id)
+                    .then_some(epoch)
+            })
+    }
+
+    pub(crate) fn interruption_epoch(&self) -> u64 {
+        self.interruption_epoch
     }
 
     /// Queued variant: waits while the conversation is replying, then reserves.
     pub(super) async fn acquire_when_idle(state: &'a AppState, conversation_id: &str) -> Self {
         let run_id = format!("chat-send-reservation-{}", Uuid::new_v4());
-        state
+        let interruption_epoch = state
             .chat_runtime()
-            .reserve_send_when_idle(conversation_id, &run_id)
+            .reserve_send_when_idle(|| Self::try_reserve(state, conversation_id, &run_id))
             .await;
         Self {
             state,
             conversation_id: conversation_id.to_string(),
             run_id,
+            interruption_epoch,
         }
     }
 }
@@ -96,7 +107,7 @@ impl Drop for ChatSendReservation<'_> {
 
 /// RAII 守卫：占住某条 run 的回复槽位与活跃 generation，函数任意退出路径都释放。
 /// 同一会话允许多条 run 并存（多模型一问多答），每条 run 各持一个守卫。
-pub(super) struct ChatReplyGuard<'a> {
+pub(crate) struct ChatReplyGuard<'a> {
     state: &'a AppState,
     conversation_id: String,
     run_id: String,
@@ -106,7 +117,7 @@ pub(super) struct ChatReplyGuard<'a> {
 impl<'a> ChatReplyGuard<'a> {
     /// 注册一条 run 的回复槽位。返回 None 表示同一 (conversation_id, run_id) 已在进行中。
     /// `generation` 一并登记，drop 时随槽位一起退役（不影响同会话其它在跑 run）。
-    pub(super) fn try_new(
+    pub(crate) fn try_new(
         state: &'a AppState,
         conversation_id: &str,
         run_id: &str,
@@ -118,6 +129,10 @@ impl<'a> ChatReplyGuard<'a> {
         {
             return None;
         }
+        state
+            .sub_agents
+            .irc
+            .begin_turn(conversation_id, crate::chat::sub_agent::MAIN_AGENT_ID);
         Some(Self {
             state,
             conversation_id: conversation_id.to_string(),
@@ -129,6 +144,9 @@ impl<'a> ChatReplyGuard<'a> {
 
 impl Drop for ChatReplyGuard<'_> {
     fn drop(&mut self) {
+        self.state
+            .chat_interactions()
+            .forget_answered_ask_user(&self.run_id);
         self.state.chat_runtime().finish_reply_generation(
             &self.conversation_id,
             &self.run_id,
@@ -155,8 +173,145 @@ pub(super) struct ReplyArm {
 
 /// 多模型臂运行后回收的结果。协调者据此把 assistant 消息合并进真正的会话并落盘。
 /// 单模型路径（`arm = None`）`message` 为 None（已在函数内自行落盘）。
+pub(crate) struct ReplyHistoryCommit {
+    pub(crate) history: SessionHistory,
+    pub(crate) source_anchor: Option<EntryId>,
+    pub(crate) branch_id: String,
+}
+
 pub(super) struct ArmReplyOutcome {
     pub(super) message: Option<ChatMessage>,
+    pub(super) history: Option<ReplyHistoryCommit>,
     pub(super) run_id: Option<String>,
     pub(super) error: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::interaction::{cancel_user_generation, UserStopScope};
+    use super::*;
+
+    #[tokio::test]
+    async fn dropped_external_reply_retires_generation_and_allows_the_next_send() {
+        let state = crate::state::test_app_state();
+        let reservation = ChatSendReservation::try_acquire(&state, "external").unwrap();
+        let generation = state
+            .chat_runtime()
+            .begin_reply_generation("external")
+            .unwrap();
+        let reply = async {
+            let _guard = ChatReplyGuard::try_new(&state, "external", "run", generation).unwrap();
+            std::future::pending::<()>().await;
+        };
+        let mut reply = Box::pin(reply);
+        assert!(futures::poll!(reply.as_mut()).is_pending());
+        assert!(state
+            .chat_runtime()
+            .is_generation_active("external", generation));
+        drop(reply);
+        assert!(!state
+            .chat_runtime()
+            .is_generation_active("external", generation));
+        drop(reservation);
+        assert!(!state.chat_runtime().has_active_reply("external"));
+        assert!(ChatSendReservation::try_acquire(&state, "external").is_some());
+    }
+
+    #[test]
+    fn stop_invalidates_reserved_turn_before_or_after_generation_admission() {
+        let state = crate::state::test_app_state();
+        let first = ChatSendReservation::try_acquire(&state, "conversation").unwrap();
+        let epoch = first.interruption_epoch();
+        cancel_user_generation(&state, "conversation", UserStopScope::Generation, || ());
+        assert!(!state.sub_agents.resume_user_turn("conversation", epoch));
+        assert!(state.sub_agents.user_interrupted("conversation"));
+        assert!(state
+            .chat_runtime()
+            .begin_reply_generation("conversation")
+            .is_none());
+        drop(first);
+
+        let second = ChatSendReservation::try_acquire(&state, "conversation").unwrap();
+        assert!(state
+            .sub_agents
+            .resume_user_turn("conversation", second.interruption_epoch()));
+        let generation = state
+            .chat_runtime()
+            .begin_reply_generation("conversation")
+            .unwrap();
+        cancel_user_generation(&state, "conversation", UserStopScope::Generation, || ());
+        assert!(!state
+            .chat_runtime()
+            .is_generation_active("conversation", generation));
+        assert!(state
+            .chat_runtime()
+            .begin_reply_generation("conversation")
+            .is_none());
+        assert!(state.sub_agents.user_interrupted("conversation"));
+        drop(second);
+
+        let third = ChatSendReservation::try_acquire(&state, "conversation").unwrap();
+        assert!(state
+            .sub_agents
+            .resume_user_turn("conversation", third.interruption_epoch()));
+        assert!(state
+            .chat_runtime()
+            .begin_reply_generation("conversation")
+            .is_some());
+    }
+
+    #[test]
+    fn stopping_background_wait_invalidates_parent_admission_and_keeps_the_child_result() {
+        use crate::chat::sub_agent::{jobs::JobStatus, MAIN_AGENT_ID};
+
+        let state = crate::state::test_app_state();
+        let root = "conversation";
+        let (job, _) =
+            state
+                .sub_agents
+                .jobs
+                .register(root, MAIN_AGENT_ID, "Scout", "look up the answer");
+        let reservation = ChatSendReservation::try_acquire(&state, root).unwrap();
+
+        cancel_user_generation(&state, root, UserStopScope::BackgroundWait, || ());
+        assert!(state.sub_agents.user_interrupted(root));
+        assert!(state.chat_runtime().begin_reply_generation(root).is_none());
+        assert_eq!(state.sub_agents.jobs.status(&job), Some(JobStatus::Running));
+        state
+            .sub_agents
+            .jobs
+            .settle(&job, Ok("child result".into()));
+        assert_eq!(
+            state.sub_agents.jobs.undelivered(root, MAIN_AGENT_ID)[0]
+                .result
+                .as_deref(),
+            Some("child result")
+        );
+
+        drop(reservation);
+        let next = ChatSendReservation::try_acquire(&state, root).unwrap();
+        assert!(state
+            .sub_agents
+            .resume_user_turn(root, next.interruption_epoch()));
+        assert!(state.chat_runtime().begin_reply_generation(root).is_some());
+    }
+
+    #[tokio::test]
+    async fn queued_turn_captures_epoch_when_it_acquires_the_reservation() {
+        let state = crate::state::test_app_state();
+        let first = ChatSendReservation::try_acquire(&state, "conversation").unwrap();
+        let waiting = ChatSendReservation::acquire_when_idle(&state, "conversation");
+        tokio::pin!(waiting);
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        cancel_user_generation(&state, "conversation", UserStopScope::Generation, || ());
+        drop(first);
+        let next = waiting.await;
+        assert!(state
+            .sub_agents
+            .resume_user_turn("conversation", next.interruption_epoch()));
+        assert!(state
+            .chat_runtime()
+            .begin_reply_generation("conversation")
+            .is_some());
+    }
 }

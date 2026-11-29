@@ -10,6 +10,7 @@ import {
   isImageReadToolCall,
   isUserFollowUpToolCall,
   isUserSteerToolCall,
+  positionSubagentTimeline,
   segmentToolCallId,
   summarizeToolGroup,
   userFollowUpId,
@@ -32,6 +33,17 @@ describe('segmentToolCallId', () => {
   it('falls back to camelCase toolCallId', () => {
     expect(segmentToolCallId({ toolCallId: 'b' } as ChatMessageSegment)).toBe('b')
   })
+})
+
+it('inserts an event after its Markdown block and preserves later paragraphs', () => {
+  const code = '```ts\nconst example = 1\n```'
+  const text = segment({ id: 'text', kind: 'text', order: 1000, text: `${code}\n\n下一段正文。` })
+  const event = segment({ id: 'completed', kind: { subagent: {
+    agentId: 'a', name: 'A', status: 'completed', parentToolCallId: 'task',
+    afterSegmentId: text.id, afterOrder: text.order, textChars: 12,
+  } }, order: 6 })
+  const visible = positionSubagentTimeline([event, text])
+  expect(visible.map(part => part.text?.trim() ?? part.id)).toEqual([code, 'completed', '下一段正文。'])
 })
 
 describe('compareTimelineSegments', () => {
@@ -83,12 +95,12 @@ describe('groupTimelineSegments', () => {
     expect(items[0].type === 'group' && items[0].segments.map(s => s.id)).toEqual(['note', 't'])
   })
 
-  it.each(['completed', 'stopped'] as const)('folds explicit process text without a final answer when %s', state => {
+  it.each(['completed', 'stopped'] as const)('keeps unfinished text readable on completion and respects explicit stop when %s', state => {
     const items = groupTimelineSegments([
       segment({ id: 'note', kind: 'text', phase: 'tool_loop', order: 1, text: 'Progress so far' }),
       toolSegment('t', 2, 'call'),
     ], state)
-    expect(items.map(item => item.type)).toEqual(['group'])
+    expect(items.map(item => item.type)).toEqual(state === 'stopped' ? ['group'] : ['text', 'group'])
   })
 
   it('keeps every trailing final-answer segment and folds earlier commentary', () => {
@@ -176,15 +188,15 @@ describe('groupTimelineSegments', () => {
     expect(items[1].type === 'text' && items[1].segment.id).toBe('txt')
   })
 
-  it('folds leading plain text once a final answer exists', () => {
+  it('preserves unclassified plain text when a later answer exists', () => {
     const items = groupTimelineSegments([
       segment({ id: 'intro', kind: 'text', order: 1, text: 'I will read the file' }),
       toolSegment('t1', 2, 'call-1'),
       segment({ id: 'ans', kind: 'text', order: 3, phase: 'synthesis', text: 'done' }),
     ])
-    expect(items.map(item => item.type)).toEqual(['group', 'text'])
-    expect(items[0].type === 'group' && items[0].segments[0].id).toBe('intro')
-    expect(items[1].type === 'text' && items[1].segment.id).toBe('ans')
+    expect(items.map(item => item.type)).toEqual(['text', 'group', 'text'])
+    expect(items[0].type === 'text' && items[0].segment.id).toBe('intro')
+    expect(items[2].type === 'text' && items[2].segment.id).toBe('ans')
   })
 
   it('groups a pure reasoning run', () => {
@@ -231,6 +243,23 @@ describe('summarizeToolGroup', () => {
     expect(summary.text).toBe('搜索代码')
     expect(summary.icon).toBe('codeSearch')
     expect(summary.categories).toEqual(['codeSearch'])
+  })
+
+  it.each([
+    { name: 'task', source: 'native' },
+    { name: 'native__task', source: 'native' },
+    { name: 'Agent', source: 'external_cli' },
+    { name: 'Task', source: 'external_cli' },
+    { name: 'subagent_fork', source: 'external_cli' },
+  ])('classifies $source $name as a sub-agent operation', ({ name, source }) => {
+    const summary = summarizeToolGroup([toolSegment('t1', 1, 'c1')], [tool({ id: 'c1', name, source })])
+    expect(summary.text).toBe('调度 Subagent')
+    expect(summary.icon).toBe('subAgent')
+  })
+
+  it.each(['task', 'wait'])('does not classify an MCP %s as a native task', name => {
+    const summary = summarizeToolGroup([toolSegment('t1', 1, 'c1')], [tool({ id: 'c1', name, source: 'mcp' })])
+    expect(summary.categories).not.toContain('subAgent')
   })
 
   it('joins two categories with 和 (each keeping its own count)', () => {

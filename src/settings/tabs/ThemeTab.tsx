@@ -6,10 +6,10 @@ import { Input, Select, TextArea, Toggle } from '../public/controls'
 import { SettingRow, SettingsGroup } from '../components'
 import type { Settings } from '../../api/tauri'
 import type { Lang } from '../../components/i18n'
-import { isMobilePlatform } from '../../utils/windowPlatform'
 import { copyToClipboard } from '../../utils/clipboard'
 import { BUILTIN_THEMES, exportThemeJson, paletteVariables, parseThemeJson, resolveTheme } from '../../theme/theme'
 import { THEME_FIELDS, type ThemeDefinition, type ThemePalette } from '../../theme/types'
+import { themeDisplayName } from '../themeLabels'
 
 const FIELD_LABELS: Record<keyof ThemePalette, string> = {
   surface: '主表面', surfaceSoft: '次级表面', surfaceMuted: '弱化表面',
@@ -25,13 +25,6 @@ const COLOR_GROUPS: { zh: string; en: string; fields: (keyof ThemePalette)[] }[]
   { zh: '强调色', en: 'Accent', fields: ['accent', 'accentHover', 'accentSoft', 'onAccent'] },
   { zh: '危险状态', en: 'Danger', fields: ['danger', 'dangerSoft'] },
 ]
-
-const BUILTIN_LABELS: Record<string, string> = {
-  neutral: '中性', warm: '暖白', cool: '冷白',
-  graphite: '石墨', blossom: '樱粉', grove: '森林',
-  ocean: '海湾', ember: '余烬', iris: '鸢尾',
-  white: '纯白', nord: '北欧 Nord', solarized: '日晒 Solarized',
-}
 
 function ThemePreview({ theme, mode, lang }: { theme: ThemeDefinition; mode: 'light' | 'dark'; lang: Lang }) {
   // An incomplete hex value is an editor state, never an applied CSS value.
@@ -86,7 +79,7 @@ export function ThemeTab({ settings, lang, draft, onDraftChange, onCommit }: {
   const selected = themes.find(theme => theme.id === selectedId) ?? resolveTheme(settings)
   const preview = draft ?? selected
   const isBuiltin = BUILTIN_THEMES.some(theme => theme.id === preview.id)
-  const previewName = zh && isBuiltin ? BUILTIN_LABELS[preview.id] : preview.name
+  const previewName = themeDisplayName(preview, lang, isBuiltin)
   const active = settings.themeColor === selected.id
   const nameValid = draft && draft.name.trim().length > 0 && draft.name.trim().length <= 80 && !/\p{Cc}/u.test(draft.name.trim())
   const invalidFields = draft ? THEME_FIELDS.filter(field => !/^#[0-9a-f]{6}$/i.test(draft[paletteMode][field])) : []
@@ -153,20 +146,16 @@ export function ThemeTab({ settings, lang, draft, onDraftChange, onCommit }: {
 
   return (
     <div className="theme-page" aria-label={zh ? '主题管理' : 'Theme manager'} aria-busy={Boolean(busy)}>
-      {!draft && <SettingsGroup title={zh ? '显示模式与材质' : 'Mode & material'}>
-        <SettingRow label={zh ? '明暗模式' : 'Appearance'}>
-          <Select value={settings.theme} disabled={Boolean(busy)} className="w-40" ariaLabel={zh ? '明暗模式' : 'Appearance mode'}
+      {!draft && <SettingsGroup title={zh ? '外观' : 'Appearance'}>
+        <SettingRow label={zh ? '明暗模式' : 'Mode'}>
+          <Select value={settings.theme} disabled={Boolean(busy)} className="kv-ctl" ariaLabel={zh ? '明暗模式' : 'Appearance mode'}
             options={[{ value: 'system', label: zh ? '跟随系统' : 'System' }, { value: 'light', label: zh ? '浅色' : 'Light' }, { value: 'dark', label: zh ? '深色' : 'Dark' }]}
             onChange={value => void run('settings', () => onCommit(current => ({ ...current, theme: value as Settings['theme'] })))} />
         </SettingRow>
-        {/* 半透明侧边栏靠桌面窗口的原生材质（macOS vibrancy / Windows Mica）实现，
-            手机上没有任何视觉效果，勾了也没反应。 */}
-        {!isMobilePlatform && (
-          <SettingRow label={zh ? '半透明侧边栏' : 'Translucent sidebar'}>
-            <Toggle checked={settings.translucentSidebar} disabled={Boolean(busy)} ariaLabel={zh ? '半透明侧边栏' : 'Translucent sidebar'}
-              onChange={value => void run('settings', () => onCommit(current => ({ ...current, translucentSidebar: value })))} />
-          </SettingRow>
-        )}
+        <SettingRow label={zh ? '半透明侧边栏' : 'Translucent sidebar'} description={zh ? '侧边栏透出桌面背景。' : 'Lets the desktop show through the sidebar.'}>
+          <Toggle checked={settings.translucentSidebar} disabled={Boolean(busy)} ariaLabel={zh ? '半透明侧边栏' : 'Translucent sidebar'}
+            onChange={value => void run('settings', () => onCommit(current => ({ ...current, translucentSidebar: value })))} />
+        </SettingRow>
       </SettingsGroup>}
 
       {!draft && <section className="theme-library" aria-labelledby={`${inputId}-library`}>
@@ -179,7 +168,7 @@ export function ThemeTab({ settings, lang, draft, onDraftChange, onCommit }: {
             const chosen = selected.id === theme.id
             const current = settings.themeColor === theme.id
             const builtin = BUILTIN_THEMES.some(item => item.id === theme.id)
-            const name = zh && builtin ? BUILTIN_LABELS[theme.id] : theme.name
+            const name = themeDisplayName(theme, lang, builtin)
             return (
               <button key={theme.id} type="button" role="radio" aria-checked={chosen} tabIndex={chosen ? 0 : -1}
                 aria-label={`${name} · ${current ? (zh ? '正在使用' : 'Active') : builtin ? (zh ? '内置' : 'Built-in') : (zh ? '自定义' : 'Custom')}`}

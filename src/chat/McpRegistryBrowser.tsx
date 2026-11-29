@@ -3,11 +3,11 @@
 // 数据层见 ../settings/public/mcpRegistry.ts。
 
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
-import { Check, ExternalLink, Loader2, Search } from 'lucide-react'
+import { Check, ExternalLink, Loader2 } from 'lucide-react'
 import type { ChatMcpServer } from '../api/tauri'
 import { api } from '../api/tauri'
 import { Button, IconButton } from '../components/Button'
-import { Input } from '../settings/public/controls'
+import { Input, SearchInput } from '../settings/public/controls'
 import { useT } from '../components/i18n'
 import {
   applyMcpRegistryInstallConfig,
@@ -145,29 +145,23 @@ export function McpRegistryBrowser({ existingServers, onInstall }: Props) {
     <div className="flex min-h-0 flex-1 flex-col">
       {/* 工具行：搜索为主（与技能商店同规格），来源切换退居右侧分段控件 */}
       <div className="flex items-center gap-2 pb-4">
-        <div className="relative min-w-0 flex-1">
-          <Search size={16} className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-neutral-400" />
-          <input
-            type="text"
-            value={queryInput}
-            onChange={(e) => setQueryInput(e.target.value)}
-            placeholder={t.chatMcpSearchPlaceholder}
-            className="h-10 w-full rounded-md border border-neutral-200 bg-neutral-50 pl-10 pr-4 text-[14px] outline-none placeholder:text-neutral-400 focus:border-neutral-300 text-neutral-900"
-            data-tauri-drag-region="false"
-          />
-        </div>
-        <div className="inline-flex h-10 shrink-0 items-center rounded-md border border-neutral-200 p-1">
+        <SearchInput
+          className="flex-1"
+          value={queryInput}
+          onChange={setQueryInput}
+          placeholder={t.chatMcpSearchPlaceholder}
+          aria-label={t.chatMcpSearchPlaceholder}
+          clearLabel={t.dialogClear}
+        />
+        <div className="kv-seg shrink-0">
           {MCP_REGISTRY_SOURCE_OPTIONS.map((opt) => (
             <button
               key={opt.value}
               type="button"
               onClick={() => setSource(opt.value)}
+              aria-pressed={source === opt.value}
               data-tauri-drag-region="false"
-              className={`rounded px-3 py-1 text-[12.5px] font-medium transition-colors duration-[var(--kv-dur-fast)] ${
-                source === opt.value
-                  ? 'bg-neutral-100 text-neutral-900'
-                  : 'text-neutral-500 hover:text-neutral-800 dark:text-neutral-400'
-              }`}
+              className={source === opt.value ? 'active' : ''}
             >
               {opt.label}
             </button>
@@ -203,21 +197,21 @@ export function McpRegistryBrowser({ existingServers, onInstall }: Props) {
                 <div
                   key={card.id}
                   style={{ '--chat-motion-delay': `${Math.min(idx % PAGE_LIMIT, 8) * 24}ms` } as CSSProperties}
-                  className="chat-motion-fade-up group rounded-xl border border-neutral-200 bg-neutral-50 p-3.5 shadow-sm transition-[border-color,box-shadow,transform] duration-[var(--kv-dur-fast)] ease-[var(--kv-ease-standard)] hover:-translate-y-0.5 hover:border-neutral-300 hover:shadow-md"
+                  className="chat-motion-fade-up group rounded-xl border border-neutral-200 bg-neutral-50 p-3.5 shadow-sm transition-[border-color,box-shadow,transform] ease-kv-standard hover:-translate-y-0.5 hover:border-neutral-300 hover:shadow-md"
                 >
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0">
                       <div className="flex items-center gap-2">
-                        <span className="truncate text-[13.5px] font-semibold leading-tight text-neutral-950">{card.displayName}</span>
-                        {card.verified && <span className="shrink-0 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">{t.chatMcpVerified}</span>}
+                        <span className="truncate text-[13px] font-semibold leading-tight text-neutral-950">{card.displayName}</span>
+                        {card.verified && <span className="shrink-0 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-success">{t.chatMcpVerified}</span>}
                         {card.transportHints.map((hint) => (
-                          <span key={hint} className="shrink-0 rounded-full bg-neutral-100 px-2 py-0.5 text-[10px] text-neutral-500 dark:text-neutral-400">{hint}</span>
+                          <span key={hint} className="shrink-0 rounded-full bg-neutral-100 px-2 py-0.5 text-[10px] text-neutral-500">{hint}</span>
                         ))}
                       </div>
-                      <p className="mt-1 line-clamp-2 min-h-[2.4em] text-[12px] leading-[1.45] text-neutral-500 dark:text-neutral-400">
+                      <p className="mt-1 line-clamp-2 min-h-[2.4em] text-[12px] leading-[1.45] text-neutral-500">
                         {card.description || t.chatMcpNoDescription}
                       </p>
-                      <div className="mt-1 truncate font-mono text-[10.5px] text-neutral-400 dark:text-neutral-500">{card.sourceId}</div>
+                      <div className="mt-1 truncate font-mono text-[11px] text-neutral-400 dark:text-neutral-500">{card.sourceId}</div>
                     </div>
                     <div className="flex shrink-0 items-center gap-1">
                       {card.detailUrl && (
@@ -228,7 +222,7 @@ export function McpRegistryBrowser({ existingServers, onInstall }: Props) {
                         </span>
                       )}
                       {installed ? (
-                        <span className="chat-motion-pop inline-flex items-center gap-1 rounded-md bg-emerald-500/15 px-2 py-1 text-[12px] font-medium text-emerald-600 dark:text-emerald-400"><Check size={13} />{t.chatMcpAdded}</span>
+                        <span className="chat-motion-pop inline-flex items-center gap-1 rounded-md bg-emerald-500/15 px-2 py-1 text-[12px] font-medium text-success"><Check size={13} />{t.chatMcpAdded}</span>
                       ) : (
                         <Button size="sm" onClick={() => void handleInstall(card)} disabled={busyId === card.id}>
                           {busyId === card.id ? <Loader2 size={12} className="animate-spin" /> : t.chatMcpAdd}
@@ -243,7 +237,7 @@ export function McpRegistryBrowser({ existingServers, onInstall }: Props) {
                         const key = mcpRegistryConfigInputKey(input)
                         return (
                           <div key={key}>
-                            <label className="mb-1 block text-[11.5px] font-medium text-neutral-600">
+                            <label className="mb-1 block text-[12px] font-medium text-neutral-600">
                               {input.label ?? input.name}
                               {input.required && <span className="ml-1 text-red-500">*</span>}
                               <span className="ml-1.5 text-[10px] font-normal text-neutral-400 dark:text-neutral-500">{input.target}</span>

@@ -2,14 +2,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Check, Loader2, Plus, RefreshCw, Trash2 } from 'lucide-react'
 import { api, isOpenCodeFree, providerAuthenticationReady, type ModelProvider, type ProviderApiFormat, type Settings } from '../api/tauri'
 import { applyModelCatalog } from '../data/modelCatalog'
-import { ProviderModelsPicker } from '../settings/public/modelSelection'
+import { ModelPairSelect, ProviderModelsPicker } from '../settings/public/modelSelection'
 import { Button, IconButton } from '../components/Button'
 import { Input, Label, Select } from '../settings/public/controls'
 import type { I18n, Lang } from '../components/i18n'
 import { PROVIDER_PRESETS, type ProviderPreset } from '../settings/public/modelSelection'
-import { ProviderOAuthPanel } from '../settings/public/providers'
+import { isProviderEnabled, ProviderOAuthPanel } from '../settings/public/providers'
 import { ProviderIcon } from '../components/ModelIcon'
 import { createProviderRequestDraft } from '../settings/public/providerDraft'
+import { OnboardingBlock } from './OnboardingStepFrame'
 
 type ProviderSetupPanelProps = {
   t: I18n
@@ -31,6 +32,18 @@ function isCustomProvider(provider: ModelProvider): boolean {
 }
 
 function resolveActiveProviderId(settings: Settings): string {
+  const screenshotId = settings.screenshotTranslation?.providerId?.trim()
+  if (screenshotId) {
+    const byScreenshot = settings.providers.find((item) => item.id === screenshotId)
+    if (byScreenshot) return byScreenshot.id
+  }
+
+  const lensId = settings.lens?.providerId?.trim()
+  if (lensId) {
+    const byLens = settings.providers.find((item) => item.id === lensId)
+    if (byLens) return byLens.id
+  }
+
   const chatId = settings.defaultModels.chat.providerId.trim()
   if (chatId) {
     const byChat = settings.providers.find((item) => item.id === chatId)
@@ -43,6 +56,18 @@ function resolveActiveProviderId(settings: Settings): string {
   if (configured) return configured.id
 
   return settings.providers[0]?.id ?? ''
+}
+
+function resolveProvider(providers: ModelProvider[], providerId: string): ModelProvider | undefined {
+  const matched = providers.find((item) => item.id === providerId)
+  if (matched && isProviderEnabled(matched)) return matched
+  return providers.find((item) => isProviderEnabled(item))
+}
+
+function resolveModel(provider: ModelProvider | undefined, currentModel: string): string {
+  if (!provider) return currentModel
+  if (provider.enabledModels.includes(currentModel)) return currentModel
+  return provider.enabledModels[0] || currentModel
 }
 
 function freshCustomProvider(id: string, lang: Lang, index: number): ModelProvider {
@@ -74,6 +99,41 @@ function freshPresetProvider(preset: ProviderPreset, id: string): ModelProvider 
   }
 }
 
+function maybeAutoBindDefaults(settings: Settings, provider: ModelProvider): Settings {
+  if (provider.enabledModels.length === 0) return settings
+
+  const primaryModel = provider.enabledModels[0]
+  const next: Settings = { ...settings }
+
+  const screenshotEmpty = !next.screenshotTranslation?.providerId?.trim()
+    || !next.screenshotTranslation?.model?.trim()
+  if (screenshotEmpty) {
+    next.screenshotTranslation = {
+      ...next.screenshotTranslation,
+      providerId: provider.id,
+      model: primaryModel,
+    }
+  }
+
+  const chatEmpty = !next.defaultModels.chat.providerId.trim() || !next.defaultModels.chat.model.trim()
+  if (chatEmpty) {
+    next.defaultModels = { ...next.defaultModels, chat: { providerId: provider.id, model: primaryModel } }
+    next.chatProviderId = provider.id
+    next.chatModel = primaryModel
+  }
+
+  const lensEmpty = !next.lens?.providerId?.trim() || !next.lens?.model?.trim()
+  if (lensEmpty) {
+    next.lens = {
+      ...next.lens,
+      providerId: provider.id,
+      model: primaryModel,
+    }
+  }
+
+  return next
+}
+
 function updateProviderInSettings(
   settings: Settings,
   providerId: string,
@@ -82,7 +142,9 @@ function updateProviderInSettings(
   const providers = settings.providers.map((item) =>
     item.id === providerId ? { ...item, ...patch } : item,
   )
-  return { ...settings, providers }
+  const updated = providers.find((item) => item.id === providerId)
+  if (!updated) return { ...settings, providers }
+  return maybeAutoBindDefaults({ ...settings, providers }, updated)
 }
 
 function addPresetProvider(settings: Settings, preset: ProviderPreset): { settings: Settings; id: string } {
@@ -111,8 +173,11 @@ function addCustomProvider(settings: Settings, lang: Lang): { settings: Settings
 
 function deleteProviderFromSettings(settings: Settings, id: string): Settings {
   const nextProviders = settings.providers.filter((item) => item.id !== id)
+  const screenshotProvider = resolveProvider(nextProviders, settings.screenshotTranslation?.providerId || '')
+  const lensProvider = resolveProvider(nextProviders, settings.lens?.providerId || '')
   const deletedProviderWasChatModel =
     settings.defaultModels.chat.providerId === id || settings.chatProviderId === id
+  const deletedProviderWasLensModel = settings.lens?.providerId === id
 
   const next: Settings = {
     ...settings,
@@ -122,6 +187,18 @@ function deleteProviderFromSettings(settings: Settings, id: string): Settings {
       chat: settings.defaultModels.chat.providerId === id
         ? { providerId: '', model: '' }
         : settings.defaultModels.chat,
+    },
+    screenshotTranslation: {
+      ...settings.screenshotTranslation,
+      providerId: screenshotProvider?.id ?? '',
+      model: resolveModel(screenshotProvider, settings.screenshotTranslation?.model || ''),
+    },
+    lens: {
+      ...settings.lens,
+      providerId: deletedProviderWasLensModel ? '' : (settings.lens?.providerId ?? ''),
+      model: deletedProviderWasLensModel
+        ? ''
+        : resolveModel(lensProvider, settings.lens?.model || ''),
     },
     chatProviderId: deletedProviderWasChatModel ? '' : settings.chatProviderId,
     chatModel: deletedProviderWasChatModel ? '' : settings.chatModel,
@@ -245,15 +322,15 @@ export function ProviderSetupPanel({ t, lang, settings, onChange }: ProviderSetu
     setModelPickerOpen(true)
   }
 
+  const hasAnyEnabledModels = settings.providers.some((item) => item.enabledModels.length > 0)
   // 未添加过的预设直接以「+ 名称」虚线 chip 混排在服务商列表尾部，避免「已添加」和「快速添加」两块重复列表。
   const unaddedPresets = PROVIDER_PRESETS.filter(
     (preset) => !settings.providers.some((item) => isPresetMatch(item, preset)),
   )
 
   return (
-    <div className="onboarding-provider-panel">
-      <div className="onboarding-section">
-        <div className="onboarding-section-label">{t.onboardingProviderList}</div>
+    <>
+      <OnboardingBlock order={0} label={t.onboardingProviderList}>
         <div className="onboarding-pick-grid">
           {settings.providers.map((item) => (
             <button
@@ -293,134 +370,211 @@ export function ProviderSetupPanel({ t, lang, settings, onChange }: ProviderSetu
           <p className="onboarding-panel-note">{t.onboardingProviderEmpty}</p>
         ) : null}
 
-        {provider ? (
-          <div className="onboarding-card onboarding-provider-card">
-            <ProviderOAuthPanel
-              key={provider.id}
-              provider={provider}
-              lang={lang}
-              authorizedNotice={t.onboardingProviderAuthorized}
-              onUpdateProvider={(id, patch) => onChange(updateProviderInSettings(settings, id, patch))}
-            />
-            <div className="onboarding-provider-grid">
-              <div className="onboarding-field">
-                <Label>{t.onboardingProviderName}</Label>
-                <Input
-                  value={provider.name}
-                  onChange={(value) => updateProvider({ name: value })}
-                  placeholder={t.onboardingProviderCustom}
-                />
-              </div>
-              <div className="onboarding-field">
-                <Label>{t.baseUrl}</Label>
-                <Input
-                  value={provider.baseUrl}
-                  disabled={Boolean(provider.request.oauth)}
-                  onChange={(value) => {
-                    const baseUrlChanged = value !== provider.baseUrl
-                    updateProvider({
-                      baseUrl: value,
-                      ...(baseUrlChanged ? { availableModels: [], enabledModels: [] } : {}),
-                    })
-                  }}
-                  placeholder="https://api.example.com/v1"
-                  mono
-                />
-              </div>
-            </div>
+      </OnboardingBlock>
 
+      {provider ? (
+        <OnboardingBlock
+          order={1}
+          className="onboarding-provider-card"
+          label={(
+            <span className="ob-provider-title">
+              <ProviderIcon name={provider.name} baseUrl={provider.baseUrl} size={15} />
+              {provider.name.trim() || provider.id}
+            </span>
+          )}
+          aside={provider.enabledModels.length > 0 ? t.onboardingProviderModelCount.replace('{n}', String(provider.enabledModels.length)) : undefined}
+        >
+          <ProviderOAuthPanel
+            key={provider.id}
+            provider={provider}
+            lang={lang}
+            authorizedNotice={t.onboardingProviderAuthorized}
+            onUpdateProvider={(id, patch) => onChange(updateProviderInSettings(settings, id, patch))}
+          />
+          <div className="onboarding-provider-grid">
             <div className="onboarding-field">
-              <Label>{t.onboardingProviderProtocol}</Label>
-              <Select
-                value={provider.apiFormat}
-                disabled={Boolean(provider.request.oauth)}
-                onChange={(value) => updateProvider({ apiFormat: value as ProviderApiFormat, availableModels: [], enabledModels: [] })}
-                options={[
-                  { value: 'openai_chat', label: 'OpenAI Chat' },
-                  { value: 'openai_responses', label: 'OpenAI Responses' },
-                  { value: 'anthropic_messages', label: 'Anthropic' },
-                  { value: 'gemini', label: 'Gemini' },
-                  { value: 'xai_responses', label: 'Grok (xAI)' },
-                ]}
+              <Label>{t.onboardingProviderName}</Label>
+              <Input
+                value={provider.name}
+                onChange={(value) => updateProvider({ name: value })}
+                placeholder={t.onboardingProviderCustom}
               />
             </div>
-            {isOpenCodeFree(provider) ? <p className="onboarding-panel-note">{t.onboardingProviderFreeHint}</p> : null}
-            {!provider.request.oauth && !isOpenCodeFree(provider) ? <div className="onboarding-field">
-              <Label>{t.onboardingProviderApiKey}</Label>
+            <div className="onboarding-field">
+              <Label>{t.baseUrl}</Label>
               <Input
-                type="password"
-                value={provider.apiKeys[0] || ''}
-                onChange={(value) => updateProvider({ apiKeys: [value.trim(), ...provider.apiKeys.slice(1)] })}
-                placeholder="sk-..."
+                value={provider.baseUrl}
+                disabled={Boolean(provider.request.oauth)}
+                onChange={(value) => {
+                  const baseUrlChanged = value !== provider.baseUrl
+                  updateProvider({
+                    baseUrl: value,
+                    ...(baseUrlChanged ? { availableModels: [], enabledModels: [] } : {}),
+                  })
+                }}
+                placeholder="https://api.example.com/v1"
                 mono
               />
-              <p className="onboarding-field-hint">{t.onboardingProviderKeyHint}</p>
-              {(() => {
-                // 命中快速预设 baseUrl 时，给出「获取 API Key」外链引导申请（与设置页一致）。
-                const preset = PROVIDER_PRESETS.find(
-                  (p) => p.baseUrl === provider.baseUrl && p.apiKeyUrl,
-                )
-                if (!preset?.apiKeyUrl) return null
-                return (
-                  <button
-                    type="button"
-                    onClick={() => void api.openExternal(preset.apiKeyUrl!)}
-                    className="inline-flex w-fit items-center text-[12px] text-indigo-500 hover:underline dark:text-indigo-300"
-                    data-tauri-drag-region="false"
-                  >
-                    {lang === 'zh' ? `获取 ${preset.name} API Key ↗` : `Get ${preset.name} API key ↗`}
-                  </button>
-                )
-              })()}
-            </div> : null}
-
-            <div className="onboarding-action-row">
-              <Button
-                onClick={() => void handleTestConnection()}
-                disabled={testing || !providerAuthenticationReady(provider)}
-                data-tauri-drag-region="false"
-              >
-                {testing ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />}
-                {t.onboardingProviderTest}
-              </Button>
-              <Button
-                variant="primary"
-                onClick={openModelPicker}
-                disabled={!providerAuthenticationReady(provider)}
-                data-tauri-drag-region="false"
-              >
-                {t.onboardingProviderManageModels}
-                {provider.enabledModels.length > 0 ? ` · ${provider.enabledModels.length}` : ''}
-              </Button>
-              {testFeedback ? (
-                <span className={`kv-tag ${testFeedback.ok ? 'ok' : 'danger'}`}>{testFeedback.message}</span>
-              ) : null}
-              <IconButton
-                variant="danger"
-                size="xs"
-                className="onboarding-action-trailing"
-                onClick={() => setConfirmDelete(true)}
-                data-tauri-drag-region="false"
-                title={t.deleteProvider}
-                label={t.deleteProvider}
-              >
-                <Trash2 size={13} />
-              </IconButton>
             </div>
-
-            {provider.enabledModels.length > 0 ? (
-              <div className="onboarding-model-list">
-                {provider.enabledModels.map((model) => (
-                  <span key={model} className="onboarding-model-chip">
-                    <Check size={12} />
-                    {model}
-                  </span>
-                ))}
-              </div>
-            ) : null}
           </div>
-        ) : null}
-      </div>
+
+          <div className="onboarding-field">
+            <Label>{t.onboardingProviderProtocol}</Label>
+            <Select
+              value={provider.apiFormat}
+              disabled={Boolean(provider.request.oauth)}
+              onChange={(value) => updateProvider({ apiFormat: value as ProviderApiFormat, availableModels: [], enabledModels: [] })}
+              options={[
+                { value: 'openai_chat', label: 'OpenAI Chat' },
+                { value: 'openai_responses', label: 'OpenAI Responses' },
+                { value: 'anthropic_messages', label: 'Anthropic' },
+                { value: 'gemini', label: 'Gemini' },
+                { value: 'xai_responses', label: 'Grok (xAI)' },
+              ]}
+            />
+          </div>
+          {isOpenCodeFree(provider) ? <p className="onboarding-panel-note">{t.onboardingProviderFreeHint}</p> : null}
+          {!provider.request.oauth && !isOpenCodeFree(provider) ? <div className="onboarding-field">
+            <Label>{t.onboardingProviderApiKey}</Label>
+            <Input
+              type="password"
+              value={provider.apiKeys[0] || ''}
+              onChange={(value) => updateProvider({ apiKeys: [value.trim(), ...provider.apiKeys.slice(1)] })}
+              placeholder="sk-..."
+              mono
+            />
+            <p className="onboarding-field-hint">{t.onboardingProviderKeyHint}</p>
+            {(() => {
+              // 命中快速预设 baseUrl 时，给出「获取 API Key」外链引导申请（与设置页一致）。
+              const preset = PROVIDER_PRESETS.find(
+                (p) => p.baseUrl === provider.baseUrl && p.apiKeyUrl,
+              )
+              if (!preset?.apiKeyUrl) return null
+              return (
+                <button
+                  type="button"
+                  onClick={() => void api.openExternal(preset.apiKeyUrl!)}
+                  className="ob-link"
+                  data-tauri-drag-region="false"
+                >
+                  {lang === 'zh' ? `获取 ${preset.name} API Key ↗` : `Get ${preset.name} API key ↗`}
+                </button>
+              )
+            })()}
+          </div> : null}
+
+          <div className="onboarding-action-row">
+            <Button
+              onClick={() => void handleTestConnection()}
+              disabled={testing || !providerAuthenticationReady(provider)}
+              data-tauri-drag-region="false"
+            >
+              {testing ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />}
+              {t.onboardingProviderTest}
+            </Button>
+            <Button
+              variant="primary"
+              onClick={openModelPicker}
+              disabled={!providerAuthenticationReady(provider)}
+              data-tauri-drag-region="false"
+            >
+              {t.onboardingProviderManageModels}
+              {provider.enabledModels.length > 0 ? ` · ${provider.enabledModels.length}` : ''}
+            </Button>
+            {testFeedback ? (
+              <span className={`kv-tag ${testFeedback.ok ? 'ok' : 'danger'}`}>{testFeedback.message}</span>
+            ) : null}
+            <IconButton
+              variant="danger"
+              size="xs"
+              className="onboarding-action-trailing"
+              onClick={() => setConfirmDelete(true)}
+              data-tauri-drag-region="false"
+              title={t.deleteProvider}
+              label={t.deleteProvider}
+            >
+              <Trash2 size={13} />
+            </IconButton>
+          </div>
+
+          {provider.enabledModels.length > 0 ? (
+            <div className="onboarding-model-list">
+              {provider.enabledModels.map((model) => (
+                <span key={model} className="onboarding-model-chip">
+                  <Check size={12} />
+                  {model}
+                </span>
+              ))}
+            </div>
+          ) : null}
+        </OnboardingBlock>
+      ) : null}
+
+      {hasAnyEnabledModels ? (
+        <OnboardingBlock order={2} label={t.onboardingProviderDefaultModels}>
+          <div className="onboarding-defaults-grid">
+            <div className="onboarding-default-cell">
+              <span className="onboarding-field-label">{t.onboardingProviderChatModel}</span>
+              <ModelPairSelect
+                providerId={settings.defaultModels.chat.providerId}
+                model={settings.defaultModels.chat.model}
+                providers={settings.providers}
+                className="w-full"
+                ariaLabel={t.onboardingProviderChatModel}
+                onChange={(providerId, model) => {
+                  onChange({
+                    ...settings,
+                    defaultModels: { ...settings.defaultModels, chat: { providerId, model } },
+                    chatProviderId: providerId,
+                    chatModel: model,
+                  })
+                }}
+              />
+              <p className="onboarding-field-hint">{t.onboardingProviderChatHint}</p>
+            </div>
+            <div className="onboarding-default-cell">
+              <span className="onboarding-field-label">{t.onboardingProviderQuickTranslateModel}</span>
+              <ModelPairSelect
+                providerId={settings.screenshotTranslation?.providerId || ''}
+                model={settings.screenshotTranslation?.model || ''}
+                providers={settings.providers}
+                className="w-full"
+                onChange={(providerId, model) => {
+                  onChange({
+                    ...settings,
+                    screenshotTranslation: {
+                      ...settings.screenshotTranslation,
+                      providerId,
+                      model,
+                    },
+                  })
+                }}
+              />
+              <p className="onboarding-field-hint">{t.onboardingProviderQuickTranslateHint}</p>
+            </div>
+            <div className="onboarding-default-cell">
+              <span className="onboarding-field-label">{t.onboardingProviderLensModel}</span>
+              <ModelPairSelect
+                providerId={settings.lens?.providerId || ''}
+                model={settings.lens?.model || ''}
+                providers={settings.providers}
+                className="w-full"
+                onChange={(providerId, model) => {
+                  onChange({
+                    ...settings,
+                    lens: {
+                      ...settings.lens,
+                      providerId,
+                      model,
+                    },
+                  })
+                }}
+              />
+              <p className="onboarding-field-hint">{t.onboardingProviderLensHint}</p>
+            </div>
+          </div>
+        </OnboardingBlock>
+      ) : null}
 
       {confirmDelete && provider ? (
         <div
@@ -492,6 +646,6 @@ export function ProviderSetupPanel({ t, lang, settings, onChange }: ProviderSetu
           }}
         />
       ) : null}
-    </div>
+    </>
   )
 }

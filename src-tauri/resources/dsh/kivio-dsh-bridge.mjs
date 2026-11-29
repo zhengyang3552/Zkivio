@@ -1,9 +1,46 @@
 import Schema from '@deepseek-ai/schemastery'
 import { HarnessSdkJsonRpcServer } from '@deepseek-ai/dsh-sdk-jsonrpc-server'
 import { JsonRpcLineTransport } from '@deepseek-ai/dsh-sdk-protocol'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { carrierKeyOf } from '@deepseek-ai/dsh-scope'
+import * as McpClient from '@deepseek-ai/dsh-mcp-client'
 
-class KivioHarnessSdkJsonRpcServer extends HarnessSdkJsonRpcServer {
+export class KivioHarnessSdkJsonRpcServer extends HarnessSdkJsonRpcServer {
+  subscribeAssistantStream() {
+    const revisions = new WeakMap()
+    return this.ctx.on('agent/assistant-stream', ({ agent, frame }) => {
+      if (frame.revision <= (revisions.get(agent) ?? -1)) return
+      revisions.set(agent, frame.revision)
+      this.transport.notify('session.event', {
+        sessionId: String(agent.session.id),
+        event: { type: frame.type === 'chunk' ? 'assistant/chunk' : `kivio/assistant-${frame.type}`,
+          time: frame.time, data: frame },
+      })
+    })
+  }
+
+  subscribeSubagentLifecycle() {
+    const transport = this.transport
+    const forward = (method, carrier, info) => {
+      const parent = carrierKeyOf(carrier)
+      if (!parent?.session?.id || typeof info?.id !== 'string' || !info.id) return
+      transport.notify(method, {
+        parentSessionId: String(parent.session.id), childSessionId: info.id,
+        runId: info.runId, provider: info.provider,
+        stopReason: info.stopReason, lastAssistantMessage: info.lastAssistantMessage,
+      })
+    }
+    const start = this.ctx.on('subagent/start', function (info) {
+      forward('kivio/subagent.started', this, info)
+    })
+    const end = this.ctx.on('subagent/end', function (info) {
+      forward('kivio/subagent.finished', this, info)
+    })
+    return () => { start(); end() }
+  }
+
   async initialize(params) {
+    this.kivioMcp = params.kivioMcp
     const result = await super.initialize(params)
     // Session tools read header.cwd; sandbox-policy falls back to process.cwd()
     // when a header has none. Align the process with initialize.cwd so this
@@ -59,7 +96,10 @@ class KivioHarnessSdkJsonRpcServer extends HarnessSdkJsonRpcServer {
         sessionId,
         meta: { cwd, agentPreset: preset },
         agentOptions: this.agentOptions(),
-        setup: (agentCtx) => this.mountPreset(agentCtx, preset),
+        setup: async (agentCtx, agent) => {
+          await this.mountPreset(agentCtx, preset)
+          this.applyPermissionPreset(agent)
+        },
       }),
       resumed: false,
     }
@@ -72,9 +112,18 @@ class KivioHarnessSdkJsonRpcServer extends HarnessSdkJsonRpcServer {
     const handle = await this.ctx.agents.resume({
       resumeSessionId: sessionId,
       agentOptions: this.agentOptions(),
-      setup: (agentCtx) => {
-        const recorded = agentCtx.agent?.session?.header?.agentPreset
-        return this.mountPreset(agentCtx, recorded || this.agentPreset())
+      setup: async (agentCtx, agent) => {
+        const recorded = this.ctx.get('agentPresets')?.presetForSession(agent.session)
+        await this.mountPreset(agentCtx, recorded || this.agentPreset())
+        if (!agent.model?.select) throw new Error('Kivio requires DeepSeek Harness 0.2.2-rc.1 or later')
+        const selection = this.agentOptions()
+        const previous = agent.model.current()
+        if (selection.reasoningEffort === undefined && previous?.provider === selection.provider
+          && previous?.model === selection.model && previous.reasoningEffort !== undefined) {
+          selection.reasoningEffort = previous.reasoningEffort
+        }
+        agent.model.select(selection)
+        this.applyPermissionPreset(agent)
       },
     })
     const record = { handle, resumed: true }
@@ -107,21 +156,29 @@ class KivioHarnessSdkJsonRpcServer extends HarnessSdkJsonRpcServer {
   }
 
   agentPreset() {
-    const raw = process.env.DSH_AGENT_PRESET
-    if (raw === 'code' || raw === 'minimal' || raw === 'cordis') return raw
-    return 'standard'
+    const raw = process.env.DSH_AGENT_PRESET?.trim() || 'standard'
+    if (!/^[a-z0-9][a-z0-9-]*$/.test(raw)) throw new TypeError('invalid dsh agent preset')
+    return raw === 'code' ? 'ptc' : raw
   }
 
   async mountPreset(agentCtx, presetId) {
     const presets = this.ctx.get('agentPresets')
-    if (!presets) return
-    await presets.mount(agentCtx, presetId)
+    if (!presets) throw new Error('dsh agent preset registry is unavailable')
+    await presets.mount(agentCtx, presetId === 'code' ? 'ptc' : presetId)
+    if (this.kivioMcp) await agentCtx.plugin(McpClient, McpClient.Config(this.kivioMcp))
+  }
+
+  applyPermissionPreset(agent) {
+    this.ctx.get('permissionPresets').set(
+      agent.session, process.env.DSH_PERMISSION_MODE || 'workspace-write',
+    )
   }
 
   agentOptions() {
     return {
       provider: this.provider,
       model: this.model,
+      ...(this.reasoningEffort === undefined ? {} : { reasoningEffort: this.reasoningEffort }),
       ...(this.maxTokens === undefined ? {} : { maxTokens: this.maxTokens }),
     }
   }
@@ -214,76 +271,41 @@ class KivioHarnessSdkJsonRpcServer extends HarnessSdkJsonRpcServer {
     const record = await this.getOrCreateSession(sessionId)
     const agent = record.handle.agent
     const jobs = this.ctx.jobs
-    if (jobs && typeof jobs.kill === 'function') {
-      try {
-        const outcome = jobs.kill(jobId, agent, 'kivio-stop-task')
-        return { sessionId, jobId, outcome, target: 'job' }
-      } catch {
-        // Unknown job ids include childSessionId from subagent.started.
-      }
+    if (jobs?.list(agent.id).some(job => job.id === jobId)) {
+      const outcome = jobs.kill(jobId, agent.id, 'kivio-stop-task')
+      return { sessionId, jobId, outcome, target: 'job' }
     }
-    let subagents
-    try {
-      subagents = this.ctx.subagents
-    } catch {
-      subagents = undefined
-    }
-    if (subagents && typeof subagents.interrupt === 'function') {
-      try {
-        subagents.interrupt(jobId, { kind: 'user', parentSessionId: sessionId })
-        return { sessionId, jobId, outcome: 'requested', target: 'subagent' }
-      } catch {
-        // Fall through to a direct cancel of a live child agent.
-      }
-    }
-    let child
-    try {
-      child = this.ctx.agents?.get?.(jobId)
-    } catch {
-      child = undefined
-    }
-    if (child && child !== agent && typeof child.cancel === 'function') {
-      child.cancel({ kind: 'user' }, { keepInbox: true })
-      return { sessionId, jobId, outcome: 'requested', target: 'agent' }
+    const subagents = this.ctx.subagents
+    if (subagents) {
+      subagents.interrupt(jobId, { kind: 'ancestor', agent })
+      return { sessionId, jobId, outcome: 'requested', target: 'subagent' }
     }
     throw new Error(`unknown job or subagent: ${jobId}`)
   }
 
   async prompt(params) {
-    const contentBlocks = await materializeContentBlocks(this.ctx, params?.contentBlocks)
-    const patched = { ...params, contentBlocks }
-    if (typeof params?.sessionId !== 'string' || params.sessionId.trim() === '') {
-      return super.prompt(patched)
-    }
-    const record = await this.getOrCreateSession(params.sessionId)
-    return withExclusiveAgentCall(record.handle.agent, () => super.prompt(patched))
+    const sessionId = requireSessionId(params.sessionId)
+    const record = await this.getOrCreateSession(sessionId)
+    return withExclusiveAgentCall(record.handle.agent, async () => {
+      this.lifetime.signal.throwIfAborted()
+      const contentBlocks = await materializeContentBlocks(this.ctx, params.contentBlocks)
+      return super.prompt({ ...params, sessionId, contentBlocks })
+    })
   }
 
-  // Official SDK only exposes session/prompt → agent.followup() (next turn).
-  // dsh itself has agent.steer() (next-step inbox). Reuse prompt()'s
-  // UserMessage construction by routing followup to steer for this one call.
-  // @deepseek-ai/dsh-llm is a peer of the SDK server, not a kivio profile dep.
-  // prompt() and steer() share a per-agent queue so a concurrent prompt cannot
-  // run while followup is patched to steer.
   async steer(params) {
     const sessionId = requireSessionId(params.sessionId)
-    const contentBlocks = await materializeContentBlocks(this.ctx, params?.contentBlocks)
-    if (contentBlocks.length === 0) {
-      throw new TypeError('session/steer requires contentBlocks')
-    }
     const record = await this.getOrCreateSession(sessionId)
-    if (this.ctx.agents.get(record.handle.agent.id) !== record.handle.agent) {
-      throw new Error(`session agent was disposed outside the server: ${sessionId}`)
-    }
     const agent = record.handle.agent
     return withExclusiveAgentCall(agent, async () => {
-      const enqueueFollowup = agent.followup.bind(agent)
-      agent.followup = agent.steer.bind(agent)
-      try {
-        return await super.prompt({ sessionId, contentBlocks })
-      } finally {
-        agent.followup = enqueueFollowup
-      }
+      this.lifetime.signal.throwIfAborted()
+      const contentBlocks = await materializeContentBlocks(this.ctx, params.contentBlocks)
+      if (contentBlocks.length === 0) throw new TypeError('session/steer requires contentBlocks')
+      this.lifetime.signal.throwIfAborted()
+      this.assertLiveAgent(record, sessionId)
+      const message = createUserMessage({ content: contentBlocks, source: { kind: 'user' } })
+      agent.steer(message)
+      return { messageId: message.id }
     })
   }
 
@@ -434,7 +456,7 @@ async function materializeContentBlocks(ctx, blocks) {
 }
 
 export const name = 'kivio-dsh-jsonrpc-bridge'
-export const inject = ['agents', 'sessionPersistence', 'agentPresets', 'userQuestions', 'commands', 'attachments', 'jobs', 'subagents', 'workspaceRegistry']
+export const inject = ['agents', 'sessionPersistence', 'agentPresets', 'userQuestions', 'commands', 'attachments', 'jobs', 'subagents', 'workspaceRegistry', 'permissionPresets']
 export const Config = Schema.object({
   maxTokensAsSuccess: Schema.boolean().default(false),
 })
@@ -448,6 +470,9 @@ export function apply(ctx, config) {
   const server = new KivioHarnessSdkJsonRpcServer(ctx, transport, {
     maxTokensAsSuccess: config.maxTokensAsSuccess,
   })
+  ctx.effect(() => server.subscribeAssistantStream(), 'kivio-jsonrpc.assistant-stream')
+  // SDK session/created notifications omit runId and miss resumed child runs.
+  ctx.effect(() => server.subscribeSubagentLifecycle(), 'kivio-jsonrpc.subagents')
   const parentPid = process.ppid
   let parentWatchdog
   let exitTask

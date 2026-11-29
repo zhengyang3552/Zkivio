@@ -35,6 +35,9 @@ export type ChatWindowGeometry = {
 const CHAT_LAST_ROUTE_KEY = 'kivio-chat-last-route'
 const CHAT_SIDEBAR_COLLAPSED_KEY = 'kivio-chat-sidebar-collapsed'
 const CHAT_SIDEBAR_VIEW_KEY = 'kivio-chat-sidebar-view'
+const CHAT_SIDEBAR_TAB_KEY = 'kivio-chat-sidebar-tab'
+const CHAT_RECENT_HIDES_PROJECTS_KEY = 'kivio-chat-recent-hides-projects'
+const CHAT_RECENT_HIDES_SETS_KEY = 'kivio-chat-recent-hides-sets'
 const CHAT_TASKS_TAB_KEY = 'kivio-chat-tasks-tab'
 const CHAT_WINDOW_GEOMETRY_KEY = 'kivio-chat-window-geometry'
 /** @deprecated 旧版仅持久化尺寸；读取时自动迁移到 geometry key */
@@ -80,6 +83,32 @@ export function getRememberedSidebarView(): 'classic' | 'flat' {
 
 export function rememberSidebarView(view: 'classic' | 'flat') {
   setLocalStorageItem(CHAT_SIDEBAR_VIEW_KEY, view)
+}
+
+export function getRememberedSidebarTab(): 'conversations' | 'sets' | 'projects' {
+  const tab = getLocalStorageItem(CHAT_SIDEBAR_TAB_KEY)
+  return tab === 'sets' || tab === 'projects' ? tab : 'conversations'
+}
+
+export function rememberSidebarTab(tab: ReturnType<typeof getRememberedSidebarTab>) {
+  setLocalStorageItem(CHAT_SIDEBAR_TAB_KEY, tab)
+}
+
+/** 经典视图「最近」是否隐藏归属项目的对话（它们仍在「项目」里）。默认显示。 */
+export function getRememberedRecentHidesProjects(): boolean {
+  return getLocalStorageItem(CHAT_RECENT_HIDES_PROJECTS_KEY) === '1'
+}
+
+export function rememberRecentHidesProjects(hide: boolean) {
+  setLocalStorageItem(CHAT_RECENT_HIDES_PROJECTS_KEY, hide ? '1' : '0')
+}
+
+export function getRememberedRecentHidesSets(): boolean {
+  return getLocalStorageItem(CHAT_RECENT_HIDES_SETS_KEY) === '1'
+}
+
+export function rememberRecentHidesSets(hide: boolean) {
+  setLocalStorageItem(CHAT_RECENT_HIDES_SETS_KEY, hide ? '1' : '0')
 }
 
 function forgetRememberedChatGeometry() {
@@ -216,7 +245,7 @@ const CHAT_DOCK_TREE_EXPANDED_KEY = 'kivio-chat-dock-tree-expanded'
 /** 每项目展开状态 map 的最大项目键数（超出时丢弃最旧的键）。 */
 const DOCK_TREE_EXPANDED_MAX_KEYS = 50
 
-export type RememberedDockTab = 'files' | 'git' | 'terminal' | 'tasks'
+export type RememberedDockTab = 'files' | 'git' | 'pulls' | 'terminal' | 'tasks'
 
 export function getRememberedDockOpen(): boolean {
   return getLocalStorageItem(CHAT_DOCK_OPEN_KEY) === '1'
@@ -239,7 +268,7 @@ export function rememberDockWidth(width: number) {
 
 export function getRememberedDockTab(): RememberedDockTab {
   const raw = getLocalStorageItem(CHAT_DOCK_TAB_KEY)
-  return raw === 'git' || raw === 'terminal' || raw === 'tasks'
+  return raw === 'git' || raw === 'pulls' || raw === 'terminal' || raw === 'tasks'
     ? raw
     : 'files'
 }
@@ -285,6 +314,69 @@ export function rememberTreeExpanded(projectKey: string, paths: string[]) {
     delete map[oldest]
   }
   setLocalStorageItem(CHAT_DOCK_TREE_EXPANDED_KEY, JSON.stringify(map))
+}
+
+// ---------- 工作区菜单：首选打开方式（编辑器 id 或 file-manager） ----------
+
+const CHAT_PREFERRED_EDITOR_KEY = 'kivio-chat-preferred-editor'
+
+export function getRememberedEditor(): string | null {
+  return getLocalStorageItem(CHAT_PREFERRED_EDITOR_KEY)
+}
+
+export function rememberEditor(editor: string) {
+  setLocalStorageItem(CHAT_PREFERRED_EDITOR_KEY, editor)
+}
+
+// ---------- 工作区面板：按对话记住内联展开/收起 ----------
+
+const CHAT_WORKSPACE_PANEL_KEY = 'kivio-chat-workspace-panel'
+const WORKSPACE_PANEL_MAX_ENTRIES = 300
+
+function readWorkspacePanelMap(): Record<string, boolean> {
+  try {
+    const parsed = JSON.parse(getLocalStorageItem(CHAT_WORKSPACE_PANEL_KEY) ?? '{}')
+    return parsed && typeof parsed === 'object' ? parsed as Record<string, boolean> : {}
+  } catch {
+    return {}
+  }
+}
+
+/** null = 用户没对这条对话操作过，按默认规则决定。 */
+export function getWorkspacePanelOpen(conversationId: string): boolean | null {
+  const value = readWorkspacePanelMap()[conversationId]
+  return typeof value === 'boolean' ? value : null
+}
+
+export function rememberWorkspacePanelOpen(conversationId: string, open: boolean) {
+  const map = readWorkspacePanelMap()
+  delete map[conversationId]
+  map[conversationId] = open
+  const keys = Object.keys(map)
+  for (const key of keys.slice(0, Math.max(0, keys.length - WORKSPACE_PANEL_MAX_ENTRIES))) delete map[key]
+  setLocalStorageItem(CHAT_WORKSPACE_PANEL_KEY, JSON.stringify(map))
+}
+
+// ---------- 工作区面板：显示哪些项（参照 T3 的 threadDetailsItems，只存与默认不同的选择） ----------
+
+const CHAT_WORKSPACE_ITEMS_KEY = 'kivio-chat-workspace-items'
+
+/** 用户改过的项：true 显示、false 隐藏；未出现的项按默认值。旧版存的隐藏数组按「隐藏」读入。 */
+export function getWorkspaceItemOverrides(): Record<string, boolean> {
+  try {
+    const parsed: unknown = JSON.parse(getLocalStorageItem(CHAT_WORKSPACE_ITEMS_KEY) ?? '{}')
+    if (Array.isArray(parsed)) {
+      return Object.fromEntries(parsed.filter((item): item is string => typeof item === 'string').map((id) => [id, false]))
+    }
+    if (!parsed || typeof parsed !== 'object') return {}
+    return Object.fromEntries(Object.entries(parsed).filter((entry): entry is [string, boolean] => typeof entry[1] === 'boolean'))
+  } catch {
+    return {}
+  }
+}
+
+export function rememberWorkspaceItemOverrides(overrides: Record<string, boolean>) {
+  setLocalStorageItem(CHAT_WORKSPACE_ITEMS_KEY, JSON.stringify(overrides))
 }
 
 function normalizeChatWindowGeometry(

@@ -199,6 +199,21 @@ fn app_context() -> tauri::Context<tauri::Wry> {
 /// `main.rs` 调用。
 #[cfg_attr(target_os = "android", tauri::mobile_entry_point)]
 pub fn run() {
+    // Agent runs await IPC → reply → session → loop in one task; tools run in their own tasks.
+    // 8 MiB is reserved headroom, not committed memory. Debug builds accept a smaller value so the
+    // stack regression can prove the structure on the 2 MiB default instead of relying on headroom.
+    static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
+        let stack = cfg!(debug_assertions)
+            .then(|| std::env::var("KIVIO_WORKER_STACK_BYTES").ok()?.parse().ok())
+            .flatten()
+            .unwrap_or(8 * 1024 * 1024);
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_stack_size(stack)
+            .build()
+            .expect("failed to build the async runtime")
+    });
+    tauri::async_runtime::set(RUNTIME.handle().clone());
     let context = app_context();
     assert_eq!(
         context.config().identifier,
@@ -422,6 +437,7 @@ pub fn run() {
             }
 
             let mut settings = load_settings(&app.handle());
+            external_agents::overrides::sync_from_settings(&settings);
             // 旧版本随应用附带的内置专家已全部下线：启动时清理残留条目，并清空集里
             // 指向已不存在助手的默认助手。用户自建专家不受影响；清理幂等，旧备份恢复后
             // 再次出现的条目也会在下次启动被移除。
@@ -460,6 +476,7 @@ pub fn run() {
                 rapidocr::RapidOcrClient::new(offline_models),
             ));
             app.manage(chat::repository::ConversationRepository::default());
+            usage::start_price_refresh(app.handle().clone());
             app.manage(scheduled_tasks::ScheduledTasks::load(
                 app.path()
                     .app_data_dir()
@@ -469,6 +486,7 @@ pub fn run() {
             app.manage(chat::media_station::MediaStation::default());
             app.manage(connectors::OAuthFlows::default());
             app.manage(voice_codex::VoiceCodexService::default());
+            app.manage(app_mcp::KivioServer::default());
 
             // 崩溃残留的中断草稿日志:按每个 message_id 的最后一行合并回会话文件后删除。
             // setup 返回前完成草稿恢复，确保 UI run 不与日志恢复/删除并发。
@@ -498,13 +516,7 @@ pub fn run() {
                 )));
             }
 
-            // Apply the stored sub-agent concurrency cap (default sizes the gate
-            // to DEFAULT_SUB_AGENT_CONCURRENCY; reconcile to the user's setting).
-            {
-                let state: State<AppState> = app.state();
-                let n = state.settings_read().chat_tools.sub_agent_concurrency;
-                state.sub_agents.set_concurrency(n);
-            }
+            crate::chat::sub_agent::delivery::install(app.handle());
 
             crate::automation::spawn_scheduler(app.handle().clone());
             crate::scheduled_tasks::spawn_scheduler(app.handle().clone());
@@ -673,13 +685,9 @@ pub fn run() {
             backup::webdav::webdav_download,
             backup::webdav::webdav_release,
             backup::webdav::webdav_delete,
-            backup::export_full_backup,
-            backup::import_full_backup,
-            backup::backup_interface,
-            backup::backup_restore_pending,
-            backup::cancel_restore,
-            backup::restart_after_restore,
             commands::export_settings,
+            backup::export_chat_backup,
+            backup::restore_chat_backup,
             commands::import_settings,
             commands::open_settings_window,
             commands::close_translator_window,
@@ -734,6 +742,7 @@ pub fn run() {
             usage::usage_get_stats,
             usage::usage_get_conversation_cost,
             usage::usage_clear,
+            usage::usage_sync_cli,
             chat::commands::interaction::get_request_debug_records,
             chat::commands::interaction::clear_request_debug_records,
             chat::protocol::chat_sync_state,
@@ -793,7 +802,15 @@ pub fn run() {
             chat::commands::send::chat_continue_goal,
             chat::commands::send::chat_send_message,
             chat::commands::interaction::chat_cancel_stream,
-            chat::sub_agent::control::chat_subagent_control,
+            chat::sub_agent::commands::chat_subagent_snapshot,
+            chat::sub_agent::commands::chat_subagent_waiting,
+            chat::sub_agent::commands::chat_subagent_roles,
+            chat::sub_agent::commands::chat_subagent_open,
+            chat::sub_agent::commands::chat_subagent_send,
+            chat::sub_agent::commands::chat_subagent_kill,
+            chat::sub_agent::commands::chat_subagent_park,
+            chat::sub_agent::commands::chat_subagent_transcript,
+            chat::sub_agent::commands::chat_subagent_activity,
             chat::commands::interaction::chat_confirm_tool_call,
             chat::commands::interaction::chat_respond_session_consent,
             chat::commands::interaction::chat_submit_user_choice,
@@ -815,6 +832,8 @@ pub fn run() {
             chat::commands::mutations::chat_delete_conversation,
             chat::commands::mutations::chat_update_conversation,
             chat::commands::title::chat_regenerate_title,
+            chat::commands::worktree::chat_create_conversation_worktree,
+            chat::commands::worktree::chat_generate_commit_message,
             chat::commands::prompt_optimize::chat_optimize_prompt,
             chat::commands::mutations::chat_bulk_update_conversations,
             chat::commands::mutations::chat_bulk_delete_conversations,
@@ -822,6 +841,8 @@ pub fn run() {
             chat::commands::mutations::chat_update_message,
             chat::commands::mutations::chat_delete_message,
             chat::commands::mutations::chat_set_group_selection,
+            chat::commands::mutations::chat_get_branches,
+            chat::commands::mutations::chat_switch_branch,
             chat::commands::mutations::chat_reply_with_model,
             chat::commands::mutations::chat_regenerate_message,
             chat::commands::mutations::chat_rewind_to_message,
@@ -830,9 +851,9 @@ pub fn run() {
             external_agents::commands::chat_detect_external_agent_models,
             external_agents::commands::chat_external_cli_account,
             external_agents::commands::chat_list_external_cli_slash_commands,
-            external_agents::commands::chat_external_cli_provider_cleanup,
             external_agents::commands::chat_external_cli_pi_agent_dir,
             external_agents::commands::chat_external_cli_scan_cc_switch,
+            external_agents::commands::chat_external_cli_import_cc_switch,
             external_agents::commands::chat_external_cli_fetch_relay_models,
             external_agents::installer::chat_external_cli_install_info,
             external_agents::installer::chat_external_cli_install,
@@ -970,6 +991,8 @@ pub fn run() {
             dock::fs::dock_fs_move,
             dock::fs::dock_fs_delete,
             dock::fs::dock_fs_open_path,
+            dock::fs::dock_open_in_editor,
+            dock::fs::dock_available_editors,
             dock::git::dock_git_status,
             dock::git::dock_git_snapshot,
             dock::git::dock_git_diff,
@@ -983,11 +1006,19 @@ pub fn run() {
             dock::git::dock_git_discard,
             dock::git::dock_git_discard_all,
             dock::git::dock_git_commit,
+            dock::git::dock_git_push,
+            dock::git::dock_git_pull,
+            dock::git::dock_git_publish,
+            dock::git::dock_git_publish_readiness,
             dock::git::dock_git_switch_branch,
             dock::git::dock_git_create_branch,
             dock::git::dock_git_init,
             dock::git::dock_git_diff_stat,
             dock::git::dock_git_add_to_gitignore,
+            dock::pull_requests::dock_pr_list,
+            dock::pull_requests::dock_pr_detail,
+            dock::pull_requests::dock_pr_checkout,
+            dock::pull_requests::dock_pr_create,
             dock::watch::dock_workspace_watch_set,
             dock::terminal::dock_terminal_create,
             dock::terminal::dock_terminal_write,
@@ -1031,10 +1062,6 @@ pub fn run() {
             // 桌面与移动共用同一套实现（backup.rs 无桌面专属依赖）。缺了这条，
             // main.tsx 的启动链路会直接失败、窗口只剩一行「本地数据加载失败」。
             backup::backup_interface,
-            backup::backup_restore_pending,
-            backup::restart_after_restore,
-            backup::export_full_backup,
-            backup::import_full_backup,
             backup::webdav::webdav_load,
             backup::webdav::webdav_save,
             backup::webdav::webdav_test,
@@ -1126,7 +1153,6 @@ pub fn run() {
             chat::commands::send::chat_continue_goal,
             chat::commands::send::chat_send_message,
             chat::commands::interaction::chat_cancel_stream,
-            chat::sub_agent::control::chat_subagent_control,
             chat::commands::interaction::chat_confirm_tool_call,
             chat::commands::interaction::chat_respond_session_consent,
             chat::commands::interaction::chat_submit_user_choice,
@@ -1270,20 +1296,8 @@ pub fn run() {
                     let voice: State<voice_codex::VoiceCodexService> = app_handle.state();
                     if tauri::async_runtime::block_on(voice.shutdown()).is_err() {
                         eprintln!("Voice cleanup has not completed; keeping the application alive.");
-                        backup::RESTART_REQUESTED.store(false, std::sync::atomic::Ordering::SeqCst);
                         api.prevent_exit();
                         return;
-                    }
-                    if let Ok(runtime) = chat::sub_agent::control::runtime(app_handle) {
-                        let stopped = tauri::async_runtime::block_on(async {
-                            tokio::time::timeout(std::time::Duration::from_secs(5), runtime.shutdown()).await
-                        });
-                        if !matches!(stopped, Ok(Ok(()))) {
-                            eprintln!("Child cleanup has not completed; keeping the application alive.");
-                            backup::RESTART_REQUESTED.store(false, std::sync::atomic::Ordering::SeqCst);
-                            api.prevent_exit();
-                            return;
-                        }
                     }
                     tauri::async_runtime::block_on(extensions::shutdown());
                     // 自动化先于 MCP：运行中的图可能正跑 agent loop（依赖 MCP/供应商）或
@@ -1343,8 +1357,10 @@ pub fn run() {
                     if closed.is_err() {
                         eprintln!("External CLI sessions did not close in time on exit.");
                     }
+                    app_handle.state::<app_mcp::KivioServer>().shutdown();
                     // 杀掉所有跟踪中的后台 run_command 进程组（跨 turn 存活，只在这里或
                     // 显式 kill_background 才清理），删除其 per-job 日志，避免孤儿进程/文件。
+                    tauri::async_runtime::block_on(state.lsp.shutdown());
                     let killed = state.background_commands_handle().kill_all();
                     if killed > 0 {
                         eprintln!("Killed {killed} background command process group(s) on exit.");
@@ -1362,10 +1378,6 @@ pub fn run() {
                 // 的桌宠，保持同一退出流程、不额外分支。
                 #[cfg(not(target_os = "android"))]
                 desktop_pet::shutdown(app_handle);
-                // Plugins (single-instance lock) have already handled Exit; relaunch applies the restore.
-                if backup::RESTART_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                    app_handle.restart();
-                }
             }
             #[cfg(target_os = "macos")]
             // Dock 图标点击重开窗口是 macOS 特有的；其余平台（含 Android）不处理。

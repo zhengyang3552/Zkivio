@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 
 use tauri::{AppHandle, Manager};
 
-use super::storage::conversations_dir;
+use super::storage::{conversation_file_ids_in_dir, conversations_dir};
 
 /// 一次 GC 的统计（用于日志与单测断言）。
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -85,7 +85,13 @@ fn sweep_with_roots(app: &AppHandle) -> GcReport {
     let Ok(conversations) = conversations_dir(app) else {
         return report;
     };
-    let alive = alive_conversation_ids(&conversations);
+    let alive: HashSet<String> = match conversation_file_ids_in_dir(&conversations) {
+        Ok(ids) => ids.into_iter().collect(),
+        Err(error) => {
+            eprintln!("[chat-gc] skip cleanup: {error}");
+            return report;
+        }
+    };
 
     // ① + ② 工作区：Kivio 数据目录下的 chat-workspaces/，以及用户配置的内置 runtime 工作根。
     let mut workspace_roots: Vec<PathBuf> = Vec::new();
@@ -122,26 +128,6 @@ fn sweep_with_roots(app: &AppHandle) -> GcReport {
     sweep_attachment_dirs(&conversations, &alive, &mut report);
 
     report
-}
-
-/// 现存会话 id（只读文件名，不反序列化任何正文）。
-fn alive_conversation_ids(conversations_dir: &Path) -> HashSet<String> {
-    let mut alive = HashSet::new();
-    let Ok(entries) = fs::read_dir(conversations_dir) else {
-        return alive;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-            continue;
-        }
-        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-            if is_conversation_dir_name(stem) {
-                alive.insert(stem.to_string());
-            }
-        }
-    }
-    alive
 }
 
 /// 扫一个工作区根：仅删除会话已不存在的空目录。
@@ -327,7 +313,13 @@ pub(super) fn html_render_attachment_name(tool_call: &super::ToolCallRecord) -> 
 /// `model_messages` 的媒体部件，以及压缩快照的媒体引用。
 pub fn referenced_attachment_names(conversation: &super::Conversation) -> HashSet<String> {
     let mut referenced = HashSet::new();
-    for message in &conversation.messages {
+    let archived = conversation.builtin_history.iter().flat_map(|history| {
+        history
+            .archived_branches
+            .iter()
+            .flat_map(|branch| &branch.messages)
+    });
+    for message in conversation.messages.iter().chain(archived) {
         for attachment in &message.attachments {
             if !attachment.path.is_empty() {
                 referenced.insert(attachment.path.clone());
@@ -357,6 +349,11 @@ pub fn referenced_attachment_names(conversation: &super::Conversation) -> HashSe
                             referenced.insert(path.to_string());
                         }
                     }
+                    crate::chat::model::MessagePart::ImageUrl { url, .. } => {
+                        if let Some(reference) = local_attachment_reference(url) {
+                            referenced.insert(reference.to_string());
+                        }
+                    }
                     // 工具结果里的 artifact 也带 path（与 `tool_calls[].artifacts` 可能不同源）。
                     crate::chat::model::MessagePart::ToolResult { artifacts, .. } => {
                         for artifact in artifacts {
@@ -376,14 +373,28 @@ pub fn referenced_attachment_names(conversation: &super::Conversation) -> HashSe
             collect_attachment_uri_names(api_message, &mut referenced);
         }
     }
-    if let Some(replay) = conversation
-        .context_state
-        .summary
-        .as_ref()
-        .and_then(|summary| summary.replay.as_ref())
-    {
-        for message in &replay.messages {
-            collect_attachment_uri_names(message, &mut referenced);
+    let archived_contexts = conversation.builtin_history.iter().flat_map(|state| {
+        state
+            .archived_branches
+            .iter()
+            .map(|branch| &branch.context_state)
+    });
+    for context in std::iter::once(&conversation.context_state).chain(archived_contexts) {
+        if let Some(replay) = context
+            .summary
+            .as_ref()
+            .and_then(|summary| summary.replay.as_ref())
+        {
+            for message in &replay.messages {
+                collect_attachment_uri_names(message, &mut referenced);
+            }
+        }
+    }
+    if let Some(history) = &conversation.builtin_history {
+        for reference in history.snapshot.history().attachment_references() {
+            if let Some(path) = local_attachment_reference(reference.reference) {
+                referenced.insert(path.to_string());
+            }
         }
     }
     referenced
@@ -412,6 +423,14 @@ fn collect_attachment_uri_names(value: &serde_json::Value, out: &mut HashSet<Str
         }
         _ => {}
     }
+}
+
+pub(crate) fn local_attachment_reference(reference: &str) -> Option<&str> {
+    if reference.starts_with("kivio-attachment://") {
+        return attachment_uri_file_name(reference);
+    }
+    (!reference.is_empty() && !reference.contains("://") && !reference.starts_with("data:"))
+        .then_some(reference)
 }
 
 fn attachment_uri_file_name(url: &str) -> Option<&str> {
@@ -525,7 +544,11 @@ mod tests {
     #[test]
     fn sweep_attachment_dirs_removes_only_dead_conversations() {
         let root = temp_root("att");
-        let alive: HashSet<String> = ["conv_alive".to_string()].into_iter().collect();
+        fs::write(root.join("conv_alive.json"), "{ unreadable history").unwrap();
+        let alive = conversation_file_ids_in_dir(&root)
+            .unwrap()
+            .into_iter()
+            .collect();
 
         let alive_dir = root.join("conv_alive_attachments");
         fs::create_dir_all(&alive_dir).unwrap();
@@ -870,5 +893,29 @@ mod tests {
         );
         assert!(attachment_uri_file_name("kivio-attachment://image/png/").is_none());
         assert!(attachment_uri_file_name("data:image/png;base64,AAAA").is_none());
+    }
+
+    #[test]
+    fn local_references_exclude_remote_and_inline_urls() {
+        for remote in [
+            "https://example.com/photo.png",
+            "http://example.com/video.mp4",
+            "data:image/png;base64,AA==",
+            "memory://draft",
+        ] {
+            assert_eq!(local_attachment_reference(remote), None);
+        }
+        assert_eq!(
+            local_attachment_reference("kivio-attachment://image/png/msgimg-one.png"),
+            Some("msgimg-one.png")
+        );
+        assert_eq!(
+            local_attachment_reference("msgimg-one.png"),
+            Some("msgimg-one.png")
+        );
+        assert_eq!(
+            local_attachment_reference("kivio-attachment://image/png/"),
+            None
+        );
     }
 }

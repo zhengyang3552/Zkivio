@@ -1,24 +1,27 @@
-// Right Dock 容器：tab 条（文件树 / Git / 终端 / 任务）+ 常驻面板 + 左缘拖拽调宽 + 折叠滑出。
+// Right Dock 容器：tab 条（文件树 / Git / PR / 终端 / 任务）+ 常驻面板 + 左缘拖拽调宽 + 折叠滑出。
 // 宽度通过 CSS 变量 --chat-dock-width 直写（拖拽过程不触发 React 重渲），松手才持久化。
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import { createPortal } from 'react-dom'
-import { Activity, FolderTree, GitBranch, Plus, Terminal, X } from 'lucide-react'
+import { Activity, FolderTree, GitBranch, GitPullRequest, Plus, Terminal, X } from 'lucide-react'
 import { i18n, type Lang } from '../../components/i18n'
 import { IconButton } from '../../components/Button'
 import { FileTreePanel } from './FileTreePanel'
 import { GitPanel } from './GitPanel'
+import { PullRequestsPanel } from './PullRequestsPanel'
 import { TerminalPanel } from './TerminalPanel'
 import { BackgroundTasksPanel } from './BackgroundTasksPanel'
-import { SubAgentPanel } from '../SubAgentPanel'
 import { SidebarToggleIcon } from '../SidebarToggleIcon'
+import { SubagentSidebar } from '../AgentHub'
+import type { DockSubagent } from './dockPreview'
 
-export type DockTab = 'files' | 'git' | 'terminal' | 'tasks'
+export type DockTab = 'files' | 'git' | 'pulls' | 'terminal' | 'tasks'
 export type DockOpenTabRequest = { tab: DockTab }
 
 // 启动页入口：单键直达（仅启动页可见时生效，输入框内不拦截）。
 const DOCK_ENTRIES = [
   { tab: 'files', key: 'f', icon: FolderTree, label: 'dockTabFiles' },
   { tab: 'git', key: 'g', icon: GitBranch, label: 'dockTabGit' },
+  { tab: 'pulls', key: 'p', icon: GitPullRequest, label: 'dockTabPullRequests' },
   { tab: 'terminal', key: 't', icon: Terminal, label: 'dockTabTerminal' },
   { tab: 'tasks', key: 'k', icon: Activity, label: 'dockTabTasks' },
 ] as const
@@ -42,6 +45,11 @@ export type DockPreviewRequest =
 
 type RightDockProps = {
   open: boolean
+  /**
+   * 工具栏并入窗口标题栏带（Windows / Linux）。为 true 时只往 `toolbarHost` 里 portal，绝不回退到 Dock 内联；
+   * 标题栏在 Dock 收起时会卸载宿主节点，若按「宿主为空」判断会在淡出中的面板里冒出一行内联工具栏。
+   */
+  toolbarInTitlebar?: boolean
   toolbarHost?: HTMLDivElement | null
   width: number
   activeTab: DockTab
@@ -50,10 +58,11 @@ type RightDockProps = {
   lang: Lang
   /** 当前对话 id（任务页按对话隔离）。null = 还没有对话。 */
   conversationId: string | null
-  subAgentRequest?: { conversationId: string; agentId: string; nonce: number } | null
   treeExpanded: string[]
   revealRequest: DockRevealRequest
   previewRequest: DockPreviewRequest
+  subagent?: DockSubagent | null
+  onBackFromSubagent?: () => void
   onToggleTab: (tab: DockTab) => void
   onOpenTabRequestHandled: (request: DockOpenTabRequest) => void
   onWidthChange: (width: number) => void
@@ -65,6 +74,7 @@ type RightDockProps = {
 
 export const RightDock = memo(function RightDock({
   open,
+  toolbarInTitlebar = false,
   toolbarHost,
   width,
   activeTab,
@@ -72,10 +82,11 @@ export const RightDock = memo(function RightDock({
   workdir,
   lang,
   conversationId,
-  subAgentRequest,
   treeExpanded,
   revealRequest,
   previewRequest,
+  subagent,
+  onBackFromSubagent,
   onToggleTab,
   onOpenTabRequestHandled,
   onWidthChange,
@@ -136,7 +147,9 @@ export const RightDock = memo(function RightDock({
   const shown = showLauncher ? null : activeTab
   const filesActive = open && shown === 'files'
   const gitActive = open && shown === 'git'
+  const pullsActive = open && shown === 'pulls'
   const terminalActive = open && shown === 'terminal'
+  const selectedSubagent = open && shown === 'tasks' && subagent?.conversationId === conversationId ? subagent : null
   // 代码提前加载，PTY 和画布只在首次真正打开终端时创建，之后切标签保留会话。
   // Dock 折叠时即使记住了终端标签，也不能提前启动 shell。
   const [terminalMounted, setTerminalMounted] = useState(() => terminalActive)
@@ -184,7 +197,12 @@ export const RightDock = memo(function RightDock({
     return () => window.removeEventListener('keydown', onKey)
   }, [open, showLauncher, chooseEntry])
   const toolbar = (
-      <div className="flex min-h-10 shrink-0 items-center gap-1 px-2 py-1" data-tauri-drag-region>
+      /* 原生标题栏（macOS）下工具栏留在 Dock 内，与主区 52px 顶栏同高、同右缩进，
+         开合按钮从主区顶栏移到这里时位置不变。并入标题栏带时沿用带的高度。 */
+      <div
+        className={`flex shrink-0 items-center gap-1 ${toolbarInTitlebar ? 'min-h-10 px-2 py-1' : 'h-[52px] pl-2 pr-3'}`}
+        data-tauri-drag-region
+      >
         <IconButton label={t.dockNewTab} size="sm" variant="ghost" onClick={() => setLauncher(true)}>
           <Plus size={14} />
         </IconButton>
@@ -195,10 +213,10 @@ export const RightDock = memo(function RightDock({
           return (
             <div
               key={tab}
-              className={`flex shrink-0 items-center gap-1 rounded-lg pl-2.5 pr-1 text-[12.5px] transition-colors ${
+              className={`flex shrink-0 items-center gap-1 rounded-lg pl-2.5 pr-1 text-[12px] transition-colors ${
                 shown === tab
                   ? 'bg-[var(--accent-soft)] font-medium text-neutral-900 dark:text-neutral-100'
-                  : 'text-neutral-500 hover:bg-neutral-500/8 hover:text-neutral-700 dark:text-neutral-400'
+                  : 'text-neutral-500 hover:bg-neutral-500/8 hover:text-neutral-700'
               }`}
             >
               <button type="button" className="flex items-center gap-1.5 py-1.5" onClick={() => chooseEntry(tab)}>
@@ -217,9 +235,9 @@ export const RightDock = memo(function RightDock({
           )
         })}
         </div>
-        <IconButton label={t.dockClose} size="sm" variant="ghost" className="group" aria-expanded={open} onClick={onClose}>
+        {!toolbarInTitlebar && <IconButton label={t.dockClose} size="sm" variant="ghost" className="group" aria-expanded={open} onClick={onClose}>
           <SidebarToggleIcon side="right" open={open} />
-        </IconButton>
+        </IconButton>}
       </div>
   )
   return (
@@ -235,7 +253,7 @@ export const RightDock = memo(function RightDock({
         onPointerDown={handleResizeStart}
       />
 
-      {toolbarHost ? (open && createPortal(toolbar, toolbarHost)) : toolbar}
+      {toolbarInTitlebar ? (open && toolbarHost && createPortal(toolbar, toolbarHost)) : toolbar}
 
       {showLauncher && (
         <div className="chat-dock-launcher custom-scrollbar">
@@ -258,7 +276,7 @@ export const RightDock = memo(function RightDock({
         </div>
       )}
 
-      {/* 文件 / Git / 终端保留面板；子代理详情仅在任务页可见时读取。 */}
+      {/* 文件 / Git / PR / 终端保留面板；后台任务仅在任务页可见时读取。 */}
       <div className="flex min-h-0 flex-1 flex-col" hidden={shown !== 'files'}>
         <FileTreePanel
           workdir={workdir}
@@ -275,17 +293,17 @@ export const RightDock = memo(function RightDock({
       <div className="flex min-h-0 flex-1 flex-col" hidden={shown !== 'git'}>
         <GitPanel workdir={workdir} active={gitActive} lang={lang} onRevealInTree={onRevealInTree} />
       </div>
+      <div className="flex min-h-0 flex-1 flex-col" hidden={shown !== 'pulls'}>
+        <PullRequestsPanel workdir={workdir} active={pullsActive} lang={lang} />
+      </div>
       <div className="flex min-h-0 flex-1 flex-col" hidden={shown !== 'terminal'}>
         {terminalMounted && (
           <TerminalPanel workdir={workdir} active={terminalActive} lang={lang} />
         )}
       </div>
       <div data-task-scroll className="flex min-h-0 flex-1 flex-col overflow-y-auto custom-scrollbar" hidden={shown !== 'tasks'}>
-        {open && shown === 'tasks' && conversationId && (
-          <SubAgentPanel key={conversationId} conversationId={conversationId} lang={lang} revealAgent={subAgentRequest?.conversationId === conversationId ? subAgentRequest : null}
-            listFooter={<BackgroundTasksPanel hideEmpty active lang={lang} conversationId={conversationId} />} />
-        )}
-        {!conversationId && <BackgroundTasksPanel
+        {selectedSubagent ? <SubagentSidebar key={JSON.stringify([selectedSubagent.conversationId, selectedSubagent.agentId])}
+          target={selectedSubagent} onBack={onBackFromSubagent} /> : <BackgroundTasksPanel
           active={open && shown === 'tasks'}
           lang={lang}
           conversationId={conversationId}

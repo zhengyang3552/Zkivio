@@ -31,20 +31,21 @@
 //!
 //! 服务端广播**运行时里的所有 session**（包含子代理）。父会话的正文/工具卡按
 //! `params.sessionId` 过滤；子会话的 `tool/call` / 正文折成 `SubagentProgress`，挂到
-//! 父工具卡上，不进父气泡。`subagent.started` / `subagent.finished` 没有 `sessionId`，
+//! 父工具卡上，不进父气泡。bridge 的 `kivio/subagent.started` / `finished` 携带父子 id 与 runId，
 //! 改按 `parentSessionId` 认父会话。父轮结束后 `tool-jobs` 会对空闲父会话
 //! `followup` 开一轮汇报（和官方 web 同一条路）；空闲读要攒这轮 `TextDelta`，
 //! `turn/end` 时落成一条助手消息，不能只留任务边沿。Kivio bridge 直接调用 dsh
 //! 公共的 `agents.resume()` 与 `agent.cancel()`，所以进程重建和用户停止都不会再丢失原生会话。
 
+use crate::external_agents::session::live::TurnDelivery;
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use crate::external_agents::diagnostics::{AgentStdin, AgentStdout};
 use crate::external_agents::spawn::AgentChild as Child;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::{mpsc, Mutex};
 use tokio::time::timeout;
 use uuid::Uuid;
@@ -73,15 +74,14 @@ const CHILD_STEPS_MAX: usize = 24;
 const DEFAULT_PROVIDER: &str = "deepseek-official";
 const DEFAULT_MODEL: &str = "deepseek-v4-flash";
 
-// reasoningEffort 只能写进共享的 profiles/kivio patch。锁必须覆盖「写 patch → spawn →
-// initialize」整个窗口；只锁文件写入仍会让并发启动的另一轮在进程读配置前把值换掉。
+// 共享 profile 的配置必须在子进程完成 initialize 前保持不变。
 static DSH_PROFILE_BOOT_LOCK: Mutex<()> = Mutex::const_new(());
 
 /// 运行中的 dsh 连接：一个进程可承载同一个 session 的多轮 prompt。
 pub struct DshJsonRpcSession {
     child: Child,
-    stdin: ChildStdin,
-    reader: Lines<BufReader<ChildStdout>>,
+    stdin: AgentStdin,
+    reader: Lines<BufReader<AgentStdout>>,
     stderr_tail: tokio::task::JoinHandle<String>,
     session_id: String,
     resumed: bool,
@@ -93,8 +93,6 @@ pub struct DshJsonRpcSession {
     context_window: Option<u64>,
     /// 跨轮保留：父轮压缩/后台 call 配对，以及轮间空闲读的 leftover。
     map_state: MapSessionState,
-    /// 子会话进度。官方 subagent 默认后台，父轮结束后孩子还在跑。
-    child_progress: HashMap<String, ChildProgress>,
     /// 轮间父会话唤醒轮：`tool-jobs` 对空闲 owner `followup` 之后的正文。
     idle_wake: IdleWakeState,
     /// `session/open` 之后 `ctx.commands.list` 的快照。空 = 发现失败，菜单走内建兜底。
@@ -110,9 +108,12 @@ struct ModelRoute {
 /// `map_session_event` 跨事件的少量状态：压缩 summary→end 配对、后台 tool/call→result。
 #[derive(Default)]
 struct MapSessionState {
+    children: HashMap<String, ChildProgress>,
     context_window: Option<u64>,
     compact: Option<PendingCompact>,
     background_calls: HashMap<String, PendingBackground>,
+    approval_calls: HashMap<(String, String), (String, Value)>,
+    stream_attempt: Option<String>,
     streamed_text: String,
     streamed_reasoning: String,
     streamed_usage: bool,
@@ -121,6 +122,84 @@ struct MapSessionState {
 }
 
 impl MapSessionState {
+    // Approval RPCs omit arguments; correlate only unresolved calls from the same session.
+    fn prepare_approval_input(&mut self, value: &mut Value) {
+        let method = value.get("method").and_then(Value::as_str).unwrap_or("");
+        let params = value.get("params").unwrap_or(&Value::Null);
+        let Some(session_id) = params.get("sessionId").and_then(Value::as_str) else {
+            return;
+        };
+        if method == APPROVAL_METHOD {
+            let input = params
+                .get("callId")
+                .and_then(Value::as_str)
+                .and_then(|id| {
+                    self.approval_calls
+                        .get(&(session_id.to_string(), id.to_string()))
+                })
+                .filter(|(name, _)| {
+                    params.get("toolName").and_then(Value::as_str) == Some(name.as_str())
+                })
+                .map(|(_, input)| {
+                    let mut input = input.clone();
+                    if let Some(object) = input.as_object_mut() {
+                        if let Some(reason) = params.get("reason") {
+                            object.insert("approvalReason".to_string(), reason.clone());
+                        }
+                    }
+                    input
+                });
+            if let Some(params) = value.get_mut("params").and_then(Value::as_object_mut) {
+                params.remove("input");
+                if let Some(input) = input {
+                    params.insert("input".to_string(), input);
+                }
+            }
+            return;
+        }
+        if method != "session.event" {
+            return;
+        }
+        let event = &params["event"];
+        let data = &event["data"];
+        match event.get("type").and_then(Value::as_str) {
+            Some("tool/call") => {
+                if let (Some(id), Some(name), Some(raw)) = (
+                    data.get("callId").and_then(Value::as_str),
+                    data.get("name").and_then(Value::as_str),
+                    data.get("arguments").and_then(Value::as_str),
+                ) {
+                    let input = serde_json::from_str(raw).unwrap_or_else(|_| json!({ "raw": raw }));
+                    self.approval_calls.insert(
+                        (session_id.to_string(), id.to_string()),
+                        (name.to_string(), input),
+                    );
+                }
+            }
+            Some("tool/result") => {
+                if let Some(id) = data
+                    .pointer("/message/source/callId")
+                    .and_then(Value::as_str)
+                {
+                    self.approval_calls
+                        .remove(&(session_id.to_string(), id.to_string()));
+                }
+                if let Some(blocks) = data.pointer("/message/content").and_then(Value::as_array) {
+                    for block in blocks {
+                        if let Some(id) = block.get("toolCallId").and_then(Value::as_str) {
+                            self.approval_calls
+                                .remove(&(session_id.to_string(), id.to_string()));
+                        }
+                    }
+                }
+            }
+            Some("turn/end") => self
+                .approval_calls
+                .retain(|(owner, _), _| owner != session_id),
+            _ => {}
+        }
+    }
+
     fn reset_usage(&mut self) {
         self.completed_usage = None;
         self.step_usage = None;
@@ -215,7 +294,11 @@ impl PendingSteers {
 struct ChildProgress {
     steps: Vec<String>,
     preview: String,
+    stream_attempt: Option<(String, String)>,
     last_emit: Option<Instant>,
+    run_id: Option<String>,
+    bound: bool,
+    terminal: Option<UnifiedAgentEvent>,
 }
 
 /// 轮间空闲读副作用：任务边沿 / 子代理进度 / 唤醒轮正文。会话层没有 `AppHandle`。
@@ -278,6 +361,7 @@ impl DshJsonRpcSession {
         reasoning: Option<&str>,
         sandbox: Option<&str>,
         preset: Option<&str>,
+        mcp: Option<(&str, &str)>,
     ) -> Result<Self, String> {
         let _profile_boot_guard = DSH_PROFILE_BOOT_LOCK.lock().await;
         let route = resolve_model_route_for_turn(model)?;
@@ -329,9 +413,7 @@ impl DshJsonRpcSession {
             .stderr(std::process::Stdio::piped())
             .no_console_window()
             .kill_on_drop(true);
-        let mut child = command
-            .spawn()
-            .map(crate::external_agents::spawn::AgentChild::from)
+        let mut child = crate::external_agents::spawn::AgentChild::spawn(&mut command)
             .map_err(|e| format!("spawn dsh: {e}"))?;
         let stderr_tail = crate::external_agents::spawn::spawn_stderr_tail(child.stderr.take());
         let mut stdin = match child.stdin.take() {
@@ -365,7 +447,26 @@ impl DshJsonRpcSession {
                 "cwd": init_cwd.to_string_lossy(),
                 "provider": route.provider,
                 "model": route.model,
+                "approvalRequests": true,
             });
+            let mut init_params = init_params;
+            if let Some((url, authorization)) = mcp {
+                init_params["kivioMcp"] = json!({
+                    "transport": "streamable-http",
+                    "serverName": crate::app_mcp::SERVER_NAME,
+                    "url": url,
+                    "headers": {"Authorization": authorization},
+                    "toolCallTimeoutMs": 630_000,
+                    "startupTimeoutMs": 10_000,
+                    "failOnStartupError": true,
+                });
+            }
+            if let Some(effort) = reasoning
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "default")
+            {
+                init_params["reasoningEffort"] = json!(effort);
+            }
             // settings.yaml 里的 pi-ai 路由是异步挂上的。第一次 initialize 常会
             // 立刻回 `no adapter registered`——这是失败，不是成功。按这条错误重试
             // initialize；其它错误（超时、进程退出、真缺供应商）直接失败给用户。
@@ -378,7 +479,8 @@ impl DshJsonRpcSession {
                     write_rpc(&mut stdin, id, "initialize", init_params.clone())
                         .await
                         .map_err(|e| format!("dsh initialize: {e}"))?;
-                    match read_until_response(&mut reader, id, INITIALIZE_TIMEOUT).await {
+                    match read_until_response(&mut reader, &mut stdin, id, INITIALIZE_TIMEOUT).await
+                    {
                         Ok(result) => {
                             initialized = Some(result);
                             break;
@@ -435,7 +537,7 @@ impl DshJsonRpcSession {
             )
             .await
             .map_err(|e| format!("dsh session/open: {e}"))?;
-            let opened = read_until_response(&mut reader, open_id, INITIALIZE_TIMEOUT)
+            let opened = read_until_response(&mut reader, &mut stdin, open_id, INITIALIZE_TIMEOUT)
                 .await
                 .map_err(|e| format!("dsh session/open: {e}"))?;
             let resumed = opened
@@ -467,8 +569,13 @@ impl DshJsonRpcSession {
             .await
             .is_ok()
             {
-                if let Ok(listed) =
-                    read_until_response(&mut reader, commands_id, SLASH_DISCOVERY_TIMEOUT).await
+                if let Ok(listed) = read_until_response(
+                    &mut reader,
+                    &mut stdin,
+                    commands_id,
+                    SLASH_DISCOVERY_TIMEOUT,
+                )
+                .await
                 {
                     slash_commands = parse_dsh_slash_commands(&listed);
                 }
@@ -489,7 +596,6 @@ impl DshJsonRpcSession {
                 route,
                 context_window: None,
                 map_state: MapSessionState::default(),
-                child_progress: HashMap::new(),
                 idle_wake: IdleWakeState::default(),
                 slash_commands,
             }),
@@ -518,8 +624,9 @@ impl DshJsonRpcSession {
     /// 运行中 `FollowUp` 走官方 `session/prompt`（下一轮 FIFO）。对端若在两轮之间
     /// 发 `idle`，这里按已 ACK 的 follow-up 数继续读，避免把下一轮丢给空闲泵；
     /// 没有用户 follow-up 时仍在**第一次** idle 返回，把 tool-jobs 的汇报留给空闲泵。
-    pub async fn run_turn(
+    pub(crate) async fn run_turn(
         &mut self,
+        delivery: &TurnDelivery,
         prompt: &str,
         model: Option<&str>,
         images: &[crate::external_agents::attachments::ImageBlock],
@@ -527,7 +634,7 @@ impl DshJsonRpcSession {
         control: &mut mpsc::Receiver<SessionCommand>,
         mut approvals: Option<&mut ApprovalBridge>,
         mut idle_approvals: Option<&mut ApprovalBridge>,
-        idle_pending_asks: &mut std::collections::HashMap<String, Value>,
+        idle_pending_asks: &mut std::collections::HashMap<String, DshInteraction>,
     ) -> Result<(), String> {
         let requested_route = resolve_model_route_for_turn(model)?;
         if requested_route != self.route {
@@ -544,6 +651,7 @@ impl DshJsonRpcSession {
         self.next_id += 1;
         let is_slash = is_cli_slash_input(prompt);
         let (method, params) = turn_rpc(&self.session_id, prompt, images);
+        delivery.mark_possibly_sent();
         write_rpc(&mut self.stdin, prompt_id, method, params).await?;
 
         let mut started = false;
@@ -553,7 +661,7 @@ impl DshJsonRpcSession {
         let mut cancel_requested = false;
         let mut cancel_id: Option<u64> = None;
         let mut cancel_started: Option<std::time::Instant> = None;
-        let mut pending_asks: std::collections::HashMap<String, Value> =
+        let mut pending_asks: std::collections::HashMap<String, DshInteraction> =
             std::mem::take(idle_pending_asks);
         let mut pending_steers = PendingSteers::default();
         let mut pending_user_question_calls: VecDeque<PendingUserQuestionCall> = VecDeque::new();
@@ -681,15 +789,28 @@ impl DshJsonRpcSession {
             if line.trim().is_empty() {
                 continue;
             }
-            let value: Value = match serde_json::from_str(line.trim()) {
-                Ok(value) => value,
-                Err(_) => {
-                    let _ = events.send(UnifiedAgentEvent::Raw { line }).await;
-                    continue;
-                }
-            };
+            let mut value: Value = serde_json::from_str(line.trim())
+                .map_err(|error| format!("invalid dsh JSON: {error}"))?;
+            let frame = decode_dsh_frame(&value)?;
+            self.map_state.prepare_approval_input(&mut value);
 
-            if cancel_id.is_some() && value.get("id").and_then(Value::as_u64) == cancel_id {
+            if frame == DshFrame::Request {
+                handle_incoming_request(
+                    &mut self.stdin,
+                    &self.session_id,
+                    &value,
+                    approvals.as_deref_mut(),
+                    &mut pending_asks,
+                    &mut pending_user_question_calls,
+                )
+                .await?;
+                continue;
+            }
+
+            if frame == DshFrame::Response
+                && cancel_id.is_some()
+                && value.get("id").and_then(Value::as_u64) == cancel_id
+            {
                 if rpc_error_message(&value).is_some() {
                     crate::external_agents::spawn::kill_agent_process_tree(&mut self.child);
                     let _ = self.child.wait().await;
@@ -744,10 +865,15 @@ impl DshJsonRpcSession {
                 }
             }
 
-            if value.get("id").and_then(Value::as_u64) == Some(prompt_id) {
+            if frame == DshFrame::Response
+                && value.get("id").and_then(Value::as_u64) == Some(prompt_id)
+            {
                 if let Some(error) = rpc_error_message(&value) {
                     self.context_window = self.map_state.context_window;
                     return Err(error);
+                }
+                if !value["result"].is_object() {
+                    return Err("invalid dsh prompt result".into());
                 }
                 prompt_acknowledged = true;
                 if is_slash {
@@ -775,36 +901,18 @@ impl DshJsonRpcSession {
                 continue;
             }
 
-            if is_incoming_rpc_request(&value) {
-                handle_incoming_request(
-                    &mut self.stdin,
-                    &self.session_id,
-                    &value,
-                    approvals.as_deref_mut(),
-                    &mut pending_asks,
-                    &mut pending_user_question_calls,
-                )
-                .await?;
-                continue;
-            }
-
             let Some(method) = value.get("method").and_then(Value::as_str) else {
                 continue;
             };
             let params = value.get("params").unwrap_or(&Value::Null);
-            if matches!(method, "subagent.started" | "subagent.finished") {
-                // 官方通知只有 parentSessionId / childSessionId，没有 sessionId。
+            if matches!(method, "kivio/subagent.started" | "kivio/subagent.finished") {
+                // 归属只认直接派工的父会话，不把其他会话的子代理进度带进来。
                 if params.get("parentSessionId").and_then(Value::as_str)
                     != Some(self.session_id.as_str())
                 {
                     continue;
                 }
-                if method == "subagent.finished" {
-                    if let Some(child_id) = params.get("childSessionId").and_then(Value::as_str) {
-                        self.child_progress.remove(child_id);
-                    }
-                }
-                if let Some(event) = map_subagent_notification(method, params) {
+                if let Some(event) = fold_subagent_lifecycle(method, params, &mut self.map_state) {
                     let _ = events.send(event).await;
                 }
                 continue;
@@ -812,7 +920,8 @@ impl DshJsonRpcSession {
             if params.get("sessionId").and_then(Value::as_str) != Some(self.session_id.as_str()) {
                 // 子会话：折成进度，不进父气泡，也不结束父轮。
                 if method == "session.event" {
-                    if let Some(event) = fold_child_session_params(params, &mut self.child_progress)
+                    if let Some(event) =
+                        fold_child_session_params(params, &mut self.map_state.children)
                     {
                         let _ = events.send(event).await;
                     }
@@ -927,6 +1036,9 @@ impl DshJsonRpcSession {
 
     /// 轮间空闲读一步：只读 + 分类，不写。写回（fail-closed 的 ask 回复）交给 actor。
     async fn read_idle_frame(&mut self) -> DshIdlePump {
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return DshIdlePump::Dead;
+        }
         let line = match self.next_line().await {
             ReadStep::Line(line) => line,
             ReadStep::Idle => return DshIdlePump::Quiet,
@@ -936,9 +1048,13 @@ impl DshJsonRpcSession {
         if line.trim().is_empty() {
             return DshIdlePump::Quiet;
         }
-        let Ok(value) = serde_json::from_str::<Value>(line.trim()) else {
-            return DshIdlePump::Quiet;
+        let Ok(mut value) = serde_json::from_str::<Value>(line.trim()) else {
+            return DshIdlePump::Dead;
         };
+        if decode_dsh_frame(&value).is_err() {
+            return DshIdlePump::Dead;
+        }
+        self.map_state.prepare_approval_input(&mut value);
         self.classify_idle_value(&value)
     }
 
@@ -950,18 +1066,13 @@ impl DshJsonRpcSession {
             return DshIdlePump::Quiet;
         };
         let params = value.get("params").unwrap_or(&Value::Null);
-        if matches!(method, "subagent.started" | "subagent.finished") {
+        if matches!(method, "kivio/subagent.started" | "kivio/subagent.finished") {
             if params.get("parentSessionId").and_then(Value::as_str)
                 != Some(self.session_id.as_str())
             {
                 return DshIdlePump::Quiet;
             }
-            if method == "subagent.finished" {
-                if let Some(child_id) = params.get("childSessionId").and_then(Value::as_str) {
-                    self.child_progress.remove(child_id);
-                }
-            }
-            return map_subagent_notification(method, params)
+            return fold_subagent_lifecycle(method, params, &mut self.map_state)
                 .map(DshIdlePump::Event)
                 .unwrap_or(DshIdlePump::Quiet);
         }
@@ -969,7 +1080,7 @@ impl DshJsonRpcSession {
             return DshIdlePump::Quiet;
         }
         if params.get("sessionId").and_then(Value::as_str) != Some(self.session_id.as_str()) {
-            return fold_child_session_params(params, &mut self.child_progress)
+            return fold_child_session_params(params, &mut self.map_state.children)
                 .map(DshIdlePump::Event)
                 .unwrap_or(DshIdlePump::Quiet);
         }
@@ -1008,7 +1119,9 @@ impl DshJsonRpcSession {
 }
 
 /// actor 与其他常驻协议同契约：所有 event 先入队，`done` 最后发。
-pub fn spawn_dsh_session_actor(session: DshJsonRpcSession) -> mpsc::Sender<SessionCommand> {
+pub fn spawn_dsh_session_actor(
+    session: DshJsonRpcSession,
+) -> crate::external_agents::session::live::SessionControl {
     spawn_dsh_session_actor_with_sink(session, None, None)
 }
 
@@ -1021,17 +1134,17 @@ pub fn spawn_dsh_session_actor_with_sink(
     mut session: DshJsonRpcSession,
     sink: Option<DshIdleSink>,
     mut idle_approvals: Option<ApprovalBridge>,
-) -> mpsc::Sender<SessionCommand> {
+) -> crate::external_agents::session::live::SessionControl {
     enum ActorStep {
         Cmd(Option<SessionCommand>),
         Idle(DshIdlePump),
         IdleDecision(Option<ApprovalDecision>),
     }
     let (tx, mut rx) = mpsc::channel::<SessionCommand>(8);
-    tokio::spawn(async move {
+    crate::external_agents::session::live::SessionControl::spawn(tx, async move {
         let mut idle_dead = false;
         let mut idle_hiccups = 0u32;
-        let mut idle_pending_asks: HashMap<String, Value> = HashMap::new();
+        let mut idle_pending_asks: HashMap<String, DshInteraction> = HashMap::new();
         let mut idle_pending_user_question_calls: VecDeque<PendingUserQuestionCall> =
             VecDeque::new();
         if !session.slash_commands.is_empty() {
@@ -1078,14 +1191,8 @@ pub fn spawn_dsh_session_actor_with_sink(
                             }
                         }
                         DshIdlePump::Dead => {
-                            idle_dead = true;
-                            reject_pending_asks(
-                                &mut session.stdin,
-                                &mut idle_pending_asks,
-                                "ASK_ABORTED",
-                                "ask_user_question was aborted before the user answered",
-                            )
-                            .await;
+                            session.close().await;
+                            return;
                         }
                         DshIdlePump::Reply(line) => {
                             idle_hiccups = 0;
@@ -1133,6 +1240,8 @@ pub fn spawn_dsh_session_actor_with_sink(
             };
             match command {
                 SessionCommand::RunTurn {
+                    delivery,
+                    cancelled,
                     prompt,
                     model,
                     reasoning: _,
@@ -1142,8 +1251,15 @@ pub fn spawn_dsh_session_actor_with_sink(
                     mut approvals,
                     extra_writable_roots: _,
                 } => {
+                    if done.is_closed()
+                        || cancelled.as_ref().is_some_and(|token| token.is_cancelled())
+                    {
+                        let _ = done.send(Err("cancelled".into()));
+                        continue;
+                    }
                     let result = session
                         .run_turn(
+                            &delivery,
                             &prompt,
                             model.as_deref(),
                             &images,
@@ -1175,11 +1291,25 @@ pub fn spawn_dsh_session_actor_with_sink(
                 }
             }
         }
-    });
-    tx
+    })
 }
 
 const SESSION_ASK_METHOD: &str = "session/ask";
+const APPROVAL_METHOD: &str = "approval/request";
+
+#[derive(Debug)]
+pub(crate) enum DshInteraction {
+    Question(Value),
+    Approval(Value),
+}
+
+impl DshInteraction {
+    fn id(&self) -> &Value {
+        match self {
+            Self::Question(id) | Self::Approval(id) => id,
+        }
+    }
+}
 const ASK_USER_QUESTION_TOOL: &str = "ask_user_question";
 const EXIT_PLAN_MODE_TOOL: &str = "exit_plan_mode";
 
@@ -1283,6 +1413,54 @@ fn take_user_question_call(
     (request_id.to_string(), expected.to_string())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum DshFrame {
+    Request,
+    Notification,
+    Response,
+}
+
+fn decode_dsh_frame(value: &Value) -> Result<DshFrame, String> {
+    let invalid = || "invalid dsh RPC envelope".to_string();
+    let object = value.as_object().ok_or_else(invalid)?;
+    if object
+        .get("jsonrpc")
+        .is_some_and(|version| version != "2.0")
+    {
+        return Err(invalid());
+    }
+    let id = object.get("id");
+    if id.is_some_and(|id| !id.is_string() && id.as_i64().is_none() && id.as_u64().is_none()) {
+        return Err(invalid());
+    }
+    if let Some(method) = object.get("method") {
+        if method.as_str().is_none_or(|method| method.is_empty())
+            || object.contains_key("result")
+            || object.contains_key("error")
+        {
+            return Err(invalid());
+        }
+        return Ok(if id.is_some() {
+            DshFrame::Request
+        } else {
+            DshFrame::Notification
+        });
+    }
+    if id.is_none() {
+        return Err(invalid());
+    }
+    match (object.get("result"), object.get("error")) {
+        (Some(_), None) => Ok(DshFrame::Response),
+        (None, Some(error))
+            if error.get("code").and_then(Value::as_i64).is_some()
+                && error.get("message").and_then(Value::as_str).is_some() =>
+        {
+            Ok(DshFrame::Response)
+        }
+        _ => Err(invalid()),
+    }
+}
+
 fn is_incoming_rpc_request(value: &Value) -> bool {
     value.get("method").and_then(Value::as_str).is_some() && rpc_id(value).is_some()
 }
@@ -1290,7 +1468,7 @@ fn is_incoming_rpc_request(value: &Value) -> bool {
 /// 空闲泵收到的入站 RPC：`session/ask` 交给宿主审批通道，其余仍 fail-close。
 fn classify_idle_incoming_rpc(value: &Value) -> DshIdlePump {
     let method = value.get("method").and_then(Value::as_str).unwrap_or("");
-    if method == SESSION_ASK_METHOD {
+    if matches!(method, SESSION_ASK_METHOD | APPROVAL_METHOD) {
         return DshIdlePump::Ask(value.clone());
     }
     let Some(id) = rpc_id(value) else {
@@ -1326,17 +1504,66 @@ fn rpc_id_key(id: &Value) -> Option<String> {
 }
 
 async fn handle_incoming_request(
-    stdin: &mut ChildStdin,
+    stdin: &mut AgentStdin,
     session_id: &str,
     value: &Value,
     approvals: Option<&mut ApprovalBridge>,
-    pending_asks: &mut std::collections::HashMap<String, Value>,
+    pending_asks: &mut std::collections::HashMap<String, DshInteraction>,
     pending_user_question_calls: &mut VecDeque<PendingUserQuestionCall>,
 ) -> Result<(), String> {
     let Some(id) = rpc_id(value) else {
         return Ok(());
     };
     let method = value.get("method").and_then(Value::as_str).unwrap_or("");
+    if method == APPROVAL_METHOD {
+        let params = value.get("params").unwrap_or(&Value::Null);
+        let tool_name = params
+            .get("toolName")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty());
+        if !session_ask_id_accepted(params.get("sessionId").and_then(Value::as_str))
+            || tool_name.is_none()
+        {
+            return write_rpc_error(
+                stdin,
+                &id,
+                -32602,
+                "approval/request requires sessionId and toolName",
+                None,
+            )
+            .await;
+        }
+        let Some(bridge) = approvals else {
+            return write_rpc_result(stdin, &id, json!({ "outcome": "rejected" })).await;
+        };
+        if pending_asks.values().any(|pending| pending.id() == &id) {
+            return Ok(());
+        }
+        let interaction_id = uuid::Uuid::new_v4().to_string();
+        pending_asks.insert(interaction_id.clone(), DshInteraction::Approval(id.clone()));
+        if bridge
+            .requests
+            .send(ApprovalAsk {
+                interaction_id: interaction_id.clone(),
+                tool_call_id: params
+                    .get("callId")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&interaction_id)
+                    .to_string(),
+                tool_name: tool_name.expect("validated tool name").to_string(),
+                input: params.get("input").unwrap_or(params).clone(),
+                requires_user_interaction: true,
+                requires_manual_approval: true,
+                permission_suggestions: None,
+            })
+            .await
+            .is_err()
+        {
+            pending_asks.remove(&interaction_id);
+            return write_rpc_result(stdin, &id, json!({ "outcome": "cancelled" })).await;
+        }
+        return Ok(());
+    }
     if method != SESSION_ASK_METHOD {
         return write_rpc_error(
             stdin,
@@ -1393,13 +1620,17 @@ async fn handle_incoming_request(
         )
         .await;
     };
+    if pending_asks.values().any(|pending| pending.id() == &id) {
+        return Ok(());
+    }
     let (tool_call_id, tool_name) =
         take_user_question_call(pending_user_question_calls, questions, &request_id);
-    pending_asks.insert(request_id.clone(), id.clone());
+    let interaction_id = uuid::Uuid::new_v4().to_string();
+    pending_asks.insert(interaction_id.clone(), DshInteraction::Question(id.clone()));
     if bridge
         .requests
         .send(ApprovalAsk {
-            request_id: request_id.clone(),
+            interaction_id: interaction_id.clone(),
             tool_call_id,
             tool_name,
             input: json!({ "questions": questions }),
@@ -1410,7 +1641,7 @@ async fn handle_incoming_request(
         .await
         .is_err()
     {
-        pending_asks.remove(&request_id);
+        pending_asks.remove(&interaction_id);
         return write_rpc_error(
             stdin,
             &id,
@@ -1424,8 +1655,8 @@ async fn handle_incoming_request(
 }
 
 async fn drain_ask_decisions(
-    stdin: &mut ChildStdin,
-    pending_asks: &mut std::collections::HashMap<String, Value>,
+    stdin: &mut AgentStdin,
+    pending_asks: &mut std::collections::HashMap<String, DshInteraction>,
     mut turn_approvals: Option<&mut ApprovalBridge>,
     mut idle_approvals: Option<&mut ApprovalBridge>,
 ) -> Result<(), String> {
@@ -1440,13 +1671,24 @@ async fn drain_ask_decisions(
 }
 
 async fn settle_session_ask(
-    stdin: &mut ChildStdin,
-    pending_asks: &mut std::collections::HashMap<String, Value>,
+    stdin: &mut AgentStdin,
+    pending_asks: &mut std::collections::HashMap<String, DshInteraction>,
     decision: ApprovalDecision,
 ) -> Result<(), String> {
-    let Some(id) = pending_asks.remove(&decision.request_id) else {
+    let Some(pending) = pending_asks.remove(&decision.interaction_id) else {
         return Ok(());
     };
+    if let DshInteraction::Approval(id) = pending {
+        return write_rpc_result(
+            stdin,
+            &id,
+            json!({
+                "outcome": if decision.approved { "allowed-once" } else { "rejected" }
+            }),
+        )
+        .await;
+    }
+    let id = pending.id();
     if decision.approved {
         if let Some(result) = decision.updated_input {
             return write_rpc_result(stdin, &id, result).await;
@@ -1471,18 +1713,26 @@ async fn settle_session_ask(
 }
 
 async fn reject_pending_asks(
-    stdin: &mut ChildStdin,
-    pending_asks: &mut std::collections::HashMap<String, Value>,
+    stdin: &mut AgentStdin,
+    pending_asks: &mut std::collections::HashMap<String, DshInteraction>,
     code: &str,
     message: &str,
 ) {
-    let leftover: Vec<Value> = pending_asks.drain().map(|(_, id)| id).collect();
-    for id in leftover {
-        let _ = write_rpc_error(stdin, &id, -32000, message, Some(json!({ "code": code }))).await;
+    let leftover: Vec<_> = pending_asks.drain().map(|(_, pending)| pending).collect();
+    for pending in leftover {
+        match pending {
+            DshInteraction::Approval(id) => {
+                let _ = write_rpc_result(stdin, &id, json!({ "outcome": "cancelled" })).await;
+            }
+            DshInteraction::Question(id) => {
+                let _ = write_rpc_error(stdin, &id, -32000, message, Some(json!({ "code": code })))
+                    .await;
+            }
+        }
     }
 }
 
-async fn write_rpc_result(stdin: &mut ChildStdin, id: &Value, result: Value) -> Result<(), String> {
+async fn write_rpc_result(stdin: &mut AgentStdin, id: &Value, result: Value) -> Result<(), String> {
     write_rpc_frame(
         stdin,
         json!({
@@ -1495,7 +1745,7 @@ async fn write_rpc_result(stdin: &mut ChildStdin, id: &Value, result: Value) -> 
 }
 
 async fn write_rpc_error(
-    stdin: &mut ChildStdin,
+    stdin: &mut AgentStdin,
     id: &Value,
     code: i64,
     message: &str,
@@ -1522,7 +1772,7 @@ async fn write_rpc_error(
     .await
 }
 
-async fn write_rpc_frame(stdin: &mut ChildStdin, payload: Value) -> Result<(), String> {
+async fn write_rpc_frame(stdin: &mut AgentStdin, payload: Value) -> Result<(), String> {
     let mut line = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
     line.push('\n');
     stdin
@@ -1533,7 +1783,7 @@ async fn write_rpc_frame(stdin: &mut ChildStdin, payload: Value) -> Result<(), S
 }
 
 async fn write_rpc(
-    stdin: &mut ChildStdin,
+    stdin: &mut AgentStdin,
     id: u64,
     method: &str,
     params: Value,
@@ -1551,7 +1801,8 @@ async fn write_rpc(
 }
 
 async fn read_until_response(
-    reader: &mut Lines<BufReader<ChildStdout>>,
+    reader: &mut Lines<BufReader<AgentStdout>>,
+    stdin: &mut AgentStdin,
     target_id: u64,
     overall: Duration,
 ) -> Result<Value, String> {
@@ -1569,11 +1820,21 @@ async fn read_until_response(
         if line.trim().is_empty() {
             continue;
         }
-        let value: Value = match serde_json::from_str(line.trim()) {
-            Ok(value) => value,
-            Err(_) => continue,
-        };
-        if value.get("id").and_then(Value::as_u64) != Some(target_id) {
+        let value: Value = serde_json::from_str(line.trim())
+            .map_err(|error| format!("invalid dsh JSON: {error}"))?;
+        let frame = decode_dsh_frame(&value)?;
+        if frame == DshFrame::Request {
+            write_rpc_error(
+                stdin,
+                &value["id"],
+                -32601,
+                "unsupported request during handshake",
+                None,
+            )
+            .await?;
+            continue;
+        }
+        if frame != DshFrame::Response || value.get("id") != Some(&json!(target_id)) {
             continue;
         }
         if let Some(error) = rpc_error_message(&value) {
@@ -1827,6 +2088,32 @@ fn map_session_event(
     sink: &mut dyn FnMut(UnifiedAgentEvent),
 ) -> Option<Result<(), String>> {
     match event_type {
+        "kivio/assistant-start" => {
+            state.stream_attempt = data
+                .get("attemptId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            state.streamed_text.clear();
+            state.streamed_reasoning.clear();
+            sink(UnifiedAgentEvent::StreamAttemptStarted);
+        }
+        "kivio/assistant-end" => {
+            if state.stream_attempt.is_none()
+                || state.stream_attempt.as_deref() != data.get("attemptId").and_then(Value::as_str)
+            {
+                return None;
+            }
+            state.stream_attempt = None;
+            let outcome = &data["outcome"];
+            if outcome["kind"] == "abandoned" || outcome["eventType"] == "assistant/attempt" {
+                sink(UnifiedAgentEvent::StreamAttemptDiscarded {
+                    text_chars: state.streamed_text.chars().count() as u32,
+                    reasoning_chars: state.streamed_reasoning.chars().count() as u32,
+                });
+                state.streamed_text.clear();
+                state.streamed_reasoning.clear();
+            }
+        }
         "step/start" => {
             state.streamed_text.clear();
             state.streamed_reasoning.clear();
@@ -2273,6 +2560,7 @@ fn map_tool_jobs_notice(data: &Value) -> Option<UnifiedAgentEvent> {
         kind: None,
         description: None,
         summary: text.lines().next().map(str::to_string),
+        tool_use_id: None,
     })
 }
 
@@ -2301,26 +2589,65 @@ fn map_subagent_notification(method: &str, params: &Value) -> Option<UnifiedAgen
         .filter(|id| !id.is_empty())?
         .to_string();
     match method {
-        "subagent.started" => Some(UnifiedAgentEvent::BackgroundTask {
+        "subagent.started" | "kivio/subagent.started" => Some(UnifiedAgentEvent::BackgroundTask {
             task_id,
             status: "running".to_string(),
             kind: Some("local_agent".to_string()),
             description: None,
             summary: None,
+            tool_use_id: None,
         }),
-        "subagent.finished" => {
-            let ok = params.get("status").and_then(Value::as_str) == Some("ok");
+        "subagent.finished" | "kivio/subagent.finished" => {
+            let status = match params.get("stopReason").and_then(Value::as_str) {
+                Some("cancelled" | "aborted" | "interrupted") => "stopped",
+                Some("completed") => "completed",
+                None if params.get("status").and_then(Value::as_str) == Some("ok") => "completed",
+                _ => "failed",
+            };
             let summary = content_blocks_text(params.get("lastAssistantMessage"));
             Some(UnifiedAgentEvent::BackgroundTask {
                 task_id,
-                status: if ok { "completed" } else { "failed" }.to_string(),
+                status: status.to_string(),
                 kind: None,
                 description: None,
                 summary: (!summary.is_empty()).then_some(summary),
+                tool_use_id: None,
             })
         }
         _ => None,
     }
+}
+
+fn fold_subagent_lifecycle(
+    method: &str,
+    params: &Value,
+    state: &mut MapSessionState,
+) -> Option<UnifiedAgentEvent> {
+    let id = params
+        .get("childSessionId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())?;
+    let run_id = optional_string(params, "runId");
+    let child = state.children.entry(id.to_string()).or_default();
+    if method == "kivio/subagent.started" {
+        if child.run_id == run_id {
+            return None;
+        }
+        child.run_id = run_id;
+        child.terminal = None;
+        child.preview.clear();
+        child.steps.clear();
+        child.last_emit = None;
+    } else {
+        if child.terminal.is_some() || (child.run_id.is_some() && child.run_id != run_id) {
+            return None;
+        }
+        child.terminal = map_subagent_notification(method, params);
+    }
+    child
+        .bound
+        .then(|| map_subagent_notification(method, params))
+        .flatten()
 }
 
 /// 父轮已经收尾后，`tool-jobs` 会对空闲 owner `followup` 再开一轮。
@@ -2351,6 +2678,14 @@ fn fold_idle_parent_session(
         for event in mapped {
             match event {
                 UnifiedAgentEvent::TextDelta { delta } => wake.text.push_str(&delta),
+                UnifiedAgentEvent::StreamAttemptDiscarded { text_chars, .. } => {
+                    let keep = wake
+                        .text
+                        .chars()
+                        .count()
+                        .saturating_sub(text_chars as usize);
+                    wake.text = wake.text.chars().take(keep).collect();
+                }
                 UnifiedAgentEvent::Usage { usage } => wake.usage = Some(usage),
                 _ => {}
             }
@@ -2390,9 +2725,33 @@ fn fold_child_session_event(
     if session_id.is_empty() {
         return None;
     }
-    let progress = child_progress.entry(session_id.to_string()).or_default();
+    let progress = child_progress.get_mut(session_id)?;
+    if progress.terminal.is_some() {
+        return None;
+    }
     let mut force = false;
     match event_type {
+        "kivio/assistant-start" => {
+            progress.stream_attempt = Some((
+                data.get("attemptId")?.as_str()?.to_owned(),
+                progress.preview.clone(),
+            ));
+            return None;
+        }
+        "kivio/assistant-end" => {
+            if progress.stream_attempt.as_ref().map(|(id, _)| id.as_str())
+                != data.get("attemptId").and_then(Value::as_str)
+            {
+                return None;
+            }
+            let (_, preview) = progress.stream_attempt.take()?;
+            let outcome = &data["outcome"];
+            if outcome["kind"] != "abandoned" && outcome["eventType"] != "assistant/attempt" {
+                return None;
+            }
+            progress.preview = preview;
+            force = true;
+        }
         "tool/call" => {
             let name = data.get("name").and_then(Value::as_str).unwrap_or("");
             if name.is_empty() {
@@ -2442,6 +2801,9 @@ fn fold_child_session_event(
             force = true;
         }
         _ => return None,
+    }
+    if !progress.bound {
+        return None;
     }
     let now = Instant::now();
     if !force {
@@ -2630,6 +2992,7 @@ fn parse_usage(value: Option<&Value>, context_window: Option<u64>) -> Option<Mod
         total_tokens: Some(total),
         cached_input_tokens: (cache_read > 0).then_some(cache_read),
         cache_creation_input_tokens: (cache_write > 0).then_some(cache_write),
+        cache_creation_input_tokens_long: None,
         reasoning_tokens: (reasoning > 0).then_some(reasoning),
         context_window_tokens: context_window,
         context_tokens: Some(total),
@@ -2641,15 +3004,22 @@ fn map_tool_results(
     state: &mut MapSessionState,
     sink: &mut dyn FnMut(UnifiedAgentEvent),
 ) {
-    let blocks = data
-        .get("message")
-        .and_then(|message| message.get("content"))
-        .and_then(Value::as_array);
-    let Some(blocks) = blocks else {
+    let Some(message) = data.get("message") else {
         return;
     };
+    let blocks = if message.get("role").and_then(Value::as_str) == Some("tool") {
+        std::slice::from_ref(message)
+    } else {
+        message
+            .get("content")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    };
     for block in blocks {
-        if block.get("type").and_then(Value::as_str) != Some("tool-result") {
+        if block.get("role").and_then(Value::as_str) != Some("tool")
+            && block.get("type").and_then(Value::as_str) != Some("tool-result")
+        {
             continue;
         }
         let tool_use_id = block
@@ -2681,7 +3051,13 @@ fn map_tool_results(
             .get("isError")
             .and_then(Value::as_bool)
             .unwrap_or_else(|| data.get("error").is_some());
-        if let Some(pending) = state.background_calls.remove(&tool_use_id) {
+        let pending = state.background_calls.remove(&tool_use_id);
+        let child_id = pending
+            .as_ref()
+            .filter(|pending| is_subagent_tool_name(&pending.name))
+            .filter(|_| !is_error)
+            .and_then(|pending| subagent_launch_task_id(&pending.name, &content));
+        if let Some(pending) = pending.filter(|_| !is_error) {
             if let Some(task_id) = parse_background_task_id(content.trim()) {
                 sink(UnifiedAgentEvent::BackgroundTask {
                     task_id,
@@ -2689,6 +3065,7 @@ fn map_tool_results(
                     kind: Some(background_task_kind(&pending.name)),
                     description: pending.description,
                     summary: None,
+                    tool_use_id: None,
                 });
             }
         }
@@ -2697,17 +3074,336 @@ fn map_tool_results(
             content,
             is_error,
         });
+        if let Some(id) = child_id {
+            let child = state.children.entry(id.clone()).or_default();
+            child.bound = true;
+            // 回执先建立 child id 关联，再送达先到的进度和终态。
+            if !child.preview.is_empty() || !child.steps.is_empty() {
+                sink(UnifiedAgentEvent::SubagentProgress {
+                    task_id: id,
+                    status: "running".to_string(),
+                    preview: child.preview.clone(),
+                    steps: child.steps.clone(),
+                });
+            }
+            if let Some(terminal) = &child.terminal {
+                sink(terminal.clone());
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn correlation_protocol_peer() {
+        let Ok(mode) = std::env::var("KIVIO_DSH_CORRELATION_PEER") else {
+            return;
+        };
+        use std::io::{BufRead, Write};
+        let emit = |value: Value| {
+            println!("{value}");
+            std::io::stdout().flush().unwrap();
+        };
+        println!("KIVIO_PEER_READY");
+        std::io::stdout().flush().unwrap();
+        let mut lines = std::io::stdin().lock().lines();
+        for number in 1..=2 {
+            let request: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            emit(json!({"jsonrpc":"2.0","id":request["id"],"method":"future/request","params":{}}));
+            let reply: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            assert_eq!(reply["id"], request["id"]);
+            assert!(reply.get("error").is_some());
+            emit(json!({"jsonrpc":"2.0","id":999,"error":{"code":-1,"message":"foreign error"}}));
+            emit(
+                json!({"jsonrpc":"2.0","id":request["id"].to_string(),"error":{"code":-1,"message":"string error"}}),
+            );
+            emit(json!({"jsonrpc":"2.0","method":"future/notification","params":{}}));
+            if mode == "malformed" && number == 2 {
+                emit(json!({"jsonrpc":"2.0","id":request["id"]}));
+            } else {
+                emit(json!({"jsonrpc":"2.0","id":request["id"],"result":{"text":"done"}}));
+            }
+        }
+        let _ = lines.next();
+    }
+
+    #[tokio::test]
+    async fn reverse_requests_with_matching_ids_do_not_settle_handshake_or_slash_turn() {
+        for mode in ["valid", "malformed"] {
+            let exe = std::env::current_exe().unwrap();
+            let mut child = crate::external_agents::spawn::AgentChild::spawn(
+                tokio::process::Command::new(&exe)
+                    .args([
+                        "--exact",
+                        "external_agents::session::dsh_jsonrpc::tests::correlation_protocol_peer",
+                        "--nocapture",
+                    ])
+                    .env("KIVIO_DSH_CORRELATION_PEER", mode)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .no_console_window()
+                    .kill_on_drop(true),
+            )
+            .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            let mut reader = BufReader::new(child.stdout.take().unwrap()).lines();
+            loop {
+                let line = timeout(Duration::from_secs(5), reader.next_line())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                if line.ends_with("KIVIO_PEER_READY") {
+                    break;
+                }
+            }
+            write_rpc(&mut stdin, 1, "initialize", json!({}))
+                .await
+                .unwrap();
+            assert_eq!(
+                read_until_response(&mut reader, &mut stdin, 1, Duration::from_secs(5))
+                    .await
+                    .unwrap()["text"],
+                "done"
+            );
+            let mut session = DshJsonRpcSession {
+                stdin,
+                reader,
+                stderr_tail: crate::external_agents::spawn::spawn_stderr_tail(child.stderr.take()),
+                child,
+                session_id: "session-1".into(),
+                resumed: false,
+                next_id: 2,
+                route: resolve_model_route_for_turn(None).unwrap(),
+                context_window: None,
+                map_state: MapSessionState::default(),
+                idle_wake: IdleWakeState::default(),
+                slash_commands: Vec::new(),
+            };
+            let (events, mut output) = mpsc::channel(16);
+            let (_tx, mut control) = mpsc::channel(8);
+            let delivery = TurnDelivery::default();
+            let result = timeout(
+                Duration::from_secs(5),
+                session.run_turn(
+                    &delivery,
+                    "/compact",
+                    None,
+                    &[],
+                    &events,
+                    &mut control,
+                    None,
+                    None,
+                    &mut HashMap::new(),
+                ),
+            )
+            .await
+            .unwrap();
+            assert!(delivery.possibly_sent());
+            if mode == "valid" {
+                assert!(result.is_ok(), "{result:?}");
+                assert!(
+                    matches!(output.try_recv().unwrap(), UnifiedAgentEvent::TextDelta { delta } if delta == "done")
+                );
+            } else {
+                assert!(result.unwrap_err().contains("invalid dsh"));
+            }
+            session.close().await;
+        }
+    }
+
+    #[test]
+    fn envelopes_classify_reverse_requests_before_correlated_replies() {
+        assert_eq!(
+            decode_dsh_frame(&json!({"id":1,"method":"session/ask","params":{}})).unwrap(),
+            DshFrame::Request
+        );
+        assert_eq!(
+            decode_dsh_frame(&json!({"id":1,"result":{}})).unwrap(),
+            DshFrame::Response
+        );
+        assert_eq!(
+            decode_dsh_frame(&json!({"method":"future/event"})).unwrap(),
+            DshFrame::Notification
+        );
+        for value in [
+            Value::Null,
+            json!([]),
+            json!({"id":1}),
+            json!({"id":1,"error":{}}),
+            json!({"id":1,"method":"session/ask","result":{}}),
+        ] {
+            assert!(decode_dsh_frame(&value).is_err(), "{value}");
+        }
+    }
+
     use std::path::PathBuf;
 
     use crate::external_agents::dsh_profile::KIVIO_PROFILE;
 
     use super::*;
     use serde_json::Value;
+
+    #[test]
+    fn approval_cards_use_only_matching_unresolved_native_calls() {
+        let mut state = MapSessionState::default();
+        let event = |session: &str, kind: &str, data: Value| {
+            json!({
+                "method": "session.event", "params": {"sessionId": session, "event": {"type": kind, "data": data}}
+            })
+        };
+        for (session, command) in [("parent", "echo parent"), ("child", "echo child")] {
+            state.prepare_approval_input(&mut event(session, "tool/call", json!({
+                "callId":"same-id", "name":"bash", "arguments":json!({"command":command}).to_string()
+            })));
+        }
+        let ask = |session: &str, tool: &str| {
+            json!({"id":1,"method":"approval/request",
+            "params":{"sessionId":session,"toolName":tool,"callId":"same-id","reason":"outside workspace","input":{"command":"unverified"}}})
+        };
+        for (session, command) in [("parent", "echo parent"), ("child", "echo child")] {
+            let mut request = ask(session, "bash");
+            state.prepare_approval_input(&mut request);
+            assert_eq!(request["params"]["input"]["command"], command);
+            assert_eq!(
+                request["params"]["input"]["approvalReason"],
+                "outside workspace"
+            );
+        }
+        for (session, tool) in [("unrelated", "bash"), ("child", "write")] {
+            let mut request = ask(session, tool);
+            state.prepare_approval_input(&mut request);
+            assert!(request["params"].get("input").is_none());
+        }
+        state.prepare_approval_input(&mut event(
+            "child",
+            "tool/result",
+            json!({"message":{"content":[{
+                "type":"tool-result","toolCallId":"same-id"
+            }]}}),
+        ));
+        let mut request = ask("child", "bash");
+        state.prepare_approval_input(&mut request);
+        assert!(request["params"].get("input").is_none());
+        state.prepare_approval_input(&mut event("parent", "turn/end", json!({})));
+        assert!(state.approval_calls.is_empty());
+    }
+
+    #[test]
+    fn approval_protocol_peer() {
+        if std::env::var_os("KIVIO_DSH_APPROVAL_PEER").is_none() {
+            return;
+        }
+        use std::io::BufRead;
+        let mut lines = std::io::stdin().lock().lines();
+        for (id, outcome) in [(1, "rejected"), (2, "allowed-once"), (3, "cancelled")] {
+            let response: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            assert_eq!(response["id"], id);
+            assert_eq!(response["result"]["outcome"], outcome);
+        }
+    }
+
+    #[tokio::test]
+    async fn approvals_require_a_host_and_settle_once_with_native_outcomes() {
+        let mut child = Child::spawn(
+            tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "external_agents::session::dsh_jsonrpc::tests::approval_protocol_peer",
+                    "--nocapture",
+                ])
+                .env("KIVIO_DSH_APPROVAL_PEER", "1")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .no_console_window()
+                .kill_on_drop(true),
+        )
+        .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut pending = HashMap::new();
+        let mut questions = VecDeque::new();
+        let request = |id| {
+            json!({"jsonrpc":"2.0","id":id,"method":"approval/request",
+            "params":{"sessionId":"child-session","toolName":"bash","callId":"call-1","reason":"outside workspace","input":{"command":"pwd"}}})
+        };
+        handle_incoming_request(
+            &mut stdin,
+            "parent-session",
+            &request(1),
+            None,
+            &mut pending,
+            &mut questions,
+        )
+        .await
+        .unwrap();
+        assert!(pending.is_empty());
+        let (requests, mut asks) = mpsc::channel(4);
+        let (_decisions, decisions) = mpsc::channel(4);
+        let mut bridge = ApprovalBridge {
+            requests,
+            decisions,
+        };
+        for id in [2, 3] {
+            let frame = request(id);
+            assert!(matches!(
+                classify_idle_incoming_rpc(&frame),
+                DshIdlePump::Ask(_)
+            ));
+            handle_incoming_request(
+                &mut stdin,
+                "parent-session",
+                &frame,
+                Some(&mut bridge),
+                &mut pending,
+                &mut questions,
+            )
+            .await
+            .unwrap();
+            handle_incoming_request(
+                &mut stdin,
+                "parent-session",
+                &frame,
+                Some(&mut bridge),
+                &mut pending,
+                &mut questions,
+            )
+            .await
+            .unwrap();
+            let ask = asks.try_recv().unwrap();
+            assert!(asks.try_recv().is_err());
+            assert!(ask.requires_manual_approval);
+            assert_eq!(ask.input["command"], "pwd");
+            assert_eq!(ask.tool_call_id, "call-1");
+            if id == 2 {
+                let decision = ApprovalDecision {
+                    interaction_id: ask.interaction_id,
+                    approved: true,
+                    updated_input: None,
+                    set_permission_mode: None,
+                    updated_permissions: None,
+                    always: false,
+                };
+                settle_session_ask(&mut stdin, &mut pending, decision.clone())
+                    .await
+                    .unwrap();
+                settle_session_ask(&mut stdin, &mut pending, decision)
+                    .await
+                    .unwrap();
+            }
+        }
+        reject_pending_asks(&mut stdin, &mut pending, "ASK_ABORTED", "cancelled").await;
+        assert!(pending.is_empty());
+        drop(stdin);
+        assert!(timeout(Duration::from_secs(10), child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success());
+    }
 
     #[test]
     fn parses_default_and_provider_qualified_models() {
@@ -3238,6 +3934,64 @@ mod tests {
     }
 
     #[test]
+    fn live_attempt_retry_discards_unicode_output_and_settles_without_duplicates() {
+        let events = map_events(&[
+            ("kivio/assistant-start", json!({"attemptId":"a"})),
+            (
+                "assistant/chunk",
+                json!({"chunk":{"type":"text-delta","text":"错🌱"}}),
+            ),
+            (
+                "assistant/chunk",
+                json!({"chunk":{"type":"reasoning-delta","text":"想"}}),
+            ),
+            ("assistant/attempt", json!({})),
+            (
+                "kivio/assistant-end",
+                json!({"attemptId":"a","outcome":{"kind":"committed","eventType":"assistant/attempt"}}),
+            ),
+            ("kivio/assistant-start", json!({"attemptId":"b"})),
+            (
+                "assistant/chunk",
+                json!({"chunk":{"type":"text-delta","text":"正确"}}),
+            ),
+            (
+                "kivio/assistant-end",
+                json!({"attemptId":"a","outcome":{"kind":"abandoned"}}),
+            ),
+            (
+                "assistant/message",
+                json!({"message":{"content":[{"type":"text","text":"正确！"}]}}),
+            ),
+            (
+                "kivio/assistant-end",
+                json!({"attemptId":"b","outcome":{"kind":"committed","eventType":"assistant/message"}}),
+            ),
+        ]);
+        let mut text = String::new();
+        let mut discarded = 0;
+        for event in events {
+            match event {
+                UnifiedAgentEvent::TextDelta { delta } => text.push_str(&delta),
+                UnifiedAgentEvent::StreamAttemptDiscarded {
+                    text_chars,
+                    reasoning_chars,
+                } => {
+                    assert_eq!((text_chars, reasoning_chars), (2, 1));
+                    text = text
+                        .chars()
+                        .take(text.chars().count() - text_chars as usize)
+                        .collect();
+                    discarded += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(discarded, 1);
+        assert_eq!(text, "正确！");
+    }
+
+    #[test]
     fn maps_todo_write_snapshot_to_the_conversation_list() {
         let mut emitted = Vec::new();
         let mut state = MapSessionState::default();
@@ -3285,6 +4039,30 @@ mod tests {
             "todos": [{ "content": "没状态" }]
         }))
         .is_none());
+    }
+
+    #[test]
+    fn maps_native_tool_message_results() {
+        for is_error in [false, true] {
+            let mut emitted = Vec::new();
+            map_tool_results(
+                &json!({ "message": {
+                    "role": "tool",
+                    "source": { "kind": "tool", "callId": "call_native" },
+                    "toolCallId": "call_native",
+                    "content": [{ "type": "text", "text": "actual output" }],
+                    "isError": is_error
+                }}),
+                &mut MapSessionState::default(),
+                &mut |event| emitted.push(event),
+            );
+            assert!(matches!(
+                emitted.as_slice(),
+                [UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error: actual_error }]
+                    if tool_use_id == "call_native" && content == "actual output"
+                        && *actual_error == is_error
+            ));
+        }
     }
 
     #[test]
@@ -3621,6 +4399,89 @@ mod tests {
     }
 
     #[test]
+    fn dsh_subagent_buffers_parallel_children_until_exact_receipts() {
+        let mut state = MapSessionState::default();
+        for id in ["a", "b"] {
+            assert!(fold_subagent_lifecycle(
+                "kivio/subagent.started",
+                &json!({"childSessionId":id,"runId":"run-1"}),
+                &mut state
+            )
+            .is_none());
+            assert!(fold_child_session_event(
+                id,
+                "assistant/message",
+                &json!({"message":{"content":[{"type":"text","text":id}]}}),
+                &mut state.children
+            )
+            .is_none());
+        }
+        assert!(fold_subagent_lifecycle("kivio/subagent.finished", &json!({"childSessionId":"a","runId":"run-1","stopReason":"completed","lastAssistantMessage":[{"type":"text","text":"A done"}]}), &mut state).is_none());
+        for id in ["b", "a"] {
+            let events = map_events_in_state(
+                &mut state,
+                &[
+                    (
+                        "tool/call",
+                        json!({"callId":format!("tool-{id}"),"name":"subagent","arguments":"{}"}),
+                    ),
+                    (
+                        "tool/result",
+                        json!({"message":{"content":[{"type":"tool-result","toolCallId":format!("tool-{id}"),"content":[{"type":"text","text":format!("started subagent {id}")}]}]}}),
+                    ),
+                ],
+            );
+            let receipt_at = events
+                .iter()
+                .position(|e| matches!(e, UnifiedAgentEvent::ToolResult { .. }))
+                .unwrap();
+            let progress_at = events.iter().position(|e| matches!(e, UnifiedAgentEvent::SubagentProgress { task_id, preview, .. } if task_id == id && preview == id)).unwrap();
+            assert!(receipt_at < progress_at);
+            if id == "a" {
+                assert!(
+                    matches!(events.last(), Some(UnifiedAgentEvent::BackgroundTask { task_id, status, summary, .. }) if task_id == "a" && status == "completed" && summary.as_deref() == Some("A done"))
+                );
+            }
+        }
+        assert!(fold_child_session_event(
+            "foreign",
+            "assistant/message",
+            &json!({"message":{"content":[{"type":"text","text":"wrong"}]}}),
+            &mut state.children
+        )
+        .is_none());
+        assert!(fold_child_session_event(
+            "a",
+            "assistant/message",
+            &json!({"message":{"content":[{"type":"text","text":"late"}]}}),
+            &mut state.children
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn dsh_subagent_ignores_previous_run_end_and_preserves_cancellation() {
+        let mut state = MapSessionState::default();
+        for run in ["old", "new"] {
+            fold_subagent_lifecycle(
+                "kivio/subagent.started",
+                &json!({"childSessionId":"a","runId":run}),
+                &mut state,
+            );
+        }
+        state.children.get_mut("a").unwrap().bound = true;
+        assert!(fold_subagent_lifecycle(
+            "kivio/subagent.finished",
+            &json!({"childSessionId":"a","runId":"old","stopReason":"completed"}),
+            &mut state
+        )
+        .is_none());
+        assert!(
+            matches!(fold_subagent_lifecycle("kivio/subagent.finished", &json!({"childSessionId":"a","runId":"new","stopReason":"cancelled"}), &mut state), Some(UnifiedAgentEvent::BackgroundTask { status, .. }) if status == "stopped")
+        );
+    }
+
+    #[test]
     fn maps_subagent_edges_only_for_the_parent_session() {
         assert!(matches!(
             map_subagent_notification(
@@ -3662,8 +4523,49 @@ mod tests {
     }
 
     #[test]
+    fn child_failed_stream_restores_preview_before_retry() {
+        let mut progress = HashMap::from([(
+            "child".to_owned(),
+            ChildProgress {
+                preview: "previous".to_owned(),
+                bound: true,
+                ..Default::default()
+            },
+        )]);
+        fold_child_session_event(
+            "child",
+            "kivio/assistant-start",
+            &json!({"attemptId":"a"}),
+            &mut progress,
+        );
+        fold_child_session_event(
+            "child",
+            "assistant/chunk",
+            &json!({"chunk":{"type":"text-delta","text":"wrong"}}),
+            &mut progress,
+        );
+        let event = fold_child_session_event(
+            "child",
+            "kivio/assistant-end",
+            &json!({"attemptId":"a","outcome":{"kind":"abandoned"}}),
+            &mut progress,
+        );
+        assert_eq!(progress["child"].preview, "previous");
+        assert!(matches!(
+            event,
+            Some(UnifiedAgentEvent::SubagentProgress { .. })
+        ));
+    }
+
+    #[test]
     fn child_session_tools_and_text_fold_into_progress() {
-        let mut progress = HashMap::new();
+        let mut progress = HashMap::from([(
+            "child-9".to_string(),
+            ChildProgress {
+                bound: true,
+                ..Default::default()
+            },
+        )]);
         let first = fold_child_session_event(
             "child-9",
             "tool/call",
@@ -4017,11 +4919,15 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires installed dsh; no model turn or account quota"]
     async fn live_dsh_profile_handshake_without_model_turn() {
-        let bin = crate::external_agents::spawn::resolve_binary(
-            &crate::external_agents::defs::dsh::DSH_AGENT_DEF,
-        )
-        .await
-        .expect("dsh binary");
+        let bin = if let Some(bin) = std::env::var_os("DSH_BIN") {
+            PathBuf::from(bin)
+        } else {
+            crate::external_agents::spawn::resolve_binary(
+                &crate::external_agents::providers::dsh::DSH_AGENT_DEF,
+            )
+            .await
+            .expect("dsh binary")
+        };
         let cwd = std::env::current_dir().expect("cwd");
         let args = vec!["--profile".to_string(), KIVIO_PROFILE.to_string()];
         let session = DshJsonRpcSession::connect(
@@ -4032,6 +4938,7 @@ mod tests {
             None,
             None,
             Some("read-only"),
+            None,
             None,
         )
         .await
@@ -4065,6 +4972,7 @@ mod tests {
             Some("off"),
             Some("read-only"),
             None,
+            None,
         )
         .await
         .expect("connect live dsh");
@@ -4072,7 +4980,12 @@ mod tests {
         let (_control_tx, mut control_rx) = mpsc::channel(4);
         session
             .run_turn(
-                "必须调用 bash 工具执行 `printf KIVIO_DSH_E2E`，然后只回答命令输出。",
+                &TurnDelivery::default(),
+                if cfg!(target_os = "windows") {
+                    "必须调用 pwsh 工具执行 `Write-Output KIVIO_DSH_E2E`，然后只回答命令输出。"
+                } else {
+                    "必须调用 bash 工具执行 `printf KIVIO_DSH_E2E`，然后只回答命令输出。"
+                },
                 Some("deepseek-v4-flash"),
                 &[],
                 &event_tx,
@@ -4093,6 +5006,14 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, UnifiedAgentEvent::ToolUse { .. })),
             "missing tool event: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                UnifiedAgentEvent::ToolResult { content, is_error: false, .. }
+                    if content.contains("KIVIO_DSH_E2E")
+            )),
+            "missing successful tool output: {events:?}"
         );
         assert!(
             events
@@ -4132,6 +5053,7 @@ mod tests {
             Some("high"),
             Some("read-only"),
             None,
+            None,
         )
         .await
         .expect("connect live dsh");
@@ -4140,6 +5062,7 @@ mod tests {
         let (_control_tx, mut control_rx) = mpsc::channel(4);
         session
             .run_turn(
+                &TurnDelivery::default(),
                 "记住验证码 KIVIO-7429。只回答 ACK。",
                 Some("deepseek-v4-flash"),
                 &[],
@@ -4162,12 +5085,14 @@ mod tests {
             Some("high"),
             Some("read-only"),
             None,
+            None,
         )
         .await
         .expect("resume live dsh");
         assert!(session.resumed(), "bridge created instead of resuming");
         session
             .run_turn(
+                &TurnDelivery::default(),
                 "上一轮的验证码是什么？只回答验证码。",
                 Some("deepseek-v4-flash"),
                 &[],
@@ -4223,6 +5148,7 @@ mod tests {
             Some("off"),
             Some("read-only"),
             None,
+            None,
         )
         .await
         .expect("connect live dsh");
@@ -4236,6 +5162,7 @@ mod tests {
             .expect("queue early cancel");
         let error = session
             .run_turn(
+                &TurnDelivery::default(),
                 "写一篇很长的文章。",
                 Some("deepseek-v4-flash"),
                 &[],
@@ -4251,6 +5178,7 @@ mod tests {
         assert!(session.child.try_wait().expect("child status").is_none());
         session
             .run_turn(
+                &TurnDelivery::default(),
                 "只回答 READY。",
                 Some("deepseek-v4-flash"),
                 &[],
@@ -4265,3 +5193,7 @@ mod tests {
         session.close().await;
     }
 }
+
+#[cfg(test)]
+#[path = "dsh_jsonrpc_replay_tests.rs"]
+mod replay_tests;

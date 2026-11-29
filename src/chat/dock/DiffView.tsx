@@ -2,7 +2,8 @@
 // 大 patch 按文件默认折叠（点击展开），不做 IntersectionObserver ——
 // 折叠态本来就不渲染 hunk 行，成本已可控。
 import { useMemo, useState } from 'react'
-import { ChevronDown, ChevronRight, FileCode } from 'lucide-react'
+import { ChevronDown, ChevronRight } from 'lucide-react'
+import { FileIcon } from '../../components/FileIcon'
 import { i18n, type Lang } from '../../components/i18n'
 import { countDiffStats, intralineRanges, parseDiff, type DiffFile, type DiffLine } from './diffParse'
 
@@ -47,29 +48,29 @@ function DiffFileCard({ file, defaultOpen, lang }: { file: DiffFile; defaultOpen
         ) : (
           <ChevronRight size={13} strokeWidth={2} className="shrink-0 text-neutral-400" />
         )}
-        <FileCode size={13} strokeWidth={1.75} className="shrink-0 text-neutral-400" />
+        <FileIcon name={file.isDeleted ? file.oldPath : displayPath} size={14} className="shrink-0" />
         <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-neutral-700">
           {file.isDeleted ? file.oldPath : displayPath}
         </span>
         {file.isNew && (
-          <span className="shrink-0 rounded bg-emerald-500/15 px-1 text-[10px] text-emerald-700 dark:text-emerald-300">
+          <span className="shrink-0 rounded bg-emerald-500/15 px-1 text-[10px] text-success">
             {t.dockDiffNewFile}
           </span>
         )}
         {file.isDeleted && (
-          <span className="shrink-0 rounded bg-red-500/15 px-1 text-[10px] text-red-700 dark:text-red-300">
+          <span className="shrink-0 rounded bg-red-500/15 px-1 text-[10px] text-danger">
             {t.dockDiffDeletedFile}
           </span>
         )}
         {file.isBinary && (
-          <span className="shrink-0 rounded bg-neutral-500/15 px-1 text-[10px] text-neutral-500 dark:text-neutral-400">
+          <span className="shrink-0 rounded bg-neutral-500/15 px-1 text-[10px] text-neutral-500">
             {t.dockDiffBinary}
           </span>
         )}
         <span className="shrink-0 font-mono text-[10px]">
-          {adds > 0 && <span className="text-emerald-600 dark:text-emerald-400">+{adds}</span>}
+          {adds > 0 && <span className="text-success">+{adds}</span>}
           {adds > 0 && dels > 0 && ' '}
-          {dels > 0 && <span className="text-red-600 dark:text-red-400">−{dels}</span>}
+          {dels > 0 && <span className="text-danger">−{dels}</span>}
         </span>
       </button>
       {open && !file.isBinary && (
@@ -92,7 +93,7 @@ function DiffFileCard({ file, defaultOpen, lang }: { file: DiffFile; defaultOpen
                         ? 'flex bg-emerald-500/10 text-emerald-900 dark:text-emerald-100'
                         : line.type === 'del'
                           ? 'flex bg-red-500/10 text-red-900 dark:text-red-100'
-                          : 'flex text-neutral-600 dark:text-neutral-400'
+                          : 'flex text-neutral-600'
                     }
                   >
                     <span
@@ -135,7 +136,7 @@ export function DiffView({ patch, truncated = false, lang, emptyText }: DiffView
   return (
     <div className="flex flex-col gap-2">
       {truncated && (
-        <div className="rounded-md bg-amber-500/10 px-2 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">
+        <div className="rounded-md bg-amber-500/10 px-2 py-1.5 text-[11px] text-warning">
           {t.dockDiffTruncated}
         </div>
       )}

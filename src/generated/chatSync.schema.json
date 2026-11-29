@@ -297,6 +297,9 @@
             "argumentsPreview": {
               "type": "string"
             },
+            "interactionId": {
+              "type": "string"
+            },
             "name": {
               "type": "string"
             },
@@ -328,6 +331,7 @@
           },
           "required": [
             "type",
+            "interactionId",
             "toolCallId",
             "name",
             "source",
@@ -339,6 +343,9 @@
         {
           "additionalProperties": false,
           "properties": {
+            "interactionId": {
+              "type": "string"
+            },
             "name": {
               "type": "string"
             },
@@ -359,6 +366,7 @@
           },
           "required": [
             "type",
+            "interactionId",
             "toolCallId",
             "name",
             "source",
@@ -371,8 +379,7 @@
     "ChatPlanMode": {
       "enum": [
         "act",
-        "plan",
-        "orchestrate"
+        "plan"
       ],
       "type": "string"
     },
@@ -833,6 +840,12 @@
               "minimum": 0,
               "type": "integer"
             },
+            "childRunId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "conversationId": {
               "type": "string"
             },
@@ -841,6 +854,20 @@
               "maximum": 255,
               "minimum": 0,
               "type": "integer"
+            },
+            "externalSessionId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "generation": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
             },
             "messageId": {
               "type": "string"
@@ -863,6 +890,7 @@
                 "null"
               ]
             },
+            "progress": true,
             "protocolVersion": {
               "const": 1,
               "type": "integer"
@@ -1195,6 +1223,9 @@
             "conversationId": {
               "type": "string"
             },
+            "interactionId": {
+              "type": "string"
+            },
             "messageId": {
               "type": "string"
             },
@@ -1245,6 +1276,7 @@
           },
           "required": [
             "type",
+            "interactionId",
             "toolCallId",
             "name",
             "source",
@@ -1271,6 +1303,9 @@
             "conversationId": {
               "type": "string"
             },
+            "interactionId": {
+              "type": "string"
+            },
             "messageId": {
               "type": "string"
             },
@@ -1289,9 +1324,6 @@
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
-            },
-            "toolCallId": {
-              "type": "string"
             },
             "type": {
               "const": "tool_approval_withdrawn",
@@ -1300,7 +1332,7 @@
           },
           "required": [
             "type",
-            "toolCallId",
+            "interactionId",
             "protocolVersion",
             "scope",
             "conversationId",
@@ -1320,6 +1352,9 @@
               "type": "integer"
             },
             "conversationId": {
+              "type": "string"
+            },
+            "interactionId": {
               "type": "string"
             },
             "messageId": {
@@ -1341,9 +1376,6 @@
               "minimum": 0,
               "type": "integer"
             },
-            "toolCallId": {
-              "type": "string"
-            },
             "type": {
               "const": "user_prompt_resolved",
               "type": "string"
@@ -1351,7 +1383,7 @@
           },
           "required": [
             "type",
-            "toolCallId",
+            "interactionId",
             "protocolVersion",
             "scope",
             "conversationId",
@@ -1371,6 +1403,9 @@
               "type": "integer"
             },
             "conversationId": {
+              "type": "string"
+            },
+            "interactionId": {
               "type": "string"
             },
             "messageId": {
@@ -1412,6 +1447,7 @@
           },
           "required": [
             "type",
+            "interactionId",
             "toolCallId",
             "name",
             "source",
@@ -2041,12 +2077,28 @@
       ]
     },
     "ChatSegmentKind": {
-      "enum": [
-        "text",
-        "reasoning",
-        "tool"
-      ],
-      "type": "string"
+      "oneOf": [
+        {
+          "enum": [
+            "text",
+            "reasoning",
+            "tool"
+          ],
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "subagent": {
+              "$ref": "#/$defs/SubagentTimelineEntry"
+            }
+          },
+          "required": [
+            "subagent"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "ChatSegmentPayload": {
       "additionalProperties": false,
@@ -2074,8 +2126,7 @@
           ]
         },
         "stepNumber": {
-          "format": "uint8",
-          "maximum": 255,
+          "format": "uint32",
           "minimum": 0,
           "type": [
             "integer",
@@ -2104,24 +2155,53 @@
       "type": "object"
     },
     "ChatSegmentPhase": {
-      "enum": [
-        "auxiliary",
-        "plain",
-        "tool_loop",
-        "synthesis"
-      ],
-      "type": "string"
+      "oneOf": [
+        {
+          "enum": [
+            "auxiliary",
+            "plain",
+            "tool_loop",
+            "synthesis"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "answer",
+          "description": "Explicit provider answer, including a partial answer.",
+          "type": "string"
+        }
+      ]
     },
     "ChatSubagentSnapshot": {
       "oneOf": [
         {
           "additionalProperties": false,
           "properties": {
+            "childRunId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "depth": {
               "format": "uint8",
               "maximum": 255,
               "minimum": 0,
               "type": "integer"
+            },
+            "externalSessionId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "generation": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
             },
             "model": {
               "type": [
@@ -2141,6 +2221,7 @@
                 "null"
               ]
             },
+            "progress": true,
             "status": {
               "type": "string"
             },
@@ -2509,6 +2590,61 @@
         "path"
       ],
       "type": "object"
+    },
+    "SubagentTimelineEntry": {
+      "additionalProperties": false,
+      "properties": {
+        "afterOrder": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "afterSegmentId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "agentId": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "parentToolCallId": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/SubagentTimelineStatus"
+        },
+        "textChars": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "agentId",
+        "name",
+        "status",
+        "parentToolCallId"
+      ],
+      "type": "object"
+    },
+    "SubagentTimelineStatus": {
+      "enum": [
+        "started",
+        "completed",
+        "failed",
+        "interrupted"
+      ],
+      "type": "string"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",

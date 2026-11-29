@@ -57,8 +57,7 @@ pub async fn detect_availability_single(def: &RuntimeAgentDef) -> DetectedAgent 
         auth_status,
         native_providers: native_provider_summaries(def),
         disabled: false,
-        supports_steering: def.supports_steering,
-        supports_follow_up: def.supports_follow_up,
+        capabilities: def.capabilities(),
     }
 }
 
@@ -194,7 +193,13 @@ pub async fn detect_agent_models(def: &RuntimeAgentDef, cwd: &Path) -> AgentMode
         }
         Err(err) => {
             eprintln!("[external-agent] {} model probe failed: {err}", def.id);
-            let models = fallback_models_from_pairs(def.fallback_models);
+            let models = if matches!(def.model_probe, Some(ModelProbeStrategy::CodexAppServer)) {
+                let (configured, _) = read_codex_current_config();
+                merge_codex_model_catalog(codex_static_fallback_probe(), configured.as_deref())
+                    .models
+            } else {
+                fallback_models_from_pairs(def.fallback_models)
+            };
             // codex fallback：给每个真实模型挂上静态 effort，前端换模型时仍有档位可选。
             let reasoning_by_model = if matches!(def.current_config, CurrentConfigStrategy::Codex) {
                 models
@@ -771,13 +776,9 @@ fn unquote_toml_scalar(value: &str) -> Option<String> {
 
 /// 读 pi settings.json 的当前模型与默认思考档。缺文件/键 → None。
 fn read_pi_current_config() -> (Option<String>, Option<String>) {
-    let Some(base) = directories::BaseDirs::new() else {
+    let Some(agent_dir) = super::provider_profile::pi_agent_dir() else {
         return (None, None);
     };
-    let agent_dir = std::env::var_os("PI_CODING_AGENT_DIR")
-        .filter(|value| !value.is_empty())
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| base.home_dir().join(".pi").join("agent"));
     let path = agent_dir.join("settings.json");
     match std::fs::read_to_string(&path) {
         Ok(text) => parse_pi_config(&text),
@@ -1016,8 +1017,7 @@ pub async fn detect_single_agent(def: &RuntimeAgentDef, cwd: &Path) -> DetectedA
         auth_status,
         native_providers: native_provider_summaries(def),
         disabled: false,
-        supports_steering: def.supports_steering,
-        supports_follow_up: def.supports_follow_up,
+        capabilities: def.capabilities(),
     }
 }
 
@@ -1121,12 +1121,12 @@ async fn probe_models(
     // Older versions without `models` fall through to ACP, then the static definition fallback.
     if matches!(def.model_probe, Some(ModelProbeStrategy::OpenCodeThenAcp)) {
         let timeout_secs = def.list_models_timeout_secs.unwrap_or(15);
-        if let Some(models) = probe_opencode_models(def, bin, cwd, timeout_secs).await {
-            return Ok(probe_ok(models, None, None, Vec::new(), HashMap::new()));
+        if let Some(probe) = probe_opencode_models(def, bin, cwd, timeout_secs).await {
+            return Ok(probe);
         }
     }
 
-    // Codex：live model/list 为准；list/debug 都失败时仍 Ok(静态兜底)——下拉永不空。
+    // Report failed discovery so a temporary outage cannot replace the last successful catalog.
     if matches!(def.model_probe, Some(ModelProbeStrategy::CodexAppServer)) {
         let timeout_secs = def.list_models_timeout_secs.unwrap_or(20);
         let (config_model, _) = read_codex_current_config();
@@ -1135,7 +1135,9 @@ async fn probe_models(
         } else {
             probe_codex_debug_models(def, bin, cwd, timeout_secs).await
         };
-        let base = runtime.unwrap_or_else(codex_static_fallback_probe);
+        let base = runtime.ok_or_else(|| {
+            "Codex 模型探测失败（model/list 与 debug models 均未返回模型）".to_string()
+        })?;
         let merged = merge_codex_model_catalog(base, config_model.as_deref());
         return Ok(probe_ok(
             merged.models,
@@ -1377,7 +1379,30 @@ async fn probe_opencode_models(
     bin: &Path,
     cwd: &Path,
     timeout_secs: u64,
-) -> Option<Vec<RuntimeModelOption>> {
+) -> Option<ProbeModelsOutput> {
+    // OpenCode 2 exposes the merged catalog, including per-model variants, through its CLI API.
+    let directory = format!(
+        "location[directory]={}",
+        super::wsl::path_for_cli(bin, cwd).display()
+    );
+    let catalog = tokio::time::timeout(
+        Duration::from_secs(timeout_secs),
+        crate::external_agents::spawn::agent_probe_command(def, bin)
+            .args(["api", "model.list", "--param", &directory])
+            .current_dir(cwd)
+            .no_console_window()
+            .group_output(),
+    )
+    .await;
+    if let Ok(Ok(output)) = catalog {
+        if output.status.success() {
+            if let Some(probe) = parse_opencode_catalog(&String::from_utf8_lossy(&output.stdout)) {
+                return Some(probe);
+            }
+        }
+    }
+
+    // Older CLIs retain their model list; never invent effort levels from model names.
     let output = tokio::time::timeout(
         Duration::from_secs(timeout_secs),
         crate::external_agents::spawn::agent_probe_command(def, bin)
@@ -1393,6 +1418,64 @@ async fn probe_opencode_models(
         return None;
     }
     parse_opencode_models(String::from_utf8_lossy(&output.stdout).as_ref())
+        .map(|models| probe_ok(models, None, None, Vec::new(), HashMap::new()))
+}
+
+fn parse_opencode_catalog(stdout: &str) -> Option<ProbeModelsOutput> {
+    #[derive(Deserialize)]
+    struct Variant {
+        id: String,
+    }
+    #[derive(Deserialize)]
+    struct Model {
+        id: String,
+        #[serde(rename = "providerID")]
+        provider_id: String,
+        variants: Vec<Variant>,
+    }
+    #[derive(Deserialize)]
+    struct Catalog {
+        data: Vec<Model>,
+    }
+    let catalog: Catalog = serde_json::from_str(stdout).ok()?;
+    let mut models = vec![default_model_option()];
+    let mut reasoning_by_model = HashMap::new();
+    for model in catalog.data {
+        if model.id.trim().is_empty() || model.provider_id.trim().is_empty() {
+            continue;
+        }
+        let id = format!("{}/{}", model.provider_id, model.id);
+        if reasoning_by_model.contains_key(&id) {
+            continue;
+        }
+        let mut seen = HashSet::new();
+        let mut options: Vec<_> = model
+            .variants
+            .into_iter()
+            .filter(|variant| {
+                !variant.id.trim().is_empty()
+                    && variant.id != "default"
+                    && seen.insert(variant.id.clone())
+            })
+            .map(|variant| RuntimeModelOption {
+                label: variant.id.clone(),
+                id: variant.id,
+                capabilities: None,
+                context_window_tokens: None,
+            })
+            .collect();
+        if !options.is_empty() {
+            options.insert(0, default_model_option());
+        }
+        reasoning_by_model.insert(id.clone(), options);
+        models.push(RuntimeModelOption {
+            label: id.clone(),
+            id,
+            capabilities: None,
+            context_window_tokens: None,
+        });
+    }
+    (models.len() > 1).then(|| probe_ok(models, None, None, Vec::new(), reasoning_by_model))
 }
 
 fn parse_opencode_models(stdout: &str) -> Option<Vec<RuntimeModelOption>> {
@@ -1456,6 +1539,16 @@ fn parse_models_list(stdout: &str) -> Option<Vec<RuntimeModelOption>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn codex_failed_discovery_is_not_a_successful_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_binary = dir.path().join("missing-codex.exe");
+        let def = crate::external_agents::registry::get_agent_def("codex").unwrap();
+        assert!(probe_models(def, Some(&missing_binary), dir.path())
+            .await
+            .is_err());
+    }
 
     #[test]
     fn sandbox_picker_options_are_materialized_from_registered_capabilities() {
@@ -1542,6 +1635,43 @@ mod tests {
         assert!(efforts.iter().any(|e| e.id == "low"));
         assert!(efforts.iter().any(|e| e.id == "high"));
         assert!(probe.reasoning_options.iter().any(|e| e.id == "medium"));
+    }
+
+    #[test]
+    fn opencode_catalog_preserves_model_specific_variants() {
+        let probe = parse_opencode_catalog(r#"{"data":[
+            {"providerID":"custom","id":"deep/model","variants":[{"id":"low"},{"id":"high"},{"id":"custom-budget"},{"id":"high"},{"id":""}]},
+            {"providerID":"other","id":"deep/model","variants":[{"id":"max"}]},
+            {"providerID":"custom","id":"plain","variants":[]},
+            {"providerID":"custom","id":"deep/model","variants":[]}
+        ]}"#).unwrap();
+        assert_eq!(probe.models.len(), 4);
+        let ids = |model: &str| {
+            probe.reasoning_by_model[model]
+                .iter()
+                .map(|o| o.id.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids("custom/deep/model"),
+            ["default", "low", "high", "custom-budget"]
+        );
+        assert_eq!(ids("other/deep/model"), ["default", "max"]);
+        assert!(ids("custom/plain").is_empty());
+        assert!(probe.reasoning_options.is_empty());
+    }
+
+    #[test]
+    fn opencode_catalog_rejects_missing_or_invalid_variant_metadata() {
+        for text in [
+            "",
+            "help text",
+            r#"{"data":[]}"#,
+            r#"{"data":[{"providerID":"p","id":"m"}]}"#,
+            r#"{"data":[{"providerID":"","id":"m","variants":[]}]}"#,
+        ] {
+            assert!(parse_opencode_catalog(text).is_none());
+        }
     }
 
     #[test]

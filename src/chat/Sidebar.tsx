@@ -1,20 +1,10 @@
+import { FolderIcon as Folder } from '../components/FileIcon'
 import { SidebarNavItem as NavRow } from '../components/SidebarNavItem'
 import { notifyError } from '../components/appNoticeStore'
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { save } from '@tauri-apps/plugin-dialog'
-import {
-  ChevronRight,
-  CircleArrowUp,
-  Folder,
-  FolderPlus,
-  Layers,
-  MoreHorizontal,
-  Plus,
-  Search,
-  Settings,
-  SquarePen,
-} from 'lucide-react'
+import { ChevronRight, ChevronsDownUp, ChevronsUpDown, CircleArrowUp, FolderPlus, Layers, MoreHorizontal, Plus, Search, Settings, SquarePen } from 'lucide-react'
 import type { ChatAssistant, ChatProject, ChatSet, ConversationListItem, ConversationSearchHit } from './types'
 import { HighlightText } from './searchHighlight'
 import { AgentIcon, ComposeIcon, ExtensionsIcon, KnowledgeIcon, MediaIcon, NotesIcon, PluginIcon, TasksIcon, SearchNavIcon } from '../settings/public/icons'
@@ -38,7 +28,7 @@ import { useInsertionReorder } from '../utils/insertionReorder'
 import { applyConversationPins, withPinAt, type ConversationPin } from './conversationPins'
 import { ChatTitlebarActions } from './ChatTitlebarActions'
 import { chatTitlebarMacInsetClass, isMac, usesNativeTitlebar } from './platform'
-import { clampSidebarWidth, SIDEBAR_DEFAULT_WIDTH, getRememberedSidebarView, rememberSidebarView } from './persistence'
+import { clampSidebarWidth, SIDEBAR_DEFAULT_WIDTH, getRememberedRecentHidesProjects, getRememberedRecentHidesSets, getRememberedSidebarView, getRememberedSidebarTab, rememberRecentHidesProjects, rememberRecentHidesSets, rememberSidebarView, rememberSidebarTab } from './persistence'
 import { useChatPerfRenderProbe } from './chatPerformanceProbe'
 import type { ConversationMenuAnchor } from './ConversationContextMenu'
 import type { ChatUserProfile } from './types'
@@ -137,6 +127,8 @@ function conversationMatchesSearch(conversation: ConversationListItem, query: st
   if (!query) return true
   return (
     displayConversationTitle(conversation.title, conversation.preview).toLowerCase().includes(query) ||
+    // 列表只显示标题第一行，搜索仍覆盖完整标题（占位「新对话」除外）。
+    (!isPlaceholderTitle(conversation.title) && (conversation.title ?? '').toLowerCase().includes(query)) ||
     conversation.preview.toLowerCase().includes(query)
   )
 }
@@ -317,7 +309,7 @@ function SidebarUserFooter({
         >
           <UserAvatar profile={profile} size={22} />
           <span
-            className="min-w-0 flex-1 truncate text-[12.5px] text-neutral-700"
+            className="min-w-0 flex-1 truncate text-[12px] text-neutral-700"
             title={profile.displayName || undefined}
           >
             {profile.displayName || 'Kivio'}
@@ -421,14 +413,14 @@ function ExtensionsNav({
         }`}
         aria-expanded={expanded}
       >
-        <span className="flex h-5 w-5 shrink-0 items-center justify-center text-neutral-600 transition duration-300 ease-out group-hover:text-neutral-800 dark:text-neutral-400">
+        <span className="flex h-5 w-5 shrink-0 items-center justify-center text-neutral-600 transition-colors group-hover:text-neutral-800">
           <ExtensionsIcon size={18} strokeWidth={1.75} />
         </span>
         <span className="min-w-0 flex-1 truncate">{t.chatNavExtensions}</span>
         <ChevronRight
           size={14}
           strokeWidth={2}
-          className={`shrink-0 text-neutral-400 transition-transform duration-[var(--kv-dur-fast)] ease-[var(--kv-ease-standard)] dark:text-neutral-500 ${
+          className={`shrink-0 text-neutral-400 transition-transform ease-kv-standard dark:text-neutral-500 ${
             expanded ? 'rotate-90' : ''
           }`}
         />
@@ -621,7 +613,7 @@ function SearchDialog({
                       )}
                     </div>
                     {showSnippet && (
-                      <p className="mt-0.5 line-clamp-2 text-[12px] leading-snug text-neutral-500 dark:text-neutral-400">
+                      <p className="mt-0.5 line-clamp-2 text-[12px] leading-snug text-neutral-500">
                         <HighlightText text={snippet} query={normalizedQuery} />
                       </p>
                     )}
@@ -770,7 +762,7 @@ export const Sidebar = memo(function Sidebar({
   // 后端全量索引搜索结果（覆盖所有对话，不止已加载的前 80）；空查询/非 Tauri 时为空，回退客户端过滤。
   const [fullSearchResults, setFullSearchResults] = useState<ConversationSearchHit[]>([])
   // 侧栏三块改为横排标签页：同一时刻只显示一块（对话/集/项目）。
-  const [activeTab, setActiveTab] = useState<'conversations' | 'sets' | 'projects'>('conversations')
+  const [activeTab, setActiveTab] = useState(getRememberedSidebarTab)
   const [sidebarView, setSidebarView] = useState(getRememberedSidebarView)
   const flatView = sidebarView === 'flat'
   const [flatScope, setFlatScope] = useState('all')
@@ -778,6 +770,18 @@ export const Sidebar = memo(function Sidebar({
     const next = flatView ? 'classic' : 'flat'
     setSidebarView(next)
     rememberSidebarView(next)
+  }
+  const [recentHidesProjects, setRecentHidesProjects] = useState(getRememberedRecentHidesProjects)
+  const toggleRecentHidesProjects = () => {
+    const next = !recentHidesProjects
+    setRecentHidesProjects(next)
+    rememberRecentHidesProjects(next)
+  }
+  const [recentHidesSets, setRecentHidesSets] = useState(getRememberedRecentHidesSets)
+  const toggleRecentHidesSets = () => {
+    const next = !recentHidesSets
+    setRecentHidesSets(next)
+    rememberRecentHidesSets(next)
   }
 
   const [collapsedProjectIds, setCollapsedProjectIds] = useState<Set<string>>(
@@ -900,6 +904,9 @@ export const Sidebar = memo(function Sidebar({
           for (const result of results) if (result.status === 'rejected') throw result.reason
         } catch (err) {
           console.error('Failed to load chat sidebar data:', err)
+          if (isCurrent() && !request.queued) {
+            notifyError(`${t.chatSidebarLoadFailed}\n${err instanceof Error ? err.message : String(err)}`)
+          }
         } finally {
           if (isCurrent()) setLoading(false)
         }
@@ -909,7 +916,7 @@ export const Sidebar = memo(function Sidebar({
       if (sidebarRequestRef.current === request) sidebarRequestRef.current = null
     })
     return request.promise
-  }, [])
+  }, [t.chatSidebarLoadFailed])
 
   useEffect(() => {
     // Initial state already shows the skeleton. Subsequent invalidations keep
@@ -1433,7 +1440,12 @@ export const Sidebar = memo(function Sidebar({
     if (effectiveFlatScope === 'ungrouped') return !projectId && !setId && !conversation.folder
     return effectiveFlatScope === (setId ? `set:${setId}` : `project:${projectId}`)
   })
-  const listedConversations = flatView ? flatConversations : recentConversations
+  const listedConversations = flatView
+    ? flatConversations
+    // 只影响经典视图「最近」的显示；分组列表、搜索与清空不受影响。
+    : recentConversations.filter(conversation =>
+      (!recentHidesProjects || !projects.some(project => conversationBelongsToProject(conversation, project)))
+      && (!recentHidesSets || !(conversation.set_id ?? conversation.setId)))
   const openFlatScope = (scope: string) => {
     setFlatScope(scope)
     const project = projects.find(item => scope === `project:${item.id}`)
@@ -1624,7 +1636,7 @@ export const Sidebar = memo(function Sidebar({
                   options={flatScopeOptions}
                   triggerLabel={flatScopeLabel}
                   triggerIcon={flatProject
-                    ? <ProjectIcon workdir={flatProject.root_path ?? flatProject.rootPath} color={flatProject.color} />
+                    ? <ProjectIcon workdir={flatProject.root_path ?? flatProject.rootPath} color={flatProject.color} name={flatProject.name} />
                     : flatSet
                       ? <Layers size={16} style={flatSet.color ? { color: flatSet.color } : undefined} />
                       : undefined}
@@ -1640,7 +1652,10 @@ export const Sidebar = memo(function Sidebar({
                     <button
                       key={tab}
                       type="button"
-                      onClick={() => setActiveTab(tab)}
+                      onClick={() => {
+                        setActiveTab(tab)
+                        rememberSidebarTab(tab)
+                      }}
                       className={`shrink-0 rounded-md px-1 py-0.5 transition-colors ${
                         activeTab === tab
                           ? 'text-neutral-900'
@@ -1703,7 +1718,9 @@ export const Sidebar = memo(function Sidebar({
                       }}
                       label={allVisibleSetsCollapsed ? t.chatExpandAllSets : t.chatCollapseAllSets}
                     >
-                      <MoreHorizontal size={15} />
+                      {allVisibleSetsCollapsed
+                        ? <ChevronsUpDown size={15} strokeWidth={1.75} />
+                        : <ChevronsDownUp size={15} strokeWidth={1.75} />}
                     </IconButton>
                     <IconButton
                       size="sm"
@@ -1731,7 +1748,9 @@ export const Sidebar = memo(function Sidebar({
                       }}
                       label={allVisibleProjectsCollapsed ? t.chatExpandAllProjects : t.chatCollapseAllProjects}
                     >
-                      <MoreHorizontal size={15} />
+                      {allVisibleProjectsCollapsed
+                        ? <ChevronsUpDown size={15} strokeWidth={1.75} />
+                        : <ChevronsDownUp size={15} strokeWidth={1.75} />}
                     </IconButton>
                     <IconButton
                       size="sm"
@@ -1813,17 +1832,11 @@ export const Sidebar = memo(function Sidebar({
                             title={(collapsedProject ? t.chatExpandNamed : t.chatCollapseNamed).replace('{name}', project.name)}
                             aria-expanded={!collapsedProject}
                           >
-                            <ChevronRight
-                              size={13}
-                              strokeWidth={2}
-                              className={`shrink-0 text-neutral-400 transition-transform dark:text-neutral-500 ${
-                                collapsedProject ? '' : 'rotate-90'
-                              }`}
-                            />
+                            {/* 文件夹开合即展开状态，不另画箭头 */}
                             <Folder
+                              open={!collapsedProject}
                               size={15}
-                              strokeWidth={1.75}
-                              className="shrink-0 text-neutral-500 dark:text-neutral-400"
+                              className="shrink-0 text-neutral-500"
                             />
                             <span className="min-w-0 truncate">{project.name}</span>
                           </button>
@@ -1873,7 +1886,6 @@ export const Sidebar = memo(function Sidebar({
                           sets={sets}
                           lang={lang}
                           compact
-                          indent
                           showAssistantName={false}
                           onSelectConversation={(id, conversation) => {
                             onSelectConversation(id, conversation, { project, set: null })
@@ -1922,7 +1934,7 @@ export const Sidebar = memo(function Sidebar({
                       className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1 text-left text-[13px] text-neutral-400 transition-colors hover:bg-neutral-900/[0.035] hover:text-neutral-600 dark:text-neutral-500"
                     >
                       <Plus size={14} strokeWidth={2} className="shrink-0" />
-                      {t.chatNewSetHint}
+                      {t.chatNewSet}
                     </button>
                   ) : (
                     sets.map((set) => {
@@ -1976,7 +1988,7 @@ export const Sidebar = memo(function Sidebar({
                               <Layers
                                 size={15}
                                 strokeWidth={1.75}
-                                className={`shrink-0 ${set.color ? '' : 'text-neutral-500 dark:text-neutral-400'}`}
+                                className={`shrink-0 ${set.color ? '' : 'text-neutral-500'}`}
                                 style={set.color ? { color: set.color } : undefined}
                               />
                               <span className="min-w-0 truncate">{set.name}</span>
@@ -2025,7 +2037,6 @@ export const Sidebar = memo(function Sidebar({
                               sets={sets}
                               lang={lang}
                               compact
-                              indent
                               showAssistantName={false}
                               onSelectConversation={(id, conversation) => {
                                 onSelectConversation(id, conversation, { project: null, set })
@@ -2071,10 +2082,12 @@ export const Sidebar = memo(function Sidebar({
                 <ChatSectionMenu
                   anchor={sectionMenuAnchor}
                   hasConversations={clearableConversationCount > 0}
-                  onNewConversation={newListedConversation}
-                  onOpenSearch={() => onSearchOpenChange(true)}
                   flatView={flatView}
                   onToggleView={toggleSidebarView}
+                  recentHidesProjects={recentHidesProjects}
+                  onToggleRecentHidesProjects={toggleRecentHidesProjects}
+                  recentHidesSets={recentHidesSets}
+                  onToggleRecentHidesSets={toggleRecentHidesSets}
                   onClearAll={() => void handleClearAllConversations()}
                   onClose={() => setSectionMenuAnchor(null)}
                   triggerRef={sectionMenuButtonRef}
@@ -2096,6 +2109,7 @@ export const Sidebar = memo(function Sidebar({
                       compact
                       showAssistantName={false}
                       showFolderLabel
+                      groupPinned
                       onSelectConversation={(id, conversation) => {
                         const setId = conversation?.set_id ?? conversation?.setId
                         onSelectConversation(id, conversation, flatView && conversation ? {

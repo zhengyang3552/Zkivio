@@ -4,8 +4,9 @@ import type {
   ChatToolProgressPayload,
   ChatUserPromptPayload,
 } from '../api/tauri'
-import { mergeToolRecord, type ConversationStreamSnapshot } from './conversationRuns'
-import { compareTimelineSegments, isExternalSubagentToolCall, segmentStepNumber, segmentToolCallId } from './segments'
+import { mergeSubagentEntry, mergeToolRecord, type ConversationStreamSnapshot } from './conversationRuns'
+import { record } from '../api/subagents'
+import { canonicalToolName, compareTimelineSegments, isSubagentTimelineSegment, segmentStepNumber, segmentToolCallId } from './segments'
 import { normalizeToolCallStatus } from './toolStatus'
 import type { ChatMessage, ChatMessageSegment, ToolCallRecord } from './types'
 
@@ -159,8 +160,8 @@ export function upsertStreamSegment(
 }
 
 export function nextSegmentOrder(segments: ChatMessageSegment[]): number {
-  if (segments.length === 0) return 1
-  return Math.max(...segments.map((segment) => segment.order ?? 0)) + 1
+  return segments.reduce((order, segment) => isSubagentTimelineSegment(segment)
+    ? order : Math.max(order, segment.order), 0) + 1
 }
 
 export function upsertToolStreamSegment(
@@ -317,10 +318,15 @@ function toolStructured(tool: ToolCallRecord): Record<string, unknown> {
 }
 
 function matchesSubagentTool(tool: ToolCallRecord, payload: ChatSubagentPayload): boolean {
-  if (payload.parentToolCallId && tool.id === payload.parentToolCallId) return true
   const structured = toolStructured(tool)
+  if (payload.externalSessionId !== undefined && structured.externalSessionId !== payload.externalSessionId) return false
+  if (payload.parentToolCallId && tool.id === payload.parentToolCallId) return true
   if (structured.backgroundTaskId === payload.taskId) return true
   if (structured.childSessionId === payload.taskId) return true
+  if (tool.source === 'native' && canonicalToolName(tool) === 'task' && Array.isArray(structured.agents)
+    && structured.agents.some(agent => agent && typeof agent === 'object' && agent.agentId === payload.taskId)) return true
+  if (structured.subagentProgressByTask && typeof structured.subagentProgressByTask === 'object'
+    && Object.prototype.hasOwnProperty.call(structured.subagentProgressByTask, payload.taskId)) return true
   const progress = structured.subagentProgress
   return Boolean(
     progress
@@ -330,19 +336,38 @@ function matchesSubagentTool(tool: ToolCallRecord, payload: ChatSubagentPayload)
 }
 
 export function findSubagentToolIndex(tools: ToolCallRecord[], payload: ChatSubagentPayload): number {
-  const exact = tools.findIndex((item) => matchesSubagentTool(item, payload))
-  if (exact >= 0) return exact
-  const running = tools
-    .map((item, index) => ({ item, index }))
-    .filter(({ item }) => item.status === 'running' && isExternalSubagentToolCall(item))
-  return running.length === 1 ? running[0].index : -1
+  return tools.findIndex((item) => matchesSubagentTool(item, payload))
 }
 
 export function mergeSubagentProgress(
   tool: ToolCallRecord,
   payload: ChatSubagentPayload,
 ): ToolCallRecord {
+  if (tool.source === 'external_cli'
+    && (payload.status === 'running' || payload.status === 'pending')
+    && !['running', 'pending'].includes(normalizeToolCallStatus(tool.status))) return tool
   const existing = toolStructured(tool)
+  if (tool.source === 'native' && canonicalToolName(tool) === 'task') {
+    const byTask = record(existing.subagentProgressByTask)
+    const previous = Object.prototype.hasOwnProperty.call(byTask, payload.taskId) ? byTask[payload.taskId] : undefined
+    const progress = mergeSubagentEntry(previous, {
+      ...record(payload.progress),
+      taskId: payload.taskId, name: payload.name, model: payload.model ?? '', depth: payload.depth, status: payload.status,
+      ...(payload.generation != null ? { generation: payload.generation } : {}),
+      ...(payload.childRunId ? { runId: payload.childRunId } : {}),
+      ...(payload.preview ? { preview: payload.preview } : {}),
+      ...(payload.steps?.length ? { steps: payload.steps } : {}),
+    })
+    if (progress === previous) return tool
+    const nextStructured = {
+      ...existing,
+      subagentProgressByTask: {
+        ...byTask,
+        [payload.taskId]: progress,
+      },
+    }
+    return { ...tool, structuredContent: nextStructured, structured_content: nextStructured }
+  }
   const previous = existing.subagentProgress && typeof existing.subagentProgress === 'object'
     ? existing.subagentProgress as { preview?: string; steps?: string[] }
     : {}
@@ -364,13 +389,13 @@ export function mergeSubagentProgress(
       steps,
     },
   }
-  const terminal = payload.status !== 'running'
+  const terminal = payload.status !== 'running' && payload.status !== 'pending'
   return {
     ...tool,
     status: terminal
       ? payload.status === 'failed'
         ? 'error'
-        : payload.status === 'cancelled'
+        : payload.status === 'cancelled' || payload.status === 'aborted' || payload.status === 'stopped'
           ? 'cancelled'
           : 'success'
       : tool.status,

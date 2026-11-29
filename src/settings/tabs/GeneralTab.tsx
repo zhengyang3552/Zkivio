@@ -5,7 +5,6 @@ import { Button } from '../../components/Button'
 import { UI_FONT_PX_MIN, UI_FONT_PX_MAX } from '../uiFont'
 import type { I18n, Lang } from '../../components/i18n'
 import type { Settings as SettingsData, PermissionStatus } from '../../api/tauri'
-import { isMobilePlatform } from '../../utils/windowPlatform'
 
 /**
  * 可搜索字体选择器：聚焦展开、输入过滤，每项以自身字体预览。界面字体/代码字体共用。
@@ -29,7 +28,7 @@ function FontPicker({ value, systemFonts, placeholder, defaultLabel, emptyText, 
     setQuery('')
   }
   return (
-    <div className="relative w-56 max-w-full">
+    <div className="relative kv-ctl">
       <Input
         value={open ? query : (value || defaultLabel)}
         onChange={(v) => { setQuery(v); if (!open) setOpen(true) }}
@@ -58,7 +57,7 @@ function FontPicker({ value, systemFonts, placeholder, defaultLabel, emptyText, 
             </button>
           ))}
           {filtered.length === 0 && (
-            <div className="px-3 py-2 text-[12px] text-neutral-400">{emptyText}</div>
+            <div className="px-3 py-2 text-[12px] text-[var(--text-faint)]">{emptyText}</div>
           )}
         </div>
       )}
@@ -66,16 +65,7 @@ function FontPicker({ value, systemFonts, placeholder, defaultLabel, emptyText, 
   )
 }
 
-function AppearanceSubsection({ title, children }: { title: string; children: React.ReactNode }) {
-  return (
-    <div className="settings-appearance-subsection">
-      <div className="settings-appearance-subsection-title">{title}</div>
-      <div className="settings-appearance-subsection-body">{children}</div>
-    </div>
-  )
-}
-
-/** 通用外观：语言、界面字号、界面字体、代码字体。主题与材质由独立主题页管理。 */
+/** 界面：语言、界面字号、界面字体、代码字体。主题与材质由独立主题页管理。 */
 export function AppearanceGroup({
   settings,
   t,
@@ -96,11 +86,10 @@ export function AppearanceGroup({
   onCommitUiFontPx: (value: string, commit: boolean) => void
 }) {
   return (
-    <SettingsGroup title={lang === 'zh' ? '外观' : 'Appearance'} className="settings-appearance-group">
-      <AppearanceSubsection title={lang === 'zh' ? '界面' : 'Interface'}>
+    <SettingsGroup title={lang === 'zh' ? '界面' : 'Interface'}>
         <SettingRow label={t.language}>
           <Select
-            className="w-36"
+            className="kv-ctl"
             value={settings.settingsLanguage || 'zh'}
             onChange={(v) => onUpdateSettings({ settingsLanguage: v as 'zh' | 'en' })}
             options={[
@@ -109,10 +98,6 @@ export function AppearanceGroup({
             ]}
           />
         </SettingRow>
-      </AppearanceSubsection>
-
-
-      <AppearanceSubsection title={lang === 'zh' ? '字体' : 'Typography'}>
         <SettingRow
           label={lang === 'zh' ? '界面字号' : 'UI size'}
         >
@@ -124,9 +109,9 @@ export function AppearanceGroup({
               onBlur={() => onCommitUiFontPx(uiFontPxInput, true)}
               min={UI_FONT_PX_MIN}
               max={UI_FONT_PX_MAX}
-              className="!w-16 text-center"
+              className="kv-ctl-num"
             />
-            <span className="text-[13px] text-[var(--text-faint)]">px</span>
+            <span className="text-[12px] text-[var(--text-faint)]">px</span>
           </div>
         </SettingRow>
         <SettingRow
@@ -153,12 +138,11 @@ export function AppearanceGroup({
             onChange={(v) => onUpdateSettings({ uiFontMono: v })}
           />
         </SettingRow>
-      </AppearanceSubsection>
     </SettingsGroup>
   )
 }
 
-/** 行为：开机自启 / 启动后最小化到托盘 / 关闭时保持聊天窗口 / 回复完成通知 / 失败重试。 */
+/** 启动与窗口（开机自启 / 最小化到托盘 / 关闭时保持窗口）和对话（完成通知 / 失败重试）两组。 */
 export function BehaviorGroup({
   settings,
   t,
@@ -177,32 +161,32 @@ export function BehaviorGroup({
   onRetryAttemptsBlur: () => void
 }) {
   return (
-    <SettingsGroup title={lang === 'zh' ? '行为' : 'Behavior'}>
-      {/* 开机启动 / 托盘 / 关窗保活都是桌面进程行为：移动端没有托盘、没有多窗口，
-          App 的生命周期由系统管理，这三项勾了也不会发生任何事。 */}
-      {!isMobilePlatform && (
-        <>
-          <SettingRow label={t.launchAtStartup}>
-            <Toggle
-              checked={settings.launchAtStartup}
-              onChange={(v) => onUpdateSettings({ launchAtStartup: v })}
-            />
-          </SettingRow>
-          <SettingRow label={t.launchMinimizedToTray} description={t.launchMinimizedToTrayDesc}>
-            <Toggle
-              checked={settings.launchMinimizedToTray}
-              onChange={(v) => onUpdateSettings({ launchMinimizedToTray: v })}
-            />
-          </SettingRow>
-          <SettingRow label={t.keepChatWindowAlive} description={t.keepChatWindowAliveDesc}>
-            <Toggle
-              checked={settings.keepChatWindowAlive ?? false}
-              onChange={(v) => onUpdateSettings({ keepChatWindowAlive: v })}
-              ariaLabel={t.keepChatWindowAlive}
-            />
-          </SettingRow>
-        </>
-      )}
+    <>
+    <SettingsGroup title={lang === 'zh' ? '启动与窗口' : 'Startup & window'}>
+      <SettingRow label={t.launchAtStartup}>
+        <Toggle
+          checked={settings.launchAtStartup}
+          onChange={(v) => onUpdateSettings({ launchAtStartup: v })}
+          ariaLabel={t.launchAtStartup}
+        />
+      </SettingRow>
+      <SettingRow label={t.launchMinimizedToTray} description={t.launchMinimizedToTrayDesc}>
+        <Toggle
+          checked={settings.launchMinimizedToTray}
+          onChange={(v) => onUpdateSettings({ launchMinimizedToTray: v })}
+          ariaLabel={t.launchMinimizedToTray}
+        />
+      </SettingRow>
+      <SettingRow label={t.keepChatWindowAlive} description={t.keepChatWindowAliveDesc}>
+        <Toggle
+          checked={settings.keepChatWindowAlive ?? false}
+          onChange={(v) => onUpdateSettings({ keepChatWindowAlive: v })}
+          ariaLabel={t.keepChatWindowAlive}
+        />
+      </SettingRow>
+    </SettingsGroup>
+
+    <SettingsGroup title={lang === 'zh' ? '对话' : 'Conversations'}>
       <SettingRow label={t.chatCompletionNotifications} description={t.chatCompletionNotificationsDesc}>
         <Toggle
           checked={settings.chatCompletionNotifications}
@@ -227,11 +211,12 @@ export function BehaviorGroup({
             placeholder="10"
             min={0}
             max={10}
-            className="!w-20 text-center"
+            className="kv-ctl-num"
           />
         </SettingRow>
       )}
     </SettingsGroup>
+    </>
   )
 }
 
@@ -242,49 +227,32 @@ export function PermissionsGroup({
   permissionsLoading,
   onOpenPermissionSettings,
   onRefreshPermissions,
-  onRequestScreenCapture,
-  requestingScreenCapture,
 }: {
   t: I18n
   permissionStatus: PermissionStatus
   permissionsLoading: boolean
   onOpenPermissionSettings: (target: 'accessibility' | 'screen-recording') => void
   onRefreshPermissions: () => void
-  /** Linux Wayland：点击「授权屏幕捕获」 */
-  onRequestScreenCapture?: () => void
-  requestingScreenCapture?: boolean
 }) {
-  const isLinux = permissionStatus.platform === 'linux'
   return (
     <SettingsGroup title={t.permissions}>
-      {!isLinux && (
-        <PermissionItem
-          label={t.accessibilityPermission}
-          granted={permissionStatus.accessibility}
-          grantedText={t.permissionGranted}
-          missingText={t.permissionMissing}
-          actionLabel={t.openSystemSettings}
-          onOpen={() => onOpenPermissionSettings('accessibility')}
-        />
-      )}
       <PermissionItem
-        label={isLinux ? t.screenCapturePermission : t.screenRecordingPermission}
+        label={t.accessibilityPermission}
+        granted={permissionStatus.accessibility}
+        grantedText={t.permissionGranted}
+        missingText={t.permissionMissing}
+        actionLabel={t.openSystemSettings}
+        onOpen={() => onOpenPermissionSettings('accessibility')}
+      />
+      <PermissionItem
+        label={t.screenRecordingPermission}
         granted={permissionStatus.screenRecording}
         grantedText={t.permissionGranted}
         missingText={t.permissionMissing}
-        actionLabel={isLinux
-          ? (requestingScreenCapture ? t.grantingScreenCapture : t.grantScreenCapture)
-          : t.openSystemSettings}
-        onOpen={isLinux
-          ? () => { if (!requestingScreenCapture) onRequestScreenCapture?.() }
-          : () => onOpenPermissionSettings('screen-recording')}
+        actionLabel={t.openSystemSettings}
+        onOpen={() => onOpenPermissionSettings('screen-recording')}
       />
-      {isLinux && (
-        <div className="px-4 pb-2 text-[11px] leading-relaxed text-gray-400 dark:text-gray-500">
-          {t.screenCaptureHint}
-        </div>
-      )}
-      <div className="flex justify-end py-2">
+      <div className="kv-row justify-end">
         <Button
           size="sm"
           onClick={onRefreshPermissions}

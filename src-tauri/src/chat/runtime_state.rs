@@ -6,8 +6,8 @@ use std::{
     },
 };
 
-use super::agent::context_measure::LiveContextMeasurement;
 use super::agent::SteeringMessage;
+use super::context_measure::LiveContextMeasurement;
 use super::types::ContextUsageSegment;
 
 /// Process-local ownership for Chat run coordination.
@@ -25,13 +25,15 @@ pub(crate) struct ChatRuntimeState {
     reply_idle: tokio::sync::Notify,
     /// Generation ownership still rejects late writes; this only wakes I/O waits.
     generation_retired: tokio::sync::Notify,
+    steering_arrived: tokio::sync::Notify,
     conversation_create_lock: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
 struct ChatRunIndexes {
-    active_generations: HashMap<String, HashSet<u64>>,
+    active_generations: HashMap<String, HashMap<u64, tokio_util::sync::CancellationToken>>,
     active_replies: HashMap<String, HashSet<String>>,
+    send_reservations: HashMap<String, (String, bool)>,
     pending_steering: HashMap<String, Vec<SteeringMessage>>,
     pending_follow_up: HashMap<String, Vec<SteeringMessage>>,
     pending_goal_user_queue: HashSet<String>,
@@ -40,6 +42,14 @@ struct ChatRunIndexes {
 }
 
 impl ChatRuntimeState {
+    pub(crate) fn has_running_chats(&self) -> bool {
+        let indexes = self.indexes();
+        indexes
+            .active_generations
+            .values()
+            .any(|runs| !runs.is_empty())
+            || indexes.active_replies.values().any(|runs| !runs.is_empty())
+    }
     pub(crate) async fn skill_registry(
         &self,
         app: &tauri::AppHandle,
@@ -84,22 +94,84 @@ impl ChatRuntimeState {
             .active_generations
             .entry(conversation_id.to_string())
             .or_default()
-            .insert(generation);
+            .insert(generation, tokio_util::sync::CancellationToken::new());
         generation
+    }
+
+    /// Admit a reply only while its send reservation has not been cancelled.
+    pub(crate) fn begin_reply_generation(&self, conversation_id: &str) -> Option<u64> {
+        let mut indexes = self.indexes();
+        if indexes
+            .send_reservations
+            .get(conversation_id)
+            .is_some_and(|(_, cancelled)| *cancelled)
+        {
+            return None;
+        }
+        let generation = self.next_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        indexes
+            .active_generations
+            .entry(conversation_id.to_string())
+            .or_default()
+            .insert(generation, tokio_util::sync::CancellationToken::new());
+        Some(generation)
     }
 
     pub(crate) fn cancel_conversation(&self, conversation_id: &str) {
         let mut indexes = self.indexes();
-        indexes.active_generations.remove(conversation_id);
+        if let Some((_, cancelled)) = indexes.send_reservations.get_mut(conversation_id) {
+            *cancelled = true;
+        }
+        cancel_generations(&mut indexes, conversation_id);
         indexes.pending_steering.remove(conversation_id);
         indexes.pending_follow_up.remove(conversation_id);
         self.generation_retired.notify_waiters();
+    }
+
+    pub(crate) fn while_generation_active<T>(
+        &self,
+        conversation_id: &str,
+        generation: u64,
+        operation: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let indexes = self.indexes();
+        if !indexes
+            .active_generations
+            .get(conversation_id)
+            .is_some_and(|active| active.contains_key(&generation))
+        {
+            return None;
+        }
+        Some(operation())
+    }
+
+    pub(crate) fn generation_cancellation(
+        &self,
+        conversation_id: &str,
+        generation: u64,
+    ) -> Option<tokio_util::sync::CancellationToken> {
+        self.indexes()
+            .active_generations
+            .get(conversation_id)?
+            .get(&generation)
+            .cloned()
     }
 
     pub(crate) fn end_generation(&self, conversation_id: &str, generation: u64) {
         let mut indexes = self.indexes();
         retire_generation(&mut indexes, conversation_id, generation);
         self.generation_retired.notify_waiters();
+    }
+
+    /// A run-bound stop keeps sibling arms and outer reply/send guards intact.
+    pub(crate) fn cancel_generation(&self, conversation_id: &str, generation: u64) -> bool {
+        let mut indexes = self.indexes();
+        if !is_generation_active(&indexes, conversation_id, generation) {
+            return false;
+        }
+        retire_generation(&mut indexes, conversation_id, generation);
+        self.generation_retired.notify_waiters();
+        true
     }
 
     /// Reply slot and generation are retired as one operation. Releasing the
@@ -123,10 +195,7 @@ impl ChatRuntimeState {
     }
 
     pub(crate) fn is_generation_active(&self, conversation_id: &str, generation: u64) -> bool {
-        self.indexes()
-            .active_generations
-            .get(conversation_id)
-            .is_some_and(|active| active.contains(&generation))
+        is_generation_active(&self.indexes(), conversation_id, generation)
     }
 
     pub(crate) fn has_active_generation(&self, conversation_id: &str) -> bool {
@@ -134,6 +203,15 @@ impl ChatRuntimeState {
             .active_generations
             .get(conversation_id)
             .is_some_and(|active| !active.is_empty())
+    }
+
+    /// 此刻仍在进行的各次生成。用来只等「现在这几轮」结束，不被之后新开的轮次拖住。
+    pub(crate) fn active_generation_ids(&self, conversation_id: &str) -> Vec<u64> {
+        self.indexes()
+            .active_generations
+            .get(conversation_id)
+            .map(|active| active.keys().copied().collect())
+            .unwrap_or_default()
     }
 
     /// Subscribe before checking ownership so retirement cannot fall between
@@ -164,11 +242,58 @@ impl ChatRuntimeState {
             .entry(conversation_id.to_string())
             .or_default()
             .push(message);
+        drop(indexes);
+        self.steering_arrived.notify_waiters();
         true
     }
 
-    pub(crate) fn take_steering(&self, conversation_id: &str) -> Vec<SteeringMessage> {
-        self.indexes()
+    pub(crate) async fn wait_for_steering(&self, conversation_id: &str) {
+        loop {
+            let notified = self.steering_arrived.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self
+                .indexes()
+                .pending_steering
+                .get(conversation_id)
+                .is_some_and(|messages| !messages.is_empty())
+            {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    pub(crate) fn push_steering_for_generation(
+        &self,
+        conversation_id: &str,
+        generation: u64,
+        message: SteeringMessage,
+    ) -> bool {
+        let mut indexes = self.indexes();
+        if !is_generation_active(&indexes, conversation_id, generation) {
+            return false;
+        }
+        indexes
+            .pending_steering
+            .entry(conversation_id.to_owned())
+            .or_default()
+            .push(message);
+        drop(indexes);
+        self.steering_arrived.notify_waiters();
+        true
+    }
+
+    pub(crate) fn take_steering_for_generation(
+        &self,
+        conversation_id: &str,
+        generation: u64,
+    ) -> Vec<SteeringMessage> {
+        let mut indexes = self.indexes();
+        if !is_generation_active(&indexes, conversation_id, generation) {
+            return Vec::new();
+        }
+        indexes
             .pending_steering
             .remove(conversation_id)
             .unwrap_or_default()
@@ -187,8 +312,34 @@ impl ChatRuntimeState {
         true
     }
 
-    pub(crate) fn take_follow_up(&self, conversation_id: &str) -> Vec<SteeringMessage> {
-        self.indexes()
+    pub(crate) fn push_follow_up_for_generation(
+        &self,
+        conversation_id: &str,
+        generation: u64,
+        message: SteeringMessage,
+    ) -> bool {
+        let mut indexes = self.indexes();
+        if !is_generation_active(&indexes, conversation_id, generation) {
+            return false;
+        }
+        indexes
+            .pending_follow_up
+            .entry(conversation_id.to_owned())
+            .or_default()
+            .push(message);
+        true
+    }
+
+    pub(crate) fn take_follow_up_for_generation(
+        &self,
+        conversation_id: &str,
+        generation: u64,
+    ) -> Vec<SteeringMessage> {
+        let mut indexes = self.indexes();
+        if !is_generation_active(&indexes, conversation_id, generation) {
+            return Vec::new();
+        }
+        indexes
             .pending_follow_up
             .remove(conversation_id)
             .unwrap_or_default()
@@ -227,8 +378,9 @@ impl ChatRuntimeState {
         self.resources.forget(conversation_id);
         {
             let mut indexes = self.indexes();
-            indexes.active_generations.remove(conversation_id);
+            cancel_generations(&mut indexes, conversation_id);
             indexes.active_replies.remove(conversation_id);
+            indexes.send_reservations.remove(conversation_id);
             indexes.pending_steering.remove(conversation_id);
             indexes.pending_follow_up.remove(conversation_id);
             indexes.pending_goal_user_queue.remove(conversation_id);
@@ -434,6 +586,9 @@ impl ChatRuntimeState {
             return false;
         }
         runs.insert(run_id.to_string());
+        indexes
+            .send_reservations
+            .insert(conversation_id.to_string(), (run_id.to_string(), false));
         true
     }
 
@@ -458,13 +613,16 @@ impl ChatRuntimeState {
     /// atomic send reservation as `try_reserve_send`. Waiters re-check after
     /// every idle signal, so a user send that wins the race simply queues this
     /// one behind it again.
-    pub(crate) async fn reserve_send_when_idle(&self, conversation_id: &str, run_id: &str) {
+    pub(crate) async fn reserve_send_when_idle<T>(
+        &self,
+        mut try_reserve: impl FnMut() -> Option<T>,
+    ) -> T {
         loop {
             let notified = self.reply_idle.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.try_reserve_send(conversation_id, run_id) {
-                return;
+            if let Some(reservation) = try_reserve() {
+                return reservation;
             }
             notified.await;
         }
@@ -486,9 +644,109 @@ fn has_active_generation(indexes: &ChatRunIndexes, conversation_id: &str) -> boo
         .is_some_and(|active| !active.is_empty())
 }
 
+fn is_generation_active(indexes: &ChatRunIndexes, conversation_id: &str, generation: u64) -> bool {
+    indexes
+        .active_generations
+        .get(conversation_id)
+        .is_some_and(|active| active.contains_key(&generation))
+}
+
+/// Desktop conversation inputs remain shared across deliberate sibling answer arms.
+pub(crate) struct ChatRunControl {
+    runtime: std::sync::Arc<ChatRuntimeState>,
+    conversation_id: String,
+    generation: u64,
+}
+
+impl ChatRunControl {
+    pub(crate) fn new(
+        runtime: &std::sync::Arc<ChatRuntimeState>,
+        conversation_id: &str,
+        generation: u64,
+    ) -> Self {
+        Self {
+            runtime: runtime.clone(),
+            conversation_id: conversation_id.into(),
+            generation,
+        }
+    }
+}
+
+impl super::agent::control::AgentRunControl for ChatRunControl {
+    fn active(&self) -> bool {
+        self.runtime
+            .is_generation_active(&self.conversation_id, self.generation)
+    }
+
+    fn stop(&self) -> super::agent::control::StopAdmission {
+        use super::agent::control::StopAdmission;
+        if self
+            .runtime
+            .cancel_generation(&self.conversation_id, self.generation)
+        {
+            StopAdmission::Requested
+        } else {
+            StopAdmission::Inactive
+        }
+    }
+
+    fn submit(
+        &self,
+        kind: super::agent::events::InputKind,
+        message: SteeringMessage,
+    ) -> super::agent::control::InputAdmission {
+        use super::agent::{control::InputAdmission, events::InputKind};
+        let accepted = match kind {
+            InputKind::Steer => self.runtime.push_steering_for_generation(
+                &self.conversation_id,
+                self.generation,
+                message,
+            ),
+            InputKind::FollowUp => self.runtime.push_follow_up_for_generation(
+                &self.conversation_id,
+                self.generation,
+                message,
+            ),
+        };
+        if accepted {
+            InputAdmission::Accepted
+        } else {
+            InputAdmission::Inactive
+        }
+    }
+
+    fn take(&self, kind: super::agent::events::InputKind) -> Vec<SteeringMessage> {
+        match kind {
+            super::agent::events::InputKind::Steer => self
+                .runtime
+                .take_steering_for_generation(&self.conversation_id, self.generation),
+            super::agent::events::InputKind::FollowUp => self
+                .runtime
+                .take_follow_up_for_generation(&self.conversation_id, self.generation),
+        }
+    }
+
+    fn wait_inactive(&self) -> super::agent::AgentHostFuture<'_, ()> {
+        Box::pin(
+            self.runtime
+                .wait_for_generation_inactive(&self.conversation_id, self.generation),
+        )
+    }
+}
+
+fn cancel_generations(indexes: &mut ChatRunIndexes, conversation_id: &str) {
+    if let Some(active) = indexes.active_generations.remove(conversation_id) {
+        for token in active.into_values() {
+            token.cancel();
+        }
+    }
+}
+
 fn retire_generation(indexes: &mut ChatRunIndexes, conversation_id: &str, generation: u64) {
     if let Some(active) = indexes.active_generations.get_mut(conversation_id) {
-        active.remove(&generation);
+        if let Some(token) = active.remove(&generation) {
+            token.cancel();
+        }
         if active.is_empty() {
             indexes.active_generations.remove(conversation_id);
             indexes.pending_steering.remove(conversation_id);
@@ -499,6 +757,13 @@ fn retire_generation(indexes: &mut ChatRunIndexes, conversation_id: &str, genera
 
 /// Returns true when this retired the conversation's last reply slot.
 fn retire_reply(indexes: &mut ChatRunIndexes, conversation_id: &str, run_id: &str) -> bool {
+    if indexes
+        .send_reservations
+        .get(conversation_id)
+        .is_some_and(|(id, _)| id == run_id)
+    {
+        indexes.send_reservations.remove(conversation_id);
+    }
     if let Some(runs) = indexes.active_replies.get_mut(conversation_id) {
         if !runs.remove(run_id) {
             return false;
@@ -516,11 +781,157 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn bound_stop_preserves_sibling_mailbox_and_send_admission_until_guards_release() {
+        let runtime = ChatRuntimeState::default();
+        assert!(runtime.try_reserve_send("conversation", "send"));
+        let first = runtime.begin_reply_generation("conversation").unwrap();
+        let sibling = runtime.begin_reply_generation("conversation").unwrap();
+        assert!(runtime.try_begin_reply("conversation", "first"));
+        assert!(runtime.try_begin_reply("conversation", "sibling"));
+        let message = SteeringMessage::new("shared".into(), "shared input").unwrap();
+        assert!(runtime.push_steering_for_generation("conversation", first, message.clone()));
+        assert!(runtime.push_follow_up_for_generation("conversation", first, message.clone()));
+        let waiting = runtime.wait_for_generation_inactive("conversation", first);
+        tokio::pin!(waiting);
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+
+        assert!(runtime.cancel_generation("conversation", first));
+
+        assert!(futures::poll!(waiting.as_mut()).is_ready());
+        assert!(runtime.is_generation_active("conversation", sibling));
+        assert!(runtime
+            .take_steering_for_generation("conversation", first)
+            .is_empty());
+        assert!(runtime
+            .take_follow_up_for_generation("conversation", first)
+            .is_empty());
+        assert_eq!(
+            runtime.take_steering_for_generation("conversation", sibling),
+            vec![message.clone()]
+        );
+        assert_eq!(
+            runtime.take_follow_up_for_generation("conversation", sibling),
+            vec![message]
+        );
+        assert!(!runtime.try_reserve_send("conversation", "next"));
+        runtime.finish_reply_generation("conversation", "first", first);
+        assert!(!runtime.try_reserve_send("conversation", "next"));
+        runtime.finish_reply_generation("conversation", "sibling", sibling);
+        assert!(!runtime.try_reserve_send("conversation", "next"));
+        runtime.end_reply("conversation", "send");
+        assert!(runtime.try_reserve_send("conversation", "next"));
+    }
+
+    #[test]
+    fn stale_generation_cannot_write_drain_or_stop_a_replacement_mailbox() {
+        let runtime = ChatRuntimeState::default();
+        let old = runtime.begin_generation("conversation");
+        let message = SteeringMessage::new("input".into(), "input").unwrap();
+        assert!(runtime.push_steering_for_generation("conversation", old, message.clone()));
+        assert!(runtime.push_follow_up_for_generation("conversation", old, message.clone()));
+        assert!(runtime.cancel_generation("conversation", old));
+        let current = runtime.begin_generation("conversation");
+        assert!(!runtime.has_pending_input("conversation"));
+        assert!(runtime.push_steering_for_generation("conversation", current, message.clone()));
+        assert!(runtime.push_follow_up_for_generation("conversation", current, message.clone()));
+
+        assert!(!runtime.push_steering_for_generation("conversation", old, message.clone()));
+        assert!(!runtime.push_follow_up_for_generation("conversation", old, message.clone()));
+        assert!(runtime
+            .take_steering_for_generation("conversation", old)
+            .is_empty());
+        assert!(runtime
+            .take_follow_up_for_generation("conversation", old)
+            .is_empty());
+        assert!(!runtime.cancel_generation("conversation", old));
+
+        assert!(runtime.is_generation_active("conversation", current));
+        assert_eq!(
+            runtime.take_steering_for_generation("conversation", current),
+            vec![message.clone()]
+        );
+        assert_eq!(
+            runtime.take_follow_up_for_generation("conversation", current),
+            vec![message]
+        );
+    }
+
+    #[tokio::test]
+    async fn stopped_sdk_handle_cannot_reach_replacement_input() {
+        use crate::chat::agent::control::{AgentRunHandle, InputAdmission, StopAdmission};
+        use crate::chat::agent::events::AgentRunIdentity;
+        let runtime = std::sync::Arc::new(ChatRuntimeState::default());
+        let old_generation = runtime.begin_generation("conversation");
+        let old_cancellation = runtime
+            .generation_cancellation("conversation", old_generation)
+            .unwrap();
+        let old_control = ChatRunControl::new(&runtime, "conversation", old_generation);
+        let identity = |generation| AgentRunIdentity {
+            conversation_id: "conversation",
+            run_id: "run",
+            message_id: "message",
+            generation,
+        };
+        let old = AgentRunHandle::new(identity(old_generation), std::sync::Arc::new(old_control));
+        let message = |id: &str| SteeringMessage::new(id.into(), id).unwrap();
+        assert_eq!(old.steer(message("old")), InputAdmission::Accepted);
+        assert_eq!(old.follow_up(message("old")), InputAdmission::Accepted);
+        let waiting = old.wait_inactive();
+        tokio::pin!(waiting);
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        assert_eq!(old.stop(), StopAdmission::Requested);
+        assert!(old_cancellation.is_cancelled());
+        assert!(futures::poll!(waiting.as_mut()).is_ready());
+        let generation = runtime.begin_generation("conversation");
+        let current_cancellation = runtime
+            .generation_cancellation("conversation", generation)
+            .unwrap();
+        let current_control = ChatRunControl::new(&runtime, "conversation", generation);
+        let current =
+            AgentRunHandle::new(identity(generation), std::sync::Arc::new(current_control));
+        assert!(current.take_steering().is_empty());
+        assert!(current.take_follow_up().is_empty());
+        assert_eq!(current.steer(message("new")), InputAdmission::Accepted);
+        assert_eq!(current.follow_up(message("new")), InputAdmission::Accepted);
+        assert_eq!(old.stop(), StopAdmission::Inactive);
+        assert_eq!(old.steer(message("late")), InputAdmission::Inactive);
+        assert_eq!(old.follow_up(message("late")), InputAdmission::Inactive);
+        assert!(old.take_steering().is_empty());
+        assert!(old.take_follow_up().is_empty());
+        assert_eq!(current.take_steering(), vec![message("new")]);
+        assert_eq!(current.take_follow_up(), vec![message("new")]);
+        assert!(current.active());
+        assert!(!current_cancellation.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn stopped_generation_cannot_deliver_a_previously_reserved_prompt() {
+        let runtime = ChatRuntimeState::default();
+        let generation = runtime.begin_generation("conversation");
+        let (control, mut peer) = tokio::sync::mpsc::channel(1);
+        let permit = control.reserve().await.unwrap();
+        runtime.cancel_conversation("conversation");
+        assert!(runtime
+            .while_generation_active("conversation", generation, || permit.send("stale prompt"))
+            .is_none());
+        assert!(peer.try_recv().is_err());
+
+        let next = runtime.begin_generation("conversation");
+        let permit = control.reserve().await.unwrap();
+        assert!(runtime
+            .while_generation_active("conversation", next, || permit.send("new prompt"))
+            .is_some());
+        assert_eq!(peer.recv().await, Some("new prompt"));
+    }
+
+    #[tokio::test]
     async fn generation_waiters_wake_on_every_retirement_and_keep_siblings_active() {
         for retirement in ["end", "finish", "cancel", "forget"] {
             let runtime = ChatRuntimeState::default();
             let generation = runtime.begin_generation("a");
             let other = runtime.begin_generation("b");
+            let actor_cancellation = runtime.generation_cancellation("a", generation).unwrap();
+            let sibling_cancellation = runtime.generation_cancellation("b", other).unwrap();
             let done = runtime.wait_for_generation_inactive("a", generation);
             let sibling = runtime.wait_for_generation_inactive("b", other);
             tokio::pin!(done, sibling);
@@ -533,6 +944,8 @@ mod tests {
                 "forget" => runtime.forget_conversation("a"),
                 _ => unreachable!(),
             }
+            assert!(actor_cancellation.is_cancelled(), "{retirement}");
+            assert!(!sibling_cancellation.is_cancelled(), "{retirement}");
             assert!(futures::poll!(done.as_mut()).is_ready(), "{retirement}");
             assert!(
                 futures::poll!(sibling.as_mut()).is_pending(),
@@ -580,7 +993,13 @@ mod tests {
 
         let waiter = tokio::spawn({
             let runtime = runtime.clone();
-            async move { runtime.reserve_send_when_idle("a", "queued").await }
+            async move {
+                runtime
+                    .reserve_send_when_idle(|| {
+                        runtime.try_reserve_send("a", "queued").then_some(())
+                    })
+                    .await
+            }
         });
         tokio::task::yield_now().await;
         runtime.end_reply("a", "run-1");
@@ -635,7 +1054,7 @@ mod tests {
         ));
         runtime.cancel_conversation("conversation");
         assert!(!runtime.is_generation_active("conversation", old));
-        assert!(runtime.take_steering("conversation").is_empty());
+        assert!(!runtime.has_pending_input("conversation"));
         assert!(!runtime.push_steering(
             "conversation",
             SteeringMessage {
@@ -644,7 +1063,40 @@ mod tests {
             },
         ));
         runtime.begin_generation("conversation");
-        assert!(runtime.take_steering("conversation").is_empty());
+        assert!(!runtime.has_pending_input("conversation"));
+    }
+
+    #[tokio::test]
+    async fn steering_wakes_waiters_without_consuming_or_confusing_follow_up() {
+        let runtime = ChatRuntimeState::default();
+        let generation = runtime.begin_generation("conversation");
+        let waiting = runtime.wait_for_steering("conversation");
+        tokio::pin!(waiting);
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        assert!(runtime.push_follow_up(
+            "conversation",
+            SteeringMessage {
+                id: "follow".into(),
+                text: "later".into()
+            }
+        ));
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        assert!(runtime.push_steering(
+            "conversation",
+            SteeringMessage {
+                id: "steer".into(),
+                text: "now".into()
+            }
+        ));
+        waiting.await;
+        assert_eq!(
+            runtime.take_steering_for_generation("conversation", generation)[0].id,
+            "steer"
+        );
+        assert_eq!(
+            runtime.take_follow_up_for_generation("conversation", generation)[0].id,
+            "follow"
+        );
     }
 
     #[test]

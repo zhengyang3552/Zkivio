@@ -143,7 +143,7 @@ pub struct OpenAIConfig {
     pub api_key: String,
     #[serde(default = "default_openai_base_url")]
     pub base_url: String,
-    #[serde(default = "default_openai_model")]
+    #[serde(default)]
     pub model: String,
 }
 
@@ -152,7 +152,7 @@ impl Default for OpenAIConfig {
         Self {
             api_key: "".to_string(),
             base_url: "https://api.openai.com/v1".to_string(),
-            model: "gpt-4o".to_string(),
+            model: String::new(),
         }
     }
 }
@@ -391,6 +391,9 @@ pub struct ModelInfo {
     pub omit_temperature: Option<bool>,
     pub capabilities: Option<ModelCapabilities>,
     pub pricing: Option<ModelPricing>,
+    /// Price-table identifier only; never changes the model sent to the provider.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pricing_model: Option<String>,
     /// 每模型「思考等级」白名单，覆盖模型库的 `reasoningEfforts`。
     /// `None` = 跟随模型库；`Some([])` = 该模型没有 effort 旋钮（请求不带任何等级字段）；
     /// `Some([..])` = 只这几档可选可下发。仅用于 model_overrides。
@@ -422,6 +425,8 @@ pub struct ModelPricing {
     pub input: Option<f64>,
     pub output: Option<f64>,
     pub cached_input: Option<f64>,
+    pub cache_write: Option<f64>,
+    pub cache_write_long: Option<f64>,
 }
 
 /**
@@ -473,14 +478,17 @@ pub struct ScreenshotTranslationConfig {
     pub replace_enabled: bool,
     #[serde(default)]
     pub provider_id: String,
-    #[serde(default = "default_openai_model")]
+    #[serde(default)]
     pub model: String,
     #[serde(default = "default_false")]
     pub direct_translate: bool,
-    /// 是否启用思考模式（OCR 模型 + 翻译模型）。默认 false：截图翻译追求快，思考通常没必要。
+    /// 旧版思考开关，仅作 `thinking_level` 缺省时的迁移来源（false → "off"）。
     #[serde(default = "default_false")]
     pub thinking_enabled: bool,
-    /// 是否流式输出 OCR + 翻译。默认 true：用户看着字逐步出现的体感比等"加载完"更顺。
+    /// 推理强度："" 模型默认，"off" 关闭，其余为模型支持的档位。None 仅出现在迁移前。
+    #[serde(default)]
+    pub thinking_level: Option<String>,
+    /// 已从设置页移除，恒为 true（保留字段供旧版本读取）。
     #[serde(default = "default_true")]
     pub stream_enabled: bool,
     /// 截图后是否保留 lens 全屏覆盖。默认 true：选区高亮 + 译文卡同屏；false → lens 缩成浮动小窗，不挡下层 app。
@@ -530,10 +538,11 @@ impl Default for ScreenshotTranslationConfig {
             text_hotkey: default_screenshot_translation_text_hotkey(),
             replace_hotkey: default_screenshot_translation_replace_hotkey(),
             replace_enabled: true,
-            provider_id: "default-ocr".to_string(),
-            model: "gpt-4o".to_string(),
+            provider_id: String::new(),
+            model: String::new(),
             direct_translate: false,
             thinking_enabled: false,
+            thinking_level: None,
             stream_enabled: true,
             keep_fullscreen_after_capture: true,
             card_width: default_translate_card_width(),
@@ -589,6 +598,7 @@ pub enum WebSearchProvider {
     Searxng,
     Kimi,
     Keenable,
+    Specstream,
     /// 前端可能列出尚未接入后端的占位服务商；持久化时兜底为未知，避免旧值导致整份设置解析失败。
     #[serde(other)]
     Unknown,
@@ -677,6 +687,10 @@ pub struct LensWebSearchConfig {
     pub keenable_api_key: String,
     #[serde(default = "default_keenable_base_url")]
     pub keenable_base_url: String,
+    #[serde(default)]
+    pub specstream_api_key: String,
+    #[serde(default = "default_specstream_base_url")]
+    pub specstream_base_url: String,
     #[serde(default = "default_web_search_max_results")]
     pub max_results: u8,
     #[serde(default = "default_web_search_depth")]
@@ -719,6 +733,8 @@ impl Default for LensWebSearchConfig {
             kimi_base_url: default_kimi_base_url(),
             keenable_api_key: String::new(),
             keenable_base_url: default_keenable_base_url(),
+            specstream_api_key: String::new(),
+            specstream_base_url: default_specstream_base_url(),
             max_results: default_web_search_max_results(),
             search_depth: default_web_search_depth(),
         }
@@ -781,6 +797,10 @@ fn default_keenable_base_url() -> String {
     "https://api.keenable.ai".to_string()
 }
 
+fn default_specstream_base_url() -> String {
+    "https://api.specstream.ai".to_string()
+}
+
 fn default_kimi_base_url() -> String {
     "https://api.kimi.com/coding/v1/search".to_string()
 }
@@ -817,21 +837,23 @@ pub struct LensConfig {
     /// 响应语言（"zh"/"en"）。空字符串表示跟随 settings.target_lang，"auto" 则用 "zh"。
     #[serde(default)]
     pub default_language: String,
-    /// 是否流式返回，默认 true。
+    /// 已从设置页移除，恒为 true（保留字段供旧版本读取）。
     #[serde(default = "default_true")]
     pub stream_enabled: bool,
-    /// 是否启用思考模式（推理链）。默认 true。
-    /// false 时会向请求 body 注入各家厂商关闭思考的字段并集（不认识的会被 provider 忽略）。
+    /// 旧版思考开关，仅作 `thinking_level` 缺省时的迁移来源（false → "off"）。
     #[serde(default = "default_true")]
     pub thinking_enabled: bool,
+    /// 推理强度："" 模型默认，"off" 关闭，其余为模型支持的档位。None 仅出现在迁移前。
+    #[serde(default)]
+    pub thinking_level: Option<String>,
     /// 自定义 system prompt。空字符串使用 default_system_prompt 模板。
     #[serde(default)]
     pub system_prompt: String,
     /// 自定义 question prompt。空字符串使用 default_question_prompt 模板。
     #[serde(default)]
     pub question_prompt: String,
-    /// Lens 提问默认发送到 AI 客户端。关闭后保留旧的 Lens 浮窗内回答。
-    #[serde(default = "default_true")]
+    /// Lens 提问可选发送到 AI 客户端，默认关闭，在 Lens 浮窗内回答。
+    #[serde(default = "default_false")]
     pub send_to_chat: bool,
     /// 消息排序："asc" 老到新（默认），"desc" 新到老
     #[serde(default = "default_message_order")]
@@ -867,9 +889,10 @@ impl Default for LensConfig {
             default_language: String::new(),
             stream_enabled: true,
             thinking_enabled: true,
+            thinking_level: None,
             system_prompt: String::new(),
             question_prompt: String::new(),
-            send_to_chat: true,
+            send_to_chat: false,
             message_order: "asc".to_string(),
             show_capture_hint: true,
             web_search: LensWebSearchConfig::default(),
@@ -1103,6 +1126,15 @@ pub struct SubAgentModelSelection {
     pub provider_id: String,
     pub model: String,
     pub thinking_level: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskPerCallModel {
+    #[default]
+    Off,
+    Eval,
+    On,
 }
 
 /// 当前 Chat 会话的主模型（顶栏选择），用于混音器 auto 时解析副任务路由。
@@ -1367,8 +1399,8 @@ fn default_skill_fallback_mode() -> String {
 }
 
 pub const CHAT_TOOL_MIN_TIMEOUT_MS: u64 = 1_000;
-/// 显式 `bash` `timeout_ms` 与 `bash_output` wait 的上限。省略 timeout 的
-/// 前台 bash 等到进程退出，不受默认 60s 工具超时约束。
+/// 显式 `bash` `timeout_ms` 与 `bash_output` wait 的上限。前台 bash 默认
+/// 300s，显式 0 时不限时，不受默认 60s 工具超时约束。
 pub const CHAT_TOOL_MAX_TIMEOUT_MS: u64 = 600_000;
 /// 单条工具结果字符上限的合法区间。低于下限会把编译错误/测试输出截到没意义；
 /// 高于上限则失去"防上下文撑爆"的作用。`None`（不截断）由 sanitize 归一到默认值。
@@ -1385,8 +1417,16 @@ fn default_chat_tool_timeout_ms() -> u64 {
     60_000
 }
 
-fn default_sub_agent_concurrency() -> usize {
-    crate::chat::sub_agent::DEFAULT_SUB_AGENT_CONCURRENCY
+fn default_task_max_concurrency() -> usize {
+    32
+}
+
+fn default_task_max_recursion_depth() -> i32 {
+    2
+}
+
+fn default_task_soft_request_budget() -> u32 {
+    200
 }
 
 fn default_mcp_idle_timeout_ms() -> u64 {
@@ -1513,12 +1553,35 @@ fn sanitize_hooks(hooks: &mut Vec<HookDef>) {
     });
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum TaskCompactionThreshold {
+    Tokens(usize),
+    Percentage(String),
+}
+
+impl TaskCompactionThreshold {
+    pub(crate) fn tokens(&self, window: usize) -> Option<usize> {
+        match self {
+            Self::Tokens(tokens) => (*tokens > 0).then_some(*tokens),
+            Self::Percentage(text) => {
+                let percent: f64 = text.trim().strip_suffix('%')?.parse().ok()?;
+                (percent > 0.0 && percent <= 100.0)
+                    .then(|| ((window as f64 * percent / 100.0) as usize).max(1))
+            }
+        }
+    }
+}
+
 /**
  * Chat 工具与 Skill 配置。
  */
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ChatToolsConfig {
+    #[serde(default = "default_true")]
+    pub tools_on_demand: bool,
+    pub lsp_servers: Vec<crate::native_tools::lsp::LspServerConfig>,
     pub enabled: bool,
     pub servers: Vec<ChatMcpServer>,
     pub skill_scan_paths: Vec<String>,
@@ -1538,9 +1601,59 @@ pub struct ChatToolsConfig {
     pub max_tool_output_chars: Option<usize>,
     #[serde(default = "default_chat_approval_policy")]
     pub approval_policy: String,
-    /// 同一时刻最多并行运行的子 agent 数。受 [`SUB_AGENT_CONCURRENCY_MIN`]..[`MAX`] 钳制。
-    #[serde(default = "default_sub_agent_concurrency")]
-    pub sub_agent_concurrency: usize,
+    /// Maximum concurrent tasks per spawning session; 0 means unlimited.
+    #[serde(default = "default_task_max_concurrency")]
+    pub task_max_concurrency: usize,
+    /// Maximum task nesting depth; -1 removes the limit and 0 prevents spawning.
+    #[serde(default = "default_task_max_recursion_depth")]
+    pub task_max_recursion_depth: i32,
+    /// Soft request budget per subagent run; 0 disables the budget.
+    #[serde(default = "default_task_soft_request_budget")]
+    pub task_soft_request_budget: u32,
+    /// OMP async.enabled: disabled batches run synchronous fanout.
+    #[serde(default = "default_true")]
+    pub task_async_enabled: bool,
+    /// Start complete task items while their call arguments are still streaming.
+    #[serde(default = "default_true")]
+    pub task_speculative_launch: bool,
+    /// Wall-clock limit per child run; 0 disables it.
+    #[serde(default)]
+    pub task_max_runtime_ms: u64,
+    /// Side-request progress probes for direct children of interactive hosts.
+    #[serde(default = "default_true")]
+    pub task_completion_probe_enabled: bool,
+    #[serde(default)]
+    pub task_file_enabled: bool,
+    #[serde(default)]
+    pub task_structured: bool,
+    #[serde(default)]
+    pub task_enable_effort: bool,
+    #[serde(default)]
+    pub task_max_effort: Option<String>,
+    #[serde(default)]
+    pub task_per_call_model: TaskPerCallModel,
+    /// Operator-owned exact model identities. Project role files cannot grant models.
+    #[serde(default)]
+    pub task_per_call_model_allow: Vec<String>,
+    #[serde(default)]
+    pub task_isolation_enabled: bool,
+    #[serde(default)]
+    pub task_agent_soft_request_budget: std::collections::BTreeMap<String, Option<u32>>,
+    #[serde(default)]
+    pub task_agent_model_overrides: std::collections::BTreeMap<String, Option<Vec<String>>>,
+    #[serde(default)]
+    pub task_disabled_agents: Vec<String>,
+    #[serde(default)]
+    pub task_agent_compaction_threshold_overrides:
+        std::collections::BTreeMap<String, Option<TaskCompactionThreshold>>,
+    #[serde(default)]
+    pub task_prewalk: bool,
+    #[serde(default)]
+    pub task_agent_prewalk: std::collections::BTreeMap<String, Option<String>>,
+    #[serde(default)]
+    pub task_agent_advisor: std::collections::BTreeMap<String, Option<String>>,
+    #[serde(default)]
+    pub task_eval_workpool_fresh_agents: bool,
     /// Legacy global override, consumed into sub_agent_models.task during normalization.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sub_agent_provider_id: String,
@@ -1566,11 +1679,26 @@ pub struct ChatToolsConfig {
     pub native_tools: ChatNativeToolsConfig,
 }
 
+impl ChatToolsConfig {
+    pub(crate) fn ensure_subagent_role_enabled(&self, name: &str) -> Result<(), String> {
+        if self
+            .task_disabled_agents
+            .iter()
+            .any(|disabled| disabled == name)
+        {
+            return Err(format!("Subagent role `{name}` is disabled in settings."));
+        }
+        Ok(())
+    }
+}
+
 impl Default for ChatToolsConfig {
     fn default() -> Self {
         Self {
+            tools_on_demand: true,
             enabled: false,
             servers: Vec::new(),
+            lsp_servers: Vec::new(),
             skill_scan_paths: Vec::new(),
             skill_auto_match: default_skill_auto_match(),
             skill_fallback_mode: default_skill_fallback_mode(),
@@ -1579,7 +1707,28 @@ impl Default for ChatToolsConfig {
             mcp_idle_timeout_ms: default_mcp_idle_timeout_ms(),
             max_tool_output_chars: default_max_tool_output_chars(),
             approval_policy: default_chat_approval_policy(),
-            sub_agent_concurrency: default_sub_agent_concurrency(),
+            task_max_concurrency: default_task_max_concurrency(),
+            task_max_recursion_depth: default_task_max_recursion_depth(),
+            task_soft_request_budget: default_task_soft_request_budget(),
+            task_async_enabled: true,
+            task_speculative_launch: true,
+            task_max_runtime_ms: 0,
+            task_completion_probe_enabled: true,
+            task_file_enabled: false,
+            task_structured: false,
+            task_enable_effort: false,
+            task_max_effort: None,
+            task_per_call_model: TaskPerCallModel::Off,
+            task_per_call_model_allow: Vec::new(),
+            task_isolation_enabled: false,
+            task_agent_soft_request_budget: Default::default(),
+            task_agent_model_overrides: Default::default(),
+            task_disabled_agents: Vec::new(),
+            task_agent_compaction_threshold_overrides: Default::default(),
+            task_prewalk: false,
+            task_agent_prewalk: Default::default(),
+            task_agent_advisor: Default::default(),
+            task_eval_workpool_fresh_agents: false,
             sub_agent_provider_id: String::new(),
             sub_agent_model: String::new(),
             sub_agent_models: Default::default(),
@@ -1978,7 +2127,7 @@ pub struct Settings {
     pub chat_completion_notifications: bool,
     #[serde(default)]
     pub translator_provider_id: String,
-    #[serde(default = "default_openai_model")]
+    #[serde(default)]
     pub translator_model: String,
     #[serde(default)]
     pub chat_provider_id: String,
@@ -2176,8 +2325,8 @@ impl Default for Settings {
             launch_minimized_to_tray: false,
             keep_chat_window_alive: false,
             chat_completion_notifications: false,
-            translator_provider_id: "default-translator".to_string(),
-            translator_model: "gpt-4o".to_string(),
+            translator_provider_id: String::new(),
+            translator_model: String::new(),
             chat_provider_id: String::new(),
             chat_model: String::new(),
             default_models: DefaultModelsConfig::default(),
@@ -2372,7 +2521,11 @@ pub fn sanitize_settings(mut settings: Settings) -> Settings {
                 api_key_legacy: None,
                 base_url: old_openai.base_url,
                 available_models: vec![],
-                enabled_models: vec![old_openai.model.clone()],
+                enabled_models: if old_openai.model.is_empty() {
+                    vec![]
+                } else {
+                    vec![old_openai.model.clone()]
+                },
                 enabled: true,
                 api_format: "openai".to_string(),
                 model_overrides: std::collections::HashMap::new(),
@@ -2398,7 +2551,11 @@ pub fn sanitize_settings(mut settings: Settings) -> Settings {
                 api_key_legacy: None,
                 base_url: old_ocr.base_url,
                 available_models: vec![],
-                enabled_models: vec![old_ocr.model.clone()],
+                enabled_models: if old_ocr.model.is_empty() {
+                    vec![]
+                } else {
+                    vec![old_ocr.model.clone()]
+                },
                 enabled: true,
                 api_format: "openai".to_string(),
                 model_overrides: std::collections::HashMap::new(),
@@ -2414,6 +2571,9 @@ pub fn sanitize_settings(mut settings: Settings) -> Settings {
     // 1b. 单 key → 多 key 迁移（v2.3.1 → v2.4 升级路径）
     for provider in &mut settings.providers {
         provider.api_format = provider.api_format_kind().as_str().to_string();
+        for info in provider.model_overrides.values_mut() {
+            info.pricing_model = normalize_optional_text(info.pricing_model.take());
+        }
         if let Some(legacy) = provider.api_key_legacy.take() {
             let trimmed = legacy.trim().to_string();
             if !trimmed.is_empty() && !provider.api_keys.contains(&trimmed) {
@@ -2616,9 +2776,12 @@ pub fn sanitize_settings(mut settings: Settings) -> Settings {
 
     if settings.providers.is_empty() {
         settings.translator_provider_id.clear();
+        settings.translator_model.clear();
         settings.default_models = DefaultModelsConfig::default();
         settings.screenshot_translation.provider_id.clear();
+        settings.screenshot_translation.model.clear();
         settings.lens.provider_id.clear();
+        settings.lens.model.clear();
         settings.chat_tools.sub_agent_models.clear();
     } else {
         if !provider_selectable(&settings.translator_provider_id) {
@@ -2867,6 +3030,30 @@ pub fn sanitize_settings(mut settings: Settings) -> Settings {
     // ponytail: 流式输出 / 思考模式的设置项已从 UI 移除，恒为开启（老配置里的 false 在此归位）
     settings.chat.stream_enabled = true;
     settings.chat.thinking_enabled = true;
+    // Lens / 截图翻译同样固定流式；思考开关迁移为推理强度（关 → "off"，开 → 模型默认）。
+    settings.lens.stream_enabled = true;
+    settings.screenshot_translation.stream_enabled = true;
+    for (level, enabled) in [
+        (
+            &mut settings.lens.thinking_level,
+            settings.lens.thinking_enabled,
+        ),
+        (
+            &mut settings.screenshot_translation.thinking_level,
+            settings.screenshot_translation.thinking_enabled,
+        ),
+    ] {
+        if level.is_none() {
+            *level = Some(if enabled {
+                String::new()
+            } else {
+                "off".to_string()
+            });
+        }
+    }
+    settings.lens.thinking_enabled = settings.lens.thinking_level.as_deref() != Some("off");
+    settings.screenshot_translation.thinking_enabled =
+        settings.screenshot_translation.thinking_level.as_deref() != Some("off");
 
     if !settings.chat_behavior_migrated_from_lens {
         if settings.lens.default_language.trim().is_empty() {
@@ -2889,10 +3076,6 @@ pub fn sanitize_settings(mut settings: Settings) -> Settings {
         .chat_tools
         .tool_timeout_ms
         .clamp(CHAT_TOOL_MIN_TIMEOUT_MS, CHAT_TOOL_MAX_TIMEOUT_MS);
-    settings.chat_tools.sub_agent_concurrency = settings.chat_tools.sub_agent_concurrency.clamp(
-        crate::chat::sub_agent::SUB_AGENT_CONCURRENCY_MIN,
-        crate::chat::sub_agent::SUB_AGENT_CONCURRENCY_MAX,
-    );
     settings.chat_tools.mcp_idle_timeout_ms = settings
         .chat_tools
         .mcp_idle_timeout_ms
@@ -3341,45 +3524,11 @@ pub(crate) fn commit_settings(
     Ok(snapshot)
 }
 
-fn persist_then_apply_with_rollback(
-    persist: impl FnOnce() -> Result<(), String>,
-    rollback_unpersisted: impl FnOnce() -> Result<(), String>,
-    apply: impl FnOnce() -> Result<(), String>,
-    rollback_persisted: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
-    if let Err(error) = persist() {
-        return match rollback_unpersisted() {
-            Ok(()) => Err(error),
-            Err(rollback_error) => Err(format!("{error}; cache rollback failed: {rollback_error}")),
-        };
-    }
-    if let Err(error) = apply() {
-        return match rollback_persisted() {
-            Ok(()) => Err(error),
-            Err(rollback_error) => Err(format!("{error}; rollback failed: {rollback_error}")),
-        };
-    }
-    Ok(())
-}
-
 /// 只有外部 CLI 配置本身变了才需要重新落地原生配置。
 ///
-/// `materialize_all` 会合并写 `~/.grok/config.toml`、`~/.kimi-code/config.toml`、OpenCode / Pi
-/// 的原生配置和 dsh 的 profile —— 都是用户家目录里的文件。`persist_settings` 是所有设置写盘的
-/// 总出口（收藏模型、热键、主题……），无条件物化等于「改任何设置都重写一遍外部 CLI 的用户配置」，
-/// 与 `provider_profile` 模块头写的「物化时机是保存 / 切换供应商那一次」不符。
-/// `materialize` 读的全部输入都来自 `overrides`（即 `chat.external_cli_agents` 的镜像），
-/// 所以这一个字段不变就没有任何东西需要重写。
+/// 设置事务仅在外部 CLI 配置变化时更新其原生文件，避免收藏模型、热键或主题保存重写凭据。
 fn external_cli_agents_changed(previous: &Settings, next: &Settings) -> bool {
     previous.chat.external_cli_agents != next.chat.external_cli_agents
-}
-
-fn apply_external_agent_settings(previous: &Settings, settings: &Settings) -> Result<(), String> {
-    crate::external_agents::overrides::sync_from_settings(settings);
-    if !external_cli_agents_changed(previous, settings) {
-        return Ok(());
-    }
-    crate::external_agents::provider_profile::materialize_all()
 }
 
 fn read_settings_document(
@@ -3401,6 +3550,26 @@ fn read_settings_document(
         Err(error) => Err(format!("Cannot read settings JSON: {error}")),
     }
 }
+
+fn decode_stored_settings(value: serde_json::Value) -> Result<Settings, String> {
+    if let Ok(settings) = serde_json::from_value(value.clone()) {
+        return Ok(settings);
+    }
+    let fields = value.as_object().ok_or("Settings must be a JSON object")?;
+    let mut recovered = serde_json::Map::new();
+    // Isolate incompatible sections so an old preference cannot discard providers and other settings.
+    for (key, value) in fields {
+        let candidate = serde_json::json!({key: value});
+        if serde_json::from_value::<Settings>(candidate).is_ok() {
+            recovered.insert(key.clone(), value.clone());
+        } else {
+            eprintln!("[settings] using defaults for incompatible section: {key}");
+        }
+    }
+    serde_json::from_value(serde_json::Value::Object(recovered))
+        .map_err(|_| "Cannot recover settings; existing file preserved".into())
+}
+
 fn write_settings_document(
     path: &std::path::Path,
     document: &serde_json::Map<String, serde_json::Value>,
@@ -3418,10 +3587,23 @@ pub fn persist_settings(app: &AppHandle, settings: &Settings) -> Result<(), Stri
         .map_err(|e| e.to_string())?
         .join(SETTINGS_STORE);
     let previous = read_settings_document(&path)?;
+    if previous
+        .get("settings")
+        .is_some_and(|value| serde_json::from_value::<Settings>(value.clone()).is_err())
+    {
+        let backup =
+            path.with_file_name(format!("settings-recovery-{}.json", uuid::Uuid::new_v4()));
+        write_settings_document(&backup, &previous)?;
+        eprintln!(
+            "[settings] preserved incompatible settings at {}",
+            backup.display()
+        );
+    }
     let previous_settings = previous
         .get("settings")
         .cloned()
-        .and_then(|value| serde_json::from_value(value).ok())
+        .map(decode_stored_settings)
+        .transpose()?
         .map(sanitize_settings)
         .unwrap_or_default();
     let mut next = previous.clone();
@@ -3430,36 +3612,47 @@ pub fn persist_settings(app: &AppHandle, settings: &Settings) -> Result<(), Stri
         serde_json::to_value(&to_persist).map_err(|e| e.to_string())?,
     );
     let external_agents_changed = external_cli_agents_changed(&previous_settings, &canonical);
-    persist_then_apply_with_rollback(
-        || write_settings_document(&path, &next),
-        || Ok(()),
-        || apply_external_agent_settings(&previous_settings, &canonical),
-        || {
-            let disk_rollback = write_settings_document(&path, &previous);
-            crate::external_agents::overrides::sync_from_settings(&previous_settings);
-            // apply 只在配置变了时才写过原生文件；没写过就没有什么要还原。
-            let profile_rollback = if external_agents_changed {
-                crate::external_agents::provider_profile::materialize_all()
-            } else {
-                Ok(())
-            };
-            match (disk_rollback, profile_rollback) {
-                (Ok(()), Ok(())) => Ok(()),
-                (disk, profile) => Err(format!(
-                    "settings: {}; provider: {}",
-                    disk.err().unwrap_or_else(|| "none".to_string()),
-                    profile.err().unwrap_or_else(|| "none".to_string())
-                )),
-            }
-        },
-    )?;
+    crate::external_agents::provider_profile::retry_profile_recovery()?;
+    let _resource = if external_agents_changed {
+        Some(
+            crate::external_agents::session::live::ResourceLease::acquire(
+                crate::external_agents::provider_profile::settings_resource_keys(
+                    &previous_settings,
+                    &canonical,
+                ),
+                true,
+            )?,
+        )
+    } else {
+        None
+    };
+    let _launch_update =
+        crate::external_agents::overrides::begin_launch_update(&previous_settings, &canonical);
+    let result = if external_agents_changed {
+        crate::external_agents::session::live::MAINTENANCE_OWNER.sync_scope(
+            _resource.as_ref().expect("profile resource").clone(),
+            || {
+                crate::external_agents::provider_profile::persist_with_profiles(
+                    &previous_settings,
+                    &canonical,
+                    || write_settings_document(&path, &next),
+                )
+            },
+        )
+    } else {
+        write_settings_document(&path, &next)
+    };
+    result?;
+    crate::external_agents::overrides::sync_from_settings(&canonical);
 
-    // 供应商可能变了：模型列表（300s）与可用性（600s）两个探测缓存都得作废。
-    if let Some(state) = app.try_state::<crate::state::AppState>() {
-        state
-            .external_discovery()
-            .clear_all_external_agent_models_cache();
-        state.external_discovery().clear_detected_agents_cache();
+    // Only CLI configuration changes invalidate discovery; unrelated preferences keep the cache warm.
+    if external_agents_changed {
+        if let Some(state) = app.try_state::<crate::state::AppState>() {
+            state
+                .external_discovery()
+                .clear_all_external_agent_models_cache();
+            state.external_discovery().clear_detected_agents_cache();
+        }
     }
     Ok(())
 }
@@ -3541,13 +3734,16 @@ pub fn load_settings(app: &AppHandle) -> Settings {
         .path()
         .app_data_dir()
         .ok()
-        .and_then(|root| read_settings_document(&root.join(SETTINGS_STORE)).ok())
+        .and_then(|root| {
+            let path = root.join(SETTINGS_STORE);
+            read_settings_document(&path)
+                .map_err(|error| eprintln!("[settings] {}: {error}", path.display()))
+                .ok()
+        })
         .and_then(|mut document| document.remove("settings"))
-        .and_then(|value| serde_json::from_value(value).ok())
+        .and_then(|value| decode_stored_settings(value).ok())
         .unwrap_or_default();
-    let settings = sanitize_settings(settings);
-    crate::external_agents::overrides::sync_from_settings(&settings);
-    settings
+    sanitize_settings(settings)
 }
 
 // ========== 默认提示词生成 ==========
@@ -3787,10 +3983,6 @@ fn default_openai_base_url() -> String {
     "https://api.openai.com/v1".to_string()
 }
 
-fn default_openai_model() -> String {
-    "gpt-4o".to_string()
-}
-
 fn default_settings_language() -> Option<String> {
     Some("zh".to_string())
 }
@@ -3851,6 +4043,31 @@ fn normalize_hotkey(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn task_compaction_thresholds_support_exact_tokens_and_model_percentages() {
+        let config: super::ChatToolsConfig = serde_json::from_value(serde_json::json!({
+            "taskAgentCompactionThresholdOverrides": {
+                "scout": 90_000, "reviewer": "75.5%", "inherit": null, "invalid": "101%"
+            }
+        }))
+        .unwrap();
+        let values = config.task_agent_compaction_threshold_overrides;
+        assert_eq!(
+            values["scout"].as_ref().unwrap().tokens(100_000),
+            Some(90_000)
+        );
+        assert_eq!(
+            values["reviewer"].as_ref().unwrap().tokens(100_000),
+            Some(75_500)
+        );
+        assert_eq!(
+            values["reviewer"].as_ref().unwrap().tokens(200_000),
+            Some(151_000)
+        );
+        assert!(values["inherit"].is_none());
+        assert_eq!(values["invalid"].as_ref().unwrap().tokens(100_000), None);
+    }
+
+    #[test]
     fn settings_json_owner_preserves_additional_keys_and_uses_private_atomic_files() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("settings.json");
@@ -3874,10 +4091,70 @@ mod tests {
         std::fs::write(&path, "invalid-json").unwrap();
         assert!(super::read_settings_document(&path).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "invalid-json");
+        for settings in [
+            serde_json::Value::Null,
+            serde_json::json!({"providers": "invalid"}),
+        ] {
+            let incompatible =
+                serde_json::to_vec(&serde_json::json!({"settings": settings})).unwrap();
+            std::fs::write(&path, &incompatible).unwrap();
+            assert!(super::read_settings_document(&path).is_ok());
+            assert_eq!(std::fs::read(&path).unwrap(), incompatible);
+        }
+        let legacy = serde_json::json!({
+            "theme": null,
+            "uiFontScale": "old-format",
+            "targetLang": "ja",
+            "providers": [{"id": "saved", "name": "Saved", "baseUrl": "https://example.com", "apiKeys": ["saved-key"]}],
+            "futurePreference": true
+        });
+        let recovered = super::decode_stored_settings(legacy).unwrap();
+        assert_eq!(recovered.target_lang, "ja");
+        assert_eq!(recovered.providers.len(), 1);
+        assert_eq!(recovered.providers[0].api_keys, vec!["saved-key"]);
+        assert_eq!(
+            recovered.ui_font_scale,
+            super::Settings::default().ui_font_scale
+        );
+        assert!(super::decode_stored_settings(serde_json::Value::Null).is_err());
     }
     use std::cell::RefCell;
 
     use crate::state::test_app_state;
+
+    #[test]
+    fn screen_tool_effort_migration_preserves_choices_and_retry_settings() {
+        for enabled in [true, false] {
+            let old: Settings = serde_json::from_value(serde_json::json!({
+                "lens": {"thinkingEnabled": enabled, "streamEnabled": false},
+                "screenshotTranslation": {"thinkingEnabled": enabled, "streamEnabled": false},
+                "retryEnabled": false, "retryAttempts": 2
+            }))
+            .unwrap();
+            let mut migrated = sanitize_settings(old);
+            let expected = Some(if enabled { "" } else { "off" });
+            assert_eq!(migrated.lens.thinking_level.as_deref(), expected);
+            assert_eq!(
+                migrated.screenshot_translation.thinking_level.as_deref(),
+                expected
+            );
+            assert!(migrated.lens.stream_enabled);
+            assert!(migrated.screenshot_translation.stream_enabled);
+            assert!(!migrated.retry_enabled);
+            assert_eq!(migrated.retry_attempts, 2);
+            migrated.lens.thinking_level = Some("high".into());
+            migrated.screenshot_translation.thinking_level = Some(String::new());
+            let saved = serde_json::to_value(sanitize_settings(migrated)).unwrap();
+            let reopened = sanitize_settings(serde_json::from_value(saved).unwrap());
+            assert_eq!(reopened.lens.thinking_level.as_deref(), Some("high"));
+            assert_eq!(
+                reopened.screenshot_translation.thinking_level.as_deref(),
+                Some("")
+            );
+            assert!(reopened.lens.thinking_enabled);
+            assert!(reopened.screenshot_translation.thinking_enabled);
+        }
+    }
 
     #[test]
     fn reading_translation_language_migrates_once_and_stays_independent() {
@@ -3907,6 +4184,61 @@ mod tests {
     }
 
     #[test]
+    fn task_settings_default_and_ignore_legacy_concurrency() {
+        let defaults = Settings::default();
+        assert_eq!(defaults.chat_tools.task_max_concurrency, 32);
+        assert_eq!(defaults.chat_tools.task_max_recursion_depth, 2);
+        assert_eq!(defaults.chat_tools.task_soft_request_budget, 200);
+
+        for value in [
+            serde_json::json!({}),
+            serde_json::json!({"chatTools": {}}),
+            serde_json::json!({"chatTools": {"subAgentConcurrency": 0}}),
+            serde_json::json!({"chatTools": {"subAgentConcurrency": 9}}),
+            serde_json::json!({"chatTools": {"subAgentConcurrency": null}}),
+            serde_json::json!({"chatTools": {"subAgentConcurrency": "invalid"}}),
+        ] {
+            let settings: Settings = serde_json::from_value(value).unwrap();
+            let saved = serde_json::to_value(sanitize_settings(settings)).unwrap();
+            assert_eq!(saved["chatTools"]["taskMaxConcurrency"], 32);
+            assert_eq!(saved["chatTools"]["taskMaxRecursionDepth"], 2);
+            assert_eq!(saved["chatTools"]["taskSoftRequestBudget"], 200);
+            assert!(saved["chatTools"].get("subAgentConcurrency").is_none());
+        }
+
+        let settings: Settings = serde_json::from_value(serde_json::json!({
+            "chatTools": {
+                "subAgentConcurrency": 99,
+                "taskMaxConcurrency": 7,
+                "taskMaxRecursionDepth": -1,
+                "taskSoftRequestBudget": 0
+            }
+        }))
+        .unwrap();
+        let saved = serde_json::to_value(sanitize_settings(settings)).unwrap();
+        assert_eq!(saved["chatTools"]["taskMaxConcurrency"], 7);
+        assert_eq!(saved["chatTools"]["taskMaxRecursionDepth"], -1);
+        assert_eq!(saved["chatTools"]["taskSoftRequestBudget"], 0);
+        assert!(saved["chatTools"].get("subAgentConcurrency").is_none());
+        let restored = sanitize_settings(serde_json::from_value(saved).unwrap());
+        assert_eq!(restored.chat_tools.task_max_concurrency, 7);
+        assert_eq!(restored.chat_tools.task_max_recursion_depth, -1);
+        assert_eq!(restored.chat_tools.task_soft_request_budget, 0);
+    }
+
+    #[test]
+    fn task_limits_preserve_custom_values_above_old_caps() {
+        let mut settings = Settings::default();
+        settings.chat_tools.task_max_concurrency = 1024;
+        settings.chat_tools.task_max_recursion_depth = 12;
+        settings.chat_tools.task_soft_request_budget = 20_000;
+        let normalized = sanitize_settings(settings);
+        assert_eq!(normalized.chat_tools.task_max_concurrency, 1024);
+        assert_eq!(normalized.chat_tools.task_max_recursion_depth, 12);
+        assert_eq!(normalized.chat_tools.task_soft_request_budget, 20_000);
+    }
+
+    #[test]
     fn mixer_roles_migrate_legacy_selection_once_and_keep_effort_with_model() {
         let mut settings = Settings::default();
         let provider: ModelProvider = serde_json::from_value(serde_json::json!({
@@ -3916,6 +4248,16 @@ mod tests {
         }))
         .unwrap();
         settings.providers = vec![provider];
+        for role in ["smol", "slow"] {
+            settings.chat_tools.sub_agent_models.insert(
+                role.into(),
+                SubAgentModelSelection {
+                    provider_id: "worker".into(),
+                    model: "worker-model".into(),
+                    thinking_level: Some("medium".into()),
+                },
+            );
+        }
         settings.chat_tools.sub_agent_provider_id = "worker".into();
         settings.chat_tools.sub_agent_model = "worker-model".into();
         let mut settings = sanitize_settings(settings);
@@ -3945,6 +4287,12 @@ mod tests {
                 .as_deref(),
             Some("medium")
         );
+        for role in ["smol", "slow"] {
+            let selection = &restored.chat_tools.sub_agent_models[role];
+            assert_eq!(selection.provider_id, "worker");
+            assert_eq!(selection.model, "worker-model");
+            assert_eq!(selection.thinking_level.as_deref(), Some("medium"));
+        }
     }
 
     #[test]
@@ -3990,56 +4338,6 @@ mod tests {
         provider.enabled = true;
         provider.enabled_models.clear();
         assert!(!provider_has_usable_config(&provider));
-    }
-
-    #[test]
-    fn failed_durable_save_does_not_apply_external_settings_side_effects() {
-        let applied = std::cell::Cell::new(false);
-        let cache_rolled_back = std::cell::Cell::new(false);
-        let durable_rolled_back = std::cell::Cell::new(false);
-
-        let result = persist_then_apply_with_rollback(
-            || Err("disk full".to_string()),
-            || {
-                cache_rolled_back.set(true);
-                Ok(())
-            },
-            || {
-                applied.set(true);
-                Ok(())
-            },
-            || {
-                durable_rolled_back.set(true);
-                Ok(())
-            },
-        );
-
-        assert_eq!(result.unwrap_err(), "disk full");
-        assert!(!applied.get());
-        assert!(cache_rolled_back.get());
-        assert!(!durable_rolled_back.get());
-    }
-
-    #[test]
-    fn failed_external_settings_apply_rolls_back_the_durable_save() {
-        let cache_rolled_back = std::cell::Cell::new(false);
-        let rolled_back = std::cell::Cell::new(false);
-        let result = persist_then_apply_with_rollback(
-            || Ok(()),
-            || {
-                cache_rolled_back.set(true);
-                Ok(())
-            },
-            || Err("profile write failed".to_string()),
-            || {
-                rolled_back.set(true);
-                Ok(())
-            },
-        );
-
-        assert_eq!(result.unwrap_err(), "profile write failed");
-        assert!(!cache_rolled_back.get());
-        assert!(rolled_back.get());
     }
 
     #[test]
@@ -4475,6 +4773,29 @@ mod tests {
         let mut s = Settings::default();
         s.ui_font_scale = f32::NAN;
         assert_eq!(sanitize_settings(s).ui_font_scale, 1.0);
+    }
+
+    #[test]
+    fn sanitize_settings_normalizes_billing_references_without_changing_request_models() {
+        let provider: ModelProvider = serde_json::from_value(serde_json::json!({
+            "id":"p","name":"p","baseUrl":"https://example.test",
+            "availableModels":["gateway"],"enabledModels":["gateway"],
+            "modelOverrides":{"gateway":{"pricingModel":"  reference-model  "},"empty":{"pricingModel":"  "}}
+        })).unwrap();
+        let mut settings = Settings::default();
+        settings.providers = vec![provider];
+        let settings = sanitize_settings(settings);
+        assert_eq!(settings.providers[0].enabled_models, vec!["gateway"]);
+        assert_eq!(
+            settings.providers[0].model_overrides["gateway"]
+                .pricing_model
+                .as_deref(),
+            Some("reference-model")
+        );
+        assert_eq!(
+            settings.providers[0].model_overrides["empty"].pricing_model,
+            None
+        );
     }
 
     #[test]
@@ -5692,12 +6013,20 @@ mod tests {
     }
 
     #[test]
-    fn lens_send_to_chat_defaults_to_enabled() {
+    fn lens_send_to_chat_defaults_to_disabled_and_preserves_explicit_choices() {
         let s = Settings::default();
-        assert!(s.lens.send_to_chat);
+        assert!(!s.lens.send_to_chat);
 
         let cfg: LensConfig = serde_json::from_str("{}").expect("empty lens config should load");
-        assert!(cfg.send_to_chat);
+        assert!(!cfg.send_to_chat);
+        for enabled in [true, false] {
+            let settings: Settings = serde_json::from_value(serde_json::json!({
+                "lens": {"sendToChat": enabled}
+            }))
+            .unwrap();
+            let saved = serde_json::to_value(sanitize_settings(settings)).unwrap();
+            assert_eq!(saved["lens"]["sendToChat"], enabled);
+        }
     }
 
     #[test]
@@ -5973,7 +6302,7 @@ mod external_cli_materialize_gate_tests {
     }
 
     /// 回归：`persist_settings` 是所有设置写盘的总出口。收藏模型 / 热键 / 主题这类
-    /// 与外部 CLI 无关的保存，不得触发 `materialize_all` 重写 `~/.grok/config.toml`
+    /// 与外部 CLI 无关的保存，不得重写原生配置文件。
     /// 之类的用户家目录文件。
     #[test]
     fn unrelated_settings_change_does_not_rematerialize() {

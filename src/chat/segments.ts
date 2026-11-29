@@ -1,4 +1,6 @@
 import type { ChatMessageSegment, ToolCallRecord } from './types'
+import remarkParse from 'remark-parse'
+import { unified } from 'unified'
 import { foldToolName } from './askUserTools'
 import { normalizeToolCallStatus } from './toolStatus'
 import { isImageArtifact } from './artifacts'
@@ -52,6 +54,8 @@ function foldedToolName(toolCall: ToolCallRecord): string {
 }
 
 export function canonicalToolName(toolCall: ToolCallRecord): string {
+  const raw = toolRecordRawName(toolCall).toLowerCase()
+  if (toolCall.source === 'native' && (raw === 'native__task' || raw === 'native__wait')) return raw.slice(8)
   const folded = foldedToolName(toolCall)
   if (folded === 'strreplaceeditor') {
     const command = recordString(parsedToolArguments(toolCall)?.command)
@@ -60,7 +64,7 @@ export function canonicalToolName(toolCall: ToolCallRecord): string {
     return 'edit'
   }
   if (folded.startsWith('cordisinspect')) return 'read'
-  return TOOL_NAME_ALIASES[folded] ?? toolRecordRawName(toolCall).toLowerCase()
+  return TOOL_NAME_ALIASES[folded] ?? raw
 }
 
 /** Edit/Write 类工具名（含外部 CLI 的 Edit/Write/MultiEdit/NotebookEdit 变体）。 */
@@ -218,6 +222,56 @@ export function isExternalSubagentToolCall(toolCall: ToolCallRecord): boolean {
     || name === 'ralph'
 }
 
+export type LifecycleSubagentProvider = 'codex' | 'claude' | 'opencode' | 'external'
+
+export function externalSubagentInput(toolCall: ToolCallRecord): Record<string, unknown> {
+  return { ...recordObject(toolCall.structured_content ?? toolCall.structuredContent), ...toolCallArgObject(toolCall) }
+}
+
+export function isExternalChildToolCall(toolCall: ToolCallRecord): boolean {
+  return toolCall.source === 'external_cli'
+    && Object.hasOwn(recordObject(externalSubagentInput(toolCall)._meta) ?? {}, 'opencode/child-session')
+}
+
+export function lifecycleSubagentProvider(toolCall: ToolCallRecord): LifecycleSubagentProvider | null {
+  if (toolCall.source !== 'external_cli' || isExternalChildToolCall(toolCall)) return null
+  const name = foldedToolName(toolCall)
+  const args = externalSubagentInput(toolCall)
+  if (name === 'subagent' && args?.provider === 'codex') return 'codex'
+  if (args?.sessionUpdate === 'tool_call' || args?.sessionUpdate === 'tool_call_update') {
+    const tool = recordString(args.name) || recordString(args.toolName) || name
+    if (args.kind === 'think' && tool === 'subagent') return 'opencode'
+    if (args.kind && args.kind !== 'think') return null
+  }
+  if ((name === 'agent' || name === 'task')
+    && typeof args?.description === 'string' && typeof args.prompt === 'string') return 'claude'
+  // `SendMessage` 继续已有子代理：后端在任务开工时记下 `resumedSubagent`；其他 SendMessage 仍是普通工具。
+  if (name === 'sendmessage' && resumedSubagentName(toolCall) !== null) return 'claude'
+  return isExternalSubagentToolCall(toolCall) || args.type === 'subagent' || recordObject(args.subagentProgress)
+    ? 'external' : null
+}
+
+/** `SendMessage` 卡继续的那个子代理的名字；不是继续子代理时为 `null`。 */
+export function resumedSubagentName(toolCall: ToolCallRecord): string | null {
+  const structured = recordObject(toolCall.structured_content ?? toolCall.structuredContent)
+  const resumed = recordObject(structured?.resumedSubagent)
+  if (!resumed || !recordString(resumed.taskId)) return null
+  return recordString(resumed.name)
+}
+
+export function isNativeTaskToolCall(toolCall: ToolCallRecord): boolean {
+  return toolCall.source === 'native' && canonicalToolName(toolCall) === 'task'
+}
+
+export function isNativeWaitToolCall(toolCall: ToolCallRecord): boolean {
+  return toolCall.source === 'native' && canonicalToolName(toolCall) === 'wait'
+}
+
+export function isNativeIrcToolCall(toolCall: ToolCallRecord): boolean {
+  if (toolCall.source !== 'native' || !['write', 'native__write'].includes(toolRecordRawName(toolCall))) return false
+  return recordString(parsedToolArguments(toolCall)?.path).startsWith('agent://')
+}
+
 const IMAGE_READ_EXT = /\.(png|jpe?g|gif|webp|bmp|tiff?|heic|heif)$/i
 
 function toolCallArgObject(toolCall: ToolCallRecord): Record<string, unknown> | null {
@@ -364,10 +418,89 @@ export function compareTimelineSegments(
   return a.order - b.order
 }
 
+type SubagentSegment = ChatMessageSegment & { kind: Exclude<ChatMessageSegment['kind'], string> }
+const SUBAGENT_TIMELINE_TAIL_ORDER = 0xffff_ffff
+const timelineMarkdownParser = unified().use(remarkParse)
+
+export function isSubagentTimelineSegment(segment: ChatMessageSegment): segment is SubagentSegment {
+  return segment.kind !== null && typeof segment.kind === 'object' && 'subagent' in segment.kind
+}
+
+export function positionSubagentTimeline(segments: ChatMessageSegment[]): ChatMessageSegment[] {
+  const events = segments.filter(isSubagentTimelineSegment).sort((left, right) => {
+    const tailOrder = Number(left.kind.subagent.afterOrder === SUBAGENT_TIMELINE_TAIL_ORDER)
+      - Number(right.kind.subagent.afterOrder === SUBAGENT_TIMELINE_TAIL_ORDER)
+    return tailOrder || left.order - right.order
+  })
+  if (events.length === 0) return segments
+
+  const content = segments.filter(segment => !isSubagentTimelineSegment(segment))
+  const indexById = new Map(content.map((segment, index) => [segment.id, index]))
+  const eventsByAnchor = new Map<number, SubagentSegment[]>()
+  for (const event of events) {
+    const { afterSegmentId, afterOrder } = event.kind.subagent
+    let index = afterSegmentId === null ? undefined : indexById.get(afterSegmentId)
+    if (index === undefined) {
+      index = afterOrder === null ? -1 : content.length - 1
+      if (afterOrder !== null && afterOrder !== SUBAGENT_TIMELINE_TAIL_ORDER) {
+        while (index >= 0 && content[index].order > afterOrder) index -= 1
+      }
+    }
+    const anchored = eventsByAnchor.get(index)
+    if (anchored) anchored.push(event)
+    else eventsByAnchor.set(index, [event])
+  }
+
+  const result: ChatMessageSegment[] = [...(eventsByAnchor.get(-1) ?? [])]
+  content.forEach((segment, index) => {
+    const anchored = eventsByAnchor.get(index)
+    const text = segment.text ?? ''
+    if (!anchored || segment.kind !== 'text' || !text) {
+      result.push(segment, ...(anchored ?? []))
+      return
+    }
+
+    const chars = Array.from(text)
+    const rich = /[\r\n`*_~[\]<>\\|$#@]|^\s*(?:[+-]\s|\d+[.)]\s)|https?:\/\/|www\./i.test(text)
+    const blocks = rich && anchored.some(event => {
+      const count = event.kind.subagent.textChars
+      return count !== null && count < chars.length
+    })
+      ? timelineMarkdownParser.parse(text).children
+      : []
+    const hasDefinitions = blocks.some(block => block.type === 'definition')
+    let offset = 0
+    let partId = segment.id
+    for (const event of anchored) {
+      const marker = event.kind.subagent
+      let end = text.length
+      if (!hasDefinitions && marker.afterSegmentId === segment.id && marker.textChars !== null) {
+        end = Math.max(offset, chars.slice(0, marker.textChars).join('').length)
+        for (const block of blocks) {
+          const start = block.position?.start.offset
+          const blockEnd = block.position?.end.offset
+          if (start != null && blockEnd != null && start < end && end < blockEnd) {
+            end = blockEnd
+            break
+          }
+        }
+      }
+      if (end > offset) result.push({
+        ...segment, id: partId, text: text.slice(offset, end),
+      })
+      result.push(event)
+      offset = end
+      partId = `${segment.id}-after-${event.id}`
+    }
+    if (offset < text.length) result.push({ ...segment, id: partId, text: text.slice(offset) })
+  })
+  return result
+}
+
 /** 渲染前的「有内容」判定：reasoning/text 段空白则不渲染，也不应单独成组/打断分组。
  *  tool 段始终保留（其记录可能缺失，交由 UI 兜底）。 */
 function segmentHasContent(segment: ChatMessageSegment): boolean {
-  if (segment.kind === 'tool') return true
+  if (segment.kind === 'tool' || isSubagentTimelineSegment(segment)) return true
   return Boolean((segment.text ?? '').trim())
 }
 
@@ -389,21 +522,18 @@ export function groupTimelineSegments(
   const presentations = new Set(orderedSegments.filter(segment =>
     segment.kind === 'tool' && isPresentation?.(segment)))
   let lastProcessIndex = -1
-  let lastActivityIndex = -1
   orderedSegments.forEach((segment, index) => {
-    if (presentations.has(segment)) return
-    if (segmentHasContent(segment) && segment.kind !== 'text') {
-      lastActivityIndex = index
-    }
+    if (presentations.has(segment) || isSubagentTimelineSegment(segment)) return
     if (segmentHasContent(segment) && (segment.kind !== 'text'
       || segment.phase === 'tool_loop' || segment.phase === 'auxiliary')) {
       lastProcessIndex = index
     }
   })
   const hasFinalAnswer = orderedSegments.some((segment, index) =>
-    index > lastProcessIndex && segment.kind === 'text' && segmentHasContent(segment)
+    segment.kind === 'text' && segmentHasContent(segment)
     && !/^seg_\d+_cancelled_synthesis$/.test(segment.id)
-    && (segment.phase === 'plain' || segment.phase === 'synthesis'))
+    && (segment.phase === 'answer' || (index > lastProcessIndex
+      && (segment.phase === 'plain' || segment.phase === 'synthesis'))))
   const hasCancellationNotice = orderedSegments.some(segment =>
     segment.kind === 'text' && segmentHasContent(segment)
     && /^seg_\d+_cancelled_synthesis$/.test(segment.id))
@@ -414,23 +544,17 @@ export function groupTimelineSegments(
     body.push({ type: 'group', segments: process })
     process = []
   }
-  orderedSegments.forEach((segment, index) => {
+  orderedSegments.forEach((segment) => {
     if (!segmentHasContent(segment)) return
     if (presentations.has(segment)) {
       flushProcess()
       body.push({ type: 'presentation', segment })
       return
     }
-    const foldText = state === 'running'
-      // A live model reply still carries tool_loop until the round finishes.
-      // Only subsequent reasoning/tools establish that it was progress text;
-      // its phase alone must not pull the streaming answer above deliveries.
-      ? index <= lastActivityIndex
-      // Stopping does not turn explicit progress into a final answer. Keep this
-      // independent of the saved outcome, which older history may not contain.
-      : ((segment.phase === 'tool_loop' || segment.phase === 'auxiliary')
-          && (state === 'stopped' || hasCancellationNotice || hasFinalAnswer || index <= lastActivityIndex))
-        || (hasFinalAnswer && index <= lastProcessIndex)
+    // Unknown legacy text stays readable; tool order alone does not prove commentary.
+    const foldText = state !== 'running'
+      && (segment.phase === 'tool_loop' || segment.phase === 'auxiliary')
+      && (state === 'stopped' || hasCancellationNotice || hasFinalAnswer)
     if (segment.kind === 'text' && !foldText) {
       flushProcess()
       body.push({ type: 'text', segment })
@@ -526,6 +650,9 @@ export type ToolGroupIcon = ToolGroupCategory | 'reasoning'
 
 function categorizeTool(toolCall: ToolCallRecord): ToolGroupCategory {
   const raw = canonicalToolName(toolCall)
+  if (isNativeTaskToolCall(toolCall) || (toolCall.source === 'external_cli' && (raw === 'agent' || raw === 'task'))) {
+    return 'subAgent'
+  }
   switch (raw) {
     case 'read':
     case 'read_file':
@@ -566,8 +693,6 @@ function categorizeTool(toolCall: ToolCallRecord): ToolGroupCategory {
     case 'memory_search':
     case 'memory_modify':
       return 'memory'
-    case 'agent':
-      return 'subAgent'
     case 'skill':
     case 'skill_activate':
       return 'skill'

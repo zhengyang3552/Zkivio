@@ -12,6 +12,8 @@ import {
   normalizeGitLogResult,
   normalizeGitMutationResult,
   normalizeGitRepoState,
+  normalizePullRequestDetail,
+  normalizePullRequestList,
   type DockFsEntryKind,
   type DockFsListResult,
   type DockFsMutationResult,
@@ -24,6 +26,9 @@ import {
   type GitMutationResult,
   type GitRepoState,
   type GitSnapshot,
+  type PullRequestDetail,
+  type PullRequestList,
+  type PullRequestStateFilter,
 } from '../../api/dockContracts'
 
 const MOCK_NOT_REPO: GitRepoState = {
@@ -132,6 +137,17 @@ export const dockApi = {
     return invoke<DockFsOpenResult>('dock_fs_open_path', { workdir, path, mode })
   },
 
+  /** PATH 或常规安装目录中可用的编辑器 id（vscode / cursor / zed / windsurf）。 */
+  async availableEditors(): Promise<string[]> {
+    if (!isTauriRuntime()) return []
+    return invoke<string[]>('dock_available_editors')
+  },
+
+  async openInEditor(workdir: string, editor: string): Promise<void> {
+    if (!isTauriRuntime()) throw new Error('Dock requires the desktop app')
+    await invoke('dock_open_in_editor', { workdir, editor })
+  },
+
   /** 整体替换监听目标集。 */
   async workspaceWatchSet(workdirs: string[]): Promise<void> {
     if (!isTauriRuntime()) return
@@ -194,7 +210,7 @@ export const dockApi = {
   },
 
   async gitBranches(workdir: string): Promise<GitBranchesResult> {
-    if (!isTauriRuntime()) return { branches: [] }
+    if (!isTauriRuntime()) return { branches: [], remotes: [], remoteBranches: [], defaultBranch: '' }
     const raw = await invoke('dock_git_branches', { workdir })
     return normalizeGitBranchesResult(raw)
   },
@@ -242,6 +258,28 @@ export const dockApi = {
     return normalizeGitMutationResult(await invoke('dock_git_commit', { workdir, message }))
   },
 
+  async gitPush(workdir: string): Promise<GitMutationResult> {
+    if (!isTauriRuntime()) return MOCK_MUTATION
+    return normalizeGitMutationResult(await invoke('dock_git_push', { workdir }))
+  },
+
+  async gitPull(workdir: string): Promise<GitMutationResult> {
+    if (!isTauriRuntime()) return MOCK_MUTATION
+    return normalizeGitMutationResult(await invoke('dock_git_pull', { workdir }))
+  },
+
+  /** GitHub CLI 是否已安装并登录；ready 时 account 为登录账号。 */
+  async gitPublishReadiness(workdir: string): Promise<{ ready: boolean; account: string; hint: string }> {
+    if (!isTauriRuntime()) return { ready: false, account: '', hint: '' }
+    return invoke('dock_git_publish_readiness', { workdir })
+  },
+
+  /** 用 gh 新建远程仓库、设为 origin 并推送当前分支。 */
+  async gitPublish(workdir: string, repository: string, isPrivate: boolean): Promise<GitMutationResult> {
+    if (!isTauriRuntime()) return MOCK_MUTATION
+    return normalizeGitMutationResult(await invoke('dock_git_publish', { workdir, repository, private: isPrivate }))
+  },
+
   async gitSwitchBranch(workdir: string, branch: string): Promise<GitMutationResult> {
     if (!isTauriRuntime()) return MOCK_MUTATION
     return normalizeGitMutationResult(await invoke('dock_git_switch_branch', { workdir, branch }))
@@ -260,5 +298,32 @@ export const dockApi = {
   async gitAddToGitignore(workdir: string, path: string): Promise<GitMutationResult> {
     if (!isTauriRuntime()) return MOCK_MUTATION
     return normalizeGitMutationResult(await invoke('dock_git_add_to_gitignore', { workdir, path }))
+  },
+
+  // ---- 拉取请求（GitHub CLI）----
+
+  /** 一页 PR；不带 after 时同时返回当前分支的 PR。gh 不可用等情况通过 status 表达，不抛错。 */
+  async pullRequests(workdir: string, state: PullRequestStateFilter, after?: string | null): Promise<PullRequestList> {
+    if (!isTauriRuntime()) return normalizePullRequestList({ status: 'not_repo' })
+    return normalizePullRequestList(await invoke('dock_pr_list', { workdir, state, after: after ?? null }))
+  },
+
+  async pullRequestDetail(workdir: string, number: number): Promise<PullRequestDetail> {
+    if (!isTauriRuntime()) throw new Error('Pull requests require the desktop app')
+    return normalizePullRequestDetail(await invoke('dock_pr_detail', { workdir, number }))
+  },
+
+  async pullRequestCheckout(workdir: string, number: number): Promise<GitMutationResult> {
+    if (!isTauriRuntime()) return MOCK_MUTATION
+    return normalizeGitMutationResult(await invoke('dock_pr_checkout', { workdir, number }))
+  },
+
+  /** 为当前分支创建 PR；远端缺分支或有未推送提交时后端先推送。返回新 PR 链接。 */
+  async pullRequestCreate(
+    workdir: string,
+    input: { title: string; body: string; base: string; draft: boolean },
+  ): Promise<{ url: string }> {
+    if (!isTauriRuntime()) throw new Error('Pull requests require the desktop app')
+    return invoke<{ url: string }>('dock_pr_create', { workdir, ...input })
   },
 }

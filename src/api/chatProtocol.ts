@@ -103,6 +103,7 @@ function isExclusiveSparseLifecycle(type: ChatRunEventEnvelope['type']): boolean
     || type === 'tool_approval_requested'
     || type === 'tool_approval_withdrawn'
     || type === 'user_prompt_requested'
+    || type === 'user_prompt_resolved'
 }
 
 function advanceTerminalRevision(event: ChatRunEventEnvelope) {
@@ -140,6 +141,11 @@ function retrySync(conversationId: string) {
 }
 
 function applyRunEvent(event: ChatRunEventEnvelope) {
+  // Live worker updates outlive their spawning run and do not have a replay sequence.
+  if (event.type === 'subagent_updated' && event.seq === 0) {
+    dispatch(event)
+    return
+  }
   const state = runState(event)
   // HookFailed 是旁路警告，可在 run 已终态、甚至 hub 已 prune（seq=0 直播帧）之后到达。
   // 不当成内容序列的缺口，也不因 terminal 丢弃——否则黄条永远出不来。
@@ -239,8 +245,8 @@ function isSemanticallyValidSnapshot(conversationId: string, snapshot: ChatRunSn
 function applyEvent(event: ChatProtocolEvent) {
   if (event.scope === 'conversation') {
     const current = conversationRevisions.get(event.conversationId) ?? 0
-    if (event.revision < current) return
-    conversationRevisions.set(event.conversationId, event.revision)
+    if (event.revision < current && event.type !== 'subagent_activity_added') return
+    conversationRevisions.set(event.conversationId, Math.max(current, event.revision))
     dispatch(event)
     return
   }

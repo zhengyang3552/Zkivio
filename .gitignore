@@ -26,6 +26,8 @@ dist-ssr
 dist-electron
 release
 src-tauri/target
+/crates/kivio-agent-sdk/target/
+/tests/fixtures/agent-sdk-consumer/target/
 # rust-analyzer 在 workspace 根生成的 cache,不是 cargo 用户产物
 /target
 
@@ -64,6 +66,7 @@ MEMORY.md
 
 # 本地手测用的外部仓库克隆（不入库）
 /test-ZMGID/
+/task-GPUI/references/
 
 # Android rootfs 素材：由 scripts/fetch-android-rootfs.sh 在构建前拉取，不入库。
 # 例外：固定签名的 keystore 必须入库（所有 debug 包共享同一签名才能覆盖安装）。

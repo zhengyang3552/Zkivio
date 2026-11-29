@@ -103,7 +103,9 @@ fn message_body_text(message: &ChatMessage) -> String {
             .is_some_and(|order| !order.is_empty() && order.bytes().all(|b| b.is_ascii_digit()))
             && matches!(
                 segment.phase,
-                ChatMessageSegmentPhase::Plain | ChatMessageSegmentPhase::Synthesis
+                ChatMessageSegmentPhase::Plain
+                    | ChatMessageSegmentPhase::Synthesis
+                    | ChatMessageSegmentPhase::Answer
             );
         if synthesized && text == parts.join("\n\n") {
             continue;
@@ -111,7 +113,9 @@ fn message_body_text(message: &ChatMessage) -> String {
         parts.push(text);
         if matches!(
             segment.phase,
-            ChatMessageSegmentPhase::Plain | ChatMessageSegmentPhase::Synthesis
+            ChatMessageSegmentPhase::Plain
+                | ChatMessageSegmentPhase::Synthesis
+                | ChatMessageSegmentPhase::Answer
         ) {
             final_parts.push(text);
         }
@@ -265,6 +269,11 @@ mod tests {
 
     fn conversation() -> Conversation {
         Conversation {
+            builtin_history: None,
+            external_history: None,
+            external_cwd: None,
+            worktree: None,
+            runtime_locked: false,
             id: "conv_test".to_string(),
             revision: 0,
             title: "Export test".to_string(),
@@ -272,6 +281,7 @@ mod tests {
             model: "gpt-test".to_string(),
             messages: vec![
                 ChatMessage {
+                    irc_message: None,
                     id: "user_1".to_string(),
                     role: "user".to_string(),
                     content: "Hello".to_string(),
@@ -303,6 +313,7 @@ mod tests {
                     degraded: None,
                 },
                 ChatMessage {
+                    irc_message: None,
                     id: "assistant_1".to_string(),
                     role: "assistant".to_string(),
                     content: "Final answer".to_string(),
@@ -394,6 +405,7 @@ mod tests {
         let mut conversation = conversation();
         let before = render_conversation_markdown(&conversation, "en");
         conversation.messages.push(ChatMessage {
+            irc_message: None,
             id: "assistant_empty".to_string(),
             role: "assistant".to_string(),
             content: String::new(),

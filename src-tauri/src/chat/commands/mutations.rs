@@ -1,11 +1,11 @@
 use std::borrow::Cow;
 
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 use uuid::Uuid;
 
 use crate::chat::agent::execute::truncate_chars;
 use crate::chat::attachments::{
-    compose_text_attachments_for_api, compose_user_content_for_api,
+    attachments_for_composer, compose_text_attachments_for_api, compose_user_content_for_api,
     stored_image_paths_for_attachments, text_attachments_from_attachments,
 };
 use crate::state::AppState;
@@ -50,8 +50,31 @@ pub(super) fn remove_assistant_answer(
     if conversation.messages[idx].role != "assistant" {
         return Err("仅支持删除助手回复".to_string());
     }
+    if !conversation.agent_runtime.is_external() {
+        return crate::chat::session_history::delete_answer(conversation, message_id);
+    }
+    let changes_pending_history = conversation
+        .external_history
+        .as_ref()
+        .is_some_and(|history| {
+            history
+                .prefix(conversation)
+                .is_ok_and(|prefix| idx < prefix.len())
+        });
     mark_summary_stale_if_needed(conversation, idx);
     let removed = conversation.messages.remove(idx);
+    if changes_pending_history {
+        if let Some(history) = &mut conversation.external_history {
+            if history.through_message_id.as_deref() == Some(message_id) {
+                history.through_message_id = idx
+                    .checked_sub(1)
+                    .map(|previous| conversation.messages[previous].id.clone());
+            }
+            history.id = Uuid::new_v4().to_string();
+            history.committed_revision = conversation.revision.saturating_add(1);
+            history.method = crate::chat::types::ExternalHistoryMethod::Replay;
+        }
+    }
     if let Some(group_id) = removed.group_id.as_deref() {
         if conversation
             .group_selections
@@ -114,7 +137,9 @@ fn assistant_turn_span(
     message_id: &str,
 ) -> Result<(usize, usize, usize), String> {
     let target_idx = find_message_index(conversation, message_id)?;
-    if conversation.messages[target_idx].role != "assistant" {
+    if conversation.messages[target_idx].role != "assistant"
+        || is_subagent_report(&conversation.messages[target_idx])
+    {
         return Err("仅支持对助手回复换模型回答".to_string());
     }
     let user_idx = conversation.messages[..target_idx]
@@ -125,7 +150,10 @@ fn assistant_turn_span(
     let mut start = target_idx;
     while start > user_idx + 1 {
         let previous = &conversation.messages[start - 1];
-        if previous.role != "assistant" || !same_reply_group(target, previous) {
+        if previous.role != "assistant"
+            || is_subagent_report(previous)
+            || !same_reply_group(target, previous)
+        {
             break;
         }
         start -= 1;
@@ -133,7 +161,7 @@ fn assistant_turn_span(
     let mut end = target_idx;
     while end + 1 < conversation.messages.len() {
         let next = &conversation.messages[end + 1];
-        if next.role != "assistant" || !same_reply_group(target, next) {
+        if next.role != "assistant" || is_subagent_report(next) || !same_reply_group(target, next) {
             break;
         }
         end += 1;
@@ -151,10 +179,8 @@ pub(super) fn prepare_reply_with_model(
     if conversation.agent_runtime.is_external() {
         return Err("换模型回答仅支持 Kivio Agent 和 Kivio Chat".to_string());
     }
-    if crate::chat::plan::is_plan_mode(&conversation.agent_plan_state)
-        || crate::chat::plan::is_orchestrate_mode(&conversation.agent_plan_state)
-    {
-        return Err("Plan 或 Orchestrate 模式下无法换模型回答".to_string());
+    if crate::chat::plan::is_plan_mode(&conversation.agent_plan_state) {
+        return Err("Plan 模式下无法换模型回答".to_string());
     }
     let provider_id = provider_id.trim();
     let model = model.trim();
@@ -162,7 +188,10 @@ pub(super) fn prepare_reply_with_model(
         return Err("请选择要回答的模型".to_string());
     }
     let (user_idx, start, end) = assistant_turn_span(conversation, message_id)?;
-    if end + 1 != conversation.messages.len() {
+    if conversation.messages[end + 1..]
+        .iter()
+        .any(|message| !is_subagent_report(message))
+    {
         return Err("只能对最后一轮回答换模型".to_string());
     }
     let siblings = &conversation.messages[start..=end];
@@ -211,7 +240,7 @@ pub(super) fn apply_reply_with_model_result(
     conversation: &mut Conversation,
     prep: &ReplyWithModelPrep,
     message: ChatMessage,
-) {
+) -> Result<(), String> {
     for sibling_id in &prep.sibling_ids {
         if let Some(existing) = conversation
             .messages
@@ -241,7 +270,7 @@ pub(super) fn apply_reply_with_model_result(
     }
     let new_id = message.id.clone();
     upsert_assistant_message(conversation, message);
-    conversation.select_group_answer(prep.group_id.clone(), new_id);
+    crate::chat::session_history::select_group_answer(conversation, &prep.group_id, &new_id)
 }
 
 /// 更新单条消息（仅助手回复）
@@ -257,38 +286,51 @@ pub(crate) async fn chat_update_message(
     if trimmed.is_empty() {
         return Err("消息内容不能为空".to_string());
     }
+    let Some(_send_reservation) = ChatSendReservation::try_acquire(state.inner(), &conversation_id)
+    else {
+        return Ok(serde_json::json!({ "success": false, "error": CHAT_REPLY_BUSY_ERROR }));
+    };
     let repository = crate::chat::repository::repository(&app);
     let mut snapshot = repository
         .get(&app, &conversation_id)
         .await
         .map_err(crate::chat::repository::repository_error)?;
     let mut attempt = 0;
+    let mut warning = None;
     let (mut conversation, context_state) = loop {
         let mut candidate = snapshot.clone();
         let idx = find_message_index(&candidate, &message_id)?;
         if candidate.messages[idx].role != "assistant" {
             return Err("仅支持编辑助手回复".to_string());
         }
-        mark_summary_stale_if_needed(&mut candidate, idx);
+        if !candidate.agent_runtime.is_external() {
+            crate::chat::session_history::edit_message(&mut candidate, &message_id, trimmed)?;
+        } else {
+            mark_summary_stale_if_needed(&mut candidate, idx);
+        }
         replace_final_text_segments_for_edit(&mut candidate.messages[idx], trimmed);
+        if candidate.builtin_history.is_some() {
+            candidate.messages[idx].model_messages.clear();
+            candidate.messages[idx].api_messages.clear();
+        }
         candidate.messages[idx].timestamp = chrono::Local::now().timestamp();
         super::context::invalidate_context_measurement(&state, &mut candidate);
         let context_state = compute_context_state(&app, &state, &candidate, None, &[]).await?;
-        let edited_message = candidate.messages[idx].clone();
+        candidate.context_state = context_state.clone();
         match repository
             .mutate_expected(&app, &conversation_id, Some(snapshot.revision), |latest| {
-                let latest_idx = find_message_index(latest, &message_id)?;
-                if latest.messages[latest_idx].role != "assistant" {
-                    return Err("仅支持编辑助手回复".to_string());
-                }
-                mark_summary_stale_if_needed(latest, latest_idx);
-                latest.messages[latest_idx] = edited_message;
-                latest.context_state = context_state.clone();
+                *latest = candidate;
                 Ok(())
             })
             .await
         {
             Ok(latest) => break (latest, context_state),
+            Err(error @ crate::chat::repository::ConversationRepositoryError::Committed { .. }) => {
+                let (latest, message) =
+                    crate::chat::repository::recover_committed(&app, error).await?;
+                warning = Some(message);
+                break (latest, context_state);
+            }
             Err(crate::chat::repository::ConversationRepositoryError::Conflict { .. })
                 if attempt == 0 =>
             {
@@ -312,7 +354,21 @@ pub(crate) async fn chat_update_message(
     Ok(serde_json::json!({
         "success": true,
         "conversation": conversation,
+        "warning": warning,
     }))
+}
+
+fn is_subagent_report(message: &ChatMessage) -> bool {
+    message.role == "assistant"
+        && (message.id.starts_with("subagent-result-") || message.irc_message.is_some())
+}
+
+fn last_turn_user(messages: &[ChatMessage]) -> Option<&ChatMessage> {
+    messages
+        .iter()
+        .rev()
+        .find(|message| !is_subagent_report(message))
+        .filter(|message| message.role == "user")
 }
 
 /// `chat_regenerate_message` 的截断/编辑核心（纯函数，便于单测）：
@@ -320,18 +376,29 @@ pub(crate) async fn chat_update_message(
 /// - user + `new_content`：trim 校验非空 → 替换内容（编辑提问；附件保留）→ 保留该条截掉其后。
 ///   摘要失效用 `idx`（内容变了，覆盖到该条的摘要即失效）。
 /// - user 无 `new_content`：孤儿重试，摘要失效用 `idx + 1`，保留该条截掉其后。
-pub(super) fn apply_regenerate_truncation(
+pub(crate) fn apply_regenerate_truncation(
     conversation: &mut Conversation,
     idx: usize,
     new_content: Option<String>,
 ) -> Result<(), String> {
-    match conversation.messages[idx].role.as_str() {
+    if !conversation.agent_runtime.is_external() {
+        let message_id = conversation.messages[idx].id.clone();
+        return crate::chat::session_history::prepare_regenerate(
+            conversation,
+            &message_id,
+            new_content.as_deref(),
+        );
+    }
+    let current_turn = !conversation.messages[idx + 1..]
+        .iter()
+        .any(|message| message.role == "user");
+    let keep = match conversation.messages[idx].role.as_str() {
         "assistant" => {
             if new_content.is_some() {
                 return Err("编辑内容仅支持用户消息".to_string());
             }
             mark_summary_stale_if_needed(conversation, idx);
-            conversation.messages.truncate(idx);
+            idx
         }
         "user" => {
             if let Some(content) = new_content {
@@ -345,9 +412,28 @@ pub(super) fn apply_regenerate_truncation(
             } else {
                 mark_summary_stale_if_needed(conversation, idx + 1);
             }
-            conversation.messages.truncate(idx + 1);
+            idx + 1
         }
         _ => return Err("仅支持重新生成助手回复或重试用户消息".to_string()),
+    };
+    let removed = conversation.messages.split_off(keep);
+    if current_turn {
+        conversation
+            .messages
+            .extend(removed.into_iter().filter(is_subagent_report));
+    }
+    if conversation.external_history.is_some() {
+        let mut history = crate::chat::types::ExternalHistoryTransition::new(
+            conversation,
+            crate::chat::types::ExternalHistoryMethod::Replay,
+        );
+        history.through_message_id = conversation
+            .messages
+            .iter()
+            .rposition(|message| message.role == "user")
+            .and_then(|index| index.checked_sub(1))
+            .map(|index| conversation.messages[index].id.clone());
+        conversation.external_history = Some(history);
     }
     Ok(())
 }
@@ -382,13 +468,14 @@ pub(crate) async fn chat_regenerate_message(
 ) -> Result<serde_json::Value, String> {
     // Busy 拒绝：该会话仍有任意一条 run 在跑时不允许再触发重新生成。
     // 原子哨兵预留关闭 TOCTOU 窗口；per-run 槽位 / generation 在 `complete_assistant_reply` 内注册。
-    let Some(_send_reservation) = ChatSendReservation::try_acquire(state.inner(), &conversation_id)
+    let Some(send_reservation) = ChatSendReservation::try_acquire(state.inner(), &conversation_id)
     else {
         return Ok(serde_json::json!({
             "success": false,
             "error": CHAT_REPLY_BUSY_ERROR,
         }));
     };
+    let interruption_epoch = send_reservation.interruption_epoch();
 
     let repository = crate::chat::repository::repository(&app);
     let mut snapshot = repository
@@ -396,13 +483,14 @@ pub(crate) async fn chat_regenerate_message(
         .await
         .map_err(crate::chat::repository::repository_error)?;
     let mut attempt = 0;
+    let mut warning = None;
     let mut conversation = loop {
         let next_content = new_content.clone();
         match repository
             .mutate_expected(&app, &conversation_id, Some(snapshot.revision), |latest| {
                 let idx = find_message_index(latest, &message_id)?;
                 apply_regenerate_truncation(latest, idx, next_content)?;
-                if latest.messages.last().map(|message| message.role.as_str()) != Some("user") {
+                if last_turn_user(&latest.messages).is_none() {
                     return Err("缺少对应的用户消息，无法重新生成".to_string());
                 }
                 let existing_ids: std::collections::HashSet<String> = latest
@@ -427,6 +515,12 @@ pub(crate) async fn chat_regenerate_message(
                 );
                 break latest;
             }
+            Err(error @ crate::chat::repository::ConversationRepositoryError::Committed { .. }) => {
+                let (latest, message) =
+                    crate::chat::repository::recover_committed(&app, error).await?;
+                warning = Some(message);
+                break latest;
+            }
             Err(crate::chat::repository::ConversationRepositoryError::Conflict { .. })
                 if attempt == 0 =>
             {
@@ -439,34 +533,37 @@ pub(crate) async fn chat_regenerate_message(
             Err(err) => return Err(crate::chat::repository::repository_error(err)),
         }
     };
+    state.invalidate_chat_context_notifications(&conversation_id);
+    if !state
+        .sub_agents
+        .resume_user_turn(&conversation_id, interruption_epoch)
+    {
+        strip_transcripts_for_frontend(&mut conversation);
+        return Ok(
+            serde_json::json!({ "success": true, "conversation": conversation, "warning": warning }),
+        );
+    }
 
-    let last_user_api_content = conversation
-        .messages
-        .last()
-        .filter(|message| message.role == "user")
-        .map(|message| {
-            let attachment_dir = if message.attachments.is_empty() {
-                None
-            } else {
-                conversation_attachments_dir(&app, &conversation_id).ok()
-            };
-            let mut api_content = compose_user_content_for_api(
-                &message.content,
-                &message.attachments,
-                attachment_dir.as_deref(),
-            );
-            // 虚拟文本附件（memory://）正文只存在附件记录里、不在 message.content 中：
-            // 重新生成时同样要内联，否则模型只会看到原始短提示词或空内容。
-            let text_attachments = text_attachments_from_attachments(&message.attachments);
-            if !text_attachments.is_empty() {
-                api_content = compose_text_attachments_for_api(&api_content, &text_attachments);
-            }
-            api_content
-        });
-    let last_user_image_paths = conversation
-        .messages
-        .last()
-        .filter(|message| message.role == "user")
+    let last_user_api_content = last_turn_user(&conversation.messages).map(|message| {
+        let attachment_dir = if message.attachments.is_empty() {
+            None
+        } else {
+            conversation_attachments_dir(&app, &conversation_id).ok()
+        };
+        let mut api_content = compose_user_content_for_api(
+            &message.content,
+            &message.attachments,
+            attachment_dir.as_deref(),
+        );
+        // 虚拟文本附件（memory://）正文只存在附件记录里、不在 message.content 中：
+        // 重新生成时同样要内联，否则模型只会看到原始短提示词或空内容。
+        let text_attachments = text_attachments_from_attachments(&message.attachments);
+        if !text_attachments.is_empty() {
+            api_content = compose_text_attachments_for_api(&api_content, &text_attachments);
+        }
+        api_content
+    });
+    let last_user_image_paths = last_turn_user(&conversation.messages)
         .map(|message| {
             stored_image_paths_for_attachments(&app, &conversation_id, &message.attachments)
         })
@@ -521,6 +618,12 @@ pub(crate) async fn chat_regenerate_message(
             }
         }
     }
+    if state.sub_agents.user_interrupted(&conversation_id) {
+        strip_transcripts_for_frontend(&mut conversation);
+        return Ok(
+            serde_json::json!({ "success": true, "conversation": conversation, "warning": warning }),
+        );
+    }
     let reply_outcome = complete_assistant_reply(
         &app,
         &state,
@@ -530,6 +633,7 @@ pub(crate) async fn chat_regenerate_message(
         &last_user_image_paths,
         None,
         crate::chat::agent::AgentRunEntry::Regenerate,
+        None,
     )
     .await;
     strip_transcripts_for_frontend(&mut conversation);
@@ -537,10 +641,12 @@ pub(crate) async fn chat_regenerate_message(
         Ok(()) => Ok(serde_json::json!({
             "success": true,
             "conversation": conversation,
+            "warning": warning,
         })),
         Err(err) if err == "cancelled" => Ok(serde_json::json!({
             "success": true,
             "conversation": conversation,
+            "warning": warning,
         })),
         Err(err) => Ok(serde_json::json!({
             "success": false,
@@ -573,20 +679,27 @@ pub(crate) async fn chat_delete_message(
         .await
         .map_err(crate::chat::repository::repository_error)?;
     let mut attempt = 0;
+    let mut warning = None;
     let (mut conversation, context_state) = loop {
         let mut candidate = snapshot.clone();
         remove_assistant_answer(&mut candidate, &message_id)?;
         super::context::invalidate_context_measurement(&state, &mut candidate);
         let context_state = compute_context_state(&app, &state, &candidate, None, &[]).await?;
+        candidate.context_state = context_state.clone();
         match repository
             .mutate_expected(&app, &conversation_id, Some(snapshot.revision), |latest| {
-                remove_assistant_answer(latest, &message_id)?;
-                latest.context_state = context_state.clone();
+                *latest = candidate;
                 Ok(())
             })
             .await
         {
             Ok(latest) => break (latest, context_state),
+            Err(error @ crate::chat::repository::ConversationRepositoryError::Committed { .. }) => {
+                let (latest, message) =
+                    crate::chat::repository::recover_committed(&app, error).await?;
+                warning = Some(message);
+                break (latest, context_state);
+            }
             Err(crate::chat::repository::ConversationRepositoryError::Conflict { .. })
                 if attempt == 0 =>
             {
@@ -622,6 +735,7 @@ pub(crate) async fn chat_delete_message(
     Ok(serde_json::json!({
         "success": true,
         "conversation": conversation,
+        "warning": warning,
     }))
 }
 
@@ -654,28 +768,41 @@ pub(crate) async fn chat_rewind_to_message(
         .get(&app, &conversation_id)
         .await
         .map_err(crate::chat::repository::repository_error)?;
+    let original_cwd = if snapshot.agent_runtime.is_external() {
+        crate::external_agents::workspace::bound_original_cwd(&app, &conversation_id)?
+    } else {
+        None
+    };
     let mut attempt = 0;
-    let (mut conversation, content) = loop {
+    let mut warning = None;
+    let (mut conversation, content, attachments) = loop {
         let idx = find_message_index(&snapshot, &message_id)?;
         if snapshot.messages[idx].role != "user" {
             return Err("仅支持回到用户提问".to_string());
         }
-        // 外部 CLI 的历史真身在 CLI 自己的原生会话里，只截 Kivio 这份，下一轮 resume 仍会带上
-        // 被删掉的轮次，所以下一轮发送前要先把原生会话拉回可见历史（ADR-0006）。
-        // 校验通过后、截断之前记下「待回退」：记不下就整体失败、不留半截状态。不能提前到校验
-        // 之前——没有原生回退的 CLI 会据此丢弃会话、改为补历史，一次被拒绝的回退不该触发它。
-        if snapshot.agent_runtime.is_external() {
-            crate::external_agents::session::mark_history_rewound(&app, &conversation_id)?;
-        }
         let content = snapshot.messages[idx].content.clone();
+        let attachments = attachments_for_composer(
+            &snapshot.messages[idx].attachments,
+            &conversation_attachments_dir(&app, &conversation_id)?,
+        );
         match repository
             .mutate_expected(&app, &conversation_id, Some(snapshot.revision), |latest| {
                 let latest_idx = find_message_index(latest, &message_id)?;
                 if latest.messages[latest_idx].role != "user" {
                     return Err("仅支持回到用户提问".to_string());
                 }
-                mark_summary_stale_if_needed(latest, latest_idx);
-                latest.messages.truncate(latest_idx);
+                if latest.agent_runtime.is_external() {
+                    mark_summary_stale_if_needed(latest, latest_idx);
+                    latest.messages.truncate(latest_idx);
+                    latest.external_cwd = original_cwd.clone();
+                    latest.external_history =
+                        Some(crate::chat::types::ExternalHistoryTransition::new(
+                            latest,
+                            crate::chat::types::ExternalHistoryMethod::NativeRewind,
+                        ));
+                } else {
+                    crate::chat::session_history::truncate_before(latest, &message_id)?;
+                }
                 let existing_ids: std::collections::HashSet<String> = latest
                     .messages
                     .iter()
@@ -690,6 +817,7 @@ pub(crate) async fn chat_rewind_to_message(
             .await
         {
             Ok(latest) => {
+                crate::external_agents::session::clear_history_rewound(&app, &conversation_id);
                 crate::chat::todo::emit_chat_todo_state(
                     &app,
                     &latest.id,
@@ -700,7 +828,13 @@ pub(crate) async fn chat_rewind_to_message(
                 state
                     .chat_runtime()
                     .set_auto_compact_failures(&conversation_id, 0);
-                break (latest, content);
+                break (latest, content, attachments);
+            }
+            Err(error @ crate::chat::repository::ConversationRepositoryError::Committed { .. }) => {
+                let (latest, message) =
+                    crate::chat::repository::recover_committed(&app, error).await?;
+                warning = Some(message);
+                break (latest, content, attachments);
             }
             Err(crate::chat::repository::ConversationRepositoryError::Conflict { .. })
                 if attempt == 0 =>
@@ -715,9 +849,10 @@ pub(crate) async fn chat_rewind_to_message(
         }
     };
 
+    state.invalidate_chat_context_notifications(&conversation_id);
     // rewind 一次砍掉一整段历史，是孤儿附件最容易堆积的地方。GC 托管的文件
-    // 没人引用就回收；用户上传的 `att_*` 一律保留（原文回输入框但附件不回，
-    // 删掉就找不回来了）。传 id 不传对象：GC 自己从磁盘重读完整转录算引用集合。
+    // 没人引用就回收；用户上传的 `att_*` 一律保留，供输入框恢复与再次发送。
+    // 传 id 不传对象：GC 自己从磁盘重读完整转录算引用集合。
     let (removed_files, freed) =
         crate::chat::gc::sweep_conversation_attachments(&app, &conversation_id);
     if removed_files > 0 {
@@ -732,6 +867,8 @@ pub(crate) async fn chat_rewind_to_message(
         "success": true,
         "conversation": conversation,
         "content": content,
+        "attachments": attachments,
+        "warning": warning,
     }))
 }
 
@@ -778,6 +915,28 @@ pub(crate) async fn chat_fork_conversation(
     message_id: String,
     exclude_anchor: Option<bool>,
 ) -> Result<serde_json::Value, String> {
+    drop(state);
+    tauri::async_runtime::spawn(async move {
+        fork_conversation_owned(
+            &app,
+            app.state(),
+            conversation_id,
+            message_id,
+            exclude_anchor,
+        )
+        .await
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+async fn fork_conversation_owned(
+    app: &AppHandle,
+    state: State<'_, AppState>,
+    conversation_id: String,
+    message_id: String,
+    exclude_anchor: Option<bool>,
+) -> Result<serde_json::Value, String> {
     let mut source = load_conversation(&app, &conversation_id)?;
     if source
         .goal_state
@@ -804,6 +963,11 @@ pub(crate) async fn chat_fork_conversation(
             .map_err(crate::chat::repository::repository_error)?;
         crate::chat::goal::emit_goal_state(&app, &source);
     }
+    let Some(_send_reservation) = ChatSendReservation::try_acquire(state.inner(), &conversation_id)
+    else {
+        return Ok(serde_json::json!({ "success": false, "error": CHAT_REPLY_BUSY_ERROR }));
+    };
+    crate::chat::session_history::ensure_migrated(&mut source)?;
     let anchor_idx = find_message_index(&source, &message_id)?;
 
     let now = chrono::Local::now().timestamp();
@@ -812,6 +976,24 @@ pub(crate) async fn chat_fork_conversation(
         build_fork_messages_before_anchor(&source.messages, anchor_idx)
     } else {
         build_fork_messages(&source.messages, anchor_idx)
+    };
+
+    let _staging = crate::external_agents::import::ConversationStaging {
+        app: app.clone(),
+        id: new_id.clone(),
+    };
+    let external_cwd = if source.agent_runtime.is_external() {
+        Some(
+            crate::external_agents::workspace::resolve_effective_cwd(
+                &app,
+                &source.id,
+                source.project_id.as_deref(),
+            )?
+            .to_string_lossy()
+            .into_owned(),
+        )
+    } else {
+        None
     };
 
     // 深拷被复制消息引用的附件、artifact 和 HTML render 文件到新对话目录。
@@ -836,7 +1018,21 @@ pub(crate) async fn chat_fork_conversation(
 
     // The branch keeps the todo list as it stood at the fork point.
     let agent_todo_state = crate::chat::todo::state_from_messages(&messages, &group_selections);
-    let conversation = Conversation {
+    let builtin_history = if source.agent_runtime.is_external() {
+        None
+    } else {
+        Some(crate::chat::session_history::fork_prefix(
+            &mut source,
+            &messages,
+        )?)
+    };
+    let mut conversation = Conversation {
+        builtin_history,
+        external_history: None,
+        external_cwd: None,
+        // 分叉继承源对话的 worktree，继续在同一个工作树里改。
+        worktree: source.worktree.clone(),
+        runtime_locked: false,
         id: new_id,
         revision: 0,
         title,
@@ -854,7 +1050,11 @@ pub(crate) async fn chat_fork_conversation(
         folder: source.folder.clone(),
         project_id: source.project_id.clone(),
         set_id: source.set_id.clone(),
-        context_state: ConversationContextState::default(),
+        context_state: if source.agent_runtime.is_external() {
+            ConversationContextState::default()
+        } else {
+            source.context_state.clone()
+        },
         agent_todo_state,
         agent_plan_state: AgentPlanState::default(),
         goal_state: None,
@@ -872,10 +1072,62 @@ pub(crate) async fn chat_fork_conversation(
         }),
     };
 
-    let conversation = crate::chat::repository::repository(&app)
+    if source.agent_runtime.is_external() {
+        conversation.external_cwd = external_cwd;
+        conversation.external_history = Some(crate::chat::types::ExternalHistoryTransition::new(
+            &conversation,
+            crate::chat::types::ExternalHistoryMethod::Replay,
+        ));
+        conversation.runtime_locked = true;
+    } else {
+        let retained: std::collections::HashSet<_> = conversation
+            .messages
+            .iter()
+            .map(|message| message.id.clone())
+            .collect();
+        conversation
+            .context_state
+            .clear_boundaries
+            .retain(|boundary| retained.contains(&boundary.source_until_message_id));
+        conversation
+            .context_state
+            .compaction_boundaries
+            .retain(|boundary| {
+                retained.contains(
+                    boundary
+                        .display_after_message_id
+                        .as_ref()
+                        .unwrap_or(&boundary.source_until_message_id),
+                )
+            });
+        if conversation
+            .context_state
+            .summary
+            .as_ref()
+            .is_some_and(|summary| !retained.contains(&summary.source_until_message_id))
+        {
+            conversation.context_state.summary = None;
+        }
+        super::context::invalidate_context_measurement(&state, &mut conversation);
+        crate::chat::attachments::copy_builtin_conversation_resources(
+            app,
+            &conversation_id,
+            &mut conversation,
+        )?;
+    }
+
+    let created = crate::chat::repository::repository(&app)
         .create(&app, conversation)
-        .await
-        .map_err(crate::chat::repository::repository_error)?;
+        .await;
+    let (conversation, warning) = match created {
+        Ok(conversation) => (conversation, None),
+        Err(error @ crate::chat::repository::ConversationRepositoryError::Committed { .. }) => {
+            let (conversation, warning) =
+                crate::chat::repository::recover_committed(app, error).await?;
+            (conversation, Some(warning))
+        }
+        Err(error) => return Err(crate::chat::repository::repository_error(error)),
+    };
 
     let mut conversation = conversation;
     // 与 chat_get_conversation 一致：返回前做读时孤立工具分段对账（必须在 strip 之前——
@@ -886,6 +1138,7 @@ pub(crate) async fn chat_fork_conversation(
     Ok(serde_json::json!({
         "success": true,
         "conversation": conversation,
+        "warning": warning,
     }))
 }
 
@@ -1101,6 +1354,235 @@ mod fork_file_tests {
     }
 }
 
+async fn forget_subagents(
+    state: &AppState,
+    conversation_id: &str,
+    artifacts_dir: impl FnOnce() -> Result<std::path::PathBuf, String>,
+) -> Result<(), String> {
+    crate::chat::storage::validate_conversation_id(conversation_id)?;
+    let dir = artifacts_dir()?;
+    state
+        .forget_chat_conversation_runtime(conversation_id)
+        .await?;
+    match std::fs::remove_dir_all(&dir) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "remove sub-agent artifacts {}: {error}",
+            dir.display()
+        )),
+    }
+}
+
+#[cfg(test)]
+mod subagent_cleanup_tests {
+    use super::forget_subagents;
+    use crate::chat::sub_agent::{
+        registry::{AgentRecord, AgentStatus},
+        SubAgentManager, MAIN_AGENT_ID,
+    };
+    use std::path::Path;
+
+    #[cfg(windows)]
+    struct RunningCommand {
+        pid: u32,
+        handle: windows::Win32::Foundation::HANDLE,
+    }
+
+    #[cfg(windows)]
+    impl RunningCommand {
+        async fn start(state: &crate::state::AppState, owner: &str, cwd: &Path) -> Self {
+            use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+            let output = crate::native_tools::run_command(
+                &crate::native_tools::NativeToolWorkspace::conversation(cwd.to_owned()),
+                &serde_json::json!({
+                    "command": "powershell.exe -NoProfile -NonInteractive -Command \"Start-Sleep -Seconds 60\"",
+                    "background": true,
+                }),
+                Some(state),
+                Some(owner),
+            ).await.unwrap();
+            let pid = output
+                .lines()
+                .find_map(|line| line.strip_prefix("pid: "))
+                .unwrap()
+                .parse()
+                .unwrap();
+            Self {
+                pid,
+                handle: unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }.unwrap(),
+            }
+        }
+
+        fn stopped(&self) -> bool {
+            use windows::Win32::{
+                Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject,
+            };
+            unsafe { WaitForSingleObject(self.handle, 0) == WAIT_OBJECT_0 }
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for RunningCommand {
+        fn drop(&mut self) {
+            if !self.stopped() {
+                crate::native_tools::kill_process_group(self.pid);
+            }
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.handle);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn root_deletion_reaps_root_and_child_commands_before_removing_artifacts() {
+        let state = crate::state::test_app_state();
+        let dir = tempfile::tempdir().unwrap();
+        let artifacts = dir.path().join("conv_a");
+        std::fs::create_dir(&artifacts).unwrap();
+        register_agent(&state.sub_agents, "conv_a", "child", &artifacts);
+        register_agent(&state.sub_agents, "conv_a", "legacy", &artifacts);
+        let commands = state.background_commands_handle();
+        let child_queue =
+            state
+                .runtime_injections
+                .queue("subagent-conv_a-child", "conv_a", commands.clone());
+        let root = RunningCommand::start(&state, "conv_a", dir.path()).await;
+        let child = RunningCommand::start(&state, "subagent-conv_a-child", &artifacts).await;
+        let legacy = RunningCommand::start(&state, "subagent-conv_a-legacy", &artifacts).await;
+        let unrelated = RunningCommand::start(&state, "conv_ab", dir.path()).await;
+        let child_notice = commands
+            .snapshots(Some("subagent-conv_a-child"), false)
+            .pop()
+            .unwrap();
+        assert!(state
+            .runtime_injections
+            .shell_completed(child_notice.clone()));
+        assert!(child_queue.has_waking_input());
+
+        let result = forget_subagents(&state, "conv_a", || Ok(artifacts.clone())).await;
+        assert!(
+            root.stopped(),
+            "root process still alive when cleanup returned: {result:?}"
+        );
+        assert!(
+            child.stopped(),
+            "child process still alive when cleanup returned: {result:?}"
+        );
+        assert!(
+            legacy.stopped(),
+            "child without mailbox survived root deletion: {result:?}"
+        );
+        result.unwrap();
+        assert!(!artifacts.exists());
+        assert!(!unrelated.stopped());
+        assert!(commands.snapshots(Some("conv_a"), false).is_empty());
+        assert!(commands
+            .snapshots(Some("subagent-conv_a-child"), false)
+            .is_empty());
+        assert!(commands
+            .snapshots(Some("subagent-conv_a-legacy"), false)
+            .is_empty());
+        assert_eq!(commands.snapshots(Some("conv_ab"), false).len(), 1);
+        assert!(!child_queue.has_waking_input());
+        assert!(!state.runtime_injections.shell_completed(child_notice));
+        forget_subagents(&state, "conv_a", || Ok(artifacts.clone()))
+            .await
+            .unwrap();
+    }
+
+    fn register_agent(manager: &SubAgentManager, root: &str, id: &str, dir: &Path) {
+        manager.registry.register(AgentRecord {
+            id: id.into(),
+            root: root.into(),
+            parent_id: MAIN_AGENT_ID.into(),
+            generation: 0,
+            published: true,
+            display_name: id.into(),
+            agent_type: "task".into(),
+            status: AgentStatus::Running,
+            depth: 1,
+            child_conversation_id: format!("subagent-{root}-{id}"),
+            run_id: Some(format!("run-{id}")),
+            session_file: dir.join(format!("{id}.jsonl")),
+            output_file: dir.join(format!("{id}.md")),
+            last_activity: 0,
+            activity: None,
+        });
+    }
+
+    #[tokio::test]
+    async fn deletion_forgets_only_the_root_and_removes_its_artifacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("conv_a");
+        let other = dir.path().join("conv_ab");
+        std::fs::create_dir_all(target.join("nested")).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(target.join("nested/session.jsonl"), "target").unwrap();
+        std::fs::write(other.join("session.jsonl"), "other").unwrap();
+        let state = crate::state::test_app_state();
+        let manager = &state.sub_agents;
+        register_agent(&manager, "conv_a", "agent-a", &target);
+        register_agent(&manager, "conv_ab", "agent-b", &other);
+        let (job, cancelled) = manager
+            .jobs
+            .register("conv_a", MAIN_AGENT_ID, "agent-a", "task");
+        let (other_job, other_cancelled) =
+            manager
+                .jobs
+                .register("conv_ab", MAIN_AGENT_ID, "agent-b", "task");
+        manager.set_user_interrupted("conv_a", true);
+        manager.set_user_interrupted("conv_ab", true);
+
+        for invalid in ["", ".", "..", "../conv_ab", "conv_../conv_ab"] {
+            assert!(forget_subagents(&state, invalid, || {
+                panic!("invalid id reached the artifact resolver")
+            })
+            .await
+            .is_err());
+        }
+        assert!(
+            forget_subagents(&state, "conv_ab", || Err("path unavailable".into()))
+                .await
+                .is_err()
+        );
+        assert!(manager.registry.get("conv_ab", "agent-b").is_some());
+        assert!(other.join("session.jsonl").is_file());
+
+        forget_subagents(&state, "conv_a", || Ok(target.clone()))
+            .await
+            .unwrap();
+        assert!(!target.exists());
+        assert_eq!(
+            std::fs::read(other.join("session.jsonl"))
+                .unwrap()
+                .as_slice(),
+            b"other"
+        );
+        assert!(manager.registry.get("conv_a", "agent-a").is_none());
+        assert!(manager.registry.get("conv_ab", "agent-b").is_some());
+        assert!(manager.jobs.get(&job).is_none());
+        assert!(manager.jobs.get(&other_job).is_some());
+        assert!(*cancelled.borrow());
+        assert!(!*other_cancelled.borrow());
+        assert!(!manager.user_interrupted("conv_a"));
+        assert!(manager.user_interrupted("conv_ab"));
+        forget_subagents(&state, "conv_a", || Ok(target.clone()))
+            .await
+            .unwrap();
+
+        let file = dir.path().join("conv_bad");
+        std::fs::write(&file, "keep").unwrap();
+        let error = forget_subagents(&state, "conv_bad", || Ok(file.clone()))
+            .await
+            .unwrap_err();
+        assert!(error.contains("remove sub-agent artifacts"), "{error}");
+        assert_eq!(std::fs::read(&file).unwrap().as_slice(), b"keep");
+        assert!(other.join("session.jsonl").is_file());
+    }
+}
+
 /// 删除对话
 #[tauri::command]
 pub(crate) async fn chat_delete_conversation(
@@ -1108,17 +1590,13 @@ pub(crate) async fn chat_delete_conversation(
     state: tauri::State<'_, crate::state::AppState>,
     conversation_id: String,
 ) -> Result<serde_json::Value, String> {
-    let runtime = crate::chat::sub_agent::control::runtime(&app)?;
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        runtime.delete_conversation(&conversation_id),
-    )
-    .await
-    .map_err(|_| {
-        "Sub-agent cleanup is still pending; retry deletion after it ends".to_string()
-    })??;
+    let artifacts = crate::chat::sub_agent::registry::artifacts_dir(&app, &conversation_id)?;
     // 删对话即终止其持久外部 CLI 会话（actor 关闭子进程）并清掉跨重启 resume 句柄。
-    state.external_live_sessions().remove(&conversation_id);
+    state.cancel_chat_generation(&conversation_id);
+    let _retirement = state
+        .external_live_sessions()
+        .retire_conversation(&conversation_id)
+        .await?;
     crate::external_agents::session::clear_live_handle(&app, &conversation_id);
     // 该对话起的后台命令也一并收掉。它们本来只在退出应用时统一清（跨轮存活是有意的），
     // 但一个还在跑的 dev server 会把 cwd 钉在对话工作区里，Windows 上直接导致工作区
@@ -1132,6 +1610,7 @@ pub(crate) async fn chat_delete_conversation(
     // 顺手清掉该对话在内存里按 conversation_id 累积的运行态小 map（stream 代际计数 /
     // 会话级工具同意），它们只插不删、严格无界——对话删了便永远不会再被引用。
     state.forget_chat_conversation_runtime(&conversation_id);
+    forget_subagents(&state, &conversation_id, || Ok(artifacts)).await?;
     let warnings = crate::chat::repository::repository(&app)
         .delete(&app, &conversation_id)
         .await
@@ -1480,31 +1959,32 @@ pub(crate) async fn chat_bulk_delete_conversations(
     let mut deleted = 0usize;
     let mut warnings: Vec<String> = Vec::new();
     for conversation_id in ids {
-        let runtime = crate::chat::sub_agent::control::runtime(&app)?;
-        if !matches!(
-            tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                runtime.delete_conversation(&conversation_id)
-            )
-            .await,
-            Ok(Ok(()))
-        ) {
-            warnings.push(format!(
-                "{conversation_id}: sub-agent cleanup is still pending"
-            ));
-            continue;
-        }
+        let artifacts =
+            match crate::chat::sub_agent::registry::artifacts_dir(&app, &conversation_id) {
+                Ok(artifacts) => artifacts,
+                Err(error) => {
+                    warnings.push(format!("{conversation_id}: {error}"));
+                    continue;
+                }
+            };
         // 与单条删除一致：外部 CLI 会话 / 后台命令 / 运行态小 map 都先清，
         // 否则工作区被占着时副产物清理会失败，用户体感「删不掉」。
-        state.external_live_sessions().remove(&conversation_id);
+        state.cancel_chat_generation(&conversation_id);
+        let _retirement = match state
+            .external_live_sessions()
+            .retire_conversation(&conversation_id)
+            .await
+        {
+            Ok(retirement) => retirement,
+            Err(error) => {
+                warnings.push(format!("{conversation_id}: {error}"));
+                continue;
+            }
+        };
         crate::external_agents::session::clear_live_handle(&app, &conversation_id);
-        let killed = state
-            .background_commands_handle()
-            .kill_for_conversation(&conversation_id);
-        if killed > 0 {
-            eprintln!(
-                "Bulk-deleted conversation {conversation_id}: killed {killed} background command(s)"
-            );
+        if let Err(error) = forget_subagents(&state, &conversation_id, || Ok(artifacts)).await {
+            warnings.push(format!("{conversation_id}: {error}"));
+            continue;
         }
         state.forget_chat_conversation_runtime(&conversation_id);
         match crate::chat::repository::repository(&app)
@@ -1549,7 +2029,11 @@ pub(super) fn apply_group_selection(
     if conversation.group_selections.get(&group_id) == Some(&message_id) {
         return Ok(());
     }
-    conversation.select_group_answer(group_id, message_id);
+    if conversation.agent_runtime.is_external() {
+        conversation.select_group_answer(group_id, message_id);
+    } else {
+        crate::chat::session_history::select_group_answer(conversation, &group_id, &message_id)?;
+    }
     if !conversation.agent_runtime.is_external() {
         super::context::invalidate_context_measurement(state, conversation);
         conversation.context_state.cache_hit_rate =
@@ -1575,12 +2059,24 @@ pub(crate) async fn chat_set_group_selection(
     if group_id.is_empty() || message_id.is_empty() {
         return Err("group_id 与 message_id 不能为空".to_string());
     }
-    let mut conversation = crate::chat::repository::repository(&app)
+    let Some(_send_reservation) = ChatSendReservation::try_acquire(state.inner(), &conversation_id)
+    else {
+        return Ok(serde_json::json!({ "success": false, "error": CHAT_REPLY_BUSY_ERROR }));
+    };
+    let selected = crate::chat::repository::repository(&app)
         .mutate(&app, &conversation_id, |conversation| {
             apply_group_selection(&state, conversation, group_id, message_id)
         })
-        .await
-        .map_err(crate::chat::repository::repository_error)?;
+        .await;
+    let (mut conversation, warning) = match selected {
+        Ok(conversation) => (conversation, None),
+        Err(error @ crate::chat::repository::ConversationRepositoryError::Committed { .. }) => {
+            let (conversation, warning) =
+                crate::chat::repository::recover_committed(&app, error).await?;
+            (conversation, Some(warning))
+        }
+        Err(error) => return Err(crate::chat::repository::repository_error(error)),
+    };
 
     emit_chat_context_state(
         &app,
@@ -1592,7 +2088,106 @@ pub(crate) async fn chat_set_group_selection(
     Ok(serde_json::json!({
         "success": true,
         "conversation": conversation,
+        "warning": warning,
     }))
+}
+
+#[tauri::command]
+pub(crate) async fn chat_get_branches(
+    app: AppHandle,
+    conversation_id: String,
+) -> Result<serde_json::Value, String> {
+    let conversation = crate::chat::repository::repository(&app)
+        .get(&app, &conversation_id)
+        .await
+        .map_err(crate::chat::repository::repository_error)?;
+    let Some(history) = &conversation.builtin_history else {
+        return Ok(serde_json::json!({"success":true,"branches":[]}));
+    };
+    let label = |messages: &[ChatMessage]| {
+        messages
+            .iter()
+            .rev()
+            .find(|message| !message.content.trim().is_empty())
+            .map(|message| truncate_chars(message.content.trim(), 48))
+            .unwrap_or_else(|| "空白分支".into())
+    };
+    let mut branches: Vec<_> = history.archived_branches.iter().map(|branch| serde_json::json!({"id":branch.id,"label":label(&branch.messages),"active":false})).collect();
+    branches.push(serde_json::json!({"id":history.active_branch_id,"label":label(&conversation.messages),"active":true}));
+    Ok(serde_json::json!({"success":true,"branches":branches}))
+}
+
+#[tauri::command]
+pub(crate) async fn chat_switch_branch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    conversation_id: String,
+    branch_id: String,
+) -> Result<serde_json::Value, String> {
+    let Some(_reservation) = ChatSendReservation::try_acquire(state.inner(), &conversation_id)
+    else {
+        return Ok(serde_json::json!({"success":false,"error":CHAT_REPLY_BUSY_ERROR}));
+    };
+    let result = crate::chat::repository::repository(&app)
+        .mutate(&app, &conversation_id, |conversation| {
+            crate::chat::session_history::switch_branch(conversation, &branch_id)?;
+            restore_todo_state_from_history(conversation);
+            if let Some(goal) = conversation
+                .goal_state
+                .as_mut()
+                .filter(|goal| crate::chat::goal::is_running(goal.status))
+            {
+                goal.version += 1;
+                goal.status = crate::chat::types::GoalStatus::Paused;
+                goal.status_reason = Some("Paused before switching history branch".into());
+                goal.active_run_id = None;
+                goal.updated_at = chrono::Local::now().timestamp();
+            }
+            super::context::invalidate_context_measurement(&state, conversation);
+            Ok(())
+        })
+        .await;
+    let (mut conversation, warning) = match result {
+        Ok(conversation) => (conversation, None),
+        Err(error @ crate::chat::repository::ConversationRepositoryError::Committed { .. }) => {
+            let (conversation, warning) =
+                crate::chat::repository::recover_committed(&app, error).await?;
+            (conversation, Some(warning))
+        }
+        Err(error) => return Err(crate::chat::repository::repository_error(error)),
+    };
+    emit_chat_context_state(
+        &app,
+        &conversation.id,
+        conversation.revision,
+        &conversation.context_state,
+    );
+    crate::chat::goal::emit_goal_state(&app, &conversation);
+    strip_transcripts_for_frontend(&mut conversation);
+    Ok(serde_json::json!({"success":true,"conversation":conversation,"warning":warning}))
+}
+
+pub(super) fn prepare_reply_with_model_history(
+    conversation: &mut Conversation,
+    retained: &[ChatMessage],
+) -> Result<Box<crate::chat::session_history::BuiltinHistory>, String> {
+    crate::chat::session_history::admit_pending_reports(conversation)?;
+    let mut prefix =
+        crate::chat::session_history::fork_prefix(&mut conversation.clone(), retained)?;
+    prefix.active_branch_id = conversation
+        .builtin_history
+        .as_ref()
+        .ok_or("Missing canonical history")?
+        .active_branch_id
+        .clone();
+    let state = conversation
+        .builtin_history
+        .as_mut()
+        .expect("Migrated history");
+    let mut shared = prefix.snapshot.clone().into_history();
+    shared.switch_branch(state.snapshot.active_leaf())?;
+    state.snapshot = shared.snapshot()?;
+    Ok(prefix)
 }
 
 /// 对最后一轮同一问题再请一个模型作答。已有回答保留，新回答作为多答组的一列。
@@ -1606,16 +2201,17 @@ pub(crate) async fn chat_reply_with_model(
     model: String,
     group_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    let Some(_send_reservation) = ChatSendReservation::try_acquire(state.inner(), &conversation_id)
+    let Some(send_reservation) = ChatSendReservation::try_acquire(state.inner(), &conversation_id)
     else {
         return Ok(serde_json::json!({
             "success": false,
             "error": CHAT_REPLY_BUSY_ERROR,
         }));
     };
+    let interruption_epoch = send_reservation.interruption_epoch();
 
     let repository = crate::chat::repository::repository(&app);
-    let conversation = repository
+    let mut conversation = repository
         .get(&app, &conversation_id)
         .await
         .map_err(crate::chat::repository::repository_error)?;
@@ -1662,10 +2258,45 @@ pub(crate) async fn chat_reply_with_model(
     }
     let last_user_image_paths =
         stored_image_paths_for_attachments(&app, &conversation_id, &user_message.attachments)?;
+    if !state
+        .sub_agents
+        .resume_user_turn(&conversation_id, interruption_epoch)
+    {
+        strip_transcripts_for_frontend(&mut conversation);
+        return Ok(serde_json::json!({ "success": true, "conversation": conversation }));
+    }
     let user_skill_id = prep.user_skill_id.clone();
 
     let mut arm_conversation = conversation.clone();
-    arm_conversation.messages.truncate(prep.user_index + 1);
+    let removed = arm_conversation.messages.split_off(prep.user_index + 1);
+    arm_conversation
+        .messages
+        .extend(removed.into_iter().filter(is_subagent_report));
+    let mut prefix = None;
+    let prepared = repository
+        .mutate_expected(
+            &app,
+            &conversation_id,
+            Some(conversation.revision),
+            |latest| {
+                prefix = Some(prepare_reply_with_model_history(
+                    latest,
+                    &arm_conversation.messages,
+                )?);
+                Ok(())
+            },
+        )
+        .await;
+    let preparation_warning;
+    (conversation, preparation_warning) = match prepared {
+        Ok(latest) => (latest, None),
+        Err(error @ crate::chat::repository::ConversationRepositoryError::Committed { .. }) => {
+            let (latest, warning) = crate::chat::repository::recover_committed(&app, error).await?;
+            (latest, Some(warning))
+        }
+        Err(error) => return Err(crate::chat::repository::repository_error(error)),
+    };
+    arm_conversation.builtin_history = prefix;
 
     let arm = ReplyArm {
         group_id: prep.group_id.clone(),
@@ -1686,10 +2317,11 @@ pub(crate) async fn chat_reply_with_model(
         crate::chat::agent::AgentRunEntry::Send,
         Some(&arm),
         false,
+        None,
     )
     .await;
 
-    let (produced, terminal) = match outcome {
+    let (produced, history, terminal) = match outcome {
         Ok(result) if result.message.is_some() => {
             let message = result.message.expect("checked");
             let outcome_label = message
@@ -1699,6 +2331,7 @@ pub(crate) async fn chat_reply_with_model(
             let content = message.content.clone();
             (
                 Some(message),
+                result.history,
                 result.run_id.map(|id| (id, outcome_label, content)),
             )
         }
@@ -1720,6 +2353,7 @@ pub(crate) async fn chat_reply_with_model(
             return Ok(serde_json::json!({
                 "success": true,
                 "conversation": latest,
+                "warning": preparation_warning,
             }));
         }
         Ok(result) => {
@@ -1735,6 +2369,7 @@ pub(crate) async fn chat_reply_with_model(
             let content = message.content.clone();
             (
                 Some(message),
+                result.history,
                 result.run_id.map(|id| (id, "error".to_string(), content)),
             )
         }
@@ -1747,6 +2382,7 @@ pub(crate) async fn chat_reply_with_model(
             return Ok(serde_json::json!({
                 "success": true,
                 "conversation": latest,
+                "warning": preparation_warning,
             }));
         }
         Err(err) => {
@@ -1758,7 +2394,7 @@ pub(crate) async fn chat_reply_with_model(
                 run_entry,
                 user_skill_id.as_deref(),
             );
-            (Some(message), None)
+            (Some(message), None, None)
         }
     };
 
@@ -1772,13 +2408,22 @@ pub(crate) async fn chat_reply_with_model(
             "success": false,
             "error": "换模型回答失败",
             "conversation": latest,
+            "warning": preparation_warning,
         }));
     };
 
     let group_id_for_apply = prep.group_id.clone();
+    let source_branch_id = conversation
+        .builtin_history
+        .as_ref()
+        .map(|history| history.active_branch_id.clone());
     let state_ref = state.inner();
-    let mut latest = repository
+    let app_ref = &app;
+    let applied = repository
         .mutate(&app, &conversation_id, move |latest| {
+            if let Some(branch_id) = source_branch_id.as_deref() {
+                super::messages::validate_reply_history_branch(latest, branch_id)?;
+            }
             let prep = prepare_reply_with_model(
                 latest,
                 &message_id,
@@ -1786,14 +2431,36 @@ pub(crate) async fn chat_reply_with_model(
                 &model,
                 Some(&group_id_for_apply),
             )?;
-            apply_reply_with_model_result(latest, &prep, produced);
+            if let Some(history) = history {
+                super::messages::commit_reply_history(
+                    app_ref,
+                    latest,
+                    &produced.id,
+                    history,
+                    false,
+                )?;
+            }
+            apply_reply_with_model_result(latest, &prep, produced)?;
             if !latest.agent_runtime.is_external() {
                 super::context::invalidate_context_measurement(state_ref, latest);
             }
             Ok(())
         })
-        .await
-        .map_err(crate::chat::repository::repository_error)?;
+        .await;
+    let (mut latest, warning) = match applied {
+        Ok(latest) => (latest, preparation_warning),
+        Err(error @ crate::chat::repository::ConversationRepositoryError::Committed { .. }) => {
+            let (latest, warning) = crate::chat::repository::recover_committed(&app, error).await?;
+            (
+                latest,
+                Some(match preparation_warning {
+                    Some(previous) => format!("{previous}\n{warning}"),
+                    None => warning,
+                }),
+            )
+        }
+        Err(error) => return Err(crate::chat::repository::repository_error(error)),
+    };
 
     for attempt in 0..2 {
         match compute_context_state(&app, &state, &latest, None, &[]).await {
@@ -1841,5 +2508,6 @@ pub(crate) async fn chat_reply_with_model(
     Ok(serde_json::json!({
         "success": true,
         "conversation": latest,
+        "warning": warning,
     }))
 }

@@ -21,6 +21,7 @@ type ClearChatDecision = 'busy' | 'cancelled' | 'confirmed'
 interface NavigationPorts {
   currentConversation: () => Conversation | null
   currentConversationId: () => string | null
+  listPopouts: () => Promise<ReadonlySet<string>>
   readConversation: (conversationId: string) => Promise<Conversation>
   readConversationWindow?: (conversationId: string) => Promise<Conversation>
   readHistoryPage: (conversationId: string, before: number) => Promise<ConversationHistoryPage>
@@ -38,6 +39,8 @@ interface NavigationPorts {
   /** Synchronously drop local execution state, optionally clear this view, and refresh the list. */
   finalizeDeletedChat: (conversationId: string, clearCurrentView: boolean) => void
   reportClearError: (conversationId: string, message: string) => void
+  focusPopout: (conversationId: string) => void
+  occupyPopout: (conversationId: string) => void
   prepareSelection: (focusMessageId: string | null, fresh: boolean) => void
   showHistoryTarget: (conversation: Conversation, messageId: string) => void
   reportHistoryError: (conversationId: string, message: string | null) => void
@@ -53,6 +56,7 @@ interface ReloadOptions {
   embedded?: boolean
   force?: boolean
   transitionRequestId?: number
+  loadPoppedOut?: boolean
   initialWindow?: boolean
   /** An execution permit may expire while the read is pending. */
   canCommit?: () => boolean
@@ -220,13 +224,23 @@ export function createChatNavigationController(ports: NavigationPorts) {
         && ports.currentConversationId() === conversationId
         && startingConversationId === conversationId
     }
-    // Yield once before committing so a navigation superseded during the same
-    // tick (e.g. a second selectConversation) is rejected before any read starts.
-    const lease = await awaitCurrentConversationNavigation(Promise.resolve(new Set<string>()), canCommitResult)
-    if (lease.status === 'stale') return
+    const ownership = await awaitCurrentConversationNavigation(
+      options?.loadPoppedOut ? Promise.resolve(new Set<string>()) : ports.listPopouts(),
+      canCommitResult,
+    )
+    if (ownership.status === 'stale') return
+    if (ownership.value.has(conversationId)) {
+      ports.occupyPopout(conversationId)
+      if (transitionRequestId !== undefined) {
+        completeConversationTransition(conversationId, transitionRequestId)
+      }
+      return
+    }
     if (ports.isConversationInFlight(conversationId) && !options?.force) return
     try {
-      const conversation = await (options?.initialWindow && !ports.isConversationInFlight(conversationId)
+      // A run appends drafts to its own journal; the stored history a window
+      // is cut from is the same whether or not the conversation is running.
+      const conversation = await (options?.initialWindow
         ? (ports.readConversationWindow?.(conversationId) ?? ports.readConversation(conversationId))
         : ports.readConversation(conversationId))
       const transition = getConversationTransitionSnapshot()
@@ -283,24 +297,34 @@ export function createChatNavigationController(ports: NavigationPorts) {
       const inFlight = getConversationTransitionSnapshot()
       if (inFlight.loading && inFlight.targetConversationId !== conversationId) leaveConversation()
       const navigationLease = captureConversationNavigation()
-      const lease = await awaitCurrentConversationNavigation(
-        Promise.resolve(new Set<string>()),
+      const ownership = await awaitCurrentConversationNavigation(
+        ports.listPopouts(),
         () => isCurrentConversationNavigation(navigationLease),
       )
-      if (lease.status === 'stale') return
+      if (ownership.status === 'stale') return
+      if (ownership.value.has(conversationId)) {
+        ports.focusPopout(conversationId)
+        ports.occupyPopout(conversationId)
+        return
+      }
       ports.prepareSelection(hint?.focusMessageId ?? null, false)
       syncConversationRoute(conversationId)
       return
     }
     const requestId = beginConversationTransition(conversationId)
-    const lease = await awaitCurrentConversationNavigation(
-      Promise.resolve(new Set<string>()),
+    const ownership = await awaitCurrentConversationNavigation(
+      ports.listPopouts(),
       () => isCurrentConversationTransition(requestId, conversationId),
     )
-    if (lease.status === 'stale') return
+    if (ownership.status === 'stale') return
+    if (ownership.value.has(conversationId)) {
+      ports.focusPopout(conversationId)
+      ports.occupyPopout(conversationId)
+      return
+    }
     ports.prepareSelection(hint?.focusMessageId ?? null, true)
     try {
-      const conversation = await ((hint?.focusMessageId || ports.isConversationInFlight(conversationId))
+      const conversation = await (hint?.focusMessageId
         ? ports.readConversation(conversationId)
         : (ports.readConversationWindow?.(conversationId) ?? ports.readConversation(conversationId)))
       if (!isCurrentConversationTransition(requestId, conversationId)) return
@@ -315,6 +339,16 @@ export function createChatNavigationController(ports: NavigationPorts) {
       forgetRememberedChatRoute()
       syncConversationRoute(null)
       cancelConversationTransition(requestId)
+    }
+  }
+
+  const reconcilePopouts = async (previous: ReadonlySet<string>, next: ReadonlySet<string>) => {
+    const currentId = ports.currentConversationId()
+    if (!currentId) return
+    if (next.has(currentId) && !previous.has(currentId)) {
+      ports.occupyPopout(currentId)
+    } else if (previous.has(currentId) && !next.has(currentId)) {
+      await reloadConversation(currentId, { force: true, loadPoppedOut: true })
     }
   }
 
@@ -333,6 +367,7 @@ export function createChatNavigationController(ports: NavigationPorts) {
     openConversation,
     reloadConversation,
     selectConversation,
+    reconcilePopouts,
     syncConversationRoute,
   }
 }

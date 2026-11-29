@@ -1,56 +1,40 @@
 // Background tasks 面板：内置 run_command 后台作业 + 外部 CLI（claude）自报的后台任务。
 // Running（可停止）/ Finished（可清空）两段，2.5s 轮询；inactive 时停轮询（同兄弟面板惯例）。
-import { useRef } from 'react'
-import { Bot, Square, TerminalSquare } from 'lucide-react'
+import { Square } from 'lucide-react'
 import { api, type BackgroundTaskInfo } from '../../api/tauri'
 import { i18n, type Lang } from '../../components/i18n'
-import { partitionTasks } from '../backgroundTasks'
-import { updateBackgroundTasks, useBackgroundTasks } from '../useBackgroundTasks'
-
-function formatElapsed(secs: number): string {
-  if (secs < 60) return `${secs}s`
-  const m = Math.floor(secs / 60)
-  const s = secs % 60
-  return `${m}m${s.toString().padStart(2, '0')}s`
-}
+import { IconButton } from '../../components/Button'
+import { notifyError } from '../../components/appNoticeStore'
+import { formatTaskElapsed, partitionTasks } from '../backgroundTasks'
+import { stopBackgroundTask, updateBackgroundTasks, useBackgroundTasks } from '../useBackgroundTasks'
+import { SubagentTaskList } from '../AgentHub'
+import { useSubagentRoster } from '../useSubagentRoster'
+import { BackgroundTaskIcon } from './BackgroundTaskIcon'
 
 function TaskGlyph({ kind }: { kind: string }) {
-  const isAgent = kind === 'local_agent' || kind === 'remote_agent'
-  const Icon = isAgent ? Bot : TerminalSquare
-  return <Icon size={14} strokeWidth={1.8} className="mt-0.5 shrink-0 text-neutral-400" />
+  return <BackgroundTaskIcon kind={kind} size={14} strokeWidth={1.8} className="mt-0.5 shrink-0 text-neutral-400" />
 }
 
 type BackgroundTasksPanelProps = {
-  hideEmpty?: boolean
   active: boolean
   lang: Lang
   /** 面板按对话隔离：只展示当前对话自己的任务。null = 还没有对话（新建未发送）。 */
   conversationId: string | null
 }
 
-export function BackgroundTasksPanel({ active, lang, conversationId, hideEmpty = false }: BackgroundTasksPanelProps) {
+export function BackgroundTasksPanel({ active, lang, conversationId }: BackgroundTasksPanelProps) {
   const t = i18n[lang]
   const tasks = useBackgroundTasks(conversationId, active)
-  const stopping = useRef<Set<string>>(new Set())
+  const { roster } = useSubagentRoster(active ? conversationId : null)
 
   const { running, finished } = partitionTasks(tasks)
 
   const stop = async (task: BackgroundTaskInfo) => {
-    if (!conversationId || stopping.current.has(task.id)) return
-    stopping.current.add(task.id)
+    if (!conversationId) return
     try {
-      if (task.source === 'builtin') {
-        await api.chatKillBackgroundCommand(task.id)
-      } else {
-        await api.chatStopExternalBackgroundTask(task.conversationId ?? '', task.id)
-      }
-      updateBackgroundTasks(conversationId, (prev) =>
-        prev.map((item) => (item.id === task.id ? { ...item, status: 'stopped' as const } : item)),
-      )
-    } catch {
-      // leave it; next poll reflects the real state
-    } finally {
-      stopping.current.delete(task.id)
+      await stopBackgroundTask(conversationId, task)
+    } catch (error) {
+      notifyError(error instanceof Error ? error.message : String(error))
     }
   }
 
@@ -71,10 +55,9 @@ export function BackgroundTasksPanel({ active, lang, conversationId, hideEmpty =
         ? t.chatBgStatusFailed
         : t.chatBgStatusStopped
 
-  if (tasks.length === 0) {
-    if (hideEmpty) return null
+  if (tasks.length === 0 && !roster?.agents.length) {
     return (
-      <div className="grid flex-1 place-items-center px-6 text-center text-[12.5px] text-neutral-400 dark:text-neutral-500">
+      <div className="grid flex-1 place-items-center px-6 text-center text-[12px] text-neutral-400 dark:text-neutral-500">
         {t.chatBgEmpty}
       </div>
     )
@@ -82,8 +65,9 @@ export function BackgroundTasksPanel({ active, lang, conversationId, hideEmpty =
 
   return (
     <div className="shrink-0 px-2 py-2">
+      {conversationId && roster && <SubagentTaskList key={conversationId} conversationId={conversationId} roster={roster} />}
       {running.length > 0 && (
-        <div className="px-1 py-1.5 text-[12px] font-medium text-neutral-500 dark:text-neutral-400">
+        <div className="px-1 py-1.5 text-[12px] font-medium text-neutral-500">
           {t.chatBgRunning} · {running.length}
         </div>
       )}
@@ -95,32 +79,31 @@ export function BackgroundTasksPanel({ active, lang, conversationId, hideEmpty =
           <TaskGlyph kind={task.kind} />
           <div className="min-w-0 flex-1">
             <div
-              className="truncate font-mono text-[12.5px] text-neutral-800"
+              className="truncate font-mono text-[12px] text-neutral-800"
               title={task.title}
             >
               {task.title}
             </div>
             <div className="mt-0.5 truncate text-[11px] text-neutral-400" title={task.summary ?? undefined}>
               {task.pid != null ? `pid ${task.pid} · ` : ''}
-              {formatElapsed(task.elapsedSecs)}
+              {formatTaskElapsed(task.elapsedSecs)}
               {/* 运行中的 summary 是进度尾巴（子代理的 task_progress：tokens · tools · 最近工具） */}
               {task.summary ? ` · ${task.summary}` : ''}
             </div>
           </div>
-          <button
-            type="button"
+          <IconButton
+            variant="danger"
             onClick={() => void stop(task)}
-            className="grid size-7 shrink-0 place-items-center rounded-md text-neutral-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/30 dark:hover:text-red-300"
             title={t.chatKill}
-            aria-label={t.chatKillNamed.replace('{name}', task.title)}
+            label={t.chatKillNamed.replace('{name}', task.title)}
           >
-            <Square size={13} strokeWidth={2} fill="currentColor" />
-          </button>
+            <Square strokeWidth={2} fill="currentColor" />
+          </IconButton>
         </div>
       ))}
       {finished.length > 0 && (
         <div className="flex items-center justify-between px-1 py-1.5">
-          <span className="text-[12px] font-medium text-neutral-500 dark:text-neutral-400">
+          <span className="text-[12px] font-medium text-neutral-500">
             {t.chatBgFinished} · {finished.length}
           </span>
           <button
@@ -138,7 +121,7 @@ export function BackgroundTasksPanel({ active, lang, conversationId, hideEmpty =
             <TaskGlyph kind={task.kind} />
             <div className="min-w-0 flex-1">
               <div
-                className="truncate font-mono text-[12.5px] text-neutral-600"
+                className="truncate font-mono text-[12px] text-neutral-600"
                 title={task.title}
               >
                 {task.title}

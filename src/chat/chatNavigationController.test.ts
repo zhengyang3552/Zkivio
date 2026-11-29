@@ -35,6 +35,7 @@ function setup(withWindow = false) {
   const ownership = deferred<ReadonlySet<string>>()
   const shown: string[] = []
   const errors: string[] = []
+  const occupyPopout = vi.fn()
   const prepareNewConversation = vi.fn()
   const clearEmptyChat = vi.fn()
   const requestClearChat = vi.fn((): 'busy' | 'cancelled' | 'confirmed' => 'confirmed')
@@ -51,6 +52,7 @@ function setup(withWindow = false) {
   const controller = createChatNavigationController({
     currentConversation: () => current,
     currentConversationId: () => current?.id ?? null,
+    listPopouts: () => ownership.promise,
     readHistoryPage: () => {
       const pending = deferred<ConversationHistoryPage>()
       pages.push(pending)
@@ -77,6 +79,8 @@ function setup(withWindow = false) {
     cancelDeletedRun,
     finalizeDeletedChat,
     reportClearError,
+    focusPopout: vi.fn(),
+    occupyPopout,
     prepareSelection: vi.fn(),
     showHistoryTarget,
     reportHistoryError,
@@ -88,7 +92,7 @@ function setup(withWindow = false) {
     discardConversation: (_id, error) => { errors.push(error.message) },
   })
   return {
-    controller, ownership, reads, readStarted, windowReads, windowStarted, shown, errors,
+    controller, ownership, reads, readStarted, windowReads, windowStarted, shown, errors, occupyPopout,
     prepareNewConversation, clearEmptyChat, requestClearChat, deleteConversation,
     cancelDeletedRun, finalizeDeletedChat, reportClearError,
     showHistoryTarget, reportHistoryError,
@@ -233,6 +237,30 @@ describe('chat navigation controller', () => {
 
   it('uses the first window when restoring a route on startup', async () => {
     const state = setup(true)
+    const loading = state.controller.loadRouteConversation('a')
+    state.ownership.resolve(new Set())
+    expect(await state.windowStarted.promise).toBe('a')
+    state.windowReads.get('a')!.resolve(conversation('a'))
+    await loading
+    expect(state.shown).toEqual(['a'])
+    expect(state.reads.size).toBe(0)
+  })
+
+  it('uses the first window for a conversation that is still running', async () => {
+    const state = setup(true)
+    state.setInFlight(true)
+    const selecting = state.controller.selectConversation('a')
+    state.ownership.resolve(new Set())
+    expect(await state.windowStarted.promise).toBe('a')
+    state.windowReads.get('a')!.resolve(conversation('a'))
+    await selecting
+    expect(state.shown).toEqual(['a'])
+    expect(state.reads.size).toBe(0)
+  })
+
+  it('uses the first window when a restored route is still running', async () => {
+    const state = setup(true)
+    state.setInFlight(true)
     const loading = state.controller.loadRouteConversation('a')
     state.ownership.resolve(new Set())
     expect(await state.windowStarted.promise).toBe('a')
@@ -394,6 +422,15 @@ describe('chat navigation controller', () => {
     expect(shown).toEqual([])
     expect(reads.has('a')).toBe(false)
     expect(window.location.hash).toBe('#chat/a')
+  })
+
+  it('reconciles popout entry by replacing the main-window conversation without reading its messages', async () => {
+    const { controller, reads, occupyPopout, setCurrent } = setup()
+    setCurrent(conversation('a'))
+    await controller.reconcilePopouts(new Set(), new Set(['a']))
+
+    expect(occupyPopout).toHaveBeenCalledWith('a')
+    expect(reads.size).toBe(0)
   })
 
   it('opens a different conversation by route and does not start a duplicate read', async () => {

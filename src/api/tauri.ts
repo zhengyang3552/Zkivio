@@ -24,7 +24,7 @@ import type { GoalState } from './goalContracts'
 import { normalizeGitDiffStat, normalizeGitRepoState, type GitSnapshot } from './dockContracts'
 import type { ThemeDefinition } from '../theme/types'
 
-import type { WebDavConfig, WebDavConfigInput, WebDavBackup, WebDavBackupKind, WebDavDownload } from '../generated/webdav'
+import type { WebDavConfig, WebDavConfigInput, WebDavBackup, WebDavDownload, WebDavBackupKind } from '../generated/webdav'
 
 // ========== 类型定义 ==========
 
@@ -42,6 +42,43 @@ export interface ThinkingCapabilities {
 
 /** 是否运行在 Tauri 运行时(而非纯浏览器/SSR) */
 export const isTauriRuntime = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+
+export type LensWebSearchResult = {
+  title: string
+  url: string
+  content: string
+  publishedDate?: string | null
+  score?: number | null
+}
+
+export type LensWebSearchState = {
+  status: 'searching' | 'done' | 'skipped' | 'error'
+  query?: string
+  reason?: string
+  results?: LensWebSearchResult[]
+  error?: string
+}
+
+// Lens 多轮对话消息类型（视觉模型）
+// reasoning：推理模型（DeepSeek-R1 等）的思维链文本，仅本地展示，不回传后端
+export type ExplainMessage = {
+  role: 'user' | 'assistant'
+  content: string
+  reasoning?: string
+  webSearch?: LensWebSearchState
+}
+
+// Lens 流式输出负载（事件名 lens-stream）
+// reasoningDelta：思维链增量（推理模型才会有）
+export type LensStreamPayload = {
+  imageId: string
+  kind: 'answer'
+  delta: string
+  reasoningDelta?: string
+  done?: boolean
+  reason?: 'done' | 'cancelled' | 'error'
+  full?: string
+}
 
 export type ChatStreamSegment = GeneratedChatSegmentPayload
 
@@ -289,14 +326,18 @@ export type ChatSubagentPayload = {
   parentConversationId: string
   parentRunId: string
   parentToolCallId: string
+  externalSessionId?: string
   taskId: string
   name: string
   /** 子代理实际运行的模型（含全局 Subagent 模型覆盖后的结果）。 */
   model?: string
   depth: number
-  status: 'running' | 'completed' | 'failed' | 'cancelled'
+  status: 'pending' | 'running' | 'completed' | 'failed' | 'cancelled' | 'aborted' | 'stopped'
   preview?: string
   steps?: string[]
+  generation?: number | null
+  childRunId?: string | null
+  progress?: unknown
 }
 
 export type AskUserPhase = 'awaiting' | 'answered' | 'skipped' | 'timeout' | 'cancelled'
@@ -338,6 +379,7 @@ export type ChatUserPromptPayload = {
   conversationId: string
   runId: string
   messageId?: string
+  interactionId: string
   toolCallId: string
   id?: string
   name: string
@@ -350,6 +392,7 @@ export type ChatToolConfirmPayload = {
   conversationId: string
   runId: string
   messageId?: string
+  interactionId: string
   toolCallId: string
   name: string
   source: string
@@ -417,6 +460,20 @@ export type ChatMcpServer = {
   }
 }
 
+/** 单个 CLI 的 MCP 扫描分组。available = 该 CLI 配置文件存在（与是否解析出 server 无关）。 */
+export type CliMcpGroup = {
+  available: boolean
+  servers: ChatMcpServer[]
+}
+
+/** 从本地 CLI 导入 MCP 的扫描结果（Claude Code / Codex / OpenCode / Pi 四组）。 */
+export type CliImportScan = {
+  claude: CliMcpGroup
+  codex: CliMcpGroup
+  opencode: CliMcpGroup
+  pi: CliMcpGroup
+}
+
 /** MCP 持久连接状态，与后端 McpServerState（serde tag="kind"）一一对应。 */
 export type McpServerState =
   | { kind: 'connecting' }
@@ -424,12 +481,19 @@ export type McpServerState =
   | { kind: 'error'; message: string }
   | { kind: 'disconnected' }
 
+/** 后端校验并转换为 PNG 的 MCP 服务图标。 */
+export type McpServerIcon = {
+  src: string
+  theme?: 'light' | 'dark' | null
+}
+
 /** chat_mcp_server_status 命令返回的状态快照。 */
 export type McpServerStatus = {
   serverId: string
   state: McpServerState
   handshakeCount: number
   stderrTail: string
+  icons?: McpServerIcon[]
 }
 
 /** mcp-server-state 事件载荷。serverName 在 reload/reap 路径可能缺省。 */
@@ -437,6 +501,7 @@ export type McpServerStatePayload = {
   serverId: string
   serverName?: string | null
   state: McpServerState
+  icons?: McpServerIcon[]
 }
 
 export type ChatNativeToolsConfig = {
@@ -620,6 +685,8 @@ export type ChatHookPayload = {
 }
 
 export type ChatToolsConfig = {
+  toolsOnDemand?: boolean
+  lspServers?: { command: string; args: string[]; languageId: string; extensions: string[] }[]
   enabled: boolean
   servers: ChatMcpServer[]
   /** 对话生命周期 Hooks。空数组 = 无 Hook = agent loop 零开销。 */
@@ -633,8 +700,35 @@ export type ChatToolsConfig = {
   /** MCP 持久连接空闲超时（ms）：会话空闲超过此值后被回收，下次调用透明重连。 */
   mcpIdleTimeoutMs?: number
   approvalPolicy: 'readonly_auto_sensitive_confirm' | 'always_confirm' | 'auto' | string
-  /** 同一时刻最多并行运行的子 agent 数（后端钳制 1..64，默认 12）。 */
-  subAgentConcurrency?: number
+  /** Maximum concurrent tasks per spawning session (0 = unlimited; default 32). */
+  taskMaxConcurrency?: number
+  /** Maximum task nesting depth (negative = unlimited, 0 = no spawning; default 2). */
+  taskMaxRecursionDepth?: number
+  /** Soft request budget per task run (0 = disabled; default 200). */
+  taskSoftRequestBudget?: number
+  /** Disable to run task batches as synchronous fanout. Default true. */
+  taskAsyncEnabled?: boolean
+  /** Launch complete task entries during argument streaming. Default true. */
+  taskSpeculativeLaunch?: boolean
+  /** Wall-clock limit per child run (0 = disabled). */
+  taskMaxRuntimeMs?: number
+  /** Completion side probes for interactive direct children. Default true. */
+  taskCompletionProbeEnabled?: boolean
+  taskFileEnabled?: boolean
+  taskStructured?: boolean
+  taskEnableEffort?: boolean
+  taskMaxEffort?: string | null
+  taskPerCallModel?: 'off' | 'eval' | 'on'
+  taskPerCallModelAllow?: string[]
+  taskIsolationEnabled?: boolean
+  taskAgentSoftRequestBudget?: Record<string, number | null>
+  taskAgentModelOverrides?: Record<string, string[] | null>
+  taskDisabledAgents?: string[]
+  taskAgentCompactionThresholdOverrides?: Record<string, number | string | null>
+  taskPrewalk?: boolean
+  taskAgentPrewalk?: Record<string, string | null>
+  taskAgentAdvisor?: Record<string, string | null>
+  taskEvalWorkpoolFreshAgents?: boolean
   /** 子代理角色的模型与推理强度；SMOL/SLOW 未配置时跟随 TASK，TASK 跟随主对话。 */
   subAgentModels?: Record<string, SubAgentModelSelection>
   /** 开发者「请求调试」开关：开启后每次 provider 调用被记录到内存环形缓冲（脱敏）。默认关。 */
@@ -681,6 +775,195 @@ export type BackgroundTaskInfo = {
   startedAtMs: number
 }
 
+// Lens 联网搜索状态/结果负载（事件名 lens-web-search）
+export type LensWebSearchPayload = {
+  imageId: string
+  status: 'searching' | 'done' | 'skipped' | 'error'
+  query?: string
+  reason?: string
+  results?: LensWebSearchResult[]
+  error?: string
+}
+
+// 截图翻译流式负载（事件名 lens-translate-stream）
+// kind: 'original' = OCR 阶段；'translated' = 翻译阶段
+export type LensTranslateStreamPayload = {
+  imageId: string
+  kind?: 'original' | 'translated'
+  delta?: string
+  done?: boolean
+  success?: boolean
+  error?: string | null
+}
+
+export type LensReplaceGroup = {
+  id: string
+  leafIds: string[]
+  sourceText: string
+  translated: string
+}
+
+export type LensReplaceRenderSlot = {
+  id: string
+  groupId: string
+  leafIds: string[]
+  bounds: { x: number; y: number; width: number; height: number }
+  anchor: { x: number; y: number; baselineY: number }
+  flow: 'exact_line' | 'paragraph_flow' | 'cell_flow' | 'scene_patch'
+  kind: 'cell' | 'line' | 'paragraph' | 'heading'
+  align: 'left' | 'center' | 'right'
+  verticalAlign: 'top' | 'center'
+  sourceFontPx: number
+  sourceColor: string
+}
+
+export type LensReplaceStreamPayload = {
+  version: 2
+  imageId: string
+  phase: 'ocr' | 'processing' | 'done' | 'error'
+  groups: LensReplaceGroup[]
+  slots: LensReplaceRenderSlot[]
+  cleanedImage?: string | null
+  // 硬失败（整张替换翻译不可用）才带 error；局部降级（如个别区域缺少译文回退原文）只带 warning。
+  error?: string | null
+  warning?: string | null
+}
+
+function isReplacePayloadRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function replacePayloadNumber(record: Record<string, unknown>, key: string): number {
+  const value = record[key]
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new Error(`lens-replace-stream.${key} must be a finite number`)
+  }
+  return value
+}
+
+function parseReplaceBounds(value: unknown): LensReplaceRenderSlot['bounds'] {
+  if (!isReplacePayloadRecord(value)) throw new Error('lens-replace-stream slot bounds are invalid')
+  const bounds = {
+    x: replacePayloadNumber(value, 'x'),
+    y: replacePayloadNumber(value, 'y'),
+    width: replacePayloadNumber(value, 'width'),
+    height: replacePayloadNumber(value, 'height'),
+  }
+  if (bounds.width <= 0 || bounds.height <= 0) throw new Error('lens-replace-stream slot bounds must be positive')
+  return bounds
+}
+
+function parseReplaceStringArray(value: unknown, label: string): string[] {
+  if (!Array.isArray(value) || value.some(item => typeof item !== 'string')) {
+    throw new Error(`lens-replace-stream ${label} must be a string array`)
+  }
+  return value
+}
+
+function parseReplaceOptionalString(record: Record<string, unknown>, key: string): string | null | undefined {
+  const value = record[key]
+  if (value === undefined || value === null || typeof value === 'string') return value
+  throw new Error(`lens-replace-stream.${key} must be a string or null`)
+}
+
+export function parseLensReplaceStreamPayload(value: unknown): LensReplaceStreamPayload {
+  if (!isReplacePayloadRecord(value) || value.version !== 2) {
+    throw new Error('lens-replace-stream requires protocol version 2')
+  }
+  if (typeof value.imageId !== 'string' || !value.imageId) throw new Error('lens-replace-stream.imageId is invalid')
+  if (!['ocr', 'processing', 'done', 'error'].includes(String(value.phase))) {
+    throw new Error('lens-replace-stream.phase is invalid')
+  }
+  if (!Array.isArray(value.groups) || !Array.isArray(value.slots)) {
+    throw new Error('lens-replace-stream groups and slots must be arrays')
+  }
+  const groupIds = new Set<string>()
+  const groups = value.groups.map((item, index): LensReplaceGroup => {
+    if (!isReplacePayloadRecord(item)) throw new Error(`lens-replace-stream.groups[${index}] is invalid`)
+    if (typeof item.id !== 'string' || !item.id || groupIds.has(item.id)) {
+      throw new Error(`lens-replace-stream.groups[${index}].id is invalid or duplicate`)
+    }
+    if (typeof item.sourceText !== 'string' || typeof item.translated !== 'string') {
+      throw new Error(`lens-replace-stream.groups[${index}] text is invalid`)
+    }
+    groupIds.add(item.id)
+    return {
+      id: item.id,
+      leafIds: parseReplaceStringArray(item.leafIds, `groups[${index}].leafIds`),
+      sourceText: item.sourceText,
+      translated: item.translated,
+    }
+  })
+  const slotIds = new Set<string>()
+  const slots = value.slots.map((item, index): LensReplaceRenderSlot => {
+    if (!isReplacePayloadRecord(item)) throw new Error(`lens-replace-stream.slots[${index}] is invalid`)
+    if (typeof item.id !== 'string' || !item.id || slotIds.has(item.id)) {
+      throw new Error(`lens-replace-stream.slots[${index}].id is invalid or duplicate`)
+    }
+    if (typeof item.groupId !== 'string' || !groupIds.has(item.groupId)) {
+      throw new Error(`lens-replace-stream.slots[${index}].groupId is unknown`)
+    }
+    if (!isReplacePayloadRecord(item.anchor)) throw new Error(`lens-replace-stream.slots[${index}].anchor is invalid`)
+    if (!['exact_line', 'paragraph_flow', 'cell_flow', 'scene_patch'].includes(String(item.flow))) {
+      throw new Error(`lens-replace-stream.slots[${index}].flow is invalid`)
+    }
+    if (!['cell', 'line', 'paragraph', 'heading'].includes(String(item.kind))) {
+      throw new Error(`lens-replace-stream.slots[${index}].kind is invalid`)
+    }
+    if (!['left', 'center', 'right'].includes(String(item.align))) {
+      throw new Error(`lens-replace-stream.slots[${index}].align is invalid`)
+    }
+    if (!['top', 'center'].includes(String(item.verticalAlign))) {
+      throw new Error(`lens-replace-stream.slots[${index}].verticalAlign is invalid`)
+    }
+    if (typeof item.sourceColor !== 'string' || typeof item.sourceFontPx !== 'number' || item.sourceFontPx <= 0) {
+      throw new Error(`lens-replace-stream.slots[${index}] style is invalid`)
+    }
+    slotIds.add(item.id)
+    return {
+      id: item.id,
+      groupId: item.groupId,
+      leafIds: parseReplaceStringArray(item.leafIds, `slots[${index}].leafIds`),
+      bounds: parseReplaceBounds(item.bounds),
+      anchor: {
+        x: replacePayloadNumber(item.anchor, 'x'),
+        y: replacePayloadNumber(item.anchor, 'y'),
+        baselineY: replacePayloadNumber(item.anchor, 'baselineY'),
+      },
+      flow: item.flow as LensReplaceRenderSlot['flow'],
+      kind: item.kind as LensReplaceRenderSlot['kind'],
+      align: item.align as LensReplaceRenderSlot['align'],
+      verticalAlign: item.verticalAlign as LensReplaceRenderSlot['verticalAlign'],
+      sourceFontPx: item.sourceFontPx,
+      sourceColor: item.sourceColor,
+    }
+  })
+  if (value.phase === 'done' && (groups.length === 0 || slots.length === 0)) {
+    throw new Error('lens-replace-stream done payload requires groups and slots')
+  }
+  return {
+    version: 2,
+    imageId: value.imageId,
+    phase: value.phase as LensReplaceStreamPayload['phase'],
+    groups,
+    slots,
+    cleanedImage: parseReplaceOptionalString(value, 'cleanedImage'),
+    error: parseReplaceOptionalString(value, 'error'),
+    warning: parseReplaceOptionalString(value, 'warning'),
+  }
+}
+
+// Lens 屏幕窗口元信息（macOS 实际数据；Windows 空数组）
+export type LensWindowInfo = {
+  id: number
+  owner: string
+  title: string
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
 // 模型能力与定价信息（来自内置数据库或用户自定义）
 export type ModelInfo = {
   displayName?: string
@@ -707,10 +990,14 @@ export type ModelInfo = {
   dimensions?: number
   /** 是否多语言（嵌入模型尤其关心）。 */
   multilingual?: boolean
+  /** Price-table identifier; does not change the request model. */
+  pricingModel?: string
   pricing?: {
     input?: number
     output?: number
     cachedInput?: number
+    cacheWrite?: number
+    cacheWriteLong?: number
   }
   /** 每模型额外请求体字段（原样 merge 进 chat/completions body 根部）。用于给严格 OpenAI-compat
    *  端点塞标准 schema 之外的私有旋钮，如 NVIDIA NIM / vLLM 的 chat_template_kwargs。仅用于 modelOverrides。 */
@@ -746,6 +1033,14 @@ export function isOpenCodeFree(provider: ModelProvider): boolean {
 export function providerAuthenticationReady(provider: ModelProvider): boolean {
   // API keys are optional for local/anonymous endpoints; OAuth still requires login.
   return !provider.request.oauth || Boolean(provider.request.oauth.credentialId)
+}
+
+export type SubagentRoleSummary = {
+  id: string
+  name: string
+  description: string
+  source: string
+  unsupported: string[]
 }
 
 export type ProviderRequestConfig = {
@@ -889,6 +1184,7 @@ export type WebSearchProviderId =
   | 'searxng'
   | 'kimi'
   | 'keenable'
+  | 'specstream'
 
 export type WebSearchMcpAuth = NonNullable<ChatMcpServer['auth']>
 
@@ -927,6 +1223,8 @@ export type WebSearchConfig = {
   kimiBaseUrl?: string
   keenableApiKey?: string
   keenableBaseUrl?: string
+  specstreamApiKey?: string
+  specstreamBaseUrl?: string
   maxResults: number
   searchDepth: 'ultra-fast' | 'fast' | 'basic' | 'advanced'
 }
@@ -991,8 +1289,10 @@ export type Settings = {
     providerId: string
     model: string
     directTranslate?: boolean
-    /** 思考模式开关（默认 false）。OCR 模型 + 翻译模型都会注入对应字段 */
+    /** 旧版迁移字段。 */
     thinkingEnabled?: boolean
+    /** 空串跟随模型默认，off 关闭，其余为模型支持的推理强度。 */
+    thinkingLevel?: string | null
     /** 流式输出开关（默认 true）。OCR + 翻译两步都用 SSE，token 逐字到达 */
     streamEnabled?: boolean
     /** 截图后是否保持全屏覆盖（默认 true）。false 时截图后窗口缩小为浮动 */
@@ -1032,11 +1332,12 @@ export type Settings = {
     model?: string
     defaultLanguage?: string
     streamEnabled?: boolean
-    /** 思考模式开关（默认 true）。false 时 body 注入各厂商关闭思考的字段并集 */
+    /** 旧版迁移字段。 */
     thinkingEnabled?: boolean
+    thinkingLevel?: string | null
     systemPrompt?: string
     questionPrompt?: string
-    /** 默认把 Lens 提问发送到 AI 客户端；关闭后使用旧的 Lens 浮窗内回答 */
+    /** 可选把 Lens 提问发送到 AI 客户端，默认关闭，在 Lens 浮窗内回答。 */
     sendToChat?: boolean
     /** 消息排序：'asc' 老到新（默认），'desc' 新到老 */
     messageOrder?: 'asc' | 'desc'
@@ -1127,6 +1428,12 @@ export type PluginActionResult = {
   status: PluginStatus
 }
 
+export type ControlToolStatus = {
+  currentVersion: string
+  latestVersion: string | null
+  updateAvailable: boolean
+}
+
 /** 笔记元信息（列表用） */
 export type NoteMeta = {
   id: string
@@ -1164,7 +1471,7 @@ export type PluginInstallBrief = {
   userMessage: string
 }
 
-export type UsageRange = 'today' | '1d' | '7d' | '30d' | '365d'
+export type UsageRange = 'today' | '1d' | '7d' | '30d' | '90d' | '365d' | 'all'
 
 export type ConversationCost = {
   costUsd: number | null
@@ -1202,6 +1509,7 @@ export type UsageRecord = {
   totalTokens?: number | null
   cachedInputTokens?: number | null
   cacheCreationInputTokens?: number | null
+  cacheCreationInputTokensLong?: number | null
   reasoningTokens?: number | null
   reasoningEffort?: string | null
   costUsd?: number | null
@@ -1212,6 +1520,8 @@ export type UsageRecord = {
 }
 
 export type UsageSummary = {
+  sessionCount?: number
+  unpricedRequests?: number
   totalRequests: number
   successfulRequests: number
   failedRequests: number
@@ -1237,9 +1547,20 @@ export type UsageTrendPoint = {
   cachedInputTokens: number
   cacheCreationInputTokens: number
   costUsd: number
+  /** 该时间桶内各来源的份额；没有用量的桶不带此字段。 */
+  sources?: UsageTrendSource[]
+}
+
+export type UsageTrendSource = {
+  providerId: string
+  requests: number
+  totalTokens: number
+  costUsd: number
 }
 
 export type UsageGroupStats = {
+  sessionCount?: number
+  unpricedRequests?: number
   id: string
   label: string
   providerId?: string | null
@@ -1360,8 +1681,19 @@ export type OfflineModelFileStatus = {
   error?: string | null
 }
 
+export type ReplaceTranslationPackStatus = {
+  tier: RapidOcrTier
+  ready: boolean
+  totalBytes: number
+  readyBytes: number
+  missingBytes: number
+  modelDir?: string | null
+  files: OfflineModelFileStatus[]
+}
+
 export type OfflineModelProgress = {
-  pack: 'rapidocr'
+  // 两个安装包共用同一事件名；面板按 pack 过滤，避免普通 RapidOCR 安装驱动替换翻译离线包 UI。
+  pack: 'rapidocr' | 'replace_translation'
   componentId: string
   fileName: string
   downloadedBytes: number
@@ -1503,13 +1835,11 @@ export type DefaultPromptTemplates = {
   }
 }
 
-// 权限状态（macOS 辅助功能/屏幕录制；Linux Wayland 屏幕捕获）
+// macOS 权限状态
 export type PermissionStatus = {
-  platform: 'macos' | 'linux' | 'other'
+  platform: 'macos' | 'other'
   accessibility: boolean
   screenRecording: boolean
-  /** Linux：是否 Wayland 会话（仅 Wayland 需要屏幕捕获授权） */
-  wayland?: boolean
 }
 
 // 事件取消监听函数类型
@@ -1536,30 +1866,6 @@ async function onChatProtocol(
 
 // ========== API 导出 ==========
 
-export type SubAgentExecution = {
-  startedAt?: number | null; finishedAt?: number | null
-  id: string; status: string; prompt: string; result?: string; error?: string; usage?: unknown
-  outputAvailable?: boolean
-  recovery?: { outcome?: string; degraded?: { kind?: string; reason?: string; detail?: string } | null } | null
-}
-export type SubAgentRecord = {
-  id: string; name: string; sequence: number
-  profile: { model: string; agentType: string }
-  runs: SubAgentExecution[]
-  messages: { id: string; sender: string; text: string; consumedBy?: string }[]
-  history: unknown[]; tools: unknown[]; preview?: string; steps?: string[]
-}
-export type SubAgentSnapshot = { sequence: number; agents: SubAgentRecord[] }
-export type SubAgentListRequest = { operation: 'list' | 'wait'; id?: string; cursor?: number; timeout_ms?: number }
-export type SubAgentRecordRequest =
-  | { operation: 'get' | 'message' | 'continue' | 'stop'; id: string; execution_id?: string; message_id?: string; message?: string }
-export type SubAgentControlRequest = SubAgentListRequest | SubAgentRecordRequest
-function chatSubagentControl(conversationId: string, args: SubAgentListRequest): Promise<SubAgentSnapshot>
-function chatSubagentControl(conversationId: string, args: SubAgentRecordRequest): Promise<SubAgentRecord>
-function chatSubagentControl(conversationId: string, args: SubAgentControlRequest): Promise<SubAgentSnapshot | SubAgentRecord>
-function chatSubagentControl(conversationId: string, args: SubAgentControlRequest): Promise<SubAgentSnapshot | SubAgentRecord> {
-  return invoke('chat_subagent_control', { conversationId, arguments: args })
-}
 export type VoiceLiveStart = {
   sessionId: string
   answerSdp: string
@@ -1577,18 +1883,6 @@ export type VoiceCodexEvent = { sessionId: string } & (
 )
 
 
-/** Android rootfs 工作区状态（`android_rootfs_state` / 进度事件同款载荷）。 */
-export type AndroidRootfsState = {
-  status: 'absent' | 'downloading' | 'extracting' | 'ready' | 'failed'
-  received: number
-  total: number
-  message: string | null
-  root: string
-  version: string
-  /** 当前安装的发行版显示名（如「Ubuntu 24.04（~30MB，bash/apt 齐全）」）。 */
-  variant: string
-}
-
 export const api = {
   /** 工作区状态：进页面读一次，之后靠 android-rootfs-progress 事件推送。 */
   androidRootfsState: () => invoke<AndroidRootfsState>('android_rootfs_state'),
@@ -1597,6 +1891,7 @@ export const api = {
     invoke<AndroidRootfsState>('android_rootfs_install', { variant }),
   /** 卸载（格式化）：清掉工作区里的全部内容，包含 agent 写过的文件。 */
   androidRootfsUninstall: () => invoke<AndroidRootfsState>('android_rootfs_uninstall'),
+
   voiceLiveStart: (args: { offerSdp: string; providerId?: string | null; model?: string | null }) =>
     invoke<VoiceLiveStart>('voice_live_start', args),
   voiceDelegate: (args: { conversationId: string; request: string }) =>
@@ -1607,7 +1902,6 @@ export const api = {
   voiceCodexMute: (sessionId: string, muted: boolean) => invoke<void>('voice_codex_mute', { sessionId, muted }),
   onVoiceCodexEvent: (listener: (event: VoiceCodexEvent) => void): Promise<() => void> =>
     isTauriRuntime() ? on<VoiceCodexEvent>('voice-codex-event', listener) : Promise.resolve(() => {}),
-  chatSubagentControl,
   /** 一次状态扫描可选附带行数统计，供同工作目录的 Git 徽标共享。 */
   async dockGitSnapshot(workdir: string, includeDiffStat = false): Promise<GitSnapshot> {
     const raw = await invoke<{ state: unknown; diffStat?: unknown }>('dock_git_snapshot', { workdir, includeDiffStat })
@@ -1624,6 +1918,11 @@ export const api = {
   providerOAuthAccount: (provider: ModelProvider) => invoke<ProviderOAuthAccount>('provider_oauth_account', { provider }),
   providerOAuthUsage: (provider: ModelProvider) => invoke<ProviderOAuthUsage>('provider_oauth_usage', { provider }),
   providerOAuthDisconnect: (credentialId: string) => invoke<void>('provider_oauth_disconnect', { credentialId }),
+  desktopPetGetEnabled: () => invoke<boolean>('desktop_pet_get_enabled'),
+  desktopPetSetEnabled: (enabled: boolean) =>
+    invoke<boolean>('desktop_pet_set_enabled', { enabled }),
+  onDesktopPetEnabledChanged: (listener: (enabled: boolean) => void) =>
+    on<boolean>('desktop-pet-enabled-changed', listener),
   // 设置相关
   getSettings: async () => normalizeSettingsSnapshot(await invoke<SettingsSnapshot>('get_settings')),
   onKivioSettingsChanged: (listener: (event: SettingsChangedEvent) => void) =>
@@ -1654,17 +1953,13 @@ export const api = {
   webdavSave: (input: WebDavConfigInput) => invoke<WebDavConfig>('webdav_save', { input }),
   webdavTest: (input: WebDavConfigInput) => invoke<void>('webdav_test', { input }),
   webdavList: () => invoke<WebDavBackup[]>('webdav_list'),
-  webdavUpload: (kind: WebDavBackupKind, interfaceState: Record<string, string>) => invoke<string[]>('webdav_upload', { kind, interface: interfaceState }),
+  webdavUpload: (kind: WebDavBackupKind) => invoke<void>('webdav_upload', { kind }),
   webdavDownload: (name: string) => invoke<WebDavDownload>('webdav_download', { name }),
   webdavRelease: (id: string) => invoke<void>('webdav_release', { id }),
   webdavDelete: (name: string) => invoke<void>('webdav_delete', { name }),
-  exportFullBackup: (path: string, interfaceState: Record<string, string>) => invoke<string[]>('export_full_backup', { path, interface: interfaceState }),
-  importFullBackup: (path: string, trusted: boolean) => invoke<void>('import_full_backup', { path, trusted }),
-  backupInterface: () => invoke<{ id: string; values: Record<string, string> } | null>('backup_interface'),
-  backupRestorePending: () => invoke<{ error: string | null } | null>('backup_restore_pending'),
-  cancelRestore: () => invoke<void>('cancel_restore'),
-  restartAfterRestore: () => invoke<void>('restart_after_restore'),
   exportSettings: (path: string, share?: boolean) => invoke<void>('export_settings', { path, share }),
+  exportChatBackup: (path: string) => invoke<void>('export_chat_backup', { path }),
+  restoreChatBackup: (path: string, downloadId?: string) => invoke<void>('restore_chat_backup', { path, downloadId }),
   importSettings: async (path: string, expectedVersion: SettingsVersion, trusted?: boolean) =>
     normalizeSettingsSnapshot(await invoke<SettingsSnapshot>('import_settings', { path, expectedVersion, trusted })),
   usageGetStats: (query?: UsageStatsQuery) =>
@@ -1672,6 +1967,7 @@ export const api = {
   usageGetConversationCost: (conversationId: string) =>
     invoke<ConversationCost>('usage_get_conversation_cost', { conversationId }),
   usageClear: () => invoke<void>('usage_clear'),
+  usageSyncCli: (forcePrices = false) => invoke<{ sources: { id: string; label: string; files: number; records: number; skipped: number; errors: string[] }[] }>('usage_sync_cli', { forcePrices }),
   getRequestDebugRecords: () =>
     invoke<RequestDebugRecord[]>('get_request_debug_records'),
   clearRequestDebugRecords: () => invoke<void>('clear_request_debug_records'),
@@ -1697,9 +1993,6 @@ export const api = {
   getPermissionStatus: () => invoke<PermissionStatus>('get_permission_status'),
   openPermissionSettings: (kind: 'accessibility' | 'screen-recording') =>
     invoke<void>('open_permission_settings', { kind }),
-  // Linux Wayland：请求屏幕捕获权限（触发门户授权弹窗 / 写入权限存储）
-  requestLinuxScreenCapturePermission: () =>
-    invoke<{ success: boolean }>('request_linux_screen_capture_permission'),
 
   // 应用信息
   getAppVersion: () => getVersion(),
@@ -1866,6 +2159,13 @@ export const api = {
   // 事件监听
   onOpenSettings: (listener: () => void) => on('open-settings', () => listener()),
 
+  // 读取截图（lens ready 态拉缩略图用）
+  explainReadImage: (imageId: string) =>
+    invoke<{ success: boolean; data?: string; error?: string }>('explain_read_image', { imageId }),
+
+  // Lens 模式
+  onLensStream: (listener: (payload: LensStreamPayload) => void) =>
+    on<LensStreamPayload>('lens-stream', (payload) => listener(payload)),
   onChatStream: (listener: (payload: ChatStreamPayload) => void) => {
     if (!isTauriRuntime()) return Promise.resolve(() => {})
     return onChatProtocol((event, delivery) => {
@@ -1997,6 +2297,8 @@ export const api = {
       })
     })
   },
+  chatSubagentRoles: (conversationId?: string) =>
+    invoke<SubagentRoleSummary[]>('chat_subagent_roles', { conversationId }),
   onChatSubagent: (listener: (payload: ChatSubagentPayload) => void) => {
     if (!isTauriRuntime()) return Promise.resolve(() => {})
     return onChatProtocol((event) => {
@@ -2005,6 +2307,7 @@ export const api = {
         parentConversationId: event.conversationId,
         parentRunId: event.runId,
         parentToolCallId: event.parentToolCallId,
+        externalSessionId: event.externalSessionId,
         taskId: event.taskId,
         name: event.name,
         model: event.model ?? undefined,
@@ -2012,7 +2315,20 @@ export const api = {
         status: event.status as ChatSubagentPayload['status'],
         preview: event.preview ?? undefined,
         steps: event.steps,
+        generation: 'generation' in event && typeof event.generation === 'number' ? event.generation : undefined,
+        childRunId: 'childRunId' in event && typeof event.childRunId === 'string' ? event.childRunId : undefined,
+        progress: 'progress' in event ? event.progress : undefined,
       })
+    })
+  },
+  onChatSubagentIrc: (listener: (payload: import('../generated/chatProtocol').SubagentIrcMessage) => void) => {
+    if (!isTauriRuntime()) return Promise.resolve(() => {})
+    return on<import('../generated/chatProtocol').SubagentIrcMessage>('subagent-irc', listener)
+  },
+  onChatSubagentActivity: (listener: (conversationId: string) => void) => {
+    if (!isTauriRuntime()) return Promise.resolve(() => {})
+    return onChatProtocol(event => {
+      if (event.scope === 'conversation' && event.type === 'subagent_activity_added') listener(event.conversationId)
     })
   },
   onChatUserPrompt: (listener: (payload: ChatUserPromptPayload) => void) => {
@@ -2023,6 +2339,7 @@ export const api = {
         conversationId: event.conversationId,
         runId: event.runId,
         messageId: event.messageId,
+        interactionId: event.interactionId,
         toolCallId: event.toolCallId,
         id: event.toolCallId,
         name: event.name,
@@ -2033,12 +2350,12 @@ export const api = {
     })
   },
   onChatUserPromptResolved: (
-    listener: (payload: { conversationId: string; runId: string; toolCallId: string }) => void,
+    listener: (payload: { conversationId: string; runId: string; interactionId: string }) => void,
   ) => {
     if (!isTauriRuntime()) return Promise.resolve(() => {})
     return onChatProtocol((event) => {
       if (event.scope !== 'run' || event.type !== 'user_prompt_resolved') return
-      listener({ conversationId: event.conversationId, runId: event.runId, toolCallId: event.toolCallId })
+      listener({ conversationId: event.conversationId, runId: event.runId, interactionId: event.interactionId })
     })
   },
   onChatToolConfirm: (listener: (payload: ChatToolConfirmPayload) => void) => {
@@ -2049,6 +2366,7 @@ export const api = {
         conversationId: event.conversationId,
         runId: event.runId,
         messageId: event.messageId,
+        interactionId: event.interactionId,
         toolCallId: event.toolCallId,
         name: event.name,
         source: event.source,
@@ -2061,12 +2379,12 @@ export const api = {
   },
   /** 后端已按超时/取消处理掉某条审批 ⇒ 撤掉卡片，别让用户答一个没人听的问题。 */
   onChatToolConfirmWithdraw: (
-    listener: (payload: { conversationId: string; toolCallId: string }) => void,
+    listener: (payload: { conversationId: string; interactionId: string }) => void,
   ) => {
     if (!isTauriRuntime()) return Promise.resolve(() => {})
     return onChatProtocol((event) => {
       if (event.scope === 'run' && event.type === 'tool_approval_withdrawn') {
-        listener({ conversationId: event.conversationId, toolCallId: event.toolCallId })
+        listener({ conversationId: event.conversationId, interactionId: event.interactionId })
       }
     })
   },
@@ -2099,6 +2417,10 @@ export const api = {
     if (!isTauriRuntime()) return Promise.resolve(() => {})
     return on<{ conversationId: string; reload?: boolean | null; error?: string | null }>('chat-open-conversation', (payload) => listener(payload))
   },
+  onConversationPopoutsChanged: (listener: (payload: { conversationIds: string[] }) => void) => {
+    if (!isTauriRuntime()) return Promise.resolve(() => {})
+    return on<{ conversationIds: string[] }>('chat-popouts-changed', (payload) => listener(payload))
+  },
   onChatExternalSendReady: (listener: () => void) => {
     if (!isTauriRuntime()) return Promise.resolve(() => {})
     return on<unknown>('chat-external-send-ready', () => listener())
@@ -2106,6 +2428,11 @@ export const api = {
   onMcpServerState: (listener: (payload: McpServerStatePayload) => void) => {
     if (!isTauriRuntime()) return Promise.resolve(() => {})
     return on<McpServerStatePayload>('mcp-server-state', (payload) => listener(payload))
+  },
+  /** 保存设置时部分热键被占用未能注册的警告（保存本身已成功）。payload 是后端 HotkeyError JSON 字符串。 */
+  onHotkeyWarning: (listener: (raw: string) => void) => {
+    if (!isTauriRuntime()) return Promise.resolve(() => {})
+    return on<string>('hotkey-warning', (payload) => listener(payload))
   },
   chatTakeExternalSends: (ownerId: string) => {
     if (!isTauriRuntime()) {
@@ -2127,9 +2454,16 @@ export const api = {
       : Promise.resolve({ success: true }),
   chatMcpListTools: (cachedOnly = false) =>
     invoke<{ success: boolean; tools: ChatToolDefinition[]; error?: string | null; discoveryPending?: boolean }>('chat_mcp_list_tools', { cachedOnly }),
-
+  computerControlCheck: (tool: 'cua' | 'playwright') =>
+    invoke<string>('computer_control_check', { tool }),
+  computerControlStatus: (tool: 'cua' | 'playwright', checkUpdates = true) =>
+    invoke<ControlToolStatus>('computer_control_status', { tool, checkUpdates }),
+  computerControlInstall: (tool: 'cua' | 'playwright') =>
+    invoke<SkillMeta>('computer_control_install', { tool }),
+  computerControlUpdate: (tool: 'cua' | 'playwright') =>
+    invoke<SkillMeta>('computer_control_update', { tool }),
   chatMcpTestServer: (server: ChatMcpServer, timeoutMs?: number) =>
-    invoke<{ success: boolean; tools: ChatToolDefinition[]; error?: string | null }>(
+    invoke<{ success: boolean; tools: ChatToolDefinition[]; error?: string | null; icons?: McpServerIcon[] }>(
       'chat_mcp_test_server',
       { server, timeoutMs },
     ),
@@ -2139,6 +2473,7 @@ export const api = {
       { path },
     ),
   /** 扫描本机已安装 CLI（Claude Code / Codex / OpenCode）的 MCP 配置，按 CLI 分组返回可导入项。 */
+  chatCliImportScan: () => invoke<CliImportScan>('chat_cli_import_scan'),
   chatPiAgentDir: () => {
     if (!isTauriRuntime()) return Promise.resolve(null)
     return invoke<string | null>('chat_external_cli_pi_agent_dir')
@@ -2213,33 +2548,122 @@ export const api = {
     invoke<ChatClipboardFilesResult>('chat_read_clipboard_files'),
   chatReadClipboard: () => invoke<ChatClipboardContent>('chat_read_clipboard'),
   chatWriteClipboardText: (text: string) => invoke<void>('chat_write_clipboard_text', { text }),
-  // 聊天图片查看器的「复制图片 / 另存为」。命令名沿用 lens_* 历史前缀，
-  // 但服务的是对话内图片，与已移除的 Lens 浮窗无关。
-  lensCopyImageToClipboard: (base64Png: string) =>
-    invoke<{ success: boolean; error?: string }>('lens_copy_image_to_clipboard', { base64Png }),
-  lensSaveAnnotatedPng: (base64Png: string, path: string) =>
-    invoke<{ success: boolean; error?: string }>('lens_save_annotated_png', { base64Png, path }),
   // permissionMode 只有计划批准卡会传（三选一里用户选的那一档），决定批准后把 CLI 切到
   // 哪个权限模式。普通审批传 null。
   chatConfirmToolCall: (
-    toolCallId: string,
+    interactionId: string,
     approved: boolean,
     always = false,
     permissionMode: string | null = null,
   ) =>
-    invoke<void>('chat_confirm_tool_call', { toolCallId, approved, always, permissionMode }),
+    invoke<void>('chat_confirm_tool_call', { interactionId, approved, always, permissionMode }),
   chatRespondSessionConsent: (conversationId: string, granted: boolean) =>
     invoke<void>('chat_respond_session_consent', { conversationId, granted }),
   chatSubmitUserChoice: (
-    toolCallId: string,
+    interactionId: string,
     answers: Record<string, AskUserAnswer>,
     skipped = false,
   ) =>
-    invoke<void>('chat_submit_user_choice', { toolCallId, answers, skipped }),
+    invoke<void>('chat_submit_user_choice', { interactionId, answers, skipped }),
   onChatAssistantsChanged: (listener: (assistantId: string) => void) => {
     if (!isTauriRuntime()) return Promise.resolve(() => {})
     return on<string>('chat-assistants-changed', (payload) => listener(payload))
   },
+  onLensWebSearch: (listener: (payload: LensWebSearchPayload) => void) =>
+    on<LensWebSearchPayload>('lens-web-search', (payload) => listener(payload)),
+  onLensTranslateStream: (listener: (payload: LensTranslateStreamPayload) => void) =>
+    on<LensTranslateStreamPayload>('lens-translate-stream', (payload) => listener(payload)),
+  onLensReplaceStream: (listener: (payload: LensReplaceStreamPayload) => void) =>
+    on<unknown>('lens-replace-stream', (payload) => {
+      try {
+        listener(parseLensReplaceStreamPayload(payload))
+      } catch (error) {
+        console.error('Invalid lens-replace-stream payload', error)
+      }
+    }),
+  onLensCloseRequest: (listener: () => void) =>
+    on('lens-close-request', () => listener()),
+  lensListWindows: () => invoke<LensWindowInfo[]>('lens_list_windows'),
+  // Tauri's binary IPC uses ArrayBuffer; its fallback transport returns byte arrays.
+  lensReadFreezeFrame: (imageId: string) =>
+    invoke<ArrayBuffer | number[]>('lens_read_freeze_frame', { imageId }),
+  lensReadImage: (imageId: string) =>
+    invoke<ArrayBuffer | number[]>('lens_read_image', { imageId }),
+  lensCaptureWindow: (windowId: number) =>
+    invoke<{ success: boolean; imageId?: string; error?: string }>('lens_capture_window', { windowId }),
+  lensCaptureRegion: (params: {
+    absoluteX: number
+    absoluteY: number
+    x: number
+    y: number
+    width: number
+    height: number
+    scaleFactor: number
+    freezeFrameImageId?: string
+  }) => invoke<{ success: boolean; imageId?: string; error?: string }>('lens_capture_region', params),
+  lensRegisterAnnotatedImage: (base64Png: string) =>
+    invoke<{ success: boolean; imageId?: string; error?: string }>(
+      'lens_register_annotated_image', { base64Png }
+    ),
+  lensCopyImageToClipboard: (base64Png: string) =>
+    invoke<{ success: boolean; error?: string }>('lens_copy_image_to_clipboard', { base64Png }),
+  lensSaveAnnotatedPng: (base64Png: string, path: string) =>
+    invoke<{ success: boolean; error?: string }>('lens_save_annotated_png', { base64Png, path }),
+  lensTranslate: (imageId: string) =>
+    invoke<{ success: boolean; original?: string; translated?: string; error?: string }>(
+      'lens_translate', { imageId }
+    ),
+  lensTranslateText: (text: string, requestId: string) =>
+    invoke<{ success: boolean; original?: string; translated?: string; error?: string }>(
+      'lens_translate_text', { text, requestId }
+    ),
+  lensReplaceTranslate: (imageId: string) =>
+    invoke<{ success: boolean; regionCount?: number; missingBytes?: number; warning?: string; error?: string }>(
+      'lens_replace_translate', { imageId }
+    ),
+  lensAsk: (imageId: string, messages: ExplainMessage[], options?: { webSearch?: boolean }) =>
+    invoke<{ success: boolean; response?: string; error?: string; webSearchResults?: LensWebSearchResult[] }>('lens_ask', {
+      imageId,
+      messages,
+      webSearch: options?.webSearch,
+    }),
+  lensSendToChat: (imageId: string, question: string) =>
+    invoke<{ success: boolean; requestId?: string; error?: string }>('lens_send_to_chat', {
+      imageId,
+      question,
+    }),
+  // 把 Lens 完整多轮历史 + 截图同步到 AI 客户端，预置成一个新会话（不触发回复，落地末尾可续聊）。
+  lensSendHistoryToChat: (imageId: string, messages: ExplainMessage[]) =>
+    invoke<{ success: boolean; requestId?: string; error?: string }>('lens_send_history_to_chat', {
+      imageId,
+      messages,
+    }),
+  lensCancelStream: () => invoke<void>('lens_cancel_stream'),
+  // 让原生把 lens 浮窗内部 WKWebView 设为 first responder（修复复用窗口第二次打开偶尔不聚焦）。
+  lensFocusWebview: () => invoke<void>('lens_focus_webview'),
+  lensClose: () => invoke<void>('lens_close'),
+  // 全局 Esc 兜底开关：select 全屏阶段由后端全局快捷键保证 Esc 必能退出（webview 未拿到
+  // 键盘焦点/挂死时 JS keydown 收不到）；chat 模式离开 select 后关掉，把 Esc 语义交还 JS。
+  lensSetEscapeGuard: (active: boolean) => invoke<void>('lens_set_escape_guard', { active }),
+  // 取走 select 态复位载荷（frame + freezeFrameImageId 的 JSON）。冷挂载兜底用：lens:reset
+  // 事件可能早于监听注册被丢，前端挂载时主动拉一次，丢事件也不丢冻结帧。无 pending 返回 null。
+  lensTakeResetPayload: () => invoke<string | null>('lens_take_reset_payload'),
+  // 把当前活跃 image 拷贝到 lens-history 持久目录，让重启后历史能继续提问
+  lensCommitImageToHistory: (imageId: string) =>
+    invoke<void>('lens_commit_image_to_history', { imageId }),
+  // 历史淘汰一条记录时调用，删除 lens-history 中对应 PNG 防止目录无限增长
+  lensDeleteHistoryImage: (imageId: string) =>
+    invoke<void>('lens_delete_history_image', { imageId }),
+  lensSetFloating: (rect: { x?: number; y?: number; width: number; height: number }) =>
+    invoke<void>('lens_set_floating', { rect }),
+  // macOS 走 AppKit 原生 NSAnimationContext + animator setFrame,一次 IPC 触发,Core Animation
+  // 在合成器线程驱动剩余帧;duration_ms 必须与前端 TRANSITION_MS 对齐。非 macOS 平台是 snap 兜底。
+  lensAnimateFloating: (args: { x: number; y: number; width: number; height: number; durationMs: number }) =>
+    invoke<void>('lens_animate_floating', args),
+
+  // 取走 Rust 端在 lens_request_internal 中抓到的选中文本（take 一次清一次）
+  takeLensSelection: () => invoke<string>('take_lens_selection'),
+
   // ========== 自动更新（仅检查 + 跳转，不做自动下载安装） ==========
 
   /** 调后端 GitHub Releases API 检查最新版本 */
@@ -2277,4 +2701,23 @@ export const api = {
    *  阻塞到全部完成返回(standard ~30-50MB,high ~150MB),前端转圈圈等。 */
   rapidOcrInstall: (tier: RapidOcrTier) =>
     invoke<RapidOcrInstallResult>('rapidocr_install', { tier }),
+
+  replaceTranslationPackStatus: (tier: RapidOcrTier) =>
+    invoke<ReplaceTranslationPackStatus>('replace_translation_pack_status', { tier }),
+  replaceTranslationPackInstall: (tier: RapidOcrTier) =>
+    invoke<RapidOcrInstallResult>('replace_translation_pack_install', { tier }),
+  onReplaceTranslationPackProgress: (listener: (progress: OfflineModelProgress) => void) =>
+    on<OfflineModelProgress>('replace-translation-pack-progress', payload => listener(payload)),
+}
+
+/** Android rootfs 工作区状态（`android_rootfs_state` / 进度事件同款载荷）。 */
+export type AndroidRootfsState = {
+  status: 'absent' | 'downloading' | 'extracting' | 'ready' | 'failed'
+  received: number
+  total: number
+  message: string | null
+  root: string
+  version: string
+  /** 当前安装的发行版显示名（如「Ubuntu 24.04（~30MB，bash/apt 齐全）」）。 */
+  variant: string
 }

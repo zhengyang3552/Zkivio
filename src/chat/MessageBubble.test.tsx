@@ -8,6 +8,45 @@ function openActivity(container: HTMLElement) {
   fireEvent.click(container.querySelector<HTMLButtonElement>('[data-tool-call-cluster] > button')!)
 }
 
+describe('long user messages', () => {
+  const userMessage = (content: string): ChatMessage => ({ id: 'long-user', role: 'user', timestamp: 1, content })
+
+  it.each(['简短提问', '字'.repeat(600), Array(8).fill('一行').join('\n')])('leaves short messages fully visible', content => {
+    render(<MessageBubble message={userMessage(content)} />)
+    expect(screen.queryByRole('button', { name: '展开全文' })).not.toBeInTheDocument()
+  })
+
+  it.each(['字'.repeat(601), Array(9).fill('一行').join('\n')])('collapses long messages and lets the user expand and collapse them', content => {
+    const { container } = render(<MessageBubble message={userMessage(content)} />)
+    const toggle = screen.getByRole('button', { name: '展开全文' })
+    const body = document.getElementById(toggle.getAttribute('aria-controls')!)
+    expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    expect(body).toHaveClass('is-collapsed')
+    expect(body).toHaveTextContent(content.replaceAll('\n', ' '))
+    fireEvent.click(toggle)
+    expect(screen.getByRole('button', { name: '收起' })).toHaveAttribute('aria-expanded', 'true')
+    expect(body).not.toHaveClass('is-collapsed')
+    fireEvent.click(screen.getByRole('button', { name: '收起' }))
+    expect(body).toHaveClass('is-collapsed')
+    expect(container.querySelectorAll('.chat-user-bubble')).toHaveLength(1)
+  })
+
+  it('counts visible reference labels rather than hidden destinations', () => {
+    render(<MessageBubble message={userMessage(`[引用](#${'a'.repeat(700)}) 请解释一下。`)} />)
+    expect(screen.getByRole('link', { name: '引用' })).toHaveAttribute('href', `#${'a'.repeat(700)}`)
+    expect(screen.queryByRole('button', { name: '展开全文' })).not.toBeInTheDocument()
+  })
+
+  it('copies the complete original message while collapsed', async () => {
+    const user = userEvent.setup()
+    const content = '完整原文\n'.repeat(25)
+    render(<MessageBubble message={userMessage(content)} />)
+    expect(screen.getByRole('button', { name: '展开全文' })).toHaveAttribute('aria-expanded', 'false')
+    await user.click(screen.getByRole('button', { name: '复制' }))
+    expect(await navigator.clipboard.readText()).toBe(content)
+  })
+})
+
 describe('assistant body visibility', () => {
   it('keeps every live step reachable without a 显示更早的过程 pager', () => {
     const make = (count: number, answer?: string): ChatMessage => ({
@@ -124,7 +163,7 @@ describe('assistant body visibility', () => {
     expect(screen.queryByText('正在检查日志。')).not.toBeInTheDocument()
   })
 
-  it('uses one stable Work for subagents, waiting, final answer and history', () => {
+  it('hides dispatch placeholders and shares one Work control across the remaining activity', () => {
     const message: ChatMessage = {
       id: 'live-subagents', role: 'assistant', timestamp: 1, content: '',
       segments: [
@@ -139,15 +178,15 @@ describe('assistant body visibility', () => {
         { id: 'wait', kind: 'tool', phase: 'tool_loop', order: 8, tool_call_id: 'wait' },
       ],
       tool_calls: [
-        { id: 'a', name: 'agent', source: 'native', status: 'completed' },
-        { id: 'b', name: 'agent', source: 'native', status: 'completed' },
+        { id: 'a', name: 'task', source: 'native', status: 'completed', arguments: { context: 'Shared', tasks: [{ name: 'A', task: 'Inspect A', solutionSpace: 'Read' }] } },
+        { id: 'b', name: 'task', source: 'native', status: 'completed', arguments: { context: 'Shared', tasks: [{ name: 'B', task: 'Inspect B', solutionSpace: 'Read' }] } },
         { id: 'read', name: 'read_file', source: 'native', status: 'completed' },
-        { id: 'wait', name: 'agent', source: 'native', status: 'running', arguments: '{"operation":"wait"}' },
+        { id: 'wait', name: 'wait', source: 'native', status: 'running', arguments: {} },
       ],
     }
     const { rerender } = render(<MessageBubble message={message} messageStreaming />)
     const work = screen.getByRole('button', { name: 'Working' })
-    expect(screen.getAllByLabelText('过程分组')).toHaveLength(1)
+    expect(screen.getAllByRole('button', { name: 'Working' })).toHaveLength(1)
     expect(screen.getByText('先启动子代理，我来读 README。')).toBeVisible()
     rerender(<MessageBubble message={{ ...message, segments: [...message.segments!,
       { id: 'final', kind: 'text', phase: 'plain', order: 9, text: '最终项目汇总' },
@@ -156,10 +195,171 @@ describe('assistant body visibility', () => {
     expect(screen.getAllByLabelText('过程分组')).toHaveLength(1)
     expect(screen.getByRole('button', { name: /^Worked/ })).toBe(work)
     expect(work).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.queryByRole('button', { name: /^A / })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /^B / })).not.toBeInTheDocument()
     expect(screen.queryByText('先启动子代理，我来读 README。')).not.toBeInTheDocument()
     fireEvent.click(work)
+    expect(screen.queryByRole('button', { name: /^A / })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /^B / })).not.toBeInTheDocument()
     expect(screen.getByText('README 只有 9 字节，再看文档。')).toBeVisible()
     expect(screen.getByText('项目用途已了解，等待子代理。')).toBeVisible()
+  })
+
+  it('shows Codex subagents as lifecycle rows with their replies', () => {
+    HTMLDialogElement.prototype.showModal ??= function () { this.setAttribute('open', '') }
+    HTMLDialogElement.prototype.close ??= function () { this.removeAttribute('open') }
+    const message: ChatMessage = {
+      id: 'codex-subagents', role: 'assistant', timestamp: 1, content: '都完成了。',
+      segments: [
+        { id: 'spawn-a', kind: 'tool', phase: 'tool_loop', order: 1, tool_call_id: 'call_a' },
+        { id: 'spawn-b', kind: 'tool', phase: 'tool_loop', order: 2, tool_call_id: 'call_b' },
+        { id: 'answer', kind: 'text', phase: 'synthesis', order: 3, text: '都完成了。' },
+      ],
+      tool_calls: [
+        {
+          id: 'call_a', name: 'subagent', source: 'external_cli', status: 'success', result_preview: '391',
+          arguments: JSON.stringify({ provider: 'codex', description: 'TestAlpha', prompt: '计算 17 × 23' }),
+          completed_at: 2,
+        },
+        {
+          id: 'call_b', name: 'subagent', source: 'external_cli', status: 'running',
+          arguments: JSON.stringify({ provider: 'codex', description: 'TestBeta', prompt: '排序' }),
+        },
+      ],
+    }
+    render(<MessageBubble message={message} conversationId="root" />)
+    fireEvent.click(screen.getByRole('button', { name: /^Worked/ }))
+    const alphaStart = screen.getByRole('button', { name: 'TestAlpha 开始工作' })
+    expect(alphaStart.parentElement).toHaveTextContent('TestAlpha和TestBeta 开始工作')
+    expect(screen.queryByText('SUBAGENT')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'TestBeta 已完成' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'TestAlpha 已完成' }))
+    expect(screen.getByText('计算 17 × 23')).toBeInTheDocument()
+    expect(screen.getByText('391')).toBeInTheDocument()
+  })
+
+  it('shows Claude Code subagents as lifecycle rows and keeps background ones running until they report', () => {
+    HTMLDialogElement.prototype.showModal ??= function () { this.setAttribute('open', '') }
+    HTMLDialogElement.prototype.close ??= function () { this.removeAttribute('open') }
+    const message: ChatMessage = {
+      id: 'claude-subagents', role: 'assistant', timestamp: 1, content: '完成。',
+      segments: [
+        { id: 'agent-a', kind: 'tool', phase: 'tool_loop', order: 1, tool_call_id: 'toolu_a' },
+        { id: 'agent-b', kind: 'tool', phase: 'tool_loop', order: 2, tool_call_id: 'toolu_b' },
+        { id: 'btw', kind: 'tool', phase: 'tool_loop', order: 3, tool_call_id: 'pi_btw' },
+        { id: 'answer', kind: 'text', phase: 'synthesis', order: 4, text: '完成。' },
+      ],
+      tool_calls: [
+        {
+          id: 'toolu_a', name: 'Agent', source: 'external_cli', status: 'success', result_preview: 'A_FIRST',
+          arguments: JSON.stringify({ description: 'Agent A', prompt: 'Reply with exactly: A_FIRST', model: 'haiku' }),
+          completed_at: 2,
+        },
+        {
+          // 旧记录：后台派出回执当成了结果。
+          id: 'toolu_b', name: 'Task', source: 'external_cli', status: 'success',
+          result_preview: '[{"type":"text","text":"Async agent launched successfully.\\nagentId: af44"}]',
+          arguments: JSON.stringify({ description: 'Agent B', prompt: 'wait', run_in_background: true }),
+        },
+        {
+          id: 'pi_btw', name: 'Agent', source: 'external_cli', status: 'success', result_preview: '答案',
+          arguments: JSON.stringify({ type: 'subagent', agentType: 'btw', name: 'BTW', prompt: '问题' }),
+        },
+      ],
+    }
+    render(<MessageBubble message={message} conversationId="root" />)
+    fireEvent.click(screen.getByRole('button', { name: /^Worked/ }))
+    expect(screen.getByRole('button', { name: 'Agent A 开始工作' }).parentElement)
+      .toHaveTextContent('Agent A、Agent B和BTW 开始工作')
+    expect(screen.queryByRole('button', { name: 'Agent B 已完成' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'BTW 已完成' })).toBeVisible()
+    expect(screen.queryByText('SUBAGENT')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Agent A 已完成' }))
+    expect(screen.getByText('Reply with exactly: A_FIRST')).toBeInTheDocument()
+    expect(screen.getByText('A_FIRST')).toBeInTheDocument()
+    expect(screen.getByText('haiku')).toBeInTheDocument()
+  })
+
+  it('folds recorded subagent events under Worked without changing their order around the answer', () => {
+    const before = '开始前 🔎'
+    const between = '主助手继续查看文件。'
+    const message: ChatMessage = {
+      id: 'chronological-subagents', role: 'assistant', timestamp: 1, content: '任务结束。继续整理。',
+      segments: [
+        { id: 'start', kind: { subagent: {
+          agentId: 'atlas', name: 'Atlas', status: 'started', parentToolCallId: 'task',
+          afterSegmentId: 'update', afterOrder: 2, textChars: Array.from(before).length,
+        } }, phase: 'auxiliary', order: 50 },
+        { id: 'parallel', kind: { subagent: {
+          agentId: 'beacon', name: 'Beacon', status: 'started', parentToolCallId: 'task',
+          afterSegmentId: 'update', afterOrder: 2, textChars: Array.from(before).length,
+        } }, phase: 'auxiliary', order: 51 },
+        { id: 'other-start', kind: { subagent: {
+          agentId: 'birch', name: 'Birch', status: 'started', parentToolCallId: 'other',
+          afterSegmentId: 'update', afterOrder: 2, textChars: Array.from(before).length,
+        } }, phase: 'auxiliary', order: 52 },
+        { id: 'task-segment', kind: 'tool', phase: 'tool_loop', order: 1, tool_call_id: 'task' },
+        { id: 'update', kind: 'text', phase: 'tool_loop', order: 2, text: `${before}${between}` },
+        { id: 'wait-segment', kind: 'tool', phase: 'tool_loop', order: 3, tool_call_id: 'wait' },
+        { id: 'answer', kind: 'text', phase: 'synthesis', order: 4, text: '任务结束。继续整理。' },
+        { id: 'finish', kind: { subagent: {
+          agentId: 'atlas', name: 'Atlas', status: 'completed', parentToolCallId: 'task',
+          afterSegmentId: 'update', afterOrder: 2, textChars: Array.from(before + between).length,
+        } }, phase: 'auxiliary', order: 90 },
+        { id: 'later', kind: { subagent: {
+          agentId: 'birch', name: 'Birch', status: 'completed', parentToolCallId: 'other',
+          afterSegmentId: null, afterOrder: 0xffff_ffff, textChars: null,
+        } }, phase: 'auxiliary', order: 0 },
+        { id: 'within-answer', kind: { subagent: {
+          agentId: 'cedar', name: 'Cedar', status: 'failed', parentToolCallId: 'other',
+          afterSegmentId: 'answer', afterOrder: 4, textChars: 5,
+        } }, phase: 'auxiliary', order: 100 },
+      ],
+      tool_calls: [
+        {
+          id: 'task', name: 'task', source: 'native', status: 'completed',
+          structured_content: {
+            agents: [{ agentId: 'atlas', name: 'Atlas' }],
+            subagentProgressByTask: { atlas: { status: 'completed' } },
+          },
+        },
+        { id: 'wait', name: 'wait', source: 'native', status: 'completed' },
+      ],
+    }
+    render(<MessageBubble message={message} conversationId="root" />)
+    expect(screen.queryByRole('button', { name: 'Atlas 开始工作' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Atlas 已完成' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Cedar 失败' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Birch 已完成' })).not.toBeInTheDocument()
+    expect(screen.queryByText(before)).not.toBeInTheDocument()
+    expect(screen.getByText('任务结束。')).toBeVisible()
+    expect(screen.getByText('继续整理。')).toBeVisible()
+    const worked = screen.getByRole('button', { name: /^Worked/ })
+    fireEvent.click(worked)
+    const atlasStart = screen.getByRole('button', { name: 'Atlas 开始工作' })
+    const beaconStart = screen.getByRole('button', { name: 'Beacon 开始工作' })
+    const parallel = atlasStart.parentElement
+    expect(parallel).toHaveTextContent('Atlas和Beacon 开始工作')
+    expect(parallel).toContainElement(beaconStart)
+    const otherStart = screen.getByRole('button', { name: 'Birch 开始工作' })
+    expect(parallel).not.toContainElement(otherStart)
+    const items = [
+      worked,
+      screen.getByText(before),
+      atlasStart,
+      beaconStart,
+      otherStart,
+      screen.getByText(between),
+      screen.getByRole('button', { name: 'Atlas 已完成' }),
+      screen.getByText('任务结束。'),
+      screen.getByRole('button', { name: 'Cedar 失败' }),
+      screen.getByText('继续整理。'),
+      screen.getByRole('button', { name: 'Birch 已完成' }),
+    ]
+    for (let index = 0; index < items.length - 1; index += 1) {
+      expect(items[index].compareDocumentPosition(items[index + 1]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    }
+    expect(screen.queryByRole('button', { name: /查看派工回执|wait/i })).not.toBeInTheDocument()
   })
 
   it.each(['error', 'interrupted', 'recovered'])('folds progress after a %s outcome', outcome => {
@@ -811,7 +1011,7 @@ describe('MessageBubble timeline grouping', () => {
     expect(screen.getAllByText('file-0.ts').length).toBeGreaterThan(0)
   })
 
-  it('folds text between tools when a legacy content fallback supplies the final answer', () => {
+  it('preserves text between tools when a legacy content fallback supplies the final answer', () => {
     const message: ChatMessage = {
       id: 'msg-3',
       role: 'assistant',
@@ -830,7 +1030,7 @@ describe('MessageBubble timeline grouping', () => {
 
     render(<MessageBubble message={message} />)
     expect(screen.getAllByLabelText('过程分组')).toHaveLength(1)
-    expect(screen.queryByText('middle')).not.toBeInTheDocument()
+    expect(screen.getByText('middle')).toBeVisible()
     expect(screen.getByText('final')).toBeVisible()
   })
 
@@ -1087,8 +1287,8 @@ describe('MessageBubble explicit artifact presentation', () => {
     assertOrder()
     expect(screen.getAllByRole('button', { name: 'Working' })).toEqual([work])
     fireEvent.click(work)
-    expect(screen.queryByText('Verify video after delivery')).not.toBeInTheDocument()
-    expect(screen.queryByText('Cleanup after second delivery')).not.toBeInTheDocument()
+    expect(screen.getByText('Verify video after delivery')).toBeVisible()
+    expect(screen.getByText('Cleanup after second delivery')).toBeVisible()
     expect(preview).toBeVisible()
     expect(screen.getByText('Second delivery')).toBeVisible()
     const finished: ChatMessage = { ...continuing, stream_outcome: outcome, segments: [...continuing.segments!,

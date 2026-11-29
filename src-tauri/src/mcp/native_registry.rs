@@ -10,16 +10,9 @@
 //! - native read-only arm in `types.rs::ChatToolDefinition::is_read_only_tool`
 //!
 //! Contract notes:
-//! - The `parallel_safe` set is intentionally narrow: web_search/web_fetch/
-//!   read plus the read-side project tools (ls/grep/find), and only when
-//!   approval-free. Do not widen or narrow it here without a spec change.
-//!   memory_read is read-only and approval-free but deliberately NOT
-//!   parallel-safe. `agent` is also parallel-safe (multi-agent fan-out): each
-//!   spawn runs isolated and is capped by the SubAgentManager semaphore
-//!   (default `DEFAULT_SUB_AGENT_CONCURRENCY` = 12, user-configurable). Each
-//!   `agent` call blocks until its sub-agent finishes and returns the result
-//!   inline; parallelism comes from the model emitting several `agent` calls in
-//!   one round.
+//! - `parallel_safe` is intentionally narrow and still requires approval-free
+//!   execution. `task` submissions can run concurrently; `wait` is serial.
+//!   memory_read is read-only and approval-free but deliberately not parallel-safe.
 //! - Table order is the model-facing tool list order; keep it stable.
 
 use std::future::Future;
@@ -27,8 +20,9 @@ use std::path::PathBuf;
 use std::pin::Pin;
 
 use serde_json::Value;
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
+use crate::chat::tools::{call_typed, ArgumentPolicy, ToolTimeout};
 use crate::native_tools::{
     build_delivery_artifact_for_path, resolve_tool_read_path, FileMutationResult,
     NativeToolWorkspace,
@@ -38,11 +32,9 @@ use crate::state::AppState;
 
 use super::registry::NativeToolContext;
 use super::types::{
-    native_advisor_tool, native_automation_delete_tool, native_automation_get_tool,
-    native_automation_list_tool, native_automation_run_tool, native_automation_runs_tool,
-    native_automation_set_enabled_tool, native_automation_upsert_tool, native_bash_output_tool,
-    native_edit_file_tool, native_glob_files_tool, native_html_preview_tool,
-    native_html_render_tool, native_kill_background_tool, native_kivio_create_conversation_tool,
+    native_advisor_tool, native_automation_tool, native_bash_output_tool, native_edit_file_tool,
+    native_glob_files_tool, native_html_preview_tool, native_html_render_tool,
+    native_kill_background_tool, native_kivio_create_conversation_tool,
     native_kivio_interrupt_tool, native_kivio_list_agents_tool,
     native_kivio_list_conversations_tool, native_kivio_list_projects_tool,
     native_kivio_read_conversation_tool, native_kivio_send_message_tool,
@@ -83,7 +75,7 @@ pub enum NativeToolCall {
     SyncResult(fn(&NativeToolWorkspace, &Value) -> Result<McpToolCallResult, String>),
     /// spawn_blocking, plain-text result (path mutations with lock waits).
     BlockingText(fn(&NativeToolWorkspace, &Value) -> Result<String, String>),
-    /// spawn_blocking, structured `FileMutationResult` (write_file/edit_file).
+    /// spawn_blocking, structured `FileMutationResult` (edit_file).
     BlockingMutation(fn(&NativeToolWorkspace, &Value) -> Result<FileMutationResult, String>),
     /// Full-context async call (web/memory/shell).
     Async(for<'a> fn(NativeCallCtx<'a>) -> NativeToolFuture<'a>),
@@ -103,14 +95,20 @@ pub enum NativeToolCall {
     /// `chat/agent/execute.rs::execute_ask_user_call` and must never reach
     /// the registry dispatcher.
     HostMediated,
-    /// Sub-agent spawn tool (`agent`): dispatched before workspace resolution
-    /// (it manages agents, not files) with the parent run context from
-    /// `NativeToolContext` (depth, run_id, generation, parent conversation/
-    /// tool-call id).
+    /// Sub-agent tools (`task` and `wait`) dispatch before workspace resolution
+    /// with the parent run context from `NativeToolContext`.
     SubAgent(for<'a> fn(crate::chat::sub_agent::SubAgentCallCtx<'a>) -> NativeToolFuture<'a>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToolLoadMode {
+    Essential,
+    #[default]
+    OnDemand,
+}
+
 pub struct NativeToolEntry {
+    pub load_mode: ToolLoadMode,
     pub name: &'static str,
     pub def: fn() -> ChatToolDefinition,
     /// Whether the tool is exposed in the model tool list for the given
@@ -120,8 +118,12 @@ pub struct NativeToolEntry {
     /// `list_native_builtin_tool_defs`.
     pub enabled: NativeToolEnabledFn,
     pub parallel_safe: bool,
+    pub timeout: ToolTimeout,
+    pub arguments: ArgumentPolicy,
     pub bypasses_approval: bool,
     pub read_only: bool,
+    /// Read-only actions of a mixed tool; empty for tools with uniform metadata.
+    pub read_only_actions: &'static [&'static str],
     /// File/shell tools (read/write/edit/bash/grep/find/ls) gated by one-time
     /// per-conversation session consent. The flag lives on the entry so a rename
     /// or a newly-added tool can't silently bypass the consent gate.
@@ -134,106 +136,63 @@ pub struct NativeToolEntry {
 /// conversation-level tools that are appended elsewhere.
 pub static NATIVE_TOOLS: &[NativeToolEntry] = &[
     NativeToolEntry {
+        load_mode: ToolLoadMode::Essential,
         name: "web_search",
         def: native_web_search_tool,
         enabled: |native, web_search_configured, _| native.web_search && web_search_configured,
         parallel_safe: true,
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
         bypasses_approval: false,
         read_only: true,
+        read_only_actions: &[],
         requires_session_consent: false,
         call: NativeToolCall::Async(call_web_search),
     },
     NativeToolEntry {
+        load_mode: ToolLoadMode::Essential,
         name: "web_fetch",
         def: native_web_fetch_tool,
         enabled: |native, _, _| native.web_fetch,
         parallel_safe: true,
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
         bypasses_approval: false,
         read_only: true,
+        read_only_actions: &[],
         requires_session_consent: false,
         call: NativeToolCall::Async(call_web_fetch),
     },
     NativeToolEntry {
+        load_mode: ToolLoadMode::OnDemand,
         name: "knowledge_search",
         def: native_knowledge_search_tool,
         enabled: |native, _, _| native.knowledge_search,
         parallel_safe: true,
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
         bypasses_approval: false,
         read_only: true,
+        read_only_actions: &[],
         requires_session_consent: false,
         call: NativeToolCall::Async(call_knowledge_search),
     },
     NativeToolEntry {
-        name: "automation_list",
-        def: native_automation_list_tool,
-        enabled: |native, _, _| native.automation,
-        parallel_safe: true,
-        bypasses_approval: false,
-        read_only: true,
-        requires_session_consent: false,
-        call: NativeToolCall::Async(call_automation_list),
-    },
-    NativeToolEntry {
-        name: "automation_get",
-        def: native_automation_get_tool,
-        enabled: |native, _, _| native.automation,
-        parallel_safe: true,
-        bypasses_approval: false,
-        read_only: true,
-        requires_session_consent: false,
-        call: NativeToolCall::Async(call_automation_get),
-    },
-    NativeToolEntry {
-        name: "automation_upsert",
-        def: native_automation_upsert_tool,
+        load_mode: ToolLoadMode::OnDemand,
+        name: "automation",
+        def: native_automation_tool,
         enabled: |native, _, _| native.automation,
         parallel_safe: false,
+        timeout: ToolTimeout::Arguments(automation_run_timeout_ms),
+        arguments: ArgumentPolicy::Schema,
         bypasses_approval: false,
         read_only: false,
+        read_only_actions: &["list", "get", "runs"],
         requires_session_consent: false,
-        call: NativeToolCall::Async(call_automation_upsert),
+        call: NativeToolCall::Async(call_automation),
     },
     NativeToolEntry {
-        name: "automation_set_enabled",
-        def: native_automation_set_enabled_tool,
-        enabled: |native, _, _| native.automation,
-        parallel_safe: false,
-        bypasses_approval: false,
-        read_only: false,
-        requires_session_consent: false,
-        call: NativeToolCall::Async(call_automation_set_enabled),
-    },
-    NativeToolEntry {
-        name: "automation_run",
-        def: native_automation_run_tool,
-        enabled: |native, _, _| native.automation,
-        parallel_safe: false,
-        bypasses_approval: false,
-        read_only: false,
-        requires_session_consent: false,
-        call: NativeToolCall::Async(call_automation_run),
-    },
-    NativeToolEntry {
-        name: "automation_runs",
-        def: native_automation_runs_tool,
-        enabled: |native, _, _| native.automation,
-        parallel_safe: true,
-        bypasses_approval: false,
-        read_only: true,
-        requires_session_consent: false,
-        call: NativeToolCall::Async(call_automation_runs),
-    },
-    NativeToolEntry {
-        name: "automation_delete",
-        def: native_automation_delete_tool,
-        enabled: |native, _, _| native.automation,
-        parallel_safe: false,
-        bypasses_approval: false,
-        read_only: false,
-        requires_session_consent: false,
-        call: NativeToolCall::Async(call_automation_delete),
-    },
-    NativeToolEntry {
+        load_mode: ToolLoadMode::OnDemand,
         name: "advisor",
         def: native_advisor_tool,
         // Never auto-listed: exposure depends on `default_models.advisor` being
@@ -242,18 +201,25 @@ pub static NATIVE_TOOLS: &[NativeToolEntry] = &[
         // find_entry still resolves it here for dispatch.
         enabled: |_, _, _| false,
         parallel_safe: true,
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
         bypasses_approval: true,
         read_only: true,
+        read_only_actions: &[],
         requires_session_consent: false,
         call: NativeToolCall::Async(call_advisor),
     },
     NativeToolEntry {
+        load_mode: ToolLoadMode::Essential,
         name: "read",
         def: native_read_file_tool,
         enabled: |native, _, _| native.read_file,
         parallel_safe: true,
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
         bypasses_approval: false,
         read_only: true,
+        read_only_actions: &[],
         requires_session_consent: true,
         call: NativeToolCall::Async(call_read_file),
     },
@@ -265,62 +231,86 @@ pub static NATIVE_TOOLS: &[NativeToolEntry] = &[
     // mode drops `ls` and the session-consent gate skips it. `call` is unused
     // (the GUI never dispatches it; kivio-code dispatches `ls` in its own executor).
     NativeToolEntry {
+        load_mode: ToolLoadMode::OnDemand,
         name: "ls",
         def: native_list_dir_tool,
         enabled: |_, _, _| false,
         parallel_safe: true,
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
         bypasses_approval: false,
         read_only: true,
+        read_only_actions: &[],
         requires_session_consent: true,
         call: NativeToolCall::SyncText(crate::native_tools::list_dir),
     },
     NativeToolEntry {
+        load_mode: ToolLoadMode::Essential,
         name: "grep",
         def: native_search_files_tool,
         enabled: |native, _, _| native.read_file,
         parallel_safe: true,
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
         bypasses_approval: false,
         read_only: true,
+        read_only_actions: &[],
         requires_session_consent: true,
         call: NativeToolCall::SyncText(crate::native_tools::search_files),
     },
     NativeToolEntry {
+        load_mode: ToolLoadMode::Essential,
         name: "glob",
         def: native_glob_files_tool,
         enabled: |native, _, _| native.read_file,
         parallel_safe: true,
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
         bypasses_approval: false,
         read_only: true,
+        read_only_actions: &[],
         requires_session_consent: true,
         call: NativeToolCall::SyncText(crate::native_tools::glob_files),
     },
     NativeToolEntry {
+        load_mode: ToolLoadMode::Essential,
         name: "write",
         def: native_write_file_tool,
         enabled: |native, _, _| native.write_file,
         parallel_safe: false,
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
         bypasses_approval: false,
         read_only: false,
+        read_only_actions: &[],
         requires_session_consent: true,
-        call: NativeToolCall::BlockingMutation(crate::native_tools::write_file),
+        call: NativeToolCall::Async(call_write),
     },
     NativeToolEntry {
+        load_mode: ToolLoadMode::Essential,
         name: "edit",
         def: native_edit_file_tool,
         enabled: |native, _, _| native.edit_file,
         parallel_safe: false,
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
         bypasses_approval: false,
         read_only: false,
+        read_only_actions: &[],
         requires_session_consent: true,
         call: NativeToolCall::BlockingMutation(crate::native_tools::edit_file),
     },
     NativeToolEntry {
+        load_mode: ToolLoadMode::Essential,
         name: "bash",
         def: native_run_command_tool,
         enabled: |native, _, _| native.run_command,
         parallel_safe: false,
+        timeout: ToolTimeout::Managed,
+        arguments: ArgumentPolicy::Schema,
         bypasses_approval: false,
         read_only: false,
+        read_only_actions: &[],
         requires_session_consent: true,
         call: NativeToolCall::Async(call_run_command),
     },
@@ -331,358 +321,468 @@ pub static NATIVE_TOOLS: &[NativeToolEntry] = &[
     // the former list_background tool); kill_background is a control action and
     // is neither. Neither bypasses approval — they ride bash's consent.
     NativeToolEntry {
+        load_mode: ToolLoadMode::OnDemand,
         name: "bash_output",
         def: native_bash_output_tool,
         enabled: |native, _, _| native.run_command,
         parallel_safe: true,
+        timeout: ToolTimeout::Arguments(bash_output_timeout_ms),
+        arguments: ArgumentPolicy::Schema,
         bypasses_approval: false,
         read_only: true,
+        read_only_actions: &[],
         requires_session_consent: true,
         call: NativeToolCall::Async(call_bash_output),
     },
     NativeToolEntry {
+        load_mode: ToolLoadMode::OnDemand,
         name: "kill_background",
         def: native_kill_background_tool,
         enabled: |native, _, _| native.run_command,
         parallel_safe: false,
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
         bypasses_approval: false,
         read_only: false,
+        read_only_actions: &[],
         requires_session_consent: true,
         call: NativeToolCall::Async(call_kill_background),
     },
     NativeToolEntry {
+        load_mode: ToolLoadMode::Essential,
         // 仅在「对话搭建专家」会话里手动 append(见 commands.rs);全局列表永不暴露。
         // call_native_tool 按名分发、调用期不复查 enabled,故手动 append 仍可执行。
         name: "save_assistant",
         def: native_save_assistant_tool,
         enabled: |_, _, _| false,
         parallel_safe: false,
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
         bypasses_approval: false,
         read_only: false,
+        read_only_actions: &[],
         requires_session_consent: false,
         call: NativeToolCall::Async(call_save_assistant),
     },
     NativeToolEntry {
+        load_mode: ToolLoadMode::Essential,
         name: "kivio_list_agents",
         def: native_kivio_list_agents_tool,
         enabled: |_, _, _| false,
         parallel_safe: false,
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
         bypasses_approval: true,
         read_only: true,
+        read_only_actions: &[],
         requires_session_consent: false,
         call: NativeToolCall::Async(|ctx| call_voice_tool(ctx, "kivio_list_agents")),
     },
     NativeToolEntry {
+        load_mode: ToolLoadMode::Essential,
         name: "kivio_list_projects",
         def: native_kivio_list_projects_tool,
         enabled: |_, _, _| false,
         parallel_safe: false,
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
         bypasses_approval: true,
         read_only: true,
+        read_only_actions: &[],
         requires_session_consent: false,
         call: NativeToolCall::Async(|ctx| call_voice_tool(ctx, "kivio_list_projects")),
     },
     NativeToolEntry {
+        load_mode: ToolLoadMode::Essential,
         name: "kivio_list_conversations",
         def: native_kivio_list_conversations_tool,
         enabled: |_, _, _| false,
         parallel_safe: false,
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
         bypasses_approval: true,
         read_only: true,
+        read_only_actions: &[],
         requires_session_consent: false,
         call: NativeToolCall::Async(|ctx| call_voice_tool(ctx, "kivio_list_conversations")),
     },
     NativeToolEntry {
+        load_mode: ToolLoadMode::Essential,
         name: "kivio_read_conversation",
         def: native_kivio_read_conversation_tool,
         enabled: |_, _, _| false,
         parallel_safe: false,
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
         bypasses_approval: true,
         read_only: true,
+        read_only_actions: &[],
         requires_session_consent: false,
         call: NativeToolCall::Async(|ctx| call_voice_tool(ctx, "kivio_read_conversation")),
     },
     NativeToolEntry {
+        load_mode: ToolLoadMode::Essential,
         name: "kivio_create_conversation",
         def: native_kivio_create_conversation_tool,
         enabled: |_, _, _| false,
         parallel_safe: false,
+        timeout: ToolTimeout::Managed,
+        arguments: ArgumentPolicy::Schema,
         bypasses_approval: true,
         read_only: false,
+        read_only_actions: &[],
         requires_session_consent: false,
         call: NativeToolCall::Async(|ctx| call_voice_tool(ctx, "kivio_create_conversation")),
     },
     NativeToolEntry {
+        load_mode: ToolLoadMode::Essential,
         name: "kivio_send_message",
         def: native_kivio_send_message_tool,
         enabled: |_, _, _| false,
         parallel_safe: false,
+        timeout: ToolTimeout::Managed,
+        arguments: ArgumentPolicy::Schema,
         bypasses_approval: true,
         read_only: false,
+        read_only_actions: &[],
         requires_session_consent: false,
         call: NativeToolCall::Async(|ctx| call_voice_tool(ctx, "kivio_send_message")),
     },
     NativeToolEntry {
+        load_mode: ToolLoadMode::Essential,
         name: "kivio_interrupt",
         def: native_kivio_interrupt_tool,
         enabled: |_, _, _| false,
         parallel_safe: false,
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
         bypasses_approval: true,
         read_only: false,
+        read_only_actions: &[],
         requires_session_consent: false,
         call: NativeToolCall::Async(|ctx| call_voice_tool(ctx, "kivio_interrupt")),
     },
     NativeToolEntry {
+        load_mode: ToolLoadMode::Essential,
         name: "present_artifacts",
         def: native_present_artifacts_tool,
         enabled: |_, _, _| true,
         parallel_safe: false,
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
         bypasses_approval: true,
         read_only: true,
+        read_only_actions: &[],
         requires_session_consent: false,
         call: NativeToolCall::SyncResult(call_present_artifacts),
     },
     NativeToolEntry {
+        load_mode: ToolLoadMode::OnDemand,
         name: crate::html_render::HTML_RENDER_TOOL,
         def: native_html_render_tool,
         enabled: |_, _, _| true,
         parallel_safe: false,
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
         bypasses_approval: true,
         read_only: true,
+        read_only_actions: &[],
         requires_session_consent: false,
         call: NativeToolCall::Conversation(call_html_tool),
     },
     NativeToolEntry {
+        load_mode: ToolLoadMode::OnDemand,
         name: crate::html_render::HTML_PREVIEW_TOOL,
         def: native_html_preview_tool,
         enabled: |_, _, _| true,
         parallel_safe: false,
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
         bypasses_approval: true,
         read_only: true,
+        read_only_actions: &[],
         requires_session_consent: false,
         call: NativeToolCall::Conversation(call_html_tool),
     },
     NativeToolEntry {
+        load_mode: ToolLoadMode::OnDemand,
         name: "kivio_inspect",
         def: crate::self_config::inspect_definition,
         enabled: |native, _, _| native.read_file,
         parallel_safe: false,
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
         bypasses_approval: false,
         read_only: true,
+        read_only_actions: &[],
         requires_session_consent: true,
         call: NativeToolCall::Async(crate::self_config::inspect),
     },
     NativeToolEntry {
+        load_mode: ToolLoadMode::OnDemand,
         name: "kivio_configure",
         def: crate::self_config::configure_definition,
         enabled: |native, _, _| native.run_command,
         parallel_safe: false,
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
         bypasses_approval: false,
         read_only: false,
+        read_only_actions: &[],
         requires_session_consent: true,
         call: NativeToolCall::Async(crate::self_config::configure),
     },
     NativeToolEntry {
+        load_mode: ToolLoadMode::OnDemand,
         name: "memory_read",
         def: native_memory_read_tool,
         enabled: |_, _, memory_enabled| memory_enabled,
         parallel_safe: false,
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
         bypasses_approval: true,
         read_only: true,
+        read_only_actions: &[],
         requires_session_consent: false,
         call: NativeToolCall::Async(call_memory_read),
     },
     NativeToolEntry {
+        load_mode: ToolLoadMode::OnDemand,
         name: "memory_modify",
         def: native_memory_modify_tool,
         enabled: |_, _, memory_enabled| memory_enabled,
         parallel_safe: false,
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
         bypasses_approval: true,
         read_only: false,
+        read_only_actions: &[],
         requires_session_consent: false,
         call: NativeToolCall::Async(call_memory_modify),
     },
     NativeToolEntry {
+        load_mode: ToolLoadMode::OnDemand,
         name: "memory_search",
         def: native_memory_search_tool,
         enabled: |_, _, memory_enabled| memory_enabled,
         parallel_safe: false,
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
         bypasses_approval: true,
         read_only: true,
+        read_only_actions: &[],
         requires_session_consent: false,
         call: NativeToolCall::Async(call_memory_search),
     },
     // Conversation-level tools below are appended in chat/commands.rs and
     // never exposed via list_native_builtin_tool_defs (enabled = false).
     NativeToolEntry {
+        load_mode: ToolLoadMode::Essential,
         name: "save_plan",
         def: crate::chat::plan_document::tool,
         enabled: |_, _, _| false,
         parallel_safe: false,
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
         bypasses_approval: true,
         read_only: false,
+        read_only_actions: &[],
         requires_session_consent: false,
         call: NativeToolCall::Conversation(crate::chat::plan_document::handle),
     },
     NativeToolEntry {
+        load_mode: ToolLoadMode::Essential,
         name: crate::chat::todo::TODO_WRITE_TOOL_NAME,
         def: crate::chat::todo::todo_write_tool,
         enabled: |_, _, _| false,
         parallel_safe: false,
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
         bypasses_approval: true,
         read_only: false,
+        read_only_actions: &[],
         requires_session_consent: false,
         call: NativeToolCall::Conversation(crate::chat::todo::handle_conversation_tool_call),
     },
     NativeToolEntry {
+        load_mode: ToolLoadMode::Essential,
         name: crate::chat::goal::GET_GOAL_TOOL,
         def: || crate::chat::goal::tool_definitions().remove(0),
         enabled: |_, _, _| false,
         parallel_safe: false,
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
         bypasses_approval: true,
         read_only: true,
+        read_only_actions: &[],
         requires_session_consent: false,
         call: NativeToolCall::Conversation(crate::chat::goal::handle_conversation_tool_call),
     },
     NativeToolEntry {
+        load_mode: ToolLoadMode::Essential,
         name: crate::chat::goal::INIT_GOAL_CRITERIA_TOOL,
         def: || crate::chat::goal::tool_definitions().remove(1),
         enabled: |_, _, _| false,
         parallel_safe: false,
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
         bypasses_approval: true,
         read_only: false,
+        read_only_actions: &[],
         requires_session_consent: false,
         call: NativeToolCall::Conversation(crate::chat::goal::handle_conversation_tool_call),
     },
     NativeToolEntry {
+        load_mode: ToolLoadMode::Essential,
         name: crate::chat::goal::REPORT_GOAL_PROGRESS_TOOL,
         def: || crate::chat::goal::tool_definitions().remove(2),
         enabled: |_, _, _| false,
         parallel_safe: false,
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
         bypasses_approval: true,
         read_only: false,
+        read_only_actions: &[],
         requires_session_consent: false,
         call: NativeToolCall::Conversation(crate::chat::goal::handle_conversation_tool_call),
     },
     NativeToolEntry {
+        load_mode: ToolLoadMode::Essential,
         name: crate::chat::goal::COMPLETE_GOAL_TOOL,
         def: || crate::chat::goal::tool_definitions().remove(3),
         enabled: |_, _, _| false,
         parallel_safe: false,
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
         bypasses_approval: true,
         read_only: false,
+        read_only_actions: &[],
         requires_session_consent: false,
         call: NativeToolCall::Conversation(crate::chat::goal::handle_conversation_tool_call),
     },
     NativeToolEntry {
+        load_mode: ToolLoadMode::Essential,
         name: crate::chat::goal::BLOCK_GOAL_TOOL,
         def: || crate::chat::goal::tool_definitions().remove(4),
         enabled: |_, _, _| false,
         parallel_safe: false,
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
         bypasses_approval: true,
         read_only: false,
+        read_only_actions: &[],
         requires_session_consent: false,
         call: NativeToolCall::Conversation(crate::chat::goal::handle_conversation_tool_call),
     },
     NativeToolEntry {
+        load_mode: ToolLoadMode::Essential,
         name: crate::chat::goal::WAIT_GOAL_TOOL,
         def: || crate::chat::goal::tool_definitions().remove(5),
         enabled: |_, _, _| false,
         parallel_safe: false,
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
         bypasses_approval: true,
         read_only: false,
+        read_only_actions: &[],
         requires_session_consent: false,
         call: NativeToolCall::Conversation(crate::chat::goal::handle_conversation_tool_call),
     },
     // Scheduled-task tools are conversation-bound; appended in chat reply
     // preparation (`scheduled_tasks::tools::append_tools`) when enabled.
     NativeToolEntry {
-        name: crate::scheduled_tasks::tools::LIST_TOOL,
-        def: crate::scheduled_tasks::tools::list_tool,
+        load_mode: ToolLoadMode::OnDemand,
+        name: crate::scheduled_tasks::tools::TOOL_NAME,
+        def: crate::scheduled_tasks::tools::tool_definition,
         enabled: |_, _, _| false,
         parallel_safe: false,
-        bypasses_approval: true,
-        read_only: true,
-        requires_session_consent: false,
-        call: NativeToolCall::Conversation(
-            crate::scheduled_tasks::tools::handle_conversation_tool_call,
-        ),
-    },
-    NativeToolEntry {
-        name: crate::scheduled_tasks::tools::CREATE_TOOL,
-        def: crate::scheduled_tasks::tools::create_tool,
-        enabled: |_, _, _| false,
-        parallel_safe: false,
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
         bypasses_approval: false,
         read_only: false,
+        read_only_actions: &["list"],
         requires_session_consent: false,
         call: NativeToolCall::Conversation(
             crate::scheduled_tasks::tools::handle_conversation_tool_call,
         ),
     },
     NativeToolEntry {
-        name: crate::scheduled_tasks::tools::UPDATE_TOOL,
-        def: crate::scheduled_tasks::tools::update_tool,
-        enabled: |_, _, _| false,
-        parallel_safe: false,
-        bypasses_approval: false,
-        read_only: false,
-        requires_session_consent: false,
-        call: NativeToolCall::Conversation(
-            crate::scheduled_tasks::tools::handle_conversation_tool_call,
-        ),
-    },
-    NativeToolEntry {
-        name: crate::scheduled_tasks::tools::DELETE_TOOL,
-        def: crate::scheduled_tasks::tools::delete_tool,
-        enabled: |_, _, _| false,
-        parallel_safe: false,
-        bypasses_approval: false,
-        read_only: false,
-        requires_session_consent: false,
-        call: NativeToolCall::Conversation(
-            crate::scheduled_tasks::tools::handle_conversation_tool_call,
-        ),
-    },
-    NativeToolEntry {
+        load_mode: ToolLoadMode::Essential,
         name: crate::chat::ask_user::ASK_USER_TOOL_NAME,
         def: crate::chat::ask_user::ask_user_tool,
         enabled: |_, _, _| false,
         parallel_safe: false, // spec: ask_user is forced serial with batch flush
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
         bypasses_approval: true,
         read_only: false,
+        read_only_actions: &[],
         requires_session_consent: false,
         call: NativeToolCall::HostMediated,
     },
-    // Sub-agent spawn tool (P3). Appended in chat/commands.rs (via
-    // `sub_agent::append_tool_definitions`) when the multi-agent toggle is on, so
-    // enabled = false here. bypasses_approval = true: spawning sub-agents is
-    // governed by depth + concurrency caps, not per-call approval prompts.
+    // Sub-agent tools are appended per request by chat/commands/reply.rs.
     NativeToolEntry {
-        name: crate::chat::sub_agent::AGENT_TOOL_NAME,
-        // The real schema is built per-request with the loaded role registry
-        // (`sub_agent::append_tool_definitions`); the registry only needs the
-        // name/shape here, so an empty role list is correct.
-        def: || crate::chat::sub_agent::agent_tool(&[]),
+        load_mode: ToolLoadMode::Essential,
+        name: crate::chat::sub_agent::TASK_TOOL_NAME,
+        // The request-specific schema uses the loaded roles and actual settings.
+        def: || crate::chat::sub_agent::task::tool_definition(&[], &Settings::default()),
         enabled: |_, _, _| false,
-        // Independent durable admissions can be submitted concurrently.
         parallel_safe: true,
-        bypasses_approval: true,
+        timeout: ToolTimeout::Managed,
+        arguments: ArgumentPolicy::ToolAfterApproval,
+        bypasses_approval: false,
         read_only: false,
-        requires_session_consent: false,
-        call: NativeToolCall::SubAgent(crate::chat::sub_agent::dispatch_agent_spawn),
+        read_only_actions: &[],
+        requires_session_consent: true,
+        call: NativeToolCall::SubAgent(crate::chat::sub_agent::task::dispatch),
     },
     NativeToolEntry {
-        name: "agent_control",
-        def: crate::chat::sub_agent::control::definition,
+        load_mode: ToolLoadMode::OnDemand,
+        name: "eval",
+        def: crate::chat::sub_agent::eval::definition,
         enabled: |_, _, _| false,
         parallel_safe: false,
-        bypasses_approval: true,
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
+        bypasses_approval: false,
         read_only: false,
+        read_only_actions: &[],
+        requires_session_consent: true,
+        call: NativeToolCall::SubAgent(crate::chat::sub_agent::eval::dispatch),
+    },
+    NativeToolEntry {
+        load_mode: ToolLoadMode::Essential,
+        name: crate::chat::sub_agent::WAIT_TOOL_NAME,
+        def: crate::chat::sub_agent::wait::definition,
+        enabled: |_, _, _| false,
+        parallel_safe: false,
+        timeout: ToolTimeout::Managed,
+        arguments: ArgumentPolicy::Schema,
+        bypasses_approval: true,
+        read_only: true,
+        read_only_actions: &[],
         requires_session_consent: false,
-        call: NativeToolCall::SubAgent(crate::chat::sub_agent::control::dispatch),
+        call: NativeToolCall::SubAgent(crate::chat::sub_agent::wait::dispatch),
     },
 ];
+
+fn bash_output_timeout_ms(default_ms: u64, arguments: &Value) -> u64 {
+    default_ms.max(
+        arguments
+            .get("wait_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(crate::native_tools::DEFAULT_BASH_OUTPUT_WAIT_MS)
+            .min(crate::settings::CHAT_TOOL_MAX_TIMEOUT_MS),
+    )
+}
+
+fn automation_run_timeout_ms(default_ms: u64, arguments: &Value) -> u64 {
+    if arguments.get("action").and_then(Value::as_str) == Some("run") {
+        default_ms.max(crate::automation::tools::run_timeout_ms(arguments))
+    } else {
+        default_ms
+    }
+}
 
 pub fn find_entry(name: &str) -> Option<&'static NativeToolEntry> {
     NATIVE_TOOLS.iter().find(|entry| entry.name == name)
@@ -732,6 +832,95 @@ fn html_tool_result(result: crate::html_render::HtmlToolResult) -> McpToolCallRe
         wire["structuredContent"] = structured;
     }
     super::result::parse_tool_result(wire)
+}
+
+fn call_write(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
+    Box::pin(async move {
+        let output = call_typed(
+            &crate::native_tools::WriteFile {
+                workspace: ctx.workspace.clone(),
+            },
+            ctx.arguments.clone(),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        if let Some(structured) = &output.structured_content {
+            let mutation: FileMutationResult = serde_json::from_value(structured.clone())
+                .map_err(|error| format!("Decode write result failed: {error}"))?;
+            notify_lsp_for_mutation(&ctx, &mutation).await;
+        }
+        Ok(McpToolCallResult {
+            content: output.content,
+            is_error: output.is_error,
+            raw: output.structured_content.clone().unwrap_or(Value::Null),
+            artifacts: output.host_data,
+            structured_content: output.structured_content,
+            follow_up_user_messages: Vec::new(),
+        })
+    })
+}
+
+pub(super) async fn notify_lsp_for_mutation(
+    ctx: &NativeCallCtx<'_>,
+    mutation: &FileMutationResult,
+) {
+    if !mutation.ok || !mutation.target_touched {
+        return;
+    }
+    let Some(native) = ctx.native_ctx else {
+        return;
+    };
+    let Some(root) = ctx
+        .workspace
+        .project
+        .as_ref()
+        .and_then(|project| project.root_path.as_deref())
+        .or_else(|| ctx.workspace.conversation_directory())
+    else {
+        return;
+    };
+    let owner = crate::chat::sub_agent::services::owner_for_run(
+        &ctx.state.sub_agents,
+        &native.conversation_id,
+        &native.run_id,
+    );
+    ctx.state
+        .lsp
+        .retain_configurations(&owner, &ctx.settings.chat_tools.lsp_servers);
+    let app = ctx.app.clone();
+    let emit: crate::native_tools::lsp::DiagnosticsCallback = std::sync::Arc::new(move |event| {
+        app.state::<AppState>()
+            .runtime_injections
+            .diagnostics(event);
+    });
+    for file in &mutation.files {
+        if file.operation == "noop" {
+            continue;
+        }
+        let path = match crate::native_tools::resolve_tool_write_path(ctx.workspace, &file.path) {
+            Ok(path) => path,
+            Err(error) => {
+                eprintln!("LSP mutation path unavailable: {error}");
+                continue;
+            }
+        };
+        if file.operation == "delete" {
+            if let Err(error) = ctx.state.lsp.file_removed(&owner, root, &path).await {
+                eprintln!("LSP removal unavailable: {error}");
+            }
+            continue;
+        }
+        for config in &ctx.settings.chat_tools.lsp_servers {
+            if let Err(error) = ctx
+                .state
+                .lsp
+                .file_changed(&owner, root, &path, config, emit.clone())
+                .await
+            {
+                eprintln!("LSP diagnostics unavailable: {error}");
+            }
+        }
+    }
 }
 
 fn call_read_file(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
@@ -835,6 +1024,23 @@ fn call_read_file(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
         } else {
             serde_json::json!({ "path": raw_path })
         };
+        let summarize = ctx.native_ctx.and_then(|native| {
+            crate::chat::sub_agent::lifecycle::read_summarize_for_run(
+                &ctx.state.sub_agents,
+                &native.run_id,
+            )
+        });
+        if summarize == Some(true) {
+            let workspace = ctx.workspace.clone();
+            let arguments = read_args.clone();
+            if let Ok(Some(summary)) = tokio::task::spawn_blocking(move || {
+                crate::native_tools::read_file_summary(&workspace, &arguments)
+            })
+            .await
+            {
+                return Ok(text_tool_result(summary));
+            }
+        }
         let result = crate::native_tools::read_file(ctx.workspace, &read_args)?;
         super::registry::read_file_tool_result(result)
     })
@@ -1158,37 +1364,13 @@ fn call_knowledge_search(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
     })
 }
 
-fn call_automation_list(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
-    Box::pin(async move { crate::automation::tools::list(ctx.app) })
-}
-
-fn call_automation_get(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
-    Box::pin(async move { crate::automation::tools::get(ctx.app, ctx.arguments) })
-}
-
-fn call_automation_upsert(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
-    Box::pin(async move { crate::automation::tools::upsert(ctx.app, ctx.arguments) })
-}
-
-fn call_automation_set_enabled(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
-    Box::pin(async move { crate::automation::tools::set_enabled(ctx.app, ctx.arguments) })
-}
-
-fn call_automation_run(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
+fn call_automation(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
     Box::pin(async move {
         let generation = ctx
             .native_ctx
             .map(|n| (n.conversation_id.as_str(), n.generation));
-        crate::automation::tools::run(ctx.app, ctx.arguments, generation).await
+        crate::automation::tools::dispatch(ctx.app, ctx.arguments, generation).await
     })
-}
-
-fn call_automation_runs(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
-    Box::pin(async move { crate::automation::tools::runs(ctx.app, ctx.arguments) })
-}
-
-fn call_automation_delete(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
-    Box::pin(async move { crate::automation::tools::delete(ctx.app, ctx.arguments) })
 }
 
 /// Advisor consultation (executor-advisor pattern). Runs a single-shot chat
@@ -1262,24 +1444,29 @@ fn call_advisor(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
             .and_then(|nc| nc.tool_call_id.clone())
             .unwrap_or_default();
 
-        let (message, _usage) =
-            crate::chat::agent::planning::call_chat_completion_message_with_usage(
-                ctx.state,
-                &provider,
+        let output = crate::chat::model::generate_via_stream_collect(
+            ctx.state,
+            &provider,
+            retry_attempts,
+            crate::chat::model::generate_request_from_openai_messages(
                 &model,
                 messages,
                 None,
-                retry_attempts,
-                false,
-                None,
-                false,
-                max_output_tokens,
-                &conversation_id,
-                &message_id,
+                crate::chat::model::GenerateOptions {
+                    thinking_enabled: false,
+                    max_tokens: max_output_tokens,
+                    ..Default::default()
+                },
                 "Advisor consultation",
-            )
-            .await?;
-        let advice = crate::chat::agent::stop::assistant_content_from_api_message(&message);
+                crate::chat::model::GenerateRequestContext::new(
+                    Some(&conversation_id),
+                    Some(&message_id),
+                ),
+            ),
+        )
+        .await
+        .map_err(|err| err.to_string())?;
+        let advice = output.text;
         let advice = advice.trim();
         if advice.is_empty() {
             return Err("Advisor returned an empty response.".to_string());
@@ -1334,11 +1521,18 @@ fn call_memory_search(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
 
 fn call_run_command(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
     Box::pin(async move {
+        let owner = ctx.native_ctx.map(|context| {
+            crate::chat::sub_agent::services::owner_for_run(
+                &ctx.state.sub_agents,
+                &context.conversation_id,
+                &context.run_id,
+            )
+        });
         let content = crate::native_tools::run_command(
             ctx.workspace,
             ctx.arguments,
             Some(ctx.state),
-            ctx.native_ctx.map(|c| c.conversation_id.as_str()),
+            owner.as_deref(),
         )
         .await?;
         Ok(text_tool_result(content))
@@ -1354,7 +1548,14 @@ fn call_bash_output(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
             .and_then(|value| value.as_str())
             .map(|id| !id.trim().is_empty())
             .unwrap_or(false);
-        let conversation_id = ctx.native_ctx.map(|c| c.conversation_id.as_str());
+        let owner = ctx.native_ctx.map(|context| {
+            crate::chat::sub_agent::services::owner_for_run(
+                &ctx.state.sub_agents,
+                &context.conversation_id,
+                &context.run_id,
+            )
+        });
+        let conversation_id = owner.as_deref();
         let content = if has_job {
             crate::native_tools::bash_output(ctx.state, ctx.arguments, conversation_id).await?
         } else {
@@ -1366,11 +1567,15 @@ fn call_bash_output(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
 
 fn call_kill_background(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
     Box::pin(async move {
-        let content = crate::native_tools::kill_background(
-            ctx.state,
-            ctx.arguments,
-            ctx.native_ctx.map(|c| c.conversation_id.as_str()),
-        )?;
+        let owner = ctx.native_ctx.map(|context| {
+            crate::chat::sub_agent::services::owner_for_run(
+                &ctx.state.sub_agents,
+                &context.conversation_id,
+                &context.run_id,
+            )
+        });
+        let content =
+            crate::native_tools::kill_background(ctx.state, ctx.arguments, owner.as_deref())?;
         Ok(text_tool_result(content))
     })
 }
@@ -1565,6 +1770,117 @@ fn call_present_artifacts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adr_0008_load_modes_are_explicit() {
+        let essential = [
+            "web_search",
+            "web_fetch",
+            "read",
+            "grep",
+            "glob",
+            "write",
+            "edit",
+            "bash",
+            "save_assistant",
+            "kivio_list_agents",
+            "kivio_list_projects",
+            "kivio_list_conversations",
+            "kivio_read_conversation",
+            "kivio_create_conversation",
+            "kivio_send_message",
+            "kivio_interrupt",
+            "present_artifacts",
+            "save_plan",
+            "todo_write",
+            "get_goal",
+            "initialize_goal_criteria",
+            "report_goal_progress",
+            "goal_complete",
+            "goal_blocked",
+            "goal_wait",
+            "ask_user",
+            "task",
+            "wait",
+        ];
+        let on_demand = [
+            "knowledge_search",
+            "automation",
+            "advisor",
+            "ls",
+            "bash_output",
+            "kill_background",
+            "html_render",
+            "html_preview",
+            "kivio_inspect",
+            "kivio_configure",
+            "memory_read",
+            "memory_modify",
+            "memory_search",
+            "schedule",
+            "eval",
+        ];
+        assert_eq!(NATIVE_TOOLS.len(), essential.len() + on_demand.len());
+        for (mode, names) in [
+            (ToolLoadMode::Essential, essential.as_slice()),
+            (ToolLoadMode::OnDemand, on_demand.as_slice()),
+        ] {
+            for name in names {
+                assert_eq!(find_entry(name).unwrap().load_mode, mode, "{name}");
+            }
+        }
+        assert_eq!(ToolLoadMode::default(), ToolLoadMode::OnDemand);
+    }
+
+    #[test]
+    fn tool_policies_preserve_native_lifetimes_and_task_validation() {
+        for name in [
+            "bash",
+            "task",
+            "wait",
+            "kivio_create_conversation",
+            "kivio_send_message",
+        ] {
+            let tool = (find_entry(name).unwrap().def)();
+            assert_eq!(
+                tool.timeout_policy()
+                    .milliseconds(1, &serde_json::json!({})),
+                None,
+                "{name}"
+            );
+        }
+        let bash_output = native_bash_output_tool();
+        assert_eq!(
+            bash_output
+                .timeout_policy()
+                .milliseconds(1, &serde_json::json!({})),
+            Some(crate::native_tools::DEFAULT_BASH_OUTPUT_WAIT_MS)
+        );
+        assert_eq!(
+            bash_output
+                .timeout_policy()
+                .milliseconds(1, &serde_json::json!({"wait_ms": u64::MAX})),
+            Some(crate::settings::CHAT_TOOL_MAX_TIMEOUT_MS)
+        );
+        let automation = native_automation_tool();
+        assert_eq!(
+            automation.timeout_policy().milliseconds(
+                60_000,
+                &serde_json::json!({"action":"run", "timeout_seconds": 120})
+            ),
+            Some(125_000)
+        );
+        for entry in NATIVE_TOOLS {
+            let tool = (entry.def)();
+            assert_eq!(
+                tool.argument_policy() == ArgumentPolicy::ToolAfterApproval,
+                entry.name == "task",
+                "{}",
+                entry.name
+            );
+            assert_eq!(tool.parallel_safe(), entry.parallel_safe, "{}", entry.name);
+        }
+    }
 
     #[test]
     fn native_html_tools_share_mcp_schemas_and_guides() {
@@ -1785,13 +2101,7 @@ mod tests {
         "web_search",
         "web_fetch",
         "knowledge_search",
-        "automation_list",
-        "automation_get",
-        "automation_upsert",
-        "automation_set_enabled",
-        "automation_run",
-        "automation_runs",
-        "automation_delete",
+        "automation",
         "advisor",
         "read",
         "ls",
@@ -1826,52 +2136,15 @@ mod tests {
         "goal_complete",
         "goal_blocked",
         "goal_wait",
-        "schedule_list",
-        "schedule_create",
-        "schedule_update",
-        "schedule_delete",
+        "schedule",
         "ask_user",
-        "agent",
-        "agent_control",
+        "task",
+        "eval",
+        "wait",
     ];
 
     #[test]
-    fn session_consent_set_is_exactly_the_file_shell_tools() {
-        let consent: Vec<&str> = NATIVE_TOOLS
-            .iter()
-            .filter(|entry| entry.requires_session_consent)
-            .map(|entry| entry.name)
-            .collect();
-        assert_eq!(
-            consent,
-            [
-                "read",
-                "ls",
-                "grep",
-                "glob",
-                "write",
-                "edit",
-                "bash",
-                "bash_output",
-                "kill_background",
-                "kivio_inspect",
-                "kivio_configure"
-            ],
-            "session-consent set must be exactly the file/shell tools (read now also \
-             lists directories; `ls` is the standalone kivio-code list_dir tool; find \
-             is renamed glob) plus the background-command observability tools (gated \
-             identically to bash) and Kivio configuration tools; a new file/shell tool MUST set \
-             requires_session_consent or it silently bypasses the consent gate"
-        );
-        // The predicate agrees with the flag, and non-file tools are excluded.
-        assert!(native_tool_requires_session_consent("bash"));
-        assert!(!native_tool_requires_session_consent("web_search"));
-        assert!(!native_tool_requires_session_consent("present_artifacts"));
-        assert!(!native_tool_requires_session_consent("memory_read"));
-    }
-
-    #[test]
-    fn registry_order_and_names_match_legacy_exposure_order() {
+    fn registry_order_and_names_match_exposure_order() {
         let names: Vec<&str> = NATIVE_TOOLS.iter().map(|entry| entry.name).collect();
         assert_eq!(names, EXPECTED_ORDER);
     }
@@ -1886,7 +2159,7 @@ mod tests {
     }
 
     #[test]
-    fn parallel_safe_set_is_exactly_the_narrow_read_whitelist() {
+    fn parallel_safe_set_matches_registry_contract() {
         let parallel: Vec<&str> = NATIVE_TOOLS
             .iter()
             .filter(|entry| entry.parallel_safe)
@@ -1898,28 +2171,20 @@ mod tests {
                 "web_search",
                 "web_fetch",
                 "knowledge_search",
-                "automation_list",
-                "automation_get",
-                "automation_runs",
                 "advisor",
                 "read",
                 "ls",
                 "grep",
                 "glob",
                 "bash_output",
-                "agent",
+                "task",
             ],
-            "parallel-safe set is intentionally narrow per agent-runtime spec; \
-             bash_output joins it because it is a pure read-only registry/log read \
-             (and lists jobs when given no job_id); `agent` joins it because each \
-             spawn runs in isolation (own conversation/generation/message history), \
-             bypasses approval, and is capped by atomic runtime admission \
-             (default 12), making concurrent fan-out the core multi-agent value"
+            "parallel-safe set is intentionally narrow; task submissions are independent"
         );
     }
 
     #[test]
-    fn approval_bypass_set_matches_legacy_list() {
+    fn approval_bypass_set_matches_registry_contract() {
         let bypass: Vec<&str> = NATIVE_TOOLS
             .iter()
             .filter(|entry| entry.bypasses_approval)
@@ -1950,16 +2215,14 @@ mod tests {
                 "goal_complete",
                 "goal_blocked",
                 "goal_wait",
-                "schedule_list",
                 "ask_user",
-                "agent",
-                "agent_control",
+                "wait",
             ]
         );
     }
 
     #[test]
-    fn read_only_set_matches_legacy_is_read_only_tool_arm() {
+    fn read_only_set_matches_registry_contract() {
         let read_only: Vec<&str> = NATIVE_TOOLS
             .iter()
             .filter(|entry| entry.read_only)
@@ -1971,9 +2234,6 @@ mod tests {
                 "web_search",
                 "web_fetch",
                 "knowledge_search",
-                "automation_list",
-                "automation_get",
-                "automation_runs",
                 "advisor",
                 "read",
                 "ls",
@@ -1991,7 +2251,7 @@ mod tests {
                 "memory_read",
                 "memory_search",
                 "get_goal",
-                "schedule_list",
+                "wait",
             ],
             "memory_read/memory_search are read-only but deliberately not parallel-safe"
         );
@@ -2138,13 +2398,7 @@ mod tests {
         assert_eq!(
             names(&automation_only, false, false),
             [
-                "automation_list",
-                "automation_get",
-                "automation_upsert",
-                "automation_set_enabled",
-                "automation_run",
-                "automation_runs",
-                "automation_delete",
+                "automation",
                 "present_artifacts",
                 "html_render",
                 "html_preview",
@@ -2185,13 +2439,7 @@ mod tests {
                 "web_search",
                 "web_fetch",
                 "knowledge_search",
-                "automation_list",
-                "automation_get",
-                "automation_upsert",
-                "automation_set_enabled",
-                "automation_run",
-                "automation_runs",
-                "automation_delete",
+                "automation",
                 "read",
                 "grep",
                 "glob",

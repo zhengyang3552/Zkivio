@@ -14,7 +14,8 @@ import {
   X,
 } from 'lucide-react'
 import { i18n, type Lang } from '../../components/i18n'
-import { IconButton } from '../../components/Button'
+import { Button, IconButton } from '../../components/Button'
+import { Input, TextArea } from '../../settings/public/controls'
 import { dockApi } from './api'
 import { ConfirmDialog } from './ConfirmDialog'
 import { DiffView } from './DiffView'
@@ -22,12 +23,13 @@ import { GitHistory } from './GitHistory'
 import { DockContextMenu, type DockMenuAnchor, type DockMenuItem } from './DockContextMenu'
 import { partitionStatusEntries, statusLetter, type StatusLetter } from './gitReviewModel'
 import { useGitReview } from './useGitReview'
+import { usePopoverMenu } from '../usePopoverMenu'
 import type { GitBranchItem, GitStatusEntry } from '../../api/dockContracts'
 
 const STATUS_BADGE_CLASS: Record<StatusLetter, string> = {
-  M: 'bg-amber-500/15 text-amber-700 dark:text-amber-300',
-  A: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300',
-  D: 'bg-red-500/15 text-red-700 dark:text-red-300',
+  M: 'bg-amber-500/15 text-warning',
+  A: 'bg-emerald-500/15 text-success',
+  D: 'bg-red-500/15 text-danger',
   R: 'bg-sky-500/15 text-sky-700 dark:text-sky-300',
   C: 'bg-sky-500/15 text-sky-700 dark:text-sky-300',
   U: 'bg-purple-500/15 text-purple-700 dark:text-purple-300',
@@ -70,6 +72,7 @@ export function GitPanel({ workdir, active, lang, onRevealInTree }: GitPanelProp
 
   // 分支下拉
   const [branchOpen, setBranchOpen] = useState(false)
+  usePopoverMenu(branchOpen, () => setBranchOpen(false))
   const [branches, setBranches] = useState<GitBranchItem[] | null>(null)
   const [newBranch, setNewBranch] = useState('')
 
@@ -194,7 +197,7 @@ export function GitPanel({ workdir, active, lang, onRevealInTree }: GitPanelProp
             ) : (
               <ChevronDown size={12} strokeWidth={2} className="shrink-0 text-neutral-400" />
             )}
-            <span className="text-[11px] font-medium text-neutral-500 dark:text-neutral-400">{title}</span>
+            <span className="text-[11px] font-medium text-neutral-500">{title}</span>
             <span className="text-[10px] text-neutral-400 dark:text-neutral-500">{entries.length}</span>
           </button>
           {sectionActions}
@@ -236,10 +239,10 @@ export function GitPanel({ workdir, active, lang, onRevealInTree }: GitPanelProp
                 {stat && (stat.additions > 0 || stat.deletions > 0) && (
                   <span className="shrink-0 text-[11px] tabular-nums">
                     {stat.additions > 0 && (
-                      <span className="font-medium text-emerald-600 dark:text-emerald-400">+{stat.additions}</span>
+                      <span className="font-medium text-success">+{stat.additions}</span>
                     )}
                     {stat.deletions > 0 && (
-                      <span className="ml-1 font-medium text-red-500 dark:text-red-400">−{stat.deletions}</span>
+                      <span className="ml-1 font-medium text-danger">−{stat.deletions}</span>
                     )}
                   </span>
                 )}
@@ -345,7 +348,7 @@ export function GitPanel({ workdir, active, lang, onRevealInTree }: GitPanelProp
               className={`rounded px-2 py-0.5 text-[11px] transition-colors ${
                 view === item
                   ? 'bg-neutral-50 font-medium text-neutral-800 shadow-sm'
-                  : 'text-neutral-500 hover:text-neutral-700 dark:text-neutral-400'
+                  : 'text-neutral-500 hover:text-neutral-700'
               }`}
               onClick={() => setView(item)}
             >
@@ -362,11 +365,12 @@ export function GitPanel({ workdir, active, lang, onRevealInTree }: GitPanelProp
             <div className="fixed inset-0 z-[150]" onClick={() => setBranchOpen(false)} />
             <div className="absolute left-1 right-1 top-full z-[160] mt-1 max-h-64 overflow-auto rounded-lg border border-neutral-200 bg-neutral-50 py-1 shadow-lg">
               <div className="flex items-center gap-1 px-2 py-1">
-                <input
+                <Input
                   value={newBranch}
-                  onChange={(e) => setNewBranch(e.target.value)}
+                  onChange={setNewBranch}
                   placeholder={t.dockGitNewBranchPlaceholder}
-                  className="min-w-0 flex-1 rounded-md border border-neutral-200 bg-transparent px-1.5 py-1 text-[12px] outline-none focus:border-neutral-400 dark:focus:border-neutral-500"
+                  aria-label={t.dockGitNewBranchPlaceholder}
+                  className="min-w-0 flex-1"
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' && newBranch.trim()) {
                       mutate(() => dockApi.gitCreateBranch(workdir, newBranch.trim()))
@@ -430,7 +434,7 @@ export function GitPanel({ workdir, active, lang, onRevealInTree }: GitPanelProp
 
       {/* 错误横幅 */}
       {(review.viewError || review.mutationError || (status && status.status === 'error')) && (
-        <div className="flex items-start gap-1.5 border-b border-red-500/20 bg-red-500/10 px-2 py-1.5 text-[11px] text-red-700 dark:text-red-300">
+        <div className="flex items-start gap-1.5 border-b border-red-500/20 bg-red-500/10 px-2 py-1.5 text-[11px] text-danger">
           <span className="min-w-0 flex-1 break-all">
             {review.mutationError || review.viewError || status?.error}
           </span>
@@ -514,25 +518,27 @@ export function GitPanel({ workdir, active, lang, onRevealInTree }: GitPanelProp
 
           {/* 提交框 */}
           <div className="shrink-0 border-t border-neutral-200/70 p-2">
-            <textarea
+            <TextArea
               value={commitMessage}
-              onChange={(e) => setCommitMessage(e.target.value)}
+              onChange={setCommitMessage}
               placeholder={t.dockGitCommitPlaceholder}
+              aria-label={t.dockGitCommitPlaceholder}
               rows={2}
-              className="custom-scrollbar w-full resize-none rounded-md border border-neutral-200 bg-transparent px-2 py-1.5 text-[12px] outline-none focus:border-neutral-400 dark:focus:border-neutral-500"
+              maxRows={8}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) handleCommit()
               }}
             />
-            <button
-              type="button"
-              className="mt-1.5 flex w-full items-center justify-center gap-1.5 rounded-md bg-neutral-900 px-3 py-1.5 text-[12px] font-medium text-neutral-50 transition-colors hover:bg-neutral-700 disabled:cursor-not-allowed disabled:opacity-40"
+            <Button
+              variant="primary"
+              fullWidth
+              className="mt-1.5"
               disabled={partitioned.staged.length === 0 || !commitMessage.trim() || busy}
               onClick={handleCommit}
             >
-              {busy ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} strokeWidth={2} />}
+              {busy ? <Loader2 className="animate-spin" /> : <Check strokeWidth={2} />}
               {t.dockGitCommit}
-            </button>
+            </Button>
           </div>
         </>
       ) : (

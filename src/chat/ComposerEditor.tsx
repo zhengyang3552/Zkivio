@@ -1,5 +1,4 @@
-import { forwardRef, useImperativeHandle, useLayoutEffect, useRef, useState, type AnimationEventHandler } from 'react'
-import { createPortal } from 'react-dom'
+import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type AnimationEventHandler } from 'react'
 import { Schema, type Node as ProseNode } from '@milkdown/prose/model'
 import { EditorState, Plugin, TextSelection } from '@milkdown/prose/state'
 import { EditorView } from '@milkdown/prose/view'
@@ -7,7 +6,6 @@ import { history, undo, redo, undoDepth, redoDepth, closeHistory } from '@milkdo
 import { keymap } from '@milkdown/prose/keymap'
 import { deleteSelection, selectAll } from '@milkdown/prose/commands'
 import { findComposerCommands, type SlashCommandDefinition } from './slashCommands'
-import { SlashCommandIcon } from './SlashCommandIcon'
 
 const schema = new Schema({ nodes: {
   doc: { content: 'inline*', whitespace: 'pre' },
@@ -110,7 +108,6 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, Props>(function C
   current.current = props
   const scope = useRef(props.scopeKey)
   const [, finishComposition] = useState(0)
-  const [iconMounts, setIconMounts] = useState<{ key: number; commandId: string; dom: HTMLElement }[]>([])
 
   useImperativeHandle(ref, () => {
     const selection = (start: number, end: number) => {
@@ -154,11 +151,8 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, Props>(function C
 
   useLayoutEffect(() => {
     if (!mount.current) return
-    let active = true
-    let iconKey = 0
     let compositionJustEnded = false
     let compositionTimer: ReturnType<typeof setTimeout> | undefined
-    setIconMounts([])
     const normalize = new Plugin({
       appendTransaction(transactions, _old, state) {
         if (viewRef.current?.composing || !transactions.some(tr => tr.docChanged || tr.getMeta('normalize'))) return null
@@ -234,20 +228,8 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, Props>(function C
           dom.dataset.command = node.attrs.id
           const command = current.current.commands.find(item => item.id === node.attrs.id)
           dom.title = command?.description ?? node.attrs.token
-          const icon = document.createElement('span')
-          icon.className = 'chat-composer-command-icon'
-          icon.setAttribute('aria-hidden', 'true')
-          const key = iconKey++
-          setIconMounts(items => [...items, { key, commandId: node.attrs.id, dom: icon }])
-          const label = document.createElement('span')
-          label.textContent = node.attrs.token
-          dom.append(icon, label)
-          return {
-            dom,
-            // React owns the icon subtree; editor parsing must ignore its updates.
-            ignoreMutation: mutation => mutation.type !== 'selection',
-            destroy() { if (active) setIconMounts(items => items.filter(item => item.key !== key)) },
-          }
+          dom.textContent = node.attrs.token
+          return { dom }
         },
       },
       dispatchTransaction(tr) {
@@ -259,7 +241,7 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, Props>(function C
       },
     })
     viewRef.current = view
-    return () => { active = false; clearTimeout(compositionTimer); viewRef.current = null; view.destroy() }
+    return () => { clearTimeout(compositionTimer); viewRef.current = null; view.destroy() }
   }, [])
 
   useLayoutEffect(() => {
@@ -292,11 +274,49 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, Props>(function C
     view.dom.dataset.empty = String(view.state.doc.content.size === 0)
   })
 
-  return <>
-    <div ref={mount} onAnimationEnd={props.onAnimationEnd} />
-    {iconMounts.map(({ key, commandId, dom }) => {
-      const command = props.commands.find(item => item.id === commandId)
-      return command ? createPortal(<SlashCommandIcon command={command} size={14} />, dom, key) : null
-    })}
-  </>
+  // 输入框随行数长高 / 变矮时，外层平滑过渡到编辑器的自然高度，而不是逐行跳。
+  // 只在过渡期间裁剪溢出（不常驻 overflow:hidden，免得裁掉聚焦光环和优化动画）。
+  // 隐藏（高度 0）或刚显示时直接到位，不从 0 长出来。
+  useEffect(() => {
+    const host = mount.current
+    const editor = viewRef.current?.dom
+    if (!host || !editor || typeof ResizeObserver === 'undefined') return
+    let height = editor.offsetHeight
+    if (height > 0) host.style.height = `${height}px`
+    const settle = (event: TransitionEvent) => {
+      if (event.target === host && event.propertyName === 'height') host.classList.remove('is-resizing')
+    }
+    const observer = new ResizeObserver(() => {
+      const next = editor.offsetHeight
+      if (next === height) return
+      const instant = height === 0 || next === 0
+      height = next
+      if (next === 0) {
+        host.style.height = ''
+        host.classList.remove('is-resizing')
+        return
+      }
+      if (instant) {
+        host.classList.add('is-instant')
+        host.style.height = `${next}px`
+        void host.offsetHeight
+        host.classList.remove('is-instant')
+        return
+      }
+      host.classList.add('is-resizing')
+      host.style.height = `${next}px`
+    })
+    observer.observe(editor)
+    host.addEventListener('transitionend', settle)
+    host.addEventListener('transitioncancel', settle)
+    return () => {
+      observer.disconnect()
+      host.removeEventListener('transitionend', settle)
+      host.removeEventListener('transitioncancel', settle)
+      host.style.height = ''
+      host.classList.remove('is-resizing')
+    }
+  }, [])
+
+  return <div ref={mount} className="chat-composer-editor-host" onAnimationEnd={props.onAnimationEnd} />
 })

@@ -1,10 +1,13 @@
 import { createContext, isValidElement, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useT } from '../components/i18n'
 import { createPortal } from 'react-dom'
 import { Code2, ExternalLink, Eye, Loader2 } from 'lucide-react'
 import type { BlockProps, Components, UrlTransform } from 'streamdown'
-import { Block, defaultRemarkPlugins, Streamdown } from 'streamdown'
+import { Block, defaultRemarkPlugins, parseMarkdownIntoBlocks, Streamdown } from 'streamdown'
+import remend, { type RemendOptions } from 'remend'
 import type { PluggableList } from 'unified'
 import { cjk } from '@streamdown/cjk'
+import remarkCjkFriendlyGfmStrikethrough from 'remark-cjk-friendly-gfm-strikethrough'
 import { code } from '@streamdown/code'
 import { createMathPlugin } from '@streamdown/math'
 import 'katex/dist/katex.min.css'
@@ -17,6 +20,8 @@ import { artifactDataUrl, isImageArtifact } from './artifacts'
 import { artifactReferenceId, inlineArtifactReferenceLinks } from './artifactReferences'
 import { artifactId } from './artifactPresentation'
 import { ArtifactFileChip } from './GeneratedFileArtifacts'
+import { FileKindIcon } from './fileChip'
+import { SiteIcon } from './linkSiteIcon'
 import { loadArtifactDataUrl } from './attachmentPreview'
 import { openChatImageViewer } from './imageViewer'
 import { citationMapsEqual, remarkCitations, type CitationView } from './citations'
@@ -24,6 +29,7 @@ import { citationPopoverPosition, type CitationPopoverPosition } from './citatio
 import { isWebCitation } from './webSearchCitations'
 import { ChatInlineImage } from './ChatInlineImage'
 import { MarkdownStreamingContext } from './markdownStreaming'
+import { LiveRevealContext, useRevealedText } from './streamReveal'
 import { getSettledMarkdownCacheEntry, getSettledMarkdownOutline, type SettledMarkdownCacheEntry } from './settledMarkdownCache'
 import {
   markdownHeadingAnchorId,
@@ -48,7 +54,7 @@ interface ChatMarkdownProps {
   /** 用于把外置 artifact（path + 缩略图）还原成整图 */
   conversationId?: string | null
   onImageClick?: (src: string, alt: string, name?: string) => void
-  variant?: 'default' | 'reasoning' | 'process' | 'lens' | 'lens-muted'
+  variant?: 'default' | 'reasoning' | 'lens' | 'lens-muted'
   /** 引用：把答案里的 `[n]` 渲染成可点来源片段（n → KB 命中片段或联网来源）。 */
   citations?: Map<number, CitationView>
   /** 已完成助手回答才传入；ChatMarkdown 负责把同一份规范化 Markdown 的标题注册给消息目录。 */
@@ -76,12 +82,10 @@ function markdownShellClass(variant: ChatMarkdownProps['variant']): string {
   switch (variant) {
     case 'reasoning':
       return 'chat-markdown chat-reasoning-markdown max-w-none break-words text-sm leading-relaxed text-neutral-400 dark:text-neutral-500'
-    case 'process':
-      return 'chat-markdown max-w-none break-words text-[14px] leading-6 text-[var(--text-muted)]'
     case 'lens':
-      return 'chat-markdown max-w-none break-words text-[13.5px] leading-7 text-neutral-800'
+      return 'chat-markdown max-w-none break-words text-[13px] leading-7 text-neutral-800'
     case 'lens-muted':
-      return 'chat-markdown max-w-none break-words text-[12.5px] leading-6 text-neutral-500 dark:text-neutral-400'
+      return 'chat-markdown max-w-none break-words text-[12px] leading-6 text-neutral-500'
     default:
       return 'chat-markdown max-w-none break-words text-[15px] leading-[1.7] text-neutral-900'
   }
@@ -105,15 +109,15 @@ type TokenRule = {
 /** 语法高亮 token 色：浅色/暗色各一套，避免暗色主题下对比度不足。 */
 const syntax = {
   comment: 'text-neutral-400 dark:text-neutral-500',
-  string: 'text-emerald-700 dark:text-emerald-400',
+  string: 'text-success',
   keyword: 'text-blue-700 dark:text-blue-400',
-  literal: 'text-amber-700 dark:text-amber-400',
+  literal: 'text-warning',
   fn: 'text-cyan-700 dark:text-cyan-400',
   type: 'text-violet-700 dark:text-violet-400',
   number: 'text-orange-700 dark:text-orange-400',
-  punct: 'text-neutral-500 dark:text-neutral-400',
+  punct: 'text-neutral-500',
   tag: 'text-blue-700 dark:text-blue-400',
-  attr: 'text-amber-700 dark:text-amber-400',
+  attr: 'text-warning',
   selector: 'text-rose-700 dark:text-rose-400',
   atRule: 'text-cyan-700 dark:text-cyan-400',
   unit: 'text-orange-700 dark:text-orange-400',
@@ -379,10 +383,11 @@ function normalizeLegacyErrorDetails(content: string): string {
 }
 
 function ErrorDetails({ detail }: { detail: string }) {
+  const t = useT()
   return (
     <details className="not-prose my-3 overflow-hidden rounded-md border border-red-200/80 bg-red-50/60 dark:border-red-900/70 dark:bg-red-950/20">
       <summary className="cursor-pointer select-none px-3 py-2 text-xs font-medium text-red-700 marker:text-red-400 dark:text-red-300 dark:marker:text-red-600">
-        错误详情
+        {t.chatMdErrorDetails}
       </summary>
       <pre className="custom-scrollbar m-0 max-h-64 overflow-auto border-t border-red-200/70 bg-transparent px-3 py-2 text-xs leading-5 text-red-800 dark:border-red-900/60 dark:text-red-200">
         <code className="whitespace-pre-wrap break-words font-mono">{normalizeCodeBlockText(detail)}</code>
@@ -440,6 +445,7 @@ function mermaidThemeVariables() {
 }
 
 function CodeBlock({ code, language, actions }: { code: string; language: string; actions?: ReactNode }) {
+  const t = useT()
   const normalizedCode = useMemo(() => normalizeCodeBlockText(code), [code])
   // 上下文为 true 时只放转义后的全文，不调用 highlightCode。Block memo 不订阅这个上下文，
   // 所以这里自己读：定稿变 false 后仍会重渲，再走缓存高亮。岛一旦 hydrate 不拆这块，<pre>/<code> 仍在。
@@ -475,7 +481,7 @@ function CodeBlock({ code, language, actions }: { code: string; language: string
         <IconButton
           size="sm"
           onClick={() => void handleCopy()}
-          label={copied ? '已复制' : '复制代码'}
+          label={copied ? t.chatMessageCopied : t.chatMdCopyCode}
         >
           <span className={copied ? 'kv-copy-glyph is-copied' : 'kv-copy-glyph'} aria-hidden="true" />
         </IconButton>
@@ -537,6 +543,7 @@ function cacheMermaidSvg(key: string, svg: string) {
 }
 
 function MermaidBlock({ code }: { code: string }) {
+  const t = useT()
   const normalizedCode = useMemo(() => normalizeCodeBlockText(code), [code])
   const themeKey = useThemeKey()
   const cacheKey = `${themeKey}\n${normalizedCode}`
@@ -637,7 +644,7 @@ function MermaidBlock({ code }: { code: string }) {
     <IconButton
       size="sm"
       onClick={() => setView((current) => (current === 'diagram' ? 'source' : 'diagram'))}
-      label={view === 'diagram' ? '查看源码' : '查看图表'}
+      label={view === 'diagram' ? t.chatMsgViewSource : t.chatMdViewDiagram}
     >
       {view === 'diagram' ? <Code2 size={15} strokeWidth={2} /> : <Eye size={15} strokeWidth={2} />}
     </IconButton>
@@ -653,7 +660,7 @@ function MermaidBlock({ code }: { code: string }) {
     return (
       <>
         <div className="my-3 -mb-1 rounded-lg border border-red-100 bg-red-50 px-4 py-2 text-[12px] leading-5 text-red-600 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-300">
-          Mermaid 渲染失败：{error}
+          {t.chatMdMermaidFailed}{error}
         </div>
         <CodeBlock code={normalizedCode} language="mermaid" />
       </>
@@ -685,7 +692,7 @@ function MermaidBlock({ code }: { code: string }) {
       ) : (
         <div className="flex min-h-28 items-center justify-center gap-2 px-4 py-8 text-[13px] text-neutral-400 dark:text-neutral-500">
           <Loader2 size={15} className="animate-spin" />
-          正在渲染图表
+          {t.chatMdRenderingDiagram}
         </div>
       )}
       </figure>
@@ -721,6 +728,7 @@ function htmlPreviewSrcDoc(html: string): string {
 }
 
 function HtmlCodePreview({ html }: { html: string }) {
+  const t = useT()
   const [view, setView] = useState<'preview' | 'source'>('preview')
   const [previewUrl, setPreviewUrl] = useState<string | null>(null)
   const [failed, setFailed] = useState(false)
@@ -748,14 +756,14 @@ function HtmlCodePreview({ html }: { html: string }) {
   }, [html, showPreview])
 
   const openInBrowser = () => {
-    void api.openHtmlPreview(htmlPreviewSrcDoc(html)).catch((error) => notifyError(`打开页面失败：${String(error)}`))
+    void api.openHtmlPreview(htmlPreviewSrcDoc(html)).catch((error) => notifyError(`${t.chatMsgOpenPageFailed}${String(error)}`))
   }
   const source = (canReturn: boolean) => (
     <CodeBlock code={html} language="html" actions={<>
-      {canReturn && <IconButton size="sm" onClick={() => setView('preview')} label="查看预览">
+      {canReturn && <IconButton size="sm" onClick={() => setView('preview')} label={t.chatMdViewPreview}>
         <Eye size={14} strokeWidth={2} />
       </IconButton>}
-      <IconButton size="sm" onClick={openInBrowser} label="在浏览器打开">
+      <IconButton size="sm" onClick={openInBrowser} label={t.chatMsgOpenInBrowser}>
         <ExternalLink size={14} strokeWidth={2} />
       </IconButton>
     </>} />
@@ -765,7 +773,7 @@ function HtmlCodePreview({ html }: { html: string }) {
     return (
       <div className="not-prose my-3 flex items-center gap-2 text-[13px] text-[var(--text-muted)]" role="status">
         <Loader2 size={14} className="animate-spin" />
-        正在生成页面… {html.split('\n').length} 行
+        {t.chatMdGeneratingPage.replace('{n}', String(html.split('\\n').length))}
       </div>
     )
   }
@@ -776,6 +784,7 @@ function HtmlCodePreview({ html }: { html: string }) {
 
 /** Decode complete SVG snapshots offscreen; an unfinished delta never clears the last picture. */
 function SvgCodePreview({ source, language }: { source: string; language: string }) {
+  const t = useT()
   const streaming = useContext(MarkdownStreamingContext)
   const [view, setView] = useState<'preview' | 'source'>('preview')
   const [analysis, setAnalysis] = useState(() => ({ source, result: readSvgPreview(source) }))
@@ -888,14 +897,14 @@ function SvgCodePreview({ source, language }: { source: string; language: string
     return <HtmlCodePreview html={source} />
   }
   const snapshot = analysis.source === source ? analysis.result.snapshot : null
-  const status = streaming ? '正在绘制 SVG…'
-    : snapshot?.complete && !failed ? frame?.svg === snapshot.svg ? 'SVG' : '正在加载 SVG…'
-      : 'SVG 未完成或无法预览，请查看源码'
+  const status = streaming ? t.chatMdSvgDrawing
+    : snapshot?.complete && !failed ? frame?.svg === snapshot.svg ? 'SVG' : t.chatMdSvgLoading
+      : t.chatMdSvgUnavailable
   return <>
     {view === 'source' ? <CodeBlock code={source} language={language} /> : (
       <div className="relative my-3 w-full overflow-hidden rounded-lg border border-[var(--border-input)] bg-neutral-50"
         style={{ aspectRatio: String(work.current.ratio ?? 16 / 9), maxHeight: 520 }}>
-        {frame ? <img src={frame.url} alt="SVG 预览" className="absolute inset-0 h-full w-full object-contain" />
+        {frame ? <img src={frame.url} alt={t.chatMdSvgPreview} className="absolute inset-0 h-full w-full object-contain" />
           : <div className="absolute inset-0 flex items-center justify-center text-[var(--color-muted-foreground)]"><Loader2 className={streaming ? 'animate-spin' : ''} size={20} aria-hidden="true" /></div>}
       </div>
     )}
@@ -903,11 +912,11 @@ function SvgCodePreview({ source, language }: { source: string; language: string
       <span role="status" className="text-xs text-[var(--color-muted-foreground)]">{status}</span>
       <div className="flex gap-0.5">
         <IconButton size="sm" onClick={() => setView((current) => current === 'preview' ? 'source' : 'preview')}
-          label={view === 'preview' ? '查看源码' : '查看预览'}>
+          label={view === 'preview' ? t.chatMsgViewSource : t.chatMdViewPreview}>
           {view === 'preview' ? <Code2 size={14} strokeWidth={2} /> : <Eye size={14} strokeWidth={2} />}
         </IconButton>
         <IconButton size="sm" onClick={() => void api.openHtmlPreview(source).catch((error) => console.error('Failed to open SVG preview:', error))}
-          label="在浏览器打开"><ExternalLink size={14} strokeWidth={2} /></IconButton>
+          label={t.chatMsgOpenInBrowser}><ExternalLink size={14} strokeWidth={2} /></IconButton>
       </div>
     </div>
   </>
@@ -999,6 +1008,7 @@ function LinkAnchor({
   const isSystemScheme = /^(mailto|tel|sms):/i.test(decodedHref)
   // 页内锚点（目录跳转）保留默认行为：它不会导航走，只是滚动。
   const isHashOnly = decodedHref.startsWith('#')
+  const localTarget = !isWeb && !isSystemScheme && !isHashOnly && decodedHref ? localLinkTarget(decodedHref) : null
   return (
     <a
       // 不能加 target="_blank"：WRY 的 new-window 处理在 WKWebView 委托层，
@@ -1026,14 +1036,33 @@ function LinkAnchor({
           .catch((err) => console.error('openLocalFile failed', err))
       }}
     >
+      {isWeb && <SiteIcon url={decodedHref} />}
+      {localTarget && <FileKindIcon name={localTarget.name} folder={localTarget.folder} />}
       {children}
     </a>
   )
 }
 
+/** 从本地链接里取出用于判断图标的文件名：去掉 file://、行号后缀（:12、:12:3、#L12）。
+ *  没有扩展名或以斜杠结尾的当文件夹——前端不查文件系统，这是展示层的启发式。 */
+function localLinkTarget(href: string): { name: string; folder: boolean } {
+  const path = href
+    .replace(/^file:\/\//i, '')
+    .replace(/[?#].*$/, '')
+    .replace(/:\d+(?::\d+)?$/, '')
+  const folder = /[\\/]$/.test(path)
+  const trimmed = path.replace(/[\\/]+$/, '')
+  const name = trimmed.slice(Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\')) + 1)
+  const looksLikeFile = /\.[^.]+$/.test(name) || EXTENSIONLESS_FILES.has(name.toLowerCase())
+  return { name, folder: folder || !looksLikeFile }
+}
+
+const EXTENSIONLESS_FILES = new Set(['makefile', 'dockerfile', 'license', 'readme', 'changelog', 'procfile', 'gemfile', 'rakefile', 'justfile'])
+
 /** 引用角标 `[n]`：点击弹出对应来源片段。KB 命中显示「文档 · 标题 · 正文」；
  *  联网来源显示「标题 · 域名 · 日期 · 摘要」，标题可点直接在浏览器打开。 */
 function CitationChip({ n, hit }: { n: number; hit?: CitationView }) {
+  const t = useT()
   const [open, setOpen] = useState(false)
   const [popoverPosition, setPopoverPosition] = useState<CitationPopoverPosition | null>(null)
   const triggerRef = useRef<HTMLSpanElement>(null)
@@ -1091,7 +1120,7 @@ function CitationChip({ n, hit }: { n: number; hit?: CitationView }) {
           type="button"
           onClick={() => setOpen((value) => !value)}
           className="mx-0.5 rounded bg-[var(--accent)]/15 px-1 align-baseline text-[0.82em] font-medium text-accent transition hover:bg-[var(--accent)]/25"
-          aria-label={`来源 ${n}`}
+          aria-label={t.chatMdSource.replace('{n}', String(n))}
           aria-expanded={open}
         >
           [{n}]
@@ -1101,7 +1130,7 @@ function CitationChip({ n, hit }: { n: number; hit?: CitationView }) {
         <span
           ref={popoverRef}
           role="dialog"
-          aria-label={`来源 ${n}`}
+          aria-label={t.chatMdSource.replace('{n}', String(n))}
           className="fixed z-[200] block max-h-[calc(100vh-1rem)] w-80 max-w-[calc(100vw-1rem)] overflow-auto rounded-lg border border-[var(--border-input)] bg-[var(--bg-input)] p-2.5 text-left text-xs shadow-lg"
           style={{
             left: popoverPosition?.left ?? 0,
@@ -1124,7 +1153,7 @@ function CitationChip({ n, hit }: { n: number; hit?: CitationView }) {
                 <span className="min-w-0 flex-1 truncate text-left">{web.title}</span>
                 <ExternalLink size={10.5} className="shrink-0 text-neutral-400 dark:text-neutral-500" />
               </button>
-              <span className="mb-1 block truncate text-[10.5px] text-neutral-400 dark:text-neutral-500">
+              <span className="mb-1 block truncate text-[11px] text-neutral-400 dark:text-neutral-500">
                 {web.host}
                 {web.publishedDate ? ` · ${web.publishedDate}` : ''}
               </span>
@@ -1148,7 +1177,7 @@ function CitationChip({ n, hit }: { n: number; hit?: CitationView }) {
               </span>
             </>
           ) : (
-            <span className="text-neutral-400">未找到对应来源片段</span>
+            <span className="text-neutral-400">{t.chatMdSourceNotFound}</span>
           )}
         </span>,
         document.body,
@@ -1287,10 +1316,11 @@ const MarkdownReferencesContext = createContext<{
 }>({ artifacts: new Map(), artifactLookup: new Map() })
 
 function MarkdownArtifactReference({ url, label, image }: { url: string; label: string; image: boolean }) {
+  const t = useT()
   const context = useContext(MarkdownReferencesContext)
   const id = artifactReferenceId(url)
   const artifact = id ? context.artifacts.get(id) : undefined
-  if (!artifact) return <span role="status" className="text-sm text-neutral-500">{label || '文件'}（文件不可用）</span>
+  if (!artifact) return <span role="status" className="text-sm text-neutral-500">{label || t.chatMdFile}{t.chatMdFileUnavailable}</span>
   if (image && isImageArtifact(artifact)) {
     return <MarkdownArtifactImage rawSrc={artifact.name} alt={label || artifact.name}
       artifact={artifact} conversationId={context.conversationId} onImageClick={context.onImageClick} />
@@ -1328,13 +1358,25 @@ const referencedMarkdownComponents: Components = {
 }
 
 const streamdownPlugins = {
-  cjk,
+  cjk: {
+    ...cjk,
+    remarkPluginsAfter: cjk.remarkPluginsAfter.map<PluggableList[number]>((plugin) => (
+      plugin === remarkCjkFriendlyGfmStrikethrough
+        ? [remarkCjkFriendlyGfmStrikethrough, { singleTilde: false }]
+        : plugin
+    )),
+  },
   code,
   math: createMathPlugin({ singleDollarTextMath: true }),
   mermaid,
 }
 const streamdownRemarkPlugins: PluggableList = [
-  ...Object.values(defaultRemarkPlugins),
+  // GFM 和 CJK 都注册删除线解析；两处都只允许 ~~，避免数值范围被划掉。
+  ...Object.entries(defaultRemarkPlugins).map<PluggableList[number]>(([name, plugin]) => (
+    name === 'gfm' && Array.isArray(plugin)
+      ? [plugin[0], { ...plugin[1], singleTilde: false }]
+      : plugin
+  )),
   remarkBreaks,
   // Parse citation candidates once. Missing sources remain literal text in the
   // context consumer; a late source can become a chip inside a cached block.
@@ -1342,6 +1384,30 @@ const streamdownRemarkPlugins: PluggableList = [
   // After GFM, so underscore emphasis/rules are restored from the parsed source.
   remarkLiteralUnderscore,
 ]
+
+// remend 的 italic 会给未闭合的 `_` 补一个结尾下划线。下划线不再表示强调，
+// 补出来的字符会直接显示；星号加粗仍由 bold 补全。
+// 单 ~ 已由解析器保留；remend 的转义还会改坏 URL、公式和 ~~~ 代码围栏。
+const STREAMING_REMEND_OPTIONS: RemendOptions = { italic: false, singleTilde: false }
+
+/**
+ * 出字中的分块：先按顶层块切分，再只修补最后一块的未闭合语法。
+ *
+ * Streamdown 自带的 parseIncompleteMarkdown 每次都对**全文**跑 remend，成本随长度超线性
+ * 增长（实测 12k 字约 9ms、80k 字约 260ms），长回答越写越卡。未闭合的语法只会出现在
+ * 最后一个顶层块里（未闭合的代码围栏 / $$ 公式会被切块器并成到结尾的同一块），
+ * 只修尾块结果相同；也避免前面已完成段落里落单的 `**` 让结尾凭空多出补全符。
+ */
+function parseStreamingBlocks(markdown: string): string[] {
+  const blocks = parseMarkdownIntoBlocks(markdown)
+  const last = blocks.length - 1
+  if (last < 0) return blocks
+  const repaired = remend(blocks[last], STREAMING_REMEND_OPTIONS)
+  if (repaired === blocks[last]) return blocks
+  const next = blocks.slice()
+  next[last] = repaired
+  return next
+}
 
 // Streamdown 2.5 can leave a block stale after a non-prefix replacement. Scope
 // that recovery to the affected block: resetting the entire document also
@@ -1451,10 +1517,9 @@ const MarkdownDocument = memo(function MarkdownDocument({
       BlockComponent={ChatMarkdownBlock}
       // The outer shell owns dir="auto". Streamdown's dir wrappers use
       // display:contents, which breaks the block spacing selectors.
-      parseIncompleteMarkdown={streaming}
-      // remend 的 italic 会给未闭合的 `_` 补一个结尾下划线。下划线不再表示强调，
-      // 补出来的字符会直接显示；星号加粗仍由 bold 补全。
-      remend={streaming ? { italic: false } : undefined}
+      // 未闭合语法的修补由 parseStreamingBlocks 只对尾块进行，见其说明。
+      parseIncompleteMarkdown={false}
+      parseMarkdownIntoBlocksFn={streaming ? parseStreamingBlocks : parseMarkdownIntoBlocks}
       normalizeHtmlIndentation
       plugins={streamdownPlugins}
       remarkPlugins={remarkPlugins}
@@ -1486,6 +1551,8 @@ function ChatMarkdownComponent({
   outlineSource,
 }: ChatMarkdownProps) {
   const streaming = useContext(MarkdownStreamingContext)
+  // 出字中按节奏显示新增文字；完成或停止时立即显示全文。
+  const visibleContent = useRevealedText(content, useContext(LiveRevealContext))
   const [documentRoot, setDocumentRoot] = useState<HTMLDivElement | null>(null)
   const artifactContext = useMemo(() => ({
     artifacts: new Map(artifacts.filter(a => artifactId(a)).map(a => [artifactId(a), a])),
@@ -1505,7 +1572,7 @@ function ChatMarkdownComponent({
       <MarkdownErrorBoundary fallbackText={content}>
         <MarkdownReferencesContext.Provider value={artifactContext}>
           <MarkdownDocument
-            content={content}
+            content={visibleContent}
             components={referencedMarkdownComponents}
             remarkPlugins={streamdownRemarkPlugins}
             streaming={streaming}

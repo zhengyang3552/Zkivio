@@ -1,5 +1,7 @@
 //! Awaited workflow hooks. Legacy `hooks.rs` remains an observational channel.
 //! Input follows Claude/Codex event envelopes; decisions never bypass host approval.
+use crate::chat::agent::history::RuntimeMessage;
+use crate::chat::model::ModelRole;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, path::PathBuf, process::Stdio, time::Duration};
@@ -441,7 +443,7 @@ fn compatible_input(input: &Value) -> Value {
         "edit" => "Edit",
         "glob" => "Glob",
         "grep" => "Grep",
-        "agent" => "Agent",
+        "task" => "Agent",
         _ => tool,
     };
     if !tool.is_empty() {
@@ -455,11 +457,9 @@ fn compatible_input(input: &Value) -> Value {
             }
         }
     }
-    for path in ["/agent_type", "/tool_input/subagent_type"] {
-        if let Some(value) = out.pointer_mut(path) {
-            if let Some((_, name)) = value.as_str().and_then(|s| s.split_once(':')) {
-                *value = json!(name);
-            }
+    if let Some(value) = out.pointer_mut("/agent_type") {
+        if let Some((_, name)) = value.as_str().and_then(|s| s.split_once(':')) {
+            *value = json!(name);
         }
     }
     out
@@ -473,17 +473,6 @@ fn native_input(original: &Value, mut updated: Value) -> Value {
             if let Some(path) = fields.remove("file_path") {
                 fields.insert("path".into(), path);
             }
-        }
-    }
-    if let Some(name) = original
-        .pointer("/tool_input/subagent_type")
-        .and_then(Value::as_str)
-    {
-        if name
-            .split_once(':')
-            .is_some_and(|(_, short)| updated["subagent_type"].as_str() == Some(short))
-        {
-            updated["subagent_type"] = json!(name);
         }
     }
     updated
@@ -511,28 +500,27 @@ fn session_cell(runtime: &Runtime, session: &str) -> SessionCell {
 
 /// Cancellation covers stdin, process output and all handlers, not only tool execution.
 pub async fn run_for_host(
-    host: &dyn crate::chat::agent::AgentHost,
+    host: &dyn crate::chat::tool_runtime::ApplicationHost,
+    control: crate::chat::agent::control::AgentRunHandle,
     event: &str,
     input: Value,
-    session: &str,
-    generation: u64,
 ) -> Result<Outcome, String> {
     let Some(runtime) = host.workflow_hooks() else {
         return Ok(Outcome::default());
     };
-    if !host.is_generation_active(session, generation) {
+    if !control.active() {
         return Err("cancelled".into());
     }
     tokio::select! {
         result = runtime.run(event, input) => result,
-        _ = host.wait_for_generation_inactive(session, generation) => Err("cancelled".into()),
+        _ = control.wait_inactive() => Err("cancelled".into()),
     }
 }
 
 pub async fn start_context(
-    host: &dyn crate::chat::agent::AgentHost,
+    host: &dyn crate::chat::tool_runtime::ApplicationHost,
+    control: crate::chat::agent::control::AgentRunHandle,
     session: &str,
-    generation: u64,
     resumed: bool,
     subagent: bool,
 ) -> Result<Vec<String>, String> {
@@ -545,7 +533,7 @@ pub async fn start_context(
     let cell = session_cell(runtime, session);
     let mut cached = tokio::select! {
         guard = cell.lock() => guard,
-        _ = host.wait_for_generation_inactive(session, generation) => return Err("cancelled".into()),
+        _ = control.wait_inactive() => return Err("cancelled".into()),
     };
     if let Some(context) = &*cached {
         return Ok(context.clone());
@@ -559,7 +547,7 @@ pub async fn start_context(
     if !subagent {
         input["source"] = json!(if resumed { "resume" } else { "startup" });
     }
-    let out = run_for_host(host, event, input, session, generation).await?;
+    let out = run_for_host(host, control, event, input).await?;
     if let Some(reason) = out.denied {
         return Err(reason);
     }
@@ -585,16 +573,16 @@ pub async fn remember_context(runtime: &Runtime, session: &str, context: &[Strin
 }
 
 pub async fn compact_context(
-    host: &dyn crate::chat::agent::AgentHost,
+    host: &dyn crate::chat::tool_runtime::ApplicationHost,
+    control: crate::chat::agent::control::AgentRunHandle,
     session: &str,
-    generation: u64,
 ) -> Result<Vec<String>, String> {
     let Some(runtime) = host.workflow_hooks().filter(|r| !r.hooks.is_empty()) else {
         return Ok(vec![]);
     };
     let mut input = runtime.input("SessionStart", session);
     input["source"] = json!("compact");
-    let outcome = run_for_host(host, "SessionStart", input, session, generation).await?;
+    let outcome = run_for_host(host, control, "SessionStart", input).await?;
     if let Some(reason) = outcome.denied {
         return Err(reason);
     }
@@ -602,11 +590,17 @@ pub async fn compact_context(
     Ok(outcome.context)
 }
 
-pub fn inject_context(messages: &mut Vec<Value>, context: &[String]) -> Option<Value> {
+pub(crate) fn inject_context(
+    messages: &mut Vec<RuntimeMessage>,
+    context: &[String],
+) -> Option<RuntimeMessage> {
     if context.is_empty() {
         return None;
     }
-    let message = json!({"role":"user", "content":format!("[Workflow hook context]\n{}", context.join("\n\n"))});
+    let message = RuntimeMessage::text(
+        ModelRole::User,
+        format!("[Workflow hook context]\n{}", context.join("\n\n")),
+    );
     messages.push(message.clone());
     Some(message)
 }
@@ -617,13 +611,13 @@ mod tests {
     #[test]
     fn hook_context_appends_without_changing_cached_prefix() {
         let mut messages = vec![
-            json!({"role":"system","content":"policy"}),
-            json!({"role":"user","content":"task"}),
+            RuntimeMessage::system("policy"),
+            RuntimeMessage::text(ModelRole::User, "task"),
         ];
         let prefix = messages.clone();
         let recorded = inject_context(&mut messages, &["hook result".into()]).unwrap();
         assert_eq!(&messages[..prefix.len()], prefix.as_slice());
-        assert_eq!(recorded["role"], "user");
+        assert_eq!(recorded.role(), Some(ModelRole::User));
         assert_eq!(messages.last(), Some(&recorded));
         assert!(inject_context(&mut messages, &[]).is_none());
     }
@@ -636,13 +630,17 @@ mod tests {
         assert_eq!(translated["tool_input"]["file_path"], "old");
         let updated = native_input(&original, json!({"file_path":"new","content":"y"}));
         assert_eq!(updated, json!({"path":"new","content":"y"}));
-        let agent = json!({"tool_name":"agent","tool_input":{"subagent_type":"example:review","prompt":"task"}});
-        let input = compatible_input(&agent);
-        assert_eq!(input["tool_input"]["subagent_type"], "review");
+        let task = json!({"tool_name":"task","tool_input":{"tasks":[{"agent":"review","task":"inspect","solutionSpace":"open"}]}});
+        let input = compatible_input(&task);
+        assert_eq!(input["tool_name"], "Agent");
+        assert_eq!(input["kivio_tool_name"], "task");
+        assert_eq!(input["tool_input"], task["tool_input"]);
         assert_eq!(
-            native_input(&agent, input["tool_input"].clone())["subagent_type"],
-            "example:review"
+            native_input(&task, input["tool_input"].clone()),
+            task["tool_input"]
         );
+        let subagent = compatible_input(&json!({"agent_type":"example:review"}));
+        assert_eq!(subagent["agent_type"], "review");
     }
 
     // Process startup competes with the full suite on Windows CI. These tests
@@ -659,8 +657,10 @@ mod tests {
     }
     #[tokio::test]
     async fn dropping_a_hook_future_terminates_its_process() {
+        use crate::proc::NoConsoleWindow;
+
         let dir = tempfile::tempdir().unwrap();
-        let runtime = node_hook(dir.path(), "const fs=require('fs');fs.writeFileSync('started','1');setTimeout(()=>fs.writeFileSync('finished','1'),1000);process.stdin.resume()", PROCESS_TEST_TIMEOUT);
+        let runtime = node_hook(dir.path(), "const fs=require('fs');fs.writeFileSync('started',String(process.pid));setInterval(()=>{},1000);process.stdin.resume()", PROCESS_TEST_TIMEOUT);
         let task = tokio::spawn(async move {
             runtime
                 .run("SessionStart", runtime.input("SessionStart", "s"))
@@ -687,10 +687,21 @@ mod tests {
                 .is_cancelled(),
             "the test must cancel the hook before its own timeout"
         );
-        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let pid = std::fs::read_to_string(dir.path().join("started")).unwrap();
+        let status = tokio::process::Command::new("node")
+            .args([
+                "-e",
+                "try { process.kill(Number(process.argv[1]),0); process.exit(1) } catch (error) { process.exit(error.code === 'ESRCH' ? 0 : 2) }",
+                &pid,
+            ])
+            .kill_on_drop(true)
+            .no_console_window()
+            .status()
+            .await
+            .unwrap();
         assert!(
-            !dir.path().join("finished").exists(),
-            "cancelled hook must not keep running"
+            status.success(),
+            "cancelled hook process must exit: {status}"
         );
     }
     #[tokio::test]

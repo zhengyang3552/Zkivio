@@ -2,12 +2,8 @@ vi.mock('./ComposerEditor', () => import('./ComposerEditor.testSupport'))
 import { act, fireEvent, render, screen } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { InputBar } from './InputBar'
-import { derivePermissionModes } from './permissionModes'
+import { deriveDshPresetModes, derivePermissionModes } from './permissionModes'
 import type { AgentRuntimeConfig } from './types'
-import { useState } from 'react'
-import { setGoalDraftMode, useGoalDraft } from './goalPresentation'
-import { getComposerDraft, setComposerDraft } from './composerDraft'
-import type { AgentPlanMode } from './types'
 
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn() }))
 vi.mock('@tauri-apps/api/webview', () => ({
@@ -36,45 +32,26 @@ function renderComposer(modes: { options: ReturnType<typeof derivePermissionMode
   return onModeChange
 }
 
-function GoalDraftComposer({ conversationId }: { conversationId: string }) {
-  const goalDraft = useGoalDraft(conversationId)
-  const [mode, setMode] = useState<AgentPlanMode>('act')
-  const modes = derivePermissionModes({
-    target: 'composer', agentRuntime: { kind: 'builtin' }, agentPlanMode: mode, goalActive: goalDraft,
-  })
-  return <InputBar conversationId={conversationId} onSend={() => {}}
-    modeOptions={modes.options} modeValue={modes.current}
-    onModeChange={value => {
-      setGoalDraftMode(conversationId, value === 'goal')
-      if (value !== 'goal') setMode(value as AgentPlanMode)
-    }} />
-}
-function openModeMenu(pillLabel: string) {
-  act(() => {
-    fireEvent.click(screen.getByTitle('切换模式'))
-  })
-  expect(screen.getByTitle('切换模式')).toHaveTextContent(pillLabel)
-}
-
 describe('InputBar 底栏模式胶囊', () => {
-  it.each(['mouse', 'keyboard'])('selects Goal once via %s and leaves it without losing the objective', async (method) => {
-    const key = `goal-${method}`
-    setComposerDraft(key, { input: '检查商品', quotes: [], attachments: [] })
-    render(<GoalDraftComposer conversationId={key} />)
-    if (method === 'mouse') {
-      openModeMenu('Act')
-      await act(async () => { fireEvent.click(screen.getByRole('menuitemradio', { name: /Goal/ })) })
-    } else {
-      await act(async () => { fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Tab', shiftKey: true }) })
-    }
-    expect(screen.getByTitle('切换模式')).toHaveTextContent('Goal')
-    expect(screen.getByRole('textbox')).toHaveValue('/goal 检查商品')
-    openModeMenu('Goal')
-    await act(async () => { fireEvent.click(screen.getByRole('menuitemradio', { name: /Goal/ })) })
-    expect(getComposerDraft(key)?.input).toBe('/goal 检查商品')
+  it('keeps subagent management out of the composer', () => {
+    render(<InputBar onSend={() => {}} conversationId="root" />)
+    expect(screen.queryByRole('button', { name: '子代理' })).not.toBeInTheDocument()
+  })
+  it('keeps collection exit available', () => {
+    const selectSet = vi.fn()
+    const set = { id: 'set', name: 'Collection', created_at: 0, updated_at: 0 }
+    render(<InputBar onSend={() => {}} selectedSet={set} onSelectSet={selectSet} />)
+    fireEvent.click(screen.getByTitle('集 · Collection（点击退出）'))
+    expect(selectSet).toHaveBeenCalledWith(null)
+  })
+
+  it('Shift+Tab no longer switches anything for the built-in agent', async () => {
+    const change = vi.fn()
+    render(<InputBar onSend={() => {}} agentPlanState={{ mode: 'act', status: 'empty', plan: null, updated_at: 0 }}
+      onAgentPlanModeChange={change} onModeChange={change}
+      modeOptions={derivePermissionModes({ target: 'composer', agentRuntime: { kind: 'builtin' } }).options} />)
     await act(async () => { fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Tab', shiftKey: true }) })
-    expect(screen.getByTitle('切换模式')).toHaveTextContent('Plan')
-    expect(screen.getByRole('textbox')).toHaveValue('检查商品')
+    expect(change).not.toHaveBeenCalled()
   })
 
   it('Goal occupies the composer status row and replaces its Todo indicator', () => {
@@ -84,82 +61,96 @@ describe('InputBar 底栏模式胶囊', () => {
     expect(screen.queryByText('Todo')).not.toBeInTheDocument()
   })
 
-  it('内置模型会话显示 Act / Goal / Plan / Orchestrate 四档', () => {
-    const runtime: AgentRuntimeConfig = { kind: 'builtin' }
+  it('内置模型会话不显示模式胶囊，计划与目标走 /plan、/goal', () => {
     renderComposer(derivePermissionModes({
       target: 'composer',
-      agentRuntime: runtime,
-      agentPlanMode: 'act',
+      agentRuntime: { kind: 'builtin' },
     }))
-    openModeMenu('Act')
-    const items = screen.getAllByRole('menuitemradio')
-    expect(items.map((item) => item.textContent)).toEqual([
-      'Act普通模式 · Normal',
-      'Goal持续执行一个目标 · Persistent execution',
-      'Plan生成计划文档 · Plan document',
-      'Orchestrate主代理统筹并行协作 · Parallel collaboration',
-    ])
-    expect(items[0]).toHaveAttribute('aria-checked', 'true')
+    expect(screen.queryByTitle('切换模式')).not.toBeInTheDocument()
   })
 
 
-  it('内置模型会话显示 Act / Goal / Plan / Orchestrate 四档', () => {
-    const runtime: AgentRuntimeConfig = { kind: 'builtin' }
-    renderComposer(derivePermissionModes({
-      target: 'composer',
-      agentRuntime: runtime,
-      agentPlanMode: 'act',
-    }))
-    openModeMenu('Act')
-    const items = screen.getAllByRole('menuitemradio')
-    expect(items.map((item) => item.textContent)).toEqual([
-      'Act普通模式 · Normal',
-      'Goal持续执行一个目标 · Persistent execution',
-      'Plan生成计划文档 · Plan document',
-      'Orchestrate主代理统筹并行协作 · Parallel collaboration',
+  it('dsh 会话在权限胶囊左边显示 Agent 模式胶囊', () => {
+    const runtime: AgentRuntimeConfig = {
+      kind: 'external',
+      externalAgentId: 'dsh',
+      externalSandbox: 'workspace-write',
+      externalAgentPreset: 'standard',
+    }
+    const onPresetChange = vi.fn()
+    const presets = deriveDshPresetModes(runtime)
+    render(
+      <InputBar
+        onSend={() => {}}
+        presetOptions={presets.options}
+        presetValue={presets.current}
+        onPresetChange={onPresetChange}
+      />,
+    )
+    expect(screen.getByTitle('切换 Agent 模式')).toHaveTextContent('标准模式')
+
+    act(() => {
+      fireEvent.click(screen.getByTitle('切换 Agent 模式'))
+    })
+    const custom = deriveDshPresetModes(runtime, [
+      { id: 'code-review', label: '代码审查', description: '只读评审' },
     ])
-    expect(items[0]).toHaveAttribute('aria-checked', 'true')
+    expect(custom.options.map((option) => option.value)).toContain('code-review')
+    act(() => {
+      fireEvent.click(screen.getByRole('menuitemradio', { name: /^极简模式/ }))
+    })
+    expect(onPresetChange).toHaveBeenCalledWith('minimal')
   })
 
-
-  it('内置模型会话显示 Act / Goal / Plan / Orchestrate 四档', () => {
-    const runtime: AgentRuntimeConfig = { kind: 'builtin' }
-    renderComposer(derivePermissionModes({
-      target: 'composer',
-      agentRuntime: runtime,
-      agentPlanMode: 'act',
-    }))
-    openModeMenu('Act')
+  it('已有对话时 Agent 模式菜单不可改档', () => {
+    const runtime: AgentRuntimeConfig = { kind: 'external', externalAgentId: 'dsh', externalAgentPreset: 'code' }
+    const onPresetChange = vi.fn()
+    const presets = deriveDshPresetModes(runtime)
+    render(
+      <InputBar
+        onSend={() => {}}
+        presetOptions={presets.options}
+        presetValue={presets.current}
+        onPresetChange={onPresetChange}
+        presetLocked
+        presetLockedReason="已有对话内容后不能切换 Agent 模式"
+      />,
+    )
+    act(() => {
+      fireEvent.click(screen.getByTitle('已有对话内容后不能切换 Agent 模式'))
+    })
     const items = screen.getAllByRole('menuitemradio')
-    expect(items.map((item) => item.textContent)).toEqual([
-      'Act普通模式 · Normal',
-      'Goal持续执行一个目标 · Persistent execution',
-      'Plan生成计划文档 · Plan document',
-      'Orchestrate主代理统筹并行协作 · Parallel collaboration',
-    ])
-    expect(items[0]).toHaveAttribute('aria-checked', 'true')
+    expect(items[0]).toBeDisabled()
+    act(() => {
+      fireEvent.click(items[0])
+    })
+    expect(onPresetChange).not.toHaveBeenCalled()
   })
 
+  it('弹层开着时 Esc 只关弹层，再按一次才停止生成', async () => {
+    const runtime: AgentRuntimeConfig = { kind: 'external', externalAgentId: 'dsh', externalAgentPreset: 'code' }
+    const presets = deriveDshPresetModes(runtime)
+    const cancel = vi.fn()
+    render(
+      <InputBar
+        onSend={() => {}}
+        onCancel={cancel}
+        cancelVisible
+        presetOptions={presets.options}
+        presetValue={presets.current}
+        onPresetChange={vi.fn()}
+      />,
+    )
+    act(() => {
+      fireEvent.click(screen.getByTitle('切换 Agent 模式'))
+    })
+    expect(screen.getAllByRole('menuitemradio').length).toBeGreaterThan(0)
 
-  it('内置模型会话显示 Act / Goal / Plan / Orchestrate 四档', () => {
-    const runtime: AgentRuntimeConfig = { kind: 'builtin' }
-    renderComposer(derivePermissionModes({
-      target: 'composer',
-      agentRuntime: runtime,
-      agentPlanMode: 'act',
-    }))
-    openModeMenu('Act')
-    const items = screen.getAllByRole('menuitemradio')
-    expect(items.map((item) => item.textContent)).toEqual([
-      'Act普通模式 · Normal',
-      'Goal持续执行一个目标 · Persistent execution',
-      'Plan生成计划文档 · Plan document',
-      'Orchestrate主代理统筹并行协作 · Parallel collaboration',
-    ])
-    expect(items[0]).toHaveAttribute('aria-checked', 'true')
+    await act(async () => { fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Escape' }) })
+    expect(screen.queryByRole('menuitemradio')).not.toBeInTheDocument()
+    expect(cancel).not.toHaveBeenCalled()
+
+    await act(async () => { fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Escape' }) })
+    expect(cancel).toHaveBeenCalledTimes(1)
   })
-
-
-
-
 })

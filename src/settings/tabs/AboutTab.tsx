@@ -6,7 +6,6 @@ import { useModelDatabase } from '../../data/useModelDatabase'
 import { updateModelDatabase } from '../../data/modelDatabaseSync'
 import { useLang, type I18n, type Lang } from '../../components/i18n'
 import type { Settings as SettingsData, UpdateInfo } from '../../api/tauri'
-import { isMobilePlatform } from '../../utils/windowPlatform'
 
 /** 应用信息：图标 / 名称 / 版本 / 开发者。 */
 export function AppInfoGroup({
@@ -20,22 +19,21 @@ export function AppInfoGroup({
 }) {
   return (
     <SettingsGroup title={lang === 'zh' ? '应用' : 'Application'}>
-      <div className="kv-panel mb-2">
-        <div className="flex items-center gap-3">
-          <div className="w-12 h-12 rounded-[10px] overflow-hidden shrink-0">
-            <img src="/icon.png" alt="Kivio" className="w-full h-full object-contain" />
-          </div>
-          <div className="min-w-0">
-            <div className="kv-page-title">Kivio</div>
-            <div className="kv-panel-body">{lang === 'zh' ? '屏幕级 AI 助手' : 'Screen-level AI Assistant'}</div>
-          </div>
+      <div className="kv-row">
+        <div className="h-10 w-10 shrink-0 overflow-hidden rounded-[10px]">
+          <img src="/icon.png" alt="Kivio Desktop" className="h-full w-full object-contain" />
+        </div>
+        <div className="kv-row-text">
+          <span className="kv-row-label !font-semibold">Kivio Desktop</span>
+          <p className="kv-row-desc">{lang === 'zh' ? '屏幕级 AI 助手' : 'Screen-level AI Assistant'}</p>
+        </div>
+        <div className="kv-row-control">
+          <span className="kv-row-desc !mt-0">{t.currentVersion}</span>
+          <span className="kv-tag tabular-nums">v{appVersion}</span>
         </div>
       </div>
-      <SettingRow label={t.currentVersion}>
-        <span className="kv-tag">v{appVersion}</span>
-      </SettingRow>
       <SettingRow label={lang === 'zh' ? '开发者' : 'Developer'}>
-        <span className="kv-row-desc">{lang === 'zh' ? 'ZM · 正阳' : 'ZM · Zhengyang'}</span>
+        <span className="text-[13px] text-[var(--text-muted)]">ZM</span>
       </SettingRow>
     </SettingsGroup>
   )
@@ -83,12 +81,8 @@ export function UpdateGroup({
 }) {
   const { status, info, downloadState, downloadPercent, downloadError } = update
 
-  // 更新卡片发的是桌面安装包（macOS / Windows 的 .dmg / .exe）。Android 上没有对应的
-  // 安装流程，把桌面版安装包递给手机用户只会下载无用文件；移动端整组隐藏。
-  if (isMobilePlatform) return null
-
   return (
-    <SettingsGroup title={t.checkUpdate}>
+    <SettingsGroup title={t.updatesGroupTitle}>
       <SettingRow label={t.autoCheckUpdate}>
         <Toggle
           checked={settings?.autoCheckUpdate ?? true}
@@ -113,8 +107,8 @@ export function UpdateGroup({
       <ModelDatabaseUpdateRow />
 
       {status === 'check-failed' && (
-        <div className="kv-panel mt-2">
-          <div className="kv-panel-body mb-2 text-amber-700 dark:text-amber-400">
+        <div className="kv-panel my-3">
+          <div className="kv-panel-body mb-2 text-warning">
             {t.updateCheckFailed}
           </div>
           <Button
@@ -128,7 +122,7 @@ export function UpdateGroup({
       )}
 
       {status === 'available' && info && (
-        <div className="kv-panel info mt-2">
+        <div className="kv-panel info my-3">
           <div className="kv-panel-title">
             {t.updateAvailable}
             <span className="kv-tag accent ml-auto">v{info.version}</span>
@@ -267,7 +261,7 @@ function ModelDatabaseUpdateRow() {
         {status === 'updating' ? (zh ? '正在更新…' : 'Updating…') : (zh ? '更新模型库' : 'Update model database')}
       </Button>
     </SettingRow>
-    {status === 'failed' && <div className="kv-inline-error mt-2" role="alert">
+    {status === 'failed' && <div className="kv-inline-error mb-3" role="alert">
       {zh ? '更新失败，已保留原模型库。请重试。' : 'Update failed. Your current database is unchanged. Please retry.'}
       <div>{error}</div>
     </div>}

@@ -97,7 +97,21 @@ pub struct GitBranchItem {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitBranchesResponse {
+    /// 本地分支，按最近提交排序。
     pub branches: Vec<GitBranchItem>,
+    /// 已配置的远程名；为空时面板不提供推送。
+    pub remotes: Vec<String>,
+    /// 远程分支（如 origin/feat）；与本地同名的 origin 分支已去重，符号引用（origin/HEAD）已排除。
+    pub remote_branches: Vec<GitRemoteBranchItem>,
+    /// origin/HEAD 指向的默认分支；缺失时回退 main / master。
+    pub default_branch: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitRemoteBranchItem {
+    pub name: String,
+    pub remote: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -110,9 +124,9 @@ pub struct GitOperationResponse {
     pub message: String,
 }
 
-struct GitOutput {
-    stdout: String,
-    stderr: String,
+pub(super) struct GitOutput {
+    pub(super) stdout: String,
+    pub(super) stderr: String,
 }
 
 // ---- 进程执行 ----
@@ -164,18 +178,32 @@ fn run_git(workdir: &str, args: &[&str]) -> Result<Output, String> {
     #[cfg(test)]
     tests::record_git_command(args);
     let mut command = Command::new("git");
+    command
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        // 固定消息 locale：transient-lock 重试等逻辑匹配英文文本。
+        .env("LC_ALL", "C");
+    run_with_timeout(command, workdir, args, GIT_COMMAND_TIMEOUT_SECS, "git")
+}
+
+/// git 与 gh 共用：独立进程组、隐藏控制台、超时杀整组，stdout/stderr 并行读取。
+fn run_with_timeout(
+    mut command: Command,
+    workdir: &str,
+    args: &[&str],
+    timeout_secs: u64,
+    label: &str,
+) -> Result<Output, String> {
     configure_git_command(&mut command);
     command
         .args(args)
         .current_dir(workdir)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        // 固定消息 locale：transient-lock 重试等逻辑匹配英文文本。
-        .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(|e| format!("git 执行失败：{e}"))?;
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("{label} 执行失败：{e}"))?;
     // stdout/stderr 各起一个读取线程：大 diff 会写满 pipe buffer 阻塞子进程，
     // 若等 wait 之后再读会死锁。
     let mut stdout_pipe = child.stdout.take().expect("stdout piped");
@@ -192,14 +220,14 @@ fn run_git(workdir: &str, args: &[&str]) -> Result<Output, String> {
     });
     let pid = child.id();
     let Some(status) = child
-        .wait_timeout(Duration::from_secs(GIT_COMMAND_TIMEOUT_SECS))
-        .map_err(|e| format!("等待 git 命令失败：{e}"))?
+        .wait_timeout(Duration::from_secs(timeout_secs))
+        .map_err(|e| format!("等待 {label} 命令失败：{e}"))?
     else {
         kill_git_process_tree(pid, &mut child);
         let _ = stdout_reader.join();
         let _ = stderr_reader.join();
         return Err(format!(
-            "git 命令超时（{GIT_COMMAND_TIMEOUT_SECS} 秒）：git {}",
+            "{label} 命令超时（{timeout_secs} 秒）：{label} {}",
             args.join(" ")
         ));
     };
@@ -212,7 +240,7 @@ fn run_git(workdir: &str, args: &[&str]) -> Result<Output, String> {
     })
 }
 
-fn trim_output(bytes: &[u8]) -> String {
+pub(super) fn trim_output(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).trim().to_string()
 }
 
@@ -397,7 +425,7 @@ fn parse_status_porcelain_v2(raw: &[u8]) -> (String, String, i32, i32, i32, Vec<
     (head, upstream, ahead, behind, stash_count, entries)
 }
 
-fn git_status_sync(workdir: &str) -> Result<GitRepoState, String> {
+pub(super) fn git_status_sync(workdir: &str) -> Result<GitRepoState, String> {
     let workdir = workdir.trim();
     let Some(repo_root) = discover_repo(workdir)? else {
         return Ok(not_repo_state(workdir));
@@ -443,7 +471,7 @@ fn git_status_sync(workdir: &str) -> Result<GitRepoState, String> {
     })
 }
 
-fn ensure_ready_state(workdir: &str) -> Result<GitRepoState, String> {
+pub(super) fn ensure_ready_state(workdir: &str) -> Result<GitRepoState, String> {
     let state = git_status_sync(workdir)?;
     if state.status == "ready" {
         Ok(state)
@@ -963,30 +991,95 @@ fn git_branches_sync(workdir: &str) -> Result<GitBranchesResponse, String> {
         &state.repo_root,
         &[
             "for-each-ref",
-            "--format=%(refname:short)%00%(upstream:short)%00%(HEAD)%00%(upstream:track)",
+            "--sort=-committerdate",
+            "--format=%(refname)%00%(upstream:short)%00%(HEAD)%00%(upstream:track)%00%(symref)",
             "refs/heads",
+            "refs/remotes",
         ],
     )?;
     let mut branches = Vec::new();
+    let mut remote_refs = Vec::new();
     for line in output.stdout.lines() {
         let parts: Vec<&str> = line.split('\0').collect();
-        if parts.len() < 4 {
+        if parts.len() < 5 || !parts[4].trim().is_empty() {
             continue;
         }
-        let name = parts[0].trim();
-        if name.is_empty() {
-            continue;
+        let full = parts[0].trim();
+        if let Some(name) = full.strip_prefix("refs/heads/") {
+            let (ahead, behind) = parse_upstream_track(parts[3]);
+            branches.push(GitBranchItem {
+                name: name.to_string(),
+                current: parts[2].trim() == "*" || name == state.head,
+                upstream: parts[1].trim().to_string(),
+                ahead,
+                behind,
+            });
+        } else if let Some(name) = full.strip_prefix("refs/remotes/") {
+            remote_refs.push(name.to_string());
         }
-        let (ahead, behind) = parse_upstream_track(parts[3]);
-        branches.push(GitBranchItem {
-            name: name.to_string(),
-            current: parts[2].trim() == "*" || name == state.head,
-            upstream: parts[1].trim().to_string(),
-            ahead,
-            behind,
-        });
     }
-    Ok(GitBranchesResponse { branches })
+    let remotes = list_remotes(&state.repo_root)?;
+    let local: std::collections::HashSet<&str> =
+        branches.iter().map(|branch| branch.name.as_str()).collect();
+    let remote_branches = remote_refs
+        .into_iter()
+        // 和 T3 一样：origin 上与本地同名的分支不重复列出，其他远程保留。
+        .filter(|name| {
+            name.strip_prefix("origin/")
+                .map_or(true, |branch| !local.contains(branch))
+        })
+        .map(|name| {
+            let remote = remotes
+                .iter()
+                .find(|remote| name.starts_with(&format!("{remote}/")))
+                .cloned()
+                .unwrap_or_default();
+            GitRemoteBranchItem { name, remote }
+        })
+        .collect();
+    let default_branch = resolve_default_branch(&state.repo_root, &local);
+    Ok(GitBranchesResponse {
+        branches,
+        remotes,
+        remote_branches,
+        default_branch,
+    })
+}
+
+fn resolve_default_branch(repo_root: &str, local: &std::collections::HashSet<&str>) -> String {
+    let symbolic = run_git(
+        repo_root,
+        &[
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            "refs/remotes/origin/HEAD",
+        ],
+    )
+    .ok()
+    .filter(|output| output.status.success())
+    .map(|output| trim_output(&output.stdout));
+    if let Some(branch) = symbolic
+        .as_deref()
+        .and_then(|value| value.strip_prefix("origin/"))
+    {
+        return branch.to_string();
+    }
+    ["main", "master"]
+        .into_iter()
+        .find(|name| local.contains(name))
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn list_remotes(repo_root: &str) -> Result<Vec<String>, String> {
+    Ok(git_success(repo_root, &["remote"])?
+        .stdout
+        .lines()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect())
 }
 
 #[tauri::command]
@@ -999,7 +1092,7 @@ pub async fn dock_git_branches(workdir: String) -> Result<GitBranchesResponse, S
 // ---- 变更操作 ----
 
 /// 操作结束后重跑 status，把最新仓库状态一并返回给前端。
-fn operation_response(
+pub(super) fn operation_response(
     workdir: &str,
     result: Result<GitOutput, String>,
     success_message: &str,
@@ -1229,17 +1322,259 @@ fn git_commit_sync(workdir: &str, message: String) -> Result<GitOperationRespons
 
 dock_git_mutation!(dock_git_commit, git_commit_sync, (message: String));
 
+pub(super) fn git_push_sync(workdir: &str) -> Result<GitOperationResponse, String> {
+    let state = ensure_ready_state(workdir)?;
+    let result = if !state.upstream.is_empty() {
+        git_success(&state.repo_root, &["push"])
+    } else if state.head.is_empty() || state.head == "HEAD" || state.head == "(detached)" {
+        Err("当前不在任何分支上，无法推送。".to_string())
+    } else {
+        // 首次推送：优先 origin，否则用唯一/第一个远程，并建立跟踪。
+        let remotes = list_remotes(&state.repo_root)?;
+        match remotes
+            .iter()
+            .find(|name| *name == "origin")
+            .or_else(|| remotes.first())
+        {
+            Some(remote) => git_success(
+                &state.repo_root,
+                &["push", "-u", remote.as_str(), state.head.as_str()],
+            ),
+            None => Err("仓库没有配置远程，无法推送。".to_string()),
+        }
+    };
+    operation_response(workdir, result, "已推送。")
+}
+
+dock_git_mutation!(dock_git_push, git_push_sync, ());
+
 fn git_switch_branch_sync(workdir: &str, branch: String) -> Result<GitOperationResponse, String> {
     let state = ensure_ready_state(workdir)?;
     let branch = validate_branch_name(&state.repo_root, &branch)?;
-    operation_response(
-        workdir,
-        git_success(&state.repo_root, &["switch", branch.as_str()]),
-        "分支已切换。",
-    )
+    let repo = state.repo_root.as_str();
+    // 选中远程分支（origin/feat）时建立同名本地跟踪分支，和 T3 的 checkout 行为一致。
+    let from_remote = !ref_exists(repo, &format!("refs/heads/{branch}"))
+        && ref_exists(repo, &format!("refs/remotes/{branch}"));
+    let args: Vec<&str> = if from_remote {
+        vec!["switch", "--track", branch.as_str()]
+    } else {
+        vec!["switch", branch.as_str()]
+    };
+    operation_response(workdir, git_success(repo, &args), "分支已切换。")
 }
 
 dock_git_mutation!(dock_git_switch_branch, git_switch_branch_sync, (branch: String));
+
+fn git_pull_sync(workdir: &str) -> Result<GitOperationResponse, String> {
+    let state = ensure_ready_state(workdir)?;
+    let result = if state.upstream.is_empty() {
+        Err("当前分支没有上游，无法拉取。".to_string())
+    } else {
+        // 只快进：分叉时报错交给用户处理，不替用户合并。
+        git_success(&state.repo_root, &["pull", "--ff-only"])
+    };
+    operation_response(workdir, result, "已拉取。")
+}
+
+dock_git_mutation!(dock_git_pull, git_pull_sync, ());
+
+// ---- worktree ----
+
+/// 为对话新建独立 worktree：放在项目旁边的 `<仓库名>-worktrees/` 目录，
+/// 从 `base`（缺省为当前分支）拉出新分支 `kivio/<短 id>`。返回 (路径, 分支)。
+pub(crate) fn create_conversation_worktree(
+    workdir: &str,
+    conversation_id: &str,
+    base: Option<&str>,
+) -> Result<(String, String), String> {
+    let state = ensure_ready_state(workdir)?;
+    let repo = Path::new(&state.repo_root);
+    let name = repo
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| "无法确定仓库目录名。".to_string())?;
+    let parent = repo
+        .parent()
+        .ok_or_else(|| "仓库位于磁盘根目录，无法在旁边创建 worktree。".to_string())?;
+    let token: String = conversation_id
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let token = &token[token.len().saturating_sub(8)..];
+    if token.is_empty() {
+        return Err("对话 id 无效。".to_string());
+    }
+    let branch = format!("kivio/{token}");
+    let path = parent
+        .join(format!("{name}-worktrees"))
+        .join(format!("kivio-{token}"));
+    if path.exists() {
+        return Err(format!("worktree 目录已存在：{}", path.display()));
+    }
+    let base = base
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            (!state.head.is_empty() && state.head != "(detached)").then(|| state.head.clone())
+        })
+        .unwrap_or_else(|| "HEAD".to_string());
+    if !ref_exists(&state.repo_root, &base) {
+        return Err(format!("找不到起点分支：{base}"));
+    }
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("无法创建 worktree 目录：{e}"))?;
+    }
+    let path_text = path.to_string_lossy().to_string();
+    git_success(
+        &state.repo_root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            branch.as_str(),
+            path_text.as_str(),
+            base.as_str(),
+        ],
+    )?;
+    Ok((path_text, branch))
+}
+
+// ---- 提交信息上下文 ----
+
+const COMMIT_CONTEXT_STAT_CHARS: usize = 8_000;
+const COMMIT_CONTEXT_PATCH_CHARS: usize = 40_000;
+
+/// 暂存区摘要与补丁（截断），供模型写提交信息。暂存区为空时返回 None。
+pub(crate) fn staged_change_context(workdir: &str) -> Result<Option<(String, String)>, String> {
+    let state = ensure_ready_state(workdir)?;
+    let repo = state.repo_root.as_str();
+    let stat = git_success(repo, &["diff", "--cached", "--stat", "--no-color"])?.stdout;
+    if stat.trim().is_empty() {
+        return Ok(None);
+    }
+    let patch = git_success(repo, &["diff", "--cached", "--no-color", "--no-ext-diff"])?.stdout;
+    let cut = |text: String, max: usize| -> String {
+        if text.len() <= max {
+            return text;
+        }
+        let mut end = max;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}\n…(truncated)", &text[..end])
+    };
+    Ok(Some((
+        cut(stat, COMMIT_CONTEXT_STAT_CHARS),
+        cut(patch, COMMIT_CONTEXT_PATCH_CHARS),
+    )))
+}
+
+// ---- 发布仓库（GitHub CLI） ----
+
+const GH_TIMEOUT_SECS: u64 = 120;
+
+pub(super) fn run_gh(workdir: &str, args: &[&str]) -> Result<Output, String> {
+    let mut command = Command::new("gh");
+    command.env("GH_PROMPT_DISABLED", "1").env("NO_COLOR", "1");
+    run_with_timeout(command, workdir, args, GH_TIMEOUT_SECS, "gh")
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitPublishReadiness {
+    /// gh 已安装且已登录。
+    pub ready: bool,
+    /// 已登录账号，用作仓库名前缀。
+    pub account: String,
+    /// 不可用原因（未安装 / 未登录）。
+    pub hint: String,
+}
+
+fn publish_readiness_sync(workdir: &str) -> GitPublishReadiness {
+    let not_ready = |hint: &str| GitPublishReadiness {
+        ready: false,
+        account: String::new(),
+        hint: hint.to_string(),
+    };
+    let Ok(output) = run_gh(workdir, &["api", "user", "--jq", ".login"]) else {
+        return not_ready("没有找到 GitHub CLI（gh），请先安装。");
+    };
+    if !output.status.success() {
+        return not_ready("GitHub CLI 未登录，请先在终端运行 gh auth login。");
+    }
+    GitPublishReadiness {
+        ready: true,
+        account: trim_output(&output.stdout),
+        hint: String::new(),
+    }
+}
+
+#[tauri::command]
+pub async fn dock_git_publish_readiness(workdir: String) -> Result<GitPublishReadiness, String> {
+    tauri::async_runtime::spawn_blocking(move || Ok(publish_readiness_sync(&workdir)))
+        .await
+        .map_err(|e| format!("dock_git_publish_readiness join: {e}"))?
+}
+
+fn validate_repository_name(name: &str) -> Result<String, String> {
+    let name = name.trim().trim_matches('/');
+    let valid = !name.is_empty()
+        && name.split('/').count() <= 2
+        && name.split('/').all(|part| {
+            !part.is_empty()
+                && !part.starts_with('-')
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        });
+    if valid {
+        Ok(name.to_string())
+    } else {
+        Err("仓库名只能包含字母、数字、-、_、.，格式为 名称 或 账号/名称。".to_string())
+    }
+}
+
+fn git_publish_sync(
+    workdir: &str,
+    repository: String,
+    private: bool,
+) -> Result<GitOperationResponse, String> {
+    let state = ensure_ready_state(workdir)?;
+    if !list_remotes(&state.repo_root)?.is_empty() {
+        return Err("仓库已有远程，无需发布。".to_string());
+    }
+    let repository = validate_repository_name(&repository)?;
+    let visibility = if private { "--private" } else { "--public" };
+    let result = run_gh(
+        &state.repo_root,
+        &[
+            "repo",
+            "create",
+            repository.as_str(),
+            visibility,
+            "--source",
+            ".",
+            "--remote",
+            "origin",
+            "--push",
+        ],
+    )
+    .and_then(|output| {
+        let stdout = trim_output(&output.stdout);
+        let stderr = trim_output(&output.stderr);
+        if output.status.success() {
+            Ok(GitOutput { stdout, stderr })
+        } else {
+            Err(if stderr.is_empty() { stdout } else { stderr })
+        }
+    });
+    operation_response(workdir, result, "仓库已发布。")
+}
+
+dock_git_mutation!(dock_git_publish, git_publish_sync, (repository: String, private: bool));
 
 fn git_create_branch_sync(
     workdir: &str,
@@ -1680,6 +2015,176 @@ mod tests {
         // 不存在的目录被拒绝。
         assert!(git_init_sync("/nonexistent/kivio-dock-git-init-dir", None).is_err());
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn push_without_remote_reports_reason_and_branches_list_remotes() {
+        let dir = temp_dir("push-no-remote");
+        let root = dir.to_str().unwrap().to_string();
+        git_init_sync(&root, Some("main".to_string())).expect("init ok");
+        fs::write(dir.join("a.txt"), "a\n").expect("write a");
+        git_success(&root, &["add", "-A", "--"]).expect("add");
+        git_success(
+            &root,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        )
+        .expect("commit");
+        assert!(git_branches_sync(&root)
+            .expect("branches")
+            .remotes
+            .is_empty());
+        let pushed = git_push_sync(&root).expect("push response");
+        assert!(!pushed.ok);
+        assert!(pushed.message.contains("没有配置远程"));
+
+        git_success(
+            &root,
+            &["remote", "add", "upstream", "https://example.invalid/r.git"],
+        )
+        .expect("add remote");
+        assert_eq!(
+            git_branches_sync(&root).expect("branches").remotes,
+            vec!["upstream".to_string()]
+        );
+    }
+
+    #[test]
+    fn branches_list_remote_refs_and_switching_to_one_tracks_it() {
+        let dir = temp_dir("remote-branches");
+        let root = dir.to_str().unwrap().to_string();
+        let remote = temp_dir("remote-branches-origin");
+        let remote_path = remote.to_str().unwrap().to_string();
+        git_success(&remote_path, &["init", "--bare", "-q"]).expect("bare remote");
+        // Windows 的规范化路径带 \\?\ 前缀，git 会当成 SSH 主机名；用 file:// URL。
+        let remote_url = format!(
+            "file:///{}",
+            remote_path
+                .trim_start_matches(r"\\?\")
+                .replace('\\', "/")
+                .trim_start_matches('/')
+        );
+        git_init_sync(&root, Some("main".to_string())).expect("init ok");
+        fs::write(dir.join("a.txt"), "a\n").expect("write a");
+        git_success(&root, &["add", "-A", "--"]).expect("add");
+        let commit = |message: &str| {
+            git_success(
+                &root,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "-q",
+                    "--allow-empty",
+                    "-m",
+                    message,
+                ],
+            )
+            .expect("commit");
+        };
+        commit("init");
+        git_success(&root, &["remote", "add", "origin", remote_url.as_str()]).expect("remote");
+        git_success(&root, &["push", "-q", "-u", "origin", "main"]).expect("push main");
+        git_success(&root, &["switch", "-q", "-c", "feat"]).expect("feat");
+        commit("feat");
+        git_success(&root, &["push", "-q", "origin", "feat"]).expect("push feat");
+        git_success(&root, &["switch", "-q", "main"]).expect("back to main");
+        git_success(&root, &["branch", "-q", "-D", "feat"]).expect("drop local feat");
+
+        let listed = git_branches_sync(&root).expect("branches");
+        let remote_names: Vec<&str> = listed
+            .remote_branches
+            .iter()
+            .map(|branch| branch.name.as_str())
+            .collect();
+        // origin/main 与本地 main 同名，去重；origin/feat 没有本地分支，保留。
+        assert_eq!(remote_names, vec!["origin/feat"]);
+        assert_eq!(listed.remote_branches[0].remote, "origin");
+        assert_eq!(listed.default_branch, "main");
+
+        let switched = git_switch_branch_sync(&root, "origin/feat".to_string()).expect("switch");
+        assert!(switched.ok, "{}", switched.message);
+        assert_eq!(switched.state.head, "feat");
+        assert_eq!(switched.state.upstream, "origin/feat");
+
+        let pulled = git_pull_sync(&root).expect("pull");
+        assert!(pulled.ok, "{}", pulled.message);
+    }
+
+    #[test]
+    fn conversation_worktree_is_created_beside_the_repository() {
+        let dir = temp_dir("worktree-repo");
+        let root = dir.to_str().unwrap().to_string();
+        git_init_sync(&root, Some("main".to_string())).expect("init ok");
+        fs::write(dir.join("a.txt"), "a\n").expect("write a");
+        git_success(&root, &["add", "-A", "--"]).expect("add");
+        git_success(
+            &root,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ],
+        )
+        .expect("commit");
+        let (path, branch) =
+            create_conversation_worktree(&root, "conv_ABCdef12345678", None).expect("worktree");
+        assert_eq!(branch, "kivio/12345678");
+        let path = Path::new(&path);
+        assert!(path.join("a.txt").is_file());
+        let expected_parent = dir.parent().unwrap().join(format!(
+            "{}-worktrees",
+            dir.file_name().unwrap().to_string_lossy()
+        ));
+        assert_eq!(
+            fs::canonicalize(path.parent().unwrap()).unwrap(),
+            fs::canonicalize(&expected_parent).unwrap()
+        );
+        assert_eq!(
+            git_status_sync(path.to_str().unwrap()).unwrap().head,
+            branch
+        );
+        // 同一对话不能重复建。
+        assert!(create_conversation_worktree(&root, "conv_ABCdef12345678", None).is_err());
+
+        fs::write(path.join("b.txt"), "b\n").expect("write b");
+        let worktree = path.to_str().unwrap();
+        git_success(worktree, &["add", "b.txt"]).expect("stage");
+        let (stat, patch) = staged_change_context(worktree)
+            .expect("context")
+            .expect("staged");
+        assert!(stat.contains("b.txt"));
+        assert!(patch.contains("+b"));
+        let _ = fs::remove_dir_all(expected_parent);
+    }
+
+    #[test]
+    fn repository_names_for_publishing_are_validated() {
+        assert_eq!(
+            validate_repository_name(" me/kivio "),
+            Ok("me/kivio".to_string())
+        );
+        assert_eq!(
+            validate_repository_name("kivio.app"),
+            Ok("kivio.app".to_string())
+        );
+        assert!(validate_repository_name("a/b/c").is_err());
+        assert!(validate_repository_name("-rf").is_err());
+        assert!(validate_repository_name("me/has space").is_err());
     }
 
     #[test]

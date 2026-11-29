@@ -3,6 +3,8 @@ import { act, fireEvent, screen, waitFor } from '@testing-library/react'
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { InputBar } from './InputBar'
 import { getComposerDraft } from './composerDraft'
+import { useState } from 'react'
+import type { AgentPlanMode } from './types'
 
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn() }))
 vi.mock('@tauri-apps/api/webview', () => ({ getCurrentWebview: () => ({ onDragDropEvent: () => Promise.resolve(() => {}) }) }))
@@ -23,12 +25,35 @@ function paste(text: string) {
   fireEvent.paste(screen.getByRole('textbox'), { clipboardData: { files: [], getData: (type: string) => type === 'text/plain' ? text : '' } })
 }
 
+function PlanComposer({ onSend }: { onSend: () => void }) {
+  const [mode, setMode] = useState<AgentPlanMode>('act')
+  return <InputBar conversationId="plan-toggle" onSend={onSend}
+    agentPlanState={{ mode, status: 'empty', plan: null, updated_at: 0 }}
+    onAgentPlanModeChange={setMode} />
+}
+
 describe('InputBar with real command editor', () => {
+  it('/plan toggles planning on and off without sending a message', async () => {
+    const send = vi.fn()
+    render(<PlanComposer onSend={send} />)
+    const composer = () => screen.getByRole('textbox').closest('[data-chat-composer]')
+    for (const [on, status] of [[true, /已开启计划|Planning on/], [false, /已关闭计划|Planning off/]] as const) {
+      paste('/pla')
+      fireEvent.click(await screen.findByText('/plan'))
+      await act(async () => { fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' }) })
+      expect(await screen.findByRole('status')).toHaveTextContent(status)
+      expect(composer()?.className.includes('border-emerald-500')).toBe(on)
+    }
+    expect(send).not.toHaveBeenCalled()
+  })
+
   it('opens slash search after Chinese, inserts the chosen skill and sends the whole task', async () => {
     const send = vi.fn().mockResolvedValue(true)
     render(<InputBar onSend={send} conversationId="inline-skill" enabledSkills={[{ id: 'review', name: 'Review', description: 'Review code' }]} />)
     paste('请使用/rev')
-    fireEvent.click(await screen.findByText('/review'))
+    const choice = await screen.findByText('/review')
+    expect(choice.closest('button')?.querySelector('svg, img')).toBeNull()
+    fireEvent.click(choice)
     expect(screen.getByRole('textbox').querySelector('[data-command="skill:review"]')).not.toBeNull()
     paste('检查代码')
     fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' })
@@ -93,7 +118,8 @@ describe('InputBar with real command editor', () => {
     paste(`请执行/${command}`)
     fireEvent.click(await screen.findByText(`/${command}`))
     const chip = screen.getByRole('textbox').querySelector(`[data-command="cli:claude:${command}"]`)
-    expect(chip?.querySelector('img')).toHaveAttribute('src', '/agent-icons/claude.svg')
+    expect(chip).toHaveTextContent(`/${command}`)
+    expect(chip?.querySelector('svg, img')).toBeNull()
     fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' })
     await waitFor(() => expect(send).toHaveBeenCalledWith(`请执行/${command}`, [], expect.anything()))
   })

@@ -15,6 +15,15 @@ use kivio::chat::protocol::{
     ChatTodoStatus, ChatToolArtifactPayload, ChatToolPayload, ChatWarningSnapshot,
     CHAT_PROTOCOL_VERSION,
 };
+use kivio::chat::sub_agent::{
+    registry::AgentStatus,
+    view::{
+        SubagentActivity, SubagentActivityKind, SubagentIrcMessage, SubagentRoster,
+        SubagentSendReceipt, SubagentTranscriptCursor, SubagentTranscriptEntry,
+        SubagentTranscriptKind, SubagentTranscriptPage, SubagentView,
+    },
+};
+use kivio::external_agents::types::{CapabilitySupport, ProviderCapabilities};
 use schemars::schema_for;
 use serde_json::Value;
 use ts_rs::{Config, TS};
@@ -29,7 +38,22 @@ fn generated_dir() -> PathBuf {
 fn typescript() -> String {
     let config = Config::default().with_large_int("number");
     let declarations = [
+        CapabilitySupport::decl(&config),
+        ProviderCapabilities::decl(&config),
+        AgentStatus::decl(&config),
+        SubagentView::decl(&config),
+        SubagentRoster::decl(&config),
+        SubagentTranscriptCursor::decl(&config),
+        SubagentTranscriptKind::decl(&config),
+        SubagentTranscriptEntry::decl(&config),
+        SubagentTranscriptPage::decl(&config),
+        SubagentSendReceipt::decl(&config),
+        SubagentIrcMessage::decl(&config),
+        SubagentActivityKind::decl(&config),
+        SubagentActivity::decl(&config),
         ChatProtocolScope::decl(&config),
+        kivio::chat::protocol::SubagentTimelineStatus::decl(&config),
+        kivio::chat::protocol::SubagentTimelineEntry::decl(&config),
         ChatSegmentKind::decl(&config),
         ChatSegmentPhase::decl(&config),
         ChatSegmentPayload::decl(&config),
@@ -79,7 +103,14 @@ fn typescript() -> String {
          export type JsonValue = unknown\n\n{}\n",
         declarations
             .into_iter()
-            .map(|declaration| format!("export {declaration}"))
+            .map(|declaration| {
+                let declaration = declaration
+                    .lines()
+                    .map(str::trim_end)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                format!("export {declaration}")
+            })
             .collect::<Vec<_>>()
             .join("\n\n")
     )

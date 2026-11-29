@@ -7,6 +7,8 @@ import { chatApi } from './api'
 import { api, type UpdateInfo } from '../api/tauri'
 import * as dialogs from '../components/dialogQueue'
 import * as nativeDialog from '@tauri-apps/plugin-dialog'
+import { AppNoticeHost } from '../components/AppNotice'
+import { dismissNotice, getNotices } from '../components/appNoticeStore'
 import { Sidebar, type SidebarProps } from './Sidebar'
 import type { ChatProject, Conversation, ConversationListItem } from './types'
 
@@ -47,9 +49,12 @@ function conversation(id: string, title: string, project: ChatProject): Conversa
 
 afterEach(() => {
   vi.restoreAllMocks()
+  window.localStorage.removeItem('kivio-chat-sidebar-tab')
+  act(() => getNotices().forEach(notice => dismissNotice(notice.id)))
 })
 
 beforeEach(() => {
+  window.localStorage.removeItem('kivio-chat-sidebar-tab')
   vi.spyOn(api, 'checkUpdate').mockResolvedValue({ available: false })
   vi.spyOn(api, 'onUpdateAvailable').mockResolvedValue(() => {})
   vi.mocked(getSettingsCached).mockResolvedValue({ chat: {} } as Awaited<ReturnType<typeof getSettingsCached>>)
@@ -478,6 +483,25 @@ describe('Sidebar refresh lifecycle', () => {
     expect(screen.queryByLabelText('加载中')).not.toBeInTheDocument()
   })
 
+  it('reports failed history reads, recovers on refresh, and keeps previously loaded chats', async () => {
+    const { reads, props } = setup()
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    reads.mockRejectedValueOnce(new Error('read conversations dir: access denied'))
+    const view = render(<><Sidebar {...props} /><AppNoticeHost lang="zh" /></>)
+    expect(await screen.findByRole('alert')).toHaveTextContent('侧栏加载失败')
+    expect(screen.getByRole('alert')).toHaveTextContent('access denied')
+
+    const latest = { ...conversation('recovered', 'Recovered history', project1), project_id: undefined, folder: undefined }
+    reads.mockResolvedValue([latest])
+    view.rerender(<><Sidebar {...props} refreshKey={1} /><AppNoticeHost lang="zh" /></>)
+    expect(await screen.findByRole('button', { name: latest.title })).toBeInTheDocument()
+
+    reads.mockRejectedValueOnce('read conversations dir: temporarily unavailable')
+    view.rerender(<><Sidebar {...props} refreshKey={2} /><AppNoticeHost lang="zh" /></>)
+    expect(await screen.findByText(/temporarily unavailable/, { selector: '[role="alert"]' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: latest.title })).toBeInTheDocument()
+  })
+
   it('coalesces refreshes during a slow read and publishes the final catalog', async () => {
     const { reads, props } = setup()
     let resolve!: (items: ConversationListItem[]) => void
@@ -531,8 +555,9 @@ describe('Sidebar refresh lifecycle', () => {
 
 
 describe('Sidebar view choice', () => {
-  beforeEach(() => window.localStorage.removeItem('kivio-chat-sidebar-view'))
-  afterEach(() => window.localStorage.removeItem('kivio-chat-sidebar-view'))
+  const preferenceKeys = ['kivio-chat-sidebar-view', 'kivio-chat-recent-hides-projects', 'kivio-chat-recent-hides-sets']
+  beforeEach(() => preferenceKeys.forEach(key => window.localStorage.removeItem(key)))
+  afterEach(() => preferenceKeys.forEach(key => window.localStorage.removeItem(key)))
 
   function setup() {
     const set = { id: 'writing', name: '写作', created_at: 1, updated_at: 1 }
@@ -560,6 +585,94 @@ describe('Sidebar view choice', () => {
     await waitFor(() => expect(screen.queryByRole('menu')).not.toBeInTheDocument())
   }
 
+  it.each(['最近', '集', '项目'])('restores the last selected %s tab after reopening', async label => {
+    const user = userEvent.setup()
+    const { props } = setup()
+    const view = render(<Sidebar {...props} />)
+    await user.click(await screen.findByRole('button', { name: '项目', current: false }))
+    await user.click(screen.getByRole('button', { name: label }))
+    view.unmount()
+    render(<Sidebar {...props} />)
+    expect(await screen.findByRole('button', { name: label, current: true })).toBeInTheDocument()
+    expect(props.onSelectConversation).not.toHaveBeenCalled()
+    expect(props.onSelectProject).not.toHaveBeenCalled()
+    expect(props.onSelectSet).not.toHaveBeenCalled()
+  })
+
+  it.each([null, 'removed-tab'])('defaults to Recent for an absent or invalid saved tab (%s)', async value => {
+    if (value !== null) window.localStorage.setItem('kivio-chat-sidebar-tab', value)
+    const { props } = setup()
+    render(<Sidebar {...props} />)
+    expect(await screen.findByRole('button', { name: '最近', current: true })).toBeInTheDocument()
+  })
+
+  it('keeps tab switching usable when local storage is unavailable', async () => {
+    const { props } = setup()
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('unavailable') })
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('unavailable') })
+    const user = userEvent.setup()
+    render(<Sidebar {...props} />)
+    expect(await screen.findByRole('button', { name: '最近', current: true })).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: '项目', current: false }))
+    expect(screen.getByRole('button', { name: '项目', current: true })).toBeInTheDocument()
+  })
+
+  it.each(['classic', 'flat'])('omits new chat and search from the %s list menu', async sidebarView => {
+    window.localStorage.setItem('kivio-chat-sidebar-view', sidebarView)
+    const user = userEvent.setup()
+    const { props } = setup()
+    render(<Sidebar {...props} />)
+    await user.click(await screen.findByRole('button', { name: '对话列表操作' }))
+    expect(screen.queryByRole('menuitem', { name: '新建聊天' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('menuitem', { name: '搜索对话' })).not.toBeInTheDocument()
+    expect(screen.getByRole('menuitem', { name: sidebarView === 'flat' ? '切换为经典视图' : '切换为扁平视图' })).toBeInTheDocument()
+  })
+
+  it.each(['set_id', 'setId'] as const)('hides set chats from Recent using %s, remembers the choice, and can restore them', async setIdKey => {
+    const user = userEvent.setup()
+    const { props, projectChat, setChat, looseChat, set } = setup()
+    vi.mocked(chatApi.getConversations).mockResolvedValue([
+      projectChat, { ...setChat, set_id: undefined, [setIdKey]: set.id }, looseChat,
+    ])
+    const view = render(<Sidebar {...props} />)
+    expect(await screen.findByRole('button', { name: setChat.title })).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: '对话列表操作' }))
+    const option = await screen.findByRole('menuitemcheckbox', { name: '最近中隐藏集内对话' })
+    expect(option).toHaveAttribute('aria-checked', 'false')
+    await user.click(option)
+    await waitFor(() => expect(screen.queryByRole('menu')).not.toBeInTheDocument())
+    expect(screen.queryByRole('button', { name: setChat.title })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: projectChat.title })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: looseChat.title })).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: '集', current: false }))
+    expect(await screen.findByRole('button', { name: setChat.title })).toBeInTheDocument()
+    view.unmount()
+    render(<Sidebar {...props} />)
+    await user.click(await screen.findByRole('button', { name: '最近', current: false }))
+    expect(await screen.findByRole('button', { name: looseChat.title })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: setChat.title })).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: '对话列表操作' }))
+    expect(screen.getByRole('menuitemcheckbox', { name: '最近中隐藏集内对话' })).toHaveAttribute('aria-checked', 'true')
+    await user.click(screen.getByRole('menuitemcheckbox', { name: '最近中隐藏项目对话' }))
+    await waitFor(() => expect(screen.queryByRole('menu')).not.toBeInTheDocument())
+    expect(screen.queryByRole('button', { name: projectChat.title })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: setChat.title })).not.toBeInTheDocument()
+
+    await toggleView(user, '切换为扁平视图')
+    expect(screen.getByRole('button', { name: setChat.title })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: projectChat.title })).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: '对话列表操作' }))
+    expect(screen.queryByRole('menuitemcheckbox')).not.toBeInTheDocument()
+    await user.click(screen.getByRole('menuitem', { name: '切换为经典视图' }))
+    await waitFor(() => expect(screen.queryByRole('menu')).not.toBeInTheDocument())
+    await user.click(screen.getByRole('button', { name: '对话列表操作' }))
+    await user.click(screen.getByRole('menuitemcheckbox', { name: '最近中隐藏集内对话' }))
+    expect(await screen.findByRole('button', { name: setChat.title })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: projectChat.title })).not.toBeInTheDocument()
+    expect(window.localStorage.getItem('kivio-chat-recent-hides-sets')).toBe('0')
+  })
+
   it('keeps both views available and remembers the choice across remounts', async () => {
     const user = userEvent.setup()
     const { props, projectChat } = setup()
@@ -581,7 +694,33 @@ describe('Sidebar view choice', () => {
     expect(await screen.findByText('写作')).toBeInTheDocument()
     restored.unmount()
     render(<Sidebar {...props} />)
-    expect(await screen.findByRole('button', { name: '最近', current: true })).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: '集', current: true })).toBeInTheDocument()
+  })
+
+  it('hides project chats from Recent when asked, keeps them under Projects, and remembers it', async () => {
+    window.localStorage.removeItem('kivio-chat-recent-hides-projects')
+    const user = userEvent.setup()
+    const { props, projectChat, setChat, looseChat } = setup()
+    const view = render(<Sidebar {...props} />)
+    expect(await screen.findByRole('button', { name: projectChat.title })).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: '对话列表操作' }))
+    const option = await screen.findByRole('menuitemcheckbox', { name: '最近中隐藏项目对话' })
+    expect(option).toHaveAttribute('aria-checked', 'false')
+    await user.click(option)
+
+    await waitFor(() => expect(screen.queryByRole('button', { name: projectChat.title })).not.toBeInTheDocument())
+    expect(screen.getByRole('button', { name: setChat.title })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: looseChat.title })).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: '项目', current: false }))
+    expect(await screen.findByRole('button', { name: projectChat.title })).toBeInTheDocument()
+
+    view.unmount()
+    render(<Sidebar {...props} />)
+    await user.click(await screen.findByRole('button', { name: '最近', current: false }))
+    expect(await screen.findByRole('button', { name: looseChat.title })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: projectChat.title })).not.toBeInTheDocument()
+    window.localStorage.removeItem('kivio-chat-recent-hides-projects')
   })
 
   it('opens the selected project or set and creates in that group', async () => {

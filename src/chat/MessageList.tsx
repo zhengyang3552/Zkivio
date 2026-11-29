@@ -1,5 +1,9 @@
 import { ErrorNotice } from '../components/AppNotice'
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Button } from '../components/Button'
+import {
+  memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState,
+  type ComponentProps,
+} from 'react'
 import { flushSync } from 'react-dom'
 import { ChevronDown, RotateCw } from 'lucide-react'
 import {
@@ -11,8 +15,8 @@ import {
 } from '@tanstack/react-virtual'
 import type { AgentPlanState, ChatMessage, ChatToolArtifact, Conversation, ConversationContextState, DegradedAnswer } from './types'
 import { isQueuedSubmitted, type QueuedMessage } from './hooks/useMessageQueue'
-import { userSteerId, userFollowUpId } from './segments'
-import { MessageBubble } from './MessageBubble'
+import { isNativeTaskToolCall, isSubagentTimelineSegment, userSteerId, userFollowUpId } from './segments'
+import { MessageBubble, type TurnWorkDisclosure } from './MessageBubble'
 import { DegradedAnswerCard } from './DegradedAnswerCard'
 import { MessageGroup } from './MessageGroup'
 import { useMultiAnswerViewMode } from './multiAnswerViewMode'
@@ -32,17 +36,19 @@ import { resolveCompactionBoundaries, resolvePendingCompactionAfterIndex, type C
 import { resolveClearBoundaries, type ContextClearBoundaryView } from './contextClearBoundary'
 import { hasAgentPlanText } from './agentPlan'
 import { artifactId } from './artifactPresentation'
-import { foldMessageGroups, isLastAssistantTurn, occupiedReplyModels } from './messageGroups'
+import { assistantTurnSpan, foldMessageGroups, isLastAssistantTurn, occupiedReplyModels } from './messageGroups'
 import {
   activeMessageNavigatorNodeId,
   buildMessageNavigatorNodes,
   visibleMessageNavigatorNodeIds,
   type MessageNavigatorNode,
 } from './messageNavigator'
-import { useStreamCoarse, useStreamSnapshot } from './streamingStore'
+import { getSnapshot, useLiveStreamSnapshot, useStreamCoarse, useStreamSelector } from './streamingStore'
+import type { ConversationStreamSnapshot } from './conversationRuns'
 import { StreamStatusLine } from './StreamStatusLine'
 import { getActiveGroup, useGroupVersion } from './groupStreamingStore'
 import { ScrollFollowingContext, useScrollFollow } from './scroll/useScrollFollow'
+import { usePresence } from './dock/workspacePanelMotion'
 import {
   chatMessageLayoutRevision,
   correctCachedChatRow,
@@ -59,7 +65,7 @@ import {
   shouldAdjustChatItemSizeChange,
   unobservedChatRowSize,
 } from './messageListVirtualization'
-import type { Lang } from '../components/i18n'
+import { i18n, type I18n, type Lang } from '../components/i18n'
 import { measureChatSurface, recordChatPerfSample, useChatPerfRenderProbe } from './chatPerformanceProbe'
 import {
   beginMessageNavigationHydrate,
@@ -70,7 +76,7 @@ import {
 import { createLiveRowModel } from './liveRowModel'
 import { useLiveRowMeasurement } from './hooks/useLiveRowMeasurement'
 import { useChatWidthLayout } from './hooks/useChatWidthLayout'
-import { recallChatReadingPosition, rememberChatReadingPosition } from './chatReadingPosition'
+import { readingGroupRowKey, recallChatReadingPosition, rememberChatReadingPosition } from './chatReadingPosition'
 import { EMPTY_HISTORY_ARTIFACTS, EMPTY_HISTORY_DIRECTORY } from './conversationHistoryWindow'
 
 
@@ -95,6 +101,7 @@ function sameOutlineItems(a: readonly MarkdownHeadingOutlineItem[], b: readonly 
 }
 
 export interface MessageListProps {
+  waitingForBackgroundTasks?: boolean
   density?: 'default' | 'compact'
   conversationId?: string | null
   messages: ChatMessage[]
@@ -117,6 +124,7 @@ export interface MessageListProps {
   onForkMessage?: (messageId: string) => Promise<void>
   onRewindMessage?: (messageId: string) => Promise<void>
   onDeleteMessage?: (messageId: string) => Promise<void>
+  messageDeleteLabel?: string
   onSaveMessageToNote?: (messageId: string) => Promise<boolean>
   onExecuteAgentPlan?: (messageId: string) => Promise<void> | void
   // 失败发送后线程末尾留下的孤儿用户消息：点「重试」用它的 id 重新生成。
@@ -135,6 +143,8 @@ export interface MessageListProps {
 }
 
 const LIST_EDGE_PADDING_PX = 16
+// Per-frame cap on pre-paint row corrections; React's own limit is 50 nested updates.
+const MAX_COMMIT_ROW_CORRECTIONS = 4
 const MESSAGE_NAVIGATOR_MIN_TURNS = 2
 
 // 导航器高亮同步的最小间隔。这趟同步是 querySelectorAll + 逐行 getBoundingClientRect，
@@ -175,26 +185,39 @@ type HistoryRenderItem =
   | { kind: 'compaction-progress'; key: string; afterIndex: number }
   | { kind: 'context-clear-divider'; key: string; boundary: ContextClearBoundaryView; animate: boolean }
 
+type LiveBubbleState = {
+  messageStreaming: boolean
+  markdownStreaming: boolean
+  /** 冻结帧里关掉思考态；是否正在思考由气泡自己从快照读。 */
+  reasoningLive: boolean
+}
+
 type LiveRenderItem =
   | { kind: 'live-group'; key: string; groupId: string }
   | {
     kind: 'streaming'
     key: string
-    message: ChatMessage
-    messageStreaming: boolean
-    markdownStreaming: boolean
-    reasoningStreaming: boolean
+    /** 已知真实消息 id 时用它，右键菜单 / 导航能定位；行 key 仍是 liveRowKey。 */
+    messageId: string
+    live: LiveBubbleState
   }
 
 type RenderItem = HistoryRenderItem | LiveRenderItem
   | { kind: 'error'; key: 'error'; text: string; retryMessageId: string | null }
 
+function readingRowKey(item: RenderItem): string {
+  if (item.kind === 'message') return item.message.id
+  if (item.kind === 'streaming') return item.messageId
+  if (item.kind === 'group' || item.kind === 'live-group') return readingGroupRowKey(item.groupId)
+  return item.key
+}
+
 function measurementKey(item: RenderItem): string {
-  if (item.kind === 'message' || item.kind === 'streaming') {
-    return `${item.key}:${chatMessageLayoutRevision(item.message)}`
+  if (item.kind === 'message') {
+    return `${readingRowKey(item)}:${chatMessageLayoutRevision(item.message)}`
   }
   if (item.kind === 'group') {
-    return `${item.key}:${item.messages.map((message) => [
+    return `${readingRowKey(item)}:${item.messages.map((message) => [
       message.id,
       message.provider_id ?? message.providerId ?? '',
       message.model ?? '',
@@ -204,12 +227,14 @@ function measurementKey(item: RenderItem): string {
   return item.key
 }
 
-function streamErrorDegraded(error: string): DegradedAnswer {
+function streamErrorDegraded(error: string, t: I18n): DegradedAnswer {
   const normalized = error.toLowerCase()
   const kind: DegradedAnswer['kind'] =
     normalized.includes('stream_read_error')
       || normalized.includes('timeout')
       || normalized.includes('timed out')
+      || normalized.includes('deadline exceeded')
+      || normalized.includes('deadline_exceeded')
       || normalized.includes('连接')
       || normalized.includes('网络')
       || normalized.includes('without terminal')
@@ -221,16 +246,94 @@ function streamErrorDegraded(error: string): DegradedAnswer {
           ? 'rate_limited'
           : 'unknown'
   const reason = kind === 'timeout'
-    ? '模型流式响应中途断开。'
-    : '回复生成失败。'
+    ? t.chatMsgStreamDisconnected
+    : t.chatMsgReplyFailed
   return { kind, reason, detail: error, text: reason }
 }
 
 // R8（多模型一问多答）：多答组的「本次所发模型」列表，渲染在该组对应 user 消息顶部。
 type GroupModelLabel = { providerId: string | null; model: string | null }
 
+// 列表本体只关心流式快照里「边沿才变」的这几项；正文逐帧变化由 MessageRowBubble 自己订阅。
+type LiveStreamEdges = { messageId: string | null; hasSubagentWork: boolean; injectionIds: string }
+
+function selectLiveStreamEdges(snapshot: ConversationStreamSnapshot): LiveStreamEdges {
+  return {
+    messageId: snapshot.messageId ?? null,
+    hasSubagentWork: snapshot.toolCalls.some(isNativeTaskToolCall)
+      || snapshot.segments.some(isSubagentTimelineSegment),
+    injectionIds: snapshot.toolCalls
+      .flatMap(tool => [userSteerId(tool), userFollowUpId(tool)].filter(Boolean))
+      .join('\0'),
+  }
+}
+
+function sameLiveStreamEdges(a: LiveStreamEdges, b: LiveStreamEdges): boolean {
+  return a.messageId === b.messageId && a.hasSubagentWork === b.hasSubagentWork
+    && a.injectionIds === b.injectionIds
+}
+
+/**
+ * 历史行与流式行共用的气泡位置。两者必须是同一个组件类型：回答落库时 React 原地换 props，
+ * 不重挂 MessageBubble（展开状态、已渲染的 Markdown、已加载的图片都留着）。
+ *
+ * 流式正文在这里订阅，而不是在 MessageList：每个 token 只重渲这一行，列表本体
+ * （虚拟列表、导航、其余所有行）不跟着逐帧重渲、重测。
+ */
+const MessageRowBubble = memo(function MessageRowBubble({
+  message,
+  live = null,
+  ...bubbleProps
+}: Omit<ComponentProps<typeof MessageBubble>, 'message'> & {
+  message?: ChatMessage
+  live?: LiveBubbleState | null
+}) {
+  const isLive = live !== null
+  const snapshot = useLiveStreamSnapshot(isLive)
+  const { notifyContentGrowth } = useContext(ScrollFollowingContext)
+  const liveMessage = useMemo<ChatMessage | null>(() => (isLive ? {
+    id: snapshot.messageId || 'streaming-assistant',
+    stream_outcome: snapshot.streamOutcome,
+    role: 'assistant',
+    content: snapshot.content,
+    reasoning: snapshot.reasoning || undefined,
+    artifacts: [],
+    tool_calls: snapshot.toolCalls,
+    segments: snapshot.segments,
+    timestamp: Math.floor(Date.now() / 1000),
+  } : null), [
+    isLive,
+    snapshot.messageId,
+    snapshot.streamOutcome,
+    snapshot.content,
+    snapshot.reasoning,
+    snapshot.toolCalls,
+    snapshot.segments,
+  ])
+  // ResizeObserver 是钉底主路径；它未投递时（高度在同一帧已变）补一次。
+  useLayoutEffect(() => {
+    if (liveMessage) notifyContentGrowth()
+  }, [liveMessage, notifyContentGrowth])
+
+  if (live && liveMessage) {
+    return (
+      <MessageBubble
+        {...bubbleProps}
+        message={liveMessage}
+        messageStreaming={live.messageStreaming}
+        markdownStreaming={live.markdownStreaming}
+        reasoningStreaming={live.reasoningLive && snapshot.reasoningStreaming}
+        reasoningDurationMs={snapshot.reasoningDurationMs}
+        reasoningDurationMsBySegmentId={snapshot.reasoningDurationMsBySegmentId}
+      />
+    )
+  }
+  return message ? <MessageBubble {...bubbleProps} message={message} /> : null
+})
+
 function MessageListBase({
   density = 'default',
+  waitingForBackgroundTasks = false,
   conversationId,
   messages: storedMessages,
   pendingInjections,
@@ -246,6 +349,7 @@ function MessageListBase({
   onForkMessage,
   onRewindMessage,
   onDeleteMessage,
+  messageDeleteLabel,
   onSaveMessageToNote,
   onExecuteAgentPlan,
   onRetryLastUser,
@@ -265,12 +369,12 @@ function MessageListBase({
   historyLoadError,
   onFocusHistoryMessage,
 }: MessageListProps) {
-  // Durable worker receipts belong to the model context and the task dock,
-  // not the parent timeline. Use the backend's reserved receipt identity so
-  // existing conversations are covered without hiding quoted report text.
-  const messages = useMemo(() => storedMessages.filter(message => !(
-    message.role === 'assistant' && message.id.startsWith('subagent-result-')
-  )), [storedMessages])
+  // Subagent reports enter model context; their visible results live in task cards.
+  // Match the reserved receipt identity, not quoted report text in ordinary messages.
+  const messages = useMemo(() => storedMessages.filter(message => {
+    if (message.role === 'assistant' && message.id.startsWith('subagent-result-')) return false
+    return !(message.irc_message ?? message.ircMessage) || Boolean(message.segments?.some(isSubagentTimelineSegment))
+  }), [storedMessages])
   const conversationArtifactsById = useMemo(() => {
     const artifacts = new Map(historyArtifacts.map(artifact => [artifactId(artifact), artifact]))
     for (const message of messages) {
@@ -289,9 +393,10 @@ function MessageListBase({
     conversationId,
     messages: messages.length,
   })
-  // 流式预览状态直接订阅 streamingStore——只有本组件随每帧内容重渲，Chat/侧栏/输入栏不动。
+  // 流式正文由 MessageRowBubble 订阅；列表本体只订阅边沿状态，不随每个 token 重渲。
   const coarse = useStreamCoarse()
-  const snapshot = useStreamSnapshot()
+  const liveEdges = useStreamSelector(selectLiveStreamEdges, sameLiveStreamEdges)
+  const liveMessageId = liveEdges.messageId
   // 多答组实时流：订阅 group store 版本号，活跃组列内容更新时驱动重渲（仅需订阅，值本身不用）。
   useGroupVersion(conversationId)
   const liveGroup = conversationId ? getActiveGroup(conversationId) : undefined
@@ -322,13 +427,6 @@ function MessageListBase({
   const liveRowActive = streaming || streamFrozen
 
   const error = coarse.streamError
-  const streamingContent = snapshot.content
-  const streamingReasoning = snapshot.reasoning
-  const streamingReasoningDurationMs = snapshot.reasoningDurationMs
-  const streamingReasoningDurationMsBySegmentId = snapshot.reasoningDurationMsBySegmentId
-  const reasoningStreaming = snapshot.reasoningStreaming
-  const streamingToolCalls = snapshot.toolCalls
-  const streamingSegments = snapshot.segments
 
   // 恢复中的 Kivio Agent 会同时有两份状态：后端为崩溃恢复写入的 interrupted
   // assistant 草稿，以及协议快照驱动的实时预览。它们共用同一个 messageId；实时
@@ -336,7 +434,7 @@ function MessageListBase({
   const historyMessages = useMemo(() => {
     if (!streaming && !streamFrozen) return messages
     const activeMessageIds = new Set<string>()
-    if (snapshot.messageId) activeMessageIds.add(snapshot.messageId)
+    if (liveMessageId) activeMessageIds.add(liveMessageId)
     if (liveGroup && (streaming || streamFrozen)) {
       for (const column of liveGroup.columns) {
         if (!column.messageId.startsWith('pending-')) activeMessageIds.add(column.messageId)
@@ -344,11 +442,77 @@ function MessageListBase({
     }
     if (activeMessageIds.size === 0) return messages
     return messages.filter((message) => !activeMessageIds.has(message.id))
-  }, [liveGroup, messages, snapshot.messageId, streamFrozen, streaming])
+  }, [liveGroup, messages, liveMessageId, streamFrozen, streaming])
+
+  const [turnWorkOverrides, setTurnWorkOverrides] = useState<ReadonlyMap<string, boolean>>(() => new Map())
+  const liveHasSubagentWork = liveRowActive && !liveGroupId && liveEdges.hasSubagentWork
+  const { workByMessageId, liveTurnWork } = useMemo(() => {
+    const visible = new Set(historyMessages.map(message => message.id))
+    const workByMessageId = new Map<string, TurnWorkDisclosure>()
+    let liveTurnWork: TurnWorkDisclosure | undefined
+    let userId: string | undefined
+    let multiModel = false
+    let hasSubagentWork = false
+    let rows: ChatMessage[] = []
+    let lastAnswer: ChatMessage | undefined
+
+    const addTurn = (current: boolean) => {
+      const includeLive = current && liveRowActive && !liveGroupId
+      if (!userId || multiModel || (current && liveGroupId)
+        || (!hasSubagentWork && !(includeLive && liveHasSubagentWork))) return
+      const key = JSON.stringify([conversationId, userId])
+      const active = current && ((streaming && !streamFrozen) || waitingForBackgroundTasks)
+      const open = turnWorkOverrides.get(key) ?? (active || rows.some(message =>
+        (message.stream_outcome ?? message.streamOutcome) === 'cancelled'))
+      const onOpenChange = (value: boolean) => {
+        setTurnWorkOverrides(previous => new Map(previous).set(key, value))
+      }
+      rows.forEach((message, index) => {
+        const outcome = message.stream_outcome ?? message.streamOutcome
+        workByMessageId.set(message.id, {
+          active,
+          open,
+          showHeader: index === 0,
+          foldAnswer: message.role === 'assistant' && !active && !includeLive && message !== lastAnswer
+            && !message.segments?.some(segment => segment.kind === 'text' && segment.phase === 'answer')
+            && (!outcome || outcome === 'completed'),
+          onOpenChange,
+        })
+      })
+      if (includeLive) liveTurnWork = { active, open, showHeader: rows.length === 0, foldAnswer: false, onOpenChange }
+    }
+
+    for (const message of storedMessages) {
+      const lifecycle = message.segments?.some(isSubagentTimelineSegment) ?? false
+      if (message.role === 'user') {
+        addTurn(false)
+        userId = message.id
+        multiModel = Boolean(message.group_id ?? message.groupId)
+        hasSubagentWork = lifecycle
+        rows = lifecycle && visible.has(message.id) ? [message] : []
+        lastAnswer = undefined
+      } else if (message.role === 'assistant' && userId) {
+        multiModel ||= Boolean(message.group_id ?? message.groupId)
+        hasSubagentWork ||= lifecycle || message.id.startsWith('subagent-result-')
+          || Boolean((message.tool_calls ?? message.toolCalls)?.some(isNativeTaskToolCall))
+        if (visible.has(message.id)) {
+          rows.push(message)
+          if (!(message.irc_message ?? message.ircMessage)
+            && (message.content.trim() || message.segments?.some(segment =>
+              segment.kind === 'text' && segment.text?.trim()))) lastAnswer = message
+        }
+      }
+    }
+    addTurn(true)
+    return { workByMessageId, liveTurnWork }
+  }, [conversationId, historyMessages, liveGroupId, liveHasSubagentWork, liveRowActive,
+    storedMessages, streamFrozen, streaming, turnWorkOverrides, waitingForBackgroundTasks])
 
   // A committed answer adopts its live key for both measurements and React
   // identity. Live and historical rows share a parent in renderTail below.
-  const liveRowModelRef = useRef(createLiveRowModel())
+  // A discarded conversation render must not reset the committed list's row identities.
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- conversationId owns this mutable model's lifetime.
+  const liveRowModel = useMemo(() => createLiveRowModel(), [conversationId])
   const historyAssistantIds = useMemo(
     () => messages.filter((message) => message.role === 'assistant').map((message) => message.id),
     [messages],
@@ -361,12 +525,11 @@ function MessageListBase({
     }
     return ids
   }, [messages])
-  const liveRowModel = liveRowModelRef.current
   const { liveKey: liveRowKey } = liveRowModel.sync({
     conversationId,
     liveActive: liveRowActive,
     liveGroupId: liveGroup && liveRowActive ? liveGroup.groupId : null,
-    preferredTwinId: snapshot.messageId ?? null,
+    preferredTwinId: liveMessageId,
     historyAssistantIds,
     historyGroupIds,
   })
@@ -531,6 +694,7 @@ function MessageListBase({
   const navigatorHoldRef = useRef<{
     generation: number
     targetIndex: number
+    rowOffset: number | null
     frames: number
     stable: number
     jumped: boolean
@@ -558,19 +722,20 @@ function MessageListBase({
   >(null)
 
   // 底部跟随：外置 live 时 document-flow 高度变化 → RO contentGrowth 钉底。
-  // growthSignal 在 scrollHeight 真变且 RO 未投递时补一枪（jsdom）。
-  const streamGrowthSignal = streaming || streamFrozen
-    ? `${streamingContent.length}:${streamingReasoning.length}:${streamingToolCalls.length}:${streamingSegments.length}`
-    : null
+  // RO 未投递时由流式行在每次提交后调 notifyContentGrowth 补一枪（jsdom）。
   const { handle: followHandle, following, showJumpButton } = useScrollFollow({
     viewport: viewportEl,
     content: contentEl,
     trackKeys: true,
-    growthSignal: streamGrowthSignal,
+    // 出字中逐行增长缓动到底；打开会话、导航与回到底部仍瞬时。
+    glideGrowth: streaming && !streamFrozen,
   })
+  // 回到底部按钮：消失时收缩淡出再卸载。
+  const jumpButton = usePresence(showJumpButton)
   const followContext = useMemo(() => ({
     following,
     isFollowing: followHandle.isFollowing,
+    notifyContentGrowth: followHandle.notifyContentGrowth,
   }), [following, followHandle])
   const { contentWidth, widthReady, anchorRef: widthAnchorRef, prepareWidthChange, restoreAnchor: restoreWidthAnchor } = useChatWidthLayout(
     contentEl, viewportEl, followHandle, navigationLockRef,
@@ -602,6 +767,19 @@ function MessageListBase({
     messages.forEach((message, index) => map.set(message.id, index))
     return map
   }, [messages])
+
+  // 最后一轮回答的成员与已占用模型，整轮算一次：逐行调 isLastAssistantTurn /
+  // occupiedReplyModels 是每行一次全量扫描，而且每次返回新数组，会让该行的 memo 失效。
+  const lastAssistantTurn = useMemo(() => {
+    const last = messages[messages.length - 1]
+    // 最后一条是回答时，它所在的这一轮就是最后一轮。
+    const span = last ? assistantTurnSpan(messages, last.id) : null
+    if (!last || !span) return null
+    return {
+      ids: new Set(span.siblings.map(message => message.id)),
+      occupiedModels: occupiedReplyModels(messages, last.id, sessionProviderId, sessionModel),
+    }
+  }, [messages, sessionModel, sessionProviderId])
 
   const boundaries = useMemo(
     () => resolveCompactionBoundaries(messages, contextState),
@@ -704,53 +882,31 @@ function MessageListBase({
     pendingCompactionAfterIndex,
   ])
 
-  // Live content updates every token, but the **row key** is stable (liveRowKey).
-  // Keeping live out of the historyItems useMemo deps means committed rows do not rebuild
-  // per token — same split LiveAgent uses (history cache + live tail).
+  // The row claims its stable key before the first token. Content is not part of
+  // this item: MessageRowBubble reads it from the stream store, so a token frame
+  // re-renders that one row and nothing in the list.
   const liveItem = useMemo<LiveRenderItem | null>(() => {
     if (!liveRowKey) return null
     if (liveGroup) {
       return { kind: 'live-group', key: liveRowKey, groupId: liveGroup.groupId }
     }
-    // Claim the stable row key before the first token.
     return {
       kind: 'streaming',
       key: liveRowKey,
-      messageStreaming: streaming && !streamFrozen,
-      // 冻结帧（settle 等 twin 落地 / 本地取消等 invoke 返回）里 Markdown 上下文保持
-      // 「出字中」：mermaid 继续显示源码、岛保持 eager，把源码→出图这类内容变化留给
-      // twin 首挂一次完成，而不是 live 行先变一次、twin 再变一次。出错后长期停留的冻结
-      // 预览没有 twin 来接手，才切回落库态，让 mermaid 出图、控件可用。
-      markdownStreaming: streaming || !error,
-      reasoningStreaming: reasoningStreaming && !streamFrozen,
-      message: {
-        // Prefer real message id when known so context-menu / navigator can target it;
-        // the virtualizer row key is still liveRowKey (not this id).
-        id: snapshot.messageId || 'streaming-assistant',
-        stream_outcome: snapshot.streamOutcome,
-        role: 'assistant',
-        content: streamingContent,
-        reasoning: streamingReasoning || undefined,
-        artifacts: [],
-        tool_calls: streamingToolCalls,
-        segments: streamingSegments,
-        timestamp: Math.floor(Date.now() / 1000),
+      // Prefer real message id when known so context-menu / navigator can target it;
+      // the virtualizer row key is still liveRowKey (not this id).
+      messageId: liveMessageId || 'streaming-assistant',
+      live: {
+        messageStreaming: streaming && !streamFrozen,
+        // 冻结帧（settle 等 twin 落地 / 本地取消等 invoke 返回）里 Markdown 上下文保持
+        // 「出字中」：mermaid 继续显示源码、岛保持 eager，把源码→出图这类内容变化留给
+        // twin 首挂一次完成，而不是 live 行先变一次、twin 再变一次。出错后长期停留的冻结
+        // 预览没有 twin 来接手，才切回落库态，让 mermaid 出图、控件可用。
+        markdownStreaming: streaming || !error,
+        reasoningLive: !streamFrozen,
       },
     }
-  }, [
-    error,
-    liveGroup,
-    liveRowKey,
-    reasoningStreaming,
-    snapshot.messageId,
-    snapshot.streamOutcome,
-    streamFrozen,
-    streaming,
-    streamingContent,
-    streamingReasoning,
-    streamingSegments,
-    streamingToolCalls,
-  ])
+  }, [error, liveGroup, liveMessageId, liveRowKey, streamFrozen, streaming])
   // 历史项只在消息/压缩边界/组模型身份变化时重建。高频流式文本不进入依赖；
   // live 行单独挂在 virtualizer 外的文档流尾部。
   const historyItems = useMemo<HistoryRenderItem[]>(() => {
@@ -1087,16 +1243,18 @@ function MessageListBase({
       virtualizer.options.onChange = onChange
     }
   }, [measureRow, virtualizer])
-  const correctMountedRows = useCallback((rows: readonly HTMLDivElement[]) => {
+  const correctMountedRows = useCallback((rows: readonly HTMLDivElement[]): boolean => {
     const instance = virtualizerRef.current
-    if (!instance || rows.length === 0) return
+    if (!instance || rows.length === 0) return false
     const onChange = instance.options.onChange
     instance.options.onChange = (next) => onChange(next, false)
+    let changed = false
     try {
-      for (const row of rows) correctCachedChatRow(row, instance)
+      for (const row of rows) changed = correctCachedChatRow(row, instance) || changed
     } finally {
       instance.options.onChange = onChange
     }
+    return changed
   }, [])
   const mountedVirtualRows = useCallback((): HTMLDivElement[] => {
     const root = contentEl
@@ -1106,7 +1264,21 @@ function MessageListBase({
   // Same as LegendList (T3code's list): re-read every mounted row after each
   // commit, so a stale cache is fixed before paint instead of waiting for an
   // observer delivery that may never come. Unchanged rows are a no-op.
-  useLayoutEffect(() => { correctMountedRows(mountedVirtualRows()) })
+  // A correction re-renders before paint; a row whose height depends on layout
+  // never converges and React aborts after 50 nested updates (#185). Cap the
+  // chain per frame; ResizeObserver still delivers the final box after layout.
+  const commitCorrectionRef = useRef({ passes: 0, frame: 0 })
+  useLayoutEffect(() => {
+    const chain = commitCorrectionRef.current
+    if (chain.passes >= MAX_COMMIT_ROW_CORRECTIONS) return
+    if (!correctMountedRows(mountedVirtualRows())) {
+      chain.passes = 0
+      return
+    }
+    chain.passes += 1
+    if (!chain.frame) chain.frame = requestAnimationFrame(() => { chain.passes = 0; chain.frame = 0 })
+  })
+  useEffect(() => () => cancelAnimationFrame(commitCorrectionRef.current.frame), [])
   // Conversation switches no longer remount the list, and a width bucket change
   // reuses the same nodes. measure() drops sizes from the previous geometry;
   // rows that are not mounted keep the snapshot instead of falling back to an estimate.
@@ -1195,7 +1367,7 @@ function MessageListBase({
         const item = anchor ? itemAt(anchor.index) : null
         rememberChatReadingPosition(conversationId, {
           following: followHandle.isFollowing(),
-          rowKey: item?.key ?? null,
+          rowKey: item ? readingRowKey(item) : null,
           rowRevision: item ? measurementKey(item) : null,
           rowOffset: anchor ? scrollTop - anchor.start : 0,
           scrollTop,
@@ -1493,11 +1665,18 @@ function MessageListBase({
     return true
   }, [contentEl, followHandle])
 
-  const alignViewportToNavigationTarget = useCallback((targetRenderIndex: number) => {
+  const alignViewportToNavigationTarget = useCallback((targetRenderIndex: number, rowOffset: number | null = null) => {
+    if (rowOffset !== null) {
+      virtualizer.getTotalSize()
+      const row = virtualizer.measurementsCache[targetRenderIndex]
+      if (!row) return false
+      followHandle.scrollToOffset(row.start + rowOffset)
+      return true
+    }
     const target = headingNavigationTargetRef.current
     if (target?.targetIndex === targetRenderIndex && alignViewportToHeading(target.anchorId)) return true
     return alignViewportToRowIndex(targetRenderIndex)
-  }, [alignViewportToHeading, alignViewportToRowIndex])
+  }, [alignViewportToHeading, alignViewportToRowIndex, followHandle, virtualizer])
 
   const rowHasPendingMedia = useCallback((row: HTMLElement) => {
     if (row.querySelector(NAVIGATOR_PENDING_SELECTOR)) return true
@@ -1511,7 +1690,7 @@ function MessageListBase({
   }, [])
 
 
-  const readNavigatorTargetMetrics = useCallback((targetRenderIndex: number) => {
+  const readNavigatorTargetMetrics = useCallback((targetRenderIndex: number, rowOffset: number | null = null) => {
     const el = scrollRef.current
     const row = contentEl?.querySelector(
       `[data-chat-row-index="${targetRenderIndex}"]`,
@@ -1534,10 +1713,12 @@ function MessageListBase({
       : null
     // Heading jumps settle at the heading, rather than waiting for the whole
     // answer's top to align (which never happens for a heading midway down it).
-    const desiredOffset = heading
-      ? Math.max(0, Math.min(el.scrollHeight - el.clientHeight,
-        heading.getBoundingClientRect().top - viewportRect.top + el.scrollTop - HEADING_NAVIGATOR_TOP_INSET_PX))
-      : null
+    const desiredOffset = rowOffset !== null
+      ? Math.max(0, Math.min(el.scrollHeight - el.clientHeight, rowRect.top - viewportRect.top + el.scrollTop + rowOffset))
+      : heading
+        ? Math.max(0, Math.min(el.scrollHeight - el.clientHeight,
+          heading.getBoundingClientRect().top - viewportRect.top + el.scrollTop - HEADING_NAVIGATOR_TOP_INSET_PX))
+        : null
     return {
       ready: true as const,
       height,
@@ -1575,6 +1756,7 @@ function MessageListBase({
       navigatorHoldRef.current = {
         generation,
         targetIndex: targetRenderIndex,
+        rowOffset: null,
         frames: 0,
         stable: 0,
         jumped: false,
@@ -1634,11 +1816,11 @@ function MessageListBase({
     }
 
     setNavigationLock(true)
-    alignViewportToNavigationTarget(hold.targetIndex)
+    alignViewportToNavigationTarget(hold.targetIndex, hold.rowOffset)
     hold.jumped = true
     hold.frames += 1
 
-    const metrics = readNavigatorTargetMetrics(hold.targetIndex)
+    const metrics = readNavigatorTargetMetrics(hold.targetIndex, hold.rowOffset)
     const totalSize = virtualizer.getTotalSize()
     const geometryStable = metrics.ready
       && metrics.offsetPx <= NAVIGATOR_ALIGN_EPSILON_PX
@@ -1764,12 +1946,17 @@ function MessageListBase({
   // 之间若消息列表又变（落库/工具更新），不挡一道会对同一个 id 反复重跳。
   // prop 回到 null 时重置，同一 id 之后仍可再次聚焦。
   const handledFocusRef = useRef<string | null>(null)
+  const focusedTurnWork = focusMessageId ? workByMessageId.get(focusMessageId) : undefined
   useEffect(() => {
     if (!focusMessageId || !conversationId) {
       handledFocusRef.current = null
       return
     }
     if (handledFocusRef.current === focusMessageId) return
+    if (focusedTurnWork?.foldAnswer && !focusedTurnWork.open) {
+      focusedTurnWork.onOpenChange(true)
+      return
+    }
     let targetIndex = -1
     for (let i = 0; i < historyItems.length; i++) {
       const item = historyItems[i]
@@ -1825,6 +2012,7 @@ function MessageListBase({
     contentEl,
     conversationId,
     focusMessageId,
+    focusedTurnWork,
     followHandle,
     historyItems,
     messages.length,
@@ -2087,7 +2275,7 @@ function MessageListBase({
       } else {
         const hold = navigatorHoldRef.current
         if (hold?.jumped) {
-          alignViewportToNavigationTarget(hold.targetIndex)
+          alignViewportToNavigationTarget(hold.targetIndex, hold.rowOffset)
         }
       }
     }
@@ -2102,12 +2290,19 @@ function MessageListBase({
   // + NAVIGATOR_UNLOCK_FRAMES(10) ≈ 470ms —— 体感就是「点完回底再上滚被反复拽回」。
   // 任何以纵向为主的滚轮都直接终止当前会话：prepare 阶段取消 settle 循环，hold 阶段
   // 走 endNavigatorSession（清 hold/force-mount、结束 eager hydrate、几帧后解锁）。
-  // 只挂 wheel：原生滚动条拖动不派发 wheel，本来也进不了这条拉锯（scroll 源分类接管）。
+  // 阅读位置恢复也在触摸、拖动滚动条和翻页键时立即让出控制权。
   useEffect(() => {
     if (!viewportEl) return
+    const takeOver = () => {
+      cancelHistoryNavigation()
+      if (navigatorHoldRef.current?.rowOffset != null) {
+        clearNavigatorPrepare()
+        endMessageNavigationHydrate(navigatorSettleGenerationRef.current)
+      }
+    }
     const handleWheel = (event: WheelEvent) => {
       if (Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return
-      cancelHistoryNavigation()
+      takeOver()
       const sessionActive = navigationLockRef.current
         || navigatorSettleRafRef.current !== null
         || navigatorHoldRef.current !== null
@@ -2132,21 +2327,21 @@ function MessageListBase({
       }
     }
     viewportEl.addEventListener('wheel', handleWheel, { passive: true })
-    viewportEl.addEventListener('pointerdown', cancelHistoryNavigation)
-    viewportEl.addEventListener('touchstart', cancelHistoryNavigation, { passive: true })
+    viewportEl.addEventListener('pointerdown', takeOver)
+    viewportEl.addEventListener('touchstart', takeOver, { passive: true })
     const handleKey = (event: KeyboardEvent) => {
       const target = event.target
       if (target instanceof HTMLElement && (target.isContentEditable || target.matches('input, textarea, select'))) return
-      if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) cancelHistoryNavigation()
+      if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) takeOver()
     }
     window.addEventListener('keydown', handleKey)
     return () => {
       viewportEl.removeEventListener('wheel', handleWheel)
-      viewportEl.removeEventListener('pointerdown', cancelHistoryNavigation)
-      viewportEl.removeEventListener('touchstart', cancelHistoryNavigation)
+      viewportEl.removeEventListener('pointerdown', takeOver)
+      viewportEl.removeEventListener('touchstart', takeOver)
       window.removeEventListener('keydown', handleKey)
     }
-  }, [cancelHistoryNavigation, cancelNavigatorSettle, endNavigatorSession, prefetchOlderHistory, viewportEl])
+  }, [cancelHistoryNavigation, cancelNavigatorSettle, clearNavigatorPrepare, endNavigatorSession, prefetchOlderHistory, viewportEl])
 
 
   const handleDisclosureClick = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
@@ -2177,9 +2372,10 @@ function MessageListBase({
     const id = targetEl?.dataset.messageId ?? null
     let messageText: string | null = null
     const isLiveBubble = id === 'streaming-assistant'
-      || Boolean(id && liveRowActive && (id === snapshot.messageId || id === liveRowKey))
+      || Boolean(id && liveRowActive && (id === liveMessageId || id === liveRowKey))
     if (isLiveBubble) {
-      messageText = streamingContent.trim() || null
+      // 事件发生时再读：列表不订阅逐帧正文。
+      messageText = getSnapshot().content.trim() || null
     } else if (id) {
       messageText = messages.find((m) => m.id === id)?.content?.trim() || null
     }
@@ -2188,7 +2384,7 @@ function MessageListBase({
     const left = Math.min(e.clientX, window.innerWidth - 184)
     const top = Math.min(e.clientY, window.innerHeight - 96)
     setMsgMenu({ anchor: { left, top }, selectionText, messageText })
-  }, [liveRowActive, liveRowKey, messages, snapshot.messageId, streamingContent])
+  }, [liveMessageId, liveRowActive, liveRowKey, messages])
 
   const closeMsgMenu = useCallback(() => setMsgMenu(null), [])
 
@@ -2203,12 +2399,23 @@ function MessageListBase({
     if (!viewportEl || !widthReady) return
     const saved = rememberedReadingPosition
     if (saved && !saved.following && !focusMessageId) {
-      const index = historyItems.findIndex((item) => item.key === saved.rowKey)
+      const index = historyItems.findIndex((item) => readingRowKey(item) === saved.rowKey)
       if (index >= 0 && (!saved.rowRevision || saved.rowRevision === measurementKey(historyItems[index]))) {
         const start = virtualizer.measurementsCache[index]?.start
           ?? virtualizer.getOffsetForIndex(index, 'start')?.[0]
         if (start !== undefined) {
+          clearNavigatorPrepare()
+          widthAnchorRef.current = null
+          const generation = beginMessageNavigationHydrate()
+          navigatorSettleGenerationRef.current = generation
+          navigatorHoldRef.current = {
+            generation, targetIndex: index, rowOffset: saved.rowOffset,
+            frames: 0, stable: 0, jumped: false, lastHeight: -1, lastTotalSize: -1,
+          }
+          setForceMountRenderIndex(index)
+          setNavigationLock(true)
           followHandle.restoreReadingPosition(start + saved.rowOffset)
+          setNavigatorHoldEpoch(value => value + 1)
           return
         }
       }
@@ -2222,8 +2429,8 @@ function MessageListBase({
     updateActiveNavigatorNode(lastNode?.id ?? null)
     updateVisibleNavigatorNodes(lastNode ? [lastNode.id] : [])
   // Wait for the measured width: the initial 704px estimate can put the same
-  // row at a different offset even on a warm return. Subsequent row/width
-  // changes remain owned by the virtualizer and width anchor.
+  // row at a different offset even on a warm return. The navigation hold then
+  // keeps that row in place until its measurements settle.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [conversationId, viewportEl, widthReady])
 
@@ -2370,7 +2577,7 @@ function MessageListBase({
             ? assistantStreamStatsByMessageId[msg.id]
             : undefined
           return (
-            <MessageBubble
+            <MessageRowBubble
               message={msg}
               conversationId={conversationId}
               conversationArtifactsById={conversationArtifactsById}
@@ -2378,6 +2585,7 @@ function MessageListBase({
               reasoningDurationMs={assistantStats?.reasoningDurationMs}
               reasoningDurationMsBySegmentId={assistantStats?.reasoningDurationMsBySegmentId}
               sentModels={item.sentModels}
+              turnWork={workByMessageId.get(msg.id)}
               onUpdateMessage={msg.role === 'assistant' ? onUpdateMessage : undefined}
               // 编辑/重生成入口在任何 run 在飞时都不可用（AC3）。streamFrozen 也算在飞：
               // 本地取消后 send invoke 尚未返回，此窗口内触发只会被 in-flight 兜底静默吞掉
@@ -2387,14 +2595,12 @@ function MessageListBase({
                 onReplyWithModel
                   && !streaming
                   && !streamFrozen
-                  && isLastAssistantTurn(messages, msg.id)
+                  && lastAssistantTurn?.ids.has(msg.id)
                   ? onReplyWithModel
                   : undefined
               }
               replyOccupiedModels={
-                isLastAssistantTurn(messages, msg.id)
-                  ? occupiedReplyModels(messages, msg.id, sessionProviderId, sessionModel)
-                  : undefined
+                lastAssistantTurn?.ids.has(msg.id) ? lastAssistantTurn.occupiedModels : undefined
               }
               onForkMessage={streaming || streamFrozen ? undefined : onForkMessage}
               onRewindMessage={streaming || streamFrozen ? undefined : onRewindMessage}
@@ -2434,6 +2640,7 @@ function MessageListBase({
               }
               onForkMessage={streaming || streamFrozen ? undefined : onForkMessage}
               onDeleteMessage={streaming || streamFrozen ? undefined : onDeleteMessage}
+              deleteLabel={messageDeleteLabel}
               onSaveMessageToNote={onSaveMessageToNote}
               outlineEligible={!streamFrozen}
               onOutlineSourceChange={handleOutlineSourceChange}
@@ -2452,15 +2659,11 @@ function MessageListBase({
           )
         case 'streaming':
           return (
-            <MessageBubble
-              message={item.message}
+            <MessageRowBubble
+              live={item.live}
               conversationId={conversationId}
               conversationArtifactsById={conversationArtifactsById}
-              messageStreaming={item.messageStreaming}
-              markdownStreaming={item.markdownStreaming}
-              reasoningStreaming={item.reasoningStreaming}
-              reasoningDurationMs={streamingReasoningDurationMs}
-              reasoningDurationMsBySegmentId={streamingReasoningDurationMsBySegmentId}
+              turnWork={liveTurnWork}
             />
           )
         case 'compaction-divider':
@@ -2491,16 +2694,12 @@ function MessageListBase({
         case 'error':
           return (
             <div className="chat-motion-fade-up flex w-full min-w-0 flex-col items-start gap-2 py-3">
-              <DegradedAnswerCard degraded={streamErrorDegraded(item.text)} />
+              <DegradedAnswerCard degraded={streamErrorDegraded(item.text, i18n[lang])} />
               {item.retryMessageId && onRetryLastUser && (
-                <button
-                  type="button"
-                  onClick={() => onRetryLastUser(item.retryMessageId!)}
-                  className="inline-flex items-center gap-1 rounded-full border border-[var(--border-input)] bg-[var(--bg-input)] px-3 py-1 text-xs font-medium text-neutral-700 transition-colors hover:bg-neutral-50 active:scale-95 bg-neutral-100"
-                >
+                <Button size="sm" onClick={() => onRetryLastUser(item.retryMessageId!)}>
                   <RotateCw size={13} strokeWidth={2} />
-                  重试
-                </button>
+                  {i18n[lang].chatRetry}
+                </Button>
               )}
             </div>
           )
@@ -2520,17 +2719,19 @@ function MessageListBase({
       onForkMessage,
       onRewindMessage,
       onDeleteMessage,
+      messageDeleteLabel,
       onSaveMessageToNote,
       onExecuteAgentPlan,
       onRetryLastUser,
       streaming,
       streamFrozen,
       messages,
+      lastAssistantTurn,
+      workByMessageId,
+      liveTurnWork,
       groupSelections,
       onSetGroupSelection,
       handleOutlineSourceChange,
-      streamingReasoningDurationMs,
-      streamingReasoningDurationMsBySegmentId,
       lang,
     ],
   )
@@ -2550,9 +2751,10 @@ function MessageListBase({
   // Delivery events and queue receipts may render in either order. Match by identity,
   // not text, so repeated user messages remain distinct and acknowledgements never duplicate them.
   const deliveredInjectionIds = useMemo(() => new Set([
-    ...snapshot.toolCalls,
-    ...messages.flatMap(message => message.tool_calls ?? message.toolCalls ?? []),
-  ].flatMap(tool => [userSteerId(tool), userFollowUpId(tool)].filter(Boolean))), [snapshot.toolCalls, messages])
+    ...liveEdges.injectionIds.split('\0').filter(Boolean),
+    ...messages.flatMap(message => message.tool_calls ?? message.toolCalls ?? [])
+      .flatMap(tool => [userSteerId(tool), userFollowUpId(tool)].filter(Boolean)),
+  ]), [liveEdges.injectionIds, messages])
   const visibleInjections = (pendingInjections ?? []).filter(message =>
     isQueuedSubmitted(message) && !deliveredInjectionIds.has(message.id))
 
@@ -2568,7 +2770,7 @@ function MessageListBase({
           data-chat-item-key={virtualItem ? measurementKey(item) : undefined}
           data-chat-row-index={virtualItem?.index}
           data-chat-reading-row={item.kind !== 'spacer' ? '' : undefined}
-          data-message-id={item.kind === 'message' || item.kind === 'streaming' ? item.message.id : undefined}
+          data-message-id={item.kind === 'message' ? item.message.id : item.kind === 'streaming' ? item.messageId : undefined}
           data-chat-message-list-item={item.kind}
           // `top`, not transform: layout positions snap to device pixels. A
           // translateY at 125% scaling lands text between pixels and smears it.
@@ -2587,7 +2789,8 @@ function MessageListBase({
       )}
       {(messages.length > 0 || streaming) && (
         <div className="chat-reading-content">
-          <StreamStatusLine active={streaming && !streamFrozen && !liveGroup} />
+          <StreamStatusLine conversationId={conversationId} active={streaming && !streamFrozen && !liveGroup}
+            waitingInBackground={!streaming && !streamFrozen && waitingForBackgroundTasks} lang={lang} />
         </div>
       )}
       {visibleInjections.map(message => (
@@ -2603,7 +2806,7 @@ function MessageListBase({
   )
 
   return (
-    <div data-chat-density={density} className={`relative flex min-h-0 flex-1 flex-col ${navigatorTurnCount >= MESSAGE_NAVIGATOR_MIN_TURNS ? 'has-message-navigator' : ''} ${activeOutlineItems.length >= 2 ? 'has-heading-navigator' : ''}`}>
+    <div data-chat-density={density} className={`chat-message-list chat-content-inset relative flex min-h-0 flex-1 flex-col ${navigatorTurnCount >= MESSAGE_NAVIGATOR_MIN_TURNS ? 'has-message-navigator' : ''} ${activeOutlineItems.length >= 2 ? 'has-heading-navigator' : ''}`}>
       {activeOutlineOwnerId && activeOutlineItems.length >= 2 && (
         <ChatHeadingOutline
           conversationId={conversationId}
@@ -2654,13 +2857,14 @@ function MessageListBase({
           会静默失效（表现就是「加了没效果」）。不走 mask-image：那会让整个滚动容器每帧走遮罩合成，长列表上白给。 */}
       <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 z-[1] h-6 bg-gradient-to-b from-[var(--theme-surface)] to-transparent" />
       <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 bottom-0 z-[1] h-8 bg-gradient-to-t from-[var(--theme-surface)] to-transparent" />
-      {showJumpButton && (
+      {jumpButton.present && (
         <button
           type="button"
           onClick={handleJumpToBottom}
-          aria-label="回到底部"
-          title="回到底部"
-          className="chat-motion-pop absolute bottom-4 left-1/2 z-10 flex h-9 w-9 -translate-x-1/2 items-center justify-center rounded-full border border-[var(--border-input)] bg-[var(--bg-input)] text-neutral-600 shadow-md backdrop-blur transition-transform duration-[var(--kv-dur-instant)] ease-[var(--kv-ease-spring)] hover:text-neutral-900 active:scale-90"
+          aria-label={i18n[lang].chatJumpToBottom}
+          title={i18n[lang].chatJumpToBottom}
+          tabIndex={jumpButton.closing ? -1 : undefined}
+          className={`${jumpButton.closing ? 'chat-motion-pop-out pointer-events-none' : 'chat-motion-pop'} absolute bottom-4 left-1/2 z-10 flex h-9 w-9 -translate-x-1/2 items-center justify-center rounded-full border border-[var(--border-input)] bg-[var(--bg-input)] text-neutral-600 shadow-md transition-transform duration-[var(--kv-dur-instant)] ease-[var(--kv-ease-spring)] hover:text-neutral-900 active:scale-90`}
         >
           <ChevronDown size={18} strokeWidth={2} />
         </button>

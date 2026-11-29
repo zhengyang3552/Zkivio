@@ -176,6 +176,24 @@ describe('chat protocol sequencing', () => {
     expect(seen).toEqual(['run_started', 'run_completed', 'hook_failed', 'hook_failed'])
   })
 
+  it('delivers unsequenced live worker progress after the spawning run ends', () => {
+    const seen: ChatRunEventEnvelope[] = []
+    chatProtocolTesting.subscribe((item) => { if (item.scope === 'run') seen.push(item) })
+    chatProtocolTesting.ingest(event(1))
+    chatProtocolTesting.ingest(event(2, 'run_completed'))
+    const progress: ChatRunEventEnvelope = {
+      protocolVersion: 1, scope: 'run', conversationId: 'conversation',
+      runId: '', messageId: '', seq: 0, baseRevision: 0, type: 'subagent_updated',
+      parentToolCallId: 'spawn', taskId: 'worker', name: 'Worker', model: null,
+      depth: 1, status: 'running', preview: 'working', steps: [],
+    }
+    expect(chatProtocolTesting.validate(progress)).toBe(true)
+    chatProtocolTesting.ingest(progress)
+    chatProtocolTesting.ingest({ ...progress, runId: 'run', seq: 3 })
+    expect(seen).toEqual([event(1), event(2, 'run_completed'), progress])
+    expect(invokeMock).not.toHaveBeenCalled()
+  })
+
   it('commits a buffered terminal only after the sequence gap closes', async () => {
     const seen: number[] = []
     chatProtocolTesting.subscribe((item) => {
@@ -289,6 +307,21 @@ describe('chat protocol sequencing', () => {
       planState: { mode: 'act', status: 'empty', plan: null, updatedAt: 1 },
     })
     expect(revisions).toEqual([])
+  })
+
+  it('delivers a subagent activity refresh that arrives behind a newer revision', () => {
+    const seen: string[] = []
+    chatProtocolTesting.subscribe(item => seen.push(item.type))
+    chatProtocolTesting.ingest(event(1))
+    chatProtocolTesting.ingest(event(2, 'run_completed'))
+    chatProtocolTesting.ingest({
+      protocolVersion: 1,
+      scope: 'conversation',
+      conversationId: 'conversation',
+      revision: 1,
+      type: 'subagent_activity_added',
+    })
+    expect(seen).toEqual(['run_started', 'run_completed', 'subagent_activity_added'])
   })
 
   it('delivers a later background title update but rejects an older one', () => {

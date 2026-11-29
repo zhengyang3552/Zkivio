@@ -4,7 +4,7 @@ use serde_json::Value;
 use tauri::{AppHandle, Emitter, State};
 use uuid::Uuid;
 
-use crate::chat::agent::prepare as agent_prepare;
+use crate::chat::agent_preparation as agent_prepare;
 use crate::chat::attachments::{save_message_attachments, title_source_for_user_message};
 use crate::chat::storage::{
     archive_assistant, assistant_snapshot, create_assistant, create_set, delete_project,
@@ -428,6 +428,7 @@ pub(super) fn reconcile_conversation_orphan_tool_segments(conversation: &mut Con
 /// 所必需的（见 commit 9d247b0），**绝不剥**。仅剥已完成的 assistant 消息（至多保留最后
 /// 一条中断草稿的转录，体积有界）。
 pub(crate) fn strip_transcripts_for_frontend(conversation: &mut Conversation) {
+    conversation.builtin_history = None;
     if let Some(summary) = &mut conversation.context_state.summary {
         summary.replay = None;
     }
@@ -648,6 +649,11 @@ pub(crate) async fn create_chat_conversation_internal(
         } else {
             let now = chrono::Local::now().timestamp();
             let conversation = Conversation {
+                builtin_history: None,
+                external_history: None,
+                external_cwd: None,
+                worktree: None,
+                runtime_locked: false,
                 id: format!("conv_{}", Uuid::new_v4()),
                 revision: 0,
                 title: super::title::PLACEHOLDER_CONVERSATION_TITLE.to_string(),
@@ -783,6 +789,7 @@ pub(crate) async fn chat_import_external_conversation(
             }
         }
         conversation.messages.push(ChatMessage {
+            irc_message: None,
             id: format!("msg_{}", Uuid::new_v4()),
             role: role.to_string(),
             content: entry.content,
@@ -1053,6 +1060,11 @@ pub(crate) async fn chat_create_builder_conversation(
 
     let now = chrono::Local::now().timestamp();
     let conversation = Conversation {
+        builtin_history: None,
+        external_history: None,
+        external_cwd: None,
+        worktree: None,
+        runtime_locked: false,
         id: format!("conv_{}", Uuid::new_v4()),
         revision: 0,
         title: "搭建新专家".to_string(),
