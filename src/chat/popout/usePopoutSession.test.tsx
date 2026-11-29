@@ -1,7 +1,8 @@
 import { act, renderHook } from '@testing-library/react'
 import { useLayoutEffect } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { ChatStreamPayload } from '../../api/tauri'
+import type { ChatStreamPayload, ChatSubagentPayload } from '../../api/tauri'
+import { api } from '../../api/tauri'
 import { chatApi } from '../api'
 import { getCoarse, getSnapshot, reset as resetStreamStore, subscribeSnapshot } from '../streamingStore'
 import type { Conversation } from '../types'
@@ -22,6 +23,8 @@ vi.mock('../../api/tauri', () => ({
     onChatStream: listen('stream'),
     onChatTool: listen('tool'),
     onChatSubagent: listen('subagent'),
+    onChatSubagentIrc: listen('irc'),
+    onChatSubagentActivity: listen('subagentActivity'),
     onChatToolConfirm: listen('toolConfirm'),
     onChatToolConfirmWithdraw: listen('toolConfirmWithdraw'),
     onChatSessionConsent: listen('sessionConsent'),
@@ -44,7 +47,13 @@ vi.mock('../../api/settingsCache', () => ({
   updateSettingsCached: vi.fn(),
 }))
 vi.mock('../api', () => ({
-  chatApi: { getConversation: vi.fn(), sendMessage: vi.fn(), cancelStream: vi.fn() },
+  chatApi: {
+    getConversation: vi.fn(),
+    sendMessage: vi.fn(),
+    cancelStream: vi.fn(),
+    switchBranch: vi.fn(),
+    detectExternalAgents: vi.fn().mockResolvedValue([]),
+  },
   agentRuntimesEqual: () => true,
   normalizeAgentRuntime: () => ({ kind: 'builtin' }),
 }))
@@ -101,11 +110,57 @@ async function setupStreamedAnswer() {
   return { ...rendered, getCommittedMessages: () => committedMessages }
 }
 
+const subagentProgress = (overrides: Partial<ChatSubagentPayload> = {}): ChatSubagentPayload => ({
+  parentConversationId: CONVERSATION_ID, parentRunId: 'run-1', parentToolCallId: 'old-parent',
+  taskId: 'old-worker', name: 'Worker', depth: 1, status: 'running', preview: 'Working',
+  ...overrides,
+})
+
 describe('usePopoutSession run settle', () => {
+  it('switches history while idle and ignores a switch result after navigating away', async () => {
+    mockGetConversation.mockResolvedValueOnce(userOnly)
+    const rendered = renderHook(({ id }) => usePopoutSession(id, 'zh'), { initialProps: { id: CONVERSATION_ID } })
+    await flush()
+    vi.mocked(chatApi.switchBranch).mockResolvedValueOnce({ ...withTwin, revision: 2 })
+    await act(async () => { expect(await rendered.result.current.handleSwitchBranch('earlier')).toBe(true) })
+    expect(rendered.result.current.conversation?.messages).toHaveLength(2)
+    let finish: (conversation: Conversation) => void = () => {}
+    vi.mocked(chatApi.switchBranch).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    let switching: Promise<boolean> = Promise.resolve(true)
+    await act(async () => { switching = rendered.result.current.handleSwitchBranch('other') })
+    mockGetConversation.mockResolvedValueOnce({ ...userOnly, id: 'next' })
+    rendered.rerender({ id: 'next' })
+    await flush()
+    await act(async () => { finish({ ...withTwin, revision: 3 }); expect(await switching).toBe(false) })
+    expect(rendered.result.current.conversation?.id).toBe('next')
+  })
+
+  it('reloads durable agent messages and keeps observations out of persisted conversation state', async () => {
+    mockGetConversation.mockResolvedValueOnce(userOnly)
+    const rendered = renderHook(({ id }) => usePopoutSession(id, 'zh'), { initialProps: { id: CONVERSATION_ID } })
+    await flush()
+    const message = { id: 'irc', conversationId: CONVERSATION_ID, fromAgent: 'worker', toAgent: 'main', content: 'Durable peer evidence', replyTo: null, progress: false, broadcast: false, observation: false, timestamp: 2 }
+    mockGetConversation.mockResolvedValueOnce({ ...userOnly, revision: 2, messages: [...userOnly.messages, { id: 'irc-message', role: 'assistant', content: message.content, timestamp: 2, irc_message: message }] })
+    await act(async () => { handlers.get('irc')?.(message) })
+    await flush()
+    expect(rendered.result.current.conversation?.messages.at(-1)?.irc_message?.content).toBe('Durable peer evidence')
+    const calls = mockGetConversation.mock.calls.length
+    await act(async () => { handlers.get('irc')?.({ ...message, observation: true }); handlers.get('irc')?.({ ...message, conversationId: 'other' }) })
+    expect(mockGetConversation.mock.calls).toHaveLength(calls)
+    let resolveOld: (value: Conversation) => void = () => {}
+    mockGetConversation.mockReturnValueOnce(new Promise(resolve => { resolveOld = resolve }))
+    await act(async () => { handlers.get('irc')?.(message) })
+    mockGetConversation.mockResolvedValueOnce({ ...userOnly, id: 'next' })
+    rendered.rerender({ id: 'next' })
+    await flush()
+    await act(async () => { resolveOld({ ...userOnly, revision: 99 }) })
+    expect(rendered.result.current.conversation?.id).toBe('next')
+  })
   it('withdraws only the resolved question while the run continues', async () => {
     const { result } = await setupStreamedAnswer()
     const prompt = (runId: string, toolCallId: string) => ({
       conversationId: CONVERSATION_ID, runId, messageId: TWIN_ID, toolCallId,
+      interactionId: toolCallId,
       id: toolCallId, name: 'ask_user', source: 'native', prompt: { questions: [] },
     })
     await act(async () => {
@@ -119,6 +174,28 @@ describe('usePopoutSession run settle', () => {
     await act(async () => { handlers.get('userPromptResolved')?.(prompt('run-1', 'second')) })
     expect(result.current.pendingUserPrompt).toBeNull()
     expect(getCoarse().streaming).toBe(true)
+  })
+
+  it('ignores a popout click and withdrawal from an older approval for the same tool', async () => {
+    const { result } = await setupStreamedAnswer()
+    const approval = (interactionId: string) => ({
+      conversationId: CONVERSATION_ID, runId: 'run-1', toolCallId: 'shared-tool',
+      name: 'Write', source: 'external_cli', interactionId,
+    })
+    const old = approval('old-interaction')
+    const fresh = approval('new-interaction')
+    await act(async () => { handlers.get('toolConfirm')?.(old) })
+    const staleClick = result.current.resolveToolConfirm
+    await act(async () => {
+      handlers.get('toolConfirmWithdraw')?.(old)
+      handlers.get('toolConfirm')?.(fresh)
+      handlers.get('toolConfirmWithdraw')?.(old)
+      await staleClick(true)
+    })
+    expect(result.current.pendingToolConfirm?.interactionId).toBe(fresh.interactionId)
+    expect(api.chatConfirmToolCall).not.toHaveBeenCalled()
+    await act(async () => { await result.current.resolveToolConfirm(false) })
+    expect(api.chatConfirmToolCall).toHaveBeenCalledWith(fresh.interactionId, false, false, null)
   })
 
   beforeEach(() => {
@@ -137,6 +214,179 @@ describe('usePopoutSession run settle', () => {
     resetStreamStore()
     vi.unstubAllGlobals()
     vi.useRealTimers()
+  })
+
+  it('updates the persisted parent after its run ends and ignores other conversations', async () => {
+    const rendered = await setupStreamedAnswer()
+    const unrelated = { id: 'other-parent', name: 'Task', source: 'external_cli', status: 'running' as const }
+    const persisted = conversationWith([
+      ...userOnly.messages,
+      { id: TWIN_ID, role: 'assistant', content: 'answer', timestamp: 2, tool_calls: [
+        { id: 'old-parent', name: 'task', source: 'native', status: 'success' },
+      ] },
+      { id: 'other-message', role: 'assistant', content: '', timestamp: 3, tool_calls: [unrelated] },
+    ])
+    mockGetConversation.mockResolvedValueOnce(persisted)
+    await act(async () => { emitStream(packet('run_completed', 'run-1')) })
+    await flush()
+    const before = rendered.result.current.conversation
+    await act(async () => {
+      handlers.get('subagent')?.(subagentProgress({ parentConversationId: 'other' }))
+      handlers.get('subagent')?.(subagentProgress({ parentToolCallId: 'missing', taskId: 'unknown' }))
+    })
+    expect(rendered.result.current.conversation).toBe(before)
+
+    await act(async () => { handlers.get('subagent')?.(subagentProgress()) })
+    const message = rendered.result.current.conversation!.messages[1]
+    expect(message.toolCalls?.[0].structuredContent).toMatchObject({
+      subagentProgressByTask: { 'old-worker': { taskId: 'old-worker', status: 'running', preview: 'Working' } },
+    })
+    expect(message.tool_calls).toEqual(message.toolCalls)
+    expect(rendered.result.current.conversation!.messages[2].tool_calls?.[0]).toEqual(unrelated)
+    await act(async () => {
+      handlers.get('subagent')?.(subagentProgress({ taskId: 'second-worker', preview: 'Other worker' }))
+    })
+    await act(async () => {
+      handlers.get('subagent')?.(subagentProgress({ status: 'completed', preview: 'Done' }))
+    })
+    expect(rendered.result.current.conversation!.messages[1].toolCalls?.[0]).toMatchObject({
+      status: 'success',
+      structuredContent: { subagentProgressByTask: {
+        'old-worker': { status: 'completed', preview: 'Done' },
+        'second-worker': { status: 'running', preview: 'Other worker' },
+      } },
+    })
+  })
+
+  it('keeps live progress in the current run while applying older worker updates only to their exact parent', async () => {
+    const unrelated = { id: 'unrelated', name: 'Agent', source: 'external_cli', status: 'running' as const }
+    const persisted = conversationWith([
+      { id: 'previous', role: 'assistant', content: '', timestamp: 1, toolCalls: [
+        { id: 'old-parent', name: 'task', source: 'native', status: 'success' },
+        unrelated,
+      ] },
+    ])
+    mockGetConversation.mockResolvedValueOnce(persisted)
+    const rendered = renderHook(() => usePopoutSession(CONVERSATION_ID, 'zh'))
+    await flush()
+    await act(async () => {
+      emitStream(packet('run_started', 'run-2'))
+      handlers.get('tool')?.({
+        conversationId: CONVERSATION_ID, runId: 'run-2', messageId: TWIN_ID,
+        toolCallId: 'live-parent', name: 'task', source: 'native', status: 'running',
+      })
+    })
+    await flush()
+    await act(async () => {
+      handlers.get('subagent')?.(subagentProgress({
+        parentRunId: 'run-2', parentToolCallId: 'live-parent', taskId: 'live-worker', preview: 'Live step',
+      }))
+    })
+    await flush()
+    expect(getSnapshot().toolCalls[0].structuredContent).toMatchObject({
+      subagentProgressByTask: { 'live-worker': { taskId: 'live-worker', preview: 'Live step' } },
+    })
+
+    await act(async () => { handlers.get('subagent')?.(subagentProgress({ preview: 'Late step' })) })
+    expect(rendered.result.current.conversation!.messages[0].toolCalls?.[0].structuredContent).toMatchObject({
+      subagentProgressByTask: { 'old-worker': { taskId: 'old-worker', preview: 'Late step' } },
+    })
+    expect(rendered.result.current.conversation!.messages[0].toolCalls?.[1]).toEqual(unrelated)
+    expect(getSnapshot().toolCalls[0].structuredContent).toMatchObject({
+      subagentProgressByTask: { 'live-worker': { taskId: 'live-worker', preview: 'Live step' } },
+    })
+    const before = rendered.result.current.conversation
+    await act(async () => {
+      handlers.get('subagent')?.(subagentProgress({ parentToolCallId: '', taskId: 'unknown', preview: 'Wrong' }))
+      handlers.get('subagent')?.(subagentProgress({ parentRunId: '', parentToolCallId: 'missing', taskId: 'unknown' }))
+    })
+    expect(rendered.result.current.conversation).toBe(before)
+    await act(async () => {
+      handlers.get('subagent')?.(subagentProgress({ parentRunId: '', preview: 'Unsequenced update' }))
+    })
+    expect(rendered.result.current.conversation!.messages[0].toolCalls?.[0].structuredContent).toMatchObject({
+      subagentProgressByTask: { 'old-worker': { preview: 'Unsequenced update' } },
+    })
+    expect(getSnapshot().toolCalls[0].structuredContent).toMatchObject({
+      subagentProgressByTask: { 'live-worker': { taskId: 'live-worker', preview: 'Live step' } },
+    })
+  })
+
+  it('projects unsequenced progress only onto the exact live parent while terminal reload is pending', async () => {
+    const rendered = await setupStreamedAnswer()
+    await act(async () => {
+      handlers.get('tool')?.({
+        conversationId: CONVERSATION_ID, runId: 'run-1', messageId: TWIN_ID,
+        toolCallId: 'live-parent', name: 'task', source: 'native', status: 'running',
+      })
+    })
+    await flush()
+    let resolveReload: (conversation: Conversation) => void = () => {}
+    mockGetConversation.mockImplementationOnce(() => new Promise((resolve) => { resolveReload = resolve }))
+    await act(async () => { emitStream(packet('run_completed', 'run-1')) })
+    await flush()
+    expect(getCoarse().streamFrozen).toBe(true)
+    const before = rendered.result.current.conversation
+
+    await act(async () => {
+      handlers.get('subagent')?.(subagentProgress({
+        parentRunId: '', parentToolCallId: 'live-parent', taskId: 'live-worker', preview: 'Unsequenced step',
+      }))
+    })
+    await flush()
+    expect(rendered.result.current.conversation).toBe(before)
+    expect(getSnapshot().toolCalls[0].structuredContent).toMatchObject({
+      subagentProgressByTask: { 'live-worker': { preview: 'Unsequenced step' } },
+    })
+
+    await act(async () => {
+      handlers.get('subagent')?.(subagentProgress({
+        parentRunId: '', parentToolCallId: 'missing', taskId: 'other-worker', preview: 'Wrong parent',
+      }))
+      handlers.get('subagent')?.(subagentProgress({
+        parentRunId: 'older-run', parentToolCallId: 'live-parent', taskId: 'live-worker', preview: 'Wrong run',
+      }))
+    })
+    await flush()
+    expect(getSnapshot().toolCalls[0].structuredContent).toMatchObject({
+      subagentProgressByTask: { 'live-worker': { preview: 'Unsequenced step' } },
+    })
+    await act(async () => { resolveReload(withTwin) })
+    await flush()
+  })
+
+  it('matches idle external CLI progress by child identity when the parent tool id is absent', async () => {
+    mockGetConversation.mockResolvedValueOnce(conversationWith([
+      { id: TWIN_ID, role: 'assistant', content: '', timestamp: 1, toolCalls: [
+        { id: 'external-parent', name: 'Agent', source: 'external_cli', status: 'running', structuredContent: { backgroundTaskId: 'external-worker' } },
+      ] },
+    ]))
+    const rendered = renderHook(() => usePopoutSession(CONVERSATION_ID, 'zh'))
+    await flush()
+    const before = rendered.result.current.conversation
+    await act(async () => {
+      handlers.get('subagent')?.(subagentProgress({ parentRunId: '', parentToolCallId: '', taskId: 'unrelated-worker' }))
+    })
+    expect(rendered.result.current.conversation).toBe(before)
+    await act(async () => {
+      handlers.get('subagent')?.(subagentProgress({ parentRunId: '', parentToolCallId: '', taskId: 'external-worker' }))
+    })
+    expect(rendered.result.current.conversation!.messages[0].toolCalls?.[0].structuredContent).toMatchObject({
+      subagentProgress: { taskId: 'external-worker', preview: 'Working' },
+    })
+  })
+
+  it('ignores progress for the previous conversation during a route change', async () => {
+    mockGetConversation.mockResolvedValueOnce(conversationWith([
+      { id: TWIN_ID, role: 'assistant', content: '', timestamp: 1, toolCalls: [{ id: 'old-parent', name: 'Task' }] },
+    ]))
+    const rendered = renderHook(({ id }) => usePopoutSession(id, 'zh'), { initialProps: { id: CONVERSATION_ID } })
+    await flush()
+    const before = rendered.result.current.conversation
+    mockGetConversation.mockImplementationOnce(() => new Promise(() => {}))
+    rendered.rerender({ id: 'c2' })
+    await act(async () => { handlers.get('subagent')?.(subagentProgress()) })
+    expect(rendered.result.current.conversation).toBe(before)
   })
 
   it('keeps the live answer frozen through reload and clears it only once the twin is committed', async () => {

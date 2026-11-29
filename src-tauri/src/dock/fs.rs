@@ -854,6 +854,153 @@ pub async fn dock_fs_open_path(
     .map_err(|e| format!("dock_fs_open_path join: {e}"))?
 }
 
+/// 支持的编辑器：(id, PATH 上的启动命令)。文件管理器走 dock_fs_open_path，不在此列。
+const EDITORS: &[(&str, &str)] = &[
+    ("vscode", "code"),
+    ("cursor", "cursor"),
+    ("zed", "zed"),
+    ("windsurf", "windsurf"),
+];
+
+fn find_on_path(command: &str, paths: &std::ffi::OsStr) -> Option<PathBuf> {
+    // Windows 只认可执行扩展名：VS Code 的 bin 目录同时放着无扩展名的 sh 脚本。
+    let suffixes: &[&str] = if cfg!(target_os = "windows") {
+        &[".exe", ".cmd", ".bat"]
+    } else {
+        &[""]
+    };
+    std::env::split_paths(paths)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .find_map(|dir| {
+            suffixes
+                .iter()
+                .map(|suffix| dir.join(format!("{command}{suffix}")))
+                .find(|candidate| candidate.is_file())
+        })
+}
+
+fn editor_install_roots() -> Vec<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .map(|path| PathBuf::from(path).join("Programs"))
+            .into_iter()
+            .chain(
+                ["ProgramFiles", "ProgramFiles(x86)"]
+                    .into_iter()
+                    .filter_map(std::env::var_os)
+                    .map(PathBuf::from),
+            )
+            .collect()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME")
+            .map(|path| PathBuf::from(path).join("Applications"))
+            .into_iter()
+            .chain([PathBuf::from("/Applications")])
+            .collect()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        Vec::new()
+    }
+}
+
+fn find_editor_launcher(
+    command: &str,
+    paths: &std::ffi::OsStr,
+    install_roots: &[PathBuf],
+) -> Option<PathBuf> {
+    find_on_path(command, paths).or_else(|| {
+        #[cfg(target_os = "windows")]
+        let candidates: &[&str] = match command {
+            "code" => &[
+                "Microsoft VS Code/bin/code.cmd",
+                "Microsoft VS Code/Code.exe",
+            ],
+            "cursor" => &["cursor/resources/app/bin/cursor.cmd", "cursor/Cursor.exe"],
+            "zed" => &["Zed/bin/zed.exe"],
+            "windsurf" => &["Windsurf/bin/windsurf.cmd", "Windsurf/Windsurf.exe"],
+            _ => &[],
+        };
+        #[cfg(target_os = "macos")]
+        let candidates: &[&str] = match command {
+            "code" => &["Visual Studio Code.app/Contents/Resources/app/bin/code"],
+            "cursor" => &["Cursor.app/Contents/Resources/app/bin/cursor"],
+            "zed" => &["Zed.app/Contents/MacOS/cli"],
+            "windsurf" => &["Windsurf.app/Contents/Resources/app/bin/windsurf"],
+            _ => &[],
+        };
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let candidates: &[&str] = &[];
+        install_roots
+            .iter()
+            .flat_map(|root| candidates.iter().map(move |path| root.join(path)))
+            .find(|path| path.is_file())
+    })
+}
+
+fn editor_launcher(command: &str) -> Option<PathBuf> {
+    find_editor_launcher(
+        command,
+        &std::env::var_os("PATH").unwrap_or_default(),
+        &editor_install_roots(),
+    )
+}
+
+/// 在 PATH 或常规安装目录中找到启动器的编辑器 id；与打开命令共用查找规则。
+#[tauri::command]
+pub async fn dock_available_editors() -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        EDITORS
+            .iter()
+            .filter(|(_, command)| editor_launcher(command).is_some())
+            .map(|(id, _)| (*id).to_string())
+            .collect()
+    })
+    .await
+    .map_err(|e| format!("dock_available_editors join: {e}"))
+}
+
+/// 用指定编辑器打开工作目录。直接运行解析出的启动器：.cmd 由标准库负责参数转义，
+/// 路径中的 `&` 等字符不会被 cmd 当作命令分隔符。
+#[tauri::command]
+pub async fn dock_open_in_editor(workdir: String, editor: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some((_, program)) = EDITORS.iter().find(|(id, _)| *id == editor) else {
+            return Err(format!("不支持的编辑器：{editor}"));
+        };
+        let wd = canonicalize_workdir(&workdir)?;
+        let launcher = editor_launcher(program).ok_or_else(|| {
+            format!("找不到 {editor}：请安装编辑器或将 {program} 命令加入 PATH。")
+        })?;
+        let mut command = Command::new(&launcher);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            let text = wd.to_string_lossy();
+            command.arg(text.strip_prefix(r"\\?\").unwrap_or(&text));
+            command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
+        #[cfg(not(target_os = "windows"))]
+        command.arg(&wd);
+        let mut child = command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("无法启动 {editor}：{e}"))?;
+        // 启动器很快退出；回收它，避免留下僵尸进程。
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("dock_open_in_editor join: {e}"))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -868,6 +1015,126 @@ mod tests {
             std::env::temp_dir().join(format!("kivio-dock-fs-{tag}-{}-{id}", std::process::id()));
         fs::create_dir_all(&dir).expect("create temp workdir");
         fs::canonicalize(&dir).expect("canonicalize temp workdir")
+    }
+
+    #[test]
+    fn editor_launcher_lookup_ignores_extensionless_scripts_on_windows() {
+        let first = temp_workdir("editor-path-a");
+        let second = temp_workdir("editor-path-b");
+        fs::write(first.join("code"), "#!/bin/sh").unwrap();
+        let expected = if cfg!(target_os = "windows") {
+            fs::write(second.join("code.cmd"), "@echo off").unwrap();
+            second.join("code.cmd")
+        } else {
+            first.join("code")
+        };
+        let paths = std::env::join_paths([&first, &second]).unwrap();
+        assert_eq!(find_on_path("code", &paths), Some(expected));
+        assert_eq!(find_on_path("zed", &paths), None);
+        fs::remove_dir_all(first).unwrap();
+        fs::remove_dir_all(second).unwrap();
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[test]
+    fn editor_launcher_finds_all_supported_editors_without_path() {
+        let root = temp_workdir("editors-without-path");
+        #[cfg(target_os = "windows")]
+        let launchers = [
+            ("code", "Microsoft VS Code/bin/code.cmd"),
+            ("cursor", "cursor/resources/app/bin/cursor.cmd"),
+            ("zed", "Zed/bin/zed.exe"),
+            ("windsurf", "Windsurf/bin/windsurf.cmd"),
+        ];
+        #[cfg(target_os = "macos")]
+        let launchers = [
+            (
+                "code",
+                "Visual Studio Code.app/Contents/Resources/app/bin/code",
+            ),
+            ("cursor", "Cursor.app/Contents/Resources/app/bin/cursor"),
+            ("zed", "Zed.app/Contents/MacOS/cli"),
+            (
+                "windsurf",
+                "Windsurf.app/Contents/Resources/app/bin/windsurf",
+            ),
+        ];
+        for (command, rel) in launchers {
+            assert_eq!(
+                find_editor_launcher(
+                    command,
+                    std::ffi::OsStr::new(""),
+                    std::slice::from_ref(&root)
+                ),
+                None
+            );
+            let expected = root.join(rel);
+            fs::create_dir_all(expected.parent().unwrap()).unwrap();
+            fs::write(&expected, "launcher").unwrap();
+            assert_eq!(
+                find_editor_launcher(
+                    command,
+                    std::ffi::OsStr::new(""),
+                    std::slice::from_ref(&root)
+                ),
+                Some(expected)
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn editor_launcher_uses_native_executables_when_cli_is_missing() {
+        let root = temp_workdir("editors-native-exe");
+        for (command, rel) in [
+            ("code", "Microsoft VS Code/Code.exe"),
+            ("cursor", "cursor/Cursor.exe"),
+            ("windsurf", "Windsurf/Windsurf.exe"),
+        ] {
+            let expected = root.join(rel);
+            fs::create_dir_all(expected.parent().unwrap()).unwrap();
+            fs::write(&expected, "launcher").unwrap();
+            assert_eq!(
+                find_editor_launcher(
+                    command,
+                    std::ffi::OsStr::new(""),
+                    std::slice::from_ref(&root)
+                ),
+                Some(expected)
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[test]
+    fn editor_launcher_preserves_path_precedence_and_searches_system_installs() {
+        let user = temp_workdir("editors-user");
+        let system = temp_workdir("editors-system");
+        let path_dir = temp_workdir("editors-path");
+        #[cfg(target_os = "windows")]
+        let (rel, filename) = ("Zed/bin/zed.exe", "zed.exe");
+        #[cfg(target_os = "macos")]
+        let (rel, filename) = ("Zed.app/Contents/MacOS/cli", "zed");
+        let expected = system.join(rel);
+        fs::create_dir_all(expected.parent().unwrap()).unwrap();
+        fs::write(&expected, "launcher").unwrap();
+        let roots = [user.clone(), system.clone()];
+        assert_eq!(
+            find_editor_launcher("zed", std::ffi::OsStr::new(""), &roots),
+            Some(expected)
+        );
+        let path_launcher = path_dir.join(filename);
+        fs::write(&path_launcher, "launcher").unwrap();
+        let paths = std::env::join_paths([&path_dir]).unwrap();
+        assert_eq!(
+            find_editor_launcher("zed", &paths, &roots),
+            Some(path_launcher)
+        );
+        for dir in [user, system, path_dir] {
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

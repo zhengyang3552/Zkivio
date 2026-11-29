@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { api } from '../../api/tauri'
+import { notifyError } from '../../components/appNoticeStore'
 import { withExternalModel } from '../externalModelEffort'
 import { syncChatProtocol } from '../../api/chatProtocol'
 import { getSettingsCached, updateSettingsCached } from '../../api/settingsCache'
@@ -12,7 +13,7 @@ import {
 import { useTauriEvent } from '../hooks/useTauriEvent'
 import { keepNewerTodoState, patchTodoState } from '../agentTodoState'
 import { keepNewerContextMeasurement } from '../contextPanel'
-import { userPromptEventToRecord } from '../streamApply'
+import { findSubagentToolIndex, mergeSubagentProgress, messageToolCalls, userPromptEventToRecord } from '../streamApply'
 import { createChatExecutionOwner } from '../chatExecutionOwner'
 import { createChatStreamLifecycleOwner, type StreamLifecycleResult } from '../chatStreamLifecycleOwner'
 import { createStreamPreviewOwner } from '../streamPreviewOwner'
@@ -25,6 +26,8 @@ import type { MessageListProps } from '../MessageList'
 import type { AgentPlanState, AgentTodoState, Conversation, GoalState, PendingAttachment, ThinkingLevel } from '../types'
 import { insertTextIntoComposer } from '../composerInsert'
 import { usePopoutComposer } from './usePopoutComposer'
+import { usePopoutWorkdir } from './usePopoutWorkdir'
+import { useDetectedExternalAgents } from '../permissionModes'
 import type {
   ChatSessionConsentPayload,
   ChatToolConfirmPayload,
@@ -47,13 +50,14 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
   const [hookWarning, setHookWarning] = useState<ChatHookPayload | null>(null)
   const [toolConfirmError, setToolConfirmError] = useState('')
   const [sessionConsentError, setSessionConsentError] = useState('')
-  const [toolConfirmSubmitting, setToolConfirmSubmitting] = useState(false)
+  const [submittingInteractionId, setSubmittingInteractionId] = useState<string | null>(null)
   const [sessionConsentSubmitting, setSessionConsentSubmitting] = useState(false)
   const [approvalPolicy, setApprovalPolicy] = useState('readonly_auto_sensitive_confirm')
 
   const conversationIdRef = useRef(conversationId)
   conversationIdRef.current = conversationId
   const viewActiveRef = useRef(false)
+  const incomingReadEpoch = useRef(0)
   const [executionOwner] = useState(createChatExecutionOwner)
   const [previewOwner] = useState(createStreamPreviewOwner)
   const [streamLifecycleOwner] = useState(() => createChatStreamLifecycleOwner(executionOwner, previewOwner))
@@ -68,6 +72,7 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
   }, [])
 
   useEffect(() => {
+    incomingReadEpoch.current += 1
     viewActiveRef.current = true
     previewOwner.attach()
     previewOwner.activate(conversationId)
@@ -88,6 +93,7 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
     }).catch(() => {})
     return () => {
       cancelled = true
+      incomingReadEpoch.current += 1
       viewActiveRef.current = false
       executionOwner.observe({ kind: 'drop', conversationId })
       previewOwner.dispose()
@@ -149,30 +155,47 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
   }, [executionOwner, previewOwner])
 
   useTauriEvent(api.onChatSubagent, (payload) => {
-    if (payload.parentConversationId !== conversationIdRef.current
-      || !executionOwner.snapshot(payload.parentConversationId).inFlight
-      || !executionOwner.allowsStreamPayload({
-        conversationId: payload.parentConversationId, runId: payload.parentRunId,
-      })) return
-    if (!executionOwner.observe({
-      kind: 'runEvent', conversationId: payload.parentConversationId, runId: payload.parentRunId,
-    })) return
-    previewOwner.projectDisplay({ kind: 'subagent', payload })
+    const id = payload.parentConversationId
+    if (id !== conversationIdRef.current) return
+    const inFlight = executionOwner.snapshot(id).inFlight
+    const preview = previewOwner.summary(id)
+    if (inFlight && preview
+      && (payload.parentRunId
+        ? preview.runId === payload.parentRunId
+        : Boolean(payload.parentToolCallId && preview.toolCalls.some((tool) => tool.id === payload.parentToolCallId)))
+      && executionOwner.allowsStreamPayload({ conversationId: id, runId: payload.parentRunId })
+      && executionOwner.observe({ kind: 'runEvent', conversationId: id, runId: payload.parentRunId })
+      && previewOwner.projectDisplay({ kind: 'subagent', payload }).accepted) return
+    setConversation((current) => {
+      if (!current || current.id !== id || conversationIdRef.current !== id) return current
+      let changed = false
+      const messages = current.messages.map((message) => {
+        const tools = messageToolCalls(message)
+        const index = payload.parentToolCallId && payload.externalSessionId === undefined
+          ? tools.findIndex((tool) => tool.id === payload.parentToolCallId)
+          : inFlight ? -1 : findSubagentToolIndex(tools, payload)
+        if (index < 0) return message
+        changed = true
+        const nextTools = tools.map((tool, i) => i === index ? mergeSubagentProgress(tool, payload) : tool)
+        return { ...message, toolCalls: nextTools, tool_calls: nextTools }
+      })
+      return changed ? { ...current, messages } : current
+    })
   }, [executionOwner, previewOwner])
   useTauriEvent(api.onChatToolConfirm, (payload) => {
     if (payload.conversationId !== conversationIdRef.current) return
     const queue = pendingToolConfirmsRef.current
-    if (!queue.some((item) => item.toolCallId === payload.toolCallId)) queue.push(payload)
+    if (!queue.some((item) => item.interactionId === payload.interactionId)) queue.push(payload)
     setPendingToolConfirm(queue[0] ?? null)
     setToolConfirmError('')
   }, [])
 
   useTauriEvent(api.onChatToolConfirmWithdraw, (payload) => {
     if (payload.conversationId !== conversationIdRef.current) return
-    const rest = pendingToolConfirmsRef.current.filter((item) => item.toolCallId !== payload.toolCallId)
+    const rest = pendingToolConfirmsRef.current.filter((item) => item.interactionId !== payload.interactionId)
     pendingToolConfirmsRef.current = rest
     setPendingToolConfirm((current) => (
-      current?.toolCallId === payload.toolCallId ? rest[0] ?? null : current
+      current?.interactionId === payload.interactionId ? rest[0] ?? null : current
     ))
   }, [])
 
@@ -185,14 +208,14 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
   useTauriEvent(api.onChatUserPrompt, (payload) => {
     if (payload.conversationId !== conversationIdRef.current) return
     const queue = pendingUserPromptsRef.current
-    if (!queue.some((item) => item.toolCallId === payload.toolCallId)) queue.push(payload)
+    if (!queue.some((item) => item.interactionId === payload.interactionId)) queue.push(payload)
     setPendingUserPrompt(queue[0] ?? null)
   }, [])
 
   useTauriEvent(api.onChatUserPromptResolved, (payload) => {
     if (payload.conversationId !== conversationIdRef.current) return
     const rest = pendingUserPromptsRef.current.filter((item) => (
-      item.runId !== payload.runId || item.toolCallId !== payload.toolCallId
+      item.runId !== payload.runId || item.interactionId !== payload.interactionId
     ))
     pendingUserPromptsRef.current = rest
     setPendingUserPrompt(rest[0] ?? null)
@@ -249,6 +272,18 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
       if (id === conversationIdRef.current && viewActiveRef.current) acceptPersistedConversation(updated)
     }).catch((error) => console.error('Failed to refresh generated title:', error))
   }, [acceptPersistedConversation])
+
+  const refreshAgentMessages = useCallback((id: string) => {
+    if (id !== conversationIdRef.current) return
+    const epoch = incomingReadEpoch.current
+    void chatApi.getConversation(id).then(updated => {
+      if (epoch === incomingReadEpoch.current && id === conversationIdRef.current && viewActiveRef.current) acceptPersistedConversation(updated)
+    }).catch(error => console.error('Failed to refresh agent messages:', error))
+  }, [acceptPersistedConversation])
+  useTauriEvent(api.onChatSubagentIrc, message => {
+    if (!message.observation) refreshAgentMessages(message.conversationId)
+  }, [refreshAgentMessages])
+  useTauriEvent(api.onChatSubagentActivity, refreshAgentMessages, [refreshAgentMessages])
 
   const settlementPorts = useMemo<Parameters<typeof executionOwner.finish>[2]>(() => ({
     completeWithConversation: (id, persisted) => {
@@ -351,20 +386,23 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
     permissionMode: string | null = null,
   ) => {
     const prompt = pendingToolConfirm
-    if (!prompt) return
-    setToolConfirmSubmitting(true)
+    if (!prompt || pendingToolConfirmsRef.current[0]?.interactionId !== prompt.interactionId
+      || submittingInteractionId === prompt.interactionId) return
+    setSubmittingInteractionId(prompt.interactionId)
     setToolConfirmError('')
     try {
-      await api.chatConfirmToolCall(prompt.toolCallId, approved, always, permissionMode)
-      const rest = pendingToolConfirmsRef.current.filter((item) => item.toolCallId !== prompt.toolCallId)
+      await api.chatConfirmToolCall(prompt.interactionId, approved, always, permissionMode)
+      const rest = pendingToolConfirmsRef.current.filter((item) => item.interactionId !== prompt.interactionId)
       pendingToolConfirmsRef.current = rest
       setPendingToolConfirm(rest[0] ?? null)
     } catch (error) {
-      setToolConfirmError(typeof error === 'string' ? error : (error as Error).message || '提交审批失败')
+      if (pendingToolConfirmsRef.current[0]?.interactionId === prompt.interactionId) {
+        setToolConfirmError(typeof error === 'string' ? error : error instanceof Error ? error.message : '提交审批失败')
+      }
     } finally {
-      setToolConfirmSubmitting(false)
+      setSubmittingInteractionId((current) => current === prompt.interactionId ? null : current)
     }
-  }, [pendingToolConfirm])
+  }, [pendingToolConfirm, submittingInteractionId])
 
   const resolveSessionConsent = useCallback(async (granted: boolean) => {
     const prompt = pendingSessionConsent
@@ -428,6 +466,8 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
   const runtime = normalizeAgentRuntime(conversation)
   const usesChatRuntime = runtime.kind === 'chat'
   const usesExternalRuntime = runtime.kind === 'external'
+  const detectedExternalAgents = useDetectedExternalAgents(conversationId)
+  const externalAgent = detectedExternalAgents.find((agent) => agent.id === runtime.externalAgentId)
 
   const runGoalMutation = useCallback(async (
     mutation: (id: string) => Promise<Conversation>,
@@ -444,6 +484,27 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
   }, [acceptPersistedConversation, conversationId])
 
   const displayMessages = executionOwner.overlayMessages(conversation?.id, conversation?.messages ?? [])
+  const handleSwitchBranch = useCallback(async (branchId: string): Promise<boolean> => {
+    if (usesExternalRuntime || streamCoarse.streaming || streamCoarse.streamFrozen || streamCoarse.cancelling
+      || executionOwner.snapshot(conversationId).inFlight) return false
+    try {
+      const updated = await chatApi.switchBranch(conversationId, branchId)
+      if (!viewActiveRef.current || conversationIdRef.current !== conversationId) return false
+      acceptPersistedConversation(updated)
+      setStreamCoarse({ streamError: '' })
+      return true
+    } catch (error) {
+      notifyError(error instanceof Error ? error.message : String(error))
+      return false
+    }
+  }, [acceptPersistedConversation, conversationId, executionOwner, streamCoarse.cancelling,
+    streamCoarse.streamFrozen, streamCoarse.streaming, usesExternalRuntime])
+  const workdir = usePopoutWorkdir(
+    conversationId,
+    conversation?.project_id ?? conversation?.projectId ?? null,
+    `${runtime.kind}:${runtime.externalAgentId ?? ''}`,
+    conversation?.worktree?.path,
+  )
 
   const inputBarProps = usePopoutComposer({
     conversation,
@@ -455,11 +516,13 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
     usesChatRuntime,
     usesExternalRuntime,
     runtime,
+    detectedExternalAgents,
     onSend: handleSend,
     onCancel: handleCancel,
     cancelVisible: streamCoarse.streaming,
     cancelling: streamCoarse.cancelling,
     disabled: streamCoarse.streaming || executionOwner.snapshot(conversationId).inFlight,
+    workdir,
   })
 
   const messageListProps: MessageListProps = {
@@ -474,9 +537,11 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
     conversation,
     loadError,
     runtime,
+    externalAgent,
     usesChatRuntime,
     usesExternalRuntime,
     approvalPolicy,
+    workdir,
     inputBarProps,
     messageListProps,
     streamError: streamCoarse.streamError,
@@ -486,14 +551,14 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
     pendingUserPromptRecord,
     toolConfirmError,
     sessionConsentError,
-    toolConfirmSubmitting,
+    toolConfirmSubmitting: pendingToolConfirm !== null && submittingInteractionId === pendingToolConfirm.interactionId,
     sessionConsentSubmitting,
     resolveToolConfirm,
     resolveSessionConsent,
     dismissUserPrompt: () => {
       const current = pendingUserPrompt
       const rest = pendingUserPromptsRef.current.filter((item) => (
-        current ? item.toolCallId !== current.toolCallId : true
+        current ? item.interactionId !== current.interactionId : true
       ))
       pendingUserPromptsRef.current = rest
       setPendingUserPrompt(rest[0] ?? null)
@@ -506,6 +571,7 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
     handleExternalModelChange,
     handleApprovalPolicyChange,
     handleSandboxChange,
+    handleSwitchBranch,
     editGoal: (objective: string) => runGoalMutation((id) => chatApi.editGoal(id, objective), true),
     pauseGoal: () => runGoalMutation(chatApi.pauseGoal),
     resumeGoal: () => runGoalMutation(chatApi.resumeGoal, true),

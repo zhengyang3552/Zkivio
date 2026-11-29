@@ -2,8 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AlertCircle, CheckCircle2, Eye, EyeOff, ExternalLink, Info, Loader2, Play, SlidersHorizontal } from 'lucide-react'
 import { api, type Settings, type WebSearchMcpAuth, type WebSearchProviderId } from '../api/tauri'
 import type { I18n, Lang } from '../components/i18n'
-import { Input, Select, SettingRow, SettingsGroup, TextArea, Toggle } from './components'
-import { Button } from '../components/Button'
+import { Input, Select, SettingRow, SettingsGroup, Toggle } from './components'
+import { PromptField } from './ScreenshotTranslationSettings'
+import { Button, IconButton } from '../components/Button'
 import { isProviderConfigured, providerSupportsFetch, resolvedFetchProvider } from './webSearch'
 
 type WebSearchConfig = NonNullable<Settings['lens']['webSearch']>
@@ -48,6 +49,8 @@ const DEFAULT_WEB_SEARCH: WebSearchConfig = {
   kimiBaseUrl: 'https://api.kimi.com/coding/v1/search',
   keenableApiKey: '',
   keenableBaseUrl: 'https://api.keenable.ai',
+  specstreamApiKey: '',
+  specstreamBaseUrl: 'https://api.specstream.ai',
   maxResults: 5,
   searchDepth: 'basic',
 }
@@ -71,6 +74,7 @@ type ProviderDef = {
     | 'tinyfishApiKey'
     | 'kimiApiKey'
     | 'keenableApiKey'
+    | 'specstreamApiKey'
   /** API Key 输入框占位符。 */
   keyPlaceholder?: string
   /** 可编辑的 API base 字段（代理/自建网关可改）；写入对应 *BaseUrl 设置。 */
@@ -88,6 +92,7 @@ type ProviderDef = {
     | 'deepseekBaseUrl'
     | 'kimiBaseUrl'
     | 'keenableBaseUrl'
+    | 'specstreamBaseUrl'
   /** base 输入框占位符（也是官方默认值）。 */
   baseUrlPlaceholder?: string
   /** 可编辑 MCP endpoint（写入 exaMcpUrl / tinyfishMcpUrl）。 */
@@ -229,6 +234,17 @@ const PROVIDERS: ProviderDef[] = [
     baseUrlField: 'serperBaseUrl',
     baseUrlPlaceholder: 'https://google.serper.dev',
     icon: '/search-icons/serper.png',
+  },
+  {
+    id: 'specstream',
+    name: 'SpecStream',
+    site: 'https://specstream.ai/search-api',
+    apiKeyUrl: 'https://specstream.ai/signup?src=kivio',
+    keyField: 'specstreamApiKey',
+    keyPlaceholder: 'specstream key',
+    baseUrlField: 'specstreamBaseUrl',
+    baseUrlPlaceholder: 'https://api.specstream.ai',
+    icon: '/search-icons/specstream.svg',
   },
   {
     id: 'tavily',
@@ -486,18 +502,16 @@ function TestSearch({ t, config }: { t: I18n; config: WebSearchConfig }) {
           placeholder={t.webSearchTestPlaceholder}
           className="flex-1"
         />
-        <button
-          type="button"
+        <IconButton
           onClick={() => void run()}
           disabled={!query.trim() || state.status === 'running'}
-          className="grid size-9 shrink-0 place-items-center rounded-lg border border-zinc-200 text-zinc-500 transition hover:bg-zinc-100 hover:text-accent disabled:opacity-40"
           data-tauri-drag-region="false"
-          aria-label={t.webSearchTestSection}
+          label={t.webSearchTestSection}
         >
           {state.status === 'running'
-            ? <Loader2 size={16} className="animate-spin" />
-            : <Play size={16} />}
-        </button>
+            ? <Loader2 className="animate-spin" />
+            : <Play />}
+        </IconButton>
       </div>
 
       {state.status === 'running' && (
@@ -506,13 +520,13 @@ function TestSearch({ t, config }: { t: I18n; config: WebSearchConfig }) {
         </p>
       )}
       {state.status === 'error' && (
-        <p className="mt-2 flex items-start gap-1.5 text-[12px] text-red-500 dark:text-red-400">
+        <p className="mt-2 flex items-start gap-1.5 text-[12px] text-danger">
           <AlertCircle size={13} className="mt-px shrink-0" /> <span className="break-all">{state.message}</span>
         </p>
       )}
       {state.status === 'ok' && (
         <div className="mt-2 space-y-1.5">
-          <p className="flex items-center gap-1.5 text-[12px] text-emerald-600 dark:text-emerald-400">
+          <p className="flex items-center gap-1.5 text-[12px] text-success">
             <CheckCircle2 size={13} className="shrink-0" />
             {state.count > 0
               ? t.webSearchTestResults.replace('{n}', String(state.count))
@@ -536,7 +550,7 @@ function TestSearch({ t, config }: { t: I18n; config: WebSearchConfig }) {
 const FETCH_FOLLOW = 'follow'
 
 const NAV_ITEM =
-  'flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left text-sm transition'
+  'flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left text-[13px] transition'
 const NAV_ITEM_ACTIVE =
   'bg-accent-soft font-medium text-accent'
 const NAV_ITEM_IDLE =
@@ -553,7 +567,7 @@ function ConfigureLink({
     <button
       type="button"
       onClick={onClick}
-      className="px-1 text-[12px] text-accent hover:underline"
+      className="shrink-0 whitespace-nowrap text-[12px] text-accent hover:underline"
       data-tauri-drag-region="false"
     >
       {t.webSearchConfigureProvider} →
@@ -598,18 +612,13 @@ function DefaultsPage({
 
   return (
     <>
-      <div className="mb-5 border-b border-zinc-200/70 pb-4">
-        <div className="text-[16px] font-semibold text-zinc-800">
-          {t.webSearchDefaultsTitle}
-        </div>
-        <p className="mt-1 text-xs text-zinc-400">{t.webSearchRolesHint}</p>
-      </div>
-
-      <div className="space-y-6">
-        <SettingsGroup title={t.webSearchDefaultsSection}>
+        <SettingsGroup title={t.webSearchDefaultsTitle} description={t.webSearchRolesHint}>
           <SettingRow label={t.webSearchSearchProvider}>
+            {!searchReady && (
+              <ConfigureLink t={t} onClick={() => onOpenProvider(config.provider)} />
+            )}
             <Select
-              className="w-52"
+              className="kv-ctl"
               value={config.provider}
               onChange={(value) => onChange({
                 provider: value as ProviderId,
@@ -621,16 +630,16 @@ function DefaultsPage({
               }))}
             />
           </SettingRow>
-          {!searchReady && (
-            <ConfigureLink t={t} onClick={() => onOpenProvider(config.provider)} />
-          )}
 
           <SettingRow
             label={t.webSearchFetchProvider}
             description={!resolvedFetch ? t.webSearchFetchDirectHint : undefined}
           >
+            {resolvedFetch && !fetchReady && (
+              <ConfigureLink t={t} onClick={() => onOpenProvider(resolvedFetch)} />
+            )}
             <Select
-              className="w-52"
+              className="kv-ctl"
               value={fetchValue}
               onChange={(value) => {
                 if (value === FETCH_FOLLOW || value === config.provider) {
@@ -642,9 +651,6 @@ function DefaultsPage({
               options={fetchOptions}
             />
           </SettingRow>
-          {resolvedFetch && !fetchReady && (
-            <ConfigureLink t={t} onClick={() => onOpenProvider(resolvedFetch)} />
-          )}
         </SettingsGroup>
 
         <SettingsGroup title={t.webSearchGeneralSection}>
@@ -653,7 +659,7 @@ function DefaultsPage({
               type="number"
               min={1}
               max={10}
-              className="w-24"
+              className="kv-ctl-num"
               value={String(config.maxResults ?? 5)}
               onChange={(value) => onChange({
                 maxResults: Math.min(10, Math.max(1, Number.parseInt(value, 10) || 1)),
@@ -671,12 +677,11 @@ function DefaultsPage({
           </SettingRow>
         </SettingsGroup>
 
-        <p className="kv-row-desc px-1">
+        <p className="kv-row-desc mt-3 px-0.5">
           {lang === 'zh'
             ? 'Chat 联网开关在 MCP → 内置工具。'
             : 'Chat web toggles: MCP → Built-in tools.'}
         </p>
-      </div>
     </>
   )
 }
@@ -696,7 +701,7 @@ export function WebSearchPanel({ t, lang, webSearch, onChange }: WebSearchPanelP
     <div className="websearch-panel-root flex min-h-full items-stretch gap-0">
       <nav className="relative flex h-full min-h-full w-44 shrink-0 flex-col self-stretch pr-3">
         <div
-          className="pointer-events-none absolute inset-y-0 right-0 w-px bg-zinc-200/80"
+          className="pointer-events-none absolute inset-y-0 right-0 w-px bg-[var(--divider)]"
           aria-hidden
         />
         <div className="space-y-0.5">
@@ -710,7 +715,7 @@ export function WebSearchPanel({ t, lang, webSearch, onChange }: WebSearchPanelP
             <span className="min-w-0 flex-1 truncate">{t.webSearchDefaultsNav}</span>
           </button>
         </div>
-        <div className="px-2 pb-1 pt-3 text-[11px] font-medium uppercase tracking-wide text-zinc-400">
+        <div className="px-2 pb-1 pt-3 text-[11px] font-medium text-[var(--text-faint)]">
           {t.webSearchApiSection}
         </div>
         <div className="space-y-0.5">
@@ -743,11 +748,11 @@ export function WebSearchPanel({ t, lang, webSearch, onChange }: WebSearchPanelP
           />
         ) : (
           <>
-            <div className="mb-5 flex items-center gap-3 border-b border-zinc-200/70 pb-4">
+            <div className="mb-5 flex items-center gap-3 px-0.5">
               <ProviderMark name={selected.name} icon={selected.icon} size={32} />
               <div className="min-w-0">
                 <div className="flex items-center gap-1.5">
-                  <span className="text-[16px] font-semibold text-zinc-800">
+                  <span className="text-[15px] font-semibold text-[var(--text)]">
                     {selected.name}
                   </span>
                   <button
@@ -760,17 +765,19 @@ export function WebSearchPanel({ t, lang, webSearch, onChange }: WebSearchPanelP
                     <ExternalLink size={13} />
                   </button>
                 </div>
-                <div className="truncate text-xs text-zinc-400">{hostname(selected.site)}</div>
+                <div className="truncate text-[12px] text-[var(--text-muted)]">{hostname(selected.site)}</div>
               </div>
             </div>
 
         <div className="space-y-6">
           <SettingsGroup title={t.webSearchCapabilities}>
-            <p className="text-sm text-zinc-700">
-              {providerSupportsFetch(selected.id)
-                ? t.webSearchCapabilitySearchFetch
-                : t.webSearchCapabilitySearch}
-            </p>
+            <div className="kv-row">
+              <span className="kv-row-label">
+                {providerSupportsFetch(selected.id)
+                  ? t.webSearchCapabilitySearchFetch
+                  : t.webSearchCapabilitySearch}
+              </span>
+            </div>
           </SettingsGroup>
 
           <SettingsGroup title={t.webSearchProviderSection}>
@@ -864,13 +871,13 @@ export function WebSearchPanel({ t, lang, webSearch, onChange }: WebSearchPanelP
                     className="w-full"
                   />
                 </SettingRow>
-                <SettingRow label={t.webSearchSystemPrompt} stack>
-                  <TextArea
-                    value={String(config[selected.systemPromptField] || '')}
-                    onChange={(value) => onChange({ [selected.systemPromptField!]: value } as Partial<WebSearchConfig>)}
-                    rows={4}
-                  />
-                </SettingRow>
+                <PromptField
+                  label={t.webSearchSystemPrompt}
+                  value={String(config[selected.systemPromptField] || '')}
+                  defaultText=""
+                  t={t}
+                  onChange={(value) => onChange({ [selected.systemPromptField!]: value } as Partial<WebSearchConfig>)}
+                />
               </>
             )}
 

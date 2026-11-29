@@ -124,11 +124,14 @@ export function AgentInspector({
       return
     }
     let cancelled = false
-    void chatApi.detectExternalAgentModels(agent.externalAgentId).then((result) => {
+    const applyModels = (result: Awaited<ReturnType<typeof chatApi.detectExternalAgentModels>>) => {
       if (cancelled) return
       setCliModels(result.models ?? [])
       setCliCurrentModel(result.currentModel ?? null)
-    }).catch(() => {})
+    }
+    setCliModels([])
+    setCliCurrentModel(null)
+    void chatApi.detectExternalAgentModels(agent.externalAgentId, undefined, false, applyModels).then(applyModels).catch(() => {})
     return () => { cancelled = true }
   }, [agent.runtimeKind, agent.externalAgentId])
 
@@ -308,6 +311,7 @@ export function AgentInspector({
                 <label key={id} className="kv-automation-check">
                   <input
                     type="checkbox"
+                    className="kv-checkbox"
                     checked={agent.toolIds.includes(id)}
                     onChange={() => toggleTool(id)}
                   />
@@ -339,6 +343,7 @@ export function AgentInspector({
             <label key={skill.id} className="kv-automation-check">
               <input
                 type="checkbox"
+                className="kv-checkbox"
                 checked={agent.skillIds.includes(skill.id)}
                 onChange={() => toggleSkill(skill.id)}
               />

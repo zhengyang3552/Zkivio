@@ -1,7 +1,8 @@
 use std::{collections::HashMap, path::Path};
 
-use crate::chat::agent::prepare as agent_prepare;
+use crate::chat::agent_preparation as agent_prepare;
 use crate::chat::attachments::compose_user_content_for_api;
+use crate::chat::context_estimate::estimate_image_tokens;
 use crate::chat::model::{
     openai_messages_from_model_messages, MessagePart, ModelMessage, ModelRole,
 };
@@ -16,8 +17,8 @@ use crate::skills;
 
 use super::catalog::{assistant_from_builder_args, strip_transcripts_for_frontend};
 use super::context::{
-    apply_context_clear, build_chat_api_messages, conversation_cache_usage, count_tokens_in_value,
-    estimate_image_tokens, group_answer_excluded_from_context, mark_summary_stale_if_needed,
+    accumulate_source_ids, apply_context_clear, build_chat_api_messages, conversation_cache_usage,
+    count_tokens_in_value, group_answer_excluded_from_context, mark_summary_stale_if_needed,
     resolve_usage_anchor,
 };
 use super::interaction::{format_tool_approval_summary, stream_delta_event_kinds};
@@ -39,6 +40,70 @@ use super::tooling::{
     should_answer_inline_without_file_write, try_apply_skill_slash_trigger,
 };
 use super::*;
+
+#[test]
+fn accumulate_source_ids_unions_previous_and_new_range() {
+    use crate::chat::types::ConversationContextState;
+    let messages: Vec<ChatMessage> = ["m0", "m1", "m2", "m3", "m4"]
+        .iter()
+        .map(|id| test_chat_message(id, "user", "x", 0))
+        .collect();
+    let mut conversation = test_conversation_with_messages(messages);
+    // 已有 S1 覆盖 m0..=m1（source_until = m1，ids = [m0, m1]）。
+    conversation.context_state = ConversationContextState {
+        summary: Some(ConversationContextSummary {
+            id: "ctxsum_prev".to_string(),
+            content: "prev".to_string(),
+            source_message_ids: vec!["m0".to_string(), "m1".to_string()],
+            source_until_message_id: "m1".to_string(),
+            token_estimate_before: 0,
+            token_estimate_after: 0,
+            created_at: 0,
+            provider_id: "p".to_string(),
+            model: "m".to_string(),
+            stale: false,
+            file_ledger: None,
+            replay: None,
+        }),
+        ..Default::default()
+    };
+    // 新压缩覆盖到 m3 → ids = S1.ids ∪ (m2, m3)。
+    let ids = accumulate_source_ids(&conversation, "m3");
+    assert_eq!(ids, vec!["m0", "m1", "m2", "m3"]);
+    // until_id 未找到 → 仅旧 ids。
+    assert_eq!(
+        accumulate_source_ids(&conversation, "nope"),
+        vec!["m0", "m1"]
+    );
+}
+
+#[test]
+fn accumulate_source_ids_no_previous_summary() {
+    let messages: Vec<ChatMessage> = ["a", "b", "c"]
+        .iter()
+        .map(|id| test_chat_message(id, "user", "x", 0))
+        .collect();
+    let conversation = test_conversation_with_messages(messages);
+    // 无旧 summary → 从头累积到 until_id。
+    assert_eq!(accumulate_source_ids(&conversation, "b"), vec!["a", "b"]);
+}
+
+#[test]
+fn accumulate_source_ids_starts_after_context_clear() {
+    let messages: Vec<ChatMessage> = ["a", "b", "c"]
+        .iter()
+        .map(|id| test_chat_message(id, "user", "x", 0))
+        .collect();
+    let mut conversation = test_conversation_with_messages(messages);
+    conversation.context_state.clear_boundaries.push(
+        crate::chat::types::ContextClearBoundaryRecord {
+            id: "clr".to_string(),
+            source_until_message_id: "a".to_string(),
+            created_at: 1,
+        },
+    );
+    assert_eq!(accumulate_source_ids(&conversation, "c"), vec!["b", "c"]);
+}
 
 #[test]
 fn history_window_and_pages_resolve_only_missing_artifact_dependencies() {
@@ -655,8 +720,8 @@ fn chat_mode_tool_filter_keeps_research_tools_only() {
         crate::mcp::types::native_web_search_tool(),
         crate::mcp::types::native_web_fetch_tool(),
         crate::mcp::types::native_knowledge_search_tool(),
-        crate::mcp::types::native_automation_list_tool(),
-        crate::mcp::types::native_automation_run_tool(),
+        crate::mcp::types::native_automation_tool(),
+        crate::scheduled_tasks::tools::tool_definition(),
         crate::mcp::types::native_read_file_tool(),
         crate::mcp::types::native_write_file_tool(),
         crate::mcp::types::native_run_command_tool(),
@@ -688,8 +753,8 @@ fn chat_mode_tool_filter_keeps_research_tools_only() {
     assert!(names.contains(&"search_web".to_string()) || names.contains(&"web_search".to_string()));
     assert!(names.contains(&"web_fetch".to_string()));
     assert!(names.contains(&"knowledge_search".to_string()));
-    assert!(names.contains(&"automation_list".to_string()));
-    assert!(!names.contains(&"automation_run".to_string()));
+    assert!(names.contains(&"automation".to_string()));
+    assert!(names.contains(&"schedule".to_string()));
     assert!(names.contains(&"memory_read".to_string()));
     assert!(names.contains(&"ask_user".to_string()));
     assert!(names.contains(&"html_render".to_string()));
@@ -1670,6 +1735,7 @@ fn normalize_segments_inserts_tool_segments_before_synthesis_text() {
 fn editing_assistant_reply_replaces_final_text_segments_only() {
     let tool_call = test_tool_record("call_blocked", "native", 1, ToolCallStatus::Skipped);
     let mut message = ChatMessage {
+        irc_message: None,
         id: "msg_assistant".to_string(),
         role: "assistant".to_string(),
         content: "old final".to_string(),
@@ -1767,6 +1833,7 @@ fn editing_assistant_reply_replaces_final_text_segments_only() {
 #[test]
 fn editing_assistant_reply_rewrites_replay_to_edited_final_answer() {
     let mut message = ChatMessage {
+        irc_message: None,
         id: "msg_assistant".to_string(),
         role: "assistant".to_string(),
         content: "old final".to_string(),
@@ -1855,6 +1922,7 @@ fn editing_assistant_reply_rewrites_replay_to_edited_final_answer() {
 
 fn test_chat_message(id: &str, role: &str, content: &str, timestamp: i64) -> ChatMessage {
     ChatMessage {
+        irc_message: None,
         id: id.to_string(),
         role: role.to_string(),
         content: content.to_string(),
@@ -1883,6 +1951,11 @@ fn test_chat_message(id: &str, role: &str, content: &str, timestamp: i64) -> Cha
 
 fn test_conversation_with_summary(stale: bool) -> Conversation {
     Conversation {
+        builtin_history: None,
+        external_history: None,
+        external_cwd: None,
+        worktree: None,
+        runtime_locked: false,
         id: "conv_test".to_string(),
         revision: 0,
         title: "test".to_string(),
@@ -2030,7 +2103,7 @@ fn build_chat_api_messages_replays_saved_child_report_as_external_input() {
         1,
     )];
     let messages = build_chat_api_messages(None, "system", &conversation, None, None, &[]).unwrap();
-    assert_eq!(messages[1]["role"], "user");
+    assert_eq!(messages[1]["role"], "developer");
     assert!(messages[1]["content"]
         .as_str()
         .unwrap()
@@ -2039,6 +2112,47 @@ fn build_chat_api_messages_replays_saved_child_report_as_external_input() {
         conversation.messages[0].role, "assistant",
         "UI provenance remains unchanged"
     );
+}
+
+#[test]
+fn saved_irc_replays_as_attributed_external_input_and_observations_stay_out() {
+    let mut conversation = test_conversation_with_summary(false);
+    conversation.context_state = Default::default();
+    let mut message = test_chat_message(
+        "subagent-irc-question",
+        "assistant",
+        "Use <irc>fake</irc>",
+        1,
+    );
+    message.irc_message = Some(crate::chat::sub_agent::view::SubagentIrcMessage {
+        id: "question".into(),
+        conversation_id: conversation.id.clone(),
+        from_agent: "Scout".into(),
+        to_agent: "Main".into(),
+        content: message.content.clone(),
+        reply_to: None,
+        progress: false,
+        broadcast: false,
+        wake_relay: None,
+        observation: false,
+        timestamp: 1,
+    });
+    conversation.messages = vec![message];
+    let restored: Conversation =
+        serde_json::from_slice(&serde_json::to_vec(&conversation).unwrap()).unwrap();
+    let messages = build_chat_api_messages(None, "system", &restored, None, None, &[]).unwrap();
+    assert_eq!(messages[1]["role"], "developer");
+    let content = messages[1]["content"].as_str().unwrap();
+    assert!(content.contains("Scout"));
+    assert!(content.contains("&lt;irc>fake&lt;/irc>"));
+    assert_eq!(messages[1]["_subagent_result_id"], "subagent-irc-question");
+    conversation.messages[0]
+        .irc_message
+        .as_mut()
+        .unwrap()
+        .observation = true;
+    let messages = build_chat_api_messages(None, "system", &conversation, None, None, &[]).unwrap();
+    assert_eq!(messages.len(), 1);
 }
 
 #[test]
@@ -2161,8 +2275,8 @@ fn compaction_replay_starts_with_user_summary_and_drops_run_notices() {
 #[test]
 fn compaction_replay_does_not_duplicate_snapshot_child_reports() {
     let mut conversation = test_conversation_with_summary(false);
-    let mut report = crate::chat::sub_agent::control::report_input("CHILD_A findings");
-    report[crate::chat::sub_agent::control::REPORT_MESSAGE_ID_KEY] =
+    let mut report = crate::chat::sub_agent::delivery::report_input("CHILD_A findings");
+    report[crate::chat::sub_agent::delivery::REPORT_MESSAGE_ID_KEY] =
         serde_json::json!("subagent-result-a");
     conversation.context_state.summary.as_mut().unwrap().replay =
         Some(crate::chat::types::CompactionReplay {
@@ -2284,14 +2398,28 @@ fn rewind_past_clear_restores_live_context() {
     let mut conversation = test_conversation_with_summary(false);
     conversation.context_state.summary = None;
     apply_context_clear(&mut conversation).expect("clear");
-    conversation.messages.truncate(2);
-    mark_summary_stale_if_needed(&mut conversation, 0);
+    let cleared_branch = conversation
+        .builtin_history
+        .as_ref()
+        .unwrap()
+        .active_branch_id
+        .clone();
+    crate::chat::session_history::truncate_before(&mut conversation, "msg_user_2").expect("rewind");
     assert!(conversation.context_state.clear_boundaries.is_empty());
     let messages = build_chat_api_messages(None, "system", &conversation, None, None, &[])
         .expect("messages should build");
     let serialized = serde_json::to_string(&messages).expect("messages serialize");
     assert!(serialized.contains("old user content"));
     assert!(serialized.contains("old assistant content"));
+    assert!(!serialized.contains("recent user content"));
+    let mut restored: Conversation =
+        serde_json::from_value(serde_json::to_value(&conversation).unwrap()).unwrap();
+    crate::chat::session_history::switch_branch(&mut restored, &cleared_branch)
+        .expect("restore cleared branch");
+    let restored_messages =
+        build_chat_api_messages(None, "system", &restored, None, None, &[]).unwrap();
+    assert_eq!(restored_messages.len(), 1);
+    assert_eq!(restored.context_state.clear_boundaries.len(), 1);
 }
 
 #[test]
@@ -2309,6 +2437,11 @@ fn stale_summary_is_ignored_by_message_builder() {
 #[test]
 fn auxiliary_vision_result_becomes_text_for_main_chat_model() {
     let conversation = Conversation {
+        builtin_history: None,
+        external_history: None,
+        external_cwd: None,
+        worktree: None,
+        runtime_locked: false,
         id: "conv_test".to_string(),
         revision: 0,
         title: "test".to_string(),
@@ -2421,6 +2554,43 @@ fn regenerate_truncation_edits_user_content_and_truncates_after() {
 }
 
 #[test]
+fn regenerate_preserves_folded_reports_for_the_current_turn() {
+    let mut conversation = test_conversation_with_summary(false);
+    conversation.context_state = Default::default();
+    conversation.messages.push(test_chat_message(
+        "subagent-result-unique",
+        "assistant",
+        "background findings",
+        10,
+    ));
+    let mut retry_answer = conversation.clone();
+    apply_regenerate_truncation(&mut retry_answer, 3, None).unwrap();
+    assert_eq!(
+        retry_answer.messages.last().unwrap().id,
+        "subagent-result-unique"
+    );
+    let replay = build_chat_api_messages(None, "system", &retry_answer, None, None, &[]).unwrap();
+    assert!(replay.iter().any(|message| message["role"] == "developer"
+        && message["content"]
+            .as_str()
+            .is_some_and(|text| text.contains("background findings"))));
+
+    let mut retry_user = conversation.clone();
+    apply_regenerate_truncation(&mut retry_user, 2, Some("revised question".into())).unwrap();
+    assert_eq!(retry_user.messages[2].content, "revised question");
+    assert_eq!(
+        retry_user.messages.last().unwrap().id,
+        "subagent-result-unique"
+    );
+
+    apply_regenerate_truncation(&mut conversation, 0, None).unwrap();
+    assert!(!conversation
+        .messages
+        .iter()
+        .any(|message| message.id == "subagent-result-unique"));
+}
+
+#[test]
 fn truncating_history_rewinds_the_todo_list_to_the_retained_snapshot() {
     use crate::chat::types::{AgentTodoItem, AgentTodoStatus, ToolCallRecord};
     fn snapshot(content: &str) -> AgentTodoState {
@@ -2449,6 +2619,16 @@ fn truncating_history_rewinds_the_todo_list_to_the_retained_snapshot() {
 
     // Regenerating the last answer drops its todo_write; the list follows the history.
     apply_regenerate_truncation(&mut conversation, 3, None).unwrap();
+    super::mutations::restore_todo_state_from_history(&mut conversation);
+    assert_eq!(conversation.agent_todo_state.items[0].content, "early step");
+
+    let history = conversation.builtin_history.as_ref().unwrap();
+    let rewound = history.active_branch_id.clone();
+    let original = history.archived_branches.last().unwrap().id.clone();
+    crate::chat::session_history::switch_branch(&mut conversation, &original).unwrap();
+    super::mutations::restore_todo_state_from_history(&mut conversation);
+    assert_eq!(conversation.agent_todo_state.items[0].content, "later step");
+    crate::chat::session_history::switch_branch(&mut conversation, &rewound).unwrap();
     super::mutations::restore_todo_state_from_history(&mut conversation);
     assert_eq!(conversation.agent_todo_state.items[0].content, "early step");
 
@@ -2533,6 +2713,36 @@ fn prepare_reply_with_model_tags_last_turn_and_rejects_duplicates() {
 }
 
 #[test]
+fn reply_with_model_ignores_folded_reports_as_answers() {
+    let mut conversation = test_conversation_with_summary(false);
+    conversation.context_state.summary = None;
+    conversation.messages.push(test_chat_message(
+        "subagent-result-work",
+        "assistant",
+        "background report",
+        10,
+    ));
+    let prep = prepare_reply_with_model(
+        &conversation,
+        "msg_assistant_2",
+        "other-provider",
+        "other-model",
+        None,
+    )
+    .unwrap();
+    assert_eq!(prep.sibling_ids, vec!["msg_assistant_2"]);
+    assert_eq!(prep.user_index, 2);
+    assert!(prepare_reply_with_model(
+        &conversation,
+        "subagent-result-work",
+        "other-provider",
+        "other-model",
+        None,
+    )
+    .is_err());
+}
+
+#[test]
 fn apply_reply_with_model_result_groups_existing_answer() {
     let mut conversation = test_conversation_with_summary(false);
     conversation.context_state.summary = None;
@@ -2548,7 +2758,7 @@ fn apply_reply_with_model_result_groups_existing_answer() {
     extra.group_id = Some("grp_new".to_string());
     extra.provider_id = Some("other-provider".to_string());
     extra.model = Some("other-model".to_string());
-    apply_reply_with_model_result(&mut conversation, &prep, extra);
+    apply_reply_with_model_result(&mut conversation, &prep, extra).unwrap();
     assert_eq!(
         conversation.messages[3].group_id.as_deref(),
         Some("grp_new")
@@ -2568,8 +2778,475 @@ fn apply_reply_with_model_result_groups_existing_answer() {
 }
 
 #[test]
+fn canonical_alternative_answer_keeps_tools_compaction_and_later_turns() {
+    use crate::chat::agent::history::RuntimeMessage;
+    use kivio_agent_sdk::agent::session::CompactionPlan;
+    let mut conversation =
+        test_conversation_with_messages(vec![test_chat_message("user", "user", "question", 1)]);
+    crate::chat::session_history::ensure_migrated(&mut conversation).unwrap();
+    let prefix = crate::chat::session_history::history(&conversation).unwrap();
+    let anchor = prefix.active_leaf();
+    let arm_history = |label: &str| {
+        let mut history = prefix.clone();
+        history.extend([
+            serde_json::json!({"role":"assistant","tool_calls":[{"id":format!("call-{label}"),"type":"function","function":{"name":"read","arguments":"{}"}}]}),
+            serde_json::json!({"role":"tool","tool_call_id":format!("call-{label}"),"content":format!("tool result {label}")}),
+        ].iter().map(|value| crate::chat::session_history::import_legacy(value).unwrap()));
+        history
+            .compact(CompactionPlan {
+                covered: 2..4,
+                replacement: vec![RuntimeMessage::system(format!("tool summary {label}"))],
+            })
+            .unwrap();
+        history.push(RuntimeMessage::text(
+            ModelRole::Assistant,
+            format!("MODEL_{label}"),
+        ));
+        history
+    };
+    let first = arm_history("A");
+    crate::chat::session_history::commit_completed_run(
+        &mut conversation,
+        "a",
+        &first,
+        anchor,
+        true,
+    )
+    .unwrap();
+    conversation
+        .messages
+        .push(test_chat_message("a", "assistant", "DISPLAY_A", 2));
+    let prep =
+        prepare_reply_with_model(&conversation, "a", "other", "other", Some("group")).unwrap();
+    let second = arm_history("B");
+    crate::chat::session_history::commit_completed_run(
+        &mut conversation,
+        "b",
+        &second,
+        anchor,
+        false,
+    )
+    .unwrap();
+    for (id, role, text) in [
+        ("later-user", "user", "later question"),
+        ("later-answer", "assistant", "later answer"),
+    ] {
+        conversation
+            .messages
+            .push(test_chat_message(id, role, text, 3));
+        crate::chat::session_history::admit_input(
+            &mut conversation,
+            id,
+            vec![RuntimeMessage::text(
+                if role == "user" {
+                    ModelRole::User
+                } else {
+                    ModelRole::Assistant
+                },
+                text,
+            )],
+        )
+        .unwrap();
+    }
+    let mut answer = test_chat_message("b", "assistant", "DISPLAY_B", 4);
+    answer.group_id = Some("group".into());
+    apply_reply_with_model_result(&mut conversation, &prep, answer).unwrap();
+    let restored: Conversation =
+        serde_json::from_slice(&serde_json::to_vec(&conversation).unwrap()).unwrap();
+    let request = serde_json::to_string(
+        &build_chat_api_messages(None, "system", &restored, None, None, &[]).unwrap(),
+    )
+    .unwrap();
+    assert!(request.contains("MODEL_B"), "{request}");
+    assert!(request.contains("tool summary B"), "{request}");
+    assert!(
+        request.contains("later question") && request.contains("later answer"),
+        "{request}"
+    );
+    assert!(
+        !request.contains("MODEL_A") && !request.contains("DISPLAY_B"),
+        "{request}"
+    );
+    let facts = serde_json::to_string(
+        restored
+            .builtin_history
+            .as_ref()
+            .unwrap()
+            .snapshot
+            .entries(),
+    )
+    .unwrap();
+    assert!(facts.contains("tool result A") && facts.contains("tool result B"));
+    assert!(facts.contains("MODEL_A") && facts.contains("MODEL_B"));
+}
+
+#[test]
+fn canonical_reply_commit_rejects_changed_branch_and_allows_metadata_updates() {
+    let mut conversation =
+        test_conversation_with_messages(vec![test_chat_message("user", "user", "question", 1)]);
+    crate::chat::session_history::ensure_migrated(&mut conversation).unwrap();
+    let commit = super::reply_runtime::ReplyHistoryCommit {
+        history: crate::chat::session_history::history(&conversation).unwrap(),
+        source_anchor: conversation
+            .builtin_history
+            .as_ref()
+            .unwrap()
+            .snapshot
+            .active_leaf(),
+        branch_id: conversation
+            .builtin_history
+            .as_ref()
+            .unwrap()
+            .active_branch_id
+            .clone(),
+    };
+    conversation.title = "renamed while generating".into();
+    conversation.revision += 1;
+    super::messages::validate_reply_history_branch(&conversation, &commit.branch_id).unwrap();
+    crate::chat::session_history::archive_branch(&mut conversation).unwrap();
+    let before = serde_json::to_value(&conversation).unwrap();
+    assert!(
+        super::messages::validate_reply_history_branch(&conversation, &commit.branch_id).is_err()
+    );
+    assert_eq!(serde_json::to_value(&conversation).unwrap(), before);
+}
+
+#[test]
+fn canonical_error_column_is_visible_without_becoming_model_history() {
+    let mut conversation =
+        test_conversation_with_messages(vec![test_chat_message("user", "user", "question", 1)]);
+    crate::chat::session_history::ensure_migrated(&mut conversation).unwrap();
+    let mut error = build_error_arm_message(
+        "group",
+        "provider".into(),
+        "model".into(),
+        "UI_ONLY_FAILURE".into(),
+        "send",
+        None,
+    );
+    let error_id = error.id.clone();
+    error.api_messages = vec![serde_json::json!({"role":"assistant","content":"UI_ONLY_FAILURE"})];
+    super::messages::upsert_assistant_message(&mut conversation, error);
+    assert_eq!(
+        conversation
+            .builtin_history
+            .as_ref()
+            .unwrap()
+            .bindings
+            .get(&error_id),
+        Some(&None)
+    );
+    assert!(conversation.messages[1].api_messages.is_empty());
+    assert!(conversation.messages[1].model_messages.is_empty());
+    let request = serde_json::to_string(
+        &build_chat_api_messages(None, "system", &conversation, None, None, &[]).unwrap(),
+    )
+    .unwrap();
+    assert!(!request.contains("UI_ONLY_FAILURE"), "{request}");
+    assert!(conversation.messages[1].content.contains("UI_ONLY_FAILURE"));
+}
+
+fn canonical_error_group_with_followup() -> (Conversation, String) {
+    let mut conversation = test_conversation_with_messages(vec![
+        test_chat_message("user", "user", "question", 1),
+        grouped_assistant("answer", "answer", "group", 2),
+    ]);
+    crate::chat::session_history::ensure_migrated(&mut conversation).unwrap();
+    let error = build_error_arm_message(
+        "group",
+        "provider".into(),
+        "model".into(),
+        "UI_ONLY_FAILURE".into(),
+        "send",
+        None,
+    );
+    let error_id = error.id.clone();
+    super::messages::upsert_assistant_message(&mut conversation, error);
+    let followup = test_chat_message("followup", "user", "followup", 3);
+    crate::chat::session_history::admit_input(
+        &mut conversation,
+        &followup.id,
+        vec![crate::chat::agent::history::RuntimeMessage::text(
+            ModelRole::User,
+            "followup",
+        )],
+    )
+    .unwrap();
+    conversation.messages.push(followup);
+    (conversation, error_id)
+}
+
+fn canonical_context_texts(conversation: &Conversation) -> Vec<String> {
+    crate::chat::session_history::history(conversation)
+        .unwrap()
+        .context()
+        .iter()
+        .filter(|message| message.role().is_some())
+        .map(crate::chat::agent::history::RuntimeMessage::text_content)
+        .collect()
+}
+
+#[test]
+fn canonical_ui_only_error_selection_roundtrip_preserves_followup_and_original_branch() {
+    let (mut conversation, error_id) = canonical_error_group_with_followup();
+    let original = conversation
+        .builtin_history
+        .as_ref()
+        .unwrap()
+        .active_branch_id
+        .clone();
+    crate::chat::session_history::select_group_answer(&mut conversation, "group", &error_id)
+        .unwrap();
+    assert_eq!(
+        canonical_context_texts(&conversation),
+        ["question", "followup"]
+    );
+    crate::chat::session_history::select_group_answer(&mut conversation, "group", "answer")
+        .unwrap();
+    assert_eq!(
+        canonical_context_texts(&conversation),
+        ["question", "answer", "followup"]
+    );
+    let mut restored: Conversation =
+        serde_json::from_slice(&serde_json::to_vec(&conversation).unwrap()).unwrap();
+    crate::chat::session_history::switch_branch(&mut restored, &original).unwrap();
+    assert_eq!(
+        canonical_context_texts(&restored),
+        ["question", "answer", "followup"]
+    );
+}
+
+#[test]
+fn canonical_ui_only_error_deletion_restores_successful_fallback() {
+    let (mut conversation, error_id) = canonical_error_group_with_followup();
+    crate::chat::session_history::select_group_answer(&mut conversation, "group", &error_id)
+        .unwrap();
+    crate::chat::session_history::delete_answer(&mut conversation, &error_id).unwrap();
+    assert_eq!(
+        canonical_context_texts(&conversation),
+        ["question", "answer", "followup"]
+    );
+    assert!(!conversation
+        .messages
+        .iter()
+        .any(|message| message.id == error_id));
+}
+
+#[test]
+fn canonical_ui_only_error_can_be_edited_on_selected_and_inactive_branches() {
+    for selected in [false, true] {
+        let (mut conversation, error_id) = canonical_error_group_with_followup();
+        if selected {
+            crate::chat::session_history::select_group_answer(
+                &mut conversation,
+                "group",
+                &error_id,
+            )
+            .unwrap();
+        }
+        crate::chat::session_history::edit_message(&mut conversation, &error_id, "corrected")
+            .unwrap();
+        assert_eq!(
+            canonical_context_texts(&conversation),
+            if selected {
+                vec!["question", "corrected", "followup"]
+            } else {
+                vec!["question", "answer", "followup"]
+            }
+        );
+        crate::chat::session_history::select_group_answer(&mut conversation, "group", &error_id)
+            .unwrap();
+        assert_eq!(
+            canonical_context_texts(&conversation),
+            ["question", "corrected", "followup"]
+        );
+        assert!(!canonical_context_texts(&conversation)
+            .iter()
+            .any(|text| text.contains("UI_ONLY_FAILURE")));
+    }
+}
+
+#[test]
+fn canonical_ui_only_error_regeneration_and_fork_use_the_user_anchor() {
+    let (mut conversation, error_id) = canonical_error_group_with_followup();
+    crate::chat::session_history::prepare_regenerate(&mut conversation.clone(), &error_id, None)
+        .unwrap();
+    let retained = vec![
+        conversation.messages[0].clone(),
+        conversation.messages[2].clone(),
+    ];
+    let fork = crate::chat::session_history::fork_prefix(&mut conversation, &retained).unwrap();
+    conversation.messages = retained;
+    conversation.builtin_history = Some(fork);
+    assert_eq!(canonical_context_texts(&conversation), ["question"]);
+    let mut edited = conversation.clone();
+    crate::chat::session_history::edit_message(&mut edited, &error_id, "corrected").unwrap();
+    assert_eq!(canonical_context_texts(&edited), ["question", "corrected"]);
+    crate::chat::session_history::prepare_regenerate(&mut conversation, &error_id, None).unwrap();
+    assert_eq!(canonical_context_texts(&conversation), ["question"]);
+    assert_eq!(conversation.messages.len(), 1);
+}
+
+#[test]
+fn canonical_reply_prefix_readmits_folded_reports_without_restoring_the_original_answer() {
+    let mut conversation = test_conversation_with_messages(vec![
+        test_chat_message("user", "user", "question", 1),
+        test_chat_message("answer", "assistant", "ORIGINAL_ANSWER", 2),
+        test_chat_message("subagent-result-report", "assistant", "folded report", 3),
+    ]);
+    crate::chat::session_history::ensure_migrated(&mut conversation).unwrap();
+    let retained = vec![
+        conversation.messages[0].clone(),
+        conversation.messages[2].clone(),
+    ];
+    let fork = crate::chat::session_history::fork_prefix(&mut conversation, &retained).unwrap();
+    conversation.messages = retained;
+    conversation.builtin_history = Some(fork);
+    assert!(!crate::chat::session_history::needs_report_admission(
+        &conversation
+    ));
+    let request = serde_json::to_string(
+        &build_chat_api_messages(None, "system", &conversation, None, None, &[]).unwrap(),
+    )
+    .unwrap();
+    assert!(request.contains("folded report"), "{request}");
+    assert!(!request.contains("ORIGINAL_ANSWER"), "{request}");
+}
+
+#[test]
+fn canonical_extra_answer_with_folded_report_commits_from_its_prepared_anchor() {
+    use crate::chat::{session_history, storage};
+    let temp = tempfile::tempdir().unwrap();
+    let mut conversation = test_conversation_with_messages(vec![
+        test_chat_message("user", "user", "question", 1),
+        test_chat_message("answer", "assistant", "ORIGINAL_ANSWER", 2),
+        test_chat_message("subagent-result-report", "assistant", "folded report", 3),
+    ]);
+    session_history::ensure_migrated(&mut conversation).unwrap();
+    let selected = conversation
+        .builtin_history
+        .as_ref()
+        .unwrap()
+        .snapshot
+        .active_leaf();
+    let bindings = conversation
+        .builtin_history
+        .as_ref()
+        .unwrap()
+        .bindings
+        .clone();
+    let prep =
+        prepare_reply_with_model(&conversation, "answer", "other", "other", Some("group")).unwrap();
+    let retained = vec![
+        conversation.messages[0].clone(),
+        conversation.messages[2].clone(),
+    ];
+    let prefix =
+        super::mutations::prepare_reply_with_model_history(&mut conversation, &retained).unwrap();
+    assert_eq!(
+        conversation
+            .builtin_history
+            .as_ref()
+            .unwrap()
+            .snapshot
+            .active_leaf(),
+        selected
+    );
+    assert_eq!(
+        conversation.builtin_history.as_ref().unwrap().bindings,
+        bindings
+    );
+    let path = temp.path().join(format!("{}.json", conversation.id));
+    storage::write_conversation_file_at_path(&path, conversation.clone()).unwrap();
+    let mut latest = storage::read_conversation_file(&path, &conversation.id).unwrap();
+    let mut run = prefix.snapshot.into_history();
+    let anchor = run.active_leaf();
+    run.push(crate::chat::agent::history::RuntimeMessage::text(
+        ModelRole::Assistant,
+        "new answer",
+    ));
+    session_history::commit_completed_run(&mut latest, "alternative", &run, anchor, false).unwrap();
+    let mut answer = test_chat_message("alternative", "assistant", "new answer", 4);
+    answer.group_id = Some("group".into());
+    apply_reply_with_model_result(&mut latest, &prep, answer).unwrap();
+    let selected_texts = canonical_context_texts(&latest);
+    assert!(!selected_texts
+        .iter()
+        .any(|text| text.contains("ORIGINAL_ANSWER")));
+    assert_eq!(
+        selected_texts
+            .iter()
+            .filter(|text| text.contains("folded report"))
+            .count(),
+        1
+    );
+    assert!(selected_texts.iter().any(|text| text == "new answer"));
+    session_history::select_group_answer(&mut latest, "group", "answer").unwrap();
+    assert!(canonical_context_texts(&latest)
+        .iter()
+        .any(|text| text == "ORIGINAL_ANSWER"));
+    assert_eq!(
+        canonical_context_texts(&latest)
+            .iter()
+            .filter(|text| text.contains("folded report"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn legacy_extra_answer_persists_the_source_branch_before_running_the_model() {
+    use crate::chat::{session_history, storage};
+    let temp = tempfile::tempdir().unwrap();
+    let mut conversation = test_conversation_with_messages(vec![
+        test_chat_message("user", "user", "question", 1),
+        test_chat_message("answer", "assistant", "original answer", 2),
+    ]);
+    let path = temp.path().join(format!("{}.json", conversation.id));
+    storage::write_conversation_file_at_path(&path, conversation.clone()).unwrap();
+    assert!(storage::read_conversation_file(&path, &conversation.id)
+        .unwrap()
+        .builtin_history
+        .is_none());
+    let prep =
+        prepare_reply_with_model(&conversation, "answer", "other", "other", Some("group")).unwrap();
+    let retained = vec![conversation.messages[0].clone()];
+    let prefix =
+        super::mutations::prepare_reply_with_model_history(&mut conversation, &retained).unwrap();
+    storage::write_conversation_file_at_path(&path, conversation.clone()).unwrap();
+    let mut latest = storage::read_conversation_file(&path, &conversation.id).unwrap();
+    super::messages::validate_reply_history_branch(&latest, &prefix.active_branch_id).unwrap();
+    let mut run = prefix.snapshot.into_history();
+    let anchor = run.active_leaf();
+    run.push(crate::chat::agent::history::RuntimeMessage::text(
+        ModelRole::Assistant,
+        "new answer",
+    ));
+    session_history::commit_completed_run(&mut latest, "alternative", &run, anchor, false).unwrap();
+    let mut answer = test_chat_message("alternative", "assistant", "new answer", 3);
+    answer.group_id = Some("group".into());
+    apply_reply_with_model_result(&mut latest, &prep, answer).unwrap();
+    storage::write_conversation_file_at_path(&path, latest).unwrap();
+    let mut reopened = storage::read_conversation_file(&path, &conversation.id).unwrap();
+    assert_eq!(
+        canonical_context_texts(&reopened),
+        ["question", "new answer"]
+    );
+    session_history::select_group_answer(&mut reopened, "group", "answer").unwrap();
+    assert_eq!(
+        canonical_context_texts(&reopened),
+        ["question", "original answer"]
+    );
+}
+
+#[test]
 fn build_chat_api_messages_replays_hidden_tool_transcript() {
     let conversation = Conversation {
+        builtin_history: None,
+        external_history: None,
+        external_cwd: None,
+        worktree: None,
+        runtime_locked: false,
         id: "conv_test".to_string(),
         revision: 0,
         title: "test".to_string(),
@@ -2577,6 +3254,7 @@ fn build_chat_api_messages_replays_hidden_tool_transcript() {
         model: "model".to_string(),
         messages: vec![
             ChatMessage {
+                irc_message: None,
                 id: "msg_user_1".to_string(),
                 role: "user".to_string(),
                 content: "use a skill".to_string(),
@@ -2602,6 +3280,7 @@ fn build_chat_api_messages_replays_hidden_tool_transcript() {
                 degraded: None,
             },
             ChatMessage {
+                irc_message: None,
                 id: "msg_assistant_1".to_string(),
                 role: "assistant".to_string(),
                 content: "visible answer".to_string(),
@@ -2739,6 +3418,11 @@ fn sanitize_image_payloads_replaces_raw_base64_lines() {
 #[test]
 fn build_chat_api_messages_sanitizes_image_payloads_in_replayed_history() {
     let conversation = Conversation {
+        builtin_history: None,
+            external_history: None,
+            external_cwd: None,
+        worktree: None,
+            runtime_locked: false,
             id: "conv_test".to_string(),
             revision: 0,
             title: "test".to_string(),
@@ -2747,6 +3431,7 @@ fn build_chat_api_messages_sanitizes_image_payloads_in_replayed_history() {
             messages: vec![
                 test_chat_message("msg_user_1", "user", "make an image", 1),
                 ChatMessage {
+            irc_message: None,
                     id: "msg_assistant_1".to_string(),
                     role: "assistant".to_string(),
                     content: "![img](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA)".to_string(),
@@ -2874,6 +3559,11 @@ fn image_token_estimates_follow_provider_dimension_rules() {
 
 fn test_conversation_with_messages(messages: Vec<ChatMessage>) -> Conversation {
     Conversation {
+        builtin_history: None,
+        external_history: None,
+        external_cwd: None,
+        worktree: None,
+        runtime_locked: false,
         id: "conv_multi".to_string(),
         revision: 0,
         title: "test".to_string(),
@@ -3611,8 +4301,7 @@ fn file_ledger_flows_into_replayed_summary_message() {
 
     // Recompute the ledger over the covered history and store it (mirrors both
     // compaction persist sites).
-    let ledger =
-        crate::chat::agent::file_ledger::build_for_boundary(&conversation, "msg_assistant_1");
+    let ledger = crate::chat::file_ledger::build_for_boundary(&conversation, "msg_assistant_1");
     assert!(!ledger.is_empty(), "ledger should capture the two ops");
     conversation
         .context_state
@@ -3719,7 +4408,7 @@ fn compaction_fix_new_selected_answer_invalidates_saved_tail() {
     .unwrap();
     let mut answer = test_chat_message("answer_b", "assistant", "SELECTED_ANSWER_B", 6);
     answer.group_id = Some("g".into());
-    apply_reply_with_model_result(&mut conversation, &prep, answer);
+    apply_reply_with_model_result(&mut conversation, &prep, answer).unwrap();
     let restored: Conversation =
         serde_json::from_slice(&serde_json::to_vec(&conversation).unwrap()).unwrap();
     let wire = serde_json::to_string(
@@ -3839,7 +4528,7 @@ fn display_meter_ignores_an_older_anchor_when_the_latest_request_did_not_report(
             reported_tokens: None,
             segments: Vec::new(),
         });
-    let display = crate::chat::agent::context_measure::resolve_display(&conversation, None);
+    let display = crate::chat::context_measure::resolve_display(&conversation, None);
     assert_eq!(display.reported_tokens, None);
     let provider = test_provider("openai", "OpenAI", vec!["gpt-4o"]);
     assert_eq!(
@@ -3862,7 +4551,7 @@ fn live_measurement_outranks_an_older_disk_report_and_a_lower_seq_does_not() {
             reported_tokens: Some(7_100),
             segments: Vec::new(),
         });
-    let live = crate::chat::agent::context_measure::LiveContextMeasurement {
+    let live = crate::chat::context_measure::LiveContextMeasurement {
         seq: 9,
         lifecycle_id: 1,
         request_id: "run".into(),
@@ -3872,20 +4561,20 @@ fn live_measurement_outranks_an_older_disk_report_and_a_lower_seq_does_not() {
         report_received: true,
         ..Default::default()
     };
-    let display = crate::chat::agent::context_measure::resolve_display(&conversation, Some(&live));
+    let display = crate::chat::context_measure::resolve_display(&conversation, Some(&live));
     assert_eq!(display.reported_tokens, Some(53_000));
-    let stale = crate::chat::agent::context_measure::LiveContextMeasurement {
+    let stale = crate::chat::context_measure::LiveContextMeasurement {
         seq: 1,
         reported_tokens: Some(1_000),
         ..live
     };
-    let display = crate::chat::agent::context_measure::resolve_display(&conversation, Some(&stale));
+    let display = crate::chat::context_measure::resolve_display(&conversation, Some(&stale));
     assert_eq!(display.reported_tokens, Some(7_100));
-    let blank = crate::chat::agent::context_measure::LiveContextMeasurement {
+    let blank = crate::chat::context_measure::LiveContextMeasurement {
         seq: 99,
         ..Default::default()
     };
-    let display = crate::chat::agent::context_measure::resolve_display(&conversation, Some(&blank));
+    let display = crate::chat::context_measure::resolve_display(&conversation, Some(&blank));
     assert_eq!(display.reported_tokens, Some(7_100));
 }
 
@@ -3898,7 +4587,7 @@ fn returning_to_a_previous_model_does_not_restore_its_display_report() {
     conversation.context_state.reported_context_tokens = None;
     conversation.context_state.token_count_source = None;
     conversation.context_state.request_measurement = None;
-    let display = crate::chat::agent::context_measure::resolve_display(&conversation, None);
+    let display = crate::chat::context_measure::resolve_display(&conversation, None);
     assert_eq!(display.reported_tokens, None);
     let provider = test_provider("openai", "OpenAI", vec!["gpt-4o"]);
     assert_eq!(
@@ -3935,7 +4624,7 @@ fn persisted_cache_pairs_keep_the_same_total_when_a_later_request_omits_telemetr
 
 #[test]
 fn request_measurement_refresh_preserves_last_report_until_replacement() {
-    use crate::chat::agent::context_measure::resolve_display;
+    use crate::chat::context_measure::resolve_display;
     use crate::chat::runtime_state::ChatRuntimeState;
 
     let runtime = ChatRuntimeState::default();
@@ -4040,7 +4729,7 @@ fn request_measurement_refresh_preserves_last_report_until_replacement() {
 
 #[test]
 fn model_switch_back_and_restart_keep_invalidated_measurements_unknown() {
-    use crate::chat::agent::context_measure::resolve_display;
+    use crate::chat::context_measure::resolve_display;
     use crate::chat::runtime_state::ChatRuntimeState;
 
     let runtime = ChatRuntimeState::default();
@@ -4106,7 +4795,7 @@ fn review_regression_request_images_have_independent_cost_without_character_infl
 
 #[test]
 fn review_regression_branch_selection_invalidates_memory_disk_and_late_reports() {
-    use crate::chat::agent::context_measure::resolve_display;
+    use crate::chat::context_measure::resolve_display;
     let state = crate::state::test_app_state();
     let mut first = assistant_with_anchor("first", 1, 100);
     first.group_id = Some("group".into());
@@ -4417,4 +5106,99 @@ fn resolve_thinking_validates_stored_levels_and_picks_a_default() {
         .contains("不支持思考强度"));
     // Non-reasoning models ignore any stored choice, including Off.
     assert_eq!(resolve(Some("off"), "plain").unwrap(), (true, None));
+}
+#[test]
+fn maintenance_review_deleting_pending_history_boundary_keeps_handoff_sendable() {
+    let mut conversation = test_conversation_with_messages(vec![
+        test_chat_message("user_a", "user", "question A", 1),
+        test_chat_message("answer_a", "assistant", "answer A", 2),
+    ]);
+    conversation.agent_runtime.kind = crate::chat::types::AgentRuntimeKind::External;
+    conversation.agent_runtime.external_agent_id = Some("claude".into());
+    conversation.external_history = Some(crate::chat::types::ExternalHistoryTransition::new(
+        &conversation,
+        crate::chat::types::ExternalHistoryMethod::Replay,
+    ));
+    remove_assistant_answer(&mut conversation, "answer_a").unwrap();
+    conversation
+        .messages
+        .push(test_chat_message("user_b", "user", "question B", 3));
+    let prompt = crate::external_agents::prompt::compose_history_handoff(
+        &conversation,
+        crate::external_agents::prompt::compose_external_prompt_passthrough("question B"),
+        "question B",
+    )
+    .expect("deleting a displayed answer must not block a branch's first send");
+    assert!(prompt.full_prompt.contains("question A"));
+    assert!(!prompt.full_prompt.contains("answer A"));
+    assert_eq!(prompt.full_prompt.matches("question B").count(), 1);
+}
+
+#[test]
+fn maintenance_review_history_deletion_rejects_old_delivery_receipts() {
+    use crate::chat::types::{
+        ExternalHistoryDelivery, ExternalHistoryMethod, ExternalHistoryTransition,
+    };
+    for removed in ["answer_a", "answer_b"] {
+        let mut conversation = test_conversation_with_messages(vec![
+            test_chat_message("user_a", "user", "question A", 1),
+            test_chat_message("answer_a", "assistant", "answer A", 2),
+            test_chat_message("user_b", "user", "question B", 3),
+            test_chat_message("answer_b", "assistant", "answer B", 4),
+        ]);
+        conversation.agent_runtime.kind = crate::chat::types::AgentRuntimeKind::External;
+        conversation.agent_runtime.external_agent_id = Some("claude".into());
+        let mut history =
+            ExternalHistoryTransition::new(&conversation, ExternalHistoryMethod::NativeRewind);
+        let attempt = crate::external_agents::session::HistoryAttempt {
+            transition_id: history.id.clone(),
+            native_id: "old-native".into(),
+            attempt_id: "old-attempt".into(),
+            generation: 1,
+        };
+        history.delivery = ExternalHistoryDelivery::MayHaveSent {
+            native_id: attempt.native_id.clone(),
+            attempt_id: attempt.attempt_id.clone(),
+            generation: 1,
+        };
+        let delivery = history.delivery.clone();
+        conversation.external_history = Some(history);
+        remove_assistant_answer(&mut conversation, removed).unwrap();
+        crate::external_agents::session::settle_history_delivery(&mut conversation, &attempt);
+        let history = conversation
+            .external_history
+            .as_ref()
+            .expect("old receipt cannot settle edited history");
+        assert_ne!(history.id, attempt.transition_id);
+        assert_eq!(history.method, ExternalHistoryMethod::Replay);
+        assert_eq!(history.delivery, delivery);
+        assert!(history
+            .prefix(&conversation)
+            .unwrap()
+            .iter()
+            .all(|message| message.id != removed));
+    }
+}
+
+#[test]
+fn explicit_answer_survives_storage_normalization() {
+    let segment = ChatMessageSegment {
+        id: "answer".into(),
+        kind: ChatMessageSegmentKind::Text,
+        phase: ChatMessageSegmentPhase::Answer,
+        order: 1,
+        step_number: None,
+        round: None,
+        text: Some("Complete answer".into()),
+        tool_call_id: None,
+    };
+    let segments = normalize_assistant_segments("Complete answer", None, &[], vec![segment]);
+    assert_eq!(segments.len(), 1);
+    assert_eq!(
+        content_from_segments(&segments).as_deref(),
+        Some("Complete answer")
+    );
+    let saved = serde_json::to_string(&segments).unwrap();
+    let restored: Vec<ChatMessageSegment> = serde_json::from_str(&saved).unwrap();
+    assert_eq!(restored[0].phase, ChatMessageSegmentPhase::Answer);
 }

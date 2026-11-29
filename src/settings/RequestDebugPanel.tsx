@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { RefreshCw, Trash2, Download, Copy, Check, ChevronRight, Search, Terminal, FileJson } from 'lucide-react'
+import { RefreshCw, Trash2, Download, Copy, Check, ChevronRight, Search, Terminal } from 'lucide-react'
+import { FileIcon } from '../components/FileIcon'
 import { api, type RequestDebugRecord } from '../api/tauri'
 import { Button } from '../components/Button'
 import { SettingRow, SettingsGroup, Toggle } from './components'
@@ -84,10 +85,10 @@ function modelBadgeClass(model: string): string {
   const l = model.toLowerCase()
   if (l.includes('claude') || l.includes('opus') || l.includes('sonnet') || l.includes('haiku'))
     return 'bg-violet-500/10 text-violet-600 dark:text-violet-300'
-  if (l.includes('gpt') || /\bo[13]\b/.test(l)) return 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-300'
+  if (l.includes('gpt') || /\bo[13]\b/.test(l)) return 'bg-emerald-500/10 text-success'
   if (l.includes('gemini')) return 'bg-sky-500/10 text-sky-600 dark:text-sky-300'
   if (l.includes('grok')) return 'bg-orange-500/10 text-orange-600 dark:text-orange-300'
-  return 'bg-neutral-500/10 text-neutral-500 dark:text-neutral-400'
+  return 'bg-neutral-500/10 text-neutral-500'
 }
 
 /** 来源类别徽标：短标签 + 配色（与左侧竖条同色系），未知来源退回原串。 */
@@ -99,7 +100,7 @@ const SOURCE_BADGE: Record<string, { zh: string; en: string; cls: string }> = {
   chat_aux_video: { zh: '视频分析', en: 'Video analysis', cls: 'bg-pink-500/10 text-pink-600 dark:text-pink-300' },
   chat_image_generation: { zh: '绘图', en: 'Image', cls: 'bg-rose-500/10 text-rose-600 dark:text-rose-300' },
   chat_prompt_optimize: { zh: '优化', en: 'Rewrite', cls: 'bg-lime-500/10 text-lime-600 dark:text-lime-300' },
-  translator: { zh: '翻译', en: 'Translate', cls: 'bg-amber-500/10 text-amber-600 dark:text-amber-300' },
+  translator: { zh: '翻译', en: 'Translate', cls: 'bg-amber-500/10 text-warning' },
   screenshot_translation: { zh: '截图', en: 'Shot', cls: 'bg-violet-500/10 text-violet-600 dark:text-violet-300' },
   lens: { zh: 'Lens', en: 'Lens', cls: 'bg-cyan-500/10 text-cyan-600 dark:text-cyan-300' },
 }
@@ -107,7 +108,7 @@ const SOURCE_BADGE: Record<string, { zh: string; en: string; cls: string }> = {
 function sourceBadge(source: string, lang: string): { label: string; cls: string } {
   const m = SOURCE_BADGE[source]
   if (m) return { label: lang === 'zh' ? m.zh : m.en, cls: m.cls }
-  return { label: source, cls: 'bg-neutral-500/10 text-neutral-500 dark:text-neutral-400' }
+  return { label: source, cls: 'bg-neutral-500/10 text-neutral-500' }
 }
 
 
@@ -361,7 +362,7 @@ function ToolBlock({ td, lang }: { td: unknown; lang: string }) {
           )}
           {paramKeys.length > 0 && (
             <>
-              <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wide text-neutral-500 dark:text-neutral-400">
+              <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wide text-neutral-500">
                 {lang === 'zh' ? '参数' : 'Parameters'}
               </div>
               <div className="flex flex-col gap-1.5">
@@ -374,18 +375,18 @@ function ToolBlock({ td, lang }: { td: unknown; lang: string }) {
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span className="font-mono text-[12px] font-semibold text-sky-600 dark:text-sky-400">{key}</span>
                         {type && (
-                          <span className="rounded bg-neutral-100 px-1 py-0.5 font-mono text-[10px] text-neutral-500 dark:text-neutral-400">
+                          <span className="rounded bg-neutral-100 px-1 py-0.5 font-mono text-[10px] text-neutral-500">
                             {type}
                           </span>
                         )}
                         {required.has(key) && (
-                          <span className="rounded bg-amber-500/10 px-1 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400">
+                          <span className="rounded bg-amber-500/10 px-1 py-0.5 text-[10px] font-medium text-warning">
                             {lang === 'zh' ? '必填' : 'required'}
                           </span>
                         )}
                       </div>
                       {pdesc && (
-                        <div className="mt-0.5 text-[11px] leading-snug text-neutral-500 dark:text-neutral-400">{pdesc}</div>
+                        <div className="mt-0.5 text-[11px] leading-snug text-neutral-500">{pdesc}</div>
                       )}
                     </div>
                   )
@@ -510,7 +511,7 @@ function MessageBlock({ block }: { block: MsgBlock }) {
     if (!txt.trim()) return null
     return (
       <div>
-        <span className="text-[10px] font-semibold uppercase tracking-wide text-amber-600 dark:text-amber-400">thinking</span>
+        <span className="text-[10px] font-semibold uppercase tracking-wide text-warning">thinking</span>
         <InlinePre text={txt} />
       </div>
     )
@@ -607,7 +608,7 @@ function UsageBar({ record, lang }: { record: RequestDebugRecord; lang: string }
       {items.map((item) => (
         <span key={item.key} className="inline-flex items-center gap-1.5">
           <span className={`size-1.5 rounded-full ${item.dot}`} />
-          <span className="text-neutral-500 dark:text-neutral-400">{lang === 'zh' ? item.zh : item.en}</span>
+          <span className="text-neutral-500">{lang === 'zh' ? item.zh : item.en}</span>
           <span className="tabular-nums font-medium text-neutral-700">
             {(item.value as number).toLocaleString()}
           </span>
@@ -725,7 +726,7 @@ export function RequestDebugPanel({ lang, enabled, onToggleEnabled }: RequestDeb
           <Trash2 size={11} />
           {zh ? '清空' : 'Clear'}
         </Button>
-        <span className="ml-auto text-[11px] text-neutral-500 dark:text-neutral-400">
+        <span className="ml-auto text-[11px] text-neutral-500">
           {zh ? `${records.length} 条记录` : `${records.length} records`}
         </span>
       </div>
@@ -815,10 +816,10 @@ export function RequestDebugPanel({ lang, enabled, onToggleEnabled }: RequestDeb
                         </span>
                       </div>
                       <div className="flex items-center gap-2.5 font-mono text-[11px] tabular-nums">
-                        <span className="font-medium text-emerald-600 dark:text-emerald-400">
+                        <span className="font-medium text-success">
                           {(tokens ?? 0).toLocaleString()} tok
                         </span>
-                        <span className="font-medium text-amber-600 dark:text-amber-500">
+                        <span className="font-medium text-warning">
                           {formatDuration(record.durationMs)}
                         </span>
                         <span className="ml-auto text-neutral-400">{formatTime(record.createdAt, lang)}</span>
@@ -906,7 +907,7 @@ function DetailView({ selected, lang }: { selected: RequestDebugRecord; lang: st
         <>
           {/* endpoint + 操作按钮 */}
           <div className="flex flex-wrap items-center gap-2">
-            <span className="mr-auto truncate font-mono text-[11px] text-neutral-500 dark:text-neutral-400" title={selected.request.url}>
+            <span className="mr-auto truncate font-mono text-[11px] text-neutral-500" title={selected.request.url}>
               {endpointLabel(selected.request.url)}
             </span>
             <CopyButton text={requestBodyText} lang={lang} label={zh ? '请求 JSON' : 'Request JSON'} />
@@ -914,7 +915,7 @@ function DetailView({ selected, lang }: { selected: RequestDebugRecord; lang: st
             <CopyButtonIcon
               text={prettyJson(selected)}
               lang={lang}
-              icon={<FileJson size={11} />}
+              icon={<FileIcon name="request.json" size={11} />}
               label={zh ? '整条' : 'Record'}
             />
           </div>
@@ -1095,7 +1096,7 @@ function TraceView({
         <CopyButtonIcon
           text={formatPayload({ input: inputPayload, output: outputPayload, metadata }, mode)}
           lang={lang}
-          icon={<FileJson size={11} />}
+          icon={<FileIcon name={mode === 'yaml' ? 'request.yaml' : 'request.json'} size={11} />}
           label={zh ? '整条' : 'All'}
         />
       </div>

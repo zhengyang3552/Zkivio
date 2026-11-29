@@ -81,7 +81,7 @@
 }
 
 .settings-embedded-header {
-  padding: 20px 28px 8px;
+  padding: 24px 28px 12px;
 }
 
 .settings-embedded-header .kv-page-title {
@@ -93,14 +93,14 @@
 .settings-embedded-header .kv-page-sub {
   font-size: 13px;
   margin-top: 4px;
-  line-height: 1.45;
+  line-height: 1.5;
 }
 
 .settings-embedded-scroll {
   /* 与 header / content 同色：原先 --bg-savebar（soft）会比顶栏 --bg（surface）深一档，
      亮色下读成「顶栏一块、底下一块」。暗色同样走 --bg，避免标题条单独一块。 */
   background: var(--bg);
-  padding: 8px 28px 20px;
+  padding: 8px 28px 40px;
 }
 
 .kv-scroll > .websearch-panel-root,
@@ -129,42 +129,6 @@
   align-items: stretch;
 }
 
-/* 卡片式分组（Jan 白卡片 + 圆角） */
-.settings-embedded .kv-group {
-  margin-bottom: 12px;
-  padding: 4px 16px 8px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-card);
-  background: var(--bg);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
-}
-
-.settings-embedded .kv-group + .kv-group {
-  border-top: 1px solid var(--border);
-  margin-top: 0;
-}
-
-.dark .chat-window-shell .settings-embedded .kv-group {
-  box-shadow: none;
-}
-
-.settings-embedded .kv-group-title {
-  padding-top: 10px;
-  margin-bottom: 2px;
-  font-size: 12px;
-  font-weight: 600;
-  text-transform: none;
-  letter-spacing: 0;
-  color: var(--text-muted);
-}
-
-.settings-embedded .kv-row + .kv-row,
-.settings-embedded .kv-row + .kv-row-stack,
-.settings-embedded .kv-row-stack + .kv-row,
-.settings-embedded .kv-row-stack + .kv-row-stack {
-  border-top-color: var(--divider);
-}
-
 .settings-embedded .kv-panel {
   border-radius: 10px;
   border-color: var(--border);
@@ -190,8 +154,7 @@
 }
 
 
-.settings-embedded .kv-provider-item,
-.settings-embedded .kv-provider-add {
+.settings-embedded .kv-provider-item {
   padding: 7px 10px;
   border-radius: 8px;
   font-size: 13px;
@@ -210,95 +173,6 @@
   gap: 1px;
   margin-bottom: 4px;
   position: relative;
-}
-
-.settings-embedded .kv-provider-list-actions {
-  margin-bottom: 6px;
-  padding-bottom: 10px;
-}
-
-/* ponytail: 模型页右侧详情去卡片化——只在 .kv-provider-detail 内覆盖通用 .kv-group 卡片样式,
-   不影响其它设置标签页。布局不变,仅去掉边框/圆角/底色/阴影,侧边内边距归零让内容对齐面板。 */
-.settings-embedded .kv-provider-detail .kv-group {
-  margin-bottom: 0;
-  padding: 6px 0 10px;
-  border: none;
-  border-radius: 0;
-  background: none;
-  box-shadow: none;
-}
-
-/* 暗色 + chat 内嵌的 .kv-group 底色规则特异性更高,这里同等限定覆盖掉 */
-.dark .chat-window-shell .settings-embedded .kv-provider-detail .kv-group {
-  background: none;
-}
-
-/* 分组之间用一条细线分隔,替代原来的卡片边界 */
-.settings-embedded .kv-provider-detail .kv-group + .kv-group {
-  border-top: 1px solid var(--divider);
-  margin-top: 0;
-}
-
-.settings-embedded .kv-provider-section {
-  width: 100%;
-}
-
-.settings-embedded .kv-provider-header {
-  padding: 10px 0 4px;
-}
-
-.settings-embedded .kv-provider-header-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  margin-bottom: 8px;
-}
-
-.settings-embedded .kv-provider-header-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
-}
-
-.settings-embedded .kv-provider-empty-hint {
-  margin: 0;
-  padding: 10px 0 4px;
-  font-size: 12px;
-  line-height: 1.45;
-  color: var(--text-muted);
-}
-
-.kv-provider-section {
-  width: 100%;
-}
-
-.kv-provider-header {
-  padding: 8px 0 4px;
-}
-
-.kv-provider-header-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  margin-bottom: 8px;
-}
-
-.kv-provider-header-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
-}
-
-.kv-provider-empty-hint {
-  margin: 0;
-  padding: 8px 0 4px;
-  font-size: 12px;
-  line-height: 1.45;
-  color: var(--text-muted);
 }
 
 .kv-provider-preset-tile {
@@ -337,7 +211,7 @@
 }
 .kv-provider-preset-tile-name {
   min-width: 0;
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
   line-height: 1.25;
   overflow: hidden;
@@ -455,5 +329,54 @@
   .kv-row-control {
     width: 100%;
     justify-content: flex-start;
+  }
+}
+
+/* 设置导航分组：小标题 + 组间留白。窄栏（图标轨）里标题收成一条分隔线。 */
+.settings-nav-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.settings-nav-group + .settings-nav-group {
+  margin-top: 10px;
+}
+
+.settings-nav-group-title {
+  padding: 4px 12px 2px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-faint);
+  user-select: none;
+}
+
+.kv-nav .settings-nav-group {
+  gap: 1px;
+}
+
+.kv-nav .settings-nav-group-title {
+  padding: 4px 8px 2px;
+}
+
+@container settings-shell (max-width: 820px) {
+  .settings-embedded-nav .settings-nav-group-title {
+    height: 1px;
+    margin: 2px 8px 4px;
+    padding: 0;
+    overflow: hidden;
+    background: var(--border);
+    color: transparent;
+  }
+}
+
+@container settings-shell (max-width: 480px) {
+  .kv-nav .settings-nav-group-title {
+    height: 1px;
+    margin: 2px 6px 4px;
+    padding: 0;
+    overflow: hidden;
+    background: var(--border);
+    color: transparent;
   }
 }

@@ -4,6 +4,8 @@ import { ChatImageViewer } from './ChatImageViewer'
 import { ConversationLoadingState } from './ConversationLoadingState'
 import { ChatTitlebarActions } from './ChatTitlebarActions'
 import { useConversationTransition } from './conversationTransitionStore'
+import { useStreamCoarse } from './streamingStore'
+import { useBackgroundTaskWait } from './useBackgroundTaskWait'
 import { InputBar, type InputBarProps } from './InputBar'
 import { KivioBlob, type KivioBlobHandle } from './KivioBlob'
 import { useEmptyHeroJab, useEmptyHeroLine } from './emptyHero'
@@ -24,7 +26,7 @@ const MessageList = lazy(() => import('./MessageList').then((module) => ({
 
 function MessageListLoading() {
   return (
-    <div className="chat-themed-surface flex flex-1 items-center justify-center">
+    <div className="chat-content-inset chat-themed-surface flex flex-1 items-center justify-center">
       <div className="h-5 w-5 animate-spin rounded-full border-2 border-neutral-300 border-t-neutral-800 dark:border-t-neutral-200" />
     </div>
   )
@@ -96,7 +98,6 @@ export interface ChatConversationPaneProps {
   importedHistoryStale: boolean
   pendingSlot: ReactNode
   goalSlot?: ReactNode
-  subAgentSlot?: ReactNode
   queuedMessages: QueuedMessage[]
   onRemoveQueuedMessage: (id: string) => void
   onRestoreQueuedMessage: (messageId: string) => void
@@ -135,7 +136,6 @@ export const ChatConversationPane = memo(function ChatConversationPane({
   importedHistoryStale,
   pendingSlot,
   goalSlot,
-  subAgentSlot,
   queuedMessages,
   onRemoveQueuedMessage,
   onRestoreQueuedMessage,
@@ -147,6 +147,8 @@ export const ChatConversationPane = memo(function ChatConversationPane({
   const transition = useConversationTransition()
   // 目标会话的数据到达前才遮挡；到达后同一个 MessageList 直接换内容，不再铺底色等排版稳定。
   const awaitingConversation = transition.loading && transition.targetConversationId !== currentConversationId
+  const { streaming, streamFrozen } = useStreamCoarse()
+  const stopBackgroundWait = useBackgroundTaskWait(streaming || streamFrozen || awaitingConversation ? null : currentConversationId, lang)
   return (
     <div className="chat-motion-pane-in chat-main-pane relative flex min-w-0 flex-1 flex-col">
       {usesNativeTitlebar && (
@@ -154,7 +156,8 @@ export const ChatConversationPane = memo(function ChatConversationPane({
           className={`chat-titlebar-row ${titlebarRowClass} min-w-0 gap-2 ${
             sidebarCollapsed
               ? `${titlebarMacInsetClass} chat-titlebar-row--collapsed-mac pr-3`
-              : 'px-6'
+              /* 右缩进与收起态和 Dock 工具栏一致（pr-3），Dock 开合按钮在各状态下位置不跳。 */
+              : 'pl-6 pr-3'
           }`}
           data-tauri-drag-region
         >
@@ -181,7 +184,7 @@ export const ChatConversationPane = memo(function ChatConversationPane({
 
       <div className="relative flex min-h-0 flex-1 flex-col">
         {showEmptyHero ? (
-          <div data-momo-region className="chat-empty-hero flex flex-1 flex-col items-center justify-center px-6 pb-10">
+          <div data-momo-region className="chat-content-inset chat-empty-hero flex flex-1 flex-col items-center justify-center px-6 pb-10">
             <div className="chat-empty-hero-stack relative z-10 w-full max-w-4xl">
               <EmptyHeroHeading
                 lang={lang}
@@ -192,14 +195,14 @@ export const ChatConversationPane = memo(function ChatConversationPane({
                 active={showEmptyHero}
               />
               <div className="chat-motion-fade-up" style={{ ['--chat-motion-delay' as string]: '120ms' }}>
-                <InputBar {...inputBarProps} goalSlot={goalSlot} subAgentSlot={subAgentSlot} layout="inline" />
+                <InputBar {...inputBarProps} goalSlot={goalSlot} layout="inline" />
               </div>
             </div>
           </div>
         ) : (
           <>
             {hookWarning && hookWarning.conversationId === currentConversationId && (
-              <div className="flex items-start gap-2 px-4 pt-2">
+              <div className="chat-content-inset flex items-start gap-2 px-4 pt-2">
                 <div className="flex min-w-0 flex-1 items-start gap-2 rounded-md bg-amber-50 px-2.5 py-1.5 text-[11px] leading-4 text-amber-700 dark:bg-amber-400/10 dark:text-amber-200">
                   <span className="min-w-0 flex-1">
                     {i18n[lang].chatHookFailed
@@ -220,11 +223,11 @@ export const ChatConversationPane = memo(function ChatConversationPane({
             )}
 
             {forkOrigin && (
-              <div className="flex justify-center px-4 pt-2">
+              <div className="chat-content-inset flex justify-center px-4 pt-2">
                 <button
                   type="button"
                   onClick={() => onSelectConversation(forkOrigin.sourceId)}
-                  className="inline-flex max-w-full items-center gap-1 rounded-full bg-neutral-100 px-2.5 py-1 text-[11px] text-neutral-500 transition-colors hover:bg-neutral-200 hover:text-neutral-700 dark:text-neutral-400"
+                  className="inline-flex max-w-full items-center gap-1 rounded-full bg-neutral-100 px-2.5 py-1 text-[11px] text-neutral-500 transition-colors hover:bg-neutral-200 hover:text-neutral-700"
                   title={`分叉自「${forkOrigin.title}」，点击回到源对话`}
                 >
                   <GitBranch size={12} strokeWidth={2} className="shrink-0" />
@@ -234,7 +237,7 @@ export const ChatConversationPane = memo(function ChatConversationPane({
             )}
 
             {importedHistoryStale && (
-              <div className="flex justify-center px-4 pt-2">
+              <div className="chat-content-inset flex justify-center px-4 pt-2">
                 <span
                   className="inline-flex max-w-full items-center gap-1 rounded-full bg-amber-100 px-2.5 py-1 text-[11px] text-amber-700 dark:bg-amber-500/15 dark:text-amber-400"
                   title="这条会话在 CLI 那边继续聊过。Kivio 里的历史是导入时的快照，不会自动同步；续聊时 CLI 用的仍是它自己那份完整上下文。"
@@ -247,14 +250,14 @@ export const ChatConversationPane = memo(function ChatConversationPane({
             <Suspense fallback={<MessageListLoading />}>
               <Profiler id="MessageList" onRender={onRender}>
                 {/* 不按会话 key 重建：切换时复用同一列表，避免整块卸载重挂造成的闪烁。 */}
-                <MessageList {...messageListProps} pendingInjections={queuedMessages} />
+                <MessageList {...messageListProps} pendingInjections={queuedMessages} waitingForBackgroundTasks={Boolean(stopBackgroundWait)} />
               </Profiler>
             </Suspense>
 
             {pendingSlot}
 
             {queuedMessages.length > 0 && (
-              <div className="shrink-0 px-6">
+              <div className="chat-content-inset shrink-0 px-6">
                 <div className="mx-auto w-full max-w-4xl">
                   <QueuedMessages
                     messages={queuedMessages}
@@ -267,7 +270,7 @@ export const ChatConversationPane = memo(function ChatConversationPane({
             )}
 
             <VoiceComposerOrb lang={lang} conversationId={currentConversationId} />
-            <InputBar {...inputBarProps} goalSlot={goalSlot} subAgentSlot={subAgentSlot} />
+            <InputBar {...inputBarProps} goalSlot={goalSlot} onStopBackgroundWait={stopBackgroundWait} />
           </>
         )}
         {awaitingConversation && <ConversationLoadingState />}

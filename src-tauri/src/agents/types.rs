@@ -1,101 +1,149 @@
 //! `AgentDefinition` data model and the built-in agent types.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-/// A sub-agent persona. `system_prompt` replaces the built-in Agent body (the
-/// trust policy and runtime context still apply); `model` accepts @smol/@slow/@task or a concrete parent-provider model.
-/// Empty model follows TASK, then the parent. `tools` empty means
-/// "all tools available to the parent except the `agent` tool" (the allow-list
-/// is enforced at spawn time, see `chat::agent::filter::filter_tools_for_agent`).
-///
-/// `disallowed_tools` is the denylist counterpart (industry convention:
-/// `disallowedTools`), applied BEFORE `tools` so "inherit everything except X"
-/// is expressible. `skills` is a preload list: the listed skills' full bodies
-/// are injected into the sub-agent's launch context — it does NOT narrow which
-/// skills the sub-agent may activate later.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AgentModelPolicy {
+    Enabled(bool),
+    Model(String),
+}
+
+/// A subagent persona. An omitted builtin tool list selects defaults; an
+/// explicitly empty list selects no builtin tools. `skills` are autoloaded.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentDefinition {
     pub id: String,
     pub name: String,
     pub description: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
     pub system_prompt: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    pub tools: Vec<String>,
     #[serde(default)]
-    pub disallowed_tools: Vec<String>,
+    pub models: Vec<String>,
     #[serde(default)]
+    pub structured: bool,
+    pub output: Option<serde_json::Value>,
+    #[serde(default)]
+    pub prewalk: Option<AgentModelPolicy>,
+    #[serde(default)]
+    pub advisor: Option<AgentModelPolicy>,
+    #[serde(default)]
+    pub read_summarize: Option<bool>,
+    #[serde(default)]
+    pub metadata: std::collections::BTreeMap<String, serde_json::Value>,
+    pub thinking_level: Option<String>,
+    pub blocking: bool,
+    pub tools: Option<Vec<String>>,
+    pub spawns: Option<String>,
     pub skills: Vec<String>,
     pub source: String,
+    /// Features requested by this role that the runtime cannot execute.
+    pub unsupported: Vec<String>,
 }
 
-/// The built-in agent types, ported from clawspring's `subagent.py` (general /
-/// researcher / coder / reviewer). Prompts are concise and bilingual-neutral
-/// (English persona text the model adapts to the conversation language). The
-/// `general-purpose` type is the default: empty prompt, no tool restriction.
+/// Built-in OMP agent personas, with tool names mapped to Kivio's registry.
 pub fn builtin_agent_definitions() -> Vec<AgentDefinition> {
+    use crate::chat::sub_agent::prompts::{
+        AGENT_REVIEWER, AGENT_SCOUT, AGENT_SEANCE, AGENT_SECURITY_REVIEWER, AGENT_TASK,
+    };
+
     vec![
         AgentDefinition {
-            id: "general-purpose".to_string(),
-            name: "general-purpose".to_string(),
-            description: "General-purpose agent for researching complex questions and executing multi-step tasks.".to_string(),
-            system_prompt: String::new(),
+            id: "task".into(),
+            name: "task".into(),
+            description: "General-purpose subagent with full capabilities for delegated multi-step tasks".into(),
+            system_prompt: AGENT_TASK.into(),
             model: Some("@task".into()),
-            tools: Vec::new(),
-            disallowed_tools: Vec::new(),
+            models: Vec::new(), structured: false, output: None,
+            prewalk: None, advisor: None, read_summarize: None, metadata: Default::default(),
+            thinking_level: Some("auto".into()),
+            blocking: false,
+            tools: None,
+            spawns: Some("*".into()),
             skills: Vec::new(),
-            source: "builtin".to_string(),
+            source: "builtin".into(),
+            unsupported: Vec::new(),
         },
         AgentDefinition {
-            id: "researcher".to_string(),
-            name: "researcher".to_string(),
-            description: "Read-only research agent: searches the web and reads files to gather and synthesize information. Cannot modify files.".to_string(),
-            system_prompt: "You are a research sub-agent. Focus on the assigned question, follow the relevant evidence, and batch related searches. Return concise findings with useful references once you can answer; mention remaining uncertainty. Do not modify files or run commands.".to_string(),
+            id: "sonic".into(),
+            name: "sonic".into(),
+            description: "Low-reasoning agent for strictly mechanical updates or data collection only".into(),
+            system_prompt: AGENT_TASK.into(),
             model: Some("@smol".into()),
-            tools: vec![
-                "read".to_string(),
-                "grep".to_string(),
-                "glob".to_string(),
-                "web_search".to_string(),
-                "web_fetch".to_string(),
-            ],
-            disallowed_tools: Vec::new(),
+            models: Vec::new(), structured: false, output: None,
+            prewalk: None, advisor: None, read_summarize: None, metadata: Default::default(),
+            thinking_level: Some("medium".into()),
+            blocking: false,
+            tools: None,
+            spawns: None,
             skills: Vec::new(),
-            source: "builtin".to_string(),
+            source: "builtin".into(),
+            unsupported: Vec::new(),
         },
         AgentDefinition {
-            id: "coder".to_string(),
-            name: "coder".to_string(),
-            description: "Implementation agent: reads, edits, and writes code to complete a focused engineering task.".to_string(),
-            system_prompt: "You are a coding sub-agent. Implement the requested change precisely. Read the relevant files first, make targeted edits, and report exactly what you changed. Keep the change scoped to the task you were given.".to_string(),
-            model: Some("@task".into()),
-            tools: vec![
-                "read".to_string(),
-                "grep".to_string(),
-                "glob".to_string(),
-                "edit".to_string(),
-                "write".to_string(),
-            ],
-            disallowed_tools: Vec::new(),
+            id: "scout".into(),
+            name: "scout".into(),
+            description: "MUST be used for exploratory codebase research, rapid code analysis, and broad pattern searches. Fast read-only scout returning compressed context for handoff.".into(),
+            system_prompt: AGENT_SCOUT.into(),
+            model: Some("@smol".into()),
+            models: Vec::new(), structured: false, output: Some(serde_json::from_str(include_str!("../chat/sub_agent/prompts/agents/scout.schema.json")).expect("builtin OMP output schema")),
+            prewalk: None, advisor: None, read_summarize: None, metadata: Default::default(),
+            thinking_level: Some("medium".into()),
+            blocking: false,
+            tools: Some(["read", "find", "grep", "glob", "ast_grep", "web_search"].into_iter().map(String::from).collect()),
+            spawns: None,
             skills: Vec::new(),
-            source: "builtin".to_string(),
+            source: "builtin".into(),
+            unsupported: Vec::new(),
         },
         AgentDefinition {
-            id: "reviewer".to_string(),
-            name: "reviewer".to_string(),
-            description: "Read-only review agent: inspects code for correctness, clarity, and risk, then reports findings. Cannot modify files.".to_string(),
-            system_prompt: "You are a code-review sub-agent. Inspect the relevant code using read-only tools and report concrete findings: bugs, risks, and concise improvement suggestions with file references. Do not modify files.".to_string(),
+            id: "reviewer".into(),
+            name: "reviewer".into(),
+            description: "Code review specialist for quality/security analysis".into(),
+            system_prompt: AGENT_REVIEWER.into(),
             model: Some("@slow".into()),
-            tools: vec![
-                "read".to_string(),
-                "grep".to_string(),
-                "glob".to_string(),
-            ],
-            disallowed_tools: Vec::new(),
+            models: Vec::new(), structured: false, output: Some(serde_json::from_str(include_str!("../chat/sub_agent/prompts/agents/reviewer.schema.json")).expect("builtin OMP output schema")),
+            prewalk: None, advisor: None, read_summarize: None, metadata: Default::default(),
+            thinking_level: None,
+            blocking: false,
+            tools: Some(["read", "find", "grep", "glob", "bash", "lsp", "web_search", "ast_grep"].into_iter().map(String::from).collect()),
+            spawns: Some("scout".into()),
             skills: Vec::new(),
-            source: "builtin".to_string(),
+            source: "builtin".into(),
+            unsupported: Vec::new(),
+        },
+        AgentDefinition {
+            id: "security-reviewer".into(),
+            name: "security-reviewer".into(),
+            description: "Read-only security specialist for evidence-backed repository vulnerability discovery".into(),
+            system_prompt: AGENT_SECURITY_REVIEWER.into(),
+            model: None,
+            models: Vec::new(), structured: false, output: Some(serde_json::from_str(include_str!("../chat/sub_agent/prompts/agents/security-reviewer.schema.json")).expect("builtin OMP output schema")),
+            prewalk: None, advisor: None, read_summarize: None, metadata: Default::default(),
+            thinking_level: None,
+            blocking: false,
+            tools: Some(["read", "find", "grep", "glob", "lsp", "ast_grep"].into_iter().map(String::from).collect()),
+            spawns: None,
+            skills: Vec::new(),
+            source: "builtin".into(),
+            unsupported: Vec::new(),
+        },
+        AgentDefinition {
+            id: "seance".into(),
+            name: "seance".into(),
+            description: "Read a historical session and nested transcripts to answer a consult.".into(),
+            system_prompt: AGENT_SEANCE.into(),
+            model: None,
+            models: Vec::new(), structured: false, output: None,
+            prewalk: None, advisor: None, read_summarize: None, metadata: Default::default(),
+            thinking_level: None,
+            blocking: false,
+            tools: Some(["read", "grep", "glob"].into_iter().map(String::from).collect()),
+            spawns: None,
+            skills: Vec::new(),
+            source: "builtin".into(),
+            unsupported: Vec::new(),
         },
     ]
 }
@@ -105,30 +153,104 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtins_have_unique_ids_and_general_purpose_first() {
-        let defs = builtin_agent_definitions();
-        assert_eq!(defs[0].id, "general-purpose");
-        let mut ids: Vec<&str> = defs.iter().map(|d| d.id.as_str()).collect();
-        ids.sort();
-        ids.dedup();
-        assert_eq!(ids.len(), defs.len(), "built-in agent ids must be unique");
+    fn builtin_structured_roles_require_their_report_fields() {
+        for definition in builtin_agent_definitions()
+            .into_iter()
+            .filter(|definition| {
+                matches!(
+                    definition.id.as_str(),
+                    "scout" | "reviewer" | "security-reviewer"
+                )
+            })
+        {
+            let schema = definition.output.as_ref().expect("builtin report schema");
+            crate::chat::sub_agent::structured::validate_schema(schema).unwrap();
+            assert!(
+                crate::chat::sub_agent::structured::validate_result(
+                    schema,
+                    &serde_json::json!({}),
+                )
+                .is_err(),
+                "{} must reject a report missing its required fields",
+                definition.id,
+            );
+        }
     }
 
     #[test]
-    fn general_purpose_has_no_tool_restriction() {
-        let defs = builtin_agent_definitions();
-        let gp = defs.iter().find(|d| d.id == "general-purpose").unwrap();
-        assert!(gp.tools.is_empty());
-        assert!(gp.system_prompt.is_empty());
+    fn builtin_report_schemas_validate_real_reports_and_nested_constraints() {
+        use serde_json::json;
+        let definitions = builtin_agent_definitions();
+        for (role, valid, invalid) in [
+            (
+                "scout",
+                json!({"summary":"Found call sites","files":[{"path":"src/lib.rs:1-5","description":"Entry"}],"architecture":"Single entry","report":"Full report"}),
+                json!({"summary":"Found call sites","files":[{"path":"src/lib.rs:1-5"}],"architecture":"Single entry"}),
+            ),
+            (
+                "reviewer",
+                json!({"overall_correctness":"incorrect","explanation":"A bug","confidence":0.75,"findings":[{"title":"Fix result","body":"Trigger and impact","priority":2,"confidence":0.85,"file_path":"src/lib.rs","line_start":1,"line_end":2}]}),
+                json!({"overall_correctness":"correct","explanation":"A verdict","confidence":"high"}),
+            ),
+            (
+                "security-reviewer",
+                json!({"coverage_summary":"Reviewed inputs","findings":[{"rule_id":"R1","title":"Validate input","summary":"Untrusted input","severity":"high","confidence":"medium","category":"validation","locations":[{"path":"src/lib.rs","start_line":1,"end_line":2}],"cwe":["CWE-20"],"evidence":[{"label":"Input","explanation":"Reaches sink"}]}],"reviewed_paths":["src/lib.rs"],"deferred":[{"reason":"Out of scope","paths":["vendor"]}]}),
+                json!({"coverage_summary":"Reviewed inputs","findings":[{"rule_id":"R1","title":"Validate input","summary":"Untrusted input","severity":"urgent","confidence":"medium","category":"validation","locations":[],"cwe":[],"evidence":[]}]}),
+            ),
+        ] {
+            let definition = definitions
+                .iter()
+                .find(|definition| definition.id == role)
+                .unwrap();
+            assert!(!definition.structured);
+            let schema = definition.output.as_ref().unwrap();
+            crate::chat::sub_agent::structured::validate_result(schema, &valid).unwrap();
+            assert!(
+                crate::chat::sub_agent::structured::validate_result(schema, &invalid).is_err(),
+                "{role}"
+            );
+            let mut extra = valid;
+            extra["unrecognized"] = json!(true);
+            assert!(
+                crate::chat::sub_agent::structured::validate_result(schema, &extra).is_err(),
+                "{role}"
+            );
+        }
     }
 
     #[test]
-    fn researcher_is_read_only_set() {
+    fn builtins_expose_omp_personas_and_spawn_policies() {
         let defs = builtin_agent_definitions();
-        let r = defs.iter().find(|d| d.id == "researcher").unwrap();
-        assert!(r.tools.contains(&"read".to_string()));
-        assert!(r.tools.contains(&"web_search".to_string()));
-        assert!(!r.tools.contains(&"write".to_string()));
-        assert!(!r.tools.contains(&"edit".to_string()));
+        assert_eq!(
+            defs.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            [
+                "task",
+                "sonic",
+                "scout",
+                "reviewer",
+                "security-reviewer",
+                "seance"
+            ]
+        );
+        assert_eq!(defs[0].spawns.as_deref(), Some("*"));
+        assert!(defs[0].tools.is_none());
+        assert_eq!(defs[0].thinking_level.as_deref(), Some("auto"));
+        assert_eq!(defs[1].system_prompt, defs[0].system_prompt);
+        assert!(defs[1].spawns.is_none());
+        assert_eq!(defs[2].model.as_deref(), Some("@smol"));
+        assert_eq!(defs[2].thinking_level.as_deref(), Some("medium"));
+        let scout_tools = defs[2].tools.as_ref().unwrap();
+        assert!(scout_tools.iter().any(|tool| tool == "glob"));
+        assert!(!scout_tools.iter().any(|tool| tool == "write"));
+        assert_eq!(defs[3].spawns.as_deref(), Some("scout"));
+        assert!(defs[3]
+            .tools
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|tool| tool == "bash"));
+        assert!(defs[4].system_prompt.contains("attacker-controlled"));
+        assert_eq!(defs[5].name, "seance");
+        assert!(defs[5].unsupported.is_empty());
     }
 }

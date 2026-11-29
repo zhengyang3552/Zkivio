@@ -4,10 +4,6 @@ import { describe, expect, it, vi } from 'vitest'
 import { InputBar } from './InputBar'
 import { deriveDshPresetModes, derivePermissionModes } from './permissionModes'
 import type { AgentRuntimeConfig } from './types'
-import { useState } from 'react'
-import { setGoalDraftMode, useGoalDraft } from './goalPresentation'
-import { setComposerDraft } from './composerDraft'
-import type { AgentPlanMode } from './types'
 
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn() }))
 vi.mock('@tauri-apps/api/webview', () => ({
@@ -36,74 +32,26 @@ function renderComposer(modes: { options: ReturnType<typeof derivePermissionMode
   return onModeChange
 }
 
-function GoalDraftComposer({ conversationId }: { conversationId: string }) {
-  const goalDraft = useGoalDraft(conversationId)
-  const [mode, setMode] = useState<AgentPlanMode>('act')
-  const modes = derivePermissionModes({
-    target: 'composer', agentRuntime: { kind: 'builtin' }, agentPlanMode: mode, goalActive: goalDraft,
-  })
-  return <InputBar conversationId={conversationId} onSend={() => {}}
-    modeOptions={modes.options} modeValue={modes.current}
-    onModeChange={value => {
-      setGoalDraftMode(conversationId, value === 'goal')
-      if (value !== 'goal') setMode(value as AgentPlanMode)
-    }} />
-}
-
 describe('InputBar 底栏模式胶囊', () => {
-  it('shows Git only for project chats and hides it when leaving the project', () => {
-    const props = { onSend: () => {}, gitWorkdir: '/shared', gitLang: 'en' as const, onOpenGitPanel: () => {} }
-    const view = render(<InputBar {...props} />)
-    expect(screen.queryByTitle('Git')).not.toBeInTheDocument()
-    view.rerender(<InputBar {...props} conversationProject={{ id: 'project', name: 'Project' }} />)
-    const git = screen.getByTitle('Git')
-    expect(git.closest('.chat-composer-status')).toBeInTheDocument()
-    expect(git.closest('.chat-composer-tools')).not.toBeInTheDocument()
-    view.rerender(<InputBar {...props} conversationProject={null} />)
-    expect(screen.queryByTitle('Git')).not.toBeInTheDocument()
+  it('keeps subagent management out of the composer', () => {
+    render(<InputBar onSend={() => {}} conversationId="root" />)
+    expect(screen.queryByRole('button', { name: '子代理' })).not.toBeInTheDocument()
   })
-
-  it('keeps project and Git as separate status actions and opens the project picker', async () => {
-    const selectProject = vi.fn()
-    const project = { id: 'project', name: 'A very long project name', created_at: 0, updated_at: 0 }
-    render(<InputBar onSend={() => {}} selectedProject={project} showProjectEntry onSelectProject={selectProject}
-      gitWorkdir="/shared" gitLang="en" onOpenGitPanel={() => {}} contextSlot="Context" />)
-
-    const projectButton = screen.getByTitle(`项目 · ${project.name}`)
-    const gitButton = screen.getByTitle('Git')
-    expect(projectButton.closest('.chat-composer-environment')).toBe(gitButton.closest('.chat-composer-environment'))
-    expect(projectButton).not.toContainElement(gitButton)
-    expect(projectButton.querySelector('.lucide-chevron-down')).toBeInTheDocument()
-    expect(screen.getByText('Context').closest('.chat-composer-tools')).toBeInTheDocument()
-
-    fireEvent.click(gitButton)
-    expect(screen.getByRole('dialog')).toBeInTheDocument()
-    expect(projectButton).toHaveAttribute('aria-expanded', 'false')
-    fireEvent.click(gitButton)
-    await act(async () => { fireEvent.click(projectButton) })
-    expect(projectButton).toHaveAttribute('aria-expanded', 'true')
-    await act(async () => { fireEvent.click(screen.getByText('退出项目工作')) })
-    expect(selectProject).toHaveBeenCalledWith(null)
-  })
-
-  it('keeps collection exit available without showing Git', () => {
+  it('keeps collection exit available', () => {
     const selectSet = vi.fn()
     const set = { id: 'set', name: 'Collection', created_at: 0, updated_at: 0 }
-    render(<InputBar onSend={() => {}} selectedSet={set} onSelectSet={selectSet}
-      gitWorkdir="/shared" gitLang="en" onOpenGitPanel={() => {}} />)
+    render(<InputBar onSend={() => {}} selectedSet={set} onSelectSet={selectSet} />)
     fireEvent.click(screen.getByTitle('集 · Collection（点击退出）'))
     expect(selectSet).toHaveBeenCalledWith(null)
-    expect(screen.queryByTitle('Git')).not.toBeInTheDocument()
   })
 
-  it('selects Goal via Shift+Tab and leaves it without losing the objective', async () => {
-    const key = 'goal-keyboard'
-    setComposerDraft(key, { input: '检查商品', quotes: [], attachments: [] })
-    render(<GoalDraftComposer conversationId={key} />)
+  it('Shift+Tab no longer switches anything for the built-in agent', async () => {
+    const change = vi.fn()
+    render(<InputBar onSend={() => {}} agentPlanState={{ mode: 'act', status: 'empty', plan: null, updated_at: 0 }}
+      onAgentPlanModeChange={change} onModeChange={change}
+      modeOptions={derivePermissionModes({ target: 'composer', agentRuntime: { kind: 'builtin' } }).options} />)
     await act(async () => { fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Tab', shiftKey: true }) })
-    expect(screen.getByRole('textbox')).toHaveValue('/goal 检查商品')
-    await act(async () => { fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Tab', shiftKey: true }) })
-    expect(screen.getByRole('textbox')).toHaveValue('检查商品')
+    expect(change).not.toHaveBeenCalled()
   })
 
   it('Goal occupies the composer status row and replaces its Todo indicator', () => {
@@ -113,11 +61,10 @@ describe('InputBar 底栏模式胶囊', () => {
     expect(screen.queryByText('Todo')).not.toBeInTheDocument()
   })
 
-  it('内置模型会话不显示模式胶囊，模式靠 Shift+Tab 和斜杠命令切换', () => {
+  it('内置模型会话不显示模式胶囊，计划与目标走 /plan、/goal', () => {
     renderComposer(derivePermissionModes({
       target: 'composer',
       agentRuntime: { kind: 'builtin' },
-      agentPlanMode: 'act',
     }))
     expect(screen.queryByTitle('切换模式')).not.toBeInTheDocument()
   })
@@ -178,5 +125,32 @@ describe('InputBar 底栏模式胶囊', () => {
       fireEvent.click(items[0])
     })
     expect(onPresetChange).not.toHaveBeenCalled()
+  })
+
+  it('弹层开着时 Esc 只关弹层，再按一次才停止生成', async () => {
+    const runtime: AgentRuntimeConfig = { kind: 'external', externalAgentId: 'dsh', externalAgentPreset: 'code' }
+    const presets = deriveDshPresetModes(runtime)
+    const cancel = vi.fn()
+    render(
+      <InputBar
+        onSend={() => {}}
+        onCancel={cancel}
+        cancelVisible
+        presetOptions={presets.options}
+        presetValue={presets.current}
+        onPresetChange={vi.fn()}
+      />,
+    )
+    act(() => {
+      fireEvent.click(screen.getByTitle('切换 Agent 模式'))
+    })
+    expect(screen.getAllByRole('menuitemradio').length).toBeGreaterThan(0)
+
+    await act(async () => { fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Escape' }) })
+    expect(screen.queryByRole('menuitemradio')).not.toBeInTheDocument()
+    expect(cancel).not.toHaveBeenCalled()
+
+    await act(async () => { fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Escape' }) })
+    expect(cancel).toHaveBeenCalledTimes(1)
   })
 })

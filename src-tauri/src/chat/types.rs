@@ -236,9 +236,10 @@ pub struct AgentTodoState {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentPlanMode {
+    /// Saved conversations from the removed Orchestrate mode load as Act.
+    #[serde(alias = "orchestrate")]
     Act,
     Plan,
-    Orchestrate,
 }
 
 impl Default for AgentPlanMode {
@@ -393,6 +394,7 @@ pub enum ChatMessageSegmentKind {
     Text,
     Reasoning,
     Tool,
+    Subagent(super::protocol::SubagentTimelineEntry),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -402,6 +404,8 @@ pub enum ChatMessageSegmentPhase {
     Plain,
     ToolLoop,
     Synthesis,
+    /// Explicit provider answer, including a partial answer.
+    Answer,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -411,7 +415,7 @@ pub struct ChatMessageSegment {
     pub phase: ChatMessageSegmentPhase,
     pub order: u32,
     #[serde(default)]
-    pub step_number: Option<u8>,
+    pub step_number: Option<u32>,
     #[serde(default)]
     pub round: Option<u32>,
     #[serde(default)]
@@ -426,6 +430,8 @@ pub struct ChatMessage {
     pub id: String,
     pub role: String, // "user" | "assistant"
     pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub irc_message: Option<crate::chat::sub_agent::view::SubagentIrcMessage>,
     #[serde(default)]
     pub attachments: Vec<Attachment>,
     #[serde(default)]
@@ -462,7 +468,7 @@ pub struct ChatMessage {
     /// 降级兜底的结构化描述：模型调用失败、但本轮已有工具结果时填充。
     /// 前端渲染成独立错误卡片；正文 `content` 不再混入故障文案。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub degraded: Option<crate::chat::agent::recovery::DegradedAnswer>,
+    pub degraded: Option<crate::chat::recovery_policy::DegradedAnswer>,
     /// Provider-reported usage accumulated across all model calls of this reply
     /// (planning/synthesis/compaction). None when the provider reports no usage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -609,9 +615,81 @@ impl WebSearchMode {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ExternalHistoryMethod {
+    NativeRewind,
+    Replay,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "state")]
+pub enum ExternalHistoryDelivery {
+    Ready,
+    MayHaveSent {
+        native_id: String,
+        attempt_id: String,
+        generation: u64,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExternalHistoryTransition {
+    pub id: String,
+    pub committed_revision: u64,
+    pub through_message_id: Option<String>,
+    pub method: ExternalHistoryMethod,
+    pub delivery: ExternalHistoryDelivery,
+}
+
+impl ExternalHistoryTransition {
+    pub fn new(conversation: &Conversation, method: ExternalHistoryMethod) -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            committed_revision: conversation.revision.saturating_add(1),
+            through_message_id: conversation
+                .messages
+                .last()
+                .map(|message| message.id.clone()),
+            method,
+            delivery: ExternalHistoryDelivery::Ready,
+        }
+    }
+
+    pub fn prefix<'a>(&self, conversation: &'a Conversation) -> Result<&'a [ChatMessage], String> {
+        match &self.through_message_id {
+            None => Ok(&[]),
+            Some(id) => conversation
+                .messages
+                .iter()
+                .position(|message| &message.id == id)
+                .map(|index| &conversation.messages[..=index])
+                .ok_or_else(|| "External history boundary no longer exists".into()),
+        }
+    }
+}
+
+/// 对话专属的 Git worktree：路径与创建时检出的分支。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConversationWorktree {
+    pub path: String,
+    pub branch: String,
+}
+
 /// 完整对话数据（存储在 conversations/{id}.json）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Conversation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builtin_history: Option<Box<crate::chat::session_history::BuiltinHistory>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_history: Option<ExternalHistoryTransition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_cwd: Option<String>,
+    /// 新对话选择「新建 worktree」后，agent 在这个独立工作树里读写。发出第一条消息前确定，之后不再改变。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<ConversationWorktree>,
+    /// Derived at the storage boundary; never accepted from persisted JSON.
+    #[serde(default, skip_deserializing)]
+    pub runtime_locked: bool,
     pub id: String,
     /// Monotonic on-disk revision maintained by `ConversationRepository`.
     /// Legacy conversation files deserialize as revision 0.

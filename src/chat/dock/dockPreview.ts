@@ -51,10 +51,14 @@ export function requestDockMarkdownPreview(payload: DockMarkdownPayload): void {
   markdownListener?.(payload)
 }
 
-export type DockSubAgentTarget = { conversationId: string; agentId: string }
-let subAgentListener: ((target: DockSubAgentTarget) => void) | null = null
-export function onDockSubAgentRequest(cb: (target: DockSubAgentTarget) => void): () => void {
-  subAgentListener = cb
-  return () => { if (subAgentListener === cb) subAgentListener = null }
+export type DockSubagent = { conversationId: string; agentId: string; entryId?: string }
+let subagentListener: ((target: DockSubagent) => void) | null = null
+
+export function onDockSubagentRequest(listener: (target: DockSubagent) => void): () => void {
+  subagentListener = listener
+  return () => { if (subagentListener === listener) subagentListener = null }
 }
-export function requestDockSubAgent(target: DockSubAgentTarget): void { subAgentListener?.(target) }
+
+export function requestDockSubagent(target: DockSubagent): void {
+  subagentListener?.(target)
+}

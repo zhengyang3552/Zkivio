@@ -1,4 +1,5 @@
 import { ErrorNotice } from '../components/AppNotice'
+import { FileIcon } from '../components/FileIcon'
 import { useModelDatabase } from '../data/useModelDatabase'
 // 知识库中心页（扩展 → 知识库）：与 Skill/MCP 中心页同级同语汇的独立页面，
 // 取代原「设置 → 知识库」标签页。库列表卡片网格 + 库详情（导入/进度/重建）+ RAG 设置 tab。
@@ -10,7 +11,6 @@ import {
   AlertCircle,
   ArrowLeft,
   CheckCircle2,
-  FileText,
   Library,
   Link2,
   Loader2,
@@ -155,7 +155,7 @@ function DocRow({
   return (
     <div className="px-3 py-2 text-sm">
       <div className="flex items-center gap-2">
-        <FileText size={14} className="shrink-0 text-neutral-400" />
+        <FileIcon name={doc.name} size={14} className="shrink-0" />
         <span className="flex-1 truncate" title={doc.name}>
           {doc.name}
         </span>
@@ -213,21 +213,21 @@ function LibraryCard({
       onClick={onOpen}
       data-tauri-drag-region="false"
       style={{ '--chat-motion-delay': `${Math.min(index, 8) * 24}ms` } as CSSProperties}
-      className="chat-motion-fade-up group flex h-full min-w-0 cursor-pointer flex-col rounded-xl border border-neutral-200 bg-neutral-50 p-3.5 text-left shadow-sm transition-[border-color,box-shadow,transform] duration-[var(--kv-dur-fast)] ease-[var(--kv-ease-standard)] hover:-translate-y-0.5 hover:border-neutral-300 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neutral-900/15"
+      className="chat-motion-fade-up group flex h-full min-w-0 cursor-pointer flex-col rounded-xl border border-neutral-200 bg-neutral-50 p-3.5 text-left shadow-sm transition-[border-color,box-shadow,transform] ease-kv-standard hover:-translate-y-0.5 hover:border-neutral-300 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neutral-900/15"
     >
       <div className="flex items-start justify-between gap-2">
         <span className="grid size-10 shrink-0 place-items-center rounded-lg border border-neutral-200 bg-neutral-50 text-neutral-600">
           <Library size={18} />
         </span>
-        <span className="shrink-0 rounded-full bg-neutral-100 px-2 py-0.5 text-[10.5px] tabular-nums text-neutral-500 dark:text-neutral-400">
+        <span className="shrink-0 rounded-full bg-neutral-100 px-2 py-0.5 text-[11px] tabular-nums text-neutral-500">
           {t.chatKnowledgeDocCount.replace('{n}', String(lib.docCount))}
         </span>
       </div>
       <div className="mt-2.5 min-w-0 flex-1">
-        <div className="truncate text-[13.5px] font-semibold leading-tight text-neutral-950">
+        <div className="truncate text-[13px] font-semibold leading-tight text-neutral-950">
           {lib.name}
         </div>
-        <p className="mt-1 truncate text-[12px] leading-[1.45] text-neutral-500 dark:text-neutral-400">
+        <p className="mt-1 truncate text-[12px] leading-[1.45] text-neutral-500">
           {lib.embeddingModel || t.chatKnowledgeNoEmbeddingModel}
         </p>
       </div>
@@ -584,7 +584,7 @@ export function KnowledgeCenter() {
               {t.contextSegmentKnowledgeBase}
             </h1>
             <div className="mt-3.5 flex min-w-0 items-center gap-4">
-              <p className="min-w-0 flex-1 text-[14px] leading-relaxed text-neutral-500 dark:text-neutral-400">
+              <p className="min-w-0 flex-1 text-[14px] leading-relaxed text-neutral-500">
                 {t.chatKnowledgeSubtitle}
               </p>
               <IconButton size="lg" label={t.dockRefresh} onClick={() => void refreshLibraries()} data-tauri-drag-region="false">
@@ -610,7 +610,7 @@ export function KnowledgeCenter() {
                 className={`relative px-3 py-2 text-[13px] font-medium transition-colors ${
                   view === id
                     ? 'text-neutral-900'
-                    : 'text-neutral-500 hover:text-neutral-800 dark:text-neutral-400'
+                    : 'text-neutral-500 hover:text-neutral-800'
                 }`}
               >
                 {label}
@@ -663,7 +663,7 @@ export function KnowledgeCenter() {
                   ) : (
                     <h2 className="mt-2 truncate text-[20px] font-semibold text-neutral-950">{selected.name}</h2>
                   )}
-                  <p className="mt-1 text-[12.5px] text-neutral-500 dark:text-neutral-400">
+                  <p className="mt-1 text-[12px] text-neutral-500">
                     {t.chatKnowledgeStatsDocs.replace('{n}', String(selected.docCount))} · {t.chatKnowledgeChunks.replace('{n}', String(selected.chunkCount))}
                     {selected.embeddingDim > 0 ? ` · ${t.chatKnowledgeDimensions.replace('{n}', String(selected.embeddingDim))}` : ''}
                   </p>
@@ -737,7 +737,7 @@ export function KnowledgeCenter() {
                       <span>{EMBED_BATCH_MIN}</span>
                       <span>{EMBED_BATCH_MAX}</span>
                     </div>
-                    <p className="mt-1.5 text-xs leading-relaxed text-neutral-500 dark:text-neutral-400">
+                    <p className="mt-1.5 text-xs leading-relaxed text-neutral-500">
                       {t.chatKnowledgeBatchHint.replace('{n}', String(EMBED_BATCH_DEFAULT))}
                     </p>
                   </div>
@@ -823,7 +823,7 @@ export function KnowledgeCenter() {
                       {t.cancel}
                     </Button>
                   </div>
-                  <p className="mt-2 text-xs text-neutral-500 dark:text-neutral-400">
+                  <p className="mt-2 text-xs text-neutral-500">
                     {t.chatKnowledgeCreateHint}
                   </p>
                 </div>
@@ -850,7 +850,7 @@ export function KnowledgeCenter() {
                     <Library size={22} />
                   </span>
                   <span className="text-[14px] font-medium text-neutral-700">{t.chatKnowledgeEmptyTitle}</span>
-                  <span className="text-[12.5px] text-neutral-400">{t.chatKnowledgeEmptyHint}</span>
+                  <span className="text-[12px] text-neutral-400">{t.chatKnowledgeEmptyHint}</span>
                 </button>
               ) : (
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">

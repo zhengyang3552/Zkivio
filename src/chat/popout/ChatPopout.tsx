@@ -5,6 +5,10 @@ import { configureChatProtocolFilter } from '../../api/chatProtocol'
 import { ApprovalCard } from '../ApprovalCard'
 import { AskUserBlock } from '../AskUserBlock'
 import { InputBar } from '../InputBar'
+import { useStreamCoarse } from '../streamingStore'
+import { useBackgroundTaskWait } from '../useBackgroundTaskWait'
+import { SubagentSidebar } from '../AgentHub'
+import { useDockSubagent } from '../hooks/useDockSubagent'
 import { GoalCard } from '../GoalCard'
 import { composerGoal } from '../goalPresentation'
 import { ChatTitlebar } from '../ChatTitlebar'
@@ -67,12 +71,15 @@ function PopoutPendingSlot({
         {pendingUserPrompt && pendingUserPromptRecord && (
           <AskUserBlock
             variant="docked"
+            key={pendingUserPrompt.interactionId}
             toolCall={pendingUserPromptRecord}
+            interactionId={pendingUserPrompt.interactionId}
             onResolved={dismissUserPrompt}
           />
         )}
         {pendingToolConfirm && (
           <ApprovalCard
+            key={pendingToolConfirm.interactionId}
             title={toolApprovalTitle(pendingToolConfirm)}
             subtitle={`${pendingToolConfirm.source}${pendingToolConfirm.serverId ? ` · ${pendingToolConfirm.serverId}` : ''}`}
             detail={pendingToolConfirm.argumentsPreview}
@@ -127,12 +134,16 @@ function ChatPopoutBody({
   lang: Lang
 }) {
   const session = usePopoutSession(conversationId, lang)
+  const { streaming, streamFrozen } = useStreamCoarse()
+  const stopBackgroundWait = useBackgroundTaskWait(streaming || streamFrozen || !session.conversation ? null : conversationId, lang)
+  const subagent = useDockSubagent(conversationId)
   const visibleGoal = composerGoal(session.conversation?.goal_state ?? session.conversation?.goalState,
     session.conversation?.messages ?? [])
   const titlebar = (
     <PopoutTitlebar
       conversation={session.conversation}
       runtime={session.runtime}
+      externalAgent={session.externalAgent}
       usesExternalRuntime={session.usesExternalRuntime}
       approvalPolicy={session.approvalPolicy}
       onRuntimeChange={session.handleRuntimeChange}
@@ -142,16 +153,24 @@ function ChatPopoutBody({
       onApprovalPolicyChange={session.handleApprovalPolicyChange}
       onSandboxChange={session.handleSandboxChange}
       busy={Boolean(session.inputBarProps.disabled)}
+      workdir={session.workdir}
+      projectName={session.inputBarProps.conversationProject?.name || null}
+      historyBranches={session.conversation && !session.usesExternalRuntime ? {
+        revision: session.conversation.revision,
+        disabled: Boolean(session.inputBarProps.disabled),
+        onSwitch: session.handleSwitchBranch,
+      } : null}
+      lang={lang}
     />
   )
   const pane = session.loadError ? (
-    <div className="flex min-h-0 flex-1 items-center justify-center px-6 text-center text-[13px] text-neutral-500 dark:text-neutral-400">
+    <div className="flex min-h-0 flex-1 items-center justify-center px-6 text-center text-[13px] text-neutral-500">
       {session.loadError}
     </div>
   ) : (
     <>
       {session.streamError && (
-        <div className="shrink-0 px-4 pt-2 text-center text-[12px] text-red-600 dark:text-red-400">
+        <div className="shrink-0 px-4 pt-2 text-center text-[12px] text-danger">
           {session.streamError}
         </div>
       )}
@@ -176,10 +195,10 @@ function ChatPopoutBody({
         </div>
       )}
       <Suspense fallback={<MessageListLoading />}>
-        <MessageList key={conversationId} {...session.messageListProps} />
+        <MessageList key={conversationId} {...session.messageListProps} waitingForBackgroundTasks={Boolean(stopBackgroundWait)} />
       </Suspense>
       <PopoutPendingSlot session={session} />
-      <InputBar {...session.inputBarProps} goalSlot={visibleGoal && (
+      <InputBar {...session.inputBarProps} onStopBackgroundWait={stopBackgroundWait} goalSlot={visibleGoal && (
         <GoalCard
           goal={visibleGoal}
           onEdit={session.editGoal}
@@ -199,6 +218,9 @@ function ChatPopoutBody({
           {usesNativeTitlebar && titlebar}
           {pane}
         </div>
+        {subagent.selection && <aside className="flex min-h-0 w-[min(48%,24rem)] shrink-0 flex-col border-l border-[var(--color-border)]">
+          <SubagentSidebar key={subagent.selection.agentId} target={subagent.selection} onBack={subagent.close} />
+        </aside>}
       </div>
     </div>
   )

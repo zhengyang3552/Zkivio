@@ -1,3 +1,25 @@
+use crate::chat::agent::content::{AgentToolCall, ContentBlock, InputKind};
+use crate::chat::agent::context::AgentContext;
+use crate::chat::agent::control::{AgentRunControl, AgentRunHandle, InputAdmission, StopAdmission};
+use crate::chat::agent::events::{
+    AgentEvent, AgentEventKind, AgentEventSink, AgentRunIdentity, EventDelivery,
+};
+use crate::chat::agent::history::{export_history, import_history, RuntimeMessage};
+use crate::chat::model::{FinishKind, MessagePart, ModelMessage};
+use crate::chat::recovery_policy::{
+    empty_synthesis_fallback_response, synthesis_failed_fallback_response,
+    tool_planning_failed_fallback_response,
+};
+use crate::chat::session_policy::{ApplicationRunConfig, ApplicationRunResult as AgentRunResult};
+use crate::chat::tool_runtime::{
+    ApplicationHost, ApplicationToolExecutor, RunToolSnapshot, ToolDispatcher as ToolExecutor,
+    ToolExecutionContext,
+};
+use crate::chat::types::{
+    ChatMessageSegment, ChatMessageSegmentKind, ChatMessageSegmentPhase, ToolCallRecord,
+};
+use crate::mcp::ChatToolDefinition;
+use serde_json::Value;
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{
@@ -7,20 +29,23 @@ use std::sync::{
 
 use tokio::time::{sleep, Duration};
 
-use super::*;
-use crate::chat::agent::compaction;
+use crate::chat::agent::AgentHost;
 use crate::chat::agent::SteeringMessage;
-use crate::chat::model::{StreamPart, StreamSink as _};
+use crate::chat::context_policy as compaction;
+use crate::chat::model::{PendingToolCall, StreamPart};
 use crate::chat::types::ToolCallStatus;
-use crate::mcp::types::{
-    native_read_file_tool, native_run_command_tool, native_web_fetch_tool, native_write_file_tool,
-    McpToolCallResult,
-};
-use crate::settings::{ChatToolsConfig, ModelProvider};
+use crate::mcp::types::{native_read_file_tool, native_run_command_tool, native_web_fetch_tool};
+use crate::settings::{ChatToolsConfig, ModelProvider, Settings};
 use crate::state::AppState;
 
 #[path = "compaction_live_tests.rs"]
 mod compaction_live_tests;
+
+#[path = "on_demand_tests.rs"]
+mod on_demand_tests;
+
+#[path = "tool_contract_tests.rs"]
+mod tool_contract_tests;
 
 #[derive(Clone, Debug)]
 struct RecordedDelta {
@@ -31,17 +56,13 @@ struct RecordedDelta {
 }
 
 #[derive(Default)]
-struct TestHost {
-    children: Option<Arc<crate::chat::sub_agent::runtime::Runtime>>,
-    managed: Option<(
-        Arc<crate::chat::sub_agent::runtime::Runtime>,
-        crate::chat::sub_agent::runtime::Record,
-    )>,
+pub(crate) struct TestHost {
     records: Mutex<Vec<ToolCallRecord>>,
     deltas: Mutex<Vec<RecordedDelta>>,
     /// Per-call snapshot sizes from `persist_partial_assistant`:
     /// `(message_id, tool_records_len, segments_len, api_messages_len)`.
     persists: Mutex<Vec<(String, usize, usize, usize)>>,
+    persisted_drafts: Mutex<Vec<(Vec<ToolCallRecord>, Vec<Value>)>>,
     /// 生成过程中推给前端的上下文占用活数：`(分子, 分母)`，每轮一条。
     context_ticks: parking_lot::Mutex<Vec<(u64, Option<u64>)>>,
     cache_ticks: parking_lot::Mutex<Vec<(u64, u64)>>,
@@ -62,6 +83,12 @@ struct TestHost {
     auto_compact_failures: Mutex<u32>,
     /// Compaction phases emitted, in order.
     compaction_phases: Mutex<Vec<String>>,
+    capture_compaction: bool,
+    fail_compaction_checkpoint: bool,
+    fail_finishing_checkpoint: bool,
+    compaction_checkpoints: Mutex<Vec<Vec<Value>>>,
+    compaction_incoming: Mutex<Option<Value>>,
+    finishing_inputs: Mutex<std::collections::VecDeque<Vec<Value>>>,
     retry_notes: Mutex<Vec<Option<String>>>,
     retry_statuses: Mutex<Vec<crate::chat::protocol::ChatRetryStatusPayload>>,
     discarded_attempts: Mutex<Vec<(u32, u32, Vec<String>, Vec<String>)>>,
@@ -145,6 +172,104 @@ impl TestHost {
 }
 
 impl AgentHost for TestHost {
+    fn checkpoint_runtime<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        history: &'a kivio_agent_sdk::agent::SessionHistory,
+        _: bool,
+    ) -> crate::chat::agent::host::AgentHostFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            if self.capture_compaction
+                && self
+                    .compaction_phases
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .is_some_and(|phase| phase == "started")
+            {
+                self.compaction_checkpoints
+                    .lock()
+                    .unwrap()
+                    .push(export_history(history.context()));
+                if self.fail_compaction_checkpoint {
+                    return Err("checkpoint persistence failed".into());
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn persist_partial_assistant<'a>(
+        &'a self,
+        _conversation_id: &'a str,
+        message_id: &'a str,
+        tool_records: &'a [AgentToolCall],
+        segments: &'a [ContentBlock],
+        api_messages: &'a [RuntimeMessage],
+        _history: &'a kivio_agent_sdk::agent::SessionHistory,
+    ) -> super::super::host::AgentHostFuture<'a, ()> {
+        let (tool_records, segments) =
+            crate::chat::agent_presentation::project_snapshot(tool_records, segments, Some("run"));
+        if self.cancel_on_persist {
+            self.cancel_flag.store(true, Ordering::SeqCst);
+        }
+        self.persists
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push((
+                message_id.to_string(),
+                tool_records.len(),
+                segments.len(),
+                api_messages.len(),
+            ));
+        self.persisted_drafts
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push((tool_records.to_vec(), export_history(api_messages)));
+        Box::pin(async {})
+    }
+}
+
+impl crate::chat::tool_runtime::ApplicationHost for TestHost {
+    fn collect_runtime_inputs<'a>(
+        &'a self,
+        context: kivio_agent_sdk::agent::InjectionContext<'a>,
+        admission: &'a mut kivio_agent_sdk::agent::InjectionAdmission,
+    ) -> kivio_agent_sdk::agent::InjectionFuture<
+        'a,
+        Result<(), kivio_agent_sdk::agent::InjectionError>,
+    > {
+        Box::pin(async move {
+            use kivio_agent_sdk::agent::{InjectionBoundary, InjectionError, PreparedInjection};
+            let mut messages = Vec::new();
+            if self.capture_compaction && !self.compaction_checkpoints.lock().unwrap().is_empty() {
+                messages.extend(self.compaction_incoming.lock().unwrap().take());
+            }
+            if context.boundary == InjectionBoundary::BeforeFinish {
+                if self.fail_finishing_checkpoint {
+                    return Err(InjectionError::Persistence(
+                        "final checkpoint persistence failed".into(),
+                    ));
+                }
+                messages.extend(
+                    self.finishing_inputs
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or_default(),
+                );
+            }
+            admission.committed(PreparedInjection::new(
+                import_history(messages)
+                    .into_iter()
+                    .map(crate::chat::sub_agent::session_input)
+                    .collect(),
+            )?);
+            Ok(())
+        })
+    }
+
     fn auto_compact_failures(&self, _conversation_id: &str) -> u32 {
         *self.auto_compact_failures.lock().unwrap()
     }
@@ -153,6 +278,32 @@ impl AgentHost for TestHost {
         *self.auto_compact_failures.lock().unwrap() = failures;
     }
 
+    fn request_tool_approval<'a>(
+        &'a self,
+        _ctx: &'a crate::chat::tool_runtime::ToolExecutionContext<'a>,
+        _record: &'a AgentToolCall,
+    ) -> super::super::host::AgentHostFuture<'a, bool> {
+        Box::pin(async { true })
+    }
+
+    fn request_session_consent<'a>(
+        &'a self,
+        _ctx: &'a crate::chat::tool_runtime::ToolExecutionContext<'a>,
+    ) -> super::super::host::AgentHostFuture<'a, bool> {
+        Box::pin(async { true })
+    }
+
+    fn request_user_response<'a>(
+        &'a self,
+        _ctx: &'a crate::chat::tool_runtime::ToolExecutionContext<'a>,
+        _record: &'a AgentToolCall,
+        _prompt: crate::chat::ask_user::AskUserPromptPayload,
+    ) -> super::super::host::AgentHostFuture<'a, crate::chat::ask_user::AskUserResponseResult> {
+        Box::pin(async { crate::chat::ask_user::skipped_response() })
+    }
+}
+
+impl TestHost {
     fn emit_compaction_status(
         &self,
         _conversation_id: &str,
@@ -166,86 +317,6 @@ impl AgentHost for TestHost {
             .push(phase.to_string());
     }
 
-    fn wait_for_child_results<'a>(
-        &'a self,
-        conversation: &'a str,
-        run: &'a str,
-        generation: u64,
-    ) -> super::super::host::AgentHostFuture<'a, Result<bool, String>> {
-        Box::pin(async move {
-            match &self.children {
-                Some(runtime) => {
-                    crate::chat::sub_agent::control::wait_for_parent_results(
-                        runtime,
-                        conversation,
-                        run,
-                        || {
-                            !self.is_generation_active(conversation, generation)
-                                || self
-                                    .steering
-                                    .lock()
-                                    .unwrap()
-                                    .iter()
-                                    .any(|batch| !batch.is_empty())
-                                || self
-                                    .follow_up
-                                    .lock()
-                                    .unwrap()
-                                    .iter()
-                                    .any(|batch| !batch.is_empty())
-                        },
-                    )
-                    .await
-                }
-                None => Ok(false),
-            }
-        })
-    }
-
-    fn run_ended(&self, _conversation: &str) {
-        if let Some(runtime) = &self.children {
-            runtime.release_parent("run");
-        }
-    }
-    fn close_runtime_input(&self) -> Result<(), String> {
-        if let Some((runtime, record)) = &self.managed {
-            runtime.close_input(&record.conversation_id, &record.id, &record.current().id)?;
-        }
-        Ok(())
-    }
-    fn requires_tool_completion(&self) -> bool {
-        self.managed.is_some()
-    }
-
-    fn checkpoint_runtime<'a>(
-        &'a self,
-        _conversation: &'a str,
-        _run: &'a str,
-        history: &'a [Value],
-        finishing: bool,
-    ) -> super::super::host::AgentHostFuture<'a, Result<Vec<Value>, String>> {
-        Box::pin(async move {
-            if let Some(runtime) = &self.children {
-                return crate::chat::sub_agent::control::collect_results_with(
-                    runtime,
-                    _conversation,
-                    _run,
-                    |_, _| async { Ok(true) },
-                )
-                .await;
-            }
-            match &self.managed {
-                Some((runtime, record)) => runtime.checkpoint(
-                    &record.conversation_id,
-                    &record.id,
-                    &record.current().id,
-                    history,
-                    finishing,
-                ),
-                None => Ok(Vec::new()),
-            }
-        })
-    }
     fn emit_stream_delta(
         &self,
         _conversation_id: &str,
@@ -331,57 +402,7 @@ impl AgentHost for TestHost {
         }
     }
 
-    fn persist_partial_assistant<'a>(
-        &'a self,
-        _conversation_id: &'a str,
-        message_id: &'a str,
-        tool_records: &'a [ToolCallRecord],
-        segments: &'a [ChatMessageSegment],
-        api_messages: &'a [serde_json::Value],
-    ) -> super::super::host::AgentHostFuture<'a, ()> {
-        if self.cancel_on_persist {
-            self.cancel_flag.store(true, Ordering::SeqCst);
-        }
-        self.persists
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .push((
-                message_id.to_string(),
-                tool_records.len(),
-                segments.len(),
-                api_messages.len(),
-            ));
-        Box::pin(async {})
-    }
-
-    fn request_tool_approval<'a>(
-        &'a self,
-        _ctx: &'a ToolExecutionContext<'a>,
-        _record: &'a ToolCallRecord,
-    ) -> super::super::host::AgentHostFuture<'a, bool> {
-        Box::pin(async { true })
-    }
-
-    fn request_session_consent<'a>(
-        &'a self,
-        _ctx: &'a ToolExecutionContext<'a>,
-    ) -> super::super::host::AgentHostFuture<'a, bool> {
-        Box::pin(async { true })
-    }
-
-    fn request_user_response<'a>(
-        &'a self,
-        _ctx: &'a ToolExecutionContext<'a>,
-        _record: &'a ToolCallRecord,
-        _prompt: crate::chat::ask_user::AskUserPromptPayload,
-    ) -> super::super::host::AgentHostFuture<'a, crate::chat::ask_user::AskUserResponseResult> {
-        Box::pin(async { crate::chat::ask_user::skipped_response() })
-    }
-
     fn is_generation_active(&self, _conversation_id: &str, _generation: u64) -> bool {
-        if let Some((runtime, record)) = &self.managed {
-            return runtime.running(&record.conversation_id, &record.id, &record.current().id);
-        }
         !self.cancel_flag.load(Ordering::SeqCst)
     }
 
@@ -426,7 +447,7 @@ impl AgentHost for TestHost {
 }
 
 #[derive(Default)]
-struct RecordingExecutor {
+pub(crate) struct RecordingExecutor {
     active: AtomicUsize,
     max_active: AtomicUsize,
     events: Arc<Mutex<Vec<String>>>,
@@ -438,7 +459,7 @@ impl RecordingExecutor {
         self.max_active.load(Ordering::SeqCst)
     }
 
-    fn events(&self) -> Vec<String> {
+    pub(crate) fn events(&self) -> Vec<String> {
         self.events
             .lock()
             .unwrap_or_else(|err| err.into_inner())
@@ -449,10 +470,10 @@ impl RecordingExecutor {
 impl ToolExecutor for RecordingExecutor {
     fn call<'a>(
         &'a self,
+        _progress: &'a crate::chat::agent::execute::ToolProgress,
         _ctx: &'a ToolExecutionContext<'a>,
         tool: &'a ChatToolDefinition,
         _arguments: Value,
-        _skill_context: Option<&'a mut skills::SkillRunContext>,
     ) -> super::super::execute::ToolExecutorFuture<'a> {
         let name = tool.name.clone();
         let events = self.events.clone();
@@ -469,44 +490,50 @@ impl ToolExecutor for RecordingExecutor {
                 .unwrap_or_else(|err| err.into_inner())
                 .push(format!("finish:{name}"));
             self.active.fetch_sub(1, Ordering::SeqCst);
-            Ok(McpToolCallResult {
-                content: format!("result:{name}"),
-                is_error: false,
-                raw: Value::Null,
-                artifacts: Vec::new(),
-                structured_content: None,
-                follow_up_user_messages: if self.image_after_read && name == "read" {
-                    vec![serde_json::json!({
-                        "role": "user",
-                        "content": [{"type": "image_url", "image_url": {
-                            "url": "data:image/png;base64,aGVsbG8="
-                        }}]
-                    })]
-                } else {
-                    Vec::new()
+            crate::chat::tool_output::from_mcp(
+                tool,
+                crate::mcp::types::McpToolCallResult {
+                    content: format!("result:{name}"),
+                    is_error: false,
+                    raw: Value::Null,
+                    artifacts: Vec::new(),
+                    structured_content: None,
+                    follow_up_user_messages: if self.image_after_read && name == "read" {
+                        vec![serde_json::json!({
+                            "role": "user",
+                            "content": [{"type": "image_url", "image_url": {
+                                "url": "data:image/png;base64,aGVsbG8="
+                            }}]
+                        })]
+                    } else {
+                        Vec::new()
+                    },
                 },
-            })
+            )
         })
     }
 }
 
-struct PreviewFeedbackExecutor<'a> {
-    state: &'a AppState,
-    settings: &'a Settings,
+struct PreviewFeedbackExecutor {
+    state: Arc<AppState>,
+    settings: Settings,
     conversation: crate::chat::Conversation,
     png_base64: String,
 }
 
-impl ToolExecutor for PreviewFeedbackExecutor<'_> {
+impl ToolExecutor for PreviewFeedbackExecutor {
     fn call<'a>(
         &'a self,
+        progress: &'a crate::chat::agent::execute::ToolProgress,
         ctx: &'a ToolExecutionContext<'a>,
-        _tool: &'a ChatToolDefinition,
+        tool: &'a ChatToolDefinition,
         _arguments: Value,
-        _skill_context: Option<&'a mut skills::SkillRunContext>,
     ) -> super::super::execute::ToolExecutorFuture<'a> {
         Box::pin(async move {
-            let native_ctx = crate::mcp::registry::NativeToolContext::from_execution(ctx);
+            let native_ctx = crate::mcp::registry::NativeToolContext::from_execution(
+                ctx,
+                progress.control.clone(),
+            );
             let mut result = crate::mcp::result::parse_tool_result(serde_json::json!({
                 "content": [
                     {"type": "text", "text": "Preview captured."},
@@ -514,8 +541,8 @@ impl ToolExecutor for PreviewFeedbackExecutor<'_> {
                 ]
             }));
             crate::chat::vision::attach_image_artifacts_for_model_with_context(
-                self.state,
-                self.settings,
+                &self.state,
+                &self.settings,
                 &native_ctx.conversation_id,
                 &native_ctx.message_id,
                 native_ctx.provider,
@@ -524,39 +551,7 @@ impl ToolExecutor for PreviewFeedbackExecutor<'_> {
                 || Ok(self.conversation.clone()),
             )
             .await;
-            Ok(result)
-        })
-    }
-}
-
-/// Tool executor that succeeds immediately and flips the shared cancel flag while
-/// executing, so cancellation deterministically lands between the tool round and
-/// the synthesis request (the executor branch wins the `tokio::select!` because it
-/// completes synchronously on its first poll).
-struct CancelAfterToolExecutor {
-    cancel_flag: Arc<AtomicBool>,
-}
-
-impl ToolExecutor for CancelAfterToolExecutor {
-    fn call<'a>(
-        &'a self,
-        _ctx: &'a ToolExecutionContext<'a>,
-        tool: &'a ChatToolDefinition,
-        _arguments: Value,
-        _skill_context: Option<&'a mut skills::SkillRunContext>,
-    ) -> super::super::execute::ToolExecutorFuture<'a> {
-        let name = tool.name.clone();
-        let cancel_flag = self.cancel_flag.clone();
-        Box::pin(async move {
-            cancel_flag.store(true, Ordering::SeqCst);
-            Ok(McpToolCallResult {
-                content: format!("result:{name}"),
-                is_error: false,
-                raw: Value::Null,
-                artifacts: Vec::new(),
-                structured_content: None,
-                follow_up_user_messages: Vec::new(),
-            })
+            crate::chat::tool_output::from_mcp(tool, result)
         })
     }
 }
@@ -564,7 +559,7 @@ impl ToolExecutor for CancelAfterToolExecutor {
 /// Scripted HTTP mock for the OpenAI-compatible chat completions endpoint.
 /// Responses are served in connection-accept order; each response closes (or
 /// deliberately breaks) its connection so reqwest opens a fresh one per request.
-enum MockResponse {
+pub(crate) enum MockResponse {
     /// Evaluate the actual HTTP request instead of assuming a request sequence.
     ForRequest(Box<dyn FnOnce(&str) -> MockResponse + Send>),
     /// SSE stream; each entry becomes one `data: <entry>` event.
@@ -584,13 +579,13 @@ enum MockResponse {
     SseThenHang(Vec<String>),
 }
 
-struct MockModelServer {
-    base_url: String,
+pub(crate) struct MockModelServer {
+    pub(crate) base_url: String,
     captured_bodies: Arc<Mutex<Vec<String>>>,
 }
 
 impl MockModelServer {
-    fn start(responses: Vec<MockResponse>) -> Self {
+    pub(crate) fn start(responses: Vec<MockResponse>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock model server");
         let addr = listener.local_addr().expect("mock model server addr");
         let captured_bodies = Arc::new(Mutex::new(Vec::new()));
@@ -636,7 +631,7 @@ impl MockModelServer {
         Self::start(responses)
     }
 
-    fn captured_bodies(&self) -> Vec<String> {
+    pub(crate) fn captured_bodies(&self) -> Vec<String> {
         self.captured_bodies
             .lock()
             .unwrap_or_else(|err| err.into_inner())
@@ -740,7 +735,7 @@ fn serve_mock_response(mut stream: TcpStream, response: MockResponse) {
 /// Minimal in-memory AppState for run_agent_loop tests. Settings live only in
 /// memory and usage records go to a unique temp dir, so user settings/providers
 /// are never touched.
-fn test_app_state() -> AppState {
+pub(crate) fn test_app_state() -> AppState {
     let offline_models =
         crate::offline_models::OfflineModelManager::headless(reqwest::Client::new());
     AppState::base(
@@ -757,7 +752,7 @@ fn test_app_state() -> AppState {
     )
 }
 
-fn test_provider(base_url: &str) -> ModelProvider {
+pub(crate) fn test_provider(base_url: &str) -> ModelProvider {
     ModelProvider {
         id: "test-provider".to_string(),
         name: "Test Provider".to_string(),
@@ -775,39 +770,72 @@ fn test_provider(base_url: &str) -> ModelProvider {
     }
 }
 
-fn test_run_config<'a>(state: &'a AppState, base_url: &str) -> AgentRunConfig<'a> {
+#[derive(Clone)]
+pub(crate) struct AgentRunConfig<'a> {
+    config: ApplicationRunConfig<'a>,
+    pub runtime_messages: Vec<Value>,
+}
+
+impl<'a> AgentRunConfig<'a> {
+    pub(crate) fn into_application(mut self) -> ApplicationRunConfig<'a> {
+        self.config.history = import_history(self.runtime_messages).into();
+        self.config
+    }
+}
+
+impl<'a> std::ops::Deref for AgentRunConfig<'a> {
+    type Target = ApplicationRunConfig<'a>;
+    fn deref(&self) -> &Self::Target {
+        &self.config
+    }
+}
+
+impl std::ops::DerefMut for AgentRunConfig<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.config
+    }
+}
+
+pub(crate) fn test_run_config<'a>(state: &'a AppState, base_url: &str) -> AgentRunConfig<'a> {
     AgentRunConfig {
-        provider_runtime: state,
-        conversation_id: "conversation".to_string(),
-        tool_conversation_id: "conversation".to_string(),
-        depth: 0,
-        run_id: "run".to_string(),
-        message_id: "message".to_string(),
-        generation: 1,
-        provider: test_provider(base_url),
-        model: "test-model".to_string(),
         runtime_messages: vec![
             serde_json::json!({ "role": "system", "content": "system prompt" }),
             serde_json::json!({ "role": "user", "content": "请读取文件" }),
         ],
-        tools: vec![native_read_file_tool()],
-        blocked_tool_calls: Vec::new(),
-        settings: Settings::default(),
-        effective_chat_tools: ChatToolsConfig::default(),
-        language: "zh-CN".to_string(),
-        thinking_enabled: false,
-        thinking_level: None,
-        web_search_mode: crate::chat::types::WebSearchMode::Off,
-        max_output_tokens: 1024,
-        retry_attempts: 1,
-        assistant_snapshot: None,
-        runtime_context: None,
-        provider_tools_fallback_prompt: Default::default(),
-        initial_cache_usage: None,
-        initial_anchor_total_tokens: None,
-        initial_anchor_trailing_estimate: 0,
-        skill_registry: Default::default(),
-        todo_state: Default::default(),
+        config: ApplicationRunConfig {
+            state,
+            provider_runtime: None,
+            todo_state: Default::default(),
+            conversation_id: "conversation".to_string(),
+            tool_conversation_id: "conversation".to_string(),
+            depth: 0,
+            interactive_host: false,
+            run_id: "run".to_string(),
+            message_id: "message".to_string(),
+            generation: 1,
+            provider: test_provider(base_url),
+            model: "test-model".to_string(),
+            history: Default::default(),
+            tools: vec![native_read_file_tool()],
+            blocked_tool_calls: Vec::new(),
+            plan_state: Default::default(),
+            mcp_tool_ids: Vec::new(),
+            mcp_server_ids: Vec::new(),
+            settings: Settings::default(),
+            effective_chat_tools: ChatToolsConfig::default(),
+            language: "zh-CN".to_string(),
+            thinking_enabled: false,
+            thinking_level: None,
+            web_search_mode: crate::chat::types::WebSearchMode::Off,
+            max_output_tokens: 1024,
+            retry_attempts: 1,
+            runtime_context: None,
+            request_projection: None,
+            provider_tools_fallback_prompt: Default::default(),
+            initial_cache_usage: None,
+            initial_anchor_total_tokens: None,
+            initial_anchor_trailing_estimate: 0,
+        },
     }
 }
 
@@ -840,11 +868,7 @@ fn planning_tool_call_sse_events() -> Vec<String> {
 }
 
 /// 把一份非流式 chat-completion JSON 固件转成等价的 SSE 事件序列。
-///
-/// 「要完整结果」的模型调用现在**一律走流式线**（`generate_via_stream_collect`，理由见
-/// planning.rs 上 `call_chat_completion_output_with_usage` 的注释）。
-/// 固件用非流式 JSON 写着更好读，所以在这里做一次机械转换，而不是把每个测试都手抄成 SSE。
-fn sse_from_completion_json(body: &str) -> Vec<String> {
+pub(crate) fn sse_from_completion_json(body: &str) -> Vec<String> {
     let parsed: Value = serde_json::from_str(body).expect("mock body must be valid JSON");
     let message = &parsed["choices"][0]["message"];
     let mut events = Vec::new();
@@ -886,6 +910,27 @@ fn sse_from_completion_json(body: &str) -> Vec<String> {
     events
 }
 
+struct ToolRoundContext<'a> {
+    pub(crate) conversation_id: &'a str,
+    pub(crate) run_id: &'a str,
+    pub(crate) message_id: &'a str,
+    pub(crate) provider: &'a crate::settings::ModelProvider,
+    pub(crate) model: &'a str,
+    pub(crate) generation: u64,
+    pub(crate) round: u32,
+    pub(crate) depth: u8,
+    pub(crate) tool_conversation_id: &'a str,
+    pub(crate) plan_state: &'a crate::chat::types::AgentPlanState,
+    pub(crate) mcp_tool_ids: &'a [(String, String)],
+    pub(crate) mcp_server_ids: &'a [String],
+    pub(crate) approval_policy: &'a str,
+    pub(crate) interactive_host: bool,
+    /// finish_reason of the generation that produced these tool calls. When
+    /// `"length"`, the model hit max_output_tokens and any tool-call JSON is
+    /// truncated — so we explain *that* instead of "invalid JSON, retry".
+    pub(crate) finish_reason: Option<FinishKind>,
+}
+
 fn test_round_context() -> ToolRoundContext<'static> {
     ToolRoundContext {
         conversation_id: "conversation",
@@ -901,6 +946,15 @@ fn test_round_context() -> ToolRoundContext<'static> {
         round: 1,
         depth: 0,
         tool_conversation_id: "conversation",
+        plan_state: {
+            static PLAN_STATE: std::sync::LazyLock<crate::chat::types::AgentPlanState> =
+                std::sync::LazyLock::new(crate::chat::types::AgentPlanState::default);
+            &PLAN_STATE
+        },
+        mcp_tool_ids: &[],
+        mcp_server_ids: &[],
+        approval_policy: "auto",
+        interactive_host: false,
         finish_reason: None,
     }
 }
@@ -962,11 +1016,10 @@ fn visible_tool_segment_calls_skip_hidden_disabled_builtin_feedback() {
 
 #[tokio::test]
 async fn disabled_tool_feedback_lists_remaining_tools_without_disabling_file_access() {
-    let host = TestHost::default();
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost::default());
+    let executor = Arc::new(RecordingExecutor::default());
     let mut settings = Settings::default();
     settings.chat_tools.approval_policy = "auto".into();
-    let mut cache = skills::SkillRunContext::default();
     let result = execute_tool_round(
         &host,
         &executor,
@@ -978,10 +1031,9 @@ async fn disabled_tool_feedback_lists_remaining_tools_without_disabling_file_acc
             pending_tool_call("disabled_bash", "bash"),
             pending_tool_call("available_read", "read"),
         ],
-        &mut cache,
     )
     .await;
-    let feedback = result.response_messages[0]["content"].as_str().unwrap();
+    let feedback = result.response_messages[0].text_content();
     assert!(feedback.contains("Available tools: read"), "{feedback}");
     assert!(feedback.contains("this tool only"), "{feedback}");
     assert_eq!(executor.events(), vec!["start:read", "finish:read"]);
@@ -989,25 +1041,71 @@ async fn disabled_tool_feedback_lists_remaining_tools_without_disabling_file_acc
     assert_eq!(result.tool_records[0].status, ToolCallStatus::Success);
 }
 
-#[test]
-fn reasoning_segment_order_precedes_text_in_same_step() {
-    let mut builder = SegmentBuilder::new();
-    let reasoning = builder.reserve(
-        ChatMessageSegmentKind::Reasoning,
-        ChatMessageSegmentPhase::ToolLoop,
-        Some(1),
-        Some(1),
-        "step_1_reasoning",
-    );
-    let text = builder.reserve(
-        ChatMessageSegmentKind::Text,
-        ChatMessageSegmentPhase::ToolLoop,
-        Some(1),
-        Some(1),
-        "step_1_text",
-    );
-
-    assert!(reasoning.order < text.order);
+#[tokio::test]
+async fn tool_round_passes_parent_plan_and_mcp_authority_to_native_dispatch() {
+    struct InspectContext;
+    impl ToolExecutor for InspectContext {
+        fn call<'a>(
+            &'a self,
+            progress: &'a crate::chat::agent::execute::ToolProgress,
+            ctx: &'a ToolExecutionContext<'a>,
+            _: &'a ChatToolDefinition,
+            _: Value,
+        ) -> super::super::execute::ToolExecutorFuture<'a> {
+            Box::pin(async move {
+                let native = crate::mcp::registry::NativeToolContext::from_execution(
+                    ctx,
+                    progress.control.clone(),
+                );
+                assert_eq!(
+                    native.plan_state.mode,
+                    crate::chat::types::AgentPlanMode::Plan
+                );
+                assert_eq!(native.plan_state.plan.as_deref(), Some("approved snapshot"));
+                assert_eq!(native.mcp_tool_ids.len(), 1);
+                assert_eq!(native.mcp_tool_ids[0].0, "allowed");
+                assert_eq!(native.mcp_tool_ids[0].1, "mcp__allowed__read");
+                assert_eq!(native.mcp_server_ids.len(), 1);
+                assert_eq!(native.mcp_server_ids[0], "allowed");
+                assert_eq!(native.approval_policy, "readonly_auto_sensitive_confirm");
+                assert!(native.interactive_host);
+                assert_eq!(
+                    native.control.as_ref().unwrap().invocation_id(),
+                    progress.control.invocation_id()
+                );
+                Ok(super::super::execute::AgentToolOutput::default())
+            })
+        }
+    }
+    let plan = crate::chat::types::AgentPlanState {
+        mode: crate::chat::types::AgentPlanMode::Plan,
+        plan: Some("approved snapshot".into()),
+        ..Default::default()
+    };
+    let tool_ids = vec![("allowed".to_string(), "mcp__allowed__read".to_string())];
+    let server_ids = vec!["allowed".to_string()];
+    let context = ToolRoundContext {
+        plan_state: &plan,
+        mcp_tool_ids: &tool_ids,
+        mcp_server_ids: &server_ids,
+        approval_policy: "readonly_auto_sensitive_confirm",
+        interactive_host: true,
+        ..test_round_context()
+    };
+    let mut settings = Settings::default();
+    settings.chat_tools.approval_policy = "auto".into();
+    let result = execute_tool_round(
+        &Arc::new(TestHost::default()),
+        &Arc::new(InspectContext),
+        &settings,
+        context,
+        &[native_read_file_tool()],
+        &[],
+        vec![pending_tool_call("call", "read")],
+    )
+    .await;
+    assert_eq!(result.tool_records.len(), 1);
+    assert_eq!(result.tool_records[0].status, ToolCallStatus::Success);
 }
 
 fn test_mcp_tool(name: &str, annotations: Value) -> ChatToolDefinition {
@@ -1025,10 +1123,14 @@ fn test_mcp_tool(name: &str, annotations: Value) -> ChatToolDefinition {
     }
 }
 
-fn tool_call_ids(messages: &[Value]) -> Vec<&str> {
+fn tool_call_ids(messages: &[ModelMessage]) -> Vec<&str> {
     messages
         .iter()
-        .filter_map(|message| message.get("tool_call_id").and_then(Value::as_str))
+        .flat_map(|message| &message.content)
+        .filter_map(|part| match part {
+            MessagePart::ToolResult { tool_call_id, .. } => Some(tool_call_id.as_str()),
+            _ => None,
+        })
         .collect()
 }
 
@@ -1037,11 +1139,11 @@ async fn tool_image_follow_up_waits_for_all_results_across_batches_and_errors() 
     // Regression: read(image) + bash produced tool/read, user/image, tool/bash.
     // Strict providers reject the image turn with "No tool output found" for bash.
     for trailing in ["web_fetch", "bash", "missing_tool"] {
-        let host = TestHost::default();
-        let executor = RecordingExecutor {
+        let host = Arc::new(TestHost::default());
+        let executor = Arc::new(RecordingExecutor {
             image_after_read: true,
             ..Default::default()
-        };
+        });
         let mut settings = Settings::default();
         settings.chat_tools.approval_policy = "auto".into();
         let tools = vec![
@@ -1049,7 +1151,6 @@ async fn tool_image_follow_up_waits_for_all_results_across_batches_and_errors() 
             native_web_fetch_tool(),
             native_run_command_tool(),
         ];
-        let mut skill_context = skills::SkillRunContext::default();
         let result = execute_tool_round(
             &host,
             &executor,
@@ -1061,32 +1162,31 @@ async fn tool_image_follow_up_waits_for_all_results_across_batches_and_errors() 
                 pending_tool_call("call_read", "read"),
                 pending_tool_call("call_next", trailing),
             ],
-            &mut skill_context,
         )
         .await;
         assert!(!result.cancelled);
         assert_eq!(result.response_messages.len(), 3);
-        assert_eq!(result.response_messages[0]["tool_call_id"], "call_read");
+        assert_eq!(tool_call_ids(&result.response_messages)[0], "call_read");
         assert_eq!(
-            result.response_messages[1]["tool_call_id"], "call_next",
+            tool_call_ids(&result.response_messages)[1],
+            "call_next",
             "No tool output found for call_next before image turn ({trailing})"
         );
-        assert_eq!(
-            result.response_messages[2]["content"][0]["type"],
-            "image_url"
-        );
+        assert!(matches!(
+            result.response_messages[2].content[0],
+            MessagePart::Image { .. }
+        ));
     }
 }
 
 #[tokio::test]
 async fn tool_round_runs_parallel_eligible_tools_concurrently_and_keeps_result_order() {
-    let host = TestHost::default();
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost::default());
+    let executor = Arc::new(RecordingExecutor::default());
     let mut settings = Settings::default();
     // This regression exercises scheduling after explicit authorization, not approval prompts.
     settings.chat_tools.approval_policy = "auto".into();
     let tools = vec![native_read_file_tool(), native_web_fetch_tool()];
-    let mut skill_context = skills::SkillRunContext::default();
 
     let result = execute_tool_round(
         &host,
@@ -1099,7 +1199,6 @@ async fn tool_round_runs_parallel_eligible_tools_concurrently_and_keeps_result_o
             pending_tool_call("call_read", "read"),
             pending_tool_call("call_fetch", "web_fetch"),
         ],
-        &mut skill_context,
     )
     .await;
 
@@ -1115,15 +1214,11 @@ async fn tool_round_runs_parallel_eligible_tools_concurrently_and_keeps_result_o
     );
     assert_eq!(result.response_messages.len(), 2);
     assert_eq!(
-        result.response_messages[0]
-            .get("tool_call_id")
-            .and_then(Value::as_str),
+        tool_call_ids(&result.response_messages).get(0).copied(),
         Some("call_read")
     );
     assert_eq!(
-        result.response_messages[1]
-            .get("tool_call_id")
-            .and_then(Value::as_str),
+        tool_call_ids(&result.response_messages).get(1).copied(),
         Some("call_fetch")
     );
     assert_eq!(result.tool_records.len(), 2);
@@ -1155,8 +1250,8 @@ fn write_tools_stay_outside_parallel_whitelist() {
 
 #[tokio::test]
 async fn tool_round_runs_read_only_mcp_tools_concurrently() {
-    let host = TestHost::default();
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost::default());
+    let executor = Arc::new(RecordingExecutor::default());
     let mut settings = Settings::default();
     // This regression exercises scheduling after explicit authorization, not approval prompts.
     settings.chat_tools.approval_policy = "auto".into();
@@ -1164,7 +1259,6 @@ async fn tool_round_runs_read_only_mcp_tools_concurrently() {
         test_mcp_tool("search_a", serde_json::json!({ "readOnlyHint": true })),
         test_mcp_tool("search_b", serde_json::json!({ "readOnlyHint": true })),
     ];
-    let mut skill_context = skills::SkillRunContext::default();
 
     let result = execute_tool_round(
         &host,
@@ -1177,7 +1271,6 @@ async fn tool_round_runs_read_only_mcp_tools_concurrently() {
             pending_tool_call("call_mcp_a", "search_a"),
             pending_tool_call("call_mcp_b", "search_b"),
         ],
-        &mut skill_context,
     )
     .await;
 
@@ -1194,12 +1287,11 @@ async fn tool_round_runs_read_only_mcp_tools_concurrently() {
 
 #[tokio::test]
 async fn tool_round_keeps_ask_user_serial_between_parallel_safe_tools() {
-    let host = TestHost::default();
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost::default());
+    let executor = Arc::new(RecordingExecutor::default());
     let settings = Settings::default();
     let mut tools = vec![native_read_file_tool(), native_web_fetch_tool()];
     crate::chat::ask_user::append_tool_definitions(&mut tools);
-    let mut skill_context = skills::SkillRunContext::default();
 
     let result = execute_tool_round(
         &host,
@@ -1213,7 +1305,6 @@ async fn tool_round_keeps_ask_user_serial_between_parallel_safe_tools() {
             pending_tool_call("call_ask", "ask_user"),
             pending_tool_call("call_fetch", "web_fetch"),
         ],
-        &mut skill_context,
     )
     .await;
 
@@ -1250,15 +1341,14 @@ async fn tool_round_keeps_ask_user_serial_between_parallel_safe_tools() {
 
 #[tokio::test]
 async fn tool_round_keeps_destructive_mcp_tools_serial() {
-    let host = TestHost::default();
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost::default());
+    let executor = Arc::new(RecordingExecutor::default());
     let mut settings = Settings::default();
     settings.chat_tools.approval_policy = "auto".to_string();
     let tools = vec![test_mcp_tool(
         "write_remote",
         serde_json::json!({ "destructiveHint": true }),
     )];
-    let mut skill_context = skills::SkillRunContext::default();
 
     let result = execute_tool_round(
         &host,
@@ -1271,7 +1361,6 @@ async fn tool_round_keeps_destructive_mcp_tools_serial() {
             pending_tool_call("call_mcp_write_1", "write_remote"),
             pending_tool_call("call_mcp_write_2", "write_remote"),
         ],
-        &mut skill_context,
     )
     .await;
 
@@ -1284,15 +1373,14 @@ async fn tool_round_keeps_destructive_mcp_tools_serial() {
 
 #[tokio::test]
 async fn tool_round_keeps_open_world_mcp_tools_serial_even_when_read_only() {
-    let host = TestHost::default();
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost::default());
+    let executor = Arc::new(RecordingExecutor::default());
     let mut settings = Settings::default();
     settings.chat_tools.approval_policy = "auto".to_string();
     let tools = vec![test_mcp_tool(
         "remote_search",
         serde_json::json!({ "readOnlyHint": true, "openWorldHint": true }),
     )];
-    let mut skill_context = skills::SkillRunContext::default();
 
     let result = execute_tool_round(
         &host,
@@ -1305,7 +1393,6 @@ async fn tool_round_keeps_open_world_mcp_tools_serial_even_when_read_only() {
             pending_tool_call("call_mcp_remote_1", "remote_search"),
             pending_tool_call("call_mcp_remote_2", "remote_search"),
         ],
-        &mut skill_context,
     )
     .await;
 
@@ -1318,13 +1405,12 @@ async fn tool_round_keeps_open_world_mcp_tools_serial_even_when_read_only() {
 
 #[tokio::test]
 async fn tool_round_preserves_unknown_and_invalid_call_order() {
-    let host = TestHost::default();
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost::default());
+    let executor = Arc::new(RecordingExecutor::default());
     let mut settings = Settings::default();
     // This regression exercises scheduling after explicit authorization, not approval prompts.
     settings.chat_tools.approval_policy = "auto".into();
     let tools = vec![native_read_file_tool(), native_web_fetch_tool()];
-    let mut skill_context = skills::SkillRunContext::default();
     let mut invalid_fetch = pending_tool_call("call_bad_args", "web_fetch");
     invalid_fetch.arguments_parse_error = Some("expected compact object".to_string());
 
@@ -1343,7 +1429,6 @@ async fn tool_round_preserves_unknown_and_invalid_call_order() {
             invalid_fetch,
             pending_tool_call("call_final", "read"),
         ],
-        &mut skill_context,
     )
     .await;
 
@@ -1412,9 +1497,9 @@ async fn tool_round_preserves_unknown_and_invalid_call_order() {
     let unknown_message = result
         .response_messages
         .iter()
-        .find(|message| message["tool_call_id"] == "call_missing")
+        .find(|message| matches!(&message.content[0], MessagePart::ToolResult { tool_call_id, .. } if tool_call_id == "call_missing"))
         .expect("unknown tool response present");
-    let content = unknown_message["content"].as_str().unwrap_or_default();
+    let content = unknown_message.text_content();
     assert!(content.contains("Unknown tool: missing_tool"), "{content}");
     assert!(content.contains("Available tools:"), "{content}");
     assert!(content.contains("read"), "{content}");
@@ -1425,11 +1510,10 @@ async fn tool_round_preserves_unknown_and_invalid_call_order() {
 async fn tool_round_matches_capitalized_tool_names_case_insensitively() {
     // Cursor 系模型（grok-composer 等）会按训练时的大写工具名出牌（Read/Grep）。
     // 唯一命中时按声明工具执行，不走未知工具路径。
-    let host = TestHost::default();
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost::default());
+    let executor = Arc::new(RecordingExecutor::default());
     let settings = Settings::default();
     let tools = vec![native_read_file_tool(), native_web_fetch_tool()];
-    let mut skill_context = skills::SkillRunContext::default();
 
     let result = execute_tool_round(
         &host,
@@ -1439,7 +1523,6 @@ async fn tool_round_matches_capitalized_tool_names_case_insensitively() {
         &tools,
         &[],
         vec![pending_tool_call("call_cap_read", "Read")],
-        &mut skill_context,
     )
     .await;
 
@@ -1461,12 +1544,11 @@ async fn tool_round_matches_capitalized_tool_names_case_insensitively() {
 
 #[tokio::test]
 async fn tool_round_records_plan_blocked_tool_as_skipped() {
-    let host = TestHost::default();
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost::default());
+    let executor = Arc::new(RecordingExecutor::default());
     let settings = Settings::default();
     let tools = vec![native_read_file_tool()];
     let blocked = vec![native_run_command_tool()];
-    let mut skill_context = skills::SkillRunContext::default();
 
     let result = execute_tool_round(
         &host,
@@ -1476,16 +1558,13 @@ async fn tool_round_records_plan_blocked_tool_as_skipped() {
         &tools,
         &blocked,
         vec![pending_tool_call("call_bash", "bash")],
-        &mut skill_context,
     )
     .await;
 
     assert_eq!(executor.max_active(), 0);
     assert_eq!(result.response_messages.len(), 1);
     assert!(result.response_messages[0]
-        .get("content")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
+        .text_content()
         .contains("blocked in Plan mode"));
     assert_eq!(result.tool_records.len(), 1);
     let record = &result.tool_records[0];
@@ -1503,11 +1582,10 @@ async fn tool_round_records_plan_blocked_tool_as_skipped() {
 
 #[tokio::test]
 async fn tool_round_cancels_unstarted_calls_after_running_tool_is_cancelled() {
-    let host = TestHost::cancelling_after(Duration::from_millis(5));
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost::cancelling_after(Duration::from_millis(5)));
+    let executor = Arc::new(RecordingExecutor::default());
     let settings = Settings::default();
     let tools = vec![native_read_file_tool(), native_run_command_tool()];
-    let mut skill_context = skills::SkillRunContext::default();
 
     let result = execute_tool_round(
         &host,
@@ -1520,7 +1598,6 @@ async fn tool_round_cancels_unstarted_calls_after_running_tool_is_cancelled() {
             pending_tool_call("call_read", "read"),
             pending_tool_call("call_bash", "bash"),
         ],
-        &mut skill_context,
     )
     .await;
 
@@ -1553,94 +1630,12 @@ async fn tool_round_cancels_unstarted_calls_after_running_tool_is_cancelled() {
     );
 }
 
-#[test]
-fn cancelled_tool_round_result_preserves_replay_messages_for_storage() {
-    let tool_record = ToolCallRecord {
-        id: "call_read".to_string(),
-        name: "read".to_string(),
-        source: "native".to_string(),
-        server_id: None,
-        arguments: "{}".to_string(),
-        status: ToolCallStatus::Cancelled,
-        result_preview: None,
-        error: Some("Tool call cancelled".to_string()),
-        duration_ms: Some(5),
-        started_at: Some(10),
-        completed_at: Some(11),
-        round: 1,
-        sensitive: false,
-        artifacts: Vec::new(),
-        trace_id: Some("run".to_string()),
-        span_id: Some("tool_round_1_call_read".to_string()),
-        structured_content: None,
-    };
-    let assistant_message = serde_json::json!({
-        "role": "assistant",
-        "content": Value::Null,
-        "tool_calls": [{
-            "id": "call_read",
-            "type": "function",
-            "function": {
-                "name": "read",
-                "arguments": "{}",
-            }
-        }],
-    });
-    let tool_response = tool_message("call_read".to_string(), "Tool call cancelled");
-    let result = cancelled_tool_round_run_result(
-        &["planning".to_string()],
-        vec![tool_record.clone()],
-        vec![ChatMessageSegment {
-            id: "seg_1000_tool_call_read".to_string(),
-            kind: ChatMessageSegmentKind::Tool,
-            phase: ChatMessageSegmentPhase::ToolLoop,
-            order: 1000,
-            step_number: Some(1),
-            round: Some(1),
-            text: None,
-            tool_call_id: Some("call_read".to_string()),
-        }],
-        vec![assistant_message.clone(), tool_response.clone()],
-    );
-
-    assert!(result.content.is_empty());
-    assert_eq!(result.reasoning.as_deref(), Some("planning"));
-    assert_eq!(result.tool_records.len(), 1);
-    assert!(result.segments.iter().any(|segment| {
-        segment.kind == ChatMessageSegmentKind::Tool
-            && segment.tool_call_id.as_deref() == Some("call_read")
-    }));
-    assert!(!result
-        .segments
-        .iter()
-        .any(|segment| segment.kind == ChatMessageSegmentKind::Text));
-    assert!(matches!(
-        result.tool_records[0].status,
-        ToolCallStatus::Cancelled
-    ));
-    assert_eq!(result.api_messages, vec![assistant_message, tool_response]);
-    assert_eq!(
-        result.api_messages[0]
-            .get("tool_calls")
-            .and_then(Value::as_array)
-            .map(Vec::len),
-        Some(1)
-    );
-    assert_eq!(
-        result.api_messages[1]
-            .get("tool_call_id")
-            .and_then(Value::as_str),
-        Some("call_read")
-    );
-}
-
 #[tokio::test]
 async fn tool_round_keeps_serial_only_tools_non_overlapping() {
-    let host = TestHost::default();
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost::default());
+    let executor = Arc::new(RecordingExecutor::default());
     let settings = Settings::default();
     let tools = vec![native_run_command_tool()];
-    let mut skill_context = skills::SkillRunContext::default();
 
     let result = execute_tool_round(
         &host,
@@ -1653,7 +1648,6 @@ async fn tool_round_keeps_serial_only_tools_non_overlapping() {
             pending_tool_call("call_bash_1", "bash"),
             pending_tool_call("call_bash_2", "bash"),
         ],
-        &mut skill_context,
     )
     .await;
 
@@ -1664,15 +1658,11 @@ async fn tool_round_keeps_serial_only_tools_non_overlapping() {
     );
     assert_eq!(result.response_messages.len(), 2);
     assert_eq!(
-        result.response_messages[0]
-            .get("tool_call_id")
-            .and_then(Value::as_str),
+        tool_call_ids(&result.response_messages).get(0).copied(),
         Some("call_bash_1")
     );
     assert_eq!(
-        result.response_messages[1]
-            .get("tool_call_id")
-            .and_then(Value::as_str),
+        tool_call_ids(&result.response_messages).get(1).copied(),
         Some("call_bash_2")
     );
 }
@@ -1707,126 +1697,6 @@ fn fallback_responses_are_bilingual() {
         );
 }
 
-/// Fallback A (helper level, deterministic): a planning stream dies while tool
-/// argument drafts are in flight; the run result must mark every draft record
-/// as error, emit the bilingual fallback, and finish with stream_outcome "error".
-#[test]
-fn tool_planning_failed_run_result_marks_drafts_error_and_emits_fallback() {
-    let state = test_app_state();
-    let config = test_run_config(&state, "http://127.0.0.1:9/v1");
-    let host = TestHost::default();
-
-    let mut segment_builder = SegmentBuilder::new();
-    let _reasoning_segment = segment_builder.reserve(
-        ChatMessageSegmentKind::Reasoning,
-        ChatMessageSegmentPhase::ToolLoop,
-        Some(1),
-        Some(1),
-        "step_1_reasoning",
-    );
-    let planning_text_segment = segment_builder.reserve(
-        ChatMessageSegmentKind::Text,
-        ChatMessageSegmentPhase::ToolLoop,
-        Some(1),
-        Some(1),
-        "step_1_text",
-    );
-    let tracker = ToolCallDraftTracker::new(
-        vec![native_write_file_tool()],
-        1,
-        Some(1),
-        segment_builder.next_order(),
-    );
-    let mut sink = AgentStreamSink::new(
-        &host,
-        "conversation",
-        "run",
-        "message",
-        true,
-        None,
-        None,
-        Some(tracker.clone()),
-        None,
-    );
-    sink.emit(StreamPart::ToolCallStart {
-        id: "call_write".to_string(),
-        name: "write".to_string(),
-    })
-    .expect("tool call start should emit");
-    sink.emit(StreamPart::ToolCallDelta {
-        id: "call_write".to_string(),
-        delta: "{\"path\":\"large.html\",\"content\":\"".to_string(),
-    })
-    .expect("tool call delta should emit");
-    assert!(tracker.has_started());
-
-    let result = tool_planning_failed_run_result(
-        &host,
-        &config,
-        segment_builder,
-        planning_text_segment,
-        tracker,
-        &["planning thought".to_string()],
-        Vec::new(),
-        "Chat tools planning read body failed".to_string(),
-    );
-
-    let fallback = tool_planning_failed_fallback_response("zh-CN");
-    assert_eq!(result.stream_outcome, "error");
-    assert_eq!(result.content, fallback);
-    assert_eq!(result.reasoning.as_deref(), Some("planning thought"));
-    assert_eq!(result.tool_records.len(), 1);
-    assert_eq!(result.tool_records[0].id, "call_write");
-    assert!(matches!(
-        result.tool_records[0].status,
-        ToolCallStatus::Error
-    ));
-    assert_eq!(
-        result.tool_records[0].error.as_deref(),
-        Some("Chat tools planning read body failed")
-    );
-    assert!(result.tool_records[0].completed_at.is_some());
-
-    // The error record was re-emitted through the host (after the pending draft).
-    let emitted = host.recorded_tool_records();
-    let last_emitted = emitted.last().expect("error record emitted");
-    assert_eq!(last_emitted.id, "call_write");
-    assert!(matches!(last_emitted.status, ToolCallStatus::Error));
-
-    // Draft tool segment is preserved and the fallback text segment is
-    // synthesis-phase with no round.
-    assert!(result.segments.iter().any(|segment| {
-        segment.kind == ChatMessageSegmentKind::Tool
-            && segment.tool_call_id.as_deref() == Some("call_write")
-    }));
-    let fallback_segment = result
-        .segments
-        .iter()
-        .find(|segment| segment.kind == ChatMessageSegmentKind::Text)
-        .expect("fallback text segment");
-    assert_eq!(fallback_segment.phase, ChatMessageSegmentPhase::Synthesis);
-    assert_eq!(fallback_segment.round, None);
-    assert_eq!(fallback_segment.text.as_deref(), Some(fallback.as_str()));
-
-    // Fallback delta.
-    assert!(host
-        .recorded_deltas()
-        .iter()
-        .any(|delta| delta.delta == fallback));
-
-    // The final assistant message is pushed unconditionally here.
-    assert_eq!(result.api_messages.len(), 1);
-    assert_eq!(
-        result.api_messages[0]
-            .get("content")
-            .and_then(Value::as_str),
-        Some(fallback.as_str())
-    );
-
-    // The whole turn is preserved: exactly the one failed tool record.
-    assert_eq!(result.tool_records.len(), 1);
-}
-
 /// Fallback A (integration): the provider stream breaks mid-connection after a
 /// tool-call draft has started; run_agent_loop must return Ok with
 /// stream_outcome "error" instead of bubbling an invoke error.
@@ -1838,8 +1708,8 @@ async fn run_loop_stream_planning_interrupt_after_tool_draft_returns_error_resul
         ])]);
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
-    let host = TestHost::default();
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost::default());
+    let executor = Arc::new(RecordingExecutor::default());
 
     let result = run_agent_loop(config, &host, &executor)
         .await
@@ -1867,9 +1737,88 @@ async fn run_loop_stream_planning_interrupt_after_tool_draft_returns_error_resul
     );
 }
 
-/// An HTTP error and an interrupted established stream consume the same budget.
+#[derive(Default)]
+struct ProviderTestSink {
+    retries: Vec<crate::chat::agent::events::RetryStatus>,
+    resets: usize,
+}
+
+impl crate::chat::model::StreamSink for ProviderTestSink {
+    fn emit(&mut self, _: StreamPart) -> Result<(), crate::chat::model::ModelError> {
+        Ok(())
+    }
+}
+
+impl crate::chat::agent::provider_runtime::ModelOutputSink for ProviderTestSink {
+    fn request_started(&mut self, _: &crate::chat::agent::provider_runtime::ModelCall) {}
+    fn retry(&mut self, status: crate::chat::agent::events::RetryStatus) {
+        self.retries.push(status);
+    }
+    fn reset_attempt(&mut self) {
+        self.resets += 1;
+    }
+    fn draft_snapshot(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+}
+
+#[tokio::test]
+async fn stream_request_none_reaches_provider_wire() {
+    use crate::chat::agent::provider_runtime::{ModelCall, ModelDelivery, ModelRuntime};
+    use crate::chat::model::{GenerateOptions, ModelTool, RequestMetadata, ToolChoice};
+    let server = MockModelServer::start(vec![MockResponse::Sse(vec![
+        r#"{"choices":[{"delta":{"content":"finished"},"finish_reason":"stop"}]}"#.into(),
+        "[DONE]".into(),
+    ])]);
+    let state = test_app_state();
+    let provider = test_provider(&server.base_url);
+    let runtime = crate::chat::model::agent_runtime::AppAgentModel::new(&state, &provider, 1);
+    let output = runtime
+        .generate(
+            ModelCall {
+                capabilities: None,
+                provider_id: provider.id.clone(),
+                model: "test-model".into(),
+                history: vec![RuntimeMessage::text(
+                    crate::chat::model::ModelRole::User,
+                    "hello",
+                )],
+                tools: vec![ModelTool {
+                    name: "read".into(),
+                    description: String::new(),
+                    input_schema: serde_json::json!({"type":"object"}),
+                }],
+                options: GenerateOptions {
+                    tool_choice: ToolChoice::None,
+                    thinking_enabled: false,
+                    max_tokens: 100,
+                    ..Default::default()
+                },
+                metadata: RequestMetadata {
+                    label: "forced finalization".into(),
+                    conversation_id: Some("conversation".into()),
+                    message_id: Some("message".into()),
+                    ..Default::default()
+                },
+                delivery: ModelDelivery::Streamed,
+            },
+            &mut ProviderTestSink::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        output.finish_reason.as_ref().map(|reason| reason.kind),
+        Some(crate::chat::model::FinishKind::Stop)
+    );
+    let body: Value = serde_json::from_str(&server.captured_bodies()[0]).unwrap();
+    assert_eq!(body["tool_choice"], "none");
+    assert!(body.get("tools").is_none());
+}
+
 #[tokio::test]
 async fn model_request_shares_retry_budget_across_http_and_stream_failures() {
+    use crate::chat::agent::provider_runtime::{ModelCall, ModelDelivery, ModelRuntime};
+    use crate::chat::model::{GenerateOptions, RequestMetadata};
     for recover in [true, false] {
         let final_response = if recover {
             MockResponse::Sse(sse_from_completion_json(
@@ -1881,44 +1830,48 @@ async fn model_request_shares_retry_budget_across_http_and_stream_failures() {
         let server = MockModelServer::start(vec![
             MockResponse::Status(503, "unavailable".into()),
             MockResponse::SseInterrupt(vec![
-                serde_json::json!({"choices":[{"delta":{"content":"partial"}}]}).to_string(),
+                serde_json::json!({"choices":[{"delta":{"content":"partial 🌱", "reasoning_content":"discarded thought"}}]}).to_string(),
             ]),
             final_response,
         ]);
         let state = test_app_state();
-        let config = test_run_config(&state, &server.base_url);
-        let host = TestHost::default();
-        let result = config
-            .provider_runtime
-            .stream(crate::chat::agent::provider_runtime::StreamRequest {
-                host: &host,
-                provider: &config.provider,
-                model: &config.model,
-                messages: vec![serde_json::json!({"role":"user", "content":"hello"})],
-                tools: None,
-                retry_attempts: 3,
-                thinking_enabled: false,
-                thinking_level: None,
-                builtin_web_search: false,
-                max_output_tokens: 100,
-                conversation_id: &config.conversation_id,
-                run_id: &config.run_id,
-                message_id: &config.message_id,
-                generation: config.generation,
-                label: "Budget test",
-                policy: crate::chat::agent::types::AgentStreamPolicy::SynthesisAlwaysDone,
-                text_segment: None,
-                reasoning_segment: None,
-                tool_draft_tracker: None,
-                web_search_tracker: None,
-            })
+        let provider = test_provider(&server.base_url);
+        let runtime = crate::chat::model::agent_runtime::AppAgentModel::new(&state, &provider, 3);
+        let mut sink = ProviderTestSink::default();
+        let result = runtime
+            .generate(
+                ModelCall {
+                    capabilities: None,
+                    provider_id: provider.id.clone(),
+                    model: "test-model".into(),
+                    history: vec![RuntimeMessage::text(
+                        crate::chat::model::ModelRole::User,
+                        "hello",
+                    )],
+                    tools: Vec::new(),
+                    options: GenerateOptions {
+                        thinking_enabled: false,
+                        max_tokens: 100,
+                        ..Default::default()
+                    },
+                    metadata: RequestMetadata {
+                        label: "Budget test".into(),
+                        conversation_id: Some("conversation".into()),
+                        message_id: Some("message".into()),
+                        ..Default::default()
+                    },
+                    delivery: ModelDelivery::Streamed,
+                },
+                &mut sink,
+            )
             .await;
         assert_eq!(result.is_ok(), recover);
         if let Ok(output) = result {
-            assert_eq!(output.content, "recovered");
+            assert_eq!(output.text, "recovered");
+            assert!(output.reasoning.is_none());
         }
         assert_eq!(server.captured_bodies().len(), 3);
-        let progress = host.retry_statuses.lock().unwrap();
+        let progress = &sink.retries;
         assert_eq!(
             progress
                 .iter()
@@ -1926,7 +1879,7 @@ async fn model_request_shares_retry_budget_across_http_and_stream_failures() {
                 .collect::<Vec<_>>(),
             vec![(1, 2), (2, 2)]
         );
-        assert_eq!(host.discarded_attempts.lock().unwrap().len(), 1);
+        assert_eq!(sink.resets, 1);
     }
 }
 
@@ -1978,8 +1931,8 @@ async fn run_loop_reconnects_current_request_without_replaying_tools() {
         let state = test_app_state();
         let mut config = test_run_config(&state, &server.base_url);
         config.retry_attempts = 3;
-        let host = TestHost::default();
-        let executor = RecordingExecutor::default();
+        let host = Arc::new(TestHost::default());
+        let executor = Arc::new(RecordingExecutor::default());
         let result = run_agent_loop(config, &host, &executor)
             .await
             .expect("reconnect must recover");
@@ -2034,13 +1987,13 @@ async fn stream_reconnect_is_bounded_and_cancelable_during_backoff() {
         let state = test_app_state();
         let mut config = test_run_config(&state, &server.base_url);
         config.retry_attempts = 3;
-        let host = if cancel {
+        let host = Arc::new(if cancel {
             TestHost::cancelling_after(Duration::from_millis(100))
         } else {
             TestHost::default()
-        };
+        });
         let started = std::time::Instant::now();
-        let executor = RecordingExecutor::default();
+        let executor = Arc::new(RecordingExecutor::default());
         let result = run_agent_loop(config, &host, &executor)
             .await
             .expect("terminal result");
@@ -2074,8 +2027,8 @@ async fn http_backoff_reports_progress_without_restarting_the_run() {
         let mut config = test_run_config(&state, &server.base_url);
         config.tools.clear();
         config.retry_attempts = 2;
-        let host = TestHost::default();
-        let result = run_agent_loop(config, &host, &RecordingExecutor::default())
+        let host = Arc::new(TestHost::default());
+        let result = run_agent_loop(config, &host, &Arc::new(RecordingExecutor::default()))
             .await
             .expect("HTTP backoff recovers");
         assert_eq!(result.content, "recovered");
@@ -2116,8 +2069,8 @@ async fn completed_stream_survives_proxy_disconnect_without_replay() {
         let mut config = test_run_config(&state, &server.base_url);
         config.tools.clear();
         config.provider.api_format = format.into();
-        let host = TestHost::default();
-        let executor = RecordingExecutor::default();
+        let host = Arc::new(TestHost::default());
+        let executor = Arc::new(RecordingExecutor::default());
         let result = tokio::time::timeout(Duration::from_secs(1), run_agent_loop(config, &host, &executor)).await.expect("completed stream must not wait for HTTP close")
             .unwrap_or_else(|err| panic!("{format}: completed response failed: {err}"));
         assert_eq!(result.content, "complete", "{format}");
@@ -2210,13 +2163,13 @@ async fn preview_feedback_uses_each_answer_arms_provider_and_model() {
             ]
         }))
         .unwrap();
-        let state = test_app_state();
-        let executor = PreviewFeedbackExecutor {
-            state: &state,
-            settings: &settings,
+        let state = Arc::new(test_app_state());
+        let executor = Arc::new(PreviewFeedbackExecutor {
+            state: state.clone(),
+            settings: settings.clone(),
             conversation,
             png_base64: png_base64.clone(),
-        };
+        });
         let mut vision = test_run_config(&state, &vision_server.base_url);
         vision.conversation_id = "conv_multi".into();
         vision.tool_conversation_id = "conv_multi".into();
@@ -2235,8 +2188,8 @@ async fn preview_feedback_uses_each_answer_arms_provider_and_model() {
         text.model = "text-model".into();
         text.settings = settings.clone();
         text.tools = vec![crate::mcp::types::native_html_preview_tool()];
-        let vision_host = TestHost::default();
-        let text_host = TestHost::default();
+        let vision_host = Arc::new(TestHost::default());
+        let text_host = Arc::new(TestHost::default());
         let (vision_result, text_result) = tokio::join!(
             run_agent_loop(vision, &vision_host, &executor),
             run_agent_loop(text, &text_host, &executor),
@@ -2294,11 +2247,11 @@ async fn tool_image_follow_up_recovery_keeps_question_and_language() {
     config.runtime_messages[1] = serde_json::json!({"role":"user", "content":[
         {"type":"text", "text":"有GLM的官方群吗？"}
     ]});
-    let executor = RecordingExecutor {
+    let executor = Arc::new(RecordingExecutor {
         image_after_read: true,
         ..Default::default()
-    };
-    let result = run_agent_loop(config, &TestHost::default(), &executor)
+    });
+    let result = run_agent_loop(config, &Arc::new(TestHost::default()), &executor)
         .await
         .unwrap();
     assert_eq!(result.stream_outcome, "recovered");
@@ -2326,18 +2279,18 @@ async fn run_loop_stream_synthesis_failure_preserves_tool_records_with_fallback(
     ]);
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
-    let host = TestHost::default();
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost::default());
+    let executor = Arc::new(RecordingExecutor::default());
 
     let result = run_agent_loop(config, &host, &executor)
         .await
         .expect("synthesis failure after tool records must not bubble Err");
 
     // 框架恢复:合成被拒(400)后不再吐静态"失败"文案,而是用已收集的工具结果兜底。
-    let recovered = crate::chat::agent::recovery::assemble_results_from_tool_records(
-        &result.tool_records,
+    let recovered = crate::chat::recovery_policy::assemble_results_from_tool_records(
+        &result.raw_tool_records,
         "zh-CN",
-        crate::chat::agent::recovery::FailureKind::InvalidRequest,
+        crate::chat::recovery_policy::FailureKind::InvalidRequest,
     );
     assert!(recovered.contains("result:read"));
     assert_eq!(result.stream_outcome, "recovered");
@@ -2384,15 +2337,19 @@ async fn run_loop_stream_synthesis_failure_preserves_tool_records_with_fallback(
 /// returns Ok("cancelled") without a synthetic assistant response.
 #[tokio::test]
 async fn run_loop_stream_synthesis_cancelled_returns_cancelled_without_placeholder() {
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let cancel_on_request = cancel_flag.clone();
     let server = MockModelServer::start(vec![
         MockResponse::Sse(planning_tool_call_sse_events()),
-        MockResponse::SseThenHang(Vec::new()),
+        MockResponse::ForRequest(Box::new(move |_| {
+            cancel_on_request.store(true, Ordering::SeqCst);
+            MockResponse::SseThenHang(Vec::new())
+        })),
     ]);
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    let host = TestHost::with_cancel_flag(cancel_flag.clone());
-    let executor = CancelAfterToolExecutor { cancel_flag };
+    let host = Arc::new(TestHost::with_cancel_flag(cancel_flag));
+    let executor = Arc::new(RecordingExecutor::default());
 
     let result = run_agent_loop(config, &host, &executor)
         .await
@@ -2434,8 +2391,8 @@ async fn run_loop_stream_synthesis_cancelled_keeps_partial_content() {
     ]);
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
-    let host = TestHost::cancelling_on_first_text_delta();
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost::cancelling_on_first_text_delta());
+    let executor = Arc::new(RecordingExecutor::default());
 
     let result = run_agent_loop(config, &host, &executor)
         .await
@@ -2470,8 +2427,8 @@ async fn run_loop_planning_top_cancelled_preserves_gathered_tool_records() {
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
     // Cancellation is observed at the next loop boundary.
-    let host = TestHost::cancelling_on_persist();
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost::cancelling_on_persist());
+    let executor = Arc::new(RecordingExecutor::default());
 
     let result = run_agent_loop(config, &host, &executor)
         .await
@@ -2509,8 +2466,8 @@ async fn run_loop_stream_planning_cancelled_keeps_partial_text() {
     ])]);
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
-    let host = TestHost::cancelling_on_first_text_delta();
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost::cancelling_on_first_text_delta());
+    let executor = Arc::new(RecordingExecutor::default());
 
     let result = run_agent_loop(config, &host, &executor)
         .await
@@ -2541,8 +2498,8 @@ async fn run_loop_stream_planning_cancelled_orders_reasoning_before_text() {
         ])]);
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
-    let host = TestHost::cancelling_on_first_text_delta();
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost::cancelling_on_first_text_delta());
+    let executor = Arc::new(RecordingExecutor::default());
 
     let result = run_agent_loop(config, &host, &executor)
         .await
@@ -2578,8 +2535,8 @@ async fn run_loop_stream_planning_cancelled_with_no_text_returns_cancelled() {
     let server = MockModelServer::start(vec![MockResponse::SseThenHang(Vec::new())]);
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
-    let host = TestHost::cancelling_after(Duration::from_millis(20));
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost::cancelling_after(Duration::from_millis(20)));
+    let executor = Arc::new(RecordingExecutor::default());
 
     let result = run_agent_loop(config, &host, &executor)
         .await
@@ -2600,8 +2557,8 @@ async fn run_loop_stream_plain_synthesis_cancelled_keeps_partial_text() {
     let state = test_app_state();
     let mut config = test_run_config(&state, &server.base_url);
     config.tools = Vec::new();
-    let host = TestHost::cancelling_on_first_text_delta();
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost::cancelling_on_first_text_delta());
+    let executor = Arc::new(RecordingExecutor::default());
 
     let result = run_agent_loop(config, &host, &executor)
         .await
@@ -2627,20 +2584,23 @@ struct HugeResultExecutor {
 impl ToolExecutor for HugeResultExecutor {
     fn call<'a>(
         &'a self,
+        _progress: &'a crate::chat::agent::execute::ToolProgress,
         _ctx: &'a ToolExecutionContext<'a>,
-        _tool: &'a ChatToolDefinition,
+        tool: &'a ChatToolDefinition,
         _arguments: Value,
-        _skill_context: Option<&'a mut skills::SkillRunContext>,
     ) -> super::super::execute::ToolExecutorFuture<'a> {
         Box::pin(async move {
-            Ok(McpToolCallResult {
-                content: "A".repeat(self.chars),
-                is_error: false,
-                raw: Value::Null,
-                artifacts: Vec::new(),
-                structured_content: None,
-                follow_up_user_messages: Vec::new(),
-            })
+            crate::chat::tool_output::from_mcp(
+                tool,
+                crate::mcp::types::McpToolCallResult {
+                    content: "A".repeat(self.chars),
+                    is_error: false,
+                    raw: Value::Null,
+                    artifacts: Vec::new(),
+                    structured_content: None,
+                    follow_up_user_messages: Vec::new(),
+                },
+            )
         })
     }
 }
@@ -2698,8 +2658,8 @@ async fn run_loop_l2_compacts_old_history_keeps_current_round_raw() {
             "content": format!("history {i}")
         }));
     }
-    let host = TestHost::default();
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost::default());
+    let executor = Arc::new(RecordingExecutor::default());
 
     let result = run_agent_loop(config, &host, &executor)
         .await
@@ -2788,9 +2748,13 @@ async fn run_loop_compaction_snapshot_excludes_system_prompt() {
         serde_json::json!({ "role": "user", "content": "请读取文件", "_ui_message_id": "current_user" }),
     ];
 
-    let result = run_agent_loop(config, &TestHost::default(), &RecordingExecutor::default())
-        .await
-        .expect("compacted run completes");
+    let result = run_agent_loop(
+        config,
+        &Arc::new(TestHost::default()),
+        &Arc::new(RecordingExecutor::default()),
+    )
+    .await
+    .expect("compacted run completes");
     assert_eq!(result.content, "读取文件后的回答。");
 
     let replay = result
@@ -2849,8 +2813,8 @@ async fn run_loop_usage_anchor_triggers_compaction_when_estimate_below_budget() 
     // config 锚点：上一轮 provider 实报 prompt=40000（> 预算 34976）→ 触发压缩。
     config.initial_anchor_total_tokens = Some(40_000);
     config.initial_anchor_trailing_estimate = 0;
-    let host = TestHost::default();
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost::default());
+    let executor = Arc::new(RecordingExecutor::default());
 
     let result = run_agent_loop(config, &host, &executor)
         .await
@@ -2893,8 +2857,8 @@ async fn run_loop_no_anchor_skips_compaction_when_estimate_below_budget() {
         }));
     }
     // 无锚点（默认 None）。
-    let host = TestHost::default();
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost::default());
+    let executor = Arc::new(RecordingExecutor::default());
 
     let result = run_agent_loop(config, &host, &executor)
         .await
@@ -2922,8 +2886,8 @@ async fn run_loop_without_usage_does_not_publish_local_estimates() {
     let mut config = test_run_config(&state, &server.base_url);
     config.initial_anchor_total_tokens = Some(10);
     config.initial_anchor_trailing_estimate = 0;
-    let host = TestHost::default();
-    let result = run_agent_loop(config, &host, &RecordingExecutor::default())
+    let host = Arc::new(TestHost::default());
+    let result = run_agent_loop(config, &host, &Arc::new(RecordingExecutor::default()))
         .await
         .expect("run completes");
     assert!(host.recorded_context_ticks().is_empty());
@@ -2962,8 +2926,8 @@ async fn run_loop_reports_last_request_occupancy_and_weighted_cache_without_accu
         serde_json::json!({ "role": "system", "content": "system prompt" }),
         serde_json::json!({ "role": "user", "content": "a".repeat(4_000) }),
     ];
-    let host = TestHost::default();
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost::default());
+    let executor = Arc::new(RecordingExecutor::default());
 
     let result = run_agent_loop(config, &host, &executor)
         .await
@@ -3002,8 +2966,8 @@ async fn run_loop_persists_partial_assistant_after_completed_tool_round() {
     ]);
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
-    let host = TestHost::default();
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost::default());
+    let executor = Arc::new(RecordingExecutor::default());
 
     let result = run_agent_loop(config, &host, &executor)
         .await
@@ -3034,6 +2998,98 @@ async fn run_loop_persists_partial_assistant_after_completed_tool_round() {
     assert!(result.tool_records.iter().any(|r| r.id == "call_read"));
 }
 
+#[tokio::test]
+async fn task_call_is_checkpointed_before_execution_without_an_unanswered_provider_call() {
+    struct CheckpointExecutor {
+        host: Arc<TestHost>,
+        arguments: String,
+    }
+    impl ToolExecutor for CheckpointExecutor {
+        fn call<'a>(
+            &'a self,
+            _progress: &'a crate::chat::agent::execute::ToolProgress,
+            _ctx: &'a ToolExecutionContext<'a>,
+            tool: &'a ChatToolDefinition,
+            _arguments: Value,
+        ) -> super::super::execute::ToolExecutorFuture<'a> {
+            Box::pin(async move {
+                if tool.name != "task" {
+                    return crate::chat::tool_output::from_mcp(
+                        tool,
+                        crate::mcp::types::McpToolCallResult {
+                            content: "Read result".into(),
+                            ..Default::default()
+                        },
+                    );
+                }
+                let drafts = self.host.persisted_drafts.lock().unwrap();
+                let (records, messages) =
+                    drafts.last().expect("checkpoint precedes task execution");
+                let task = records
+                    .iter()
+                    .find(|record| record.id == "call_task")
+                    .unwrap();
+                assert_eq!(task.name, "task");
+                assert_eq!(task.source, "native");
+                assert_eq!(task.status, ToolCallStatus::Pending);
+                assert_eq!(task.arguments, self.arguments);
+                assert!(
+                    messages.len() >= 2,
+                    "completed prior tool work remains replayable"
+                );
+                assert!(
+                    !serde_json::to_string(messages)
+                        .unwrap()
+                        .contains("call_task"),
+                    "the incomplete tool-call message must not enter replay"
+                );
+                crate::chat::tool_output::from_mcp(
+                    tool,
+                    crate::mcp::types::McpToolCallResult {
+                        content: "Task result".into(),
+                        ..Default::default()
+                    },
+                )
+            })
+        }
+    }
+
+    let arguments = serde_json::json!({
+        "context":"shared", "tasks":[{"name":"Worker","task":"x".repeat(2048),"solutionSpace":"read only"}]
+    }).to_string();
+    let call = serde_json::json!({"choices":[{"delta":{"tool_calls":[
+        {"index":0,"id":"call_task","function":{"name":"task","arguments":arguments}}
+    ]}}]})
+    .to_string();
+    let server = MockModelServer::start(vec![
+        MockResponse::Sse(planning_tool_call_sse_events()),
+        MockResponse::Sse(vec![
+            call,
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#.into(),
+            "[DONE]".into(),
+        ]),
+        MockResponse::Sse(vec![
+            r#"{"choices":[{"delta":{"content":"Finished"}}]}"#.into(),
+            "[DONE]".into(),
+        ]),
+    ]);
+    let state = test_app_state();
+    let mut config = test_run_config(&state, &server.base_url);
+    config.tools = vec![
+        native_read_file_tool(),
+        crate::chat::sub_agent::task::tool_definition(&[], &Settings::default()),
+    ];
+    let host = Arc::new(TestHost::default());
+    let executor = Arc::new(CheckpointExecutor {
+        host: host.clone(),
+        arguments,
+    });
+    let result = run_agent_loop(config, &host, &executor)
+        .await
+        .expect("run completes");
+    assert_eq!(result.stream_outcome, "completed");
+}
+
 /// 运行中「立刻引导」：轮首注入的用户插话必须①进下一次模型请求，②在时间线上留一张
 /// `user_steer` 卡（否则用户说过的话在历史里查无此人），③随 api_messages 落盘让下一轮回放不丢。
 #[tokio::test]
@@ -3049,8 +3105,8 @@ async fn run_loop_steering_injects_user_message_and_emits_card() {
     ]);
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
-    let host = TestHost::with_steering("steer-1", "别用 grep，改用 rg");
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost::with_steering("steer-1", "别用 grep，改用 rg"));
+    let executor = Arc::new(RecordingExecutor::default());
 
     let result = run_agent_loop(config, &host, &executor)
         .await
@@ -3068,7 +3124,7 @@ async fn run_loop_steering_injects_user_message_and_emits_card() {
     // ② 卡片：实时发过一条，且留在 run 结果里（→ 落盘到 assistant 消息的 tool_calls）。
     let steer_card = |records: &[ToolCallRecord]| {
         records.iter().any(|record| {
-            record.name == crate::chat::agent::STEER_TOOL_NAME
+            record.name == crate::chat::agent_presentation::STEER_TOOL_NAME
                 && record.source == "native"
                 && record
                     .structured_content
@@ -3091,7 +3147,7 @@ async fn run_loop_steering_injects_user_message_and_emits_card() {
     let card_id = result
         .tool_records
         .iter()
-        .find(|record| record.name == crate::chat::agent::STEER_TOOL_NAME)
+        .find(|record| record.name == crate::chat::agent_presentation::STEER_TOOL_NAME)
         .map(|record| record.id.clone())
         .expect("steer record present");
     assert!(
@@ -3134,11 +3190,11 @@ async fn run_loop_steering_delivers_one_message_per_round() {
     ]);
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
-    let host = TestHost::with_steering_batches(vec![vec![
+    let host = Arc::new(TestHost::with_steering_batches(vec![vec![
         SteeringMessage::new("steer-a".into(), "第一条：先跑测试").expect("non-blank"),
         SteeringMessage::new("steer-b".into(), "第二条：再改文档").expect("non-blank"),
-    ]]);
-    let executor = RecordingExecutor::default();
+    ]]));
+    let executor = Arc::new(RecordingExecutor::default());
 
     let result = run_agent_loop(config, &host, &executor)
         .await
@@ -3158,7 +3214,7 @@ async fn run_loop_steering_delivers_one_message_per_round() {
     let steer_ids: Vec<_> = result
         .tool_records
         .iter()
-        .filter(|record| record.name == crate::chat::agent::STEER_TOOL_NAME)
+        .filter(|record| record.name == crate::chat::agent_presentation::STEER_TOOL_NAME)
         .filter_map(|record| {
             record
                 .structured_content
@@ -3176,12 +3232,25 @@ async fn run_loop_steering_delivers_one_message_per_round() {
 /// assistant 消息、run 继续跑下一轮送达插话，而不是收束后靠前端把话重发成新消息。
 #[tokio::test]
 async fn run_loop_final_answer_with_pending_steering_continues() {
+    let host = Arc::new(TestHost::default());
+    let host_during_request = host.clone();
     let server = MockModelServer::start(vec![
-        // Round 1：模型直接给终答（无工具调用）。
-        MockResponse::Sse(vec![
-            r#"{"choices":[{"delta":{"content":"先答一版。"}}]}"#.to_string(),
-            "[DONE]".to_string(),
-        ]),
+        MockResponse::ForRequest(Box::new(move |body| {
+            assert!(!body.contains("README"));
+            host_during_request
+                .steering
+                .lock()
+                .unwrap()
+                .push_back(vec![SteeringMessage::new(
+                    "steer-late".into(),
+                    "顺便把 README 也更新",
+                )
+                .expect("non-blank")]);
+            MockResponse::Sse(vec![
+                r#"{"choices":[{"delta":{"content":"先答一版。"}}]}"#.to_string(),
+                "[DONE]".to_string(),
+            ])
+        })),
         // Round 2：带着插话续答。
         MockResponse::Sse(vec![
             r#"{"choices":[{"delta":{"content":"补充完毕。"}}]}"#.to_string(),
@@ -3190,13 +3259,7 @@ async fn run_loop_final_answer_with_pending_steering_continues() {
     ]);
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
-    // 时序：轮首取信箱时是空的（批 1），插话在终答流式期间到达（批 2 在
-    // FinalAnswer 边界的 steering_pending 检查被取到）。
-    let host = TestHost::with_steering_batches(vec![
-        Vec::new(),
-        vec![SteeringMessage::new("steer-late".into(), "顺便把 README 也更新").expect("non-blank")],
-    ]);
-    let executor = RecordingExecutor::default();
+    let executor = Arc::new(RecordingExecutor::default());
 
     let result = run_agent_loop(config, &host, &executor)
         .await
@@ -3235,8 +3298,165 @@ async fn run_loop_final_answer_with_pending_steering_continues() {
     assert!(result
         .tool_records
         .iter()
-        .any(|record| record.name == crate::chat::agent::STEER_TOOL_NAME));
+        .any(|record| record.name == crate::chat::agent_presentation::STEER_TOOL_NAME));
     assert_eq!(result.stream_outcome, "completed");
+}
+
+#[tokio::test]
+async fn run_loop_final_injections_continue_and_preserve_delivery_ownership() {
+    let server = MockModelServer::start(vec![
+        MockResponse::Sse(planning_tool_call_sse_events()),
+        MockResponse::Sse(vec![
+            serde_json::json!({"choices":[{"delta":{"content":"intermediate answer"}}]})
+                .to_string(),
+            "[DONE]".into(),
+        ]),
+        MockResponse::Sse(vec![
+            serde_json::json!({"choices":[{"delta":{"content":"another candidate"}}]}).to_string(),
+            "[DONE]".into(),
+        ]),
+        final_answer_sse("final answer"),
+    ]);
+    let ordinary = serde_json::json!({"role":"user", "content":"new checkpoint input"});
+    let persisted = serde_json::json!({
+        "role":"user", "content":"already saved child result", "subagent_parent_persisted":true,
+    });
+    let tail = serde_json::json!({"role":"user", "content":"tail checkpoint input"});
+    let host = Arc::new(TestHost {
+        finishing_inputs: Mutex::new(
+            vec![
+                vec![ordinary.clone(), persisted.clone()],
+                vec![tail.clone()],
+            ]
+            .into(),
+        ),
+        ..TestHost::default()
+    });
+    let state = test_app_state();
+    let config = test_run_config(&state, &server.base_url);
+    let executor = Arc::new(RecordingExecutor::default());
+
+    let result = run_agent_loop(config, &host, &executor).await.unwrap();
+
+    assert_eq!(result.content, "final answer");
+    assert_eq!(result.stream_outcome, "completed");
+    assert_eq!(executor.events(), vec!["start:read", "finish:read"]);
+    assert_eq!(
+        result
+            .tool_records
+            .iter()
+            .filter(|record| record.id == "call_read")
+            .count(),
+        1
+    );
+    assert_eq!(host.recorded_persists().len(), 1);
+    let bodies = server.captured_bodies();
+    assert_eq!(bodies.len(), 4);
+    let continued: Value = serde_json::from_str(&bodies[2]).unwrap();
+    let messages = continued["messages"].as_array().unwrap();
+    let contents: Vec<_> = messages
+        .iter()
+        .filter_map(|message| message["content"].as_str())
+        .collect();
+    let expected = [
+        "intermediate answer",
+        "new checkpoint input",
+        "already saved child result",
+    ];
+    let mut positions = Vec::new();
+    for content in expected {
+        assert_eq!(contents.iter().filter(|text| **text == content).count(), 1);
+        positions.push(contents.iter().position(|text| *text == content).unwrap());
+    }
+    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(!contents.contains(&"tail checkpoint input"));
+    assert!(bodies[3].contains("tail checkpoint input"));
+    for content in [
+        "intermediate answer",
+        "another candidate",
+        "final answer",
+        "new checkpoint input",
+        "tail checkpoint input",
+    ] {
+        assert_eq!(
+            result
+                .api_messages
+                .iter()
+                .filter(|message| message["content"] == content)
+                .count(),
+            1
+        );
+    }
+    assert!(!result
+        .api_messages
+        .iter()
+        .any(|message| message["content"] == persisted["content"]));
+    assert_eq!(result.api_messages[result.api_messages.len() - 2], tail);
+    assert_eq!(
+        result.api_messages.last().unwrap()["content"],
+        "final answer"
+    );
+    let streamed: String = host
+        .recorded_deltas()
+        .iter()
+        .map(|delta| delta.delta.as_str())
+        .collect();
+    assert_eq!(streamed, "intermediate answeranother candidatefinal answer");
+}
+
+#[tokio::test]
+async fn recovery_followed_by_success_drops_stale_degraded_card() {
+    let server = MockModelServer::start(vec![
+        MockResponse::Sse(planning_tool_call_sse_events()),
+        MockResponse::Status(400, r#"{"error":"temporary failure"}"#.into()),
+        MockResponse::Sse(vec![
+            r#"{"choices":[{"delta":{"content":"final answer"}}]}"#.into(),
+            "[DONE]".into(),
+        ]),
+    ]);
+    let state = test_app_state();
+    let config = test_run_config(&state, &server.base_url);
+    let host = Arc::new(TestHost::with_follow_up_batches(vec![vec![
+        SteeringMessage::new("continue".into(), "Continue working").unwrap(),
+    ]]));
+    let executor = Arc::new(RecordingExecutor::default());
+    let result = run_agent_loop(config, &host, &executor).await.unwrap();
+    assert_eq!(result.stream_outcome, "completed");
+    assert_eq!(result.content, "final answer");
+    assert!(result.degraded.is_none());
+    assert_eq!(server.captured_bodies().len(), 3);
+    assert!(
+        result.api_messages.iter().any(|message| {
+            message["role"] == "assistant"
+                && crate::chat::model::openai_message_text_content(message)
+                    .is_some_and(|text| text.contains("工具调用") || text.contains("tool call"))
+        }),
+        "the recovered candidate must remain in API history"
+    );
+    assert!(!result.segments.iter().any(|s| s
+        .text
+        .as_deref()
+        .is_some_and(|t| t.contains("temporary failure"))));
+    assert!(result.tool_records.iter().any(|r| r.id == "call_read"));
+}
+
+#[tokio::test]
+async fn run_loop_empty_planning_response_fails_without_executing_tools() {
+    let server = MockModelServer::start(vec![
+        MockResponse::Sse(vec!["[DONE]".into()]),
+        MockResponse::Sse(vec!["[DONE]".into()]),
+    ]);
+    let state = test_app_state();
+    let config = test_run_config(&state, &server.base_url);
+    let host = Arc::new(TestHost::default());
+    let executor = Arc::new(RecordingExecutor::default());
+
+    let error = run_agent_loop(config, &host, &executor).await.unwrap_err();
+
+    assert!(error.contains("empty assistant response"));
+    assert_eq!(server.captured_bodies().len(), 2);
+    assert!(executor.events().is_empty());
+    assert!(host.recorded_persists().is_empty());
 }
 
 /// 内置循环的原生 follow-up：终答时信箱有下一轮消息 ⇒ 吸收终答、注入 `user_follow_up`
@@ -3255,12 +3475,10 @@ async fn run_loop_final_answer_with_pending_follow_up_continues() {
     ]);
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
-    let host = TestHost::with_follow_up_batches(vec![vec![SteeringMessage::new(
-        "follow-late".into(),
-        "顺便把 README 也更新",
-    )
-    .expect("non-blank")]]);
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost::with_follow_up_batches(vec![vec![
+        SteeringMessage::new("follow-late".into(), "顺便把 README 也更新").expect("non-blank"),
+    ]]));
+    let executor = Arc::new(RecordingExecutor::default());
 
     let result = run_agent_loop(config, &host, &executor)
         .await
@@ -3280,11 +3498,11 @@ async fn run_loop_final_answer_with_pending_follow_up_continues() {
     assert!(result
         .tool_records
         .iter()
-        .any(|record| record.name == crate::chat::agent::FOLLOW_UP_TOOL_NAME));
+        .any(|record| record.name == crate::chat::agent_presentation::FOLLOW_UP_TOOL_NAME));
     assert!(result
         .tool_records
         .iter()
-        .all(|record| record.name != crate::chat::agent::STEER_TOOL_NAME));
+        .all(|record| record.name != crate::chat::agent_presentation::STEER_TOOL_NAME));
     assert_eq!(result.stream_outcome, "completed");
 }
 
@@ -3304,12 +3522,10 @@ async fn run_loop_follow_up_waits_until_final_answer() {
     ]);
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
-    let host = TestHost::with_follow_up_batches(vec![vec![SteeringMessage::new(
-        "follow-after-tools".into(),
-        "再改 README",
-    )
-    .expect("non-blank")]]);
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost::with_follow_up_batches(vec![vec![
+        SteeringMessage::new("follow-after-tools".into(), "再改 README").expect("non-blank"),
+    ]]));
+    let executor = Arc::new(RecordingExecutor::default());
 
     let result = run_agent_loop(config, &host, &executor)
         .await
@@ -3338,8 +3554,82 @@ async fn run_loop_follow_up_waits_until_final_answer() {
     assert!(result
         .tool_records
         .iter()
-        .any(|record| record.name == crate::chat::agent::FOLLOW_UP_TOOL_NAME));
+        .any(|record| record.name == crate::chat::agent_presentation::FOLLOW_UP_TOOL_NAME));
     assert_eq!(result.stream_outcome, "completed");
+}
+
+#[tokio::test]
+async fn run_loop_dsml_calls_keep_ids_and_reject_truncated_batches() {
+    for finish in ["stop", "length"] {
+        let text = concat!(
+            "Reading the file.\n",
+            "<|DSML|tool_calls><|DSML|invoke name=\"read\">",
+            "<|DSML|parameter name=\"path\" string=\"true\">fixture.txt</|DSML|parameter>",
+            "</|DSML|invoke></|DSML|tool_calls>",
+        );
+        let server = MockModelServer::start(vec![
+            MockResponse::Sse(vec![
+                serde_json::json!({"choices":[{"delta":{"content":text}}]}).to_string(),
+                serde_json::json!({
+                    "choices":[{"delta":{},"finish_reason":finish}],
+                    "usage":{"prompt_tokens":10,"completion_tokens":3,"total_tokens":13},
+                })
+                .to_string(),
+                "[DONE]".into(),
+            ]),
+            final_answer_sse("finished"),
+        ]);
+        let state = test_app_state();
+        let config = test_run_config(&state, &server.base_url);
+        let host = Arc::new(TestHost::default());
+        let executor = Arc::new(RecordingExecutor::default());
+
+        let result = run_agent_loop(config, &host, &executor).await.unwrap();
+
+        assert_eq!(result.content, "finished");
+        let bodies = server.captured_bodies();
+        assert_eq!(bodies.len(), 2);
+        let next: Value = serde_json::from_str(&bodies[1]).unwrap();
+        let messages = next["messages"].as_array().unwrap();
+        let assistant = messages
+            .iter()
+            .find(|message| message["tool_calls"].is_array())
+            .unwrap();
+        let calls = assistant["tool_calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 1);
+        let id = calls[0]["id"].as_str().unwrap();
+        assert!(!id.is_empty());
+        assert_eq!(calls[0]["function"]["name"], "read");
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message["tool_call_id"] == id)
+                .count(),
+            1
+        );
+        assert_eq!(
+            result
+                .tool_records
+                .iter()
+                .filter(|record| record.id == id)
+                .count(),
+            1
+        );
+        assert!(!assistant["content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("DSML"));
+        assert_eq!(assistant["content"], "Reading the file.");
+        if finish == "length" {
+            assert!(executor.events().is_empty());
+            assert!(result
+                .tool_records
+                .iter()
+                .any(|record| record.id == id && matches!(record.status, ToolCallStatus::Error)));
+        } else {
+            assert_eq!(executor.events(), vec!["start:read", "finish:read"]);
+        }
+    }
 }
 
 /// 对齐 pi failToolCallsFromTruncatedMessage：finish_reason=="length" 时整批工具调用作废
@@ -3362,8 +3652,8 @@ async fn run_loop_length_truncated_tool_calls_fail_whole_batch() {
     ]);
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
-    let host = TestHost::default();
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost::default());
+    let executor = Arc::new(RecordingExecutor::default());
 
     let result = run_agent_loop(config, &host, &executor)
         .await
@@ -3437,8 +3727,8 @@ async fn run_loop_rejects_compaction_when_retained_images_exceed_request_budget(
     config
         .runtime_messages
         .push(serde_json::json!({"role":"user","content":images}));
-    let host = TestHost::default();
-    let result = run_agent_loop(config, &host, &RecordingExecutor::default())
+    let host = Arc::new(TestHost::default());
+    let result = run_agent_loop(config, &host, &Arc::new(RecordingExecutor::default()))
         .await
         .unwrap();
     assert!(
@@ -3491,6 +3781,11 @@ async fn run_loop_layer2_replaces_old_history_with_summary() {
     }));
     let huge = "B".repeat(80_000);
     config.runtime_messages.push(serde_json::json!({
+        "role": "assistant", "content": "",
+        "tool_calls": [{"id": "old_call", "type": "function",
+            "function": {"name": "read_file", "arguments": "{}"}}]
+    }));
+    config.runtime_messages.push(serde_json::json!({
         "role": "tool", "tool_call_id": "old_call", "content": huge
     }));
     for i in 0..8 {
@@ -3499,8 +3794,8 @@ async fn run_loop_layer2_replaces_old_history_with_summary() {
             "content": format!("recent history {i}")
         }));
     }
-    let host = TestHost::default();
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost::default());
+    let executor = Arc::new(RecordingExecutor::default());
 
     let result = run_agent_loop(config, &host, &executor)
         .await
@@ -3584,6 +3879,11 @@ async fn run_loop_compaction_summary_streams_on_streaming_only_provider() {
     }));
     let huge = "C".repeat(80_000);
     config.runtime_messages.push(serde_json::json!({
+        "role": "assistant", "content": "",
+        "tool_calls": [{"id": "old_call", "type": "function",
+            "function": {"name": "read_file", "arguments": "{}"}}]
+    }));
+    config.runtime_messages.push(serde_json::json!({
         "role": "tool", "tool_call_id": "old_call", "content": huge
     }));
     for i in 0..8 {
@@ -3592,8 +3892,8 @@ async fn run_loop_compaction_summary_streams_on_streaming_only_provider() {
             "content": format!("recent history {i}")
         }));
     }
-    let host = TestHost::default();
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost::default());
+    let executor = Arc::new(RecordingExecutor::default());
 
     let result = run_agent_loop(config, &host, &executor)
         .await
@@ -3687,6 +3987,48 @@ fn over_budget_config<'a>(state: &'a AppState, base_url: &str) -> AgentRunConfig
     config
 }
 
+#[tokio::test]
+async fn compaction_checkpoints_old_history_and_keeps_concurrent_input() {
+    for fail in [false, true] {
+        let mut responses = vec![MockResponse::Sse(vec![
+            long_summary_sse_tagged("CHECKPOINT_SUMMARY"),
+            "[DONE]".into(),
+        ])];
+        if !fail {
+            responses.push(final_answer_sse("candidate"));
+            responses.push(final_answer_sse("completed"));
+        }
+        let server = MockModelServer::start(responses);
+        let state = test_app_state();
+        let config = over_budget_config(&state, &server.base_url);
+        let old = config.runtime_messages.clone();
+        let incoming = serde_json::json!({"role":"user", "content":"arrived during compaction"});
+        let host = Arc::new(TestHost {
+            capture_compaction: true,
+            fail_compaction_checkpoint: fail,
+            compaction_incoming: Mutex::new(Some(incoming.clone())),
+            ..Default::default()
+        });
+        let result = run_agent_loop(config, &host, &Arc::new(RecordingExecutor::default())).await;
+        let checkpoints = host.compaction_checkpoints.lock().unwrap();
+        assert_eq!(checkpoints.len(), 1);
+        assert_eq!(checkpoints[0], old);
+        if fail {
+            assert!(result
+                .err()
+                .unwrap()
+                .contains("checkpoint persistence failed"));
+            assert_eq!(server.captured_bodies().len(), 1);
+        } else {
+            let result = result.unwrap();
+            assert!(!server.captured_bodies()[1].contains("arrived during compaction"));
+            assert!(server.captured_bodies()[2].contains("arrived during compaction"));
+            assert!(result.api_messages.contains(&incoming));
+            assert!(result.compacted_history.unwrap().contains(&incoming));
+        }
+    }
+}
+
 /// ZCode policy: a failed automatic compaction does not end the turn. The request goes
 /// out uncompacted (the budget keeps a safety margin below the window) and the failure
 /// only feeds the conversation-level circuit breaker.
@@ -3701,9 +4043,9 @@ async fn run_loop_failed_auto_compaction_still_answers() {
         final_answer_sse("未压缩也照常回答。"),
     ]);
     let state = test_app_state();
-    let host = TestHost::default();
+    let host = Arc::new(TestHost::default());
     let config = over_budget_config(&state, &server.base_url);
-    let result = run_agent_loop(config, &host, &RecordingExecutor::default())
+    let result = run_agent_loop(config, &host, &Arc::new(RecordingExecutor::default()))
         .await
         .expect("a failed compaction must not fail the run");
 
@@ -3732,12 +4074,12 @@ async fn run_loop_failed_auto_compaction_still_answers() {
 async fn run_loop_auto_compaction_circuit_breaker_pauses_and_resets() {
     let server = MockModelServer::start(vec![final_answer_sse("熔断中直接回答。")]);
     let state = test_app_state();
-    let host = TestHost::default();
+    let host = Arc::new(TestHost::default());
     *host.auto_compact_failures.lock().unwrap() = 3;
     let result = run_agent_loop(
         over_budget_config(&state, &server.base_url),
         &host,
-        &RecordingExecutor::default(),
+        &Arc::new(RecordingExecutor::default()),
     )
     .await
     .unwrap();
@@ -3758,12 +4100,12 @@ async fn run_loop_auto_compaction_circuit_breaker_pauses_and_resets() {
         ]),
         final_answer_sse("压缩后回答。"),
     ]);
-    let host = TestHost::default();
+    let host = Arc::new(TestHost::default());
     *host.auto_compact_failures.lock().unwrap() = 2;
     run_agent_loop(
         over_budget_config(&state, &server.base_url),
         &host,
-        &RecordingExecutor::default(),
+        &Arc::new(RecordingExecutor::default()),
     )
     .await
     .unwrap();
@@ -3783,8 +4125,8 @@ async fn run_loop_skips_compaction_without_enough_history() {
     let mut config = over_budget_config(&state, &server.base_url);
     // Only one user group exists; it cannot be removed from the recent tail.
     config.runtime_messages.truncate(2);
-    let host = TestHost::default();
-    let result = run_agent_loop(config, &host, &RecordingExecutor::default())
+    let host = Arc::new(TestHost::default());
+    let result = run_agent_loop(config, &host, &Arc::new(RecordingExecutor::default()))
         .await
         .unwrap();
     assert_eq!(result.content, "直接回答。");
@@ -3806,9 +4148,9 @@ async fn run_loop_under_budget_sends_messages_untouched() {
     ]);
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
-    let host = TestHost::default();
+    let host = Arc::new(TestHost::default());
     // 默认窗口（test-model 无覆盖 → 200k fallback），小输出远不达 0.85。
-    let executor = HugeResultExecutor { chars: 600 };
+    let executor = Arc::new(HugeResultExecutor { chars: 600 });
 
     let result = run_agent_loop(config, &host, &executor)
         .await
@@ -3825,147 +4167,6 @@ async fn run_loop_under_budget_sends_messages_untouched() {
 }
 
 /// Fallback D: streamed synthesis returns an empty answer after tool results;
-#[tokio::test]
-async fn subagent_empty_planning_recovery_does_not_repeat_tool_work() {
-    let server = MockModelServer::start(vec![
-        MockResponse::Sse(planning_tool_call_sse_events()),
-        MockResponse::Sse(vec!["[DONE]".to_string()]),
-    ]);
-    let state = test_app_state();
-    let mut config = test_run_config(&state, &server.base_url);
-    config.depth = 1;
-    let host = TestHost::default();
-    let executor = RecordingExecutor::default();
-    let result = crate::chat::sub_agent::run_worker_loop(config, &host, &executor)
-        .await
-        .expect("shared recovery preserves a completed result");
-    assert_eq!(result.stream_outcome, "recovered");
-    assert_eq!(
-        executor.events(),
-        vec!["start:read", "finish:read"],
-        "completed tool work is never restarted"
-    );
-    let bodies = server.captured_bodies();
-    assert_eq!(
-        bodies.len(),
-        2,
-        "empty provider output recovers from existing tools, without a fresh worker run"
-    );
-    assert!(bodies
-        .iter()
-        .skip(1)
-        .all(|body| body.contains("result:read")));
-}
-
-#[tokio::test]
-async fn managed_worker_stop_keeps_tool_owned_until_it_returns() {
-    use crate::chat::sub_agent::runtime::{Profile, Runtime, Status};
-    struct HeldTool {
-        entered: Arc<tokio::sync::Notify>,
-        release: Arc<tokio::sync::Semaphore>,
-    }
-    impl ToolExecutor for HeldTool {
-        fn call<'a>(
-            &'a self,
-            _ctx: &'a ToolExecutionContext<'a>,
-            _tool: &'a ChatToolDefinition,
-            _arguments: Value,
-            _cache: Option<&'a mut skills::SkillRunContext>,
-        ) -> super::super::execute::ToolExecutorFuture<'a> {
-            Box::pin(async move {
-                self.entered.notify_one();
-                let _permit = self.release.acquire().await.unwrap();
-                Ok(McpToolCallResult {
-                    content: "read completed".into(),
-                    is_error: false,
-                    raw: Value::Null,
-                    artifacts: vec![],
-                    structured_content: None,
-                    follow_up_user_messages: vec![],
-                })
-            })
-        }
-    }
-    let server = MockModelServer::start(vec![MockResponse::Sse(planning_tool_call_sse_events())]);
-    let directory = tempfile::tempdir().unwrap();
-    let runtime = Arc::new(Runtime::open(directory.path().into()).unwrap());
-    runtime.set_limit(1);
-    let record = runtime
-        .start(
-            "conv_a",
-            "parent",
-            "request",
-            "worker",
-            Profile::default(),
-            "read",
-        )
-        .unwrap();
-    let host = TestHost {
-        managed: Some((runtime.clone(), record.clone())),
-        ..TestHost::default()
-    };
-    let entered = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Semaphore::new(0));
-    let executor = HeldTool {
-        entered: entered.clone(),
-        release: release.clone(),
-    };
-    let url = server.base_url.clone();
-    runtime.spawn_task(&record, async move {
-        let state = test_app_state();
-        let mut config = test_run_config(&state, &url);
-        config.depth = 1;
-        let result = crate::chat::sub_agent::run_worker_loop(config, &host, &executor).await?;
-        Ok((result.content, None))
-    });
-    tokio::time::timeout(Duration::from_secs(10), entered.notified())
-        .await
-        .unwrap();
-    runtime
-        .stop("conv_a", &record.id, &record.current().id, true)
-        .unwrap();
-    sleep(Duration::from_millis(150)).await;
-    assert_eq!(
-        runtime.get("conv_a", &record.id).unwrap().current().status,
-        Status::Stopping
-    );
-    assert!(runtime
-        .start(
-            "conv_a",
-            "parent",
-            "other",
-            "worker",
-            Profile::default(),
-            "read"
-        )
-        .is_err());
-    release.add_permits(1);
-    let mut events = runtime.subscribe();
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while runtime
-            .get("conv_a", &record.id)
-            .unwrap()
-            .current()
-            .status
-            .active()
-        {
-            events.changed().await.unwrap();
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(
-        runtime.get("conv_a", &record.id).unwrap().current().status,
-        Status::Interrupted
-    );
-    assert_eq!(
-        server.captured_bodies().len(),
-        1,
-        "stop prevents the next model step"
-    );
-}
-
-/// Fallback D: streamed synthesis returns an empty answer after tool results;
 /// the loop substitutes the bilingual fallback and completes normally
 /// (stream_outcome "completed", not "error").
 #[tokio::test]
@@ -3978,17 +4179,17 @@ async fn run_loop_stream_synthesis_empty_output_uses_fallback_and_completes() {
     ]);
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
-    let host = TestHost::default();
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost::default());
+    let executor = Arc::new(RecordingExecutor::default());
 
     let result = run_agent_loop(config, &host, &executor)
         .await
         .expect("empty synthesis with tool records must not bubble Err");
 
-    let recovered = crate::chat::agent::recovery::assemble_results_from_tool_records(
-        &result.tool_records,
+    let recovered = crate::chat::recovery_policy::assemble_results_from_tool_records(
+        &result.raw_tool_records,
         "zh-CN",
-        crate::chat::agent::recovery::FailureKind::Empty,
+        crate::chat::recovery_policy::FailureKind::Empty,
     );
     assert!(recovered.contains("result:read"));
     assert_eq!(result.stream_outcome, "completed");
@@ -4024,17 +4225,17 @@ async fn run_loop_nonstream_synthesis_failure_preserves_tool_records_with_fallba
     ]);
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
-    let host = TestHost::default();
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost::default());
+    let executor = Arc::new(RecordingExecutor::default());
 
     let result = run_agent_loop(config, &host, &executor)
         .await
         .expect("non-stream synthesis failure after tool records must not bubble Err");
 
-    let recovered = crate::chat::agent::recovery::assemble_results_from_tool_records(
-        &result.tool_records,
+    let recovered = crate::chat::recovery_policy::assemble_results_from_tool_records(
+        &result.raw_tool_records,
         "zh-CN",
-        crate::chat::agent::recovery::FailureKind::InvalidRequest,
+        crate::chat::recovery_policy::FailureKind::InvalidRequest,
     );
     assert!(recovered.contains("result:read"));
     assert_eq!(result.stream_outcome, "recovered");
@@ -4102,8 +4303,11 @@ async fn run_loop_overflow_recovery_compacts_and_retries_success() {
             serde_json::json!({ "role": "assistant", "content": archived_work("earlier answer") }),
         ],
     );
-    let host = TestHost::default();
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost {
+        capture_compaction: true,
+        ..Default::default()
+    });
+    let executor = Arc::new(RecordingExecutor::default());
 
     let result = run_agent_loop(config, &host, &executor)
         .await
@@ -4119,6 +4323,14 @@ async fn run_loop_overflow_recovery_compacts_and_retries_success() {
     ));
     // Planning, capability rejection, failed synthesis, compaction summary, retry.
     assert_eq!(server.captured_bodies().len(), 5);
+    let checkpoints = host.compaction_checkpoints.lock().unwrap();
+    assert_eq!(checkpoints.len(), 1);
+    assert!(checkpoints[0].iter().any(|message| message["content"]
+        .as_str()
+        .is_some_and(|text| text.contains("earlier answer"))));
+    assert!(checkpoints[0]
+        .iter()
+        .any(|message| message["role"] == "tool" && message["content"] == "result:read"));
 }
 
 /// 静默超窗（pi `isContextOverflow` case 2/3）：synthesis 调用 **HTTP 200 成功**，
@@ -4175,8 +4387,8 @@ async fn run_loop_empty_response_at_context_window_recovers_as_silent_overflow()
             "content": "a".repeat(20_000),
         }));
     }
-    let host = TestHost::default();
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost::default());
+    let executor = Arc::new(RecordingExecutor::default());
 
     let result = run_agent_loop(config, &host, &executor)
         .await
@@ -4229,17 +4441,17 @@ async fn run_loop_overflow_recovery_retries_once_then_degrades() {
     ]);
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
-    let host = TestHost::default();
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost::default());
+    let executor = Arc::new(RecordingExecutor::default());
 
     let result = run_agent_loop(config, &host, &executor)
         .await
         .expect("overflow recovery exhaustion must not bubble Err");
 
-    let recovered = crate::chat::agent::recovery::assemble_results_from_tool_records(
-        &result.tool_records,
+    let recovered = crate::chat::recovery_policy::assemble_results_from_tool_records(
+        &result.raw_tool_records,
         "zh-CN",
-        crate::chat::agent::recovery::FailureKind::ContextOverflow,
+        crate::chat::recovery_policy::FailureKind::ContextOverflow,
     );
     assert!(recovered.contains("result:read"));
     assert_eq!(result.content, recovered);
@@ -4272,17 +4484,17 @@ async fn run_loop_nonstream_synthesis_empty_output_uses_fallback() {
     ]);
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
-    let host = TestHost::default();
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost::default());
+    let executor = Arc::new(RecordingExecutor::default());
 
     let result = run_agent_loop(config, &host, &executor)
         .await
         .expect("non-stream empty synthesis with tool records must not bubble Err");
 
-    let recovered = crate::chat::agent::recovery::assemble_results_from_tool_records(
-        &result.tool_records,
+    let recovered = crate::chat::recovery_policy::assemble_results_from_tool_records(
+        &result.raw_tool_records,
         "zh-CN",
-        crate::chat::agent::recovery::FailureKind::Empty,
+        crate::chat::recovery_policy::FailureKind::Empty,
     );
     assert!(recovered.contains("result:read"));
     assert_eq!(result.stream_outcome, "completed");
@@ -4305,6 +4517,66 @@ async fn run_loop_nonstream_synthesis_empty_output_uses_fallback() {
 
 /// Responses 格式的一段内置搜索 SSE（web_search_call 查询 + 正文 + url_citation 来源），
 /// 供内置搜索实时卡端到端集成测试用（任务 07-23）。无 function_call → planning 直接终答。
+#[tokio::test]
+async fn run_loop_responses_reasoning_survives_plain_final_and_reload() {
+    for tools_enabled in [true, false] {
+        let reasoning = serde_json::json!({
+            "type": "reasoning", "id": "rs_saved", "encrypted_content": "opaque-replay",
+        });
+        let server = MockModelServer::start(vec![MockResponse::Sse(vec![
+            serde_json::json!({
+                "type": "response.output_text.delta", "delta": "answer with replay",
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "response.completed",
+                "response": { "status": "completed", "output": [
+                    reasoning.clone(),
+                    { "type": "message", "role": "assistant", "content": [
+                        { "type": "output_text", "text": "answer with replay" }
+                    ] }
+                ] }
+            })
+            .to_string(),
+        ])]);
+        let state = test_app_state();
+        let mut config = test_run_config(&state, &server.base_url);
+        config.provider.api_format = "openai_responses".into();
+        if !tools_enabled {
+            config.tools.clear();
+        }
+        let host = Arc::new(TestHost::default());
+        let executor = Arc::new(RecordingExecutor::default());
+
+        let result = run_agent_loop(config, &host, &executor).await.unwrap();
+
+        assert_eq!(result.content, "answer with replay");
+        assert_eq!(server.captured_bodies().len(), 1);
+        assert!(executor.events().is_empty());
+        let saved = crate::chat::model::model_messages_from_openai_messages(result.api_messages);
+        let reloaded = serde_json::from_str::<Vec<crate::chat::model::ModelMessage>>(
+            &serde_json::to_string(&saved).unwrap(),
+        )
+        .unwrap();
+        let replay =
+            crate::chat::model::responses_input_from_model_messages(&reloaded, Some("test-model"));
+        assert_eq!(
+            replay
+                .iter()
+                .filter(|item| item["type"] == "reasoning")
+                .count(),
+            1
+        );
+        assert_eq!(replay.first(), Some(&reasoning));
+        assert!(crate::chat::model::responses_input_from_model_messages(
+            &reloaded,
+            Some("another-model"),
+        )
+        .iter()
+        .all(|item| item["type"] != "reasoning"));
+    }
+}
+
 fn responses_web_search_sse_events() -> Vec<String> {
     vec![
         r#"{"type":"response.output_item.added","item":{"id":"ws_1","type":"web_search_call","status":"in_progress"}}"#.to_string(),
@@ -4317,7 +4589,7 @@ fn responses_web_search_sse_events() -> Vec<String> {
 }
 
 /// 收集本条 assistant 消息里的内置搜索卡段（tool_call_id 以 `websearch_` 打头）。
-fn web_search_card_segments(result: &AgentRunResult) -> Vec<&ChatMessageSegment> {
+fn web_search_card_segments(result: &PresentedRunResult) -> Vec<&ChatMessageSegment> {
     result
         .segments
         .iter()
@@ -4342,8 +4614,8 @@ async fn run_loop_stream_builtin_web_search_card_precedes_answer_single_card() {
     // Responses provider（支持内置搜索）+ 会话内置模式。
     config.provider.api_format = "openai_responses".to_string();
     config.web_search_mode = crate::chat::types::WebSearchMode::Builtin;
-    let host = TestHost::default();
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost::default());
+    let executor = Arc::new(RecordingExecutor::default());
 
     let result = run_agent_loop(config, &host, &executor)
         .await
@@ -4404,8 +4676,8 @@ async fn run_loop_gemini_native_image_lands_in_run_result_images() {
         serde_json::json!({ "role": "system", "content": "system prompt" }),
         serde_json::json!({ "role": "user", "content": "画一只猫" }),
     ];
-    let host = TestHost::default();
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost::default());
+    let executor = Arc::new(RecordingExecutor::default());
 
     let result = run_agent_loop(config, &host, &executor)
         .await
@@ -4498,80 +4770,14 @@ fn assert_hook_events_well_formed(events: &[&str]) {
 }
 
 impl AgentHost for HookedHost {
-    fn emit_stream_delta(
-        &self,
-        conversation_id: &str,
-        run_id: &str,
-        message_id: &str,
-        delta: &str,
-        reasoning_delta: Option<&str>,
-        segment: Option<&ChatMessageSegment>,
-    ) {
-        self.inner.emit_stream_delta(
-            conversation_id,
-            run_id,
-            message_id,
-            delta,
-            reasoning_delta,
-            segment,
-        );
-    }
-
-    fn emit_tool_record(
-        &self,
-        conversation_id: &str,
-        run_id: &str,
-        message_id: &str,
-        record: &ToolCallRecord,
-    ) {
-        self.inner
-            .emit_tool_record(conversation_id, run_id, message_id, record);
-    }
-
-    fn request_tool_approval<'a>(
-        &'a self,
-        ctx: &'a ToolExecutionContext<'a>,
-        record: &'a ToolCallRecord,
-    ) -> super::super::host::AgentHostFuture<'a, bool> {
-        self.inner.request_tool_approval(ctx, record)
-    }
-
-    fn request_session_consent<'a>(
-        &'a self,
-        ctx: &'a ToolExecutionContext<'a>,
-    ) -> super::super::host::AgentHostFuture<'a, bool> {
-        self.inner.request_session_consent(ctx)
-    }
-
-    fn request_user_response<'a>(
-        &'a self,
-        ctx: &'a ToolExecutionContext<'a>,
-        record: &'a ToolCallRecord,
-        prompt: crate::chat::ask_user::AskUserPromptPayload,
-    ) -> super::super::host::AgentHostFuture<'a, crate::chat::ask_user::AskUserResponseResult> {
-        self.inner.request_user_response(ctx, record, prompt)
-    }
-
-    fn is_generation_active(&self, conversation_id: &str, generation: u64) -> bool {
-        self.inner.is_generation_active(conversation_id, generation)
-    }
-
-    fn wait_for_generation_inactive<'a>(
-        &'a self,
-        conversation_id: &'a str,
-        generation: u64,
-    ) -> super::super::host::AgentHostFuture<'a, ()> {
-        self.inner
-            .wait_for_generation_inactive(conversation_id, generation)
-    }
-
     fn persist_partial_assistant<'a>(
         &'a self,
         conversation_id: &'a str,
         message_id: &'a str,
-        tool_records: &'a [ToolCallRecord],
-        segments: &'a [ChatMessageSegment],
-        api_messages: &'a [Value],
+        tool_records: &'a [AgentToolCall],
+        segments: &'a [ContentBlock],
+        api_messages: &'a [RuntimeMessage],
+        history: &'a kivio_agent_sdk::agent::SessionHistory,
     ) -> super::super::host::AgentHostFuture<'a, ()> {
         self.inner.persist_partial_assistant(
             conversation_id,
@@ -4579,11 +4785,38 @@ impl AgentHost for HookedHost {
             tool_records,
             segments,
             api_messages,
+            history,
         )
     }
 
-    fn hooks(&self) -> Option<&crate::chat::hooks::HookDispatcher> {
+    fn hooks(&self) -> Option<&dyn crate::chat::agent::events::AgentEventSink> {
         Some(&self.hooks)
+    }
+}
+
+impl crate::chat::tool_runtime::ApplicationHost for HookedHost {
+    fn request_tool_approval<'a>(
+        &'a self,
+        ctx: &'a crate::chat::tool_runtime::ToolExecutionContext<'a>,
+        record: &'a AgentToolCall,
+    ) -> super::super::host::AgentHostFuture<'a, bool> {
+        self.inner.request_tool_approval(ctx, record)
+    }
+
+    fn request_session_consent<'a>(
+        &'a self,
+        ctx: &'a crate::chat::tool_runtime::ToolExecutionContext<'a>,
+    ) -> super::super::host::AgentHostFuture<'a, bool> {
+        self.inner.request_session_consent(ctx)
+    }
+
+    fn request_user_response<'a>(
+        &'a self,
+        ctx: &'a crate::chat::tool_runtime::ToolExecutionContext<'a>,
+        record: &'a AgentToolCall,
+        prompt: crate::chat::ask_user::AskUserPromptPayload,
+    ) -> super::super::host::AgentHostFuture<'a, crate::chat::ask_user::AskUserResponseResult> {
+        self.inner.request_user_response(ctx, record, prompt)
     }
 }
 
@@ -4599,8 +4832,8 @@ async fn hook_events_pair_up_on_the_tool_round_path() {
     ]);
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
-    let host = HookedHost::new(TestHost::default());
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(HookedHost::new(TestHost::default()));
+    let executor = Arc::new(RecordingExecutor::default());
 
     run_agent_loop(config, &host, &executor)
         .await
@@ -4624,8 +4857,8 @@ async fn hook_events_pair_up_on_the_no_tools_path() {
     let state = test_app_state();
     let mut config = test_run_config(&state, &server.base_url);
     config.tools = Vec::new();
-    let host = HookedHost::new(TestHost::default());
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(HookedHost::new(TestHost::default()));
+    let executor = Arc::new(RecordingExecutor::default());
 
     run_agent_loop(config, &host, &executor)
         .await
@@ -4648,8 +4881,8 @@ async fn hook_events_pair_up_when_cancelled() {
     ]);
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
-    let host = HookedHost::new(TestHost::cancelling_on_persist());
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(HookedHost::new(TestHost::cancelling_on_persist()));
+    let executor = Arc::new(RecordingExecutor::default());
 
     let result = run_agent_loop(config, &host, &executor)
         .await
@@ -4683,8 +4916,8 @@ async fn cancelling_during_synthesis_still_cancels_hooks() {
     ]);
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
-    let host = HookedHost::new(TestHost::cancelling_on_first_text_delta());
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(HookedHost::new(TestHost::cancelling_on_first_text_delta()));
+    let executor = Arc::new(RecordingExecutor::default());
 
     let result = run_agent_loop(config, &host, &executor)
         .await
@@ -4711,8 +4944,8 @@ async fn a_successful_run_never_cancels_hooks() {
     ]);
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
-    let host = HookedHost::new(TestHost::default());
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(HookedHost::new(TestHost::default()));
+    let executor = Arc::new(RecordingExecutor::default());
 
     run_agent_loop(config, &host, &executor)
         .await
@@ -4753,8 +4986,8 @@ async fn video_analysis_runs_only_when_the_main_model_calls_the_tool() {
         config.runtime_messages = vec![serde_json::json!({
             "role": "user", "content": "Tell me about the attached video."
         })];
-        let host = TestHost::default();
-        let executor = RecordingExecutor::default();
+        let host = Arc::new(TestHost::default());
+        let executor = Arc::new(RecordingExecutor::default());
         let result = run_agent_loop(config, &host, &executor).await.unwrap();
         assert_eq!(result.stream_outcome, "completed");
         if calls_video {
@@ -4780,8 +5013,8 @@ async fn run_loop_smoke_plain_answer_completes() {
     let state = test_app_state();
     let mut config = test_run_config(&state, &server.base_url);
     config.tools = Vec::new();
-    let host = TestHost::default();
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost::default());
+    let executor = Arc::new(RecordingExecutor::default());
 
     let result = run_agent_loop(config, &host, &executor)
         .await
@@ -4805,8 +5038,8 @@ async fn run_loop_smoke_tool_then_final_answer_round_trips() {
     ]);
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
-    let host = TestHost::default();
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost::default());
+    let executor = Arc::new(RecordingExecutor::default());
 
     let result = run_agent_loop(config, &host, &executor)
         .await
@@ -4849,9 +5082,13 @@ async fn collaboration_preserves_parent_answer_without_text_grading() {
     let state = test_app_state();
     let mut config = test_run_config(&state, &server.base_url);
     config.tools.clear();
-    config.runtime_messages.push(serde_json::json!({"role":"assistant","content":"[Sub-agent: A · Completed]\n聊天流程缺少取消清理", "subagent_parent_persisted":true}));
-    let host = TestHost::default();
-    let result = run_agent_loop(config, &host, &RecordingExecutor::default())
+    config
+        .runtime_messages
+        .push(crate::chat::sub_agent::delivery::report_input(
+            "[Sub-agent: A · Completed]\n聊天流程缺少取消清理",
+        ));
+    let host = Arc::new(TestHost::default());
+    let result = run_agent_loop(config, &host, &Arc::new(RecordingExecutor::default()))
         .await
         .unwrap();
     assert_eq!(
@@ -4859,323 +5096,6 @@ async fn collaboration_preserves_parent_answer_without_text_grading() {
         "两边的报告都回来了。我先核一下最关键的几行，再给你结论。"
     );
     assert_eq!(server.captured_bodies().len(), 1);
-}
-
-#[tokio::test]
-async fn parent_keeps_waiting_after_first_child_returns() {
-    parent_waits_for_both_children(false).await;
-}
-
-#[tokio::test]
-async fn parent_keeps_waiting_after_first_child_fails() {
-    parent_waits_for_both_children(true).await;
-}
-
-async fn parent_waits_for_both_children(first_fails: bool) {
-    use crate::chat::sub_agent::runtime::{Profile, Runtime, Status};
-    let directory = tempfile::tempdir().unwrap();
-    let runtime = Arc::new(Runtime::open(directory.path().into()).unwrap());
-    runtime.register_parent("run");
-    let a = runtime
-        .start(
-            "conversation",
-            "run",
-            "a",
-            "A",
-            Profile::default(),
-            "Inspect",
-        )
-        .unwrap();
-    let b = runtime
-        .start(
-            "conversation",
-            "run",
-            "b",
-            "B",
-            Profile::default(),
-            "Investigate",
-        )
-        .unwrap();
-    let response = |text: &str| {
-        MockResponse::Sse(sse_from_completion_json(
-        &serde_json::json!({"choices":[{"message":{"role":"assistant","content":text},"finish_reason":"stop"}]}).to_string()
-    ))
-    };
-    let server = MockModelServer::start(vec![
-        response("Both agents are working. I will wait."),
-        response("A returned. I will inspect its output and wait for B."),
-        response("I have incorporated both A and B."),
-    ]);
-    let state = test_app_state();
-    let config = test_run_config(&state, &server.base_url);
-    let host = TestHost {
-        children: Some(runtime.clone()),
-        ..Default::default()
-    };
-    let executor = RecordingExecutor::default();
-    let work = run_agent_loop(config, &host, &executor);
-    tokio::pin!(work);
-    for (index, child) in [&a, &b].into_iter().enumerate() {
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                tokio::select! {
-                    result = &mut work => panic!("parent ended before child {} returned: {result:?}", child.name),
-                    _ = sleep(Duration::from_millis(10)) => {
-                        if server.captured_bodies().len() == index + 1 { break; }
-                    }
-                }
-            }
-        }).await.unwrap();
-        tokio::select! {
-            result = &mut work => panic!("parent ended before child {} returned: {result:?}", child.name),
-            _ = sleep(Duration::from_millis(30)) => {}
-        }
-        assert_eq!(
-            server.captured_bodies().len(),
-            index + 1,
-            "waiting must not poll the model"
-        );
-        let output = if first_fails && index == 0 {
-            Err("A request failed".into())
-        } else {
-            Ok((format!("{} evidence", child.name), None))
-        };
-        runtime
-            .finish("conversation", &child.id, &child.current().id, output)
-            .unwrap();
-    }
-    let result = tokio::time::timeout(Duration::from_secs(3), &mut work)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(result.content, "I have incorporated both A and B.");
-    assert!(result.degraded.is_none());
-    assert_eq!(
-        runtime.get("conversation", &b.id).unwrap().current().status,
-        Status::Returned
-    );
-    assert!(runtime.can_collect("run", "next-run"));
-    let bodies = server.captured_bodies();
-    assert_eq!(bodies.len(), 3);
-    assert!(bodies[1].contains(if first_fails {
-        "A request failed"
-    } else {
-        "A evidence"
-    }));
-    assert!(!bodies[1].contains("B evidence"));
-    assert!(bodies[2].contains("B evidence"));
-    assert!(
-        runtime
-            .get("conversation", &a.id)
-            .unwrap()
-            .current()
-            .delivered
-    );
-    assert!(
-        runtime
-            .get("conversation", &b.id)
-            .unwrap()
-            .current()
-            .delivered
-    );
-    assert!(result.tool_records.is_empty());
-}
-
-#[tokio::test]
-async fn parent_child_wait_can_be_cancelled_without_another_model_call() {
-    use crate::chat::sub_agent::runtime::{Profile, Runtime};
-    let directory = tempfile::tempdir().unwrap();
-    let runtime = Arc::new(Runtime::open(directory.path().into()).unwrap());
-    let child = runtime
-        .start(
-            "conversation",
-            "run",
-            "a",
-            "A",
-            Profile::default(),
-            "Inspect",
-        )
-        .unwrap();
-    let server = MockModelServer::start(vec![MockResponse::Sse(sse_from_completion_json(
-        &serde_json::json!({"choices":[{"message":{"role":"assistant","content":"Waiting for A."},"finish_reason":"stop"}]}).to_string()
-    ))]);
-    let state = test_app_state();
-    let config = test_run_config(&state, &server.base_url);
-    let host = TestHost {
-        children: Some(runtime.clone()),
-        ..Default::default()
-    };
-    let executor = RecordingExecutor::default();
-    let work = run_agent_loop(config, &host, &executor);
-    tokio::pin!(work);
-    tokio::select! {
-        result = &mut work => panic!("parent ended before cancellation: {result:?}"),
-        _ = sleep(Duration::from_millis(100)) => {}
-    }
-    // The real stop command cancels child branches separately. This verifies
-    // the waiting parent observes its own generation cancellation promptly.
-    host.cancel_flag.store(true, Ordering::SeqCst);
-    let result = tokio::time::timeout(Duration::from_secs(2), &mut work)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(result.stream_outcome, "cancelled");
-    assert_eq!(server.captured_bodies().len(), 1);
-    assert!(runtime
-        .get("conversation", &child.id)
-        .unwrap()
-        .current()
-        .status
-        .active());
-    assert!(runtime.can_collect("run", "next-run"));
-}
-
-#[tokio::test]
-async fn parent_child_wait_accepts_user_follow_up_before_child_finishes() {
-    use crate::chat::sub_agent::runtime::{Profile, Runtime};
-    let directory = tempfile::tempdir().unwrap();
-    let runtime = Arc::new(Runtime::open(directory.path().into()).unwrap());
-    let child = runtime
-        .start(
-            "conversation",
-            "run",
-            "a",
-            "A",
-            Profile::default(),
-            "Inspect",
-        )
-        .unwrap();
-    let response = |text: &str| {
-        MockResponse::Sse(sse_from_completion_json(
-        &serde_json::json!({"choices":[{"message":{"role":"assistant","content":text},"finish_reason":"stop"}]}).to_string()
-    ))
-    };
-    let server = MockModelServer::start(vec![
-        response("Waiting for A."),
-        response("I will include the requested detail."),
-        response("Combined final answer."),
-    ]);
-    let state = test_app_state();
-    let config = test_run_config(&state, &server.base_url);
-    let host = TestHost {
-        children: Some(runtime.clone()),
-        ..Default::default()
-    };
-    let executor = RecordingExecutor::default();
-    let work = run_agent_loop(config, &host, &executor);
-    tokio::pin!(work);
-    tokio::select! {
-        result = &mut work => panic!("parent ended before follow-up: {result:?}"),
-        _ = sleep(Duration::from_millis(100)) => {}
-    }
-    host.follow_up
-        .lock()
-        .unwrap()
-        .push_back(vec![SteeringMessage::new(
-            "follow-up".into(),
-            "Include verification evidence",
-        )
-        .unwrap()]);
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            tokio::select! {
-                result = &mut work => panic!("parent ended with A pending: {result:?}"),
-                _ = sleep(Duration::from_millis(10)) => {
-                    if server.captured_bodies().len() == 2 { break; }
-                }
-            }
-        }
-    })
-    .await
-    .unwrap();
-    assert!(server.captured_bodies()[1].contains("Include verification evidence"));
-    assert!(runtime
-        .get("conversation", &child.id)
-        .unwrap()
-        .current()
-        .status
-        .active());
-    runtime
-        .finish(
-            "conversation",
-            &child.id,
-            &child.current().id,
-            Ok(("Verification evidence".into(), None)),
-        )
-        .unwrap();
-    let result = tokio::time::timeout(Duration::from_secs(3), &mut work)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(result.content, "Combined final answer.");
-    assert_eq!(result.stream_outcome, "completed");
-}
-
-#[tokio::test]
-async fn child_output_does_not_hide_parent_provider_error() {
-    use crate::chat::sub_agent::runtime::{Profile, Runtime};
-    let directory = tempfile::tempdir().unwrap();
-    let runtime = Arc::new(Runtime::open(directory.path().into()).unwrap());
-    let child = runtime
-        .start(
-            "conversation",
-            "run",
-            "start",
-            "A",
-            Profile::default(),
-            "Inspect",
-        )
-        .unwrap();
-    runtime
-        .finish(
-            "conversation",
-            &child.id,
-            &child.current().id,
-            Err("API unavailable".into()),
-        )
-        .unwrap();
-    let server = MockModelServer::start(vec![
-        MockResponse::Sse(planning_tool_call_sse_events()),
-        MockResponse::Status(400, r#"{"error":{"message":"The `reasoning_text` in the thinking mode must be passed back to the API."}}"#.into()),
-    ]);
-    let state = test_app_state();
-    let config = test_run_config(&state, &server.base_url);
-    let host = TestHost {
-        children: Some(runtime),
-        ..Default::default()
-    };
-    let executor = RecordingExecutor::default();
-    let result = run_agent_loop(config, &host, &executor).await.unwrap();
-    assert_eq!(result.degraded.as_ref().unwrap().kind, "invalid_request");
-    assert!(result
-        .degraded
-        .as_ref()
-        .unwrap()
-        .detail
-        .as_deref()
-        .unwrap()
-        .contains("reasoning_text"));
-    assert!(!result.content.contains("协作尚未完成"));
-    assert_eq!(result.tool_records.len(), 1);
-    assert_eq!(result.tool_records[0].id, "call_read");
-    assert!(matches!(
-        result.tool_records[0].status,
-        ToolCallStatus::Success
-    ));
-    assert!(result
-        .segments
-        .iter()
-        .any(|segment| segment.tool_call_id.as_deref() == Some("call_read")));
-    assert!(result
-        .api_messages
-        .iter()
-        .any(|message| message["role"] == "tool" && message["tool_call_id"] == "call_read"));
-    assert_eq!(
-        result.api_messages.last().unwrap()["content"],
-        result.content
-    );
-    assert_eq!(result.api_messages.len(), 3);
-    assert_eq!(server.captured_bodies().len(), 2);
 }
 
 #[tokio::test]
@@ -5195,9 +5115,17 @@ async fn collaboration_returns_each_parent_answer_directly() {
         let state = test_app_state();
         let mut config = test_run_config(&state, &server.base_url);
         config.tools.clear();
-        config.runtime_messages.push(serde_json::json!({"role":"assistant","content":"[Sub-agent: A · Completed]\n未发现取消处理", "subagent_parent_persisted":true}));
-        let result =
-            run_agent_loop(config, &TestHost::default(), &RecordingExecutor::default()).await;
+        config
+            .runtime_messages
+            .push(crate::chat::sub_agent::delivery::report_input(
+                "[Sub-agent: A · Completed]\n未发现取消处理",
+            ));
+        let result = run_agent_loop(
+            config,
+            &Arc::new(TestHost::default()),
+            &Arc::new(RecordingExecutor::default()),
+        )
+        .await;
         assert_eq!(result.is_ok(), succeeds);
         assert_eq!(server.captured_bodies().len(), expected_calls);
     }
@@ -5236,9 +5164,13 @@ async fn live_deepseek_subagent_scenarios() {
         serde_json::json!({"role":"system","content":"You are a read-only sub-agent. Answer naturally in the user's language. Useful partial findings with limitations are acceptable."}),
         serde_json::json!({"role":"user","content":"用自然中文简短说明：你完成了一次真实 API 测试，并给出一个观察。不要使用固定模板。"}),
     ];
-    let result = run_agent_loop(config, &TestHost::default(), &RecordingExecutor::default())
-        .await
-        .expect("live DeepSeek loop should return a usable answer");
+    let result = run_agent_loop(
+        config,
+        &Arc::new(TestHost::default()),
+        &Arc::new(RecordingExecutor::default()),
+    )
+    .await
+    .expect("live DeepSeek loop should return a usable answer");
     assert_eq!(result.stream_outcome, "completed");
     assert!(result.content.chars().count() >= 12, "answer was too short");
     assert!(
@@ -5253,8 +5185,8 @@ async fn live_deepseek_subagent_scenarios() {
         serde_json::json!({"role":"system","content":"You are a read-only sub-agent. You must use the provided read tool once before answering."}),
         serde_json::json!({"role":"user","content":"Call read for README.md. Then briefly summarize the returned tool result in Chinese."}),
     ];
-    let executor = RecordingExecutor::default();
-    let result = run_agent_loop(config, &TestHost::default(), &executor)
+    let executor = Arc::new(RecordingExecutor::default());
+    let result = run_agent_loop(config, &Arc::new(TestHost::default()), &executor)
         .await
         .expect("live DeepSeek tool round should complete");
     assert_eq!(result.stream_outcome, "completed");
@@ -5271,12 +5203,20 @@ async fn live_deepseek_subagent_scenarios() {
     config.runtime_messages = vec![
         serde_json::json!({"role":"system","content":"Answer the user using the collected child results."}),
         serde_json::json!({"role":"user","content":"结合两个子代理结果给出自然、简短的中文结论。"}),
-        serde_json::json!({"role":"assistant","content":"[Sub-agent: A · Completed]\n发现等待只应由终态唤醒。", "subagent_parent_persisted":true}),
-        serde_json::json!({"role":"assistant","content":"[Sub-agent: B · Completed]\n发现恢复后的完整答复应该保留。", "subagent_parent_persisted":true}),
+        crate::chat::sub_agent::delivery::report_input(
+            "[Sub-agent: A · Completed]\n发现等待只应由终态唤醒。",
+        ),
+        crate::chat::sub_agent::delivery::report_input(
+            "[Sub-agent: B · Completed]\n发现恢复后的完整答复应该保留。",
+        ),
     ];
-    let result = run_agent_loop(config, &TestHost::default(), &RecordingExecutor::default())
-        .await
-        .expect("live DeepSeek collection synthesis should complete");
+    let result = run_agent_loop(
+        config,
+        &Arc::new(TestHost::default()),
+        &Arc::new(RecordingExecutor::default()),
+    )
+    .await
+    .expect("live DeepSeek collection synthesis should complete");
     assert_eq!(result.stream_outcome, "completed");
     assert!(result.content.chars().count() >= 12);
 }
@@ -5300,7 +5240,7 @@ async fn summary_overflow_folds_history_and_preserves_recent_tool_round() {
         serde_json::json!({"role":"assistant","tool_calls":[{"id":"kept_call","type":"function","function":{"name":"read","arguments":"{\"path\":\"a.txt\"}"}}]}),
         serde_json::json!({"role":"tool","tool_call_id":"kept_call","content":"full tool result"}),
     ];
-    let result = crate::chat::agent::compaction::summarize_history(
+    let result = crate::chat::context_policy::summarize_history(
         &state,
         &config.provider,
         &config.model,
@@ -5314,7 +5254,7 @@ async fn summary_overflow_folds_history_and_preserves_recent_tool_round() {
         None,
     )
     .await;
-    let crate::chat::agent::compaction::CompactOutcome::Compacted(history, _) = result else {
+    let crate::chat::context_policy::CompactOutcome::Compacted(history, _) = result else {
         panic!("summary must succeed");
     };
     let text = serde_json::to_string(&history).unwrap();
@@ -5324,8 +5264,8 @@ async fn summary_overflow_folds_history_and_preserves_recent_tool_round() {
     );
     assert!(text.contains("full tool result"));
     assert_eq!(
-        super::super::prepare::latest_runtime_context(&history),
-        super::super::prepare::latest_runtime_context(&messages)
+        crate::chat::agent_preparation::latest_runtime_context(&history),
+        crate::chat::agent_preparation::latest_runtime_context(&messages)
     );
     assert_eq!(
         text.matches("kept_call").count(),
@@ -5357,7 +5297,7 @@ async fn manual_summary_preserves_recent_context_verbatim() {
         serde_json::json!({"role":"assistant","content":"latest original answer"}),
         serde_json::json!({"role":"user","content":"latest correction: do not modify files"}),
     ];
-    let result = crate::chat::agent::compaction::summarize_history(
+    let result = crate::chat::context_policy::summarize_history(
         &state,
         &config.provider,
         &config.model,
@@ -5371,7 +5311,7 @@ async fn manual_summary_preserves_recent_context_verbatim() {
         None,
     )
     .await;
-    let crate::chat::agent::compaction::CompactOutcome::Compacted(history, _) = result else {
+    let crate::chat::context_policy::CompactOutcome::Compacted(history, _) = result else {
         panic!("summary must succeed");
     };
     assert!(history
@@ -5396,7 +5336,7 @@ async fn zcode_summary_cancel_keeps_original_messages() {
         serde_json::json!({"role":"assistant","content":"more work"}),
     ];
     let before = messages.clone();
-    let result = crate::chat::agent::compaction::summarize_history(
+    let result = crate::chat::context_policy::summarize_history(
         &state,
         &config.provider,
         &config.model,
@@ -5412,7 +5352,7 @@ async fn zcode_summary_cancel_keeps_original_messages() {
     .await;
     assert!(matches!(
         result,
-        crate::chat::agent::compaction::CompactOutcome::Cancelled
+        crate::chat::context_policy::CompactOutcome::Cancelled
     ));
     assert_eq!(messages, before);
 }
@@ -5441,9 +5381,13 @@ async fn zcode_planning_overflow_forces_compaction_below_threshold() {
         serde_json::json!({"role":"assistant","content":"previous answer"}),
         serde_json::json!({"role":"user","content":"latest request"}),
     ]);
-    let result = run_agent_loop(config, &TestHost::default(), &RecordingExecutor::default())
-        .await
-        .unwrap();
+    let result = run_agent_loop(
+        config,
+        &Arc::new(TestHost::default()),
+        &Arc::new(RecordingExecutor::default()),
+    )
+    .await
+    .unwrap();
     assert_eq!(result.content, "resumed successfully");
     let bodies = server.captured_bodies();
     assert_eq!(bodies.len(), 3);
@@ -5467,7 +5411,7 @@ async fn zcode_summary_rejects_truncated_output_without_replacing_history() {
         serde_json::json!({"role":"assistant","content":"latest work"}),
     ];
     let original = messages.clone();
-    let result = crate::chat::agent::compaction::summarize_history(
+    let result = crate::chat::context_policy::summarize_history(
         &state,
         &config.provider,
         &config.model,
@@ -5483,7 +5427,7 @@ async fn zcode_summary_rejects_truncated_output_without_replacing_history() {
     .await;
     assert!(matches!(
         result,
-        crate::chat::agent::compaction::CompactOutcome::Failed
+        crate::chat::context_policy::CompactOutcome::Failed
     ));
     assert_eq!(messages, original);
     assert_eq!(server.captured_bodies().len(), 1);
@@ -5515,11 +5459,15 @@ async fn zcode_summary_request_carries_run_tools_or_text_history() {
         let state = test_app_state();
         let config = test_run_config(&state, &server.base_url);
         let tools = if with_tools {
-            config.tools.clone()
+            config
+                .tools
+                .iter()
+                .map(crate::chat::model::ModelTool::from)
+                .collect()
         } else {
             Vec::new()
         };
-        let outcome = crate::chat::agent::compaction::summarize_history(
+        let outcome = crate::chat::context_policy::summarize_history(
             &state,
             &config.provider,
             &config.model,
@@ -5535,7 +5483,7 @@ async fn zcode_summary_request_carries_run_tools_or_text_history() {
         .await;
         assert!(matches!(
             outcome,
-            crate::chat::agent::compaction::CompactOutcome::Compacted(..)
+            crate::chat::context_policy::CompactOutcome::Compacted(..)
         ));
         let body: Value = serde_json::from_str(&server.captured_bodies()[0]).unwrap();
         if with_tools {
@@ -5569,13 +5517,17 @@ async fn zcode_summary_retries_without_tools_when_provider_rejects_them() {
     ]);
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
-    let outcome = crate::chat::agent::compaction::summarize_history(
+    let outcome = crate::chat::context_policy::summarize_history(
         &state,
         &config.provider,
         &config.model,
         &tool_round_history(),
         true,
-        &config.tools,
+        &config
+            .tools
+            .iter()
+            .map(crate::chat::model::ModelTool::from)
+            .collect::<Vec<_>>(),
         32_000,
         "test",
         "reply",
@@ -5585,7 +5537,7 @@ async fn zcode_summary_retries_without_tools_when_provider_rejects_them() {
     .await;
     assert!(matches!(
         outcome,
-        crate::chat::agent::compaction::CompactOutcome::Compacted(..)
+        crate::chat::context_policy::CompactOutcome::Compacted(..)
     ));
     let bodies = server.captured_bodies();
     assert_eq!(bodies.len(), 2);
@@ -5604,7 +5556,7 @@ async fn manual_overflow_never_discards_oldest_history() {
     );
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
-    let outcome = crate::chat::agent::compaction::summarize_history(
+    let outcome = crate::chat::context_policy::summarize_history(
         &state,
         &config.provider,
         &config.model,
@@ -5618,7 +5570,7 @@ async fn manual_overflow_never_discards_oldest_history() {
         None,
     )
     .await;
-    let crate::chat::agent::compaction::CompactOutcome::Compacted(history, _) = outcome else {
+    let crate::chat::context_policy::CompactOutcome::Compacted(history, _) = outcome else {
         panic!("summary retry must succeed");
     };
     let bodies = server.captured_bodies();
@@ -5650,7 +5602,7 @@ async fn zcode_empty_length_summary_is_treated_as_overflow() {
         serde_json::json!({"role":"user","content":"even newer request"}),
         serde_json::json!({"role":"assistant","content":"newest work"}),
     ]);
-    let outcome = crate::chat::agent::compaction::summarize_history(
+    let outcome = crate::chat::context_policy::summarize_history(
         &state,
         &config.provider,
         &config.model,
@@ -5664,7 +5616,7 @@ async fn zcode_empty_length_summary_is_treated_as_overflow() {
         None,
     )
     .await;
-    let crate::chat::agent::compaction::CompactOutcome::Compacted(compacted, _) = outcome else {
+    let crate::chat::context_policy::CompactOutcome::Compacted(compacted, _) = outcome else {
         panic!("empty length finish should fold and retry");
     };
     assert!(serde_json::to_string(&compacted)
@@ -5701,7 +5653,7 @@ async fn compaction_fix_overflow_finish_retries_with_smaller_input() {
                 serde_json::json!({"role":"assistant","content":"latest work"}),
             ];
             let original = messages.clone();
-            let outcome = crate::chat::agent::compaction::summarize_history(
+            let outcome = crate::chat::context_policy::summarize_history(
                 &state,
                 &config.provider,
                 &config.model,
@@ -5715,8 +5667,7 @@ async fn compaction_fix_overflow_finish_retries_with_smaller_input() {
                 None,
             )
             .await;
-            let crate::chat::agent::compaction::CompactOutcome::Compacted(history, summary) =
-                outcome
+            let crate::chat::context_policy::CompactOutcome::Compacted(history, summary) = outcome
             else {
                 panic!("{reason}: retry should succeed");
             };
@@ -5753,7 +5704,7 @@ async fn compaction_fix_overflow_finish_exhaustion_preserves_original_history() 
             serde_json::json!({"role":"assistant","content":"more work"}),
         ];
         let original = messages.clone();
-        let outcome = crate::chat::agent::compaction::summarize_history(
+        let outcome = crate::chat::context_policy::summarize_history(
             &state,
             &config.provider,
             &config.model,
@@ -5769,7 +5720,7 @@ async fn compaction_fix_overflow_finish_exhaustion_preserves_original_history() 
         .await;
         assert!(matches!(
             outcome,
-            crate::chat::agent::compaction::CompactOutcome::Failed
+            crate::chat::context_policy::CompactOutcome::Failed
         ));
         assert_eq!(messages, original);
         assert_eq!(server.captured_bodies().len(), 2);
@@ -5782,14 +5733,17 @@ async fn compaction_fix_overflow_finish_exhaustion_preserves_original_history() 
 /// does not repeat it on later steps.
 #[tokio::test]
 async fn todo_list_missing_from_history_is_restated_once_at_the_end() {
-    let server = MockModelServer::start(vec![MockResponse::Sse(vec![
-        r#"{"choices":[{"delta":{"content":"继续推进。"}}]}"#.to_string(),
-        "[DONE]".to_string(),
-    ])]);
+    let response = || {
+        MockResponse::Sse(vec![
+            r#"{"choices":[{"delta":{"content":"继续推进。"}}]}"#.to_string(),
+            "[DONE]".to_string(),
+        ])
+    };
+    let server = MockModelServer::start(vec![response(), response()]);
     let state = test_app_state();
     let mut config = test_run_config(&state, &server.base_url);
     config.tools.push(crate::chat::todo::todo_write_tool());
-    config.todo_state = crate::chat::types::AgentTodoState {
+    let initial_todo = crate::chat::types::AgentTodoState {
         items: vec![crate::chat::types::AgentTodoItem {
             id: "1".to_string(),
             content: "接好协议事件".to_string(),
@@ -5798,9 +5752,11 @@ async fn todo_list_missing_from_history_is_restated_once_at_the_end() {
         }],
         updated_at: 1,
     };
-    let host = TestHost::default();
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost::default());
+    let executor = Arc::new(RecordingExecutor::default());
 
+    config.todo_state = initial_todo;
+    let mut reopened = config.clone();
     let result = run_agent_loop(config, &host, &executor)
         .await
         .expect("run completes");
@@ -5832,6 +5788,79 @@ async fn todo_list_missing_from_history_is_restated_once_at_the_end() {
         1,
         "the reminder is persisted with the turn so later turns see it was sent"
     );
+    reopened.runtime_messages.extend(result.api_messages);
+    reopened
+        .runtime_messages
+        .push(serde_json::json!({"role":"user","content":"继续"}));
+    let result = run_agent_loop(reopened, &host, &executor)
+        .await
+        .expect("reopened run completes");
+    assert!(!result.api_messages.iter().any(|message| message["content"]
+        .as_str()
+        .is_some_and(|text| text.starts_with("<todo-reminder>"))));
+    let bodies = server.captured_bodies();
+    assert_eq!(bodies.len(), 2);
+    let body: serde_json::Value = serde_json::from_str(&bodies[1]).expect("reopened request");
+    assert_eq!(
+        body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["content"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("<todo-reminder>")))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn queued_follow_ups_without_tool_calls_keep_periodic_todo_reminders() {
+    let server = MockModelServer::start(
+        (0..12)
+            .map(|_| {
+                MockResponse::Sse(vec![
+                    r#"{"choices":[{"delta":{"content":"answer"}}]}"#.to_string(),
+                    "[DONE]".to_string(),
+                ])
+            })
+            .collect(),
+    );
+    let state = test_app_state();
+    let mut config = test_run_config(&state, &server.base_url);
+    config.tools.push(crate::chat::todo::todo_write_tool());
+    let host = Arc::new(TestHost::with_follow_up_batches(vec![(0..11)
+        .map(|index| SteeringMessage::new(format!("follow-{index}"), "continue").unwrap())
+        .collect()]));
+    let executor = Arc::new(RecordingExecutor::default());
+    let result = run_agent_loop(config, &host, &executor)
+        .await
+        .expect("queued run completes");
+    let bodies: Vec<serde_json::Value> = server
+        .captured_bodies()
+        .iter()
+        .map(|body| serde_json::from_str(body).unwrap())
+        .collect();
+    assert_eq!(bodies.len(), 12);
+    assert!(!serde_json::to_string(&bodies[9])
+        .unwrap()
+        .contains("<todo-reminder>"));
+    let reminder = bodies[10]["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(reminder.starts_with("<todo-reminder>"));
+    assert!(reminder.contains("hasn't been used recently"));
+    assert_eq!(
+        result
+            .api_messages
+            .iter()
+            .filter(|message| message["content"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("<todo-reminder>")))
+            .count(),
+        1
+    );
+    assert!(executor.events().is_empty());
 }
 
 /// A run that did work and is about to end with todo items still open gets one
@@ -5853,7 +5882,7 @@ async fn open_todos_at_the_final_answer_get_one_closing_reminder() {
     let state = test_app_state();
     let mut config = test_run_config(&state, &server.base_url);
     config.tools.push(crate::chat::todo::todo_write_tool());
-    config.todo_state = crate::chat::types::AgentTodoState {
+    let initial_todo = crate::chat::types::AgentTodoState {
         items: vec![crate::chat::types::AgentTodoItem {
             id: "1".to_string(),
             content: "跑测试".to_string(),
@@ -5862,9 +5891,10 @@ async fn open_todos_at_the_final_answer_get_one_closing_reminder() {
         }],
         updated_at: 1,
     };
-    let host = TestHost::default();
-    let executor = RecordingExecutor::default();
+    let host = Arc::new(TestHost::default());
+    let executor = Arc::new(RecordingExecutor::default());
 
+    config.todo_state = initial_todo;
     let result = run_agent_loop(config, &host, &executor)
         .await
         .expect("run completes");
@@ -5902,8 +5932,8 @@ async fn anthropic_reports_cached_prompt_before_text_and_merges_partial_usage() 
     let mut config = test_run_config(&state, &server.base_url);
     config.provider.api_format = "anthropic_messages".into();
     config.tools.clear();
-    let host = TestHost::default();
-    let result = run_agent_loop(config, &host, &RecordingExecutor::default())
+    let host = Arc::new(TestHost::default());
+    let result = run_agent_loop(config, &host, &Arc::new(RecordingExecutor::default()))
         .await
         .unwrap();
     assert_eq!(result.content, "first answer");
@@ -5946,9 +5976,13 @@ async fn automatic_compaction_uses_configured_summary_model_and_resumes_chat_mod
     config.initial_anchor_total_tokens = Some(200_000);
     config.runtime_messages = tool_round_history();
     config.tools.clear();
-    let result = run_agent_loop(config, &TestHost::default(), &RecordingExecutor::default())
-        .await
-        .unwrap();
+    let result = run_agent_loop(
+        config,
+        &Arc::new(TestHost::default()),
+        &Arc::new(RecordingExecutor::default()),
+    )
+    .await
+    .unwrap();
     assert_eq!(result.content, "resumed");
     let saved = result.compaction_summary.unwrap();
     assert!(saved.content.contains("CONFIGURED_SUMMARY"));
@@ -6002,18 +6036,19 @@ async fn automatic_compaction_rejects_insufficient_headroom() {
     let state = test_app_state();
     let mut config = test_run_config(&state, &server.base_url);
     use_large_summary_model(&mut config);
+    let model = config.model.clone();
     config
         .provider
         .model_overrides
-        .entry(config.model.clone())
+        .entry(model)
         .or_default()
         .context_window = Some(40_000);
     config.runtime_messages = tool_round_history();
     config.runtime_messages.last_mut().unwrap()["content"] =
         Value::String(archived_work("latest work"));
     config.tools.clear();
-    let host = TestHost::default();
-    let result = run_agent_loop(config, &host, &RecordingExecutor::default())
+    let host = Arc::new(TestHost::default());
+    let result = run_agent_loop(config, &host, &Arc::new(RecordingExecutor::default()))
         .await
         .unwrap();
     assert_eq!(result.stream_outcome, "compaction_blocked");
@@ -6039,9 +6074,13 @@ async fn local_safety_floor_triggers_compaction_despite_small_reported_anchor() 
     let state = test_app_state();
     let mut config = over_budget_config(&state, &server.base_url);
     config.initial_anchor_total_tokens = Some(1);
-    let result = run_agent_loop(config, &TestHost::default(), &RecordingExecutor::default())
-        .await
-        .unwrap();
+    let result = run_agent_loop(
+        config,
+        &Arc::new(TestHost::default()),
+        &Arc::new(RecordingExecutor::default()),
+    )
+    .await
+    .unwrap();
     assert_eq!(result.content, "continued after safe compaction");
     assert!(result.compacted_history.is_some());
     assert!(server.captured_bodies()[1].contains("SAFETY_FLOOR_SUMMARY"));
@@ -6103,10 +6142,11 @@ async fn text_only_summary_model_does_not_strip_retained_recent_images() {
     ])]);
     let state = test_app_state();
     let mut config = test_run_config(&state, &server.base_url);
+    let model = config.model.clone();
     config
         .provider
         .model_overrides
-        .entry(config.model.clone())
+        .entry(model)
         .or_default()
         .capabilities = Some(crate::settings::ModelCapabilities {
         vision: Some(false),
@@ -6244,11 +6284,11 @@ async fn assert_oversized_history_recovers(
         .runtime_messages
         .push(serde_json::json!({"role":"user", "content":"current question"}));
     for (index, message) in config.runtime_messages.iter_mut().enumerate().skip(1) {
-        message[compaction::UI_MESSAGE_ID_KEY] = Value::String(format!("history-{index}"));
+        message["_ui_message_id"] = Value::String(format!("history-{index}"));
     }
     let original_runtime = config.runtime_messages.clone();
-    let host = TestHost::default();
-    let result = run_agent_loop(config, &host, &RecordingExecutor::default()).await;
+    let host = Arc::new(TestHost::default());
+    let result = run_agent_loop(config, &host, &Arc::new(RecordingExecutor::default())).await;
     let bodies = server.captured_bodies();
     let sizes: Vec<_> = bodies.iter().map(String::len).collect();
     let oversized_summaries = bodies
@@ -6293,7 +6333,7 @@ async fn assert_oversized_history_recovers(
             .skip(1)
             .map(|message| {
                 serde_json::json!({
-                    "id":message[compaction::UI_MESSAGE_ID_KEY], "role":message["role"],
+                    "id":message["_ui_message_id"], "role":message["role"],
                     "content":message["content"], "timestamp":0
                 })
             })
@@ -6397,7 +6437,7 @@ async fn compaction_permanent_errors_do_not_shrink_or_repeat_requests() {
                 .runtime_messages
                 .push(serde_json::json!({"role":"user", "content":format!("next {round}")}));
         }
-        let result = crate::chat::agent::compaction::summarize_history(
+        let result = crate::chat::context_policy::summarize_history(
             &state,
             &config.provider,
             &config.model,
@@ -6413,7 +6453,7 @@ async fn compaction_permanent_errors_do_not_shrink_or_repeat_requests() {
         .await;
         assert!(matches!(
             result,
-            crate::chat::agent::compaction::CompactOutcome::Failed
+            crate::chat::context_policy::CompactOutcome::Failed
         ));
         assert_eq!(server.captured_bodies().len(), 1, "{status}: {body}");
     }
@@ -6439,8 +6479,8 @@ async fn run_loop_issue_62_unrelated_400_is_not_context_overflow() {
     let state = test_app_state();
     let mut config = test_run_config(&state, &server.base_url);
     config.tools.clear();
-    let host = TestHost::default();
-    let error = run_agent_loop(config, &host, &RecordingExecutor::default())
+    let host = Arc::new(TestHost::default());
+    let error = run_agent_loop(config, &host, &Arc::new(RecordingExecutor::default()))
         .await
         .err()
         .unwrap();
@@ -6467,9 +6507,9 @@ async fn issue_62_second_review_open_breaker_allows_bounded_recovery() {
         let state = test_app_state();
         let mut config = over_budget_config(&state, &server.base_url);
         config.runtime_messages[1]["content"] = Value::String("history ".repeat(40_000));
-        let host = TestHost::default();
+        let host = Arc::new(TestHost::default());
         *host.auto_compact_failures.lock().unwrap() = 3;
-        let result = run_agent_loop(config, &host, &RecordingExecutor::default())
+        let result = run_agent_loop(config, &host, &Arc::new(RecordingExecutor::default()))
             .await
             .unwrap();
         if healthy {
@@ -6510,8 +6550,9 @@ async fn issue_62_incremental_summary_failure_or_cancel_preserves_original_histo
         ]);
         let state = test_app_state();
         let mut config = test_run_config(&state, &server.base_url);
+        let model = config.model.clone();
         config.provider.model_overrides.insert(
-            config.model.clone(),
+            model,
             crate::settings::ModelInfo {
                 context_window: Some(32_000),
                 max_output: Some(1_024),
@@ -6709,8 +6750,8 @@ async fn legacy_round_limit_does_not_interrupt_tool_progress() {
     let mut config = test_run_config(&state, &server.base_url);
     config.effective_chat_tools =
         serde_json::from_value(serde_json::json!({"maxToolRounds":10})).unwrap();
-    let executor = RecordingExecutor::default();
-    let result = run_agent_loop(config, &TestHost::default(), &executor)
+    let executor = Arc::new(RecordingExecutor::default());
+    let result = run_agent_loop(config, &Arc::new(TestHost::default()), &executor)
         .await
         .unwrap();
     assert_eq!(result.content, "All twelve steps complete.");
@@ -6733,9 +6774,13 @@ async fn runtime_context_is_persisted_without_rewriting_previous_wire_messages()
         let mut config = test_run_config(&state, &server.base_url);
         config.runtime_messages = history.clone();
         config.runtime_context = Some(context.into());
-        let result = run_agent_loop(config, &TestHost::default(), &RecordingExecutor::default())
-            .await
-            .unwrap();
+        let result = run_agent_loop(
+            config,
+            &Arc::new(TestHost::default()),
+            &Arc::new(RecordingExecutor::default()),
+        )
+        .await
+        .unwrap();
         assert_eq!(result.content, "OK");
         let saved = serde_json::to_string(&result.api_messages).unwrap();
         let replay: Vec<Value> = serde_json::from_str(&saved).unwrap();
@@ -6794,8 +6839,8 @@ async fn permanent_request_errors_preserve_tools_without_another_model_call() {
         let state = test_app_state();
         let mut config = test_run_config(&state, &server.base_url);
         config.retry_attempts = 3;
-        let executor = RecordingExecutor::default();
-        let result = run_agent_loop(config, &TestHost::default(), &executor).await.unwrap();
+        let executor = Arc::new(RecordingExecutor::default());
+        let result = run_agent_loop(config, &Arc::new(TestHost::default()), &executor).await.unwrap();
         assert_eq!(server.captured_bodies().len(), 2, "permanent errors must stop model requests");
         assert_eq!(result.tool_records.len(), 1);
         assert_eq!(executor.events(), vec!["start:read", "finish:read"]);
@@ -6850,7 +6895,7 @@ async fn truncated_text_recovers_once_without_replaying_completed_tools() {
                     serde_json::json!({"role":"user","content":format!("historical question {n}")}),
                 );
             }
-            let host = TestHost::default();
+            let host = Arc::new(TestHost::default());
             if outcome == "cancel" {
                 let flag = host.cancel_flag.clone();
                 tokio::spawn(async move {
@@ -6858,7 +6903,7 @@ async fn truncated_text_recovers_once_without_replaying_completed_tools() {
                     flag.store(true, Ordering::SeqCst);
                 });
             }
-            let executor = RecordingExecutor::default();
+            let executor = Arc::new(RecordingExecutor::default());
             let result = run_agent_loop(config, &host, &executor).await;
             if outcome == "success" {
                 let result = result.unwrap();
@@ -6908,10 +6953,908 @@ async fn truncated_text_at_output_cap_or_without_usage_does_not_retry() {
         let state = test_app_state();
         let mut config = test_run_config(&state, &server.base_url);
         config.tools.clear();
-        let result = run_agent_loop(config, &TestHost::default(), &RecordingExecutor::default())
-            .await
-            .unwrap();
+        let result = run_agent_loop(
+            config,
+            &Arc::new(TestHost::default()),
+            &Arc::new(RecordingExecutor::default()),
+        )
+        .await
+        .unwrap();
         assert_eq!(result.content, "unfinished answer 🌱");
         assert_eq!(server.captured_bodies().len(), 1);
     }
+}
+
+#[tokio::test]
+async fn run_loop_compacted_final_preserves_responses_replay() {
+    let reasoning = serde_json::json!({
+        "type": "reasoning", "id": "rs_compacted", "encrypted_content": "replay-after-compaction",
+    });
+    let response = |text: &str, reasoning: Option<Value>| {
+        let mut output = Vec::new();
+        if let Some(reasoning) = reasoning {
+            output.push(reasoning);
+        }
+        output.push(
+            serde_json::json!({"type":"message", "role":"assistant", "content":[
+                {"type":"output_text", "text": text}
+            ]}),
+        );
+        MockResponse::Sse(vec![
+            serde_json::json!({"type":"response.output_text.delta", "delta":text}).to_string(),
+            serde_json::json!({"type":"response.completed", "response":{
+                "status":"completed", "output":output
+            }})
+            .to_string(),
+        ])
+    };
+    let summary = format!("SUMMARY_MARKER {}", "Archived work completed. ".repeat(30));
+    let server = MockModelServer::start(vec![
+        response(&summary, None),
+        response("final after compression", Some(reasoning.clone())),
+    ]);
+    let state = test_app_state();
+    let mut config = test_run_config(&state, &server.base_url);
+    config.provider.api_format = "openai_responses".into();
+    use_large_summary_model(&mut config);
+    config.provider.model_overrides.insert(
+        "test-model".into(),
+        crate::settings::ModelInfo {
+            context_window: Some(17_000),
+            ..Default::default()
+        },
+    );
+    config
+        .runtime_messages
+        .push(serde_json::json!({"role":"user", "content":"OLD".repeat(40_000)}));
+    for index in 0..8 {
+        config.runtime_messages.push(serde_json::json!({
+            "role": if index % 2 == 0 { "assistant" } else { "user" },
+            "content": format!("recent history {index}"),
+            "_ui_message_id": format!("recent-{index}")
+        }));
+    }
+    let result = run_agent_loop(
+        config,
+        &Arc::new(TestHost::default()),
+        &Arc::new(RecordingExecutor::default()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.content, "final after compression");
+    assert_eq!(server.captured_bodies().len(), 2);
+    let history = result
+        .compacted_history
+        .expect("compression must produce replacement history");
+    assert!(history
+        .iter()
+        .any(|message| message["_ui_message_id"] == "recent-7"));
+    let canonical = crate::chat::model::model_messages_from_openai_messages(history);
+    let saved = serde_json::to_string(&canonical).unwrap();
+    let restored: Vec<crate::chat::model::ModelMessage> = serde_json::from_str(&saved).unwrap();
+    let request =
+        crate::chat::model::responses_input_from_model_messages(&restored, Some("test-model"));
+    let reasoning_items: Vec<_> = request
+        .iter()
+        .filter(|item| item["type"] == "reasoning")
+        .collect();
+    assert_eq!(reasoning_items, vec![&reasoning]);
+    assert_eq!(
+        request
+            .iter()
+            .filter(|item| item["role"] == "assistant"
+                && item["content"]
+                    .to_string()
+                    .contains("final after compression"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn run_loop_anthropic_block_input_and_text_match_replay() {
+    for streamed_input in [false, true] {
+        let mut calls = vec![serde_json::json!({
+            "type":"content_block_start", "index":0,
+            "content_block":{"type":"tool_use", "id":"call_read", "name":"read", "input":{"path":"fixture.txt"}}
+        }).to_string()];
+        let path = if streamed_input {
+            "delta.txt"
+        } else {
+            "fixture.txt"
+        };
+        if streamed_input {
+            calls.push(
+                serde_json::json!({"type":"content_block_delta", "index":0,
+                    "delta":{"type":"input_json_delta", "partial_json":"{\"path\":\"delta.txt\"}"}
+                })
+                .to_string(),
+            );
+        }
+        calls.extend([
+            serde_json::json!({"type":"content_block_stop", "index":0}).to_string(),
+            serde_json::json!({"type":"message_delta", "delta":{"stop_reason":"tool_use"}})
+                .to_string(),
+        ]);
+        let mut answer = Vec::new();
+        for (index, text) in ["First.", "Second."].iter().enumerate() {
+            answer.extend([
+                serde_json::json!({"type":"content_block_start", "index":index, "content_block":{"type":"text", "text":""}}).to_string(),
+                serde_json::json!({"type":"content_block_delta", "index":index, "delta":{"type":"text_delta", "text":text}}).to_string(),
+                serde_json::json!({"type":"content_block_stop", "index":index}).to_string(),
+            ]);
+        }
+        answer.push(
+            serde_json::json!({"type":"message_delta", "delta":{"stop_reason":"end_turn"}})
+                .to_string(),
+        );
+        let server =
+            MockModelServer::start(vec![MockResponse::Sse(calls), MockResponse::Sse(answer)]);
+        let state = test_app_state();
+        let mut config = test_run_config(&state, &server.base_url);
+        config.provider.api_format = "anthropic_messages".into();
+        let executor = Arc::new(RecordingExecutor::default());
+        let result = run_agent_loop(config, &Arc::new(TestHost::default()), &executor)
+            .await
+            .unwrap();
+        assert_eq!(executor.events(), vec!["start:read", "finish:read"]);
+        assert_eq!(
+            serde_json::from_str::<Value>(&result.tool_records[0].arguments).unwrap()["path"],
+            path
+        );
+        assert_eq!(result.content, "First.\nSecond.");
+        let saved = serde_json::to_string(&result.api_messages).unwrap();
+        let restored: Vec<Value> = serde_json::from_str(&saved).unwrap();
+        let tool_call = restored
+            .iter()
+            .find(|message| message["tool_calls"].is_array())
+            .unwrap();
+        let arguments = tool_call["tool_calls"][0]["function"]["arguments"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(arguments).unwrap()["path"],
+            path
+        );
+        assert_eq!(restored.last().unwrap()["content"], result.content);
+    }
+}
+
+impl AgentRunControl for TestHost {
+    fn active(&self) -> bool {
+        self.is_generation_active("conversation", 1)
+    }
+    fn stop(&self) -> StopAdmission {
+        if self.cancel_flag.swap(true, Ordering::SeqCst) {
+            StopAdmission::Inactive
+        } else {
+            StopAdmission::Requested
+        }
+    }
+    fn submit(&self, kind: InputKind, message: SteeringMessage) -> InputAdmission {
+        if !self.active() {
+            return InputAdmission::Inactive;
+        }
+        let queue = match kind {
+            InputKind::Steer => &self.steering,
+            InputKind::FollowUp => &self.follow_up,
+        };
+        queue.lock().unwrap().push_back(vec![message]);
+        InputAdmission::Accepted
+    }
+    fn take(&self, kind: InputKind) -> Vec<SteeringMessage> {
+        match kind {
+            InputKind::Steer => self.take_steering_messages("conversation"),
+            InputKind::FollowUp => self.take_follow_up_messages("conversation"),
+        }
+    }
+    fn wait_inactive(&self) -> crate::chat::agent::host::AgentHostFuture<'_, ()> {
+        self.wait_for_generation_inactive("conversation", 1)
+    }
+}
+impl AgentRunControl for HookedHost {
+    fn active(&self) -> bool {
+        self.inner.active()
+    }
+    fn stop(&self) -> StopAdmission {
+        self.inner.stop()
+    }
+    fn submit(&self, kind: InputKind, message: SteeringMessage) -> InputAdmission {
+        self.inner.submit(kind, message)
+    }
+    fn take(&self, kind: InputKind) -> Vec<SteeringMessage> {
+        self.inner.take(kind)
+    }
+    fn wait_inactive(&self) -> crate::chat::agent::host::AgentHostFuture<'_, ()> {
+        self.inner.wait_inactive()
+    }
+}
+impl AgentEventSink for TestHost {
+    fn on_event(&self, event: &AgentEvent<'_>) -> EventDelivery {
+        let id = event.identity;
+        match &event.kind {
+            AgentEventKind::Content {
+                delta,
+                reasoning_delta,
+                block,
+            } => {
+                let segment = block.map(crate::chat::agent_presentation::project_block);
+                self.emit_stream_delta(
+                    id.conversation_id,
+                    id.run_id,
+                    id.message_id,
+                    delta,
+                    *reasoning_delta,
+                    segment.as_ref(),
+                );
+                if let Some(record) =
+                    block.and_then(crate::chat::agent_presentation::project_embedded)
+                {
+                    self.emit_tool_record(id.conversation_id, id.run_id, id.message_id, &record);
+                }
+            }
+            AgentEventKind::SearchUpdated { block, announce } => {
+                if *announce {
+                    self.emit_stream_delta(
+                        id.conversation_id,
+                        id.run_id,
+                        id.message_id,
+                        "",
+                        None,
+                        Some(&crate::chat::agent_presentation::project_block(block)),
+                    );
+                }
+                if let Some(record) = crate::chat::agent_presentation::project_embedded(block) {
+                    self.emit_tool_record(id.conversation_id, id.run_id, id.message_id, &record);
+                }
+            }
+            AgentEventKind::ToolUpdated(call) => self.emit_tool_record(
+                id.conversation_id,
+                id.run_id,
+                id.message_id,
+                &crate::chat::agent_presentation::project_tool(call, Some(id.run_id)),
+            ),
+            AgentEventKind::AttemptDiscarded {
+                text_chars,
+                reasoning_chars,
+                block_ids,
+                tool_ids,
+            } => self.discard_stream_attempt(
+                id.run_id,
+                *text_chars,
+                *reasoning_chars,
+                block_ids
+                    .iter()
+                    .map(|id| crate::chat::agent_presentation::segment_id(*id))
+                    .collect(),
+                tool_ids.clone(),
+            ),
+            AgentEventKind::Status { note } => self.emit_status_note(id.run_id, note.clone()),
+            AgentEventKind::Retry(retry) => self.emit_retry_status(
+                id.run_id,
+                crate::chat::protocol::ChatRetryStatusPayload {
+                    attempt: retry.attempt,
+                    max_retries: retry.max_retries,
+                    retry_at_ms: retry.retry_at_ms,
+                    reason: retry.reason.clone(),
+                },
+            ),
+            AgentEventKind::Compaction {
+                phase,
+                trigger,
+                boundary,
+            } => self.emit_compaction_status(
+                id.conversation_id,
+                phase,
+                *trigger,
+                boundary
+                    .as_ref()
+                    .map(crate::chat::agent_presentation::project_compaction)
+                    .as_ref(),
+            ),
+            AgentEventKind::ContextUsage {
+                used_tokens,
+                source,
+                window,
+                cache,
+            } => self.emit_context_usage_live(
+                id.conversation_id,
+                *used_tokens,
+                *source,
+                *window,
+                *cache,
+            ),
+            _ => {}
+        }
+        EventDelivery::Accepted
+    }
+}
+impl AgentEventSink for HookedHost {
+    fn on_event(&self, event: &AgentEvent<'_>) -> EventDelivery {
+        self.inner.on_event(event)
+    }
+}
+fn test_context<H: AgentHost + AgentEventSink + AgentRunControl + 'static>(
+    host: &Arc<H>,
+) -> AgentContext<'_> {
+    let identity = AgentRunIdentity {
+        conversation_id: "conversation",
+        run_id: "run",
+        message_id: "message",
+        generation: 1,
+    };
+    let control = AgentRunHandle::new(identity, host.clone());
+    AgentContext::new(host.as_ref(), host.as_ref(), control)
+}
+
+#[derive(Debug)]
+struct PresentedRunResult {
+    pub content: String,
+    pub reasoning: Option<String>,
+    pub tool_records: Vec<ToolCallRecord>,
+    pub segments: Vec<ChatMessageSegment>,
+    pub api_messages: Vec<Value>,
+    pub stream_outcome: String,
+    pub usage: Option<crate::chat::model::ModelUsage>,
+    pub last_step_usage: Option<crate::chat::model::ModelUsage>,
+    pub compacted_history: Option<Vec<Value>>,
+    pub compaction_summary: Option<crate::chat::types::ConversationContextSummary>,
+    pub degraded: Option<crate::chat::recovery_policy::DegradedAnswer>,
+    pub images: Vec<crate::chat::model::GeneratedImageData>,
+    raw_tool_records: Vec<AgentToolCall>,
+}
+fn present_result(result: AgentRunResult) -> PresentedRunResult {
+    let (tool_records, segments) = crate::chat::agent_presentation::project_snapshot(
+        &result.tool_records,
+        &result.segments,
+        Some("run"),
+    );
+    PresentedRunResult {
+        raw_tool_records: result.tool_records,
+        content: result.content,
+        reasoning: result.reasoning,
+        tool_records,
+        segments,
+        api_messages: result.api_messages,
+        stream_outcome: crate::chat::agent_presentation::run_status(&result.status).to_string(),
+        usage: result.usage,
+        last_step_usage: result.last_step_usage,
+        compacted_history: result
+            .compacted
+            .then(|| export_history(result.history.context())),
+        compaction_summary: result.compaction_summary,
+        degraded: result.degraded,
+        images: result.images,
+    }
+}
+
+async fn run_agent_loop<
+    H: ApplicationHost + AgentEventSink + AgentRunControl + 'static,
+    D: ToolExecutor + 'static,
+>(
+    config: AgentRunConfig<'_>,
+    host: &Arc<H>,
+    executor: &Arc<D>,
+) -> Result<PresentedRunResult, String> {
+    let identity = AgentRunIdentity {
+        conversation_id: &config.conversation_id.clone(),
+        run_id: &config.run_id.clone(),
+        message_id: &config.message_id.clone(),
+        generation: config.generation,
+    };
+    let control = AgentRunHandle::new(identity, host.clone());
+    crate::chat::session_policy::run_session(
+        Box::new(config.into_application()),
+        host.clone(),
+        executor.clone(),
+        host.as_ref(),
+        control,
+    )
+    .await
+    .map(present_result)
+    .map_err(|error| error.to_string())
+}
+struct PresentedRoundResult {
+    tool_records: Vec<ToolCallRecord>,
+    response_messages: Vec<ModelMessage>,
+    cancelled: bool,
+}
+impl<'a> ToolRoundContext<'a> {
+    fn execution(&self) -> ToolExecutionContext<'_> {
+        ToolExecutionContext {
+            run_tools: &[],
+            conversation_id: self.conversation_id,
+            run_id: self.run_id,
+            message_id: self.message_id,
+            generation: self.generation,
+            round: self.round,
+            tool_call_id: "",
+            provider: self.provider,
+            model: self.model,
+            depth: self.depth,
+            tool_conversation_id: self.tool_conversation_id,
+            plan_state: self.plan_state,
+            mcp_tool_ids: self.mcp_tool_ids,
+            mcp_server_ids: self.mcp_server_ids,
+            approval_policy: self.approval_policy,
+            interactive_host: self.interactive_host,
+        }
+    }
+}
+
+async fn execute_tool_round<
+    H: ApplicationHost + AgentEventSink + AgentRunControl + 'static,
+    D: ToolExecutor + 'static,
+>(
+    host: &Arc<H>,
+    dispatcher: &Arc<D>,
+    settings: &Settings,
+    ctx: ToolRoundContext<'_>,
+    tools: &[ChatToolDefinition],
+    blocked: &[ChatToolDefinition],
+    calls: Vec<PendingToolCall>,
+) -> PresentedRoundResult {
+    let context = test_context(host);
+    let execution = ctx.execution();
+    let all: Vec<_> = tools.iter().chain(blocked).cloned().collect();
+    let executor: Arc<dyn crate::chat::agent::execute::ToolExecutor> =
+        Arc::new(ApplicationToolExecutor {
+            snapshot: Arc::new(RunToolSnapshot::from_context(settings, &execution, &all)),
+            host: host.clone(),
+            dispatcher: dispatcher.clone(),
+        });
+    let core = crate::chat::agent::rounds::ToolRoundContext {
+        conversation_id: ctx.conversation_id,
+        run_id: ctx.run_id,
+        message_id: ctx.message_id,
+        generation: ctx.generation,
+        round: ctx.round,
+        finish_reason: ctx.finish_reason,
+    };
+    let tools: Vec<_> = tools.iter().map(|tool| tool.for_run(settings)).collect();
+    let blocked: Vec<_> = blocked.iter().map(|tool| tool.for_run(settings)).collect();
+    let result = crate::chat::agent::rounds::execute_tool_round(
+        &context, &executor, core, &tools, &blocked, calls,
+    )
+    .await;
+    PresentedRoundResult {
+        tool_records: result
+            .tool_records
+            .iter()
+            .map(|call| crate::chat::agent_presentation::project_tool(call, Some("run")))
+            .collect(),
+        response_messages: result.response_messages,
+        cancelled: result.cancelled,
+    }
+}
+
+fn tool_call_parallel_eligible(settings: &Settings, tool: &ChatToolDefinition) -> bool {
+    tool.for_run(settings).parallel_safe
+}
+
+fn visible_tool_segment_calls(
+    tools: &[ChatToolDefinition],
+    blocked: &[ChatToolDefinition],
+    calls: &[PendingToolCall],
+) -> Vec<PendingToolCall> {
+    let host = Arc::new(TestHost::default());
+    let settings = Settings::default();
+    let ctx = test_round_context();
+    let execution = ctx.execution();
+    let all: Vec<_> = tools.iter().chain(blocked).cloned().collect();
+    let dispatcher = Arc::new(RecordingExecutor::default());
+    let executor: Arc<dyn crate::chat::agent::execute::ToolExecutor> =
+        Arc::new(ApplicationToolExecutor {
+            snapshot: Arc::new(RunToolSnapshot::from_context(&settings, &execution, &all)),
+            host: host.clone(),
+            dispatcher: dispatcher.clone(),
+        });
+    crate::chat::agent::rounds::visible_tool_segment_calls(
+        &executor,
+        &tools
+            .iter()
+            .map(|tool| tool.for_run(&settings))
+            .collect::<Vec<_>>(),
+        &blocked
+            .iter()
+            .map(|tool| tool.for_run(&settings))
+            .collect::<Vec<_>>(),
+        calls,
+    )
+}
+
+#[tokio::test]
+async fn sdk04_stopped_stream_does_not_accept_provider_aggregate() {
+    let server = MockModelServer::start(vec![MockResponse::Sse(vec![
+        r#"{"choices":[{"delta":{"content":"accepted"}}]}"#.into(),
+        r#"{"choices":[{"delta":{"content":"LATE_TAIL"}}]}"#.into(),
+        "[DONE]".into(),
+    ])]);
+    let state = test_app_state();
+    let mut config = test_run_config(&state, &server.base_url);
+    config.tools.clear();
+    let host = Arc::new(TestHost::default());
+    let identity = AgentRunIdentity {
+        conversation_id: "conversation",
+        run_id: "run",
+        message_id: "message",
+        generation: 1,
+    };
+    let control = AgentRunHandle::new(identity, host.clone());
+    let terminal = Mutex::new(Vec::new());
+    let sink = |event: &AgentEvent<'_>| {
+        if let AgentEventKind::Content { delta, .. } = &event.kind {
+            if *delta == "accepted" {
+                control.stop();
+            }
+            assert!(!delta.contains("LATE_TAIL"));
+        }
+        if let AgentEventKind::RunEnded { outcome } = &event.kind {
+            terminal.lock().unwrap().push(outcome.clone());
+        }
+        EventDelivery::Accepted
+    };
+    let result = crate::chat::session_policy::run_session(
+        Box::new(config.into_application()),
+        host.clone(),
+        Arc::new(RecordingExecutor::default()),
+        &sink,
+        control.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        result.status,
+        crate::chat::agent::types::AgentRunStatus::Cancelled
+    );
+    assert_eq!(result.content, "accepted");
+    assert_eq!(
+        *terminal.lock().unwrap(),
+        vec![crate::chat::agent::events::AgentRunOutcome::Cancelled]
+    );
+    assert!(!serde_json::to_string(&result.api_messages)
+        .unwrap()
+        .contains("LATE_TAIL"));
+}
+
+#[tokio::test]
+async fn application_failure_returns_full_history_with_branches_compaction_and_tool_results() {
+    use crate::chat::model::ModelRole;
+    use crate::chat::session_policy::ApplicationRunError;
+    use kivio_agent_sdk::agent::{AgentFailure, SessionEntryKind, SessionHistory};
+
+    let server = MockModelServer::start(vec![
+        MockResponse::Sse(planning_tool_call_sse_events()),
+        MockResponse::Sse(vec![
+            serde_json::json!({"choices":[{"delta":{"content":"finished"},"finish_reason":"stop"}]})
+                .to_string(),
+            "[DONE]".into(),
+        ]),
+    ]);
+    let state = test_app_state();
+    let mut config = test_run_config(&state, &server.base_url).into_application();
+    let mut history = SessionHistory::from(vec![
+        RuntimeMessage::system("system prompt"),
+        RuntimeMessage::text(ModelRole::User, "old question"),
+    ]);
+    let anchor = history.active_leaf().unwrap();
+    history.push(RuntimeMessage::text(
+        ModelRole::Assistant,
+        "inactive answer",
+    ));
+    let inactive = history.active_leaf().unwrap();
+    history.fork(anchor).unwrap();
+    history.push(RuntimeMessage::text(
+        ModelRole::Assistant,
+        "selected answer",
+    ));
+    history
+        .compact(crate::chat::agent::session::CompactionPlan {
+            covered: 1..3,
+            replacement: vec![RuntimeMessage::text(ModelRole::User, "old summary")],
+        })
+        .unwrap();
+    history.push(RuntimeMessage::text(ModelRole::User, "read the file"));
+    let original = history.entries().to_vec();
+    config.history = history;
+    let host = Arc::new(TestHost {
+        fail_finishing_checkpoint: true,
+        ..Default::default()
+    });
+    let executor = Arc::new(RecordingExecutor::default());
+    let control = AgentRunHandle::new(
+        AgentRunIdentity {
+            conversation_id: "conversation",
+            run_id: "run",
+            message_id: "message",
+            generation: 1,
+        },
+        host.clone(),
+    );
+    let ApplicationRunError::Failed { cause, partial } = crate::chat::session_policy::run_session(
+        Box::new(config),
+        host.clone(),
+        executor.clone(),
+        host.as_ref(),
+        control,
+    )
+    .await
+    .unwrap_err() else {
+        panic!("an admitted run must return its partial result");
+    };
+    assert!(matches!(cause, AgentFailure::Host { .. }));
+    assert_eq!(cause.to_string(), "final checkpoint persistence failed");
+    assert_eq!(&partial.history.entries()[..original.len()], &original);
+    assert!(partial.history.leaves().contains(&inactive));
+    assert!(partial
+        .history
+        .entries()
+        .iter()
+        .any(|entry| matches!(entry.kind, SessionEntryKind::Compaction { .. })));
+    assert_eq!(partial.tool_records.len(), 1);
+    assert_eq!(
+        partial.tool_records[0].output.as_deref(),
+        Some("result:read")
+    );
+    let context = export_history(partial.history.context());
+    assert!(context
+        .iter()
+        .any(|message| message["content"] == "old summary"));
+    assert!(context.iter().any(|message| message["role"] == "tool"
+        && message["tool_call_id"] == "call_read"
+        && message["content"] == "result:read"));
+    assert!(!context
+        .iter()
+        .any(|message| message["content"] == "inactive answer"));
+    assert!(host
+        .persisted_drafts
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(tools, messages)| tools.len() == 1
+            && messages.iter().any(|message| message["role"] == "tool")));
+}
+
+#[tokio::test]
+async fn sdk04_recovery_request_uses_formatted_bounded_tool_summary() {
+    struct SearchResultExecutor;
+    impl ToolExecutor for SearchResultExecutor {
+        fn call<'a>(
+            &'a self,
+            _progress: &'a crate::chat::agent::execute::ToolProgress,
+            _ctx: &'a ToolExecutionContext<'a>,
+            tool: &'a ChatToolDefinition,
+            _arguments: Value,
+        ) -> super::super::execute::ToolExecutorFuture<'a> {
+            Box::pin(async move {
+                crate::chat::tool_output::from_mcp(tool, crate::mcp::types::McpToolCallResult {
+                    content: serde_json::json!({"aaa": "P".repeat(1_000_000), "answer": format!("Readable answer {}", "A".repeat(2000))}).to_string(),
+                    ..Default::default()
+                })
+            })
+        }
+    }
+    let server = MockModelServer::start(vec![
+        MockResponse::Sse(planning_tool_call_sse_events()),
+        MockResponse::Status(
+            400,
+            r#"{"error":{"code":"content_filter","message":"content moderation blocked"}}"#.into(),
+        ),
+        MockResponse::ForRequest(Box::new(|body| {
+            let request: Value = serde_json::from_str(body).unwrap();
+            let text = request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|m| m["content"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(text.contains("答: Readable answer"), "{text}");
+            assert!(
+                text.chars().count() < 2000,
+                "recovery prompt bypassed output limit"
+            );
+            MockResponse::Status(
+                400,
+                r#"{"error":{"message":"content moderation blocked"}}"#.into(),
+            )
+        })),
+    ]);
+    let state = test_app_state();
+    let mut config = test_run_config(&state, &server.base_url);
+    config.settings.chat_tools.max_tool_output_chars = Some(1000);
+    let result = run_agent_loop(
+        config,
+        &Arc::new(TestHost::default()),
+        &Arc::new(SearchResultExecutor),
+    )
+    .await
+    .unwrap();
+    assert_eq!(server.captured_bodies().len(), 3);
+    assert_eq!(result.stream_outcome, "recovered");
+    assert!(result.degraded.unwrap().tool_summaries[0]
+        .preview
+        .starts_with("答: Readable answer"));
+}
+
+#[tokio::test]
+async fn core_without_product_session_completes_a_model_tool_round_trip() {
+    use crate::chat::agent::execute::{
+        PreparedToolCall, ToolFuture, ToolPreparation, ToolProgress,
+    };
+    struct RegisteredTool(AtomicUsize);
+    impl crate::chat::agent::execute::ToolExecutor for RegisteredTool {
+        fn before_tool_call<'a>(
+            &'a self,
+            _: &'a ToolProgress,
+            _: &'a crate::chat::agent::execute::ToolExecutionContext,
+            _: &'a crate::chat::tools::ToolDefinition,
+            call: PendingToolCall,
+            record: AgentToolCall,
+        ) -> ToolFuture<'a, Result<ToolPreparation, String>> {
+            Box::pin(async move {
+                Ok(ToolPreparation::Ready(PreparedToolCall {
+                    record,
+                    arguments: call.arguments,
+                    timeout_ms: None,
+                    timeout_message: String::new(),
+                    output_limit: None,
+                    drain_on_cancel: false,
+                    feedback: Vec::new(),
+                }))
+            })
+        }
+        fn call(
+            self: Arc<Self>,
+            _: crate::chat::agent::execute::ToolInvocation,
+        ) -> crate::chat::agent::execute::ToolExecutorFuture<'static> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(crate::chat::tools::ToolOutput::text("registered result")) })
+        }
+    }
+    let server = MockModelServer::start(vec![
+        MockResponse::Sse(planning_tool_call_sse_events()),
+        MockResponse::Sse(vec![
+            r#"{"choices":[{"delta":{"content":"core complete"}}]}"#.into(),
+            "[DONE]".into(),
+        ]),
+    ]);
+    let state = test_app_state();
+    let provider = test_provider(&server.base_url);
+    let model = crate::chat::model::agent_runtime::AppAgentModel::new(&state, &provider, 1);
+    let tool = crate::chat::tools::ToolDefinition::new(crate::chat::model::ModelTool {
+        name: "read".into(),
+        description: "Read the registered fixture".into(),
+        input_schema: serde_json::json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}),
+    });
+    let config = crate::chat::agent::types::AgentRunConfig {
+        provider_runtime: &model,
+        conversation_id: "conversation".into(),
+        run_id: "run".into(),
+        message_id: "message".into(),
+        generation: 1,
+        provider_id: provider.id.clone(),
+        provider_label: provider.name.clone(),
+        api_format: provider.api_format.clone(),
+        model: "test-model".into(),
+        history: vec![RuntimeMessage::text(
+            crate::chat::model::ModelRole::User,
+            "Use the registered tool",
+        )]
+        .into(),
+        tools: vec![tool],
+        blocked_tool_calls: Vec::new(),
+        options: crate::chat::model::GenerateOptions {
+            thinking_enabled: false,
+            max_tokens: 1024,
+            ..Default::default()
+        },
+        capabilities: Default::default(),
+        initial_cache_usage: None,
+        report_context: false,
+        limits: Default::default(),
+    };
+    let host = Arc::new(TestHost::default());
+    let identity = AgentRunIdentity {
+        conversation_id: "conversation",
+        run_id: "run",
+        message_id: "message",
+        generation: 1,
+    };
+    let executor = Arc::new(RegisteredTool(AtomicUsize::new(0)));
+    let result = super::run_agent_loop(
+        config,
+        host.as_ref(),
+        executor.clone(),
+        &mut crate::chat::agent::session::NoSessionPolicy,
+        &mut Default::default(),
+        host.as_ref(),
+        AgentRunHandle::new(identity, host.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.content, "core complete");
+    assert_eq!(
+        result.status,
+        crate::chat::agent::types::AgentRunStatus::Completed
+    );
+    assert_eq!(executor.0.load(Ordering::SeqCst), 1);
+    let bodies = server.captured_bodies();
+    assert_eq!(bodies.len(), 2);
+    let request: Value = serde_json::from_str(&bodies[1]).unwrap();
+    let results: Vec<_> = request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .collect();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["tool_call_id"], "call_read");
+    assert_eq!(results[0]["content"], "registered result");
+}
+
+#[test]
+fn task_speculation_is_enabled_only_for_the_registered_native_tool() {
+    let settings = Settings::default();
+    let mut tool = crate::chat::sub_agent::task::tool_definition(&[], &settings);
+    assert!(tool.for_run(&settings).speculative);
+    tool.source = "mcp".into();
+    assert!(!tool.for_run(&settings).speculative);
+}
+
+#[tokio::test]
+async fn core_completion_closes_handle_before_application_releases_capacity() {
+    let server = MockModelServer::start(vec![MockResponse::Sse(vec![
+        serde_json::json!({"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]})
+            .to_string(),
+        "[DONE]".into(),
+    ])]);
+    let state = test_app_state();
+    let runtime = state.chat_runtime();
+    let generation = runtime.begin_generation("conversation");
+    assert!(runtime.try_begin_reply("conversation", "run"));
+    let control = Arc::new(crate::chat::runtime_state::ChatRunControl::new(
+        runtime,
+        "conversation",
+        generation,
+    ));
+    let handle = AgentRunHandle::new(
+        AgentRunIdentity {
+            conversation_id: "conversation",
+            run_id: "run",
+            message_id: "message",
+            generation,
+        },
+        control.clone(),
+    );
+    let clone = handle.clone();
+    let waiting = clone.wait_inactive();
+    tokio::pin!(waiting);
+    assert!(futures::poll!(waiting.as_mut()).is_pending());
+    let host = Arc::new(TestHost::default());
+    crate::chat::session_policy::run_session(
+        Box::new(test_run_config(&state, &server.base_url).into_application()),
+        host.clone(),
+        Arc::new(RecordingExecutor::default()),
+        host.as_ref(),
+        handle,
+    )
+    .await
+    .unwrap();
+    assert!(futures::poll!(waiting.as_mut()).is_ready());
+    assert!(!clone.active());
+    assert_eq!(
+        clone.steer(SteeringMessage::new("late".into(), "late").unwrap()),
+        InputAdmission::Inactive
+    );
+    assert_eq!(
+        clone.follow_up(SteeringMessage::new("late".into(), "late").unwrap()),
+        InputAdmission::Inactive
+    );
+    assert_eq!(clone.stop(), StopAdmission::Inactive);
+    assert!(clone.take_steering().is_empty());
+    assert!(runtime.is_generation_active("conversation", generation));
+    assert!(!runtime.try_reserve_send("conversation", "next"));
+    runtime.finish_reply_generation("conversation", "run", generation);
+    assert!(runtime.try_reserve_send("conversation", "next"));
 }

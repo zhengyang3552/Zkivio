@@ -20,6 +20,12 @@ pub enum ConversationRepositoryError {
         expected: u64,
         actual: u64,
     },
+    /// The body is committed and verified; callers must recover it rather than retry the mutation.
+    Committed {
+        id: String,
+        revision: u64,
+        message: String,
+    },
     Storage(String),
 }
 
@@ -34,7 +40,7 @@ impl fmt::Display for ConversationRepositoryError {
                 f,
                 "conversation revision conflict ({id}): expected {expected}, actual {actual}"
             ),
-            Self::Storage(message) => f.write_str(message),
+            Self::Committed { message, .. } | Self::Storage(message) => f.write_str(message),
         }
     }
 }
@@ -137,13 +143,31 @@ fn apply_context_state_update(
     increment_revision(conversation)
 }
 
+/// Measuring an unchanged conversation again only moves the measurement time.
+/// That alone is not a new version: every reader of the revision would reload.
+pub(crate) fn context_state_changed(
+    current: &ConversationContextState,
+    next: &ConversationContextState,
+) -> bool {
+    let comparable = |state: &ConversationContextState| {
+        let mut state = state.clone();
+        state.last_measured_at = 0;
+        serde_json::to_value(state).ok()
+    };
+    comparable(current) != comparable(next)
+}
+
 fn apply_upserts(conversation: &mut Conversation, messages: Vec<ChatMessage>) {
-    for message in messages {
+    for mut message in messages {
         if let Some(position) = conversation
             .messages
             .iter()
             .position(|item| item.id == message.id)
         {
+            crate::chat::sub_agent::progress::merge_message(
+                &conversation.messages[position],
+                &mut message,
+            );
             conversation.messages[position] = message;
         } else {
             conversation.messages.push(message);
@@ -211,6 +235,41 @@ fn commit_html_render(
         html,
         "HTML render",
     )
+}
+
+async fn publish_conversation_index<F, Fut>(
+    persisted: Conversation,
+    path: &Path,
+    mut publish: F,
+) -> RepositoryResult<Conversation>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = RepositoryResult<()>>,
+{
+    for attempt in 0..2 {
+        match publish().await {
+            Ok(()) => return Ok(persisted),
+            Err(error) => {
+                let body = super::storage::read_conversation_file(path, &persisted.id)?;
+                if body.id != persisted.id || body.revision != persisted.revision {
+                    return Err(ConversationRepositoryError::Storage(format!(
+                        "Conversation publication could not be verified: {error}"
+                    )));
+                }
+                if attempt == 1 {
+                    return Err(ConversationRepositoryError::Committed {
+                        message: format!(
+                            "Conversation {} committed at revision {}; index repair failed: {error}",
+                            persisted.id, persisted.revision
+                        ),
+                        id: persisted.id,
+                        revision: persisted.revision,
+                    });
+                }
+            }
+        }
+    }
+    Ok(persisted)
 }
 
 /// Process-local equivalent of Pi's keyed operation queue. The barrier is held
@@ -398,6 +457,21 @@ impl ConversationRepository {
             "publish HTML render",
         )
         .await
+    }
+
+    pub(crate) async fn with_existing_conversation<T>(
+        &self,
+        app: &AppHandle,
+        id: &str,
+        operation: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let _barrier = self.barrier.read().await;
+        let lock = self.conversation_lock(id);
+        let _conversation = lock.lock().await;
+        if !super::storage::conversation_file_path(app, id)?.is_file() {
+            return Err("conversation no longer exists".to_string());
+        }
+        operation()
     }
 
     pub async fn get(&self, app: &AppHandle, id: &str) -> RepositoryResult<Conversation> {
@@ -709,7 +783,7 @@ impl ConversationRepository {
         let lock = self.conversation_lock(id);
         let _conversation = lock.lock().await;
         let mut latest = super::storage::load_conversation(app, id)?;
-        if !super::storage::rewrite_conversation_artifact_paths(&mut latest, &mappings) {
+        if !super::storage::rewrite_conversation_artifact_paths(&mut latest, &mappings)? {
             return Ok(latest);
         }
         increment_revision(&mut latest)?;
@@ -796,13 +870,38 @@ impl ConversationRepository {
             if super::storage::rewrite_conversation_artifact_paths(
                 &mut latest,
                 &[(legacy, target.clone())],
-            ) {
+            )? {
                 increment_revision(&mut latest)?;
                 latest.updated_at = chrono::Local::now().timestamp();
                 self.persist_locked(app, latest).await?;
             }
         }
         Ok(target)
+    }
+
+    pub async fn export_chat_backup(&self, app: &AppHandle, path: PathBuf) -> RepositoryResult<()> {
+        let barrier = self.barrier.clone().write_owned().await;
+        if app
+            .state::<crate::state::AppState>()
+            .chat_runtime()
+            .has_running_chats()
+        {
+            return Err(
+                "请等待聊天完成或停止生成后再备份 / Stop active chats before backing up"
+                    .to_string()
+                    .into(),
+            );
+        }
+        let root = app.path().app_data_dir().map_err(|e| e.to_string())?;
+        Self::spawn_storage(
+            move || {
+                let _barrier = barrier;
+                let _catalog = super::storage::catalog_mutation_lock();
+                crate::backup::chat_archive::export(&root, &path)
+            },
+            "export chat backup",
+        )
+        .await
     }
 
     pub async fn export_set_backup(
@@ -900,7 +999,14 @@ impl ConversationRepository {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
             .map(|_| latest.goal_state.clone());
+        let previous_runtime = latest.agent_runtime.clone();
+        let runtime_is_unbound = !latest.runtime_locked;
         mutation(&mut latest)?;
+        crate::external_agents::commands::check_runtime_switch_allowed(
+            &previous_runtime,
+            runtime_is_unbound,
+            &latest.agent_runtime,
+        )?;
         if let Some(previous_goal) = previous_goal {
             self.note_goal_change(id, previous_goal.as_ref(), latest.goal_state.as_ref());
         }
@@ -931,27 +1037,28 @@ impl ConversationRepository {
         // 读侧的 `load_index_or_scan` 只读不写（否则会绕开这把锁 lost update），所以残缺索引
         // 的落盘自愈只能在这里发生：这一步既拿到了对账过的索引，末尾的 save_index 又把它写回。
         let item = ConversationListItem::from(&persisted);
-        {
-            let app = app.clone();
-            tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
-                let mut index = super::storage::load_index_or_scan(&app)?;
-                if let Some(position) = index
-                    .conversations
-                    .iter()
-                    .position(|candidate| candidate.id == item.id)
-                {
-                    index.conversations[position] = item;
-                } else {
-                    index.conversations.insert(0, item);
-                }
-                super::storage::save_index(&app, &index)
-            })
-            .await
-            .map_err(|error| {
-                ConversationRepositoryError::Storage(format!("save index join: {error}"))
-            })??;
-        }
-        Ok(persisted)
+        let path = super::storage::conversation_file_path(app, &persisted.id)?;
+        publish_conversation_index(persisted, &path, || {
+            let app_for_index = app.clone();
+            let item = item.clone();
+            Self::spawn_storage(
+                move || {
+                    let mut index = super::storage::load_index_or_scan(&app_for_index)?;
+                    if let Some(position) = index
+                        .conversations
+                        .iter()
+                        .position(|candidate| candidate.id == item.id)
+                    {
+                        index.conversations[position] = item;
+                    } else {
+                        index.conversations.insert(0, item);
+                    }
+                    super::storage::save_index(&app_for_index, &index)
+                },
+                "save conversation index",
+            )
+        })
+        .await
     }
 
     pub async fn append_message(
@@ -1125,6 +1232,30 @@ pub fn repository_error(error: ConversationRepositoryError) -> String {
     error.to_string()
 }
 
+pub(crate) async fn recover_committed(
+    app: &AppHandle,
+    error: ConversationRepositoryError,
+) -> Result<(Conversation, String), String> {
+    let ConversationRepositoryError::Committed {
+        id,
+        revision,
+        message,
+    } = error
+    else {
+        return Err(error.to_string());
+    };
+    let latest = repository(app)
+        .get(app, &id)
+        .await
+        .map_err(repository_error)?;
+    if latest.id != id || latest.revision < revision {
+        return Err(format!(
+            "Committed conversation could not be verified: {message}"
+        ));
+    }
+    Ok((latest, message))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1152,6 +1283,116 @@ mod tests {
             "timestamp": 1
         }))
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn index_publication_failure_reports_durable_conversation_commit() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("conv_test.json");
+        let index_path = temp.path().join("index.json");
+        let mut current = conversation();
+        super::super::storage::write_conversation_file_at_path(&path, current.clone()).unwrap();
+        increment_revision(&mut current).unwrap();
+        current.title = "committed change".into();
+        let persisted =
+            super::super::storage::write_conversation_file_at_path(&path, current).unwrap();
+        std::fs::create_dir(&index_path).unwrap();
+        let mut attempts = 0;
+        let error = publish_conversation_index(persisted, &path, || {
+            attempts += 1;
+            std::future::ready(
+                super::super::storage::atomic_write(&index_path, "{}", "index").map_err(Into::into),
+            )
+        })
+        .await
+        .unwrap_err();
+        let stored = super::super::storage::read_conversation_file(&path, "conv_test").unwrap();
+        assert_eq!(stored.revision, 11);
+        assert_eq!(stored.title, "committed change");
+        assert_eq!(attempts, 2);
+        let ConversationRepositoryError::Committed {
+            id,
+            revision,
+            message,
+        } = error
+        else {
+            panic!("expected a verified commit, got {error:?}");
+        };
+        assert_eq!(id, stored.id);
+        assert_eq!(revision, stored.revision);
+        assert!(message.contains("index repair failed"));
+        assert!(message.contains("write index file"));
+    }
+
+    #[tokio::test]
+    async fn index_publication_retry_returns_the_existing_commit() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("conv_test.json");
+        let index_path = temp.path().join("index.json");
+        let persisted =
+            super::super::storage::write_conversation_file_at_path(&path, conversation()).unwrap();
+        let index = serde_json::to_string(&super::super::ConversationIndex {
+            conversations: vec![ConversationListItem::from(&persisted)],
+        })
+        .unwrap();
+        std::fs::create_dir(&index_path).unwrap();
+        let mut attempts = 0;
+        let result = publish_conversation_index(persisted, &path, || {
+            attempts += 1;
+            let result = super::super::storage::atomic_write(&index_path, &index, "index");
+            if attempts == 1 {
+                std::fs::remove_dir(&index_path).unwrap();
+            }
+            std::future::ready(result.map_err(Into::into))
+        })
+        .await
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert_eq!(result.revision, 10);
+        let stored = super::super::storage::read_conversation_file(&path, &result.id).unwrap();
+        assert_eq!(stored.revision, result.revision);
+        let index: super::super::ConversationIndex =
+            serde_json::from_str(&std::fs::read_to_string(index_path).unwrap()).unwrap();
+        assert_eq!(index.conversations[0].revision, Some(stored.revision));
+    }
+
+    #[tokio::test]
+    async fn index_publication_failure_with_unverified_body_remains_storage_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("conv_test.json");
+        for damage in ["revision", "identity", "missing", "corrupt"] {
+            let persisted =
+                super::super::storage::write_conversation_file_at_path(&path, conversation())
+                    .unwrap();
+            match damage {
+                "revision" | "identity" => {
+                    let mut other = persisted.clone();
+                    if damage == "revision" {
+                        increment_revision(&mut other).unwrap();
+                    } else {
+                        other.id = "conv_other".into();
+                    }
+                    super::super::storage::write_conversation_file_at_path(&path, other).unwrap();
+                }
+                "missing" => std::fs::remove_file(&path).unwrap(),
+                "corrupt" => std::fs::write(&path, "invalid JSON").unwrap(),
+                _ => unreachable!(),
+            }
+            let mut attempts = 0;
+            let error = publish_conversation_index(persisted, &path, || {
+                attempts += 1;
+                std::future::ready(Err(ConversationRepositoryError::Storage(
+                    "index failed".into(),
+                )))
+            })
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(error, ConversationRepositoryError::Storage(_)),
+                "{damage}"
+            );
+            assert_eq!(attempts, 1, "{damage}");
+        }
     }
 
     #[test]
@@ -1197,6 +1438,41 @@ mod tests {
         assert_eq!(current.messages.len(), 1);
         assert_eq!(current.messages[0].content, "final");
         assert_eq!(current.agent_todo_state, todo_before);
+    }
+
+    #[test]
+    fn final_assistant_upsert_retains_persisted_terminal_task_results() {
+        let mut current = conversation();
+        let old: ChatMessage = serde_json::from_value(serde_json::json!({
+            "id":"msg_run", "role":"assistant", "content":"draft", "timestamp":1,
+            "tool_calls":[{
+                "id":"call", "name":"task", "source":"native", "status":"success",
+                "structured_content":{"agents":[{"agentId":"a"},{"agentId":"b"}],
+                    "subagentProgressByTask":{"a":{"status":"completed","preview":"A final"},
+                                              "b":{"status":"running","preview":"B working"}}}
+            }]
+        }))
+        .unwrap();
+        let mut next = old.clone();
+        next.content = "final answer".into();
+        next.tool_calls[0].structured_content = Some(serde_json::json!({
+            "agents":[{"agentId":"a"},{"agentId":"b"}],
+            "subagentProgressByTask":{"a":{"status":"pending","preview":"stale"},
+                                      "b":{"status":"completed","preview":"B final"}}
+        }));
+        apply_message_mutation(&mut current, MessageMutation::Upsert(vec![old])).unwrap();
+        apply_message_mutation(&mut current, MessageMutation::Upsert(vec![next])).unwrap();
+        let reloaded: Conversation =
+            serde_json::from_str(&serde_json::to_string(&current).unwrap()).unwrap();
+        let progress = &reloaded.messages[0].tool_calls[0]
+            .structured_content
+            .as_ref()
+            .unwrap()["subagentProgressByTask"];
+        assert_eq!(reloaded.messages[0].content, "final answer");
+        assert_eq!(progress["a"]["status"], "completed");
+        assert_eq!(progress["a"]["preview"], "A final");
+        assert_eq!(progress["b"]["status"], "completed");
+        assert_eq!(progress["b"]["preview"], "B final");
     }
 
     #[test]
@@ -1372,6 +1648,15 @@ mod tests {
         assert_eq!(current.context_state.estimated_input_tokens, 12_345);
         assert_eq!(current.context_state.context_window_tokens, Some(200_000));
         assert_eq!(current.context_state.last_measured_at, 99);
+    }
+
+    #[test]
+    fn remeasuring_an_unchanged_conversation_is_not_a_context_change() {
+        let stored = context_state(12_345);
+        let mut remeasured = stored.clone();
+        remeasured.last_measured_at = 100;
+        assert!(!context_state_changed(&stored, &remeasured));
+        assert!(context_state_changed(&stored, &context_state(12_346)));
     }
 
     #[test]

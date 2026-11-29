@@ -38,6 +38,8 @@ pub use assistants::{
     get_assistants, load_assistant_index, remove_builtin_assistants, save_assistant_index,
     update_assistant,
 };
+#[cfg(test)]
+pub(crate) use conversations::write_conversation_file_at_path;
 pub use conversations::{
     conversation_pins_file_path, find_reusable_blank_conversation, get_conversations,
     load_conversation, load_conversation_pins, set_conversation_pins,
@@ -72,10 +74,9 @@ use assistants::{assistant_is_available, retire_cua_mcp_server_ids};
 use conversations::{
     read_restart_goal, remove_conversation_side_artifacts, restart_goal_candidates_in_dir,
 };
+pub(crate) use index::conversation_file_ids_in_dir;
 #[cfg(test)]
-use index::{
-    conversation_file_ids_in_dir, index_covers_files, load_index_in_dir, load_index_or_scan_in_dir,
-};
+use index::{index_covers_files, load_index_in_dir, load_index_or_scan_in_dir};
 #[cfg(test)]
 use migration::has_non_empty_value;
 #[cfg(test)]
@@ -84,7 +85,7 @@ use projects::reorder_by_ids;
 use sets::{normalize_set_name, validate_set_id};
 // Set backup commits touch the same catalogs as these individual mutations.
 // Lock order: repository barrier (when needed), then catalog mutation lock.
-fn catalog_mutation_lock() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn catalog_mutation_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     LOCK.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -156,7 +157,25 @@ fn validate_assistant_id(id: &str) -> Result<(), String> {
     }
 }
 
+#[cfg(test)]
+static FAIL_WRITE_UNDER: Mutex<Option<(PathBuf, String)>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn fail_write_under_for_test(root: Option<(&Path, &str)>) {
+    *FAIL_WRITE_UNDER.lock().unwrap() =
+        root.map(|(path, label)| (path.to_owned(), label.to_owned()));
+}
+
 pub(crate) fn atomic_write(path: &Path, content: &str, label: &str) -> Result<(), String> {
+    #[cfg(test)]
+    if FAIL_WRITE_UNDER
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|(root, failed_label)| path.starts_with(root) && label == failed_label)
+    {
+        return Err(format!("injected {label} write failure"));
+    }
     let parent = path
         .parent()
         .ok_or_else(|| format!("{label} path has no parent"))?;
@@ -341,7 +360,8 @@ mod conversation_workspace_tests {
         assert!(rewrite_conversation_artifact_paths(
             &mut conversation,
             &[(source, target.clone())]
-        ));
+        )
+        .unwrap());
         assert_eq!(
             conversation.messages[0].artifacts[0].path.as_deref(),
             Some(target.join("direct.txt").to_string_lossy().as_ref())
@@ -721,6 +741,16 @@ mod index_self_heal_tests {
     }
 
     #[test]
+    fn index_scan_failure_is_not_an_empty_conversation_list() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("conversations");
+        fs::write(&dir, "not a directory").unwrap();
+
+        assert!(load_index_or_scan_in_dir(&dir).is_err());
+        assert_eq!(fs::read_to_string(&dir).unwrap(), "not a directory");
+    }
+
+    #[test]
     fn conversation_file_ids_in_dir_only_collects_valid_conv_files() {
         let dir = temp_dir();
         // 有效对话文件
@@ -972,7 +1002,10 @@ mod delete_side_artifact_tests {
         );
         crate::native_tools::write_file(
             &workspace,
-            &serde_json::json!({"path":"report.txt","content":"keep"}),
+            &crate::native_tools::WriteArgs {
+                path: "report.txt".into(),
+                content: "keep".into(),
+            },
         )
         .unwrap();
         let attachments = dir.path().join("conv_one_attachments");

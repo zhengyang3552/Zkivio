@@ -1,4 +1,5 @@
 import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useT, type I18n } from '../components/i18n'
 import { AsyncQuestionsContext } from './asyncQuestionsContext'
 import { codexAsyncReplyEnvelope } from './asyncQuestionReply'
 import type { ChangeEvent as ReactChangeEvent, KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent } from 'react'
@@ -27,11 +28,12 @@ import type {
 
 interface AskUserBlockProps {
   toolCall: ToolCallRecord
+  interactionId?: string
   /** `docked` = 吊在输入框上方的那张主面板（用户在这里作答）；
    *  `inline` = 消息流里的痕迹，待答时只留一行「等待你回答」，答完显示答案摘要。
    *  两处同时渲染整张卡会出现两个可作答的副本。 */
   variant?: 'docked' | 'inline'
-  /** 作答/跳过成功后通知宿主收起这张面板（后端没有「已答复」事件，见 Chat.tsx 的注释）。 */
+  /** 作答/跳过成功后通知宿主收起这张面板。 */
   onResolved?: () => void
 }
 
@@ -162,7 +164,7 @@ function normalizeAnswer(value: unknown): AskUserAnswer {
   }
 }
 
-function parseAskUser(toolCall: ToolCallRecord): ParsedAskUser | null {
+function parseAskUser(toolCall: ToolCallRecord, fallbackTitle: string): ParsedAskUser | null {
   const structured = objectValue(toolCall.structured_content ?? toolCall.structuredContent) as AskUserStructuredContent | null
   const askUser = objectValue(structured?.askUser)
   if (askUser) {
@@ -172,7 +174,7 @@ function parseAskUser(toolCall: ToolCallRecord): ParsedAskUser | null {
         async: askUser.async === true,
         title: typeof askUser.title === 'string' && askUser.title.trim()
           ? askUser.title.trim()
-          : '需要确认',
+          : fallbackTitle,
         phase: typeof askUser.phase === 'string' ? askUser.phase : 'awaiting',
         questions,
         answers: normalizeAnswers(askUser.answers),
@@ -184,7 +186,7 @@ function parseAskUser(toolCall: ToolCallRecord): ParsedAskUser | null {
   const questions = normalizeQuestions(args?.questions)
   if (!questions.length) return null
   return {
-    title: typeof args?.title === 'string' && args.title.trim() ? args.title.trim() : '需要确认',
+    title: typeof args?.title === 'string' && args.title.trim() ? args.title.trim() : fallbackTitle,
     phase: toolCall.status === 'cancelled' ? 'cancelled' : 'awaiting',
     questions,
     answers: {},
@@ -256,18 +258,18 @@ function promptSignature(parsed: ParsedAskUser | null): string {
     .join('|')
 }
 
-function phaseLabel(phase: string): string {
+function phaseLabel(phase: string, t: I18n): string {
   switch (phase) {
     case 'answered':
-      return '已回答'
+      return t.chatAskAnswered
     case 'skipped':
-      return '已跳过'
+      return t.chatAskSkipped
     case 'timeout':
-      return '已超时'
+      return t.chatAskTimedOut
     case 'cancelled':
-      return '已取消'
+      return t.chatAskCancelled
     default:
-      return '等待'
+      return t.chatAskWaiting
   }
 }
 
@@ -275,16 +277,16 @@ function optionLabel(question: AskUserQuestion, optionId: string): string {
   return question.options.find((option) => option.id === optionId)?.label ?? optionId
 }
 
-function readonlySummary(question: AskUserQuestion, answer?: AskUserAnswer): string {
+function readonlySummary(question: AskUserQuestion, answer: AskUserAnswer | undefined, t: I18n): string {
   const labels = answerSelectedIds(answer).map((optionId) => optionLabel(question, optionId))
   const custom = answerCustomText(answer)
-  return [...labels, custom].filter(Boolean).join(' · ') || '未回答'
+  return [...labels, custom].filter(Boolean).join(' · ') || t.chatAskUnanswered
 }
 
 function phaseTone(phase: string): string {
   switch (phase) {
     case 'answered':
-      return 'text-emerald-600 dark:text-emerald-400'
+      return 'text-success'
     case 'skipped':
     case 'timeout':
     case 'cancelled':
@@ -298,14 +300,15 @@ function preventMouseFocus(event: ReactMouseEvent<HTMLButtonElement>) {
   event.preventDefault()
 }
 
-export function AskUserBlock({ toolCall, variant = 'inline', onResolved }: AskUserBlockProps) {
+export function AskUserBlock({ toolCall, interactionId, variant = 'inline', onResolved }: AskUserBlockProps) {
+  const t = useT()
   const asyncQuestions = useContext(AsyncQuestionsContext)
-  const parsed = useMemo(() => parseAskUser(toolCall), [toolCall])
+  const parsed = useMemo(() => parseAskUser(toolCall, t.chatAskNeedsConfirm), [toolCall, t.chatAskNeedsConfirm])
   const parsedRef = useRef(parsed)
   parsedRef.current = parsed
   const docked = variant === 'docked'
   const signature = promptSignature(parsed)
-  const optionsScrollRef = useRef<HTMLDivElement>(null)
+  const optionsRef = useRef<HTMLDivElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
   const customInputRef = useRef<HTMLInputElement | HTMLTextAreaElement | null>(null)
   const [draft, setDraft] = useState<Record<string, DraftAnswer>>(() => createDraft(parsed))
@@ -336,7 +339,7 @@ export function AskUserBlock({ toolCall, variant = 'inline', onResolved }: AskUs
   }, [toolCall.id, signature])
 
   useLayoutEffect(() => {
-    const el = optionsScrollRef.current
+    const el = listRef.current
     if (el) el.scrollTop = 0
     setActiveIndex(0)
     // 换题会重建整个选项区：在自定义框里按 Enter 翻页时，输入框随之卸载、焦点掉到 body，
@@ -355,20 +358,20 @@ export function AskUserBlock({ toolCall, variant = 'inline', onResolved }: AskUs
 
   if (!parsed) {
     return (
-      <div className="not-prose mb-2 inline-flex max-w-full items-center gap-1.5 rounded-md py-0.5 text-[11.5px] leading-5 text-neutral-400 dark:text-neutral-500">
+      <div className="not-prose mb-2 inline-flex max-w-full items-center gap-1.5 rounded-md py-0.5 text-[12px] leading-5 text-neutral-400 dark:text-neutral-500">
         <MessageSquareMore size={12} strokeWidth={1.9} className="shrink-0" />
-        <span className="truncate">等待用户确认</span>
+        <span className="truncate">{t.chatAskWaitingConfirm}</span>
       </div>
     )
   }
 
   // 消息流里的痕迹：待答时只留一行。整张可作答的卡片吊在输入框上方（docked），
   // 两处都渲染整张会出现两个能点的副本、焦点也会打架。
-  if (!docked && parsed.phase === 'awaiting' && !parsed.async) {
+  if ((!docked || !interactionId) && parsed.phase === 'awaiting' && !parsed.async) {
     return (
-      <div className="not-prose mb-2 inline-flex max-w-full items-center gap-1.5 rounded-md py-0.5 text-[11.5px] leading-5 text-neutral-400 dark:text-neutral-500">
+      <div className="not-prose mb-2 inline-flex max-w-full items-center gap-1.5 rounded-md py-0.5 text-[12px] leading-5 text-neutral-400 dark:text-neutral-500">
         <MessageSquareMore size={12} strokeWidth={1.9} className="shrink-0" />
-        <span className="truncate">等待你回答（在下方面板里选）</span>
+        <span className="truncate">{t.chatAskWaitingAnswer}</span>
       </div>
     )
   }
@@ -420,6 +423,7 @@ export function AskUserBlock({ toolCall, variant = 'inline', onResolved }: AskUs
 
   /** 点一行选项。单题单选时**直接落答案**（把新草稿同步传下去），不用再点提交。 */
   const pickOption = (question: AskUserQuestion, optionId: string) => {
+    if (submittingRef.current) return
     const next = draftWithSelection(draftRef.current, question, optionId)
     draftRef.current = next
     setDraft(next)
@@ -437,11 +441,16 @@ export function AskUserBlock({ toolCall, variant = 'inline', onResolved }: AskUs
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault()
       const delta = event.key === 'ArrowDown' ? 1 : -1
-      setActiveIndex((index) => {
-        const next = Math.min(rowCount - 1, Math.max(0, index + delta))
-        if (next === optionCount) customInputRef.current?.focus()
-        return next
-      })
+      const next = Math.min(rowCount - 1, Math.max(0, activeIndex + delta))
+      setActiveIndex(next)
+      if (next === optionCount) customInputRef.current?.focus({ preventScroll: true })
+      const row = optionsRef.current?.children[next]
+      if (row instanceof HTMLElement) {
+        const bounds = event.currentTarget.getBoundingClientRect()
+        const option = row.getBoundingClientRect()
+        if (option.top < bounds.top) event.currentTarget.scrollTop -= bounds.top - option.top
+        else if (option.bottom > bounds.bottom) event.currentTarget.scrollTop += option.bottom - bounds.bottom
+      }
       return
     }
     if (event.key === 'Enter') {
@@ -461,6 +470,7 @@ export function AskUserBlock({ toolCall, variant = 'inline', onResolved }: AskUs
   }
 
   const setCustomText = (questionId: string, customText: string) => {
+    if (submittingRef.current) return
     const question = parsed.questions.find((item) => item.id === questionId)
     const exclusive = Boolean(question)
       && !allowMultiple(question!)
@@ -488,8 +498,7 @@ export function AskUserBlock({ toolCall, variant = 'inline', onResolved }: AskUs
   }
 
   const submit = async (skipped: boolean, draftOverride?: Record<string, DraftAnswer>) => {
-    const toolCallId = toolCall.toolCallId || toolCall.id
-    if (!toolCallId || submittingRef.current) return
+    if (submittingRef.current || (!parsed.async && !interactionId)) return
     // 用镜像而不是 `draft`：自定义输入框按 Enter 时，那一次 onChange 的值还没进渲染。
     const source = draftOverride ?? draftRef.current
     submittingRef.current = true
@@ -510,7 +519,7 @@ export function AskUserBlock({ toolCall, variant = 'inline', onResolved }: AskUs
           ]
         }))
       if (parsed.async) {
-        if (!asyncQuestions) throw new Error('当前视图无法发送答复')
+        if (!asyncQuestions) throw new Error(t.chatAskCannotReply)
         const replies = parsed.questions.flatMap((question) => {
           const answer = answers[question.id]
           if (!answer) return []
@@ -522,8 +531,8 @@ export function AskUserBlock({ toolCall, variant = 'inline', onResolved }: AskUs
         const text = codexAsyncReplyEnvelope(toolCall.id, replies)
           ?? replies.map((reply) => `${reply.question}\n${reply.answer}`).join('\n\n')
         await asyncQuestions.reply(toolCall.id, skipped ? null : text)
-      } else {
-        await api.chatSubmitUserChoice(toolCallId, answers, skipped)
+      } else if (interactionId) {
+        await api.chatSubmitUserChoice(interactionId, answers, skipped)
       }
       // 答复成功后立即通知宿主收起面板；失败则保留面板供用户重试。
       onResolved?.()
@@ -538,7 +547,7 @@ export function AskUserBlock({ toolCall, variant = 'inline', onResolved }: AskUs
   submitRef.current = (skipped, draftOverride) => { void submit(skipped, draftOverride) }
 
   return (
-    <div className={`not-prose w-full overflow-hidden rounded-2xl border border-neutral-200/70 bg-[var(--theme-surface)]/95 text-[12px] leading-5 text-neutral-700 ${
+    <div aria-busy={submitting} className={`not-prose w-full overflow-hidden rounded-2xl border border-neutral-200/70 bg-[var(--theme-surface)]/95 text-[12px] leading-5 text-neutral-700 ${
       // 只有吊在输入框上方那张才有投影（它是浮在对话之上的层）。消息流里的那块是**内容**，
       // 带投影会在浅灰底上糊出一条脏影子 —— 与旁边其它工具卡（无投影）也不是一套。
       docked
@@ -551,11 +560,11 @@ export function AskUserBlock({ toolCall, variant = 'inline', onResolved }: AskUs
         <div className="min-w-0 flex-1 text-[14px] font-semibold leading-6 text-neutral-950">
           {awaiting && currentQuestion ? currentQuestion.prompt : compactText(parsed.title, 96)}
           {awaiting && currentQuestion?.required === false && (
-            <span className="ml-1.5 text-[11px] font-normal text-neutral-400 dark:text-neutral-500">可选</span>
+            <span className="ml-1.5 text-[11px] font-normal text-neutral-400 dark:text-neutral-500">{t.chatAskOptional}</span>
           )}
           {awaiting && multiSelect && (
             <span className="ml-1.5 align-[1px] text-[11px] font-normal text-neutral-400 dark:text-neutral-500">
-              可多选
+              {t.chatAskMultiple}
             </span>
           )}
         </div>
@@ -563,7 +572,7 @@ export function AskUserBlock({ toolCall, variant = 'inline', onResolved }: AskUs
           {awaiting && multiQuestion && (
             <>
               <IconButton
-                label="上一题"
+                label={t.chatAskPrev}
                 size="xs"
                 variant="ghost"
                 disabled={visibleIndex === 0 || submitting}
@@ -572,11 +581,11 @@ export function AskUserBlock({ toolCall, variant = 'inline', onResolved }: AskUs
               >
                 <ChevronLeft size={14} strokeWidth={2} />
               </IconButton>
-              <span className="px-0.5 text-[11.5px] tabular-nums text-neutral-500 dark:text-neutral-400">
+              <span className="px-0.5 text-[12px] tabular-nums text-neutral-500">
                 {visibleIndex + 1}/{parsed.questions.length}
               </span>
               <IconButton
-                label="下一题"
+                label={t.chatAskNext}
                 size="xs"
                 variant="ghost"
                 disabled={(!currentAnswered && currentQuestion?.required !== false) || isLastQuestion || submitting}
@@ -589,17 +598,17 @@ export function AskUserBlock({ toolCall, variant = 'inline', onResolved }: AskUs
           )}
           {awaiting ? (
             <IconButton
-              label="跳过这次询问"
+              label={t.chatAskSkip}
               size="xs"
               variant="ghost"
               disabled={submitting}
               onMouseDown={preventMouseFocus}
               onClick={() => void submit(true)}
             >
-              <X size={14} strokeWidth={2} />
+              {submitting ? <Loader2 size={14} className="animate-spin" /> : <X size={14} strokeWidth={2} />}
             </IconButton>
           ) : (
-            <span className={`text-[11px] ${phaseTone(parsed.phase)}`}>{parsed.async ? '已收起' : phaseLabel(parsed.phase)}</span>
+            <span className={`text-[11px] ${phaseTone(parsed.phase)}`}>{parsed.async ? t.chatAskCollapsed : phaseLabel(parsed.phase, t)}</span>
           )}
         </div>
       </div>
@@ -616,7 +625,7 @@ export function AskUserBlock({ toolCall, variant = 'inline', onResolved }: AskUs
             onKeyDown={handleListKeyDown}
             className="chat-popover-scroll max-h-[17rem] overflow-y-auto px-2 pb-1 outline-none"
           >
-            <div ref={optionsScrollRef} key={visibleIndex} className="chat-motion-fade">
+            <div ref={optionsRef} key={visibleIndex} className="chat-motion-fade">
               {currentQuestion.options.map((option, index) => {
                 const selected = currentAnswer.selectedOptionIds.includes(option.id)
                 const active = index === activeIndex
@@ -626,6 +635,7 @@ export function AskUserBlock({ toolCall, variant = 'inline', onResolved }: AskUs
                     type="button"
                     role="option"
                     aria-selected={selected}
+                    disabled={submitting}
                     onMouseDown={preventMouseFocus}
                     onMouseEnter={() => setActiveIndex(index)}
                     onClick={() => pickOption(currentQuestion, option.id)}
@@ -639,10 +649,10 @@ export function AskUserBlock({ toolCall, variant = 'inline', onResolved }: AskUs
                     }`}
                   >
                     <span
-                      className={`grid size-6 shrink-0 place-items-center rounded-md text-[11.5px] font-medium tabular-nums transition-colors ${
+                      className={`grid size-6 shrink-0 place-items-center rounded-md text-[12px] font-medium tabular-nums transition-colors ${
                         selected
                           ? 'bg-neutral-900 text-neutral-50'
-                          : 'bg-neutral-100 text-neutral-500 dark:text-neutral-400'
+                          : 'bg-neutral-100 text-neutral-500'
                       }`}
                     >
                       {selected && multiSelect ? <Check size={13} strokeWidth={2.4} /> : index + 1}
@@ -652,7 +662,7 @@ export function AskUserBlock({ toolCall, variant = 'inline', onResolved }: AskUs
                         {option.label}
                       </span>
                       {option.description && (
-                        <span className="mt-0.5 line-clamp-2 block break-words text-[11.5px] leading-4 text-neutral-500 dark:text-neutral-400">
+                        <span className="mt-0.5 line-clamp-2 block break-words text-[12px] leading-4 text-neutral-500">
                           {option.description}
                         </span>
                       )}
@@ -683,6 +693,7 @@ export function AskUserBlock({ toolCall, variant = 'inline', onResolved }: AskUs
                   <CustomInput
                     ref={(element: HTMLInputElement | HTMLTextAreaElement | null) => { customInputRef.current = element }}
                     value={currentAnswer.customText}
+                    disabled={submitting}
                     rows={multiline ? 4 : undefined}
                     autoCapitalize="off"
                     autoCorrect="off"
@@ -710,7 +721,7 @@ export function AskUserBlock({ toolCall, variant = 'inline', onResolved }: AskUs
                       else if (!isLastQuestion) goNext()
                       else if (allAnswered) void submit(false)
                     }}
-                    placeholder="自己写一个…"
+                    placeholder={t.chatAskCustomPlaceholder}
                     className="custom-scrollbar min-w-0 flex-1 resize-y bg-transparent text-[13px] leading-5 outline-none placeholder:text-neutral-400 dark:placeholder:text-neutral-500"
                   />
                 </div>
@@ -720,7 +731,7 @@ export function AskUserBlock({ toolCall, variant = 'inline', onResolved }: AskUs
 
           <div className="flex items-center gap-2 px-3.5 pb-2.5 pt-1.5">
             <span className="min-w-0 flex-1 truncate text-[11px] text-neutral-400 dark:text-neutral-500">
-              {multiline ? 'Enter 换行 · Ctrl/⌘+Enter 提交' : `↑↓ 切换 · Enter 选择${optionCount > 1 ? ` · 数字键 1–${Math.min(optionCount, 9)} 直选` : ''}`}
+              {multiline ? t.chatAskHintMultiline : `${t.chatAskHintSelect}${optionCount > 1 ? t.chatAskHintDigits.replace('{n}', String(Math.min(optionCount, 9))) : ''}`}
             </span>
             {(!answerOnPick
               || currentQuestion.required === false
@@ -733,7 +744,7 @@ export function AskUserBlock({ toolCall, variant = 'inline', onResolved }: AskUs
                 disabled={!allAnswered || submitting}
               >
                 {submitting ? <Loader2 size={12} className="animate-spin" /> : <Send size={12} strokeWidth={1.9} />}
-                提交
+                {t.chatAskSubmit}
               </Button>
             )}
           </div>
@@ -746,11 +757,11 @@ export function AskUserBlock({ toolCall, variant = 'inline', onResolved }: AskUs
           <div className="space-y-2">
             {parsed.questions.map((question) => (
               <div key={question.id}>
-                <div className="break-words text-[12.5px] font-medium leading-5 text-neutral-800">
+                <div className="break-words text-[12px] font-medium leading-5 text-neutral-800">
                   {question.prompt}
                 </div>
-                <div className="mt-0.5 break-words text-[12px] leading-5 text-neutral-500 dark:text-neutral-400">
-                  {parsed.async ? '此问题已收起' : readonlySummary(question, parsed.answers[question.id])}
+                <div className="mt-0.5 break-words text-[12px] leading-5 text-neutral-500">
+                  {parsed.async ? t.chatAskQuestionCollapsed : readonlySummary(question, parsed.answers[question.id], t)}
                 </div>
               </div>
             ))}

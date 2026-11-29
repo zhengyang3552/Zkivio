@@ -58,7 +58,6 @@ import { useSettingsMemoryEditor } from './useSettingsMemoryEditor'
 import { useProviderCatalogController } from './useProviderCatalogController'
 import { useSettingsBackupController } from './useSettingsBackupController'
 import { BackupSection } from './BackupSection'
-import { captureBackupInterface } from '../api/backupInterface'
 import { useSettingsHotkeyRecorder, type HotkeyScopeKey } from './useSettingsHotkeyRecorder'
 import { useProviderModalController } from './useProviderModalController'
 import { useSettingsOnboardingController } from './useSettingsOnboardingController'
@@ -71,7 +70,6 @@ import type { ThemeDefinition } from '../theme/types'
 import { resolveModelInfo } from '../data/modelMatching'
 import { loadLastModel, resolvePreferredChatModel } from '../data/chatModelPreference'
 import { useWindowInteractionFocus } from '../api/windowFocus'
-import { hasEnabledNativeBuiltinTool, hasEnabledSkillRuntime } from '../api/chatTools'
 import { UI_FONT_PX_MIN, UI_FONT_PX_MAX } from './uiFont'
 import {
   SettingRow,
@@ -277,47 +275,49 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
     apply: (id, updates) => editorController.edit((current) => applyProviderDraftIntent(current, { type: 'update', id, updates })),
   })
   const settingsBackup = useSettingsBackupController({
+    chatBackup: {
+      pickExport: () => save({ defaultPath: 'kivio-chat-backup.zip', filters: [{ name: 'Kivio chat backup', extensions: ['zip'] }] }),
+      pickImport: async () => {
+        const path = await open({ multiple: false, filters: [{ name: 'Kivio chat backup', extensions: ['zip'] }] })
+        return typeof path === 'string' ? path : null
+      },
+      export: api.exportChatBackup,
+      restore: api.restoreChatBackup,
+      confirmRestore: () => confirm(lang === 'zh'
+        ? '将整体替换项目记录、助手、集和全部聊天数据，并重启应用。供应商配置和项目代码不受影响。恢复前的数据会保留在本机。继续？'
+        : 'Replace project records, assistants, sets and all chat data, then restart? Provider settings and project files are unchanged. Previous chat data is retained locally.',
+      { title: lang === 'zh' ? '恢复聊天全量备份' : 'Restore full chat backup', kind: 'warning' }),
+    },
     webdav: {
       load: api.webdavLoad,
       save: api.webdavSave,
       test: api.webdavTest,
       list: api.webdavList,
       upload: async (kind) => {
-        if (!await editorController.flush()) throw new Error(lang === 'zh' ? '设置尚未保存，请先解决保存错误。' : 'Save your settings before exporting.')
-        return api.webdavUpload(kind, captureBackupInterface())
+        if (kind === 'configuration' && !await editorController.flush()) throw new Error(lang === 'zh' ? '设置尚未保存，请先解决保存错误。' : 'Save your settings before exporting.')
+        return api.webdavUpload(kind)
       },
       download: api.webdavDownload,
       release: api.webdavRelease,
       delete: api.webdavDelete,
-      confirmRestore: (kind) => confirm(kind === 'full'
-        ? (lang === 'zh' ? '此备份将在重启后替换当前 Kivio 数据，并保留恢复前的副本。请先停止正在运行的任务。继续？' : 'This backup replaces your Kivio data after restart and retains a recovery copy. Stop active tasks first. Continue?')
-        : (lang === 'zh' ? '将覆盖当前设置，并导入备份中的助手和集。继续？' : 'This replaces current settings and imports assistants and sets. Continue?'),
-      { title: lang === 'zh' ? '恢复远程备份' : 'Restore remote backup', kind: 'warning' }),
+      confirmRestore: () => confirm(lang === 'zh' ? '将覆盖当前设置，并导入备份中的助手和集。继续？' : 'This replaces current settings and imports assistants and sets. Continue?',
+        { title: lang === 'zh' ? '恢复远程配置' : 'Restore remote configuration', kind: 'warning' }),
       confirmDelete: (name) => confirm(lang === 'zh' ? `删除远程备份 ${name}？此操作无法撤销。` : `Delete remote backup ${name}? This cannot be undone.`,
         { title: lang === 'zh' ? '删除备份' : 'Delete backup', kind: 'warning' }),
     },
     pickImport: async () => {
-      const selected = await open({ multiple: false, filters: [{ name: 'Kivio backup', extensions: ['json', 'kivio', 'zip'] }] })
+      const selected = await open({ multiple: false, filters: [{ name: 'Kivio backup', extensions: ['zip', 'json'] }] })
       return typeof selected === 'string' ? selected : null
     },
-    pickExport: (kind) => save({
-      defaultPath: kind === 'full' ? 'kivio-full-backup.kivio' : 'kivio-configuration.json',
-      filters: [{ name: 'Kivio backup', extensions: kind === 'full' ? ['kivio'] : ['json'] }],
+    pickExport: () => save({
+      defaultPath: 'kivio-configuration.zip',
+      filters: [{ name: 'Kivio configuration', extensions: ['zip'] }],
     }),
     import: (path, trusted) => editorController.import(path, trusted),
-    export: async (path, kind) => {
+    export: async (path) => {
       if (!await editorController.flush()) throw new Error(lang === 'zh' ? '设置尚未保存，请先解决保存错误。' : 'Save your settings before exporting.')
-      if (kind === 'full') return api.exportFullBackup(path, captureBackupInterface())
-      else await api.exportSettings(path)
+      await api.exportSettings(path)
     },
-    importFull: (path, trusted) => api.importFullBackup(path, trusted),
-    confirmFullRestore: () => confirm(lang === 'zh'
-      ? '重启后将用备份替换当前 Kivio 数据，恢复前的数据会保留副本。请先停止正在运行的任务。继续准备恢复？'
-      : 'After restarting, this backup will replace your Kivio data. A copy of your previous data will be kept. Stop active tasks first. Prepare restore?',
-    { title: lang === 'zh' ? '恢复完全备份' : 'Restore full backup', kind: 'warning' }),
-    restart: () => api.restartAfterRestore(),
-    pendingRestore: () => api.backupRestorePending(),
-    cancelRestore: () => api.cancelRestore(),
   }, lang)
   const onboarding = useSettingsOnboardingController({
     flush: () => editorController.flush(),
@@ -334,9 +334,6 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
   const visibleSaveError = providerCatalog.error
     ? `${lang === 'zh' ? '获取模型失败：' : 'Could not fetch models: '}${providerCatalog.error}`
     : controllerSaveError
-  const chatTools = settings?.chatTools
-  const nativeBuiltinToolsEnabled = chatTools ? hasEnabledNativeBuiltinTool(chatTools.nativeTools) : false
-  const skillRuntimeEnabled = chatTools ? hasEnabledSkillRuntime(chatTools.nativeTools) : false
 
   // 客户端热键冲突检测:在保存前发现"两个启用功能用了同一个组合"，
   // 以及与应用内/系统（GNOME）快捷键的冲突。返回每个 scope 对应的冲突对象。
@@ -559,8 +556,8 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       if (recordingTarget) return
-      // 应用内确认框（原生 <dialog>）自己处理 Esc；捕获阶段在这里先接住会把整个设置页关掉。
-      if (e.target instanceof Element && e.target.closest('dialog[open]')) return
+      // 应用内确认框（原生 <dialog>）和自带 Esc 处理的弹窗自己处理 Esc；捕获阶段在这里先接住会把整个设置页关掉。
+      if (e.target instanceof Element && e.target.closest('dialog[open], [data-own-escape]')) return
 
       if (modelPickerProviderId) {
         if (e.key === 'Escape') {
@@ -582,7 +579,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
       }
 
       if (e.key === 'Escape') {
-        handleCloseRequest({ waitForSave: false })
+        handleCloseRequest()
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
         e.preventDefault()
         if (hasUnsavedChanges) void persistSettingsNow()
@@ -945,25 +942,62 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
       : effectiveChatMaxOutput.model)
     : (lang === 'zh' ? '未配置聊天模型' : 'No chat model configured')
 
-  const navItems = [
-    { id: 'general' as const, label: t.tabGeneral, icon: GeneralIcon },
-    { id: 'themes' as const, label: lang === 'zh' ? '主题' : 'Themes', icon: Palette },
-    { id: 'providers' as const, label: t.tabModels, icon: ProvidersIcon },
-    { id: 'hotkeys' as const, label: t.tabHotkeys, icon: HotkeysIcon },
-    { id: 'translate' as const, label: t.tabTranslation, icon: TranslateIcon },
-    { id: 'lens' as const, label: t.lensTabLabel, icon: LensIcon },
-    { id: 'chat' as const, label: t.tabChatClient, icon: ChatIcon },
-    { id: 'memory' as const, label: t.tabMemory, icon: MemoryIcon },
-    { id: 'mixer' as const, label: t.tabMixer, icon: MixerIcon },
-    { id: 'externalAgents' as const, label: t.tabExternalAgents, icon: CliIcon },
-    { id: 'computerControl' as const, label: lang === 'zh' ? '电脑操控' : 'Computer control', icon: ComputerIcon },
-    { id: 'hooks' as const, label: t.tabHooks, icon: HooksIcon },
-    { id: 'sessions' as const, label: t.tabSessions, icon: SessionsIcon },
-    { id: 'webSearch' as const, label: t.tabWebSearch, icon: WebSearchIcon },
-    { id: 'usage' as const, label: lang === 'zh' ? '使用统计' : 'Usage', icon: UsageIcon },
-    { id: 'backup' as const, label: lang === 'zh' ? '备份与同步' : 'Backup & sync', icon: CloudUpload },
-    // 关于固定在分类列表最末
-    { id: 'about' as const, label: lang === 'zh' ? '关于' : 'About', icon: AboutIcon },
+  const zh = lang === 'zh'
+  // 分组只决定导航里的排列；标签页 id 与各页内容不变。
+  const navGroups = [
+    {
+      id: 'app',
+      label: zh ? '通用' : 'General',
+      items: [
+        { id: 'general' as const, label: t.tabGeneral, icon: GeneralIcon },
+        { id: 'themes' as const, label: zh ? '主题' : 'Themes', icon: Palette },
+        { id: 'hotkeys' as const, label: t.tabHotkeys, icon: HotkeysIcon },
+      ],
+    },
+    {
+      id: 'models',
+      label: zh ? '模型' : 'Models',
+      items: [
+        { id: 'providers' as const, label: zh ? '供应商' : 'Providers', icon: ProvidersIcon },
+        { id: 'mixer' as const, label: t.tabMixer, icon: MixerIcon },
+      ],
+    },
+    {
+      id: 'agent',
+      label: 'Agent',
+      items: [
+        { id: 'chat' as const, label: t.tabChatClient, icon: ChatIcon },
+        { id: 'externalAgents' as const, label: t.tabExternalAgents, icon: CliIcon },
+        { id: 'memory' as const, label: t.tabMemory, icon: MemoryIcon },
+        { id: 'webSearch' as const, label: t.tabWebSearch, icon: WebSearchIcon },
+        { id: 'computerControl' as const, label: zh ? '电脑操控' : 'Computer control', icon: ComputerIcon },
+        { id: 'hooks' as const, label: t.tabHooks, icon: HooksIcon },
+      ],
+    },
+    {
+      id: 'screen',
+      label: zh ? '屏幕工具' : 'Screen tools',
+      items: [
+        { id: 'translate' as const, label: t.tabTranslation, icon: TranslateIcon },
+        { id: 'lens' as const, label: t.lensTabLabel, icon: LensIcon },
+      ],
+    },
+    {
+      id: 'data',
+      label: zh ? '数据' : 'Data',
+      items: [
+        { id: 'sessions' as const, label: t.tabSessions, icon: SessionsIcon },
+        { id: 'usage' as const, label: zh ? '使用统计' : 'Usage', icon: UsageIcon },
+        { id: 'backup' as const, label: zh ? '备份与同步' : 'Backup & sync', icon: CloudUpload },
+      ],
+    },
+    {
+      id: 'about',
+      label: '',
+      items: [
+        { id: 'about' as const, label: zh ? '关于' : 'About', icon: AboutIcon },
+      ],
+    },
   ]
   const pageMeta: Record<typeof activeTab, { title: string; subtitle: string; right?: string }> = {
     backup: {
@@ -972,7 +1006,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
     },
     general: {
       title: t.tabGeneral,
-      subtitle: lang === 'zh' ? '外观、行为、归档和权限。' : 'Appearance, behavior, archive, and permissions.',
+      subtitle: zh ? '语言、字体、启动与通知。' : 'Language, fonts, startup, and notifications.',
     },
     themes: {
       title: lang === 'zh' ? '主题' : 'Themes',
@@ -993,20 +1027,20 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
     chat: {
       title: t.tabChatClient,
       subtitle: lang === 'zh'
-        ? '主对话模型、流式/思考、系统提示词。'
-        : 'Main chat model, streaming/thinking, and system prompt.',
+        ? '内置运行时的工作目录、输出上限、工具与系统提示词。'
+        : 'Workspace, output limit, tools, and system prompts for the built-in runtime.',
     },
     memory: {
       title: t.tabMemory,
       subtitle: lang === 'zh'
-        ? 'L1 注入；L2 按需读取。'
-        : 'L1 injected; L2 read on demand.',
+        ? '让 Agent 跨对话记住你的偏好与长期信息。'
+        : 'Let the agent remember preferences and long-term facts across conversations.',
     },
     mixer: {
       title: t.tabMixer,
       subtitle: lang === 'zh'
-        ? '按副任务路由模型：视觉、标题总结、上下文压缩、生图。'
-        : 'Route models by side task: vision, title summaries, context compression, and image generation.',
+        ? '为视觉、标题总结、上下文压缩、生图、子代理等任务指定模型。'
+        : 'Pick models for vision, title summaries, context compression, image generation, and subagents.',
     },
     computerControl: {
       title: lang === 'zh' ? '电脑操控' : 'Computer control',
@@ -1015,8 +1049,8 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
     externalAgents: {
       title: t.tabExternalAgents,
       subtitle: lang === 'zh'
-        ? '检测外部 CLI 编码代理，管理版本、路径、模型与环境变量。'
-        : 'Detect external CLI coding agents; manage versions, paths, models, and env vars.',
+        ? '本机的外部 CLI 代理：安装更新、供应商、模型与扩展。'
+        : 'External CLI agents on this machine: install and update, providers, models, and extensions.',
     },
     hooks: {
       title: t.tabHooks,
@@ -1029,16 +1063,16 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
     webSearch: {
       title: t.tabWebSearch,
       subtitle: lang === 'zh'
-        ? 'Tavily/Exa 密钥；分别开启 Lens 与 Chat 联网。'
-        : 'Tavily/Exa keys; enable web search for Lens and Chat.',
+        ? '搜索服务与密钥，以及对话和 Lens 的联网开关。'
+        : 'Search services and keys, plus web access for chat and Lens.',
     },
     usage: {
       title: lang === 'zh' ? '使用统计' : 'Usage',
       subtitle: '',
     },
     providers: {
-      title: t.tabModels,
-      subtitle: lang === 'zh' ? '管理 OpenAI 兼容供应商、密钥和启用模型。' : 'Manage OpenAI-compatible providers, keys, and enabled models.',
+      title: zh ? '供应商' : 'Providers',
+      subtitle: zh ? '接入模型服务：地址、密钥和可用模型。' : 'Connect model services: endpoint, keys, and available models.',
     },
     about: {
       title: lang === 'zh' ? '关于' : 'About',
@@ -1055,44 +1089,54 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
       <>
         <nav className="settings-embedded-nav-list settings-embedded-nav-list--header">
           <SidebarNavItem
-            onClick={() => handleCloseRequest({ waitForSave: false })}
+            onClick={() => handleCloseRequest()}
             icon={<ArrowLeft size={18} strokeWidth={1.75} />}
             label={lang === 'zh' ? '返回对话' : 'Back to chat'}
           />
         </nav>
         <nav className="settings-embedded-nav-list custom-scrollbar">
-          {navItems.map((item) => {
-            const Icon = item.icon
-            return (
-              <SidebarNavItem
-                key={item.id}
-                onClick={() => setActiveTab(item.id)}
-                active={activeTab === item.id}
-                icon={<Icon size={18} strokeWidth={1.75} />}
-                label={item.label}
-              />
-            )
-          })}
+          {navGroups.map((group) => (
+            <div key={group.id} className="settings-nav-group" role="group" aria-label={group.label || undefined}>
+              {group.label && <div className="settings-nav-group-title">{group.label}</div>}
+              {group.items.map((item) => {
+                const Icon = item.icon
+                return (
+                  <SidebarNavItem
+                    key={item.id}
+                    onClick={() => setActiveTab(item.id)}
+                    active={activeTab === item.id}
+                    icon={<Icon size={18} strokeWidth={1.75} />}
+                    label={item.label}
+                  />
+                )
+              })}
+            </div>
+          ))}
         </nav>
       </>
     ) : (
       <>
         <nav className="kv-nav">
-          {navItems.map((item) => {
-            const Icon = item.icon
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setActiveTab(item.id)}
-                className={`kv-nav-item ${activeTab === item.id ? 'active' : ''}`}
-                data-tauri-drag-region="false"
-              >
-                <Icon strokeWidth={1.7} />
-                <span>{item.label}</span>
-              </button>
-            )
-          })}
+          {navGroups.map((group) => (
+            <div key={group.id} className="settings-nav-group" role="group" aria-label={group.label || undefined}>
+              {group.label && <div className="settings-nav-group-title">{group.label}</div>}
+              {group.items.map((item) => {
+                const Icon = item.icon
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setActiveTab(item.id)}
+                    className={`kv-nav-item ${activeTab === item.id ? 'active' : ''}`}
+                    data-tauri-drag-region="false"
+                  >
+                    <Icon strokeWidth={1.7} />
+                    <span>{item.label}</span>
+                  </button>
+                )
+              })}
+            </div>
+          ))}
         </nav>
 
         <div className="kv-nav-spacer" />
@@ -1109,7 +1153,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
               <div className="flex items-center gap-3">
                 <div className="kv-page-title">{pageMeta[activeTab].title}</div>
                 {activeTab === 'usage' && (
-                  <div className="inline-flex items-center gap-0.5 rounded-full bg-[var(--bg-input-subtle)] p-0.5" data-tauri-drag-region="false">
+                  <div className="kv-seg" data-tauri-drag-region="false">
                     {([
                       { id: 'app' as const, label: lang === 'zh' ? '应用用量' : 'App usage' },
                       { id: 'calls' as const, label: lang === 'zh' ? '调用明细' : 'Call details' },
@@ -1118,11 +1162,8 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                       <button
                         key={option.id}
                         type="button"
-                        className={`rounded-full px-2.5 py-0.5 text-[12px] leading-5 ${
-                          usageView === option.id
-                            ? 'bg-[var(--bg)] text-[var(--text)] shadow-sm'
-                            : 'text-[var(--text-muted)]'
-                        }`}
+                        aria-pressed={usageView === option.id}
+                        className={usageView === option.id ? 'active' : ''}
                         onClick={() => setUsageView(option.id)}
                         data-tauri-drag-region="false"
                       >
@@ -1173,7 +1214,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                   onRetryAttemptsBlur={handleRetryAttemptsBlur}
                 />
 
-                <SettingsGroup title={lang === 'zh' ? '首次使用' : 'First-time setup'}>
+                <SettingsGroup title={lang === 'zh' ? '其他' : 'Other'}>
                   <SettingRow
                     label={lang === 'zh' ? '首次使用引导' : 'Setup wizard'}
                     description={t.onboardingRestartDesc}
@@ -1186,7 +1227,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                     >
                       {t.onboardingRestart}
                     </Button>
-                    {onboarding.error && <span className="text-[12px] text-red-500" role="status">{onboarding.error}</span>}
+                    {onboarding.error && <span className="text-[12px] text-[var(--danger)]" role="status">{onboarding.error}</span>}
                   </SettingRow>
                 </SettingsGroup>
 
@@ -1217,7 +1258,6 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                   onUpdateSettings={updateSettings}
                 />
 
-                <div className="kv-section-title">{t.tabScreenshot}</div>
                 <ScreenshotTranslationSettings
                   settings={settings}
                   isMac={isMac}
@@ -1276,17 +1316,15 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                 lang={lang}
                 chatConfig={chatConfig}
                 chatTools={settings.chatTools}
-                chatMemory={chatMemory}
                 chatDefaults={chatDefaults}
                 chatRuntimeDefaults={chatRuntimeDefaults}
                 effectiveChatMaxOutput={effectiveChatMaxOutput}
                 chatMaxOutputSourceLabel={chatMaxOutputSourceLabel}
                 chatMaxOutputModelLabel={chatMaxOutputModelLabel}
-                skillRuntimeEnabled={skillRuntimeEnabled}
-                nativeBuiltinToolsEnabled={nativeBuiltinToolsEnabled}
                 onUpdateChat={updateChat}
                 onUpdateVoice={updateVoice}
                 onUpdateNativeTools={updateNativeTools}
+                onUpdateChatTools={updateChatTools}
                 onNavigateTab={setActiveTab}
               />
             )}

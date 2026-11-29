@@ -1,8 +1,11 @@
-import { act, fireEvent, render, screen } from '@testing-library/react'
-import { useRef, type ComponentProps } from 'react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { act, fireEvent, render, screen, within } from '@testing-library/react'
+import type { ComponentProps } from 'react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { api, type BackgroundTaskInfo } from '../../api/tauri'
+import { subagentsApi } from '../../api/subagents'
 import { useRightDock } from '../hooks/useRightDock'
-import { requestDockDiffPreview, requestDockMarkdownPreview, requestDockPreview, requestDockSubAgent } from './dockPreview'
+import { requestDockDiffPreview, requestDockMarkdownPreview, requestDockPreview, requestDockSubagent } from './dockPreview'
+import { SubagentLifecycleEvent } from '../SubagentTimelineEvents'
 import { RightDock } from './RightDock'
 
 const { loadedPanels } = vi.hoisted(() => ({ loadedPanels: [] as string[] }))
@@ -33,6 +36,12 @@ vi.mock('./GitPanel', () => {
   loadedPanels.push('git')
   return { GitPanel: () => <div data-testid="git-panel" /> }
 })
+vi.mock('./PullRequestsPanel', () => {
+  loadedPanels.push('pulls')
+  return {
+    PullRequestsPanel: ({ active }: { active: boolean }) => <div data-testid="pulls-panel" data-active={active} />,
+  }
+})
 vi.mock('./TerminalPanel', () => {
   loadedPanels.push('terminal')
   return {
@@ -41,18 +50,34 @@ vi.mock('./TerminalPanel', () => {
     ),
   }
 })
-vi.mock('./BackgroundTasksPanel', () => ({ BackgroundTasksPanel: () => <div>node server.js</div> }))
 vi.mock('./api', () => ({ dockApi: { resolveCwd: vi.fn(async () => '/tmp/project') } }))
 vi.mock('../../api/settingsCache', () => ({
   peekSettings: () => null,
   subscribeSettings: () => () => {},
 }))
-vi.mock('../../api/tauri', () => ({ api: { chatSubagentControl: vi.fn(async (_id, args) => {
-  const child = { id: 'child', name: 'Environment', sequence: 1, profile: { model: 'test' }, runs: [], history: [], messages: [], tools: [] }
-  if (args.operation === 'list') return { sequence: 1, agents: [child] }
-  if (args.operation === 'wait') return new Promise(() => {})
-  return child
-}) } }))
+vi.mock('../../api/tauri', () => ({ api: {
+  chatListBackgroundTasks: vi.fn(),
+  chatKillBackgroundCommand: vi.fn(),
+  chatStopExternalBackgroundTask: vi.fn(),
+  chatClearFinishedBackgroundTasks: vi.fn(),
+} }))
+
+const command: BackgroundTaskInfo = {
+  id: 'command-1', source: 'builtin', kind: 'bash', title: 'node server.js',
+  status: 'running', elapsedSecs: 1, startedAtMs: 1,
+}
+
+beforeEach(() => {
+  vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+  vi.mocked(api.chatListBackgroundTasks).mockReset().mockResolvedValue([])
+  vi.mocked(api.chatKillBackgroundCommand).mockReset().mockResolvedValue(undefined)
+  vi.mocked(api.chatStopExternalBackgroundTask).mockReset().mockResolvedValue(undefined)
+  vi.mocked(api.chatClearFinishedBackgroundTasks).mockReset().mockResolvedValue(undefined)
+})
+
+afterEach(() => {
+  vi.restoreAllMocks()
+})
 
 function dockProps(overrides: Partial<ComponentProps<typeof RightDock>> = {}): ComponentProps<typeof RightDock> {
   return {
@@ -77,14 +102,15 @@ function dockProps(overrides: Partial<ComponentProps<typeof RightDock>> = {}): C
 }
 
 function DockHarness({ mounted = true }: { mounted?: boolean }) {
-  const currentConversationIdRef = useRef<string | null>('conv-1')
-  const dock = useRightDock({ conversationId: 'conv-1', projectId: null, agentRuntimeKind: 'builtin', currentConversationIdRef })
+  const dock = useRightDock({ conversationId: 'conv-1', projectId: null, agentRuntimeKind: 'builtin' })
   return (
     <>
       <button onClick={dock.toggle}>Toggle dock</button>
       <button onClick={dock.openGit}>Open Git externally</button>
       <button onClick={dock.openTasks}>Open tasks externally</button>
       <button onClick={() => dock.revealInTree('src/reveal.ts')}>Reveal in tree</button>
+      <SubagentLifecycleEvent conversationId="conv-1" event={{ agentId: 'Scout', name: 'Review tests',
+        status: 'completed', parentToolCallId: 'task', afterSegmentId: null, afterOrder: null, textChars: null }} />
       {mounted && (
         <RightDock
           {...dockProps({
@@ -93,10 +119,11 @@ function DockHarness({ mounted = true }: { mounted?: boolean }) {
             openTabRequest: dock.openTabRequest,
             onOpenTabRequestHandled: dock.onOpenTabRequestHandled,
             workdir: dock.workdir,
-            subAgentRequest: dock.subAgentRequest,
             treeExpanded: dock.treeExpanded,
             revealRequest: dock.reveal,
             previewRequest: dock.preview,
+            subagent: dock.subagent.selection,
+            onBackFromSubagent: dock.subagent.close,
             onToggleTab: dock.setTab,
             onWidthChange: dock.setWidth,
             onClose: dock.close,
@@ -110,12 +137,52 @@ function DockHarness({ mounted = true }: { mounted?: boolean }) {
 }
 
 describe('RightDock tabs', () => {
+  it('lists subagents in the existing Tasks tab', async () => {
+    const snapshot = vi.spyOn(subagentsApi, 'snapshot').mockResolvedValue({
+      runningCount: 1,
+      agents: [{
+        id: 'Scout', displayName: 'Review tests', parentId: 'Main', generation: 1, agentType: 'scout',
+        status: 'running', depth: 1, lastActivity: 1, activity: 'Reading logs',
+        model: null, progress: null, revivable: true, reviveError: null,
+      }],
+    })
+    render(<RightDock {...dockProps({ activeTab: 'tasks' })} />)
+    expect(snapshot).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByText('任务'))
+    expect(await screen.findByRole('region', { name: '子代理任务' })).toHaveTextContent('Review tests')
+    expect(screen.getByRole('button', { name: /Review tests/ })).not.toHaveAttribute('aria-haspopup')
+    expect(snapshot).toHaveBeenCalledWith('conv-1')
+  })
+  it('opens the same read-only sidebar from the chat and task list', async () => {
+    vi.spyOn(subagentsApi, 'snapshot').mockResolvedValue({ runningCount: 0, agents: [{
+      id: 'Scout', displayName: 'Review tests', parentId: 'Main', generation: 1, agentType: 'scout',
+      status: 'idle', depth: 1, lastActivity: 1, activity: null,
+      model: 'hidden/model', progress: null, revivable: true, reviveError: null,
+    }] })
+    vi.spyOn(subagentsApi, 'transcript').mockResolvedValue({
+      id: 'Scout', generation: 1, cursor: { fileId: 'file', offset: 1 }, reset: true, hasMore: false,
+      entries: [{ id: 'reply', kind: 'message', role: 'assistant', content: '**Checked the tests.**', timestamp: null }],
+    })
+    render(<DockHarness />)
+    act(() => requestDockSubagent({ conversationId: 'another', agentId: 'Scout' }))
+    expect(screen.queryByRole('region', { name: 'Review tests' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Review tests 已完成' }))
+    expect(await screen.findByText('Checked the tests.')).toBeVisible()
+    expect(screen.getByRole('region', { name: 'Review tests' }).closest('aside')).not.toBeNull()
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(screen.queryByRole('textbox', { name: '发送给代理的消息' })).not.toBeInTheDocument()
+    expect(within(screen.getByRole('region', { name: 'Review tests' })).getByText('hidden/model')).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: '返回' }))
+    fireEvent.click(within(await screen.findByRole('region', { name: '子代理任务' })).getByRole('button', { name: /^Review tests/ }))
+    expect(await screen.findByText('Checked the tests.')).toBeVisible()
+  })
   it('opens panels from the window toolbar and removes its controls when collapsed', () => {
     const host = document.createElement('div')
     document.body.appendChild(host)
     try {
-      const props = dockProps({ toolbarHost: host })
+      const props = dockProps({ toolbarInTitlebar: true, toolbarHost: host })
       const view = render(<RightDock {...props} />)
+      expect(host.querySelector('[aria-expanded]')).toBeNull()
       fireEvent.click(screen.getByText('文件'))
       expect(screen.getByTestId('files-panel')).toHaveAttribute('data-active', 'true')
       fireEvent.click(host.querySelector<HTMLButtonElement>('[aria-label="打开面板"]')!)
@@ -124,36 +191,99 @@ describe('RightDock tabs', () => {
       expect(host.querySelector('button')).toBeNull()
       view.rerender(<RightDock {...props} open />)
       expect(host.querySelector('[aria-label="打开面板"]')).not.toBeNull()
+      // 标题栏收起时卸载宿主：工具栏不得回退到 Dock 内联（否则「+」和开合按钮会掉到下一行）。
+      view.rerender(<RightDock {...props} open={false} toolbarHost={null} />)
+      expect(view.container.querySelector('[aria-label="打开面板"]')).toBeNull()
+      expect(view.container.querySelector('[aria-label="关闭面板"][aria-expanded]')).toBeNull()
     } finally {
       host.remove()
     }
   })
 
-  it('shows parent commands only in the task list, never inside a child detail', async () => {
+  it('shows and controls background processes in the task list', async () => {
+    const external: BackgroundTaskInfo = {
+      id: 'external-1', source: 'external', kind: 'local_agent', title: 'Indexer',
+      status: 'running', elapsedSecs: 2, startedAtMs: 2, conversationId: 'conv-1',
+    }
+    const codex: BackgroundTaskInfo = { ...external, id: 'external-2', kind: 'codex_agent', title: 'architecture' }
+    const finished: BackgroundTaskInfo = { ...command, id: 'finished-1', title: 'Older task', status: 'completed' }
+    vi.mocked(api.chatListBackgroundTasks).mockResolvedValue([command, external, codex, finished])
     render(<RightDock {...dockProps({ activeTab: 'tasks' })} />)
+    expect(api.chatListBackgroundTasks).not.toHaveBeenCalled()
     fireEvent.click(screen.getByText('任务'))
-    expect(screen.getByText('node server.js')).toBeVisible()
-    fireEvent.click(await screen.findByText('Environment'))
-    expect(screen.queryByText('node server.js')).toBeNull()
-    fireEvent.click(screen.getByRole('button', { name: '返回任务列表' }))
-    expect(screen.getByText('node server.js')).toBeVisible()
+    expect(await screen.findByText('node server.js')).toBeVisible()
+    expect(screen.getByText('Indexer')).toBeVisible()
+    expect(screen.getByText('Older task')).toBeVisible()
+    const taskRow = (title: string) => screen.getByText(title).parentElement!.parentElement!
+    expect(taskRow('architecture').querySelector('title')).toHaveTextContent('OpenAI')
+    expect(taskRow('Indexer').querySelector('.lucide-bot')).not.toBeNull()
+
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '终止 node server.js' })) })
+    expect(api.chatKillBackgroundCommand).toHaveBeenCalledWith('command-1')
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '终止 Indexer' })) })
+    expect(api.chatStopExternalBackgroundTask).toHaveBeenCalledWith('conv-1', 'external-1')
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '终止 architecture' })) })
+    expect(api.chatStopExternalBackgroundTask).toHaveBeenCalledWith('conv-1', 'external-2')
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '清空' })) })
+    expect(api.chatClearFinishedBackgroundTasks).toHaveBeenCalledWith('conv-1')
+    expect(screen.getByText('没有后台任务。agent 后台运行的命令和子代理会出现在这里。')).toBeVisible()
   })
 
-  it('keeps parent commands out of direct child reveals and restores the list on conversation changes', async () => {
-    const props = dockProps({ activeTab: 'tasks', subAgentRequest: { conversationId: 'conv-1', agentId: 'child', nonce: 1 } })
+  it('updates background processes when the conversation changes and shows the regular empty state', async () => {
+    const second: BackgroundTaskInfo = { ...command, id: 'command-2', title: 'npm test' }
+    vi.mocked(api.chatListBackgroundTasks).mockImplementation(async (id) =>
+      id === 'conv-1' ? [command] : id === 'conv-2' ? [second] : [],
+    )
+    const props = dockProps({ activeTab: 'tasks' })
     const view = render(<RightDock {...props} />)
     fireEvent.click(screen.getByText('任务'))
-    await screen.findByRole('button', { name: '返回任务列表' })
-    expect(screen.queryByText('node server.js')).toBeNull()
+    expect(await screen.findByText('node server.js')).toBeVisible()
     view.rerender(<RightDock {...props} conversationId="conv-2" />)
-    expect(screen.queryByRole('button', { name: '返回任务列表' })).toBeNull()
-    expect(screen.getByText('node server.js')).toBeVisible()
+    expect(await screen.findByText('npm test')).toBeVisible()
+    expect(screen.queryByText('node server.js')).toBeNull()
+    const count = vi.mocked(api.chatListBackgroundTasks).mock.calls.length
+    view.rerender(<RightDock {...props} conversationId={null} />)
+    expect(screen.getByText('没有后台任务。agent 后台运行的命令和子代理会出现在这里。')).toBeVisible()
+    expect(api.chatListBackgroundTasks).toHaveBeenCalledTimes(count)
+    view.rerender(<RightDock {...props} conversationId="conv-empty" />)
+    await act(async () => {})
+    expect(api.chatListBackgroundTasks).toHaveBeenCalledWith('conv-empty')
+    expect(screen.getByText('没有后台任务。agent 后台运行的命令和子代理会出现在这里。')).toBeVisible()
   })
+
+  it('polls only while the task tab and dock are open', async () => {
+    vi.useFakeTimers()
+    try {
+      const props = dockProps({ activeTab: 'tasks', conversationId: 'conv-poll' })
+      const view = render(<RightDock {...props} />)
+      expect(api.chatListBackgroundTasks).not.toHaveBeenCalled()
+      fireEvent.click(screen.getByText('任务'))
+      await act(async () => { await Promise.resolve() })
+      expect(api.chatListBackgroundTasks).toHaveBeenCalledTimes(1)
+      await act(async () => { await vi.advanceTimersByTimeAsync(2500) })
+      expect(api.chatListBackgroundTasks).toHaveBeenCalledTimes(2)
+
+      view.rerender(<RightDock {...props} open={false} />)
+      await act(async () => { await vi.advanceTimersByTimeAsync(7500) })
+      expect(api.chatListBackgroundTasks).toHaveBeenCalledTimes(2)
+      view.rerender(<RightDock {...props} />)
+      await act(async () => { await Promise.resolve() })
+      expect(api.chatListBackgroundTasks).toHaveBeenCalledTimes(3)
+
+      view.rerender(<RightDock {...props} activeTab="files" openTabRequest={{ tab: 'files' }} />)
+      await act(async () => { await vi.advanceTimersByTimeAsync(7500) })
+      expect(api.chatListBackgroundTasks).toHaveBeenCalledTimes(3)
+      view.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('renders panels immediately on opening without waiting for hover or an import', () => {
     const props = dockProps({ open: false })
     const { rerender } = render(<RightDock {...props} />)
-    expect(loadedPanels).toHaveLength(3)
-    expect(loadedPanels).toEqual(expect.arrayContaining(['files', 'git', 'terminal']))
+    expect(loadedPanels).toHaveLength(4)
+    expect(loadedPanels).toEqual(expect.arrayContaining(['files', 'git', 'pulls', 'terminal']))
     expect(screen.queryByTestId('terminal-panel')).toBeNull()
 
     rerender(<RightDock {...props} open />)
@@ -168,14 +298,33 @@ describe('RightDock tabs', () => {
     expect(screen.getByTestId('terminal-panel')).toHaveAttribute('data-active', 'true')
   })
 
-  it('exposes files, git, terminal, and tasks — not trajectory', async () => {
+  it('exposes files, git, pull requests, terminal, and tasks — not trajectory', async () => {
     render(<RightDock {...dockProps()} />)
     await screen.findByTestId('files-panel')
     expect(screen.getByText('文件')).toBeTruthy()
     expect(screen.getByText('Git')).toBeTruthy()
+    expect(screen.getByText('PR')).toBeTruthy()
     expect(screen.getByText('终端')).toBeTruthy()
     expect(screen.getByText('任务')).toBeTruthy()
     expect(screen.queryByText('轨迹')).toBeNull()
+  })
+
+  it('opens the pull request panel from the launcher shortcut and only activates it while shown', () => {
+    const onToggleTab = vi.fn()
+    const props = dockProps({ onToggleTab })
+    const { rerender } = render(<RightDock {...props} />)
+    const pulls = screen.getByTestId('pulls-panel')
+    expect(pulls).toHaveAttribute('data-active', 'false')
+    expect(screen.getByRole('button', { name: 'PR p' })).toHaveAttribute('aria-keyshortcuts', 'p')
+
+    fireEvent.keyDown(document.body, { key: 'p' })
+    expect(onToggleTab).toHaveBeenCalledWith('pulls')
+    rerender(<RightDock {...props} activeTab="pulls" />)
+    expect(pulls).toBeVisible()
+    expect(pulls).toHaveAttribute('data-active', 'true')
+
+    rerender(<RightDock {...props} activeTab="pulls" open={false} />)
+    expect(pulls).toHaveAttribute('data-active', 'false')
   })
 
   it('does not mount a remembered terminal tab while the dock is closed', async () => {
@@ -313,23 +462,16 @@ describe('RightDock external requests', () => {
     expect(screen.getByTestId('git-panel')).toBeVisible()
   })
 
-  it('reopens tasks on repeated commands and current-conversation subagent requests', async () => {
+  it('reopens tasks on repeated commands', async () => {
+    vi.mocked(api.chatListBackgroundTasks).mockResolvedValue([command])
     render(<DockHarness />)
     await act(async () => {})
     fireEvent.click(screen.getByText('Open tasks externally'))
-    expect(screen.getByText('node server.js')).toBeVisible()
+    expect(await screen.findByText('node server.js')).toBeVisible()
     fireEvent.click(screen.getByRole('button', { name: '打开面板' }))
-    act(() => requestDockSubAgent({ conversationId: 'other', agentId: 'child' }))
     expect(screen.getByRole('button', { name: '任务 k' })).toBeVisible()
     fireEvent.click(screen.getByText('Open tasks externally'))
-    expect(screen.getByText('node server.js')).toBeVisible()
-
-    fireEvent.click(screen.getByRole('button', { name: '打开面板' }))
-    act(() => requestDockSubAgent({ conversationId: 'conv-1', agentId: 'child' }))
-    expect(await screen.findByRole('button', { name: '返回任务列表' })).toBeVisible()
-    fireEvent.click(screen.getByRole('button', { name: '打开面板' }))
-    act(() => requestDockSubAgent({ conversationId: 'conv-1', agentId: 'child' }))
-    expect(await screen.findByRole('button', { name: '返回任务列表' })).toBeVisible()
+    expect(await screen.findByText('node server.js')).toBeVisible()
   })
 
   it('keeps the launcher and terminal session across collapse, reopen and explicit requests', async () => {

@@ -94,10 +94,17 @@ pub fn load_conversation(app: &AppHandle, id: &str) -> Result<Conversation, Stri
         return Err(format!("对话不存在：{id}"));
     }
 
-    read_conversation_file(&path, id)
+    // Read the journal before the conversation: a concurrent writer removes an
+    // entry only after embedding it in the atomically replaced conversation.
+    let pending = crate::chat::sub_agent::progress::pending(app, id)?;
+    let mut conversation = read_conversation_file(&path, id)?;
+    crate::chat::sub_agent::progress::apply(&mut conversation, &pending);
+    conversation.runtime_locked =
+        crate::external_agents::session::runtime_locked(app, &conversation);
+    Ok(conversation)
 }
 
-fn write_conversation_file_at_path(
+pub(crate) fn write_conversation_file_at_path(
     path: &Path,
     conversation: Conversation,
 ) -> Result<Conversation, String> {
@@ -117,6 +124,13 @@ pub(crate) fn write_conversation_file(
     mut conversation: Conversation,
 ) -> Result<Conversation, String> {
     let path = conversation_file_path(app, &conversation.id)?;
+    if let Some(history) = &mut conversation.builtin_history {
+        crate::chat::attachments::externalize_builtin_history_media(
+            app,
+            &conversation.id,
+            history,
+        )?;
+    }
     // 外置内联图：artifact 的大图 + 两份隐藏转录（`model_messages` / `api_messages`）里
     // 模型看过的整图 base64。后者是"会话 JSON 绝不含 base64"的关键——它每轮都被整本读写，
     // 一张图存几份就是几 MB × 每轮 fsync。中断草稿同时持有两份转录，所以两个都要扫。
@@ -144,7 +158,13 @@ pub(crate) fn write_conversation_file(
             &mut replay.messages,
         );
     }
-    write_conversation_file_at_path(&path, conversation)
+    let pending = crate::chat::sub_agent::progress::pending(app, &conversation.id)?;
+    let applied = crate::chat::sub_agent::progress::apply(&mut conversation, &pending);
+    conversation.runtime_locked =
+        crate::external_agents::session::runtime_locked(app, &conversation);
+    let persisted = write_conversation_file_at_path(&path, conversation)?;
+    crate::chat::sub_agent::progress::clear_applied(&applied);
+    Ok(persisted)
 }
 
 /// 删除对话。
@@ -203,6 +223,9 @@ pub(crate) fn delete_conversation(app: &AppHandle, id: &str) -> Result<Vec<Strin
     // ② 副产物尽力清，失败只记账。
     if let Ok(draft) = draft_journal_path(app, id) {
         let _ = fs::remove_file(draft);
+    }
+    if let Ok(fence) = crate::chat::draft_journal::stop_fence_path(app, id) {
+        let _ = fs::remove_file(fence);
     }
     let attachments_dir = match conversations_dir(app) {
         Ok(dir) => Some(dir.join(format!("{}_attachments", id))),
@@ -369,6 +392,7 @@ pub fn find_reusable_blank_conversation(
             continue;
         }
         if conversation.messages.is_empty()
+            && !conversation.runtime_locked
             && conversation.provider_id == provider_id
             && conversation.model == model
             && conversation.folder.as_deref() == folder

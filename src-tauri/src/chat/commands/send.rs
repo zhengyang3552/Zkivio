@@ -7,7 +7,7 @@ use crate::chat::attachments::{
 };
 use crate::chat::storage::{conversation_attachments_dir, load_conversation};
 use crate::chat::Attachment;
-use crate::chat::ChatMessage;
+use crate::chat::{ChatMessage, Conversation, ToolCallRecord, ToolCallStatus};
 use crate::state::AppState;
 
 use super::catalog::strip_transcripts_for_frontend;
@@ -26,14 +26,22 @@ pub(crate) async fn chat_continue_goal(
     state: State<'_, AppState>,
     conversation_id: String,
 ) -> Result<serde_json::Value, String> {
-    let Some(_send_reservation) = ChatSendReservation::try_acquire(state.inner(), &conversation_id)
+    let Some(send_reservation) = ChatSendReservation::try_acquire(state.inner(), &conversation_id)
     else {
         return Ok(serde_json::json!({ "success": false, "error": CHAT_REPLY_BUSY_ERROR }));
     };
+    let interruption_epoch = send_reservation.interruption_epoch();
     let mut conversation = load_conversation(&app, &conversation_id)?;
     let goal = conversation.goal_state.as_ref().ok_or("No Goal exists")?;
     if !crate::chat::goal::is_running(goal.status) {
         return Err("Goal is not active".into());
+    }
+    if !state
+        .sub_agents
+        .resume_user_turn(&conversation_id, interruption_epoch)
+    {
+        strip_transcripts_for_frontend(&mut conversation);
+        return Ok(serde_json::json!({ "success": true, "conversation": conversation }));
     }
     let outcome = complete_assistant_reply(
         &app,
@@ -44,6 +52,7 @@ pub(crate) async fn chat_continue_goal(
         &[],
         None,
         crate::chat::agent::AgentRunEntry::Send,
+        None,
     )
     .await;
     strip_transcripts_for_frontend(&mut conversation);
@@ -78,10 +87,12 @@ pub(crate) async fn chat_send_message(
     user_message_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
     // Busy 拒绝：该会话仍有任意一条 run 在跑（含多模型并发组）时不允许再发新消息。
+    #[cfg(all(debug_assertions, target_os = "windows"))]
+    crate::chat::probe::log_stack("command entered");
     // 用原子的哨兵预留替代「先 check 后 register」，关闭并发发送同时通过 busy 检查的 TOCTOU 窗口。
     // 哨兵在本命令返回前一直存活；实际的 per-run 槽位 / generation 在 `complete_assistant_reply`
     // 内 run_id 生成处额外注册，与哨兵按不同 run_id 共存。
-    let Some(_send_reservation) = ChatSendReservation::try_acquire(state.inner(), &conversation_id)
+    let Some(send_reservation) = ChatSendReservation::try_acquire(state.inner(), &conversation_id)
     else {
         return Ok(serde_json::json!({
             "success": false,
@@ -98,6 +109,7 @@ pub(crate) async fn chat_send_message(
         active_skill_id,
         plan_message_id,
         user_message_id,
+        send_reservation.interruption_epoch(),
         None,
     )
     .await
@@ -131,7 +143,7 @@ pub(crate) async fn send_user_message_when_idle(
     on_send_finished: &(dyn Fn() + Send + Sync),
 ) -> Result<QueuedSendOutcome, String> {
     let state = app.state::<AppState>();
-    let _send_reservation = tokio::select! {
+    let send_reservation = tokio::select! {
         biased;
         _ = cancelled.wait_for(|value| *value) => return Ok(QueuedSendOutcome::Cancelled),
         reservation = ChatSendReservation::acquire_when_idle(state.inner(), conversation_id) => reservation,
@@ -153,6 +165,7 @@ pub(crate) async fn send_user_message_when_idle(
         None,
         None,
         Some(user_message_id.clone()),
+        send_reservation.interruption_epoch(),
         Some(on_user_message_saved),
     )
     .await?;
@@ -164,6 +177,341 @@ pub(crate) async fn send_user_message_when_idle(
             .and_then(|value| value.as_str())
             .unwrap_or("发送失败")
             .to_string())
+    }
+}
+
+/// Resume an idle parent with persisted background results, without a user message.
+pub(crate) async fn resume_subagents_when_idle(
+    app: &AppHandle,
+    conversation_id: &str,
+) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let _reservation = ChatSendReservation::acquire_when_idle(state.inner(), conversation_id).await;
+    let pending = !state
+        .sub_agents
+        .jobs
+        .undelivered(conversation_id, crate::chat::sub_agent::MAIN_AGENT_ID)
+        .is_empty()
+        || state.sub_agents.irc.has_pending_main(conversation_id)
+        || state.runtime_injections.has_waking_input(conversation_id);
+    if !pending || state.sub_agents.user_interrupted(conversation_id) {
+        return Ok(());
+    }
+    let mut conversation = load_conversation(app, conversation_id)?;
+    if state.sub_agents.user_interrupted(conversation_id) {
+        return Ok(());
+    }
+    complete_assistant_reply(
+        app,
+        &state,
+        &mut conversation,
+        None,
+        None,
+        &[],
+        None,
+        crate::chat::agent::AgentRunEntry::Send,
+        None,
+    )
+    .await
+}
+
+struct MainRecovery<'a> {
+    user: &'a ChatMessage,
+    checkpoint: &'a ChatMessage,
+    child_calls: Vec<(String, String)>,
+}
+
+fn main_recovery(conversation: &Conversation) -> Option<MainRecovery<'_>> {
+    if conversation.agent_runtime.kind != crate::chat::types::AgentRuntimeKind::Builtin {
+        return None;
+    }
+    let user_index = conversation
+        .messages
+        .iter()
+        .rposition(|message| message.role == "user")?;
+    let user = &conversation.messages[user_index];
+    if user.group_id.is_some()
+        || user_index < super::context::context_replay_start_index(conversation)
+    {
+        return None;
+    }
+    let main_answers = || {
+        conversation.messages[user_index + 1..]
+            .iter()
+            .filter(|message| {
+                message.role == "assistant"
+                    && !message.id.starts_with("subagent-result-")
+                    && message.irc_message.is_none()
+            })
+    };
+    let checkpoint = main_answers().last()?;
+    if checkpoint.group_id.is_some()
+        || !matches!(
+            checkpoint.stream_outcome.as_deref(),
+            Some("interrupted" | "completed")
+        )
+    {
+        return None;
+    }
+    let child_calls = main_answers()
+        .filter(|message| {
+            message.group_id.is_none()
+                && matches!(
+                    message.stream_outcome.as_deref(),
+                    Some("interrupted" | "completed")
+                )
+        })
+        .flat_map(|message| &message.tool_calls)
+        .filter(|call| is_accepted_task_record(call))
+        .filter_map(|call| Some((call.trace_id.as_ref()?.clone(), call.id.clone())))
+        .collect();
+    Some(MainRecovery {
+        user,
+        checkpoint,
+        child_calls,
+    })
+}
+
+fn is_accepted_task_record(call: &ToolCallRecord) -> bool {
+    if call.source != "native"
+        || !matches!(call.name.as_str(), "task" | "native__task")
+        || call.id.is_empty()
+    {
+        return false;
+    }
+    match call.status {
+        ToolCallStatus::Success => true,
+        ToolCallStatus::Error => call.structured_content.as_ref().is_some_and(|receipt| {
+            receipt["async"]["state"] == "running"
+                && receipt["agents"].as_array().is_some_and(|agents| {
+                    agents
+                        .iter()
+                        .any(|agent| agent["jobId"].as_str().is_some_and(|id| !id.is_empty()))
+                })
+        }),
+        _ => false,
+    }
+}
+
+fn resumable_checkpoint(conversation: &Conversation, draft: &ChatMessage) -> bool {
+    if draft.stream_outcome.as_deref() != Some("interrupted")
+        || draft.tool_calls.iter().any(|call| {
+            matches!(
+                call.status,
+                ToolCallStatus::Pending | ToolCallStatus::Running
+            )
+        })
+    {
+        return false;
+    }
+    if let Some(state) = &conversation.builtin_history {
+        let Some(range) = state.bindings.get(&draft.id).copied().flatten() else {
+            return false;
+        };
+        let path = state.snapshot.history().active_path();
+        return path.iter().any(|entry| entry.id == range.first)
+            && path.iter().any(|entry| entry.id == range.last);
+    }
+    let fallback;
+    let messages = if draft.model_messages.is_empty() {
+        fallback =
+            crate::chat::model::model_messages_from_openai_messages(draft.api_messages.clone());
+        &fallback
+    } else {
+        &draft.model_messages
+    };
+    !messages.is_empty()
+        && matches!(
+            crate::chat::model::paired_model_messages(messages),
+            std::borrow::Cow::Borrowed(_)
+        )
+}
+
+async fn register_recovered_children(
+    app: &AppHandle,
+    conversation_id: &str,
+    calls: &[(String, String)],
+    epoch: u64,
+) -> Vec<String> {
+    match crate::chat::sub_agent::lifecycle::restore_interrupted(app, conversation_id, calls, epoch)
+        .await
+    {
+        Ok(jobs) => jobs,
+        Err(error) => {
+            eprintln!("Cannot restore subagent jobs for {conversation_id}: {error}");
+            Vec::new()
+        }
+    }
+}
+
+fn prepared_user_fact(
+    content: &str,
+    attachments: &[Attachment],
+) -> crate::chat::agent::history::RuntimeMessage {
+    let mut fact = crate::chat::agent::history::RuntimeMessage::text(
+        crate::chat::model::ModelRole::User,
+        content,
+    );
+    let parts = &mut fact.model_message_mut().expect("User message").content;
+    for attachment in attachments {
+        if attachment.attachment_type == "image" {
+            parts.push(crate::chat::model::MessagePart::Image {
+                mime_type: crate::chat::vision::image_mime_for_path(std::path::Path::new(
+                    &attachment.name,
+                ))
+                .to_string(),
+                data: String::new(),
+                path: Some(attachment.path.clone()),
+                detail: None,
+            });
+        } else if let Some(mime) = crate::chat::video::mime_for_name(&attachment.name) {
+            parts.push(crate::chat::model::MessagePart::Video {
+                mime_type: mime.to_string(),
+                data: String::new(),
+                path: Some(attachment.path.clone()),
+            });
+        }
+    }
+    fact
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    #[test]
+    fn prepared_media_keeps_typed_attachment_references_and_enriched_input() {
+        let attachments: Vec<Attachment> = serde_json::from_value(json!([
+            {"id":"image", "type":"image", "name":"photo.jpeg", "path":"att-photo.jpeg"},
+            {"id":"video", "type":"video", "name":"clip.mp4", "path":"att-clip.mp4"}
+        ]))
+        .unwrap();
+        let fact = prepared_user_fact("question plus inline document", &attachments);
+        let model = fact.model_message().unwrap();
+        assert_eq!(model.role, crate::chat::model::ModelRole::User);
+        assert!(
+            matches!(&model.content[0], crate::chat::model::MessagePart::Text { text } if text == "question plus inline document")
+        );
+        assert!(
+            matches!(&model.content[1], crate::chat::model::MessagePart::Image { mime_type, data, path, .. } if mime_type == "image/jpeg" && data.is_empty() && path.as_deref() == Some("att-photo.jpeg"))
+        );
+        assert!(
+            matches!(&model.content[2], crate::chat::model::MessagePart::Video { data, path, .. } if data.is_empty() && path.as_deref() == Some("att-clip.mp4"))
+        );
+    }
+
+    fn checkpoint(id: &str, run: &str, outcome: &str) -> Value {
+        json!({
+            "id": id, "role": "assistant", "content": "", "timestamp": 2, "stream_outcome": outcome,
+            "tool_calls": [{"id": "dispatch", "name": "task", "source": "native", "trace_id": run, "status": "success"}],
+            "api_messages": [
+                {"role": "assistant", "tool_calls": [{"id": "dispatch", "type": "function",
+                    "function": {"name": "task", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "dispatch", "content": "Accepted job"}
+            ]
+        })
+    }
+
+    fn conversation(messages: Vec<Value>) -> Conversation {
+        serde_json::from_value(json!({
+            "id": "conv", "title": "Title", "provider_id": "provider", "model": "model",
+            "created_at": 1, "updated_at": 2, "messages": messages,
+        }))
+        .unwrap()
+    }
+
+    fn user(id: &str) -> Value {
+        json!({"id": id, "role": "user", "content": "Analyze", "timestamp": 1})
+    }
+
+    #[test]
+    fn latest_parent_checkpoint_survives_background_reports_but_not_a_newer_turn() {
+        let mut conversation = conversation(vec![
+            user("old-user"),
+            checkpoint("old-answer", "old-run", "completed"),
+            user("current-user"),
+            checkpoint("draft", "current-run", "interrupted"),
+            json!({"id": "subagent-result-job", "role": "assistant", "content": "Result", "timestamp": 3}),
+        ]);
+        let recovery = main_recovery(&conversation).unwrap();
+        assert_eq!(recovery.user.id, "current-user");
+        assert_eq!(recovery.checkpoint.id, "draft");
+        assert_eq!(
+            recovery.child_calls,
+            vec![("current-run".to_string(), "dispatch".to_string())]
+        );
+        assert!(resumable_checkpoint(&conversation, recovery.checkpoint));
+
+        conversation
+            .messages
+            .push(serde_json::from_value(user("new-user")).unwrap());
+        assert!(main_recovery(&conversation).is_none());
+    }
+
+    #[test]
+    fn recovery_keeps_background_jobs_from_a_mixed_task_error() {
+        let mut draft = checkpoint("draft", "current-run", "interrupted");
+        draft["tool_calls"] = json!([
+            {"id":"mixed","name":"task","source":"native","trace_id":"current-run","status":"error",
+                "structured_content":{
+                    "agents":[{"agentId":"Inline","jobId":"inline-job"},{"agentId":"Background","jobId":"background-job"}],
+                    "results":[{"id":"inline-job","status":"failed"}],
+                    "async":{"state":"running"}
+                }},
+            {"id":"rejected","name":"task","source":"native","trace_id":"current-run","status":"error",
+                "error":"unknown agent"},
+            {"id":"inline-only","name":"task","source":"native","trace_id":"current-run","status":"error",
+                "structured_content":{
+                    "agents":[{"agentId":"Inline","jobId":"inline-job"}],
+                    "results":[{"id":"inline-job","status":"failed"}],
+                    "async":{"state":"failed"}
+                }}
+        ]);
+        let conversation = conversation(vec![user("current-user"), draft]);
+        let recovery = main_recovery(&conversation).unwrap();
+        assert_eq!(
+            recovery.child_calls,
+            vec![("current-run".into(), "mixed".into())]
+        );
+    }
+
+    #[test]
+    fn only_paired_checkpoint_without_pending_tool_effects_can_continue() {
+        let mut draft: ChatMessage =
+            serde_json::from_value(checkpoint("draft", "run", "interrupted")).unwrap();
+        let source = conversation(vec![user("user")]);
+        assert!(resumable_checkpoint(&source, &draft));
+        draft.tool_calls[0].status = ToolCallStatus::Running;
+        assert!(!resumable_checkpoint(&source, &draft));
+        draft.tool_calls[0].status = ToolCallStatus::Success;
+        draft.api_messages.pop();
+        assert!(!resumable_checkpoint(&source, &draft));
+
+        let stopped = conversation(vec![
+            user("user"),
+            checkpoint("stopped", "run", "cancelled"),
+        ]);
+        assert!(main_recovery(&stopped).is_none());
+    }
+
+    #[test]
+    fn canonical_checkpoint_uses_its_selected_binding_after_ui_transcripts_are_removed() {
+        let mut source = conversation(vec![
+            user("user"),
+            checkpoint("draft", "run", "interrupted"),
+        ]);
+        crate::chat::session_history::ensure_migrated(&mut source).unwrap();
+        assert!(source.messages[1].model_messages.is_empty());
+        assert!(source.messages[1].api_messages.is_empty());
+        assert!(resumable_checkpoint(&source, &source.messages[1]));
+        source
+            .builtin_history
+            .as_mut()
+            .unwrap()
+            .bindings
+            .remove("draft");
+        assert!(!resumable_checkpoint(&source, &source.messages[1]));
     }
 }
 
@@ -179,8 +527,11 @@ async fn send_reserved(
     active_skill_id: Option<String>,
     plan_message_id: Option<String>,
     user_message_id: Option<String>,
+    interruption_epoch: u64,
     on_user_message_saved: Option<&(dyn Fn() + Send + Sync)>,
 ) -> Result<serde_json::Value, String> {
+    #[cfg(all(debug_assertions, target_os = "windows"))]
+    crate::chat::probe::log_stack("send_reserved entered");
     let user_message_id = match user_message_id {
         Some(id)
             if id
@@ -202,6 +553,88 @@ async fn send_reserved(
         .any(|message| message.id == user_message_id)
     {
         return Err("User message already exists".into());
+    }
+
+    let recovery = (on_user_message_saved.is_none()
+        && !state.sub_agents.user_interrupted(&conversation_id))
+    .then(|| main_recovery(&conversation))
+    .flatten()
+    .filter(|scope| {
+        // A Stop accepted just before process exit still fences this saved user turn.
+        crate::chat::draft_journal::stop_fences_user_turn(&app, &conversation_id, &scope.user.id)
+            .is_ok_and(|stopped| !stopped)
+    })
+    .filter(|_| {
+        let settings = state.settings_read();
+        !conversation.model.trim().is_empty()
+            && settings
+                .get_provider(&conversation.provider_id)
+                .is_some_and(|provider| {
+                    provider.authentication_ready()
+                        && !crate::chat::model_metadata::model_can_generate_images_directly(
+                            provider,
+                            &conversation.model,
+                        )
+                })
+    });
+    let continue_requested = (content.trim() == "继续"
+        || content.trim().eq_ignore_ascii_case("continue"))
+        && attachments.is_empty()
+        && text_attachments.is_empty()
+        && active_skill_id.is_none()
+        && plan_message_id.is_none();
+    if let Some(scope) = recovery.as_ref().filter(|scope| {
+        continue_requested
+            && scope.user.attachments.is_empty()
+            && resumable_checkpoint(&conversation, scope.checkpoint)
+    }) {
+        let outcome = if state
+            .sub_agents
+            .resume_user_turn(&conversation_id, interruption_epoch)
+        {
+            let restored = register_recovered_children(
+                &app,
+                &conversation_id,
+                &scope.child_calls,
+                interruption_epoch,
+            )
+            .await;
+            complete_assistant_reply(
+                &app,
+                &state,
+                &mut conversation,
+                None,
+                None,
+                &[],
+                None,
+                crate::chat::agent::AgentRunEntry::Send,
+                Some(&restored),
+            )
+            .await
+        } else {
+            Ok(())
+        };
+        strip_transcripts_for_frontend(&mut conversation);
+        return Ok(match outcome {
+            Ok(()) => serde_json::json!({ "success": true, "conversation": conversation }),
+            Err(error) if error == "cancelled" => {
+                serde_json::json!({ "success": true, "conversation": conversation })
+            }
+            Err(error) => {
+                serde_json::json!({ "success": false, "conversation": conversation, "error": error })
+            }
+        });
+    }
+    let idle_parent_calls = recovery
+        .filter(|scope| scope.checkpoint.stream_outcome.as_deref() == Some("completed"))
+        .map(|scope| scope.child_calls);
+    if let Some(calls) = idle_parent_calls.as_ref().filter(|_| continue_requested) {
+        let restored =
+            register_recovered_children(&app, &conversation_id, calls, interruption_epoch).await;
+        if !restored.is_empty() {
+            strip_transcripts_for_frontend(&mut conversation);
+            return Ok(serde_json::json!({ "success": true, "conversation": conversation }));
+        }
     }
 
     let plan_message_id = plan_message_id.or_else(|| {
@@ -291,14 +724,13 @@ async fn send_reserved(
 
     // 多模型一问多答（任务 06-30）：从会话级 reply_models 解析本次要并行的「臂」。
     // 0/1 个有效臂 → 单模型现状路径（行为完全不变，防回归 AC5）。≥2 → fan-out。
-    // 仅普通（Act）模式生效（R11）：plan / orchestrate 模式下不 fan-out。
+    // 仅普通（Act）模式生效（R11）：plan 模式下不 fan-out。
     let reply_arms = {
         let settings = state.settings_read();
         resolve_reply_arms(&settings, &conversation.reply_models)?
     };
-    let plan_or_orchestrate = crate::chat::plan::is_plan_mode(&conversation.agent_plan_state)
-        || crate::chat::plan::is_orchestrate_mode(&conversation.agent_plan_state);
-    let fan_out = reply_arms.len() >= 2 && !plan_or_orchestrate && selected_plan.is_none();
+    let plan_mode = crate::chat::plan::is_plan_mode(&conversation.agent_plan_state);
+    let fan_out = reply_arms.len() >= 2 && !plan_mode && selected_plan.is_none();
     // fan-out 时所有臂共享一个 group_id；用户消息也打上它，便于前端把这一问的 N 答聚成一组。
     let group_id = if fan_out {
         Some(format!("grp_{}", Uuid::new_v4()))
@@ -308,6 +740,7 @@ async fn send_reserved(
 
     // 创建用户消息
     let user_message = ChatMessage {
+        irc_message: None,
         id: user_message_id,
         role: "user".to_string(),
         content: content.clone(),
@@ -333,6 +766,8 @@ async fn send_reserved(
         degraded: None,
     };
 
+    let user_fact = prepared_user_fact(&api_content, &user_message.attachments);
+
     conversation.messages.push(user_message.clone());
     conversation.updated_at = chrono::Local::now().timestamp();
     let provisional_title = {
@@ -346,7 +781,7 @@ async fn send_reserved(
             None
         }
     };
-    conversation = crate::chat::repository::repository(&app)
+    let saved = crate::chat::repository::repository(&app)
         .mutate(&app, &conversation_id, {
             let user_message = user_message.clone();
             let provisional_title = provisional_title.clone();
@@ -361,6 +796,11 @@ async fn send_reserved(
                     .any(|item| item.id == user_message.id)
                 {
                     return Err(format!("message already exists: {}", user_message.id));
+                }
+                if !latest.agent_runtime.is_external() {
+                    crate::chat::session_history::ensure_migrated(latest)?;
+                    crate::chat::session_history::admit_pending_reports(latest)?;
+                    crate::chat::session_history::admit_input(latest, &user_message.id, vec![user_fact])?;
                 }
                 latest.messages.push(user_message);
                 // 往归档对话里继续发 = 重新启用。否则侧栏排除归档后，乐观行一剪这条就消失。
@@ -397,15 +837,36 @@ async fn send_reserved(
                 Ok(())
             }
         })
-        .await
-        .map_err(crate::chat::repository::repository_error)?;
+        .await;
+    let warning = match saved {
+        Ok(saved) => {
+            conversation = saved;
+            None
+        }
+        Err(error @ crate::chat::repository::ConversationRepositoryError::Committed { .. }) => {
+            let (saved, warning) = crate::chat::repository::recover_committed(&app, error).await?;
+            conversation = saved;
+            Some(warning)
+        }
+        Err(error) => return Err(crate::chat::repository::repository_error(error)),
+    };
+    let resumed = state
+        .sub_agents
+        .resume_user_turn(&conversation_id, interruption_epoch);
     if goal_started.is_some() || resumed_waiting_goal {
         crate::chat::goal::emit_goal_state(&app, &conversation);
     }
     if let Some(on_user_message_saved) = on_user_message_saved {
         on_user_message_saved();
     }
-
+    if !resumed {
+        strip_transcripts_for_frontend(&mut conversation);
+        return Ok(
+            serde_json::json!({ "success": true, "conversation": conversation, "warning": warning }),
+        );
+    }
+    #[cfg(all(debug_assertions, target_os = "windows"))]
+    crate::chat::probe::log_stack("message saved; computing context");
     match compute_context_state(
         &app,
         &state,
@@ -436,13 +897,24 @@ async fn send_reserved(
             eprintln!("Context usage estimate failed before send: {err}");
         }
     }
-
+    #[cfg(all(debug_assertions, target_os = "windows"))]
+    crate::chat::probe::log_stack("context computed");
     let forced_skill_id = active_skill_id
         .as_deref()
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .map(str::to_string);
 
+    if state.sub_agents.user_interrupted(&conversation_id) {
+        strip_transcripts_for_frontend(&mut conversation);
+        return Ok(
+            serde_json::json!({ "success": true, "conversation": conversation, "warning": warning }),
+        );
+    }
+
+    if let Some(calls) = idle_parent_calls {
+        register_recovered_children(&app, &conversation_id, &calls, interruption_epoch).await;
+    }
     if fan_out {
         let group_id = group_id.expect("fan_out implies group_id set");
         let fan_out_outcome = run_reply_fan_out(
@@ -460,21 +932,22 @@ async fn send_reserved(
         return match fan_out_outcome {
             Ok(()) => Ok(serde_json::json!({
                 "success": true,
-                "conversation": conversation,
+                "conversation": conversation, "warning": warning,
             })),
             // 全部臂都失败（非取消）才算硬失败；部分成功在 run_reply_fan_out 内已合并落盘并返回 Ok。
             Err(err) if err == "cancelled" => Ok(serde_json::json!({
                 "success": true,
-                "conversation": conversation,
+                "conversation": conversation, "warning": warning,
             })),
             Err(err) => Ok(serde_json::json!({
                 "success": false,
-                "conversation": conversation,
+                "conversation": conversation, "warning": warning,
                 "error": err,
             })),
         };
     }
-
+    #[cfg(all(debug_assertions, target_os = "windows"))]
+    crate::chat::probe::log_stack("starting reply");
     let reply_outcome = complete_assistant_reply(
         &app,
         &state,
@@ -484,6 +957,7 @@ async fn send_reserved(
         &last_user_image_paths,
         forced_skill_id.as_deref(),
         crate::chat::agent::AgentRunEntry::Send,
+        None,
     )
     .await;
     // 剥离按臂做、且在各臂最后一次写盘之后。发送前超上下文那条提前返回的分支会先 rollback
@@ -493,14 +967,14 @@ async fn send_reserved(
             strip_transcripts_for_frontend(&mut conversation);
             Ok(serde_json::json!({
                 "success": true,
-                "conversation": conversation,
+                "conversation": conversation, "warning": warning,
             }))
         }
         Err(err) if err == "cancelled" => {
             strip_transcripts_for_frontend(&mut conversation);
             Ok(serde_json::json!({
                 "success": true,
-                "conversation": conversation,
+                "conversation": conversation, "warning": warning,
             }))
         }
         Err(err) => {
@@ -511,7 +985,7 @@ async fn send_reserved(
             strip_transcripts_for_frontend(&mut conversation);
             Ok(serde_json::json!({
                 "success": false,
-                "conversation": conversation,
+                "conversation": conversation, "warning": warning,
                 "error": err,
             }))
         }

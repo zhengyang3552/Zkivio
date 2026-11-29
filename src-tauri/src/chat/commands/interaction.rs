@@ -7,6 +7,7 @@ use tokio::time::timeout;
 use crate::chat::agent::execute::truncate_chars;
 use crate::chat::attachments::{compose_text_attachments_for_api, TextAttachmentInput};
 use crate::chat::{AgentPlanState, ChatMessageSegment, ToolCallRecord};
+use crate::external_agents::types::CapabilitySupport;
 use crate::state::AppState;
 
 use super::catalog::strip_transcripts_for_frontend;
@@ -122,14 +123,65 @@ pub(crate) async fn chat_execute_agent_plan(
     .await
 }
 
-/// 取消指定对话的当前 Chat 生成或工具执行。
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum UserStopScope {
+    #[default]
+    Generation,
+    BackgroundWait,
+}
+
+/// 取消指定对话的生成，或停止等待仍在后台运行的任务。
 #[tauri::command]
 pub(crate) async fn chat_cancel_stream(
     app: AppHandle,
     state: State<'_, AppState>,
     conversation_id: String,
+    scope: Option<UserStopScope>,
 ) -> Result<(), String> {
-    cancel_stream(&app, state.inner(), &conversation_id).await
+    let persisted = cancel_user_generation(
+        state.inner(),
+        &conversation_id,
+        scope.unwrap_or_default(),
+        || {
+            let last_user_id = crate::chat::storage::load_conversation(&app, &conversation_id)
+                .ok()
+                .filter(|conversation| {
+                    conversation.agent_runtime.kind == crate::chat::types::AgentRuntimeKind::Builtin
+                })
+                .and_then(|conversation| {
+                    conversation
+                        .messages
+                        .into_iter()
+                        .rev()
+                        .find(|message| message.role == "user")
+                        .map(|message| message.id)
+                });
+            last_user_id.map_or(Ok(()), |id| {
+                let path = crate::chat::draft_journal::stop_fence_path(&app, &conversation_id)?;
+                crate::chat::storage::atomic_write(&path, &id, "conversation stop marker")
+            })
+        },
+    );
+    pause_goal_after_cancel(&app, &conversation_id).await?;
+    persisted
+}
+
+pub(super) fn cancel_user_generation<R>(
+    state: &AppState,
+    conversation_id: &str,
+    scope: UserStopScope,
+    persist_stop: impl FnOnce() -> R,
+) -> R {
+    state.sub_agents.interrupt_user_turn(conversation_id, || {
+        match scope {
+            UserStopScope::Generation => state.cancel_chat_generation(conversation_id),
+            UserStopScope::BackgroundWait => {
+                state.chat_runtime().cancel_conversation(conversation_id)
+            }
+        }
+        persist_stop()
+    })
 }
 
 pub(crate) async fn cancel_stream(
@@ -138,6 +190,10 @@ pub(crate) async fn cancel_stream(
     conversation_id: &str,
 ) -> Result<(), String> {
     state.cancel_chat_generation(conversation_id);
+    pause_goal_after_cancel(app, conversation_id).await
+}
+
+async fn pause_goal_after_cancel(app: &AppHandle, conversation_id: &str) -> Result<(), String> {
     if let Ok(conversation) = crate::chat::repository::repository(app)
         .mutate(app, conversation_id, |conversation| {
             if let Some(goal) = conversation
@@ -166,7 +222,7 @@ pub(crate) async fn cancel_stream(
 pub(crate) fn chat_confirm_tool_call(
     app: AppHandle,
     state: State<AppState>,
-    tool_call_id: String,
+    interaction_id: String,
     approved: bool,
     always: Option<bool>,
     // 计划批准（`ExitPlanMode`）三选一里用户选的那一档，决定批准后把 CLI 切到哪个权限
@@ -174,7 +230,7 @@ pub(crate) fn chat_confirm_tool_call(
     permission_mode: Option<String>,
 ) -> Result<(), String> {
     if state.chat_interactions().respond_tool_approval(
-        &tool_call_id,
+        &interaction_id,
         crate::chat::interaction_state::ToolApprovalOutcome {
             approved,
             permission_mode: permission_mode
@@ -184,7 +240,7 @@ pub(crate) fn chat_confirm_tool_call(
         },
         always.unwrap_or(false),
     ) {
-        crate::chat::protocol::withdraw_tool_approval(&app, &tool_call_id);
+        crate::chat::protocol::withdraw_tool_approval(&app, &interaction_id);
         return Ok(());
     }
     Err("这条审批已经失效".to_string())
@@ -253,8 +309,10 @@ pub(crate) fn chat_list_background_tasks(
     {
         for t in state
             .external_background_tasks()
-            .snapshot_reconciled(wanted, |id| {
-                state.external_live_sessions().control_any(id).is_some()
+            .snapshot_reconciled(wanted, |id, owner| {
+                state
+                    .external_live_sessions()
+                    .is_identity_current(id, owner)
             })
         {
             let value = serde_json::json!({
@@ -304,19 +362,28 @@ pub(crate) async fn chat_stop_external_background_task(
     conversation_id: String,
     task_id: String,
 ) -> Result<(), String> {
-    if let Some(control) = state.external_live_sessions().control_any(&conversation_id) {
-        let _ = control
-            .send(
-                crate::external_agents::session::live::SessionCommand::StopTask {
-                    task_id: task_id.clone(),
-                },
-            )
-            .await;
+    let tasks = state.external_background_tasks();
+    let Some(target) = tasks.lookup_stop(&conversation_id, &task_id) else {
+        return Ok(());
+    };
+    if target.status != "running" {
+        return Ok(());
     }
-    // 会话已没了 ⇒ 任务随进程消失，同样落到 stopped。
-    state
-        .external_background_tasks()
-        .upsert_external_background_task(&conversation_id, &task_id, "stopped", None, None, None);
+    if state
+        .external_live_sessions()
+        .is_identity_current(&conversation_id, &target.owner)
+    {
+        if let Some(control) = target.owner.sender() {
+            let _ = control
+                .send(
+                    crate::external_agents::session::live::SessionCommand::StopTask {
+                        task_id: target.native_task_id,
+                    },
+                )
+                .await;
+        }
+    }
+    tasks.mark_stopped(&conversation_id, &task_id);
     Ok(())
 }
 
@@ -353,7 +420,7 @@ pub(crate) fn chat_respond_session_consent(
 pub(crate) fn chat_submit_user_choice(
     app: AppHandle,
     state: State<AppState>,
-    tool_call_id: String,
+    interaction_id: String,
     answers: HashMap<String, crate::chat::ask_user::AskUserAnswer>,
     skipped: bool,
 ) -> Result<(), String> {
@@ -367,8 +434,8 @@ pub(crate) fn chat_submit_user_choice(
     };
     let run_id = state
         .chat_interactions()
-        .respond_user_prompt(&tool_call_id, response)?;
-    crate::chat::protocol::resolve_user_prompt(&app, &run_id, &tool_call_id);
+        .respond_user_prompt(&interaction_id, response)?;
+    crate::chat::protocol::resolve_user_prompt(&app, &run_id, &interaction_id);
     Ok(())
 }
 
@@ -400,7 +467,13 @@ pub(crate) async fn chat_steer_message(
         return Ok(false);
     };
     // 常驻 CLI 会话优先：这条对话由外部 CLI 在跑时，内置信箱根本没人来取。
-    if let Some(control) = state.external_live_sessions().control_any(&conversation_id) {
+    if let Some((control, definition)) = state
+        .external_live_sessions()
+        .injection_control(&conversation_id)
+    {
+        if definition.steering != CapabilitySupport::Native {
+            return Ok(false);
+        }
         let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
         let sent = control
             .send(
@@ -500,14 +573,21 @@ pub(crate) async fn chat_follow_up_message(
     let (image_paths, file_paths): (Vec<_>, Vec<_>) = paths
         .into_iter()
         .partition(|path| crate::external_agents::attachments::image_mime_for_path(path).is_some());
-    if let Some((control, image_mime_whitelist)) = state
+    if let Some((control, definition)) = state
         .external_live_sessions()
-        .follow_up_control(&conversation_id)
+        .injection_control(&conversation_id)
     {
-        let (images, degraded_images) = crate::external_agents::attachments::load_image_blocks(
-            &image_paths,
-            image_mime_whitelist,
-        );
+        if definition.follow_up != CapabilitySupport::Native {
+            return Ok(false);
+        }
+        let (images, degraded_images) = if definition.image_input == CapabilitySupport::Native {
+            crate::external_agents::attachments::load_image_blocks(
+                &image_paths,
+                definition.image_mime_whitelist,
+            )
+        } else {
+            (Vec::new(), image_paths)
+        };
         content.push_str(&crate::external_agents::attachments::image_paths_note(
             &degraded_images,
         ));
@@ -631,10 +711,19 @@ pub(crate) async fn request_tool_approval(
     run_id: &str,
     generation: u64,
     record: &ToolCallRecord,
+    interaction_id: &str,
 ) -> bool {
-    request_tool_approval_outcome(app, state, conversation_id, run_id, generation, record)
-        .await
-        .approved
+    request_tool_approval_outcome(
+        app,
+        state,
+        conversation_id,
+        run_id,
+        generation,
+        record,
+        interaction_id,
+    )
+    .await
+    .approved
 }
 
 /// 同 `request_tool_approval`，但把用户选的那一档也带回来（计划批准的三选一）。
@@ -645,6 +734,7 @@ pub(crate) async fn request_tool_approval_outcome(
     run_id: &str,
     generation: u64,
     record: &ToolCallRecord,
+    interaction_id: &str,
 ) -> crate::chat::interaction_state::ToolApprovalOutcome {
     // 用户此前对该工具按过「总是允许」→ 本对话内直接放行，不弹卡、不占挂起表。
     // 内置 agent 与外部 CLI 都走这个函数，所以一处判断两条路同时生效。
@@ -658,15 +748,17 @@ pub(crate) async fn request_tool_approval_outcome(
             always: true,
         };
     }
-    let rx =
-        state
-            .chat_interactions()
-            .begin_tool_approval(&record.id, conversation_id, &record.name);
+    let rx = state.chat_interactions().begin_tool_approval(
+        interaction_id,
+        conversation_id,
+        &record.name,
+    );
     let summary = format_tool_approval_summary(record);
     crate::chat::protocol::emit_run_event(
         app,
         run_id,
         crate::chat::protocol::ChatRunEvent::ToolApprovalRequested {
+            interaction_id: interaction_id.to_string(),
             tool_call_id: record.id.clone(),
             name: record.name.clone(),
             source: record.source.clone(),
@@ -681,24 +773,26 @@ pub(crate) async fn request_tool_approval_outcome(
     let result = tokio::select! {
         result = rx => result,
         _ = wait_for_chat_cancel(state, conversation_id, generation) => {
-            state.chat_interactions().cancel_tool_approval(&record.id);
-            withdraw_tool_confirm(app, &record.id);
+            state.chat_interactions().cancel_tool_approval(interaction_id);
+            withdraw_tool_confirm(app, interaction_id);
             return crate::chat::interaction_state::ToolApprovalOutcome::default();
         }
     };
     match result {
         Ok(value) => value,
         Err(_) => {
-            state.chat_interactions().cancel_tool_approval(&record.id);
-            withdraw_tool_confirm(app, &record.id);
+            state
+                .chat_interactions()
+                .cancel_tool_approval(interaction_id);
+            withdraw_tool_confirm(app, interaction_id);
             crate::chat::interaction_state::ToolApprovalOutcome::default()
         }
     }
 }
 
 /// 通知前端撤掉某条审批卡（已超时 / 已取消 / 询问方已经不在了，答复不再有意义）。
-pub(crate) fn withdraw_tool_confirm(app: &AppHandle, tool_call_id: &str) {
-    crate::chat::protocol::withdraw_tool_approval(app, tool_call_id);
+pub(crate) fn withdraw_tool_confirm(app: &AppHandle, interaction_id: &str) {
+    crate::chat::protocol::withdraw_tool_approval(app, interaction_id);
 }
 
 pub(crate) async fn request_user_response(
@@ -708,11 +802,12 @@ pub(crate) async fn request_user_response(
     run_id: &str,
     generation: u64,
     record: &ToolCallRecord,
+    interaction_id: &str,
     prompt: crate::chat::ask_user::AskUserPromptPayload,
 ) -> crate::chat::ask_user::AskUserResponseResult {
     let rx = state
         .chat_interactions()
-        .begin_user_prompt(&record.id, run_id, prompt.clone());
+        .begin_user_prompt(interaction_id, run_id, prompt.clone());
 
     let empty_answers = HashMap::new();
     let structured_content = crate::chat::ask_user::structured_content(
@@ -724,6 +819,7 @@ pub(crate) async fn request_user_response(
         app,
         run_id,
         crate::chat::protocol::ChatRunEvent::UserPromptRequested {
+            interaction_id: interaction_id.to_string(),
             tool_call_id: record.id.clone(),
             name: record.name.clone(),
             source: record.source.clone(),
@@ -735,23 +831,23 @@ pub(crate) async fn request_user_response(
     let result = tokio::select! {
         result = timeout(Duration::from_secs(600), rx) => result,
         _ = wait_for_chat_cancel(state, conversation_id, generation) => {
-            state.chat_interactions().cancel_user_prompt(&record.id);
-            crate::chat::protocol::resolve_user_prompt(app, run_id, &record.id);
+            state.chat_interactions().cancel_user_prompt(interaction_id);
+            crate::chat::protocol::resolve_user_prompt(app, run_id, interaction_id);
             return crate::chat::ask_user::cancelled_response();
         }
     };
     let response = match result {
         Ok(Ok(response)) => response,
         Ok(Err(_)) => {
-            state.chat_interactions().cancel_user_prompt(&record.id);
+            state.chat_interactions().cancel_user_prompt(interaction_id);
             crate::chat::ask_user::cancelled_response()
         }
         Err(_) => {
-            state.chat_interactions().cancel_user_prompt(&record.id);
+            state.chat_interactions().cancel_user_prompt(interaction_id);
             crate::chat::ask_user::timeout_response()
         }
     };
-    crate::chat::protocol::resolve_user_prompt(app, run_id, &record.id);
+    crate::chat::protocol::resolve_user_prompt(app, run_id, interaction_id);
     response
 }
 
@@ -766,12 +862,7 @@ pub(crate) fn emit_chat_tool_record(app: &AppHandle, run_id: &str, record: &Tool
     crate::chat::protocol::emit_run_event(
         app,
         run_id,
-        crate::chat::protocol::ChatRunEvent::ToolUpdated {
-            tool: crate::chat::protocol::ChatToolPayload::from_record(
-                record,
-                truncate_chars(&record.arguments, 800),
-            ),
-        },
+        crate::chat::agent_presentation::project_tool_event(record),
     );
 }
 
@@ -798,28 +889,10 @@ pub(crate) fn emit_chat_stream_delta(
     reasoning_delta: Option<&str>,
     segment: Option<&ChatMessageSegment>,
 ) {
-    let segment = segment.map(crate::chat::protocol::ChatSegmentPayload::from);
-    let (emit_reasoning, emit_text) =
-        stream_delta_event_kinds(delta, reasoning_delta, segment.is_some());
-    if emit_reasoning {
-        crate::chat::protocol::emit_run_event(
-            app,
-            run_id,
-            crate::chat::protocol::ChatRunEvent::ReasoningDelta {
-                delta: reasoning_delta.unwrap_or_default().to_string(),
-                segment: segment.clone(),
-            },
-        );
-    }
-    if emit_text {
-        crate::chat::protocol::emit_run_event(
-            app,
-            run_id,
-            crate::chat::protocol::ChatRunEvent::TextDelta {
-                delta: delta.to_string(),
-                segment,
-            },
-        );
+    for event in
+        crate::chat::agent_presentation::project_stream_delta(delta, reasoning_delta, segment)
+    {
+        crate::chat::protocol::emit_run_event(app, run_id, event);
     }
 }
 

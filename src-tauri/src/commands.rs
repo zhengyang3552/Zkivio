@@ -219,16 +219,23 @@ async fn apply_settings(
     if preserve_oauth {
         crate::mcp::manager::preserve_live_oauth(&mut sanitized, &previous_settings);
     }
+    crate::external_agents::provider_profile::retry_profile_recovery()?;
+    let profile_agents =
+        crate::external_agents::provider_profile::changed_agents(&previous_settings, &sanitized);
+    let profile_keys = crate::external_agents::provider_profile::settings_resource_keys(
+        &previous_settings,
+        &sanitized,
+    );
+    let profile_lease = state
+        .external_live_sessions()
+        .prepare_settings_change(&profile_agents, profile_keys)
+        .await?;
     if should_apply_launch_at_startup(
         Some(previous_settings.launch_at_startup),
         sanitized.launch_at_startup,
     ) {
         apply_launch_at_startup(app, sanitized.launch_at_startup)?;
     }
-    state
-        .sub_agents
-        .set_concurrency(sanitized.chat_tools.sub_agent_concurrency);
-
     if crate::shortcuts::hotkey_bindings_changed(&previous_settings, &sanitized) {
         if let Err(err) = register_hotkeys_for_settings(app, &sanitized) {
             // 热键被系统/其他应用占用不该阻断保存——能注册的已注册,失败的作为警告推给前端,
@@ -257,7 +264,13 @@ async fn apply_settings(
         }
     }
 
-    let committed = match commit_settings(app, state, snapshot.version, sanitized) {
+    let commit = || commit_settings(app, state, snapshot.version, sanitized);
+    let result = match profile_lease.as_ref() {
+        Some(lease) => crate::external_agents::session::live::MAINTENANCE_OWNER
+            .sync_scope(lease.clone(), commit),
+        None => commit(),
+    };
+    let committed = match result {
         Ok(committed) => committed,
         Err(err) => {
             eprintln!("Failed to save settings: {err}");
@@ -287,6 +300,8 @@ async fn apply_settings(
             return Err(err);
         }
     };
+
+    drop(profile_lease);
 
     state
         .provider_runtime()
@@ -392,7 +407,7 @@ fn redact_shared_backup(value: &mut serde_json::Value) {
     }
 }
 
-/// 导出全部设置（含供应商/模型配置与 API Key）到指定路径的 JSON 备份文件。
+/// 普通备份直接打包配置文件；分享导出保留脱敏 JSON 格式。
 #[tauri::command]
 pub(crate) fn export_settings(
     app: AppHandle,
@@ -400,25 +415,21 @@ pub(crate) fn export_settings(
     path: String,
     share: Option<bool>,
 ) -> Result<(), String> {
-    let settings = sanitize_settings(state.settings_read().clone());
     let root = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    if !share.unwrap_or(false) {
+        return crate::backup::export_configuration(&root, std::path::Path::new(&path));
+    }
+    let settings = sanitize_settings(state.settings_read().clone());
     let sets = crate::chat::storage::set_backup::export_catalog_in(&root)?;
-    let oauth = if share.unwrap_or(false) {
-        serde_json::json!({})
-    } else {
-        crate::provider_oauth::export_credentials(&settings)?
-    };
     let mut backup = serde_json::json!({
         "app": "kivio",
         "type": "settings-backup",
         "version": SETTINGS_BACKUP_VERSION,
         "settings": serde_json::to_value(&settings).map_err(|e| e.to_string())?,
         "sets": sets,
-        "providerOAuth": oauth,
+        "providerOAuth": {},
     });
-    if share.unwrap_or(false) {
-        redact_shared_backup(&mut backup);
-    }
+    redact_shared_backup(&mut backup);
     let json = serde_json::to_string_pretty(&backup).map_err(|e| e.to_string())?;
     crate::chat::storage::atomic_write(std::path::Path::new(&path), &json, "backup")?;
     Ok(())
@@ -433,9 +444,7 @@ pub(crate) async fn import_settings(
     expected_version: SettingsVersion,
     trusted: Option<bool>,
 ) -> Result<SettingsSnapshot, SettingsError> {
-    let raw = std::fs::read_to_string(&path).map_err(|e| format!("读取失败: {e}"))?;
-    let value: serde_json::Value =
-        serde_json::from_str(&raw).map_err(|_| "文件不是有效的 JSON".to_string())?;
+    let value = crate::backup::read_configuration(std::path::Path::new(&path))?;
     if value.get("type").and_then(|v| v.as_str()) != Some("settings-backup") {
         return Err("这不是 Kivio 设置备份文件".into());
     }
@@ -552,7 +561,7 @@ pub(crate) async fn translate_text(
         &settings.translator_model,
         prompt,
         retry_attempts,
-        false,
+        crate::api::ThinkingChoice::OFF,
         "translator",
         "translate_text",
     )

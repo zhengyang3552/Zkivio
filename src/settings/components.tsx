@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
+import { forwardRef, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { createPortal } from 'react-dom'
-import { Check, ChevronDown, ExternalLink, X } from 'lucide-react'
+import { Check, ChevronDown, ExternalLink, Search, X } from 'lucide-react'
 import { formatHotkey, getPlatform, type SelectOption } from './utils'
 import { Button, IconButton } from '../components/Button'
 import { copyToClipboard, readClipboardText } from '../utils/clipboard'
@@ -9,6 +9,8 @@ import { TextEditContextMenu } from './TextEditContextMenu'
 const MENU_GAP = 6
 const MENU_MARGIN = 8
 const MENU_MAX_HEIGHT = 260
+/** 退场动画（--kv-dur-fast）播完再卸载；animationend 未触发时的兜底。 */
+const MENU_EXIT_MS = 200
 
 function useSelectMenuRect(
   open: boolean,
@@ -81,6 +83,8 @@ function useSelectMenuOpen(
   triggerRef: RefObject<HTMLElement | null>,
   menuRef: RefObject<HTMLElement | null>,
   updateMenuRect: () => void,
+  /** Esc 关闭后还焦点的元素；锚点本身不可聚焦（SuggestInput 的整行）时单独指定。 */
+  returnFocusRef: RefObject<HTMLElement | null> = triggerRef,
 ) {
   useEffect(() => {
     if (!open) return
@@ -93,7 +97,7 @@ function useSelectMenuOpen(
       if (event.key === 'Escape') {
         event.preventDefault()
         setOpen(false)
-        triggerRef.current?.focus()
+        returnFocusRef.current?.focus()
       }
     }
     const handleLayoutChange = () => updateMenuRect()
@@ -108,7 +112,7 @@ function useSelectMenuOpen(
       window.removeEventListener('resize', handleLayoutChange)
       window.removeEventListener('scroll', handleLayoutChange, true)
     }
-  }, [open, setOpen, triggerRef, menuRef, updateMenuRect])
+  }, [open, setOpen, triggerRef, menuRef, updateMenuRect, returnFocusRef])
 }
 
 /** 与 Select 同款的选项菜单（portal）。 */
@@ -120,6 +124,7 @@ function SelectMenuPortal({
   options,
   value,
   onPick,
+  onClose,
   compact = false,
 }: {
   open: boolean
@@ -129,8 +134,20 @@ function SelectMenuPortal({
   options: SelectOption[]
   value: string
   onPick: (value: string) => void
+  /** Tab 离开菜单时关闭并把焦点还给触发器。 */
+  onClose: () => void
   compact?: boolean
 }) {
+  // 关闭后保留一个退场动画的挂载期；退场中的菜单不可交互、不进无障碍树。
+  const [mounted, setMounted] = useState(open)
+  if (open && !mounted) setMounted(true)
+  const closing = !open && mounted
+  useEffect(() => {
+    if (!closing) return
+    const timer = window.setTimeout(() => setMounted(false), MENU_EXIT_MS)
+    return () => window.clearTimeout(timer)
+  }, [closing])
+
   useLayoutEffect(() => {
     if (!open) return
     const menu = menuRef.current
@@ -140,13 +157,63 @@ function SelectMenuPortal({
     }
   }, [open, value, menuRect.maxHeight, menuRef])
 
-  if (!open) return null
+  // 打开即把焦点放到当前项（没有则第一项），方向键可以直接移动，与原生下拉一致。
+  useLayoutEffect(() => {
+    if (!open) return
+    const menu = menuRef.current
+    const target = menu?.querySelector<HTMLElement>('[aria-selected="true"]') ?? menu?.querySelector<HTMLElement>('[role="option"]')
+    target?.focus({ preventScroll: true })
+  }, [open, menuRef])
+
+  const handleMenuKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === 'Tab') {
+      event.preventDefault()
+      onClose()
+      return
+    }
+    const items = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('[role="option"]'))
+    if (items.length === 0) return
+    const current = items.indexOf(document.activeElement as HTMLElement)
+    let next = -1
+    if (event.key === 'ArrowDown') next = Math.min(current + 1, items.length - 1)
+    else if (event.key === 'ArrowUp') next = Math.max(current - 1, 0)
+    else if (event.key === 'Home') next = 0
+    else if (event.key === 'End') next = items.length - 1
+    else if (event.key.length === 1 && event.key !== ' ' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      // 首字母跳转：从当前项之后循环查找。
+      const needle = event.key.toLowerCase()
+      for (let step = 1; step <= items.length; step++) {
+        const index = (Math.max(current, 0) + step) % items.length
+        if (items[index].textContent?.trim().toLowerCase().startsWith(needle)) { next = index; break }
+      }
+      if (next < 0) return
+    } else return
+    event.preventDefault()
+    items[next].focus({ preventScroll: true })
+    items[next].scrollIntoView?.({ block: 'nearest' })
+  }
+
+  if (!open && !mounted) return null
+  const flipUp = menuRect.bottom !== undefined
   return createPortal(
     <div
       ref={menuRef as React.RefObject<HTMLDivElement>}
       role="listbox"
-      className={`kv-select-menu ${compact ? 'sm' : ''} fixed z-[1000] overflow-y-auto custom-scrollbar`}
-      style={{ left: menuRect.left, top: menuRect.top, bottom: menuRect.bottom, width: menuRect.width, maxHeight: menuRect.maxHeight }}
+      aria-hidden={closing || undefined}
+      className={`kv-select-menu ${compact ? 'sm' : ''} ${closing ? 'chat-motion-popover-out pointer-events-none' : 'chat-motion-popover'} fixed z-[1000] overflow-y-auto custom-scrollbar`}
+      style={{
+        left: menuRect.left,
+        top: menuRect.top,
+        bottom: menuRect.bottom,
+        width: menuRect.width,
+        maxHeight: menuRect.maxHeight,
+        ['--chat-popover-origin' as string]: flipUp ? 'bottom center' : 'top center',
+        ['--chat-popover-start-y' as string]: flipUp ? '3px' : '-3px',
+      }}
+      onAnimationEnd={(event) => {
+        if (closing && event.target === event.currentTarget) setMounted(false)
+      }}
+      onKeyDown={closing ? undefined : handleMenuKeyDown}
       data-tauri-drag-region="false"
     >
       {options.map(opt => {
@@ -157,6 +224,7 @@ function SelectMenuPortal({
             type="button"
             role="option"
             aria-selected={active}
+            tabIndex={-1}
             onClick={() => onPick(opt.value)}
             title={opt.title || opt.label}
             className={`kv-select-option ${active ? 'is-active' : ''}`}
@@ -216,7 +284,7 @@ export function Select({ value, onChange, options, className = '', disabled: dis
     },
     onKeyDown: (event: React.KeyboardEvent<HTMLButtonElement>) => {
       if (event.currentTarget.matches(':disabled')) return
-      if (event.key === 'ArrowDown' || event.key === 'Enter' || event.key === ' ') {
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === 'Enter' || event.key === ' ') {
         event.preventDefault()
         setOpen(true)
       }
@@ -243,15 +311,11 @@ export function Select({ value, onChange, options, className = '', disabled: dis
         <button
           {...triggerProps}
           type="button"
-          className="kv-select kv-select-button relative h-[30px] w-full min-w-0 max-w-none text-left disabled:cursor-not-allowed disabled:opacity-50"
+          className="kv-select kv-select-button relative text-left"
           aria-label={ariaLabel}
         >
           <span className="block truncate">{displayLabel}</span>
-          <ChevronDown
-            size={14}
-            strokeWidth={2.25}
-            className={`absolute right-2.5 top-1/2 -translate-y-1/2 text-neutral-400 dark:text-neutral-500 transition-transform ${open ? 'rotate-180' : ''}`}
-          />
+          <ChevronDown size={14} strokeWidth={2.25} className="kv-select-chevron" aria-hidden="true" />
         </button>
       )}
 
@@ -266,6 +330,10 @@ export function Select({ value, onChange, options, className = '', disabled: dis
         onPick={(next) => {
           if (triggerRef.current?.matches(':disabled')) return
           onChange(next)
+          setOpen(false)
+          triggerRef.current?.focus()
+        }}
+        onClose={() => {
           setOpen(false)
           triggerRef.current?.focus()
         }}
@@ -304,7 +372,7 @@ export function SuggestInput({
   const canSuggest = options.length > 0 && !disabled
   // 菜单宽度对齐整行（输入框 + 箭头），锚在 root 上
   const { menuRect, updateMenuRect } = useSelectMenuRect(open, value, options.length, rootRef)
-  useSelectMenuOpen(open, setOpen, rootRef, menuRef, updateMenuRect)
+  useSelectMenuOpen(open, setOpen, rootRef, menuRef, updateMenuRect, triggerRef)
 
   return (
     <div ref={rootRef} className={`kv-suggest-input ${className}`.trim()}>
@@ -349,6 +417,10 @@ export function SuggestInput({
           setOpen(false)
           triggerRef.current?.focus()
         }}
+        onClose={() => {
+          setOpen(false)
+          triggerRef.current?.focus()
+        }}
       />
     </div>
   )
@@ -357,7 +429,7 @@ export function SuggestInput({
 /**
  * 文本输入 — 默认 sans，需要等宽时调用方自行加 font-mono
  */
-export function Input({ value, onChange, type = 'text', placeholder = '', className = '', mono = false, ...props }: {
+export const Input = forwardRef<HTMLInputElement, {
   value: string
   onChange: (v: string) => void
   type?: string
@@ -365,17 +437,109 @@ export function Input({ value, onChange, type = 'text', placeholder = '', classN
   className?: string
   /** 启用 font-mono（仅 baseUrl/apiKey/model 名等代码型字段使用） */
   mono?: boolean
-} & Omit<React.InputHTMLAttributes<HTMLInputElement>, 'value' | 'onChange'>) {
+} & Omit<React.InputHTMLAttributes<HTMLInputElement>, 'value' | 'onChange'>>(function Input(
+  { value, onChange, type = 'text', placeholder = '', className = '', mono = false, ...props },
+  ref,
+) {
   return (
     <input
+      ref={ref}
       type={type}
       value={value}
       onChange={(e) => onChange(e.target.value)}
       placeholder={placeholder}
-      className={`kv-input w-full ${mono ? 'mono' : ''} ${className}`}
+      className={`kv-input ${mono ? 'mono' : ''} ${className}`}
       data-tauri-drag-region="false"
       {...props}
     />
+  )
+})
+
+/**
+ * 搜索框：左侧放大镜，有内容时右侧出现清除按钮；边框、聚焦与禁用表现沿用 Input。
+ * 列表过滤、目录搜索统一用它，页面不再各自摆放图标和内边距。
+ */
+export const SearchInput = forwardRef<HTMLInputElement, {
+  value: string
+  onChange: (v: string) => void
+  /** 清除按钮的可访问名称与提示。 */
+  clearLabel: string
+  className?: string
+} & Omit<React.InputHTMLAttributes<HTMLInputElement>, 'value' | 'onChange' | 'className'>>(function SearchInput(
+  { value, onChange, clearLabel, className = '', type = 'text', disabled, ...props },
+  ref,
+) {
+  const inputRef = useRef<HTMLInputElement | null>(null)
+  return (
+    <div className={`kv-search ${className}`.trim()}>
+      <Search className="kv-search-icon" aria-hidden="true" />
+      <input
+        ref={(node) => {
+          inputRef.current = node
+          if (typeof ref === 'function') ref(node)
+          else if (ref) ref.current = node
+        }}
+        type={type}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        disabled={disabled}
+        spellCheck={false}
+        className="kv-input"
+        data-tauri-drag-region="false"
+        {...props}
+      />
+      {value && !disabled && (
+        <button
+          type="button"
+          className="kv-search-clear"
+          aria-label={clearLabel}
+          title={clearLabel}
+          onClick={() => {
+            onChange('')
+            inputRef.current?.focus()
+          }}
+          data-tauri-drag-region="false"
+        >
+          <X strokeWidth={2.25} aria-hidden="true" />
+        </button>
+      )}
+    </div>
+  )
+})
+
+/**
+ * 复选框：多选列表、批量选择与「同时执行某项」这类附加选项使用；即时生效的开关用 Toggle。
+ * 方框直接绘制在原生 input 上（kv-checkbox），跟随主题强调色；行内已有 label 的列表可直接给 input 加该类。
+ */
+export function Checkbox({ checked, onChange, disabled, indeterminate = false, children, className = '', ariaLabel, title }: {
+  checked: boolean
+  onChange: (v: boolean, event: React.ChangeEvent<HTMLInputElement>) => void
+  disabled?: boolean
+  /** 部分选中（全选框）；点击后由调用方决定下一状态。 */
+  indeterminate?: boolean
+  /** 标签文字；省略时须提供 ariaLabel。 */
+  children?: ReactNode
+  className?: string
+  ariaLabel?: string
+  title?: string
+}) {
+  const inputRef = useRef<HTMLInputElement | null>(null)
+  useEffect(() => {
+    if (inputRef.current) inputRef.current.indeterminate = indeterminate
+  }, [indeterminate])
+  return (
+    <label className={`kv-check ${className}`.trim()} title={title} data-tauri-drag-region="false">
+      <input
+        ref={inputRef}
+        type="checkbox"
+        className="kv-checkbox"
+        checked={checked}
+        onChange={(e) => onChange(e.target.checked, e)}
+        disabled={disabled}
+        aria-label={ariaLabel}
+      />
+      {children != null && children !== false && <span className="min-w-0">{children}</span>}
+    </label>
   )
 }
 
@@ -460,7 +624,7 @@ export function TextArea({
         onChange={(e) => onChange(e.target.value)}
         placeholder={placeholder}
         rows={rows}
-        className={`kv-textarea custom-scrollbar w-full ${variant === 'plain' ? 'plain' : ''} ${mono ? 'mono' : ''} ${className}`}
+        className={`kv-textarea custom-scrollbar ${variant === 'plain' ? 'plain' : ''} ${mono ? 'mono' : ''} ${className}`}
         style={{ ...props.style, ...(maxRows === undefined ? {} : { resize: 'none' }) }}
         data-tauri-drag-region="false"
         onContextMenu={(event) => {
@@ -577,15 +741,29 @@ export function FieldBlock({
   )
 }
 
-export function SettingsGroup({ title, children, className = '' }: {
+/**
+ * 设置分组：标题、说明、右侧操作在卡片外，卡片里只放设置行。
+ * 所有设置页都用这一种分组，不在页面里另写标题或卡片。
+ */
+export function SettingsGroup({ title, description, actions, children, className = '' }: {
   title?: ReactNode
+  description?: ReactNode
+  actions?: ReactNode
   children: ReactNode
   className?: string
 }) {
   return (
     <section className={`kv-group ${className}`}>
-      {title && <div className="kv-group-title">{title}</div>}
-      {children}
+      {(title || description || actions) && (
+        <header className="kv-group-head">
+          <div className="kv-group-head-text">
+            {title && <div className="kv-group-title">{title}</div>}
+            {description && <p className="kv-group-desc">{description}</p>}
+          </div>
+          {actions && <div className="kv-group-actions">{actions}</div>}
+        </header>
+      )}
+      <div className="kv-group-body">{children}</div>
     </section>
   )
 }
@@ -605,7 +783,7 @@ export function SliderField({ label, value, min, max, step = 1, onChange, hint, 
     <div className="kv-row-stack">
       <div className="flex items-center justify-between gap-3">
         <span className="kv-row-label">{label}</span>
-        <span className="rounded-md border border-zinc-200 bg-neutral-50 px-2 py-0.5 font-mono text-xs text-zinc-700">
+        <span className="kv-tag tabular-nums">
           {value}{suffix}
         </span>
       </div>
@@ -619,7 +797,7 @@ export function SliderField({ label, value, min, max, step = 1, onChange, hint, 
         className="mt-2 w-full"
         style={{ accentColor: 'var(--accent)' }}
       />
-      <div className="flex justify-between text-[11px] text-zinc-400">
+      <div className="flex justify-between text-[11px] text-[var(--text-faint)]">
         <span>{min}</span>
         <span>{max}</span>
       </div>
@@ -657,7 +835,7 @@ export function PermissionItem({
         </span>
         <div className="min-w-0">
           <p className="kv-row-label">{label}</p>
-          <p className={`text-[11px] mt-0.5 ${granted ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}`}>
+          <p className={`text-[11px] mt-0.5 ${granted ? 'text-success' : 'text-warning'}`}>
             {granted ? grantedText : missingText}
           </p>
         </div>
@@ -764,17 +942,16 @@ export function HotkeyInput({
             </button>
           )}
         </div>
-        <button
-          type="button"
+        <Button
           onClick={onToggleRecording}
-          className={`kv-btn ${recording ? 'accent' : ''}`}
+          className={recording ? 'accent' : ''}
           data-tauri-drag-region="false"
         >
           {recording ? recordingLabel : recordLabel}
-        </button>
+        </Button>
       </div>
       {error && (
-        <p className="text-[11px] text-red-500 dark:text-red-400 leading-snug">{error}</p>
+        <p className="text-[11px] text-danger leading-snug">{error}</p>
       )}
     </div>
   )

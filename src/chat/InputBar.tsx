@@ -1,22 +1,10 @@
+import { FolderIcon as Folder } from '../components/FileIcon'
 import { ErrorNotice } from '../components/AppNotice'
 import { cloneElement, isValidElement, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { open } from '@tauri-apps/plugin-dialog'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import {
-  ArrowUp,
-  Check,
-  ChevronDown,
-  Folder,
-  FolderPlus,
-  Layers,
-  Plus,
-  Search,
-  Square,
-  TextQuote,
-  WandSparkles,
-  X,
-} from 'lucide-react'
+import { ArrowUp, Check, ChevronDown, FolderPlus, Layers, Plus, Search, Square, TextQuote, WandSparkles, X } from 'lucide-react'
 import { ChatAttachments } from './ChatAttachments'
 import { PastedTextEditorModal } from './PastedTextEditorModal'
 import { ComposerAddMenu } from './ComposerAddMenu'
@@ -25,15 +13,12 @@ import { SourcesButton } from './SourcesButton'
 import { onComposerInsert, onComposerTextInsert } from './composerInsert'
 import { beginComposerAttachmentOperation, beginComposerDraftOperation, invalidateComposerAttachmentPath, draftKey, getComposerDraft, registerComposerDraftScope, setComposerDraft, subscribeComposerDraft, updateComposerDraft } from './composerDraft'
 import { ComposerEditor, type ComposerEditorHandle } from './ComposerEditor'
-import { SlashCommandIcon } from './SlashCommandIcon'
 import { canOptimizeComposerText } from './promptOptimize'
 import { AssistantPicker } from './AssistantPicker'
 import { MultiModelSelector } from './MultiModelSelector'
-import { GitStatusPill } from './dock/GitStatusPill'
-import { GitDiffChip } from './dock/GitDiffChip'
 import { AgentTodoIndicator } from './AgentTodoIndicator'
 import { Button, IconButton } from '../components/Button'
-import { useT, type I18n, type Lang } from '../components/i18n'
+import { useT, type I18n } from '../components/i18n'
 import { api, type ChatToolDefinition, type ChatMcpServer } from '../api/tauri'
 import { chatApi } from './api'
 import type { AdditionalDirectory, AgentPlanMode, AgentPlanState, AgentTodoState, ChatAssistant, ChatProject, ChatSet, ModelRef, PendingAttachment, WebSearchMode } from './types'
@@ -152,9 +137,7 @@ function nextBlankProjectName(projects: ChatProject[], t: I18n): string {
 type SlashCommandId =
   | 'help'
   | 'goal'
-  | 'act'
   | 'plan'
-  | 'orchestrate'
   | 'new'
   | 'reload'
   | 'compact'
@@ -190,31 +173,13 @@ const LOCAL_SLASH_COMMANDS: LocalSlashCommand[] = [
     keywords: ['goal', 'objective', '目标', '持续执行'],
   },
   {
-    id: 'act',
-    slash: '/act',
-    title: '/act',
-    description: 'Back to act mode',
-    category: 'Local',
-    kind: 'action',
-    keywords: ['act', 'mode', '普通', '模式', '切换'],
-  },
-  {
     id: 'plan',
     slash: '/plan',
     title: '/plan',
-    description: 'Enter plan mode',
+    description: 'Toggle planning: investigate and write a plan document before executing',
     category: 'Local',
     kind: 'action',
-    keywords: ['plan', 'act', 'mode', '计划', '模式', '切换'],
-  },
-  {
-    id: 'orchestrate',
-    slash: '/orchestrate',
-    title: '/orchestrate',
-    description: 'Enter orchestrate mode (lead parallel collaboration)',
-    category: 'Local',
-    kind: 'action',
-    keywords: ['orchestrate', 'agent', 'subagent', 'fanout', 'mode', '编排', 'subagents', '子代理', '模式', '切换'],
+    keywords: ['plan', '计划', '规划', '方案'],
   },
   {
     id: 'new',
@@ -342,6 +307,7 @@ export interface InputBarProps {
    */
   onSendWhileRunning?: (content: string, attachments: PendingAttachment[]) => void
   onCancel?: () => void
+  onStopBackgroundWait?: () => void
   cancelVisible?: boolean
   cancelling?: boolean
   onOpenSettings?: () => void
@@ -357,7 +323,6 @@ export interface InputBarProps {
   agentPlanState?: AgentPlanState | null
   agentTodoState?: AgentTodoState | null
   goalSlot?: ReactNode
-  subAgentSlot?: ReactNode
   onAgentPlanModeChange?: (mode: AgentPlanMode) => void | Promise<void>
   enabledSkills?: SlashSkill[]
   onOpenSkillSettings?: () => void
@@ -382,7 +347,7 @@ export interface InputBarProps {
   appearance?: 'default' | 'embedded'
   /** 外部 CLI 模式：斜杠命令直通 Agent，不展示 Kivio 弹层 */
   usesExternalRuntime?: boolean
-  /** Kivio Chat：不提供 /plan /orchestrate / 技能斜杠（那些是 Agent 能力） */
+  /** Kivio Chat：不提供 /plan / 技能斜杠（那些是 Agent 能力） */
   usesChatRuntime?: boolean
   externalAgentName?: string | null
   conversationId?: string | null
@@ -424,11 +389,6 @@ export interface InputBarProps {
   /** 已有对话内容后锁定（dsh 只允许空白 agent 换 preset）。 */
   presetLocked?: boolean
   presetLockedReason?: string
-  /** Git 状态胶囊：Dock 解析出的工作目录；空则不渲染 */
-  gitWorkdir?: string | null
-  gitLang?: Lang
-  /** 胶囊卡片里「在 Git 面板中打开」：打开 Dock 并切到 Git 页 */
-  onOpenGitPanel?: () => void
   /** 常驻费用、缓存及 token 用量，位于底栏模式按钮左侧。 */
   usageSlot?: ReactNode
 }
@@ -438,6 +398,7 @@ export const InputBar = memo(function InputBar({
   disabled,
   onSendWhileRunning,
   onCancel,
+  onStopBackgroundWait,
   cancelVisible,
   cancelling,
   onOpenSettings,
@@ -453,7 +414,6 @@ export const InputBar = memo(function InputBar({
   agentPlanState = null,
   agentTodoState = null,
   goalSlot,
-  subAgentSlot,
   onAgentPlanModeChange,
   enabledSkills = [],
   onOpenSkillSettings,
@@ -498,9 +458,6 @@ export const InputBar = memo(function InputBar({
   onPresetChange,
   presetLocked = false,
   presetLockedReason,
-  gitWorkdir = null,
-  gitLang,
-  onOpenGitPanel,
   usageSlot,
 }: InputBarProps) {
   const t = useT()
@@ -624,7 +581,6 @@ export const InputBar = memo(function InputBar({
   }, [optimizeMotion])
   const agentPlanMode = agentPlanState?.mode ?? 'act'
   const agentPlanActive = agentPlanMode === 'plan'
-  const agentOrchestrateActive = agentPlanMode === 'orchestrate'
   const projectEntryEnabled = Boolean(showProjectEntry && onSelectProject)
   // 项目按钮的显示态：优先导航选中的项目；否则回退到当前会话自身的项目（有名才算），
   // 这样从「最近」打开一条属于项目的对话时，按钮仍能显示该项目。
@@ -637,12 +593,8 @@ export const InputBar = memo(function InputBar({
   const showAssistantEntry = Boolean(onOpenAssistantCenter)
   const modeEntryEnabled = Boolean(onModeChange) && modeOptions.length > 0
   const presetEntryEnabled = Boolean(onPresetChange) && presetOptions.length > 0
-  // 状态条展示当前项目或集及其 Git 状态。
-  const gitStatusEnabled = Boolean(effectiveProject && gitWorkdir && gitLang && onOpenGitPanel)
   const todoBarVisible = (agentTodoState?.items?.length ?? 0) > 0
-  const statusBarVisible = Boolean(
-    (projectEntryEnabled && effectiveProject) || effectiveSet,
-  )
+  const statusBarVisible = Boolean(effectiveSet)
   const activePresetOption = presetOptions.find((option) => option.value === presetValue) ?? presetOptions[0]
   const activePresetPillClass = MODE_PILL_CLASS[activePresetOption?.tone ?? 'neutral']
 
@@ -843,7 +795,7 @@ export const InputBar = memo(function InputBar({
         return [...buildSlashCommands(reload, []), ...externalCliSlashCommands]
       }
       const local = usesChatRuntime
-        ? LOCAL_SLASH_COMMANDS.filter((command) => command.id !== 'act' && command.id !== 'plan' && command.id !== 'orchestrate')
+        ? LOCAL_SLASH_COMMANDS.filter((command) => command.id !== 'plan')
         : LOCAL_SLASH_COMMANDS
       return buildSlashCommands(local.map(command => command.id === 'reload'
         ? { ...command, description: t.chatSkillReloadDescription } : command), usesChatRuntime ? [] : enabledSkills)
@@ -1082,14 +1034,9 @@ export const InputBar = memo(function InputBar({
         editorRef.current?.replaceText(start, start, '/')
         syncSlashToken(editorRef.current?.value ?? '/', start + 1)
         return
-      case 'act':
-        await pickMode('act')
-        return
       case 'plan':
-        await setAgentPlanMode('plan')
-        return
-      case 'orchestrate':
-        await setAgentPlanMode('orchestrate')
+        await setAgentPlanMode(agentPlanActive ? 'act' : 'plan')
+        setCommandStatus(agentPlanActive ? t.chatPlanOff : t.chatPlanOn)
         return
       case 'new':
         setInput('')
@@ -1390,11 +1337,25 @@ export const InputBar = memo(function InputBar({
       }
     }
 
+    // 输入栏的弹层开着时，Esc 只关弹层，不继续落到下面的「停止生成」。
+    if (e.key === 'Escape' && (toolPanelOpen || projectMenuOpen || presetMenuOpen)) {
+      e.preventDefault()
+      setToolPanelOpen(false)
+      closeProjectMenu()
+      closePresetMenu()
+      return
+    }
+
     // 生成中按 Esc = 点停止。只绑在输入框上（发完焦点就在这），
     // 不接全局监听——图片查看器/右键菜单/侧边栏那一堆 Esc 关闭会跟着一块触发。
     if (e.key === 'Escape' && onCancel && cancelVisible && !cancelling) {
       e.preventDefault()
       onCancel()
+      return
+    }
+    if (e.key === 'Escape' && onStopBackgroundWait && !e.repeat) {
+      e.preventDefault()
+      onStopBackgroundWait()
       return
     }
 
@@ -1663,6 +1624,8 @@ export const InputBar = memo(function InputBar({
 
   usePopoverMenu(toolPanelOpen, () => setToolPanelOpen(false), toolPanelRef)
   usePopoverMenu(projectMenuOpen, closeProjectMenu, projectMenuRef)
+  // 预设菜单由编辑器持有焦点时打开（按钮不抢焦点），只接 Esc 关闭，不把焦点移进菜单。
+  usePopoverMenu(presetMenuOpen, closePresetMenu)
 
   useEffect(() => {
     if (!slashPanelOpen) return
@@ -1801,7 +1764,7 @@ export const InputBar = memo(function InputBar({
   // 项目菜单内容：贴按钮紧凑宽度，状态条 / 工具栏入口共用同一 body。
   const projectMenuBody = (
     <>
-      <div className="flex h-7 items-center gap-1.5 rounded-md px-2 text-neutral-500 dark:text-neutral-400">
+      <div className="flex h-7 items-center gap-1.5 rounded-md px-2 text-neutral-500">
         <Search size={14} strokeWidth={1.8} className="shrink-0" />
         <input
           value={projectSearchQuery}
@@ -1817,7 +1780,7 @@ export const InputBar = memo(function InputBar({
             {t.chatLoadingProjects}
           </div>
         ) : projectOptionsError ? (
-          <div className="px-2 py-2 text-[12px] text-red-500 dark:text-red-400">
+          <div className="px-2 py-2 text-[12px] text-danger">
             {projectOptionsError}
           </div>
         ) : visibleProjectOptions.length > 0 ? (
@@ -1836,7 +1799,7 @@ export const InputBar = memo(function InputBar({
                       : 'text-neutral-800 hover:bg-neutral-100'
                   }`}
                 >
-                  <Folder size={14} strokeWidth={1.75} className="shrink-0 text-neutral-500 dark:text-neutral-400" />
+                  <Folder size={14} className="shrink-0 text-neutral-500" />
                   <span className="min-w-0 flex-1">
                     <span className="block truncate text-[12px] font-semibold">{project.name}</span>
                     {pathLabel && (
@@ -1862,9 +1825,9 @@ export const InputBar = memo(function InputBar({
           <button
             type="button"
             onClick={() => void selectProject(null)}
-            className="flex h-7 w-full items-center gap-1.5 rounded-md px-2 text-left text-[12px] font-semibold text-neutral-500 transition-colors hover:bg-neutral-100 hover:text-neutral-800 dark:text-neutral-400"
+            className="flex h-7 w-full items-center gap-1.5 rounded-md px-2 text-left text-[12px] font-semibold text-neutral-500 transition-colors hover:bg-neutral-100 hover:text-neutral-800"
           >
-            <Folder size={14} strokeWidth={1.75} className="shrink-0" />
+            <Folder size={14} className="shrink-0" />
             <span className="min-w-0 flex-1 truncate">{t.chatLeaveProject}</span>
           </button>
         )}
@@ -1885,7 +1848,7 @@ export const InputBar = memo(function InputBar({
           disabled={projectCreating}
           className="flex h-7 w-full items-center gap-1.5 rounded-md px-2 text-left text-[12px] font-semibold text-neutral-800 transition-colors hover:bg-neutral-100 disabled:cursor-default disabled:opacity-50"
         >
-          <Folder size={14} strokeWidth={1.75} className="shrink-0 text-neutral-600" />
+          <Folder size={14} className="shrink-0 text-neutral-600" />
           <span className="min-w-0 flex-1 truncate">{t.chatUseExistingFolder}</span>
         </button>
       </div>
@@ -1921,7 +1884,7 @@ export const InputBar = memo(function InputBar({
                   )}
                 </div>
                 <div className="text-[11px] leading-4 text-neutral-600">
-                  <span className="text-neutral-500 dark:text-neutral-400">
+                  <span className="text-neutral-500">
                     {t.chatSkillsEnabledCount.replace('{n}', String(enabledSkills.length))}
                   </span>
                   {enabledSkills.length > 0 && (
@@ -1935,7 +1898,7 @@ export const InputBar = memo(function InputBar({
                 </div>
 
                 {showMcpSection && mcpStatusLine && (
-                  <div className="border-t border-neutral-200/80 pt-1.5 text-[11px] text-neutral-500 dark:text-neutral-400">
+                  <div className="border-t border-neutral-200/80 pt-1.5 text-[11px] text-neutral-500">
                     {mcpStatusLine}
                   </div>
                 )}
@@ -1961,7 +1924,7 @@ export const InputBar = memo(function InputBar({
             data-chat-slash-panel="true"
             data-tauri-drag-region="false"
           >
-            <div className="chat-popover-scroll max-h-[min(184px,34vh)] overflow-y-auto">
+            <div role="listbox" className="chat-popover-scroll max-h-[min(184px,34vh)] overflow-y-auto">
               {filteredSlashCommands.length > 0 ? (
                 filteredSlashCommands.map((command, index) => {
                   const selected = index === slashSelectedIndex
@@ -1969,6 +1932,7 @@ export const InputBar = memo(function InputBar({
                     <button
                       key={command.id}
                       type="button"
+                      role="option"
                       aria-selected={selected}
                       onMouseEnter={() => setSlashSelectedIndex(index)}
                       onMouseDown={(event) => event.preventDefault()}
@@ -1979,19 +1943,14 @@ export const InputBar = memo(function InputBar({
                           : 'text-neutral-700 hover:bg-neutral-50'
                       }`}
                     >
-                      <SlashCommandIcon
-                        command={command}
-                        size={13}
-                        className="shrink-0 text-neutral-600"
-                      />
-                      <span className="min-w-0 flex-1 truncate text-[12px] leading-none">
-                        <span className="font-semibold">{command.title}</span>
+                      <span className="min-w-0 flex-1 truncate text-[12px] leading-[18px]">
+                        <span className="font-medium">{command.slash}</span>
                         {command.argumentHint && (
                           <span className="ml-1 text-[11px] font-normal text-neutral-400 dark:text-neutral-500">
                             {command.argumentHint}
                           </span>
                         )}
-                        <span className="ml-1.5 text-[11px] font-medium text-neutral-400 dark:text-neutral-500">
+                        <span className="ml-1.5 text-[11px] font-normal text-neutral-400 dark:text-neutral-500">
                           {command.description}
                         </span>
                       </span>
@@ -2003,52 +1962,18 @@ export const InputBar = memo(function InputBar({
                   {usesExternalRuntime
                     ? (externalCliSlashLoading
                       ? t.chatLoadingCliCommands
-                      : externalCliSlashHint ?? 'No matching CLI command')
-                    : 'No matching command'}
+                      : externalCliSlashHint ?? t.chatNoMatchingCliCommand)
+                    : t.chatNoMatchingCommand}
                 </div>
               )}
             </div>
           </div>
         )}
-        {/* 状态条：项目/集、Git 分支及按需显示的任务和改动。 */}
-        {(statusBarVisible || todoBarVisible || goalSlot || subAgentSlot || gitStatusEnabled) && (
+        {/* 状态条：项目/集及按需显示的任务和改动。 */}
+        {(statusBarVisible || todoBarVisible || goalSlot) && (
           <div className="chat-composer-status" data-tauri-drag-region="false">
-            {(statusBarVisible || gitStatusEnabled) && (
+            {statusBarVisible && (
               <div className="chat-composer-environment">
-            {statusBarVisible && effectiveProject && (
-              <div className="chat-composer-project relative min-w-0">
-                <button
-                  type="button"
-                  onClick={toggleProjectMenu}
-                  disabled={disabled}
-                  className="chat-composer-status-item"
-                  title={t.chatProjectChip.replace('{name}', effectiveProject.name)}
-                  aria-haspopup="menu"
-                  aria-expanded={projectMenuOpen}
-                >
-                  <Folder strokeWidth={1.75} />
-                  <span className="min-w-0 truncate">{effectiveProject.name}</span>
-                  <ChevronDown size={12} strokeWidth={2} className={`shrink-0 transition-transform ${projectMenuOpen ? 'rotate-180' : ''}`} />
-                </button>
-                {projectMenuOpen && projectEntryEnabled && (
-                  <>
-                    <div
-                      className="fixed inset-0 z-30"
-                      onClick={closeProjectMenu}
-                      aria-hidden
-                    />
-                    <div
-                      ref={projectMenuRef}
-                      className={`chat-motion-popover absolute left-0 z-50 w-[min(260px,calc(100vw-24px))] overflow-visible kv-menu ${projectPanelPlacementClass}`}
-                      style={{ ['--chat-popover-origin' as string]: projectPanelOrigin }}
-                      data-tauri-drag-region="false"
-                    >
-                      {projectMenuBody}
-                    </div>
-                  </>
-                )}
-              </div>
-            )}
             {statusBarVisible && effectiveSet && (
               <button
                 type="button"
@@ -2064,33 +1989,12 @@ export const InputBar = memo(function InputBar({
                 <span className="min-w-0 truncate">{effectiveSet.name}</span>
               </button>
             )}
-            {gitStatusEnabled && gitWorkdir && gitLang && onOpenGitPanel && (
-              <div className="chat-composer-git">
-                <GitStatusPill
-                  key={`${effectiveProject?.id ?? ''}:${gitWorkdir}`}
-                  workdir={gitWorkdir}
-                  projectId={effectiveProject?.id ?? null}
-                  onChooseProject={projectEntryEnabled ? toggleProjectMenu : undefined}
-                  lang={gitLang}
-                  disabled={disabled}
-                  onOpenGitPanel={onOpenGitPanel}
-                />
-              </div>
-            )}
               </div>
             )}
             {goalSlot}
             {!goalSlot && todoBarVisible && (
               <AgentTodoIndicator todoState={agentTodoState} placement="status" />
             )}
-            {gitStatusEnabled && gitWorkdir && gitLang && onOpenGitPanel && (
-              <GitDiffChip
-                workdir={gitWorkdir}
-                lang={gitLang}
-                onOpenGitPanel={onOpenGitPanel}
-              />
-            )}
-            {subAgentSlot}
           </div>
         )}
 
@@ -2101,11 +2005,9 @@ export const InputBar = memo(function InputBar({
               ? 'border-accent shadow-[0_2px_12px_rgba(0,0,0,0.06)] ring-2 ring-[var(--accent)]/25 dark:shadow-none'
               : agentPlanActive
                 ? 'border-emerald-500 shadow-[0_1px_2px_rgba(0,0,0,0.04),0_4px_10px_-4px_rgba(0,0,0,0.06),0_12px_32px_-14px_rgba(0,0,0,0.14)] focus-within:border-emerald-500 focus-within:shadow-[0_1px_3px_rgba(0,0,0,0.05),0_6px_14px_-6px_rgba(0,0,0,0.07),0_18px_44px_-16px_rgba(16,185,129,0.22)] dark:border-emerald-400 dark:shadow-none dark:focus-within:border-emerald-400'
-                : agentOrchestrateActive
-                  ? 'border-violet-500 shadow-[0_1px_2px_rgba(0,0,0,0.04),0_4px_10px_-4px_rgba(0,0,0,0.06),0_12px_32px_-14px_rgba(0,0,0,0.14)] focus-within:border-violet-500 focus-within:shadow-[0_1px_3px_rgba(0,0,0,0.05),0_6px_14px_-6px_rgba(0,0,0,0.07),0_18px_44px_-16px_rgba(139,92,246,0.22)] dark:border-violet-400 dark:shadow-none dark:focus-within:border-violet-400'
-                  : appearance === 'embedded'
-                    ? 'border-[var(--theme-surface-border)] shadow-none focus-within:border-[var(--accent)]'
-                    : 'border-black/[0.08] shadow-[0_1px_2px_rgba(0,0,0,0.05)] dark:border-white/[0.06] dark:shadow-none'
+                : appearance === 'embedded'
+                  ? 'border-[var(--theme-surface-border)] shadow-none focus-within:border-[var(--accent)]'
+                  : 'border-black/[0.08] shadow-[0_1px_2px_rgba(0,0,0,0.05)] dark:border-white/[0.06] dark:shadow-none'
           }`}
         >
           {dragActive && (
@@ -2155,7 +2057,7 @@ export const InputBar = memo(function InputBar({
             </div>
           )}
           {(sendDisabledReason || toolStatusHint) && !attachmentError && (
-            <div className="chat-motion-fade-up mb-2 px-1 text-[12px] text-amber-600 dark:text-amber-300">
+            <div className="chat-motion-fade-up mb-2 px-1 text-[12px] text-warning">
               {sendDisabledReason || toolStatusHint}
             </div>
           )}
@@ -2229,14 +2131,13 @@ export const InputBar = memo(function InputBar({
                 layout={layout}
               />
             )}
-            {/* 已选项目时这个入口移到状态条（那里是「当前上下文」的位置），
-                工具栏只在未选项目时保留「进入项目」这个动作。 */}
-            {projectEntryEnabled && !effectiveProject && (
+            {/* 项目入口：未选项目时进入项目；已选时切换或退出（项目名与 Git 在标题栏工作区面板）。 */}
+            {projectEntryEnabled && (
               <div className="relative shrink-0">
                 <IconButton
                   size="sm"
                   shape="circle"
-                  label={t.chatEnterProject}
+                  label={effectiveProject ? t.chatProjectChip.replace('{name}', effectiveProject.name) : t.chatEnterProject}
                   onClick={toggleProjectMenu}
                   disabled={disabled}
                   aria-expanded={projectMenuOpen}
@@ -2247,7 +2148,9 @@ export const InputBar = memo(function InputBar({
                       : ''
                   }`}
                 >
-                  <FolderPlus size={18} strokeWidth={1.75} />
+                  {effectiveProject
+                    ? <Folder size={18} />
+                    : <FolderPlus size={18} strokeWidth={1.75} />}
                 </IconButton>
                 {projectMenuOpen && (
                   <>
@@ -2298,14 +2201,12 @@ export const InputBar = memo(function InputBar({
                 optimizing ? 'is-prompt-optimizing' : ''
               } ${
                 canUndoOptimize
-                  ? 'text-emerald-600 dark:text-emerald-400'
-                  : 'text-neutral-500 dark:text-neutral-400'
+                  ? 'text-success'
+                  : 'text-neutral-500'
               }`}
             >
               <WandSparkles size={18} strokeWidth={1.75} />
             </IconButton>
-
-
             </div>
             <div className="chat-composer-tool-actions ml-auto flex items-center justify-end gap-2">
             {usageSlot}
@@ -2393,11 +2294,11 @@ export const InputBar = memo(function InputBar({
                 type="button"
                 onClick={() => void handleSend()}
                 disabled={!canSend}
-                tabIndex={-1}
+                tabIndex={stopOwnsSendSlot ? -1 : undefined}
                 title={sendDisabledReason || (canSend ? t.chatSend : t.chatSendHintEmpty)}
                 aria-label={sendDisabledReason || t.chatSend}
                 aria-hidden={stopOwnsSendSlot}
-                className={`chat-composer-send absolute inset-0 flex items-center justify-center rounded-full transition-all duration-[var(--kv-dur-fast)] ease-[var(--kv-ease-out)] ${
+                className={`chat-composer-send absolute inset-0 flex items-center justify-center rounded-full transition-[opacity,transform,background-color,color] ease-kv-standard ${
                   stopOwnsSendSlot
                     ? 'pointer-events-none scale-90 opacity-0'
                     : 'opacity-100'
@@ -2412,7 +2313,7 @@ export const InputBar = memo(function InputBar({
                   disabled={cancelling}
                   tabIndex={stopOwnsSendSlot ? undefined : -1}
                   aria-hidden={!stopOwnsSendSlot}
-                  className={`absolute inset-0 flex items-center justify-center rounded-full bg-neutral-900 text-neutral-50 transition-all duration-[var(--kv-dur-fast)] ease-[var(--kv-ease-standard)] hover:bg-neutral-700 disabled:bg-neutral-300 disabled:text-neutral-500 dark:disabled:text-neutral-500 ${
+                  className={`absolute inset-0 flex items-center justify-center rounded-full bg-neutral-900 text-neutral-50 transition-[opacity,transform,background-color,color] ease-kv-standard hover:bg-neutral-700 disabled:bg-neutral-300 disabled:text-neutral-500 dark:disabled:text-neutral-500 ${
                     stopOwnsSendSlot ? 'opacity-100' : 'pointer-events-none scale-90 opacity-0'
                   }`}
                   title={cancelling ? t.chatStopping : t.chatStopGenerating}

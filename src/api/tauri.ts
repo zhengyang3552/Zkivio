@@ -24,7 +24,7 @@ import type { GoalState } from './goalContracts'
 import { normalizeGitDiffStat, normalizeGitRepoState, type GitSnapshot } from './dockContracts'
 import type { ThemeDefinition } from '../theme/types'
 
-import type { WebDavConfig, WebDavConfigInput, WebDavBackup, WebDavBackupKind, WebDavDownload } from '../generated/webdav'
+import type { WebDavConfig, WebDavConfigInput, WebDavBackup, WebDavDownload, WebDavBackupKind } from '../generated/webdav'
 
 // ========== 类型定义 ==========
 
@@ -326,14 +326,18 @@ export type ChatSubagentPayload = {
   parentConversationId: string
   parentRunId: string
   parentToolCallId: string
+  externalSessionId?: string
   taskId: string
   name: string
   /** 子代理实际运行的模型（含全局 Subagent 模型覆盖后的结果）。 */
   model?: string
   depth: number
-  status: 'running' | 'completed' | 'failed' | 'cancelled'
+  status: 'pending' | 'running' | 'completed' | 'failed' | 'cancelled' | 'aborted' | 'stopped'
   preview?: string
   steps?: string[]
+  generation?: number | null
+  childRunId?: string | null
+  progress?: unknown
 }
 
 export type AskUserPhase = 'awaiting' | 'answered' | 'skipped' | 'timeout' | 'cancelled'
@@ -375,6 +379,7 @@ export type ChatUserPromptPayload = {
   conversationId: string
   runId: string
   messageId?: string
+  interactionId: string
   toolCallId: string
   id?: string
   name: string
@@ -387,6 +392,7 @@ export type ChatToolConfirmPayload = {
   conversationId: string
   runId: string
   messageId?: string
+  interactionId: string
   toolCallId: string
   name: string
   source: string
@@ -475,12 +481,19 @@ export type McpServerState =
   | { kind: 'error'; message: string }
   | { kind: 'disconnected' }
 
+/** 后端校验并转换为 PNG 的 MCP 服务图标。 */
+export type McpServerIcon = {
+  src: string
+  theme?: 'light' | 'dark' | null
+}
+
 /** chat_mcp_server_status 命令返回的状态快照。 */
 export type McpServerStatus = {
   serverId: string
   state: McpServerState
   handshakeCount: number
   stderrTail: string
+  icons?: McpServerIcon[]
 }
 
 /** mcp-server-state 事件载荷。serverName 在 reload/reap 路径可能缺省。 */
@@ -488,6 +501,7 @@ export type McpServerStatePayload = {
   serverId: string
   serverName?: string | null
   state: McpServerState
+  icons?: McpServerIcon[]
 }
 
 export type ChatNativeToolsConfig = {
@@ -671,6 +685,8 @@ export type ChatHookPayload = {
 }
 
 export type ChatToolsConfig = {
+  toolsOnDemand?: boolean
+  lspServers?: { command: string; args: string[]; languageId: string; extensions: string[] }[]
   enabled: boolean
   servers: ChatMcpServer[]
   /** 对话生命周期 Hooks。空数组 = 无 Hook = agent loop 零开销。 */
@@ -684,8 +700,35 @@ export type ChatToolsConfig = {
   /** MCP 持久连接空闲超时（ms）：会话空闲超过此值后被回收，下次调用透明重连。 */
   mcpIdleTimeoutMs?: number
   approvalPolicy: 'readonly_auto_sensitive_confirm' | 'always_confirm' | 'auto' | string
-  /** 同一时刻最多并行运行的子 agent 数（后端钳制 1..64，默认 12）。 */
-  subAgentConcurrency?: number
+  /** Maximum concurrent tasks per spawning session (0 = unlimited; default 32). */
+  taskMaxConcurrency?: number
+  /** Maximum task nesting depth (negative = unlimited, 0 = no spawning; default 2). */
+  taskMaxRecursionDepth?: number
+  /** Soft request budget per task run (0 = disabled; default 200). */
+  taskSoftRequestBudget?: number
+  /** Disable to run task batches as synchronous fanout. Default true. */
+  taskAsyncEnabled?: boolean
+  /** Launch complete task entries during argument streaming. Default true. */
+  taskSpeculativeLaunch?: boolean
+  /** Wall-clock limit per child run (0 = disabled). */
+  taskMaxRuntimeMs?: number
+  /** Completion side probes for interactive direct children. Default true. */
+  taskCompletionProbeEnabled?: boolean
+  taskFileEnabled?: boolean
+  taskStructured?: boolean
+  taskEnableEffort?: boolean
+  taskMaxEffort?: string | null
+  taskPerCallModel?: 'off' | 'eval' | 'on'
+  taskPerCallModelAllow?: string[]
+  taskIsolationEnabled?: boolean
+  taskAgentSoftRequestBudget?: Record<string, number | null>
+  taskAgentModelOverrides?: Record<string, string[] | null>
+  taskDisabledAgents?: string[]
+  taskAgentCompactionThresholdOverrides?: Record<string, number | string | null>
+  taskPrewalk?: boolean
+  taskAgentPrewalk?: Record<string, string | null>
+  taskAgentAdvisor?: Record<string, string | null>
+  taskEvalWorkpoolFreshAgents?: boolean
   /** 子代理角色的模型与推理强度；SMOL/SLOW 未配置时跟随 TASK，TASK 跟随主对话。 */
   subAgentModels?: Record<string, SubAgentModelSelection>
   /** 开发者「请求调试」开关：开启后每次 provider 调用被记录到内存环形缓冲（脱敏）。默认关。 */
@@ -947,10 +990,14 @@ export type ModelInfo = {
   dimensions?: number
   /** 是否多语言（嵌入模型尤其关心）。 */
   multilingual?: boolean
+  /** Price-table identifier; does not change the request model. */
+  pricingModel?: string
   pricing?: {
     input?: number
     output?: number
     cachedInput?: number
+    cacheWrite?: number
+    cacheWriteLong?: number
   }
   /** 每模型额外请求体字段（原样 merge 进 chat/completions body 根部）。用于给严格 OpenAI-compat
    *  端点塞标准 schema 之外的私有旋钮，如 NVIDIA NIM / vLLM 的 chat_template_kwargs。仅用于 modelOverrides。 */
@@ -986,6 +1033,14 @@ export function isOpenCodeFree(provider: ModelProvider): boolean {
 export function providerAuthenticationReady(provider: ModelProvider): boolean {
   // API keys are optional for local/anonymous endpoints; OAuth still requires login.
   return !provider.request.oauth || Boolean(provider.request.oauth.credentialId)
+}
+
+export type SubagentRoleSummary = {
+  id: string
+  name: string
+  description: string
+  source: string
+  unsupported: string[]
 }
 
 export type ProviderRequestConfig = {
@@ -1129,6 +1184,7 @@ export type WebSearchProviderId =
   | 'searxng'
   | 'kimi'
   | 'keenable'
+  | 'specstream'
 
 export type WebSearchMcpAuth = NonNullable<ChatMcpServer['auth']>
 
@@ -1167,6 +1223,8 @@ export type WebSearchConfig = {
   kimiBaseUrl?: string
   keenableApiKey?: string
   keenableBaseUrl?: string
+  specstreamApiKey?: string
+  specstreamBaseUrl?: string
   maxResults: number
   searchDepth: 'ultra-fast' | 'fast' | 'basic' | 'advanced'
 }
@@ -1231,8 +1289,10 @@ export type Settings = {
     providerId: string
     model: string
     directTranslate?: boolean
-    /** 思考模式开关（默认 false）。OCR 模型 + 翻译模型都会注入对应字段 */
+    /** 旧版迁移字段。 */
     thinkingEnabled?: boolean
+    /** 空串跟随模型默认，off 关闭，其余为模型支持的推理强度。 */
+    thinkingLevel?: string | null
     /** 流式输出开关（默认 true）。OCR + 翻译两步都用 SSE，token 逐字到达 */
     streamEnabled?: boolean
     /** 截图后是否保持全屏覆盖（默认 true）。false 时截图后窗口缩小为浮动 */
@@ -1272,11 +1332,12 @@ export type Settings = {
     model?: string
     defaultLanguage?: string
     streamEnabled?: boolean
-    /** 思考模式开关（默认 true）。false 时 body 注入各厂商关闭思考的字段并集 */
+    /** 旧版迁移字段。 */
     thinkingEnabled?: boolean
+    thinkingLevel?: string | null
     systemPrompt?: string
     questionPrompt?: string
-    /** 默认把 Lens 提问发送到 AI 客户端；关闭后使用旧的 Lens 浮窗内回答 */
+    /** 可选把 Lens 提问发送到 AI 客户端，默认关闭，在 Lens 浮窗内回答。 */
     sendToChat?: boolean
     /** 消息排序：'asc' 老到新（默认），'desc' 新到老 */
     messageOrder?: 'asc' | 'desc'
@@ -1410,7 +1471,7 @@ export type PluginInstallBrief = {
   userMessage: string
 }
 
-export type UsageRange = 'today' | '1d' | '7d' | '30d' | '365d'
+export type UsageRange = 'today' | '1d' | '7d' | '30d' | '90d' | '365d' | 'all'
 
 export type ConversationCost = {
   costUsd: number | null
@@ -1448,6 +1509,7 @@ export type UsageRecord = {
   totalTokens?: number | null
   cachedInputTokens?: number | null
   cacheCreationInputTokens?: number | null
+  cacheCreationInputTokensLong?: number | null
   reasoningTokens?: number | null
   reasoningEffort?: string | null
   costUsd?: number | null
@@ -1458,6 +1520,8 @@ export type UsageRecord = {
 }
 
 export type UsageSummary = {
+  sessionCount?: number
+  unpricedRequests?: number
   totalRequests: number
   successfulRequests: number
   failedRequests: number
@@ -1483,9 +1547,20 @@ export type UsageTrendPoint = {
   cachedInputTokens: number
   cacheCreationInputTokens: number
   costUsd: number
+  /** 该时间桶内各来源的份额；没有用量的桶不带此字段。 */
+  sources?: UsageTrendSource[]
+}
+
+export type UsageTrendSource = {
+  providerId: string
+  requests: number
+  totalTokens: number
+  costUsd: number
 }
 
 export type UsageGroupStats = {
+  sessionCount?: number
+  unpricedRequests?: number
   id: string
   label: string
   providerId?: string | null
@@ -1793,30 +1868,6 @@ async function onChatProtocol(
 
 // ========== API 导出 ==========
 
-export type SubAgentExecution = {
-  startedAt?: number | null; finishedAt?: number | null
-  id: string; status: string; prompt: string; result?: string; error?: string; usage?: unknown
-  outputAvailable?: boolean
-  recovery?: { outcome?: string; degraded?: { kind?: string; reason?: string; detail?: string } | null } | null
-}
-export type SubAgentRecord = {
-  id: string; name: string; sequence: number
-  profile: { model: string; agentType: string }
-  runs: SubAgentExecution[]
-  messages: { id: string; sender: string; text: string; consumedBy?: string }[]
-  history: unknown[]; tools: unknown[]; preview?: string; steps?: string[]
-}
-export type SubAgentSnapshot = { sequence: number; agents: SubAgentRecord[] }
-export type SubAgentListRequest = { operation: 'list' | 'wait'; id?: string; cursor?: number; timeout_ms?: number }
-export type SubAgentRecordRequest =
-  | { operation: 'get' | 'message' | 'continue' | 'stop'; id: string; execution_id?: string; message_id?: string; message?: string }
-export type SubAgentControlRequest = SubAgentListRequest | SubAgentRecordRequest
-function chatSubagentControl(conversationId: string, args: SubAgentListRequest): Promise<SubAgentSnapshot>
-function chatSubagentControl(conversationId: string, args: SubAgentRecordRequest): Promise<SubAgentRecord>
-function chatSubagentControl(conversationId: string, args: SubAgentControlRequest): Promise<SubAgentSnapshot | SubAgentRecord>
-function chatSubagentControl(conversationId: string, args: SubAgentControlRequest): Promise<SubAgentSnapshot | SubAgentRecord> {
-  return invoke('chat_subagent_control', { conversationId, arguments: args })
-}
 export type VoiceLiveStart = {
   sessionId: string
   answerSdp: string
@@ -1845,7 +1896,6 @@ export const api = {
   voiceCodexMute: (sessionId: string, muted: boolean) => invoke<void>('voice_codex_mute', { sessionId, muted }),
   onVoiceCodexEvent: (listener: (event: VoiceCodexEvent) => void): Promise<() => void> =>
     isTauriRuntime() ? on<VoiceCodexEvent>('voice-codex-event', listener) : Promise.resolve(() => {}),
-  chatSubagentControl,
   /** 一次状态扫描可选附带行数统计，供同工作目录的 Git 徽标共享。 */
   async dockGitSnapshot(workdir: string, includeDiffStat = false): Promise<GitSnapshot> {
     const raw = await invoke<{ state: unknown; diffStat?: unknown }>('dock_git_snapshot', { workdir, includeDiffStat })
@@ -1897,17 +1947,13 @@ export const api = {
   webdavSave: (input: WebDavConfigInput) => invoke<WebDavConfig>('webdav_save', { input }),
   webdavTest: (input: WebDavConfigInput) => invoke<void>('webdav_test', { input }),
   webdavList: () => invoke<WebDavBackup[]>('webdav_list'),
-  webdavUpload: (kind: WebDavBackupKind, interfaceState: Record<string, string>) => invoke<string[]>('webdav_upload', { kind, interface: interfaceState }),
+  webdavUpload: (kind: WebDavBackupKind) => invoke<void>('webdav_upload', { kind }),
   webdavDownload: (name: string) => invoke<WebDavDownload>('webdav_download', { name }),
   webdavRelease: (id: string) => invoke<void>('webdav_release', { id }),
   webdavDelete: (name: string) => invoke<void>('webdav_delete', { name }),
-  exportFullBackup: (path: string, interfaceState: Record<string, string>) => invoke<string[]>('export_full_backup', { path, interface: interfaceState }),
-  importFullBackup: (path: string, trusted: boolean) => invoke<void>('import_full_backup', { path, trusted }),
-  backupInterface: () => invoke<{ id: string; values: Record<string, string> } | null>('backup_interface'),
-  backupRestorePending: () => invoke<{ error: string | null } | null>('backup_restore_pending'),
-  cancelRestore: () => invoke<void>('cancel_restore'),
-  restartAfterRestore: () => invoke<void>('restart_after_restore'),
   exportSettings: (path: string, share?: boolean) => invoke<void>('export_settings', { path, share }),
+  exportChatBackup: (path: string) => invoke<void>('export_chat_backup', { path }),
+  restoreChatBackup: (path: string, downloadId?: string) => invoke<void>('restore_chat_backup', { path, downloadId }),
   importSettings: async (path: string, expectedVersion: SettingsVersion, trusted?: boolean) =>
     normalizeSettingsSnapshot(await invoke<SettingsSnapshot>('import_settings', { path, expectedVersion, trusted })),
   usageGetStats: (query?: UsageStatsQuery) =>
@@ -1915,6 +1961,7 @@ export const api = {
   usageGetConversationCost: (conversationId: string) =>
     invoke<ConversationCost>('usage_get_conversation_cost', { conversationId }),
   usageClear: () => invoke<void>('usage_clear'),
+  usageSyncCli: (forcePrices = false) => invoke<{ sources: { id: string; label: string; files: number; records: number; skipped: number; errors: string[] }[] }>('usage_sync_cli', { forcePrices }),
   getRequestDebugRecords: () =>
     invoke<RequestDebugRecord[]>('get_request_debug_records'),
   clearRequestDebugRecords: () => invoke<void>('clear_request_debug_records'),
@@ -2249,6 +2296,8 @@ export const api = {
       })
     })
   },
+  chatSubagentRoles: (conversationId?: string) =>
+    invoke<SubagentRoleSummary[]>('chat_subagent_roles', { conversationId }),
   onChatSubagent: (listener: (payload: ChatSubagentPayload) => void) => {
     if (!isTauriRuntime()) return Promise.resolve(() => {})
     return onChatProtocol((event) => {
@@ -2257,6 +2306,7 @@ export const api = {
         parentConversationId: event.conversationId,
         parentRunId: event.runId,
         parentToolCallId: event.parentToolCallId,
+        externalSessionId: event.externalSessionId,
         taskId: event.taskId,
         name: event.name,
         model: event.model ?? undefined,
@@ -2264,7 +2314,20 @@ export const api = {
         status: event.status as ChatSubagentPayload['status'],
         preview: event.preview ?? undefined,
         steps: event.steps,
+        generation: 'generation' in event && typeof event.generation === 'number' ? event.generation : undefined,
+        childRunId: 'childRunId' in event && typeof event.childRunId === 'string' ? event.childRunId : undefined,
+        progress: 'progress' in event ? event.progress : undefined,
       })
+    })
+  },
+  onChatSubagentIrc: (listener: (payload: import('../generated/chatProtocol').SubagentIrcMessage) => void) => {
+    if (!isTauriRuntime()) return Promise.resolve(() => {})
+    return on<import('../generated/chatProtocol').SubagentIrcMessage>('subagent-irc', listener)
+  },
+  onChatSubagentActivity: (listener: (conversationId: string) => void) => {
+    if (!isTauriRuntime()) return Promise.resolve(() => {})
+    return onChatProtocol(event => {
+      if (event.scope === 'conversation' && event.type === 'subagent_activity_added') listener(event.conversationId)
     })
   },
   onChatUserPrompt: (listener: (payload: ChatUserPromptPayload) => void) => {
@@ -2275,6 +2338,7 @@ export const api = {
         conversationId: event.conversationId,
         runId: event.runId,
         messageId: event.messageId,
+        interactionId: event.interactionId,
         toolCallId: event.toolCallId,
         id: event.toolCallId,
         name: event.name,
@@ -2285,12 +2349,12 @@ export const api = {
     })
   },
   onChatUserPromptResolved: (
-    listener: (payload: { conversationId: string; runId: string; toolCallId: string }) => void,
+    listener: (payload: { conversationId: string; runId: string; interactionId: string }) => void,
   ) => {
     if (!isTauriRuntime()) return Promise.resolve(() => {})
     return onChatProtocol((event) => {
       if (event.scope !== 'run' || event.type !== 'user_prompt_resolved') return
-      listener({ conversationId: event.conversationId, runId: event.runId, toolCallId: event.toolCallId })
+      listener({ conversationId: event.conversationId, runId: event.runId, interactionId: event.interactionId })
     })
   },
   onChatToolConfirm: (listener: (payload: ChatToolConfirmPayload) => void) => {
@@ -2301,6 +2365,7 @@ export const api = {
         conversationId: event.conversationId,
         runId: event.runId,
         messageId: event.messageId,
+        interactionId: event.interactionId,
         toolCallId: event.toolCallId,
         name: event.name,
         source: event.source,
@@ -2313,12 +2378,12 @@ export const api = {
   },
   /** 后端已按超时/取消处理掉某条审批 ⇒ 撤掉卡片，别让用户答一个没人听的问题。 */
   onChatToolConfirmWithdraw: (
-    listener: (payload: { conversationId: string; toolCallId: string }) => void,
+    listener: (payload: { conversationId: string; interactionId: string }) => void,
   ) => {
     if (!isTauriRuntime()) return Promise.resolve(() => {})
     return onChatProtocol((event) => {
       if (event.scope === 'run' && event.type === 'tool_approval_withdrawn') {
-        listener({ conversationId: event.conversationId, toolCallId: event.toolCallId })
+        listener({ conversationId: event.conversationId, interactionId: event.interactionId })
       }
     })
   },
@@ -2397,7 +2462,7 @@ export const api = {
   computerControlUpdate: (tool: 'cua' | 'playwright') =>
     invoke<SkillMeta>('computer_control_update', { tool }),
   chatMcpTestServer: (server: ChatMcpServer, timeoutMs?: number) =>
-    invoke<{ success: boolean; tools: ChatToolDefinition[]; error?: string | null }>(
+    invoke<{ success: boolean; tools: ChatToolDefinition[]; error?: string | null; icons?: McpServerIcon[] }>(
       'chat_mcp_test_server',
       { server, timeoutMs },
     ),
@@ -2485,20 +2550,20 @@ export const api = {
   // permissionMode 只有计划批准卡会传（三选一里用户选的那一档），决定批准后把 CLI 切到
   // 哪个权限模式。普通审批传 null。
   chatConfirmToolCall: (
-    toolCallId: string,
+    interactionId: string,
     approved: boolean,
     always = false,
     permissionMode: string | null = null,
   ) =>
-    invoke<void>('chat_confirm_tool_call', { toolCallId, approved, always, permissionMode }),
+    invoke<void>('chat_confirm_tool_call', { interactionId, approved, always, permissionMode }),
   chatRespondSessionConsent: (conversationId: string, granted: boolean) =>
     invoke<void>('chat_respond_session_consent', { conversationId, granted }),
   chatSubmitUserChoice: (
-    toolCallId: string,
+    interactionId: string,
     answers: Record<string, AskUserAnswer>,
     skipped = false,
   ) =>
-    invoke<void>('chat_submit_user_choice', { toolCallId, answers, skipped }),
+    invoke<void>('chat_submit_user_choice', { interactionId, answers, skipped }),
   onChatAssistantsChanged: (listener: (assistantId: string) => void) => {
     if (!isTauriRuntime()) return Promise.resolve(() => {})
     return on<string>('chat-assistants-changed', (payload) => listener(payload))

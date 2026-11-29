@@ -1,4 +1,5 @@
 // Chat 前端类型定义
+import type { CapabilitySupport, ChatSegmentKind, ChatSegmentPhase } from '../generated/chatProtocol'
 
 export type ToolCallStatus =
   | 'pending'
@@ -149,9 +150,9 @@ export interface ChatToolArtifact {
   localPath?: string | null
 }
 
-export type ChatMessageSegmentKind = 'text' | 'reasoning' | 'tool'
+export type ChatMessageSegmentKind = ChatSegmentKind
 
-export type ChatMessageSegmentPhase = 'auxiliary' | 'plain' | 'tool_loop' | 'synthesis'
+export type ChatMessageSegmentPhase = ChatSegmentPhase
 
 /** 降级兜底的结构化描述（后端 recovery.rs 产出）。 */
 export interface DegradedAnswer {
@@ -172,6 +173,8 @@ export interface DegradedAnswer {
   detail?: string | null
   /** 本轮已完成的工具调用摘要。 */
   toolSummaries?: { name: string; preview: string }[]
+  /** 本轮全部工具调用数（包括失败调用）；旧消息可能缺省。 */
+  totalToolCalls?: number | null
   /** 纯文本版本，供不渲染卡片的场景回落。 */
   text: string
 }
@@ -193,6 +196,8 @@ export interface ChatMessage {
   id: string
   role: 'user' | 'assistant'
   content: string
+  irc_message?: import('../generated/chatProtocol').SubagentIrcMessage | null
+  ircMessage?: import('../generated/chatProtocol').SubagentIrcMessage | null
   attachments?: Attachment[]
   reasoning?: string
   artifacts?: ChatToolArtifact[]
@@ -475,7 +480,7 @@ export interface AgentTodoState {
   updatedAt?: number
 }
 
-export type AgentPlanMode = 'act' | 'plan' | 'orchestrate'
+export type AgentPlanMode = 'act' | 'plan'
 export type AgentPlanStatus = 'empty' | 'draft' | 'approved'
 
 export interface AgentPlanState {
@@ -518,6 +523,7 @@ export interface ImportableCliSession {
   updatedAt?: number | null
   /** `null` = 来源给不出条数（ACP `session/list` 不返回），界面显示"未知"而不是 0。 */
   messageCount?: number | null
+  importHistory: CapabilitySupport
   /** 由导入功能带进来的。 */
   alreadyImported: boolean
   /**
@@ -536,7 +542,13 @@ export interface CliImportResult {
 }
 
 export type { NativeProviderSummary, DetectedExternalAgent } from '../api/externalCliSettings'
+export interface ConversationWorktree {
+  path: string
+  branch: string
+}
+
 export interface Conversation {
+  runtime_locked?: boolean
   id: string
   revision: number
   title: string
@@ -588,6 +600,8 @@ export interface Conversation {
   forceKnowledgeSearch?: boolean
   additional_directories?: AdditionalDirectory[]
   additionalDirectories?: AdditionalDirectory[]
+  /** 新对话选择「新建 worktree」后 agent 读写的独立工作树。 */
+  worktree?: ConversationWorktree | null
   thinking_level?: ThinkingLevel | null
   thinkingLevel?: ThinkingLevel | null
   /** 会话级三态联网搜索（任务 07-23）。缺省/null = 跟随全局 nativeTools.webSearch。 */
@@ -678,8 +692,6 @@ export type ConversationLibraryShelf =
 
 export type ConversationLibrarySort = 'updated' | 'created' | 'title' | 'messages'
 export type ConversationLibraryOrder = 'asc' | 'desc'
-export type ConversationLibraryGroup = 'none' | 'day' | 'week' | 'project' | 'set'
-export type ConversationLibraryDensity = 'comfortable' | 'compact'
 
 export interface ConversationLibraryQuery {
   offset?: number

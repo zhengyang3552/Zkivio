@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
-import { ArrowLeft, ChevronDown, FileText, RefreshCw, Search, Terminal, Workflow, Globe } from 'lucide-react'
+import { ArrowLeft, ChevronDown, RefreshCw, Terminal, Workflow, Globe } from 'lucide-react'
+import { FileIcon } from '../components/FileIcon'
 import {
   externalCliSettingsApi as dshPluginSettingsApi,
   type DshPluginEntry,
@@ -7,7 +8,7 @@ import {
   type DshPluginSettingsSnapshot,
 } from '../api/externalCliSettings'
 import { Button, IconButton } from '../components/Button'
-import { Input } from './components'
+import { Input, SearchInput } from './components'
 import { dshPluginShortName } from './dshPluginNames'
 import { i18n, type Lang } from '../components/i18n'
 
@@ -80,7 +81,7 @@ export function DshPluginsSettings({
           <p className="kv-row-desc kv-dsh-plugins-copy">{t.externalAgentsDshPluginsIntro}</p>
         )}
         <Button size="sm" onClick={() => void dshPluginSettingsApi.dshOpenSettingsFile()}>
-          <FileText size={12} />
+          <FileIcon name={snapshot?.settingsPath ?? 'settings.json'} size={12} />
           {t.externalAgentsDshPluginsOpenFile}
         </Button>
       </div>
@@ -611,12 +612,13 @@ function InventoryTab({ lang }: { lang: Lang }) {
   return (
     <div className="kv-dsh-inventory">
       <div className="kv-dsh-inventory-search">
-        <Search size={13} aria-hidden />
-        <Input
+        <SearchInput
+          className="flex-1"
           value={query}
           onChange={setQuery}
           placeholder={t.externalAgentsDshPluginsListSearch}
           aria-label={t.externalAgentsDshPluginsListSearch}
+          clearLabel={t.dialogClear}
         />
         <IconButton
           size="sm"

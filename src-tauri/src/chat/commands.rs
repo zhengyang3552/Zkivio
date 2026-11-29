@@ -20,6 +20,8 @@ pub(crate) mod title;
 
 pub(crate) mod prompt_optimize;
 
+pub(crate) mod worktree;
+
 mod tooling;
 
 mod messages;
@@ -27,7 +29,7 @@ mod messages;
 mod sanitization;
 
 mod reply_runtime;
-pub(crate) use reply_runtime::ChatSendReservation;
+pub(crate) use reply_runtime::{ChatReplyGuard, ChatSendReservation};
 use reply_runtime::{CHAT_REPLY_BUSY_ERROR, MAX_REPLY_MODELS};
 
 mod fan_out;
@@ -57,7 +59,15 @@ pub(crate) mod mutations;
 
 pub(crate) use interaction::{emit_chat_stream_delta, emit_chat_tool_record};
 pub(crate) use messages::push_assistant_message;
-pub(crate) use tooling::apply_chat_mode_tool_filter;
+pub(crate) use tooling::{
+    apply_chat_mode_tool_filter, apply_knowledge_base_tool_filter, move_mcp_tools_to_end,
+};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod sdk04_tests;
+
+#[cfg(test)]
+mod tool_baseline_tests;

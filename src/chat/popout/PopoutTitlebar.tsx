@@ -1,3 +1,4 @@
+import { conversationRuntimeLocked } from '../conversationFields'
 import { ChatTitlebar } from '../ChatTitlebar'
 import { ModelSelector } from '../ModelSelector'
 import { PermissionPicker } from '../PermissionPicker'
@@ -6,11 +7,15 @@ import { ExternalModelSelector, RuntimePicker } from '../RuntimePicker'
 import { ThinkingLevelSelector } from '../ThinkingLevelSelector'
 import { conversationTitleSource, displayConversationTitle } from '../conversationTitle'
 import { chatTitlebarMacInsetClass, chatTitlebarRowClass, usesNativeTitlebar } from '../platform'
-import type { AgentRuntimeConfig, Conversation, ThinkingLevel } from '../types'
+import { WorkspaceActionsMenu } from '../dock/WorkspaceActionsMenu'
+import { ConversationHistoryBranches, type HistoryBranchActions } from '../ConversationHistoryBranches'
+import type { Lang } from '../../components/i18n'
+import type { AgentRuntimeConfig, Conversation, DetectedExternalAgent, ThinkingLevel } from '../types'
 
 type PopoutTitlebarProps = {
   conversation: Conversation | null
   runtime: AgentRuntimeConfig
+  externalAgent?: DetectedExternalAgent
   usesExternalRuntime: boolean
   approvalPolicy: string
   onRuntimeChange: (runtime: AgentRuntimeConfig) => void | Promise<void>
@@ -20,11 +25,17 @@ type PopoutTitlebarProps = {
   onApprovalPolicyChange: (policy: string) => void | Promise<void>
   onSandboxChange: (value: string) => void | Promise<void>
   busy: boolean
+  /** 关联项目且有工作目录时显示工作区面板；弹出窗口始终以浮层打开。 */
+  workdir: string
+  projectName: string | null
+  historyBranches?: HistoryBranchActions | null
+  lang: Lang
 }
 
 function TitlebarPills({
   conversation,
   runtime,
+  externalAgent,
   usesExternalRuntime,
   approvalPolicy,
   onRuntimeChange,
@@ -34,6 +45,10 @@ function TitlebarPills({
   onApprovalPolicyChange,
   onSandboxChange,
   busy,
+  workdir,
+  projectName,
+  historyBranches,
+  lang,
 }: PopoutTitlebarProps) {
   const firstUser = conversation?.messages?.find((message) => message.role === 'user')
   const titleFallback = conversationTitleSource(
@@ -43,7 +58,8 @@ function TitlebarPills({
   const title = displayConversationTitle(conversation?.title, titleFallback) || 'Kivio'
   const providerId = conversation?.provider_id ?? ''
   const model = conversation?.model ?? ''
-  const locked = Boolean(conversation && (conversation.messages?.length ?? 0) > 0)
+  const locked = conversationRuntimeLocked(conversation)
+  const showWorkspace = runtime.kind !== 'chat'
 
   return (
     <>
@@ -93,7 +109,7 @@ function TitlebarPills({
         </div>
         {usesExternalRuntime && (
           <div className="shrink-0" data-tauri-drag-region="false">
-            <ExternalCliAccount agentId={runtime.externalAgentId ?? ''} conversationId={conversation?.id} />
+            <ExternalCliAccount agent={externalAgent} conversationId={conversation?.id} />
           </div>
         )}
       </div>
@@ -106,6 +122,20 @@ function TitlebarPills({
       >
         {title}
       </div>
+      {!showWorkspace && conversation && historyBranches && (
+        <ConversationHistoryBranches conversationId={conversation.id} lang={lang} {...historyBranches} />
+      )}
+      {showWorkspace && (
+        <WorkspaceActionsMenu
+          workdir={workdir}
+          projectName={projectName}
+          conversationId={conversation?.id ?? null}
+          dockOpen={false}
+          lang={lang}
+          inlineAllowed={false}
+          historyBranches={historyBranches}
+        />
+      )}
     </>
   )
 }

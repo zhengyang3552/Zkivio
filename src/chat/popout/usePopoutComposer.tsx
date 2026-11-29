@@ -1,3 +1,4 @@
+import { isPlainBlankConversation } from '../conversationFields'
 import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react'
 import {
   api,
@@ -11,17 +12,14 @@ import { isPluginManagedServer, preservePluginManagedServers } from '../../setti
 import { i18n, type Lang } from '../../components/i18n'
 import { hasEnabledNativeBuiltinTool, hasEnabledSkillRuntime } from '../../api/chatTools'
 import { chatApi, type AgentRuntimeConfig } from '../api'
-import { setGoalDraftMode, useGoalDraft } from '../goalPresentation'
 import { keepNewerContextMeasurement, mergeContextMeasurement } from '../contextPanel'
 import { ContextIndicator } from '../ContextIndicator'
-import { dockApi } from '../dock/api'
 import { useTauriEvent } from '../hooks/useTauriEvent'
 import { keepNewerTodoState } from '../agentTodoState'
 import type { InputBarProps } from '../InputBar'
 import {
   deriveDshPresetModes,
   derivePermissionModes,
-  useDetectedExternalAgents,
   useDshCustomPresets,
 } from '../permissionModes'
 import { SessionUsageStrip } from '../SessionUsageStrip'
@@ -35,6 +33,7 @@ import type {
   ChatSet,
   Conversation,
   ConversationContextState,
+  DetectedExternalAgent,
   ModelRef,
   PendingAttachment,
   SkillMeta,
@@ -82,13 +81,6 @@ function normalizeSkill(skill: import('../../api/tauri').SkillMeta): SkillMeta {
   }
 }
 
-function isBlankConversation(conversation: Conversation | null): boolean {
-  return Boolean(
-    conversation
-    && conversation.messages.length === 0
-    && !(conversation.assistant_id ?? conversation.assistantId),
-  )
-}
 
 function applyConversationMeta(
   setConversation: Dispatch<SetStateAction<Conversation | null>>,
@@ -114,6 +106,7 @@ type UsePopoutComposerArgs = {
   usesChatRuntime: boolean
   usesExternalRuntime: boolean
   runtime: AgentRuntimeConfig
+  detectedExternalAgents: DetectedExternalAgent[]
   onSend: (
     content: string,
     attachments: PendingAttachment[],
@@ -123,6 +116,8 @@ type UsePopoutComposerArgs = {
   cancelVisible: boolean
   cancelling: boolean
   disabled: boolean
+  /** 由 usePopoutSession 解析，标题栏工作区面板共用。 */
+  workdir: string
 }
 
 export function usePopoutComposer({
@@ -135,11 +130,13 @@ export function usePopoutComposer({
   usesChatRuntime,
   usesExternalRuntime,
   runtime,
+  detectedExternalAgents,
   onSend,
   onCancel,
   cancelVisible,
   cancelling,
   disabled,
+  workdir: gitWorkdir,
 }: UsePopoutComposerArgs): InputBarProps {
   const conversationIdRef = useRef(conversationId)
   conversationIdRef.current = conversationId
@@ -163,25 +160,15 @@ export function usePopoutComposer({
   const [disabledSkillIds, setDisabledSkillIds] = useState<string[]>([])
   const [boundProject, setBoundProject] = useState<ChatProject | null>(null)
   const [boundSet, setBoundSet] = useState<ChatSet | null>(null)
-  const [gitWorkdir, setGitWorkdir] = useState('')
 
-  const detectedExternalAgents = useDetectedExternalAgents(conversationId)
   const dshCustomPresets = useDshCustomPresets(runtime)
-  const activeAgentPlanMode = conversation?.agent_plan_state?.mode
-    ?? conversation?.agentPlanState?.mode
-    ?? 'act'
-  const currentGoal = conversation?.goal_state ?? conversation?.goalState
-  const goalActive = !!currentGoal && !['completed', 'cancelled'].includes(currentGoal.status)
-  const goalDraft = useGoalDraft(conversationId)
   const composerModes = useMemo(
     () => derivePermissionModes({
       target: 'composer',
       agentRuntime: runtime,
       agents: detectedExternalAgents,
-      agentPlanMode: activeAgentPlanMode,
-      goalActive: goalActive || goalDraft,
     }),
-    [runtime, detectedExternalAgents, activeAgentPlanMode, goalActive, goalDraft],
+    [runtime, detectedExternalAgents],
   )
   const composerPresets = useMemo(
     () => deriveDshPresetModes(runtime, dshCustomPresets),
@@ -348,18 +335,6 @@ export function usePopoutComposer({
       cancelled = true
     }
   }, [setId])
-
-  useEffect(() => {
-    let cancelled = false
-    dockApi.resolveCwd(conversationId, projectId).then((cwd) => {
-      if (!cancelled) setGitWorkdir(cwd)
-    }).catch(() => {
-      if (!cancelled) setGitWorkdir('')
-    })
-    return () => {
-      cancelled = true
-    }
-  }, [conversationId, projectId, runtime.kind, runtime.externalAgentId])
 
   useEffect(() => {
     if (!isTauriRuntime()) {
@@ -547,19 +522,8 @@ export function usePopoutComposer({
         externalSandbox: value,
       })
       applyConversationMeta(setConversation, next)
-      return
     }
-    if (value === 'goal') {
-      if (!goalActive) setGoalDraftMode(conversationId, true)
-      return
-    }
-    if (goalActive) {
-      const paused = await chatApi.pauseGoal(conversationId)
-      setConversation(paused)
-    }
-    await handleAgentPlanModeChange(value as AgentPlanMode)
-    setGoalDraftMode(conversationId, false)
-  }, [conversationId, goalActive, handleAgentPlanModeChange, runtime, setConversation, usesExternalRuntime])
+  }, [conversationId, runtime, setConversation, usesExternalRuntime])
 
   const handleExternalPresetChange = useCallback(async (preset: string) => {
     const next = await chatApi.setAgentRuntime(conversationId, {
@@ -613,7 +577,7 @@ export function usePopoutComposer({
     return ''
   }, [enabledToolCount, recommendedTools.length, toolsDisabledReason, toolsRequested, unavailableRecommendedTools])
 
-  const conversationBlank = isBlankConversation(conversation)
+  const conversationBlank = isPlainBlankConversation(conversation)
   const explicitWebSearch = conversation?.webSearchMode ?? conversation?.web_search_mode
   const webSearchMode: WebSearchMode = explicitWebSearch
     || loadLastWebSearchMode()
@@ -732,9 +696,6 @@ export function usePopoutComposer({
         hideCost={usesExternalRuntime}
       />
     ),
-    gitWorkdir: usesChatRuntime ? null : gitWorkdir || null,
-    gitLang: lang,
-    onOpenGitPanel: () => {},
     modeOptions: composerModes.options,
     modeValue: composerModes.current,
     onModeChange: handleComposerModeChange,

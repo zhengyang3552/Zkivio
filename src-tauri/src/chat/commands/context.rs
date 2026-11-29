@@ -3,9 +3,12 @@ use std::path::PathBuf;
 use serde_json::Value;
 use tauri::{AppHandle, State};
 
-use crate::chat::agent::prepare as agent_prepare;
+use crate::chat::agent_preparation as agent_prepare;
+use crate::chat::context_policy::{
+    decay_warning_for, estimate_messages_tokens, summarize_runtime_history, SUMMARY_OUTPUT_TOKENS,
+};
 use crate::chat::model::openai_messages_from_model_messages;
-use crate::chat::model_metadata::context_window_for_model;
+use crate::chat::model_metadata::{chat_max_output_tokens_for_model, context_window_for_model};
 use crate::chat::storage::load_conversation;
 use crate::chat::{
     ChatMessage, CompactionBoundaryRecord, ContextClearBoundaryRecord, ContextUsageSegment,
@@ -27,7 +30,7 @@ pub(crate) async fn chat_get_context_stats(
     state: State<'_, AppState>,
     conversation_id: String,
 ) -> Result<serde_json::Value, String> {
-    let mut conversation = load_conversation(&app, &conversation_id)?;
+    let conversation = load_conversation(&app, &conversation_id)?;
     let context_state = if conversation.agent_runtime.is_external() {
         let cwd = crate::external_agents::workspace::resolve_effective_cwd(
             &app,
@@ -46,19 +49,23 @@ pub(crate) async fn chat_get_context_stats(
     } else {
         compute_context_state(&app, &state, &conversation, None, &[]).await?
     };
-    conversation = persist_context_state_best_effort(
-        &app,
-        &conversation_id,
-        conversation,
-        context_state.clone(),
-    )
-    .await?;
-    let context_state = conversation.context_state.clone();
-    strip_transcripts_for_frontend(&mut conversation);
+    let (conversation, stored) =
+        persist_context_state(&app, &conversation_id, conversation, context_state).await?;
+    // A changed measurement is a new revision. Announce it, so the window that
+    // asked does not mistake its own refresh for someone else's edit and reload.
+    if stored {
+        emit_chat_context_state(
+            &app,
+            &conversation.id,
+            conversation.revision,
+            &conversation.context_state,
+        );
+    }
+    // Only the measurement goes back: the caller already shows this conversation,
+    // and its history is megabytes for a long run.
     Ok(serde_json::json!({
         "success": true,
-        "contextState": crate::chat::protocol::ChatContextStatePayload::from(&context_state),
-        "conversation": conversation,
+        "contextState": crate::chat::protocol::ChatContextStatePayload::from(&conversation.context_state),
     }))
 }
 
@@ -70,23 +77,36 @@ pub(super) async fn persist_context_state_best_effort(
     conversation: crate::chat::Conversation,
     context_state: crate::chat::ConversationContextState,
 ) -> Result<crate::chat::Conversation, String> {
+    persist_context_state(app, conversation_id, conversation, context_state)
+        .await
+        .map(|(conversation, _)| conversation)
+}
+
+/// Also reports whether this call stored the measurement as a new revision.
+async fn persist_context_state(
+    app: &AppHandle,
+    conversation_id: &str,
+    conversation: crate::chat::Conversation,
+    context_state: crate::chat::ConversationContextState,
+) -> Result<(crate::chat::Conversation, bool), String> {
+    // Opening a conversation measures it again. An unchanged result must not
+    // rewrite the file or advance the revision that caches and sync compare.
+    if !crate::chat::repository::context_state_changed(&conversation.context_state, &context_state)
+    {
+        return Ok((conversation, false));
+    }
     let repository = crate::chat::repository::repository(app);
     match repository
-        .update_context(
-            app,
-            conversation_id,
-            conversation.revision,
-            context_state.clone(),
-        )
+        .update_context(app, conversation_id, conversation.revision, context_state)
         .await
     {
-        Ok(updated) => Ok(updated),
+        Ok(updated) => Ok((updated, true)),
         Err(crate::chat::repository::ConversationRepositoryError::Conflict { .. }) => {
             let latest = repository
                 .get(app, conversation_id)
                 .await
                 .map_err(crate::chat::repository::repository_error)?;
-            Ok(latest)
+            Ok((latest, false))
         }
         Err(err) => Err(crate::chat::repository::repository_error(err)),
     }
@@ -98,6 +118,9 @@ pub(crate) async fn chat_compress_context(
     state: State<'_, AppState>,
     conversation_id: String,
 ) -> Result<serde_json::Value, String> {
+    let _reservation =
+        super::reply_runtime::ChatSendReservation::try_acquire(state.inner(), &conversation_id)
+            .ok_or(super::reply_runtime::CHAT_REPLY_BUSY_ERROR)?;
     let mut conversation = load_conversation(&app, &conversation_id)?;
     if conversation.agent_runtime.is_external() {
         crate::external_agents::compact::request_external_compaction(
@@ -131,9 +154,6 @@ pub(crate) async fn chat_compress_context(
             "conversation": conversation,
         }));
     }
-    let _reservation =
-        super::reply_runtime::ChatSendReservation::try_acquire(state.inner(), &conversation_id)
-            .ok_or(super::reply_runtime::CHAT_REPLY_BUSY_ERROR)?;
     let generation = state.chat_runtime().begin_generation(&conversation_id);
     let run_id = format!("compact-{}", uuid::Uuid::new_v4());
     let _generation_guard = super::reply_runtime::ChatReplyGuard::try_new(
@@ -174,6 +194,9 @@ pub(crate) async fn chat_clear_context(
     state: State<'_, AppState>,
     conversation_id: String,
 ) -> Result<serde_json::Value, String> {
+    let _reservation =
+        super::reply_runtime::ChatSendReservation::try_acquire(state.inner(), &conversation_id)
+            .ok_or(super::reply_runtime::CHAT_REPLY_BUSY_ERROR)?;
     let mut conversation = load_conversation(&app, &conversation_id)?;
     apply_context_clear(&mut conversation)?;
     finalize_local_context_change(&app, &state, &conversation_id, conversation, None).await
@@ -225,17 +248,29 @@ async fn finalize_local_context_change(
     let repository = crate::chat::repository::repository(app);
     let mut expected_revision = conversation.revision;
     let mut attempts = 0;
+    let mut warning = None;
     conversation = loop {
         match repository
-            .update_context(
-                app,
-                conversation_id,
-                expected_revision,
-                context_state.clone(),
-            )
+            .mutate_expected(app, conversation_id, Some(expected_revision), |latest| {
+                latest.context_state = context_state.clone();
+                latest.builtin_history = conversation.builtin_history.clone();
+                if latest.builtin_history.is_some() {
+                    for message in &mut latest.messages {
+                        message.model_messages.clear();
+                        message.api_messages.clear();
+                    }
+                }
+                Ok(())
+            })
             .await
         {
             Ok(updated) => break updated,
+            Err(error @ crate::chat::repository::ConversationRepositoryError::Committed { .. }) => {
+                let (updated, message) =
+                    crate::chat::repository::recover_committed(app, error).await?;
+                warning = Some(message);
+                break updated;
+            }
             Err(crate::chat::repository::ConversationRepositoryError::Conflict { .. })
                 if generation.is_some() && attempts < 3 =>
             {
@@ -252,12 +287,16 @@ async fn finalize_local_context_change(
             Err(err) => return Err(crate::chat::repository::repository_error(err)),
         }
     };
+    if generation.is_none() {
+        state.invalidate_chat_context_notifications(conversation_id);
+    }
     emit_chat_context_state(app, &conversation.id, conversation.revision, &context_state);
     strip_transcripts_for_frontend(&mut conversation);
     Ok(serde_json::json!({
         "success": true,
         "contextState": crate::chat::protocol::ChatContextStatePayload::from(&context_state),
         "conversation": conversation,
+        "warning": warning,
     }))
 }
 
@@ -273,6 +312,7 @@ pub(super) fn apply_context_clear(conversation: &mut Conversation) -> Result<(),
     if conversation.context_clear_until_index() == Some(conversation.messages.len() - 1) {
         return Err("当前已是空上下文".to_string());
     }
+    crate::chat::session_history::reset_context(conversation)?;
     let created_at = chrono::Local::now().timestamp();
     conversation
         .context_state
@@ -337,16 +377,36 @@ pub(crate) fn context_replay_start_index(conversation: &Conversation) -> usize {
     clear_start.max(summary_start)
 }
 
-fn summary_message(summary: &ConversationContextSummary) -> Value {
+pub(super) fn accumulate_source_ids(conversation: &Conversation, until_id: &str) -> Vec<String> {
+    let prev = active_summary(conversation);
+    let mut ids = prev
+        .map(|s| s.source_message_ids.clone())
+        .unwrap_or_default();
+    let summary_start = context_replay_start_index(conversation);
+    let Some(until_idx) = conversation.messages.iter().position(|m| m.id == until_id) else {
+        return ids;
+    };
+    if until_idx < summary_start {
+        return ids;
+    }
+    ids.extend(
+        conversation.messages[summary_start..=until_idx]
+            .iter()
+            .map(|m| m.id.clone()),
+    );
+    ids
+}
+
+pub(crate) fn summary_message(summary: &ConversationContextSummary) -> Value {
     let mut content = format!(
         "{}\n{}",
-        crate::chat::agent::compaction::PERSISTED_SUMMARY_PREFIX,
+        crate::chat::context_policy::PERSISTED_SUMMARY_PREFIX,
         summary.content.trim()
     );
     // Deterministic files-touched ledger, rendered under the LLM summary as a
     // factual floor (budget-isolated; never fed to the summarizer).
     if let Some(ledger) = &summary.file_ledger {
-        let block = crate::chat::agent::file_ledger::render_block(ledger);
+        let block = crate::chat::file_ledger::render_block(ledger);
         if !block.is_empty() {
             content.push_str("\n\n");
             content.push_str(&block);
@@ -377,7 +437,7 @@ fn prune_clear_boundaries_if_needed(conversation: &mut Conversation) {
         });
 }
 
-pub(super) fn mark_summary_stale_if_needed(conversation: &mut Conversation, changed_index: usize) {
+pub(crate) fn mark_summary_stale_if_needed(conversation: &mut Conversation, changed_index: usize) {
     prune_clear_boundaries_if_needed(conversation);
     conversation.invalidate_summary_from(changed_index);
 }
@@ -388,300 +448,33 @@ pub(super) fn count_tokens_in_value(value: &Value) -> usize {
     agent_prepare::estimate_value_tokens(value)
 }
 
-fn ceil_div_u32(value: u32, divisor: u32) -> usize {
-    value.div_ceil(divisor) as usize
-}
-
-fn estimate_openai_tile_image_tokens(
-    width: u32,
-    height: u32,
-    base_tokens: usize,
-    tile_tokens: usize,
-) -> usize {
-    let mut scaled_width = width.max(1) as f64;
-    let mut scaled_height = height.max(1) as f64;
-    let longest = scaled_width.max(scaled_height);
-    if longest > 2048.0 {
-        let scale = 2048.0 / longest;
-        scaled_width *= scale;
-        scaled_height *= scale;
-    }
-    let shortest = scaled_width.min(scaled_height);
-    if shortest > 768.0 {
-        let scale = 768.0 / shortest;
-        scaled_width *= scale;
-        scaled_height *= scale;
-    }
-    let tiles = (scaled_width / 512.0).ceil().max(1.0) as usize
-        * (scaled_height / 512.0).ceil().max(1.0) as usize;
-    base_tokens + tiles * tile_tokens
-}
-
-fn estimate_openai_patch_image_tokens(
-    width: u32,
-    height: u32,
-    patch_budget: Option<usize>,
-    multiplier: f64,
-    max_dimension: u32,
-) -> usize {
-    // Match OMP's order: fit pixel dimensions first, then the patch budget.
-    let mut width = width.max(1) as f64;
-    let mut height = height.max(1) as f64;
-    let longest = width.max(height);
-    if longest > max_dimension as f64 {
-        let scale = max_dimension as f64 / longest;
-        width = (width * scale).round().max(1.0);
-        height = (height * scale).round().max(1.0);
-    }
-    let mut patches = (width / 32.0).ceil() as usize * (height / 32.0).ceil() as usize;
-    if let Some(budget) = patch_budget.filter(|budget| patches > *budget) {
-        let shrink = (budget as f64 * 32.0 * 32.0 / (width * height)).sqrt();
-        let scaled_width = width * shrink / 32.0;
-        let scaled_height = height * shrink / 32.0;
-        let adjusted = shrink
-            * (scaled_width.floor() / scaled_width).min(scaled_height.floor() / scaled_height);
-        let resized_width = (width * adjusted).floor() as u32;
-        let resized_height = (height * adjusted).floor() as u32;
-        // Extreme aspect ratios can round one side to zero; use the budget,
-        // not a zero-token image or an iterative one-percent shrink loop.
-        patches = if resized_width == 0 || resized_height == 0 {
-            budget
-        } else {
-            (ceil_div_u32(resized_width, 32) * ceil_div_u32(resized_height, 32)).min(budget)
-        };
-    }
-    (patches as f64 * multiplier).ceil() as usize
-}
-
-fn estimate_anthropic_image_tokens(model: &str, width: u32, height: u32) -> usize {
-    let lower = model.to_ascii_lowercase();
-    let high_resolution_opus = lower.contains("opus")
-        && (lower.contains("4.7")
-            || lower.contains("4-7")
-            || lower.contains("4.8")
-            || lower.contains("4-8"));
-    let cap = if high_resolution_opus { 4_784 } else { 1_600 };
-    ((width.max(1) as f64 * height.max(1) as f64) / 750.0)
-        .ceil()
-        .min(cap as f64) as usize
-}
-
-fn estimate_gemini_image_tokens(width: u32, height: u32) -> usize {
-    if width <= 384 && height <= 384 {
-        return 258;
-    }
-    let tiles = ceil_div_u32(width.max(1), 768) * ceil_div_u32(height.max(1), 768);
-    tiles.max(1) * 258
-}
-
-/// Display measurement of the exact request, including model-specific image costs.
+#[cfg(test)]
 pub(super) fn measure_request_segments(
     messages: &[Value],
     tools: &[crate::mcp::ChatToolDefinition],
     provider: Option<&ModelProvider>,
     model: &str,
 ) -> Vec<ContextUsageSegment> {
-    let mut segments =
-        crate::chat::agent::context_measure::measure_prepared_request(messages, tools);
-    let image_tokens = messages
-        .iter()
-        .map(|message| request_image_tokens(message, provider, model))
-        .sum::<usize>();
-    if image_tokens > 0 {
-        if let Some(conversation) = segments
-            .iter_mut()
-            .find(|segment| segment.id == "conversation")
-        {
-            conversation.estimated_tokens += image_tokens;
-        } else {
-            segments.push(ContextUsageSegment {
-                id: "conversation".into(),
-                label: "Conversation".into(),
-                estimated_tokens: image_tokens,
-                chars: 0,
-                color: None,
-            });
-        }
-    }
-    segments
-}
-
-/// Decode only the image header, following OMP's bounded metadata probe.
-fn image_header_dimensions(data: &str) -> Option<(u32, u32)> {
-    use base64::Engine as _;
-    const HEADER_BASE64_CHARS: usize = 65_536_usize.div_ceil(3) * 4;
-    let count = data.len().min(HEADER_BASE64_CHARS) / 4 * 4;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(&data.as_bytes()[..count])
-        .ok()?;
-    let (width, height) = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?
-        .into_dimensions()
-        .ok()?;
-    (width > 0 && height > 0).then_some((width, height))
-}
-
-fn image_url_dimensions(url: &str) -> Option<(u32, u32)> {
-    let (metadata, data) = url.strip_prefix("data:")?.split_once(',')?;
-    metadata
-        .ends_with(";base64")
-        .then(|| image_header_dimensions(data))
-        .flatten()
-}
-
-/// Estimate request image parts, never their encoded length or remote contents.
-pub(crate) fn request_image_tokens(
-    value: &Value,
-    provider: Option<&ModelProvider>,
-    model: &str,
-) -> usize {
-    match value {
-        Value::Array(values) => values
+    crate::chat::context_measure::measure_prepared_request(
+        &crate::chat::agent::history::import_history(messages.to_vec()),
+        &tools
             .iter()
-            .map(|value| request_image_tokens(value, provider, model))
-            .sum(),
-        Value::Object(object)
-            if object
-                .get("type")
-                .and_then(Value::as_str)
-                .is_some_and(|kind| agent_prepare::IMAGE_PART_TYPES.contains(&kind)) =>
-        {
-            let image = object.get("image_url");
-            let source = object.get("source");
-            let detail = image
-                .and_then(|image| image.get("detail"))
-                .or_else(|| object.get("detail"))
-                .and_then(Value::as_str);
-            let url = image
-                .and_then(|image| image.as_str().or_else(|| image.get("url")?.as_str()))
-                .or_else(|| object.get("dataUrl")?.as_str())
-                .or_else(|| source?.get("url")?.as_str());
-            let dimensions = if let Some(url) = url {
-                image_url_dimensions(url)
-            } else {
-                source
-                    .and_then(|source| source.get("data"))
-                    .or_else(|| object.get("data"))
-                    .and_then(Value::as_str)
-                    .and_then(image_header_dimensions)
-            };
-            estimate_image_tokens(provider, model, dimensions, detail)
-        }
-        Value::Object(object) => object
-            .values()
-            .map(|value| request_image_tokens(value, provider, model))
-            .sum(),
-        _ => 0,
-    }
-}
-
-/// Model/detail rules apply equally to decoded images and unknown-size budgets.
-/// OMP supplies the sizing approach; model parameters follow OpenAI's vision guide.
-pub(super) fn estimate_image_tokens(
-    provider: Option<&ModelProvider>,
-    model: &str,
-    dimensions: Option<(u32, u32)>,
-    detail: Option<&str>,
-) -> usize {
-    // Avoid allocating a lowercased provider/model descriptor for every image.
-    let identifies = |name: &str| {
-        let contains = |value: &str| {
-            value
-                .as_bytes()
-                .windows(name.len())
-                .any(|part| part.eq_ignore_ascii_case(name.as_bytes()))
-        };
-        contains(model)
-            || provider.is_some_and(|provider| {
-                contains(&provider.name)
-                    || contains(&provider.base_url)
-                    || contains(&provider.api_format)
-            })
-    };
-    if identifies("anthropic") || identifies("claude") {
-        return dimensions.map_or_else(
-            || estimate_anthropic_image_tokens(model, u32::MAX, u32::MAX),
-            |(width, height)| estimate_anthropic_image_tokens(model, width, height),
-        );
-    }
-    if identifies("gemini") || identifies("google") {
-        return dimensions.map_or(1_600, |(width, height)| {
-            estimate_gemini_image_tokens(width, height)
-        });
-    }
-
-    let patch = |budget: Option<usize>, multiplier: f64, max_dimension: u32| {
-        dimensions.map_or_else(
-            // Original detail on newer models has a rejection limit, not a
-            // resizing budget. Unknown inputs use the largest accepted count.
-            || (budget.unwrap_or(30_000) as f64 * multiplier).ceil() as usize,
-            |(width, height)| {
-                estimate_openai_patch_image_tokens(width, height, budget, multiplier, max_dimension)
-            },
-        )
-    };
-    let astra = identifies("gpt-6-astra");
-    let extended_original = astra || identifies("gpt-5.6") || identifies("gpt-5-6");
-    let v55 = identifies("gpt-5.5") || identifies("gpt-5-5");
-    let v54 = identifies("gpt-5.4") || identifies("gpt-5-4");
-    if extended_original || v55 || v54 {
-        return match detail.unwrap_or("auto") {
-            "low" if v54 => patch(Some(6_144), 1.2, 2_048),
-            "low" => patch(Some(256), 1.2, 512),
-            "high" => patch(Some(2_500), 1.2, if astra { 65_535 } else { 2_048 }),
-            "auto" if v54 => patch(Some(2_500), 1.2, 2_048),
-            _ if extended_original => patch(None, 1.2, 65_535),
-            _ => patch(Some(10_000), 1.2, 6_000),
-        };
-    }
-    if identifies("gpt-5.2") || identifies("gpt-5-2") {
-        return patch(Some(6_144), 1.2, 2_048);
-    }
-    if identifies("gpt-4.1-mini") || identifies("gpt-4-1-mini") {
-        return patch(Some(6_144), 1.62, 2_048);
-    }
-    if identifies("gpt-4.1-nano") || identifies("gpt-4-1-nano") {
-        return patch(Some(1_536), 2.46, 2_048);
-    }
-    if identifies("gpt-5-mini") {
-        return patch(Some(1_536), 1.2, 2_048);
-    }
-    if identifies("gpt-5-nano") {
-        return patch(Some(1_536), 1.5, 2_048);
-    }
-    if identifies("o4-mini") {
-        return patch(Some(1_536), 1.72, 2_048);
-    }
-    let (base, tile) = if identifies("gpt-4o-mini") {
-        (2_833, 5_667)
-    } else if identifies("gpt-5") {
-        (70, 140)
-    } else if identifies("o1") || identifies("o3") {
-        (75, 150)
-    } else if identifies("computer-use") {
-        (65, 129)
-    } else {
-        (85, 170)
-    };
-    if detail == Some("low") {
-        return base;
-    }
-    // A 2048px long side and at most 768px short side cover at most eight tiles.
-    dimensions.map_or(base + 8 * tile, |(width, height)| {
-        estimate_openai_tile_image_tokens(width, height, base, tile)
-    })
+            .map(crate::chat::model::ModelTool::from)
+            .collect::<Vec<_>>(),
+        provider,
+        model,
+    )
 }
 
 /// 解析会话的真实用量锚点：从尾部找最近一条带 `anchor_usage` 且 provider 与当前一致的 assistant。
 /// 返回 `(anchor_total_tokens, trailing_estimate)`：
 /// - `anchor_total_tokens` = 该 assistant 上次调用「整个 prompt + 该次响应」的真实 token 总数
-///   （含 output，按 provider 家族消歧，见 `context_estimate::anchor_total_tokens`）；
+///   （含 output，按 provider 家族消歧，见 `crate::chat::model::context_usage::anchor_total_tokens`）；
 /// - `trailing_estimate` = 该 assistant **之后**（不含它本身，其 output 已计入锚点）到末尾所有消息的估算。
 ///
 /// provider 与 `conversation.provider_id` 不一致（切换过供应商，计数口径不可比）、锚点消息之后发生过
 /// 压缩（消息序列已变，旧计数失真，R4）或无 usage → `(None, 0)`，调用方回落纯字符估算。
-/// 对齐 `context_estimate::effective_context_tokens` 的锚点口径。
+/// 对齐 `crate::chat::model::context_usage::effective_context_tokens` 的锚点口径。
 pub(super) fn resolve_usage_anchor(
     conversation: &Conversation,
     provider: Option<&ModelProvider>,
@@ -753,8 +546,7 @@ pub(super) fn resolve_usage_anchor(
                     return None;
                 }
             }
-            let tokens =
-                crate::chat::agent::context_estimate::anchor_total_tokens(usage, api_format);
+            let tokens = crate::chat::model::context_usage::anchor_total_tokens(usage, api_format);
             tokens.map(|total| (idx, total))
         });
     match anchor {
@@ -762,7 +554,7 @@ pub(super) fn resolve_usage_anchor(
             // trailing = 锚点消息**之后**的消息（锚点消息本身的 output 已计入 total，故 idx+1..）。
             let trailing = conversation.messages[idx + 1..]
                 .iter()
-                .map(crate::chat::agent::compaction::estimate_chat_message_tokens)
+                .map(crate::chat::context_policy::estimate_chat_message_tokens)
                 .sum();
             (Some(total), trailing)
         }
@@ -779,6 +571,7 @@ pub(super) fn conversation_cache_usage(
     for (idx, message) in conversation.messages.iter().enumerate() {
         if message.role != "assistant"
             || message.id.starts_with("subagent-result-")
+            || message.irc_message.is_some()
             || clear_until.is_some_and(|end| idx <= end)
             || group_answer_excluded_from_context(conversation, message)
         {
@@ -853,8 +646,7 @@ pub(super) async fn compute_context_state(
     let settings = state.settings_read().clone();
     let provider = settings.get_provider(&conversation.provider_id).cloned();
     let live = state.chat_runtime().context_measurement(&conversation.id);
-    let measurement =
-        crate::chat::agent::context_measure::resolve_display(conversation, live.as_ref());
+    let measurement = crate::chat::context_measure::resolve_display(conversation, live.as_ref());
     let reported_context_tokens = measurement.reported_tokens;
     let segments = measurement.segments;
     let estimated_input_tokens = segments
@@ -868,7 +660,7 @@ pub(super) async fn compute_context_state(
             .iter()
             .any(|message| message.id == live.message_id && message.cache_pair_input.is_some())
     }) {
-        crate::chat::agent::context_measure::add_cache_pairs(&mut cache, live.run_cache);
+        crate::chat::model::context_usage::add_cache_pairs(&mut cache, live.run_cache);
     }
     let cache_hit_rate = cache.map(|(input, read)| read as f64 / input as f64);
     let (context_window_tokens, context_window_estimated) =
@@ -897,8 +689,14 @@ pub(super) async fn compute_context_state(
         estimated_input_tokens,
         context_window_tokens: Some(context_window_tokens),
         context_window_estimated,
-        auto_compact_threshold_tokens: Some(crate::chat::agent::compaction::auto_compact_budget(
+        // Same threshold the run uses, so the meter matches when compaction fires.
+        auto_compact_threshold_tokens: Some(kivio_agent_sdk::context::request_context_budget(
             context_window_tokens,
+            crate::chat::model_metadata::chat_max_output_tokens_on_wire(
+                provider.as_ref(),
+                &conversation.model,
+                settings.chat.max_output_tokens,
+            ),
         )),
         usage_ratio,
         status,
@@ -926,19 +724,109 @@ pub(super) async fn compute_context_state(
     })
 }
 
+/// Manual compaction of the whole live history. Returns `false` when there is too little
+/// history to summarize. The summary and exact remaining body are persisted together by
+/// the conversation CAS.
 pub(super) async fn compress_conversation_context(
     app: &AppHandle,
     state: &State<'_, AppState>,
     conversation: &mut Conversation,
 ) -> Result<bool, String> {
+    crate::chat::session_history::ensure_migrated(conversation)?;
     let settings = state.settings_read().clone();
-    crate::chat::agent::compaction::compact_conversation(
-        app,
+    let (provider_id, model) =
+        settings.effective_compression_model_for_session(Some(crate::settings::SessionModel {
+            provider_id: &conversation.provider_id,
+            model: &conversation.model,
+        }));
+    let provider = settings
+        .get_provider(&provider_id)
+        .ok_or("Compression provider not found")?;
+    // Do not reopen historical videos for a summary. Image projection happens
+    // only on the summary request copy, leaving retained recent images intact.
+    let messages =
+        build_chat_api_messages_with_video(Some(app), "", conversation, None, None, &[], false)?;
+    let until = conversation
+        .messages
+        .last()
+        .ok_or("没有足够的历史可以压缩")?
+        .id
+        .clone();
+    let runtime_messages = crate::chat::agent::history::import_history(messages.clone());
+    let outcome = summarize_runtime_history(
         state.inner(),
-        &settings,
-        conversation,
+        provider,
+        &model,
+        &runtime_messages,
+        false,
+        &[],
+        chat_max_output_tokens_for_model(Some(provider), &model).unwrap_or(SUMMARY_OUTPUT_TOKENS),
+        &conversation.id,
+        &until,
+        None,
+        None,
     )
-    .await
+    .await;
+    let (compacted, text) = match outcome {
+        kivio_agent_sdk::context::CompactOutcome::Compacted(plan, text) => {
+            let mut history = crate::chat::session_history::history(conversation)?;
+            history.compact(plan.clone())?;
+            conversation
+                .builtin_history
+                .as_mut()
+                .expect("Migrated history")
+                .snapshot = history.snapshot()?;
+            let mut projected = runtime_messages;
+            projected.splice(plan.covered, plan.replacement);
+            (
+                crate::chat::agent::history::export_history(&projected),
+                text,
+            )
+        }
+        kivio_agent_sdk::context::CompactOutcome::Skipped => return Ok(false),
+        kivio_agent_sdk::context::CompactOutcome::Cancelled
+        | kivio_agent_sdk::context::CompactOutcome::Failed => {
+            return Err("上下文压缩失败，原有历史保持不变".into())
+        }
+    };
+    let created_at = chrono::Local::now().timestamp();
+    let before = estimate_messages_tokens(&messages);
+    let after = estimate_messages_tokens(&compacted);
+    let source_ids = accumulate_source_ids(conversation, &until);
+    let ledger = crate::chat::file_ledger::build_for_boundary(conversation, &until);
+    conversation.context_state.summary = Some(ConversationContextSummary {
+        id: format!("ctxsum_{}", uuid::Uuid::new_v4()),
+        content: text.clone(),
+        source_message_ids: source_ids.clone(),
+        source_until_message_id: until.clone(),
+        token_estimate_before: before,
+        token_estimate_after: agent_prepare::estimate_tokens(&text),
+        created_at,
+        provider_id,
+        model,
+        stale: false,
+        file_ledger: (!ledger.is_empty()).then_some(ledger),
+        replay: None,
+    });
+    conversation.context_state.last_compressed_at = Some(created_at);
+    conversation.context_state.compressed_message_count = source_ids.len();
+    conversation.context_state.compression_count += 1;
+    conversation
+        .context_state
+        .compaction_boundaries
+        .push(CompactionBoundaryRecord {
+            id: format!("ctxbd_{}", uuid::Uuid::new_v4()),
+            source_until_message_id: until.clone(),
+            display_after_message_id: Some(until),
+            token_estimate_before: before,
+            token_estimate_after: after,
+            summary_content: text,
+            trigger: "manual".to_string(),
+            created_at,
+        });
+    conversation.context_state.warning =
+        decay_warning_for(conversation.context_state.compression_count);
+    Ok(true)
 }
 
 pub(super) fn emit_chat_context_state(
@@ -1124,6 +1012,90 @@ pub(crate) fn build_chat_api_messages(
 }
 
 /// Text-only replay must not reopen or encode historical videos just to discard them later.
+pub(crate) fn project_canonical_history(
+    app: Option<&AppHandle>,
+    conversation_id: &str,
+    history: &[crate::chat::agent::history::RuntimeMessage],
+    include_video: bool,
+) -> Result<Vec<crate::chat::agent::history::RuntimeMessage>, String> {
+    use crate::chat::model::MessagePart;
+    let mut projected = history.to_vec();
+    let mut remaining_video_bytes = crate::chat::video::MAX_VIDEO_BYTES;
+    for message in &mut projected {
+        let Some(model) = message.model_message_mut() else {
+            continue;
+        };
+        for part in &mut model.content {
+            if let MessagePart::Text { text } | MessagePart::ToolResult { content: text, .. } = part
+            {
+                *text = sanitize_image_payloads_for_model(text);
+            }
+        }
+        if !include_video {
+            for part in &mut model.content {
+                if let MessagePart::Video { path, .. } = part {
+                    *part = MessagePart::Text { text: format!("[Video attachment: {}. Raw video is not included. Use saved observations or video analysis when needed. Never invent contents.]", path.as_deref().unwrap_or("video")) };
+                }
+            }
+        }
+        if let Some(app) = app {
+            for part in &mut model.content {
+                if let MessagePart::Video {
+                    data,
+                    path: Some(reference),
+                    ..
+                } = part
+                {
+                    if data.is_empty() {
+                        let directory = crate::chat::storage::conversation_attachments_dir(
+                            app,
+                            conversation_id,
+                        )?;
+                        let reference_path = PathBuf::from(reference.as_str());
+                        let relative = if reference_path.is_absolute() {
+                            reference_path.strip_prefix(&directory).map_err(|_| {
+                                "Video reference is outside conversation attachments"
+                            })?
+                        } else {
+                            reference_path.as_path()
+                        };
+                        if relative.components().count() != 1
+                            || !matches!(
+                                relative.components().next(),
+                                Some(std::path::Component::Normal(_))
+                            )
+                        {
+                            return Err("Invalid conversation video reference".into());
+                        }
+                        let path = crate::chat::attachments::resolve_attachment_file_path(
+                            app,
+                            Some(conversation_id),
+                            reference,
+                        )?;
+                        let value =
+                            crate::chat::video::content_part(&path, &mut remaining_video_bytes)?;
+                        let parsed = crate::chat::session_history::import_legacy(
+                            &serde_json::json!({"role":"user", "content":[value]}),
+                        )?;
+                        let mut hydrated =
+                            parsed.model_message().expect("Video model message").content[0].clone();
+                        if let MessagePart::Video { path, .. } = &mut hydrated {
+                            *path = Some(reference.clone());
+                        }
+                        *part = hydrated;
+                    }
+                }
+            }
+            crate::chat::attachments::rehydrate_model_message_images(
+                app,
+                conversation_id,
+                std::slice::from_mut(model),
+            );
+        }
+    }
+    Ok(projected)
+}
+
 pub(crate) fn build_chat_api_messages_with_video(
     app: Option<&AppHandle>,
     system_prompt: &str,
@@ -1133,6 +1105,13 @@ pub(crate) fn build_chat_api_messages_with_video(
     last_user_image_paths: &[PathBuf],
     include_video: bool,
 ) -> Result<Vec<Value>, String> {
+    if let Some(canonical) = &conversation.builtin_history {
+        let mut history = canonical.snapshot.history().clone();
+        history.set_system_prompt(system_prompt);
+        return Ok(crate::chat::agent::history::export_history(
+            &project_canonical_history(app, &conversation.id, history.context(), include_video)?,
+        ));
+    }
     let mut messages = vec![serde_json::json!({
         "role": "system",
         "content": system_prompt,
@@ -1149,13 +1128,13 @@ pub(crate) fn build_chat_api_messages_with_video(
             let mut tail: Vec<Value> = replay
                 .messages
                 .iter()
-                .filter(|m| crate::chat::agent::compaction::is_replayable(m))
+                .filter(|m| crate::chat::context_policy::is_replayable(m))
                 .cloned()
                 .collect();
             snapshot_reports.extend(
                 tail.iter()
                     .filter_map(|m| {
-                        m[crate::chat::sub_agent::control::REPORT_MESSAGE_ID_KEY].as_str()
+                        m[crate::chat::sub_agent::delivery::REPORT_MESSAGE_ID_KEY].as_str()
                     })
                     .map(str::to_string),
             );
@@ -1189,9 +1168,18 @@ pub(crate) fn build_chat_api_messages_with_video(
             message.content.as_str()
         };
         let sanitized_content = sanitize_image_payloads_for_model(content);
+        if let Some(incoming) = message.irc_message.as_ref() {
+            if !incoming.observation {
+                messages.push(tag_ui_message_id(
+                    crate::chat::sub_agent::view::model_input(incoming),
+                    &message.id,
+                ));
+            }
+            continue;
+        }
         if message.role == "assistant" && message.id.starts_with("subagent-result-") {
             messages.push(tag_ui_message_id(
-                crate::chat::sub_agent::control::report_input(&sanitized_content),
+                crate::chat::sub_agent::delivery::report_input(&sanitized_content),
                 &message.id,
             ));
             continue;

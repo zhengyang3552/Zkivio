@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ExternalModelSelector, RuntimePicker } from './RuntimePicker'
 import { LAST_AGENT_RUNTIME_KEY } from './lastAgentRuntime'
 import type { AgentRuntimeConfig } from './types'
+import type { ExternalAgentModels } from '../api/externalCliSettings'
 
 const detectModels = vi.fn()
 const detectAgents = vi.fn()
@@ -22,6 +23,85 @@ const runtime: AgentRuntimeConfig = {
 }
 
 describe('ExternalModelSelector', () => {
+  it('OpenCode exposes each model’s variants, supports Auto, and clears effort for models without variants', async () => {
+    const onModelChange = vi.fn()
+    const selected: AgentRuntimeConfig = { kind: 'external', externalAgentId: 'opencode', externalModel: 'custom/reasoner', externalReasoning: 'low' }
+    detectModels.mockResolvedValue({
+      models: [{ id: 'custom/reasoner', label: 'custom/reasoner' }, { id: 'custom/plain', label: 'custom/plain' }],
+      source: 'probed', reasoningOptions: [],
+      reasoningByModel: {
+        'custom/reasoner': [{ id: 'default', label: 'Default' }, { id: 'low', label: 'Low' }, { id: 'custom-budget', label: 'Custom budget' }],
+        'custom/plain': [],
+      },
+    })
+    const view = render(<ExternalModelSelector agentRuntime={selected} onModelChange={onModelChange} />)
+    fireEvent.click(await screen.findByRole('button', { name: /思考等级/ }))
+    fireEvent.click(screen.getByRole('menuitemradio', { name: 'Custom budget' }))
+    expect(onModelChange).toHaveBeenLastCalledWith('custom/reasoner', 'custom-budget')
+    view.rerender(<ExternalModelSelector agentRuntime={{ ...selected, externalReasoning: 'custom-budget' }} onModelChange={onModelChange} />)
+    fireEvent.click(screen.getByRole('button', { name: /思考等级/ }))
+    fireEvent.click(screen.getByRole('menuitemradio', { name: /CLI 默认/ }))
+    expect(onModelChange).toHaveBeenLastCalledWith('custom/reasoner', 'default')
+    fireEvent.click(screen.getByRole('button', { name: 'reasoner' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'custom/plain' }))
+    expect(onModelChange).toHaveBeenLastCalledWith('custom/plain', null)
+    view.rerender(<ExternalModelSelector agentRuntime={{ ...selected, externalModel: 'custom/plain', externalReasoning: null }} onModelChange={onModelChange} />)
+    expect(screen.queryByRole('button', { name: /思考等级/ })).not.toBeInTheDocument()
+  })
+
+  it('shows saved models during refresh without restoring a stale selection or overwriting a user choice', async () => {
+    const onModelChange = vi.fn()
+    let finish: (value: ExternalAgentModels) => void = () => {}
+    detectModels.mockImplementation((_agent, _conversation, _force, onSnapshot) => {
+      onSnapshot({ models: [{ id: 'saved', label: 'Saved' }], reasoningOptions: [], source: 'probed', currentModel: 'saved', refreshing: true })
+      return new Promise<ExternalAgentModels>((resolve) => { finish = resolve })
+    })
+    render(<ExternalModelSelector agentRuntime={runtime} onModelChange={onModelChange} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Saved' }))
+    expect(screen.queryByText('正在探测模型…')).not.toBeInTheDocument()
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
+    expect(onModelChange).not.toHaveBeenCalled()
+    fireEvent.click(screen.getAllByRole('button', { name: 'Saved' }).at(-1)!)
+    expect(onModelChange).toHaveBeenCalledWith('saved', null)
+    await act(async () => finish({ models: [{ id: 'new', label: 'New' }], reasoningOptions: [], reasoningByModel: {}, source: 'probed', currentModel: 'new' }))
+    expect(onModelChange).toHaveBeenCalledTimes(1)
+  })
+
+  it('discards both snapshot and refresh callbacks after unmount', async () => {
+    const onModelChange = vi.fn()
+    let snapshot: (value: ExternalAgentModels) => void = () => {}
+    let finish: (value: ExternalAgentModels) => void = () => {}
+    detectModels.mockImplementation((_agent, _conversation, _force, onSnapshot) => {
+      snapshot = onSnapshot
+      return new Promise<ExternalAgentModels>((resolve) => { finish = resolve })
+    })
+    const view = render(<ExternalModelSelector agentRuntime={runtime} onModelChange={onModelChange} />)
+    view.unmount()
+    const result: ExternalAgentModels = { models: [{ id: 'late', label: 'Late' }], reasoningOptions: [], reasoningByModel: {}, source: 'probed', currentModel: 'late' }
+    await act(async () => { snapshot({ ...result, refreshing: true }); finish(result) })
+    expect(onModelChange).not.toHaveBeenCalled()
+  })
+
+  it('clears the old catalog when changing conversations and ignores its late refresh', async () => {
+    const onModelChange = vi.fn()
+    let finishOld: (value: ExternalAgentModels) => void = () => {}
+    detectModels.mockImplementation((_agent, conversation, _force, onSnapshot) => {
+      if (conversation === 'old') {
+        onSnapshot({ models: [{ id: 'old', label: 'Old project' }], reasoningOptions: [], source: 'probed', currentModel: 'old', refreshing: true })
+        return new Promise<ExternalAgentModels>((resolve) => { finishOld = resolve })
+      }
+      return new Promise<ExternalAgentModels>(() => {})
+    })
+    const view = render(<ExternalModelSelector agentRuntime={runtime} conversationId="old" onModelChange={onModelChange} />)
+    await screen.findByRole('button', { name: 'Old project' })
+    view.rerender(<ExternalModelSelector agentRuntime={runtime} conversationId="new" onModelChange={onModelChange} />)
+    fireEvent.click(screen.getByRole('button'))
+    expect(screen.queryByText('Old project')).not.toBeInTheDocument()
+    await act(async () => finishOld({ models: [{ id: 'late', label: 'Late' }], reasoningOptions: [], reasoningByModel: {}, source: 'probed', currentModel: 'late' }))
+    expect(screen.queryByText('Late')).not.toBeInTheDocument()
+    expect(onModelChange).not.toHaveBeenCalled()
+  })
+
   it('toggles the catalog fast tier with a bolt button without changing model or effort', async () => {
     const onModelChange = vi.fn()
     detectModels.mockResolvedValue({ models: [{ id: 'gpt-test', label: 'Test model', capabilities: { serviceTiers: [{ id: 'priority', label: 'Fast' }] } }],
@@ -100,7 +180,7 @@ describe('ExternalModelSelector', () => {
     act(() => {
       fireEvent.click(screen.getByRole('button'))
     })
-    expect(screen.getByText('探测失败，显示默认列表')).toBeInTheDocument()
+    expect(screen.getByText('刷新失败，保留当前列表')).toBeInTheDocument()
     expect(screen.getByRole('status')).toHaveTextContent('boom')
 
     // 点重试 → 以 force=true 重探。
@@ -130,7 +210,7 @@ describe('ExternalModelSelector', () => {
     act(() => {
       fireEvent.click(screen.getByRole('button'))
     })
-    expect(screen.queryByText('探测失败，显示默认列表')).not.toBeInTheDocument()
+    expect(screen.queryByText('刷新失败，保留当前列表')).not.toBeInTheDocument()
     expect(screen.getByText('gpt-5')).toBeInTheDocument()
   })
 

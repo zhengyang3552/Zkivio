@@ -1,4 +1,5 @@
 import type { ChatRetryStatusPayload } from '../generated/chatProtocol'
+import { record } from '../api/subagents'
 
 export interface ConversationStreamSnapshot {
   runId: string | null
@@ -34,6 +35,31 @@ export function acceptStreamRun(
   return true
 }
 
+export function isTerminalSubagentStatus(status: unknown): boolean {
+  return status === 'completed' || status === 'failed' || status === 'aborted' || status === 'cancelled'
+}
+
+export function mergeSubagentEntry(previous: unknown, next: unknown): Record<string, unknown> {
+  const before = record(previous)
+  const after = record(next)
+  const oldGeneration = typeof before.generation === 'number' ? before.generation : null
+  const newGeneration = typeof after.generation === 'number' ? after.generation : null
+  if (oldGeneration !== null && newGeneration !== null && newGeneration < oldGeneration) return before
+  if (oldGeneration !== null && newGeneration !== null && newGeneration > oldGeneration) return after
+  if (before.runId && after.runId && before.runId !== after.runId) return before
+  if (isTerminalSubagentStatus(before.status)
+    || (before.status === 'running' && (after.status === 'pending' || after.status === 'queued'))) return before
+  return { ...before, ...after }
+}
+
+function mergeSubagentEntries(previous: unknown, next: unknown): Record<string, unknown> {
+  const merged = { ...record(previous) }
+  for (const [id, value] of Object.entries(record(next))) {
+    merged[id] = mergeSubagentEntry(merged[id], value)
+  }
+  return merged
+}
+
 /** 后到的 tool record 覆盖已有的，但**不许用「没有」覆盖「有」**（目前只针对
  *  `structured_content`：那是各类专属卡片的载荷）。
  *
@@ -48,8 +74,20 @@ export function mergeToolRecord(
   if ('result_preview' in next || 'resultPreview' in next) {
     merged.result_preview = merged.resultPreview = next.result_preview ?? next.resultPreview
   }
-  const structured = next.structured_content ?? next.structuredContent
-    ?? previous.structured_content ?? previous.structuredContent
+  const previousStructured = previous.structured_content ?? previous.structuredContent
+  const nextStructured = next.structured_content ?? next.structuredContent
+  let structured = nextStructured ?? previousStructured
+  if (previousStructured && typeof previousStructured === 'object' && !Array.isArray(previousStructured)
+    && 'subagentProgressByTask' in previousStructured
+    && nextStructured && typeof nextStructured === 'object' && !Array.isArray(nextStructured)) {
+    structured = {
+      ...nextStructured,
+      subagentProgressByTask: mergeSubagentEntries(
+        previousStructured.subagentProgressByTask,
+        'subagentProgressByTask' in nextStructured ? nextStructured.subagentProgressByTask : undefined,
+      ),
+    }
+  }
   if (structured !== undefined) {
     merged.structured_content = structured
     merged.structuredContent = structured

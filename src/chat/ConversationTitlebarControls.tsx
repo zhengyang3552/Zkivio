@@ -2,17 +2,21 @@ import { memo } from 'react'
 import { ExternalLink } from 'lucide-react'
 import { IconButton } from '../components/Button'
 import { i18n, type Lang } from '../components/i18n'
-import { BackgroundJobsIndicator } from './BackgroundJobsIndicator'
 import { ExternalModelSelector, RuntimePicker } from './RuntimePicker'
 import { ModelSelector } from './ModelSelector'
 import { PermissionPicker } from './PermissionPicker'
 import { ExternalCliAccount } from './ExternalCliAccount'
 import { ThinkingLevelSelector } from './ThinkingLevelSelector'
 import { SidebarToggleIcon } from './SidebarToggleIcon'
-import type { AgentRuntimeConfig, ThinkingLevel } from './types'
+import { usesNativeTitlebar } from './platform'
+import { WorkspaceActionsMenu, type WorkspaceEnvironment } from './dock/WorkspaceActionsMenu'
+import { ConversationHistoryBranches, type HistoryBranchActions } from './ConversationHistoryBranches'
+import type { WorkspaceUsageSource } from './dock/WorkspaceUsageSection'
+import type { AgentRuntimeConfig, ConversationContextState, DetectedExternalAgent, ThinkingLevel } from './types'
 
 export interface ConversationTitlebarControlsProps {
   activeAgentRuntime: AgentRuntimeConfig
+  externalAgent?: DetectedExternalAgent
   conversationId: string | null
   /** 有消息、或主窗已被弹出占住：锁死 kind / agent。 */
   runtimeLocked: boolean
@@ -33,13 +37,23 @@ export interface ConversationTitlebarControlsProps {
   /** 当前会话有运行中的回合：锁住 CLI 沙盒档位。 */
   busy: boolean
   onOpenPopout: (conversationId: string) => void
-  onOpenDockTasks: () => void
   onToggleDock: () => void
+  /** 会话工作目录；无项目对话也可能有（Git 仍只给项目对话）。 */
+  workdir: string
+  /** 关联项目名；无项目对话不显示 Git。 */
+  projectName: string | null
+  onOpenGitPanel: () => void
+  onOpenTasks: () => void
+  historyBranches?: HistoryBranchActions | null
+  environment?: WorkspaceEnvironment | null
+  usage?: WorkspaceUsageSource | null
+  contextState?: ConversationContextState | null
 }
 
 /** 会话页顶栏控件。非 mac 渲染进全宽标题栏带，mac 仍留在主区 52px 顶栏。 */
 export const ConversationTitlebarControls = memo(function ConversationTitlebarControls({
   activeAgentRuntime,
+  externalAgent,
   conversationId,
   runtimeLocked,
   usesExternalRuntime,
@@ -58,9 +72,18 @@ export const ConversationTitlebarControls = memo(function ConversationTitlebarCo
   onSandboxChange,
   busy,
   onOpenPopout,
-  onOpenDockTasks,
   onToggleDock,
+  workdir,
+  projectName,
+  onOpenGitPanel,
+  onOpenTasks,
+  historyBranches,
+  environment,
+  usage,
+  contextState,
 }: ConversationTitlebarControlsProps) {
+  // 工作区面板对所有 agent 对话可用；无项目对话里不含 Git，且默认收起（见 WorkspaceActionsMenu）。
+  const showWorkspace = !usesChatRuntime
   return (
     <>
       <div className="flex min-w-0 items-center gap-1">
@@ -107,17 +130,9 @@ export const ConversationTitlebarControls = memo(function ConversationTitlebarCo
             sandboxLocked={busy}
           />
         </div>
-        {!usesChatRuntime && (
-          <div className="shrink-0" data-tauri-drag-region="false">
-            <BackgroundJobsIndicator
-              conversationId={conversationId}
-              onOpen={onOpenDockTasks}
-            />
-          </div>
-        )}
         {usesExternalRuntime && (
           <div className="shrink-0" data-tauri-drag-region="false">
-            <ExternalCliAccount agentId={activeAgentRuntime.externalAgentId ?? ''} conversationId={conversationId} />
+            <ExternalCliAccount agent={externalAgent} conversationId={conversationId} />
           </div>
         )}
       </div>
@@ -135,7 +150,13 @@ export const ConversationTitlebarControls = memo(function ConversationTitlebarCo
             </IconButton>
           </div>
         )}
-        {!usesChatRuntime && !dockOpen && (
+        {!showWorkspace && conversationId && historyBranches && (
+          <ConversationHistoryBranches conversationId={conversationId} lang={uiLang} {...historyBranches} />
+        )}
+        {showWorkspace && (
+          <WorkspaceActionsMenu workdir={workdir} projectName={projectName} conversationId={conversationId} dockOpen={dockOpen} lang={uiLang} onOpenGitPanel={onOpenGitPanel} onOpenTasks={onOpenTasks} historyBranches={historyBranches} environment={environment} usage={usage} contextState={contextState} />
+        )}
+        {usesNativeTitlebar && !usesChatRuntime && !dockOpen && (
           <div className="shrink-0" data-tauri-drag-region="false">
             <IconButton
               label={i18n[uiLang].dockToggle}

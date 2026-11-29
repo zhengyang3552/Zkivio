@@ -3,10 +3,10 @@ import ReactDOM from 'react-dom/client'
 import App from './App.tsx'
 import './styles/app.css'
 import 'streamdown/styles.css'
+import './browserDefaults'
 import { isTauriRuntime } from './api/tauri'
 import { startBackendSettingsSync } from './api/settingsCache'
 import { startModelDatabaseSync } from './data/modelDatabaseSync'
-import { restoreBackupInterface } from './api/backupInterface'
 
 if (isTauriRuntime()) {
   const backendSettingsSync = startBackendSettingsSync().catch((error) => {
@@ -15,9 +15,6 @@ if (isTauriRuntime()) {
   })
   if (import.meta.hot) import.meta.hot.dispose(() => { void backendSettingsSync.then((stop) => stop()) })
 }
-
-// 屏蔽 WebView 原生右键菜单（Back/Reload/Inspect）
-document.addEventListener('contextmenu', (e) => e.preventDefault())
 
 // React 应用入口文件
 // 使用 createRoot 将 App 组件挂载到 DOM 的 #root 元素上
@@ -30,7 +27,7 @@ function mountApp() {
 }
 
 if (isTauriRuntime()) {
-  void restoreBackupInterface().then(() => startModelDatabaseSync()).then((stop) => {
+  void startModelDatabaseSync().then((stop) => {
     if (import.meta.hot) import.meta.hot.dispose(stop)
     mountApp()
   }).catch((error) => {
@@ -40,5 +37,9 @@ if (isTauriRuntime()) {
     root.textContent = '本地数据加载失败，请重新打开窗口。 / Local data failed to load. Reopen this window.'
   })
 } else {
-  mountApp()
+  // 浏览器预览没有后端目录，挂载前加载打包内的那份；加载失败也照常挂载（模型信息显示为未知）。
+  void import('./data/bundledModelDatabase')
+    .then((module) => module.loadBundledModelDatabase())
+    .catch((error) => console.error('[startup] could not load bundled model database', error))
+    .then(mountApp)
 }

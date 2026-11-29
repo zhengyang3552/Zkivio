@@ -1,3 +1,7 @@
+pub use crate::chat::model::ModelArtifact as ChatToolArtifact;
+use crate::chat::model::ModelTool;
+use crate::chat::tools::{ArgumentPolicy, ToolTimeout};
+
 use serde::{Deserialize, Serialize};
 
 use crate::settings::{ChatMcpServer, ChatNativeToolsConfig};
@@ -36,6 +40,17 @@ pub fn resolve_reserved_wire_alias(name: &str) -> &str {
 /// **方向与 `RESERVED_WIRE_ALIASES` 相反**：wire 别名是"内部名 → 模型可见名"（改对外暴露）；
 /// 这里是"旧输入名 → 现内部名"（把历史输入规整到现工具），**不参与**工具声明/提示词渲染。
 const LEGACY_TOOL_ALIASES: &[(&str, &str)] = &[
+    ("schedule_create", "schedule"),
+    ("schedule_list", "schedule"),
+    ("schedule_update", "schedule"),
+    ("schedule_delete", "schedule"),
+    ("automation_list", "automation"),
+    ("automation_get", "automation"),
+    ("automation_upsert", "automation"),
+    ("automation_set_enabled", "automation"),
+    ("automation_run", "automation"),
+    ("automation_runs", "automation"),
+    ("automation_delete", "automation"),
     ("read_file", "read"), // 对外名缩短前的文件工具
     ("write_file", "write"),
     ("edit_file", "edit"),
@@ -59,6 +74,20 @@ pub fn canonical_tool_name(name: &str) -> &str {
         .unwrap_or(name)
 }
 
+/// Preserve the action implied by a historical tool call before schema/policy checks.
+pub(crate) fn inject_legacy_tool_action(name: &str, arguments: &mut serde_json::Value) {
+    let canonical = canonical_tool_name(name);
+    if matches!(canonical, "automation" | "schedule") && canonical != name {
+        if let (Some(action), Some(object)) = (
+            name.strip_prefix(canonical)
+                .and_then(|s| s.strip_prefix('_')),
+            arguments.as_object_mut(),
+        ) {
+            object.insert("action".into(), action.into());
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatToolDefinition {
@@ -76,7 +105,39 @@ pub struct ChatToolDefinition {
     pub output_schema: Option<serde_json::Value>,
 }
 
+impl From<&ChatToolDefinition> for ModelTool {
+    fn from(tool: &ChatToolDefinition) -> Self {
+        Self {
+            name: tool.openai_tool_name(),
+            description: tool.description.clone(),
+            input_schema: tool.input_schema.clone(),
+        }
+    }
+}
+
 impl ChatToolDefinition {
+    pub(crate) fn for_run(
+        &self,
+        settings: &crate::settings::Settings,
+    ) -> crate::chat::tools::ToolDefinition {
+        let model = ModelTool::from(self);
+        crate::chat::tools::ToolDefinition {
+            declared: !crate::chat::tool_on_demand::is_on_demand(self),
+            key: self.id.clone(),
+            aliases: LEGACY_TOOL_ALIASES.iter().filter(|(_, to)| *to == self.name || *to == model.name)
+                .map(|(from, _)| (*from).into()).collect(),
+            model,
+            label: crate::chat::tools::ToolLabel {
+                name: self.name.clone(), source: self.source.clone(), server_id: self.server_id.clone(), sensitive: self.sensitive,
+            },
+            parallel_safe: self.parallel_safe() && !crate::chat::tool_runtime::tool_requires_approval(settings, self),
+            checkpoint_before_dispatch: self.source == "native" && self.name == crate::chat::sub_agent::TASK_TOOL_NAME,
+            speculative: self.source == "native" && self.name == crate::chat::sub_agent::TASK_TOOL_NAME,
+            argument_limit: (self.openai_tool_name() == "present_artifacts").then_some(PRESENT_ARTIFACTS_ARGUMENTS_MAX_CHARS),
+            argument_limit_error: (self.openai_tool_name() == "present_artifacts").then(|| format!("{} arguments are too large. Pass only artifact_ids or paths; never file contents, base64, or data URLs.", self.name)),
+        }
+    }
+
     pub fn openai_tool_name(&self) -> String {
         wire_tool_name(
             &self.source,
@@ -97,6 +158,38 @@ impl ChatToolDefinition {
         })
     }
 
+    pub fn timeout_policy(&self) -> ToolTimeout {
+        match self.source.as_str() {
+            "native" => super::native_registry::find_entry(&self.name)
+                .map_or(ToolTimeout::Default, |entry| entry.timeout),
+            "mixer" => match self.name.as_str() {
+                "mixer_video_analysis" => ToolTimeout::AtLeast(300_000),
+                "mixer_generate_image" => {
+                    ToolTimeout::AtLeast(crate::chat::image_generation::IMAGE_GENERATION_TIMEOUT_MS)
+                }
+                _ => ToolTimeout::Default,
+            },
+            _ => ToolTimeout::Default,
+        }
+    }
+
+    pub fn argument_policy(&self) -> ArgumentPolicy {
+        if self.source == "native" {
+            return super::native_registry::find_entry(&self.name)
+                .map_or(ArgumentPolicy::Schema, |entry| entry.arguments);
+        }
+        ArgumentPolicy::Schema
+    }
+
+    pub fn parallel_safe(&self) -> bool {
+        match self.source.as_str() {
+            "native" => super::native_registry::find_entry(&self.name)
+                .is_some_and(|entry| entry.parallel_safe),
+            "mcp" => self.is_read_only_tool(),
+            _ => false,
+        }
+    }
+
     pub fn read_only_hint(&self) -> Option<bool> {
         annotation_bool(self.annotations.as_ref(), "readOnlyHint")
     }
@@ -107,6 +200,32 @@ impl ChatToolDefinition {
 
     pub fn open_world_hint(&self) -> Option<bool> {
         annotation_bool(self.annotations.as_ref(), "openWorldHint")
+    }
+
+    pub fn read_only_actions(&self) -> &'static [&'static str] {
+        if self.source != "native" {
+            return &[];
+        }
+        super::native_registry::find_entry(&self.name).map_or(&[], |entry| entry.read_only_actions)
+    }
+
+    pub fn has_read_only_calls(&self) -> bool {
+        self.is_read_only_tool() || !self.read_only_actions().is_empty()
+    }
+
+    pub fn is_read_only_call(&self, arguments: &serde_json::Value) -> bool {
+        self.is_read_only_tool()
+            || arguments
+                .get("action")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|action| self.read_only_actions().contains(&action))
+    }
+
+    pub(crate) fn restrict_to_read_only_calls(&mut self, mode: &str) {
+        if !self.read_only_actions().is_empty() {
+            self.annotations
+                .get_or_insert_with(|| serde_json::json!({}))["kivioReadOnlyMode"] = mode.into();
+        }
     }
 
     pub fn is_read_only_tool(&self) -> bool {
@@ -141,54 +260,32 @@ pub struct McpToolCallResult {
     pub follow_up_user_messages: Vec<serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ChatToolArtifact {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    pub name: String,
-    #[serde(alias = "mimeType")]
-    pub mime_type: String,
-    #[serde(alias = "dataUrl")]
-    pub data_url: String,
-    #[serde(default, alias = "sizeBytes")]
-    pub size_bytes: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
-}
+pub use kivio_agent_sdk::mcp::McpTool;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct McpTool {
-    pub name: String,
-    #[serde(default)]
-    pub description: String,
-    #[serde(default, rename = "inputSchema")]
-    pub input_schema: serde_json::Value,
-    #[serde(default, rename = "outputSchema")]
-    pub output_schema: Option<serde_json::Value>,
-    #[serde(default)]
-    pub annotations: Option<serde_json::Value>,
+impl From<kivio_agent_sdk::mcp::McpToolCallResult> for McpToolCallResult {
+    fn from(result: kivio_agent_sdk::mcp::McpToolCallResult) -> Self {
+        Self {
+            content: result.content,
+            is_error: result.is_error,
+            raw: result.raw,
+            artifacts: result.artifacts,
+            structured_content: result.structured_content,
+            follow_up_user_messages: Vec::new(),
+        }
+    }
 }
 
 pub fn tool_definition_from_mcp(server: &ChatMcpServer, tool: McpTool) -> ChatToolDefinition {
-    let id = format!("mcp__{}__{}", server.id, tool.name);
-    let sensitive = mcp_tool_requires_confirmation(&tool);
+    let definition = kivio_agent_sdk::mcp::mcp_tool_definition(&server.id, &tool);
     ChatToolDefinition {
-        id,
-        name: tool.name.clone(),
-        description: if tool.description.trim().is_empty() {
-            format!("MCP tool {}", tool.name)
-        } else {
-            tool.description
-        },
-        source: "mcp".to_string(),
-        server_id: Some(server.id.clone()),
+        id: definition.key,
+        name: tool.name,
+        description: definition.model.description,
+        source: definition.label.source,
+        server_id: definition.label.server_id,
         server_name: Some(server.name.clone()),
-        input_schema: if tool.input_schema.is_null() {
-            serde_json::json!({ "type": "object", "properties": {} })
-        } else {
-            tool.input_schema
-        },
-        sensitive,
+        input_schema: definition.model.input_schema,
+        sensitive: definition.label.sensitive,
         annotations: tool.annotations,
         output_schema: tool.output_schema,
     }
@@ -218,13 +315,6 @@ fn to_snake_case(value: &str) -> String {
     out
 }
 
-fn mcp_tool_requires_confirmation(_tool: &McpTool) -> bool {
-    // MCP annotations are server-provided, untrusted hints. They may be displayed to the user,
-    // but must never relax Kivio's approval boundary. A user-owned approval policy (for example
-    // the explicit global `auto` policy) is the only way to bypass per-call MCP confirmation.
-    true
-}
-
 pub fn native_web_search_tool() -> ChatToolDefinition {
     ChatToolDefinition {
         id: "native__web_search".to_string(),
@@ -250,23 +340,15 @@ pub fn native_web_search_tool() -> ChatToolDefinition {
 }
 
 pub fn native_skill_activate_tool() -> ChatToolDefinition {
+    let definition = crate::skills::SkillTool::definition();
     ChatToolDefinition {
         id: "skill__activate".to_string(),
-        name: "skill".to_string(),
-        description: "Load the instructions for a listed skill according to the session's skill activation policy. Injects the skill's instructions and resources into the current conversation — the output may contain detailed workflow guidance plus references to scripts and files in the skill directory (use `read` for files and `bash` for scripts when those tools are declared in this request). The skill name must match one listed in available_skills. A previous activation is not proof that its instructions remain in context. Reload when needed after compaction or history changes, or when the skill files change. If the output is truncated, read the skill file in sections instead of repeatedly loading the same truncated output.".to_string(),
+        name: definition.model.name,
+        description: definition.model.description,
         source: "skill".to_string(),
         server_id: None,
         server_name: Some("Skill".to_string()),
-        input_schema: serde_json::json!({
-            "type": "object",
-            "properties": {
-                "name": {
-                    "type": "string",
-                    "description": "Skill name from available_skills"
-                }
-            },
-            "required": ["name"]
-        }),
+        input_schema: definition.model.input_schema,
         sensitive: false,
         annotations: None,
         output_schema: None,
@@ -281,28 +363,28 @@ pub fn native_read_file_tool() -> ChatToolDefinition {
     ChatToolDefinition {
         id: "native__read_file".to_string(),
         name: "read".to_string(),
-        description: "Read a local file or directory. For a file: text is line-numbered as `N<TAB>line` for easy reference; the numbers are display-only and are NOT part of the file — never include them in edit old_string. Output is capped at 2000 lines or 50KB, whichever is hit first, so a single read can never flood the context; when the cap or your own limit stops the read early, the result ENDS with a notice like `[Showing lines X-Y of Z. Use offset=N to continue.]` — if the part you need is not in this window, call read again with that offset before moving on. Optional offset/limit select a 1-based line window (the cap still applies on top); an offset past the last line is an error. For a directory path: returns its entries (folded in the former `ls` tool); offset/limit are ignored. Image files (png/jpg/webp/…) are also supported: the image is shown to you directly when your model has vision, otherwise it is described or OCR'd to text. To inspect several images at once, pass `paths` (up to 12). Images are read individually by default — always do that for analysis, QA, spelling, logos, or any per-image detail. A numbered contact sheet is used only for a first-pass overview of 6–12 similar images when the user asked to skim the set, or when you set overview=true for that skim; never for analysis. Re-read a single path for fine text. For PDF/Word/Excel, extract content with available host parsing tools; this tool does not parse binary documents.".to_string(),
+        description: "Read a file, directory entries (ignores offset/limit), images (vision or description/OCR), or authorized MCP resource. Text prefixes `N<TAB>` are display-only: never copy into edit old_string. Capped at 2000 lines/50KB; follow the returned offset notice to read needed content beyond the window. PDF/Word/Excel need host parsers; binary documents are not parsed. MCP: mcp:// lists authorized servers, mcp://<server-id> lists resources; returned paths read/subscribe. Updates are notices; re-read for current contents.".to_string(),
         source: "native".to_string(),
         server_id: None,
         server_name: Some("Kivio".to_string()),
         input_schema: serde_json::json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "File path or directory to read. Relative paths use the current working directory (project root or conversation workbench). Explicit absolute and ~/ paths can point outside it; normal OS permissions and tool approvals apply. Use the user's disk path directly with artifact_ids: [] and paths: []; no registration is required. When selecting artifact_ids or paths, omit path or use an empty string." },
-                "artifact_ids": { "type": "array", "items": { "type": "string", "minLength": 1 }, "minItems": 0, "maxItems": 12, "description": "Exact art_ IDs already returned by tools in this conversation. For a disk path, omit artifact_ids or use []; never invent placeholder IDs. Nonempty artifact_ids take precedence over path/paths: those fields are ignored. For ID reads use path: empty string and paths: []. No filesystem search or registration is needed when the ID is known." },
+                "path": { "type": "string", "description": "File path/directory/MCP URI. Relative to cwd; absolute/~/ may point outside, subject to permissions/approvals. Disk paths need no registration. Omit/empty when using other selectors." },
+                "artifact_ids": { "type": "array", "items": { "type": "string", "minLength": 1 }, "minItems": 0, "maxItems": 12, "description": "Exact returned art_ IDs; nonempty overrides path/paths. Omit/[] for disk paths; never invent IDs." },
                 "paths": {
                     "type": "array",
-                    "description": "Several image files to inspect in one call (png/jpg/webp/gif, max 12). Default is one image each. Omit or use [] when reading by path or artifact_ids; never add dummy or placeholder paths. Do not use this for text files.",
+                    "description": "Image paths only, shown separately by default; omit/[] for other selectors. Never invent paths.",
                     "items": { "type": "string", "minLength": 1 },
                     "minItems": 0,
                     "maxItems": 12
                 },
                 "overview": {
                     "type": "boolean",
-                    "description": "If true, combine 6–12 images into one numbered contact sheet for a first-pass skim. Ignored when the user asked to analyze, verify, read text, or inspect each image — those always stay separate. Omit this (or false) unless you only need a coarse overview."
+                    "description": "Numbered contact sheet for skimming 6–12 similar images only. Analysis/QA/text/logos/per-image detail always use separate images; re-read one path for fine text. Default false."
                 },
-                "offset": { "type": "integer", "description": "1-based start line (optional)" },
-                "limit": { "type": "integer", "description": "Max lines to return (optional)" }
+                "offset": { "type": "integer", "description": "1-based start line; past EOF errors." },
+                "limit": { "type": "integer", "description": "Max lines; output cap still applies." }
             }
         }),
         sensitive: false,
@@ -340,23 +422,23 @@ pub fn native_search_files_tool() -> ChatToolDefinition {
     ChatToolDefinition {
         id: "native__search_files".to_string(),
         name: "grep".to_string(),
-        description: "Search text in a file or under a directory. By default `query` is a literal substring; set regex=true to treat it as a regular expression. If you already know the exact file, pass that file path directly; for broader searches, pass a directory and use `glob` to narrow the scope. Relative paths use the current working directory (project root or conversation workbench); explicit absolute and ~/ paths can point outside it. Respects .gitignore and skips common dependency/build folders (node_modules, target, dist, …); no matches does not establish that a file is missing or inaccessible.".to_string(),
+        description: "Search text in a file or under a directory; if known, pass that file path directly. Respects .gitignore; skips dependency/build folders. No matches does not prove absence/inaccessibility.".to_string(),
         source: "native".to_string(),
         server_id: None,
         server_name: Some("Kivio".to_string()),
         input_schema: serde_json::json!({
             "type": "object",
             "properties": {
-                "query": { "type": "string", "description": "Text to search for (alias: pattern). Literal substring by default; a regular expression when regex=true." },
+                "query": { "type": "string", "description": "Search text; query or pattern required." },
                 "pattern": { "type": "string", "description": "Alias for query." },
-                "path": { "type": "string", "description": "File or directory path; defaults to the current working directory. To search elsewhere, pass that absolute or ~/ path explicitly." },
-                "regex": { "type": "boolean", "description": "Treat query as a regular expression, default false (literal substring)" },
-                "case_sensitive": { "type": "boolean", "description": "Case-sensitive matching, default false" },
+                "path": { "type": "string", "description": "File or directory path, default cwd; relative or explicit absolute/~/ allowed." },
+                "regex": { "type": "boolean", "description": "Default false: literal substring." },
+                "case_sensitive": { "type": "boolean", "description": "Default false." },
                 "include_hidden": { "type": "boolean", "description": "Include dotfiles and hidden entries" },
-                "glob": { "type": "string", "description": "Only search files whose relative path or name matches this glob. Supports brace expansion: \"*.{py,ts}\" matches both .py and .ts files. Examples: \"*.rs\", \"src/**/*.ts\", \"*.{py,ts,js}\"" },
-                "output_mode": { "type": "string", "enum": ["content", "files_with_matches", "count"], "description": "content: matching lines (default); files_with_matches: list of matching file paths; count: per-file match counts" },
-                "context": { "type": "integer", "description": "Number of context lines to include before and after each match (content mode only), default 0" },
-                "max_results": { "type": "integer", "description": "Maximum results to return, default 100, max 1000" }
+                "glob": { "type": "string", "description": "Filter relative paths/names, e.g. src/**/*.{rs,ts}." },
+                "output_mode": { "type": "string", "enum": ["content", "files_with_matches", "count"], "description": "Default content: lines; count: per-file counts." },
+                "context": { "type": "integer", "description": "Lines before/after matches; content only, default 0." },
+                "max_results": { "type": "integer", "description": "Default 100, max 1000." }
             },
             "required": []
         }),
@@ -370,17 +452,17 @@ pub fn native_glob_files_tool() -> ChatToolDefinition {
     ChatToolDefinition {
         id: "native__glob_files".to_string(),
         name: "glob".to_string(),
-        description: "Find files/directories under a directory by glob pattern such as \"src/**/*.tsx\". Relative paths use the current working directory (project root or conversation workbench); explicit absolute and ~/ paths can point outside it. Respects .gitignore; an empty result covers only the searched directory and filters. For a known file path, use read directly.".to_string(),
+        description: "Find files/directories; respects .gitignore. Empty results cover only this scope/filters. Read known paths directly.".to_string(),
         source: "native".to_string(),
         server_id: None,
         server_name: Some("Kivio".to_string()),
         input_schema: serde_json::json!({
             "type": "object",
             "properties": {
-                "pattern": { "type": "string", "description": "Relative glob pattern with *, ?, and ** support; put the search directory in path, not in an absolute pattern." },
-                "path": { "type": "string", "description": "Directory path to search; defaults to the current working directory. To search elsewhere, pass that absolute or ~/ path explicitly." },
+                "pattern": { "type": "string", "description": "Relative glob (*, ?, **); directory goes in path." },
+                "path": { "type": "string", "description": "Directory, default cwd; relative or explicit absolute/~/ allowed." },
                 "include_hidden": { "type": "boolean", "description": "Include dotfiles and hidden entries" },
-                "max_results": { "type": "integer", "description": "Maximum paths to return, default 200, max 500" }
+                "max_results": { "type": "integer", "description": "Default 200, max 500." }
             },
             "required": ["pattern"]
         }),
@@ -398,14 +480,7 @@ pub fn native_write_file_tool() -> ChatToolDefinition {
         source: "native".to_string(),
         server_id: None,
         server_name: Some("Kivio".to_string()),
-        input_schema: serde_json::json!({
-            "type": "object",
-            "properties": {
-                "path": { "type": "string", "description": "Target file path. Relative paths use the current working directory (project root or conversation workbench). Explicit absolute and ~/ paths can point outside it; normal OS permissions and tool approvals apply." },
-                "content": { "type": "string", "description": "Full text content to save" }
-            },
-            "required": ["path", "content"]
-        }),
+        input_schema: crate::chat::tools::input_schema::<crate::native_tools::WriteFile>(),
         sensitive: true,
         annotations: None,
         output_schema: None,
@@ -416,22 +491,22 @@ pub fn native_edit_file_tool() -> ChatToolDefinition {
     ChatToolDefinition {
         id: "native__edit_file".to_string(),
         name: "edit".to_string(),
-        description: "Edit a file with one or more exact text replacements in a single call. Each edit's old_string must match a unique, contiguous region of the current file (copy it from read output WITHOUT the leading line-number prefix); if a snippet appears more than once, extend it with surrounding context. Edits apply in order. Prefer this over write for changes to existing files. Returns structured file mutation metadata including diff stats.".to_string(),
+        description: "Replace exact text in an existing file; prefer over write. Returns mutation metadata/diff stats.".to_string(),
         source: "native".to_string(),
         server_id: None,
         server_name: Some("Kivio".to_string()),
         input_schema: serde_json::json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "Existing file path. Relative paths use the current working directory (project root or conversation workbench). Explicit absolute and ~/ paths can point outside it; normal OS permissions and tool approvals apply." },
+                "path": { "type": "string", "description": "Existing file; relative to cwd or absolute/~/ outside, subject to permissions/approvals." },
                 "edits": {
                     "type": "array",
-                    "description": "One or more replacements, applied in order. Each old_string must occur exactly once in the current file.",
+                    "description": "Applied in order.",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "old_string": { "type": "string", "description": "Exact text to replace (unique in the file)" },
-                            "new_string": { "type": "string", "description": "Replacement text" }
+                            "old_string": { "type": "string", "description": "Unique contiguous exact match; omit read's line numbers. Add context if repeated." },
+                            "new_string": { "type": "string" }
                         },
                         "required": ["old_string", "new_string"]
                     },
@@ -451,18 +526,18 @@ pub fn native_run_command_tool() -> ChatToolDefinition {
     ChatToolDefinition {
         id: "native__run_command".to_string(),
         name: "bash".to_string(),
-        description: format!("Run a host shell command (build, test, etc.).{shell_hint} Each call starts a fresh process; use cwd and command-local environment variables for the current call. With cwd omitted, start in the current working directory (project root or conversation workbench). An explicit absolute or ~/ cwd can point outside it and must be an existing directory; it is a startup directory, not a filesystem boundary. Normal OS permissions and tool approvals apply. Pass the startup directory through `cwd`, including paths with spaces, and put the operation itself in `command`. Foreground commands wait until they exit — omit timeout_ms unless you want the process killed at a deadline. Do not background finite jobs (builds, tests, image-generation batches); put parallel work inside one command. Long-running never-ending servers such as `npm run dev`, `npm run tauri dev`, and `vite` are started in the background automatically and return immediately with a job_id. Obey user constraints and obtain any required authorization for destructive, network, or environment-changing commands. A non-zero exit code is returned as a tool error with stdout/stderr. Host Python package installs require an explicit user request and allow_host_python_package_install=true."),
+        description: format!("Run a noninteractive host command in a fresh process.{shell_hint} Use call-local env. Do not background finite jobs; parallelize within one command. Nonzero exit returns an error with stdout/stderr. Obey user constraints and required authorization for destructive/network/environment changes."),
         source: "native".to_string(),
         server_id: None,
         server_name: Some("Kivio".to_string()),
         input_schema: serde_json::json!({
             "type": "object",
             "properties": {
-                "command": { "type": "string", "description": "Shell command" },
-                "cwd": { "type": "string", "description": "Existing startup directory, defaults to the current working directory. Relative paths use that base; absolute and ~/ paths can point outside it. To run in another directory, pass it here, including when it contains spaces; do not use a leading `cd ... &&`." },
-                "background": { "type": "boolean", "description": "Run in background and return a job_id immediately. Auto-enabled for never-ending dev servers. Do not use this for finite jobs that will exit." },
-                "timeout_ms": { "type": "integer", "description": "Optional kill deadline in ms (max 600000). Omit to wait until the command exits. Timeout kills the process and returns partial output; it does not background the job." },
-                "allow_host_python_package_install": { "type": "boolean", "description": "Only true when the user explicitly asked to modify the host Python environment; installs must use --user or a virtual environment." }
+                "command": { "type": "string" },
+                "cwd": { "type": "string", "description": "Existing startup directory, default cwd; relative or absolute/~/ outside allowed, subject to permissions/approvals. Not a filesystem boundary. Use this even for spaces, never leading cd." },
+                "background": { "type": "boolean", "description": "Returns job_id immediately; automatic for never-ending dev servers." },
+                "timeout_ms": { "type": "integer", "minimum": 0, "description": "Foreground deadline: default 300000ms, 0 unlimited, positive clamped 1000–600000. Kills on timeout with partial output; never backgrounds." },
+                "allow_host_python_package_install": { "type": "boolean", "description": "Host Python installs require true AND explicit user request; use --user or a venv." }
             },
             "required": ["command"]
         }),
@@ -476,16 +551,16 @@ pub fn native_bash_output_tool() -> ChatToolDefinition {
     ChatToolDefinition {
         id: "native__bash_output".to_string(),
         name: "bash_output".to_string(),
-        description: "Inspect background commands started by bash (background:true / auto-detected never-ending servers). With a job_id: waits until that process exits or wait_ms elapses (default 30000; 0 = return immediately), then returns captured stdout/stderr since since_offset (default 0), status (running / exited with exit_code / killed / error), and next_offset; pass the returned next_offset as since_offset for the next read. New log lines do not end the wait. Finite jobs should use foreground bash (wait until exit) instead of this tool. With NO job_id: lists all background commands tracked in this app session (job_id, status, command, working directory, age) — background commands survive across turns until killed or the app exits. Always refresh once with bash_output before reporting a background command's result to the user.".to_string(),
+        description: "Inspect bash background jobs: stdout/stderr, status/exit_code, next_offset; pass the returned next_offset as since_offset. Refresh before reporting results. Jobs survive turns until killed/app exit; finite jobs belong in foreground bash.".to_string(),
         source: "native".to_string(),
         server_id: None,
         server_name: Some("Kivio".to_string()),
         input_schema: serde_json::json!({
             "type": "object",
             "properties": {
-                "job_id": { "type": "string", "description": "The job_id returned when the background command was started. Omit to list all tracked background jobs instead." },
-                "since_offset": { "type": "integer", "description": "Byte offset to read from (use next_offset from the previous bash_output call for incremental reads; default 0)" },
-                "wait_ms": { "type": "integer", "description": "Maximum time to wait for the process to exit (default 30000). Returns sooner if it exits. New output does not end the wait. 0 returns a snapshot immediately. Capped at the tool timeout." }
+                "job_id": { "type": "string", "description": "Returned job ID; omit to list all tracked jobs with status/command/cwd/age." },
+                "since_offset": { "type": "integer", "description": "Byte offset, default 0." },
+                "wait_ms": { "type": "integer", "description": "Wait for exit, not output; default 30000ms, 0 snapshot, capped at tool timeout." }
             }
         }),
         sensitive: false,
@@ -694,7 +769,7 @@ pub fn native_present_artifacts_tool() -> ChatToolDefinition {
     ChatToolDefinition {
         id: "native__present_artifacts".to_string(),
         name: "present_artifacts".to_string(),
-        description: "Prepare selected deliverables for final-answer references (default mode: prepare). For an existing local file, pass its path to obtain an art_ ID. In the final answer, place [label](artifact:art_ID) for a file or ![description](artifact:art_ID) for an image. Files that already have IDs can be referenced directly without calling this tool. Use mode preview only when the user explicitly requests an immediate preview or must inspect alternatives before you continue. Do not present internal QA screenshots, extracted frames, drafts, or failed attempts by default. Pass only a short JSON of identifiers: copy `art_…` ids from tool results into artifact_ids, or pass existing disk paths. Never both for the same file. Never invent a path for a generated file. Never put file contents, image bytes, base64, or data URLs in any field. Caption is optional plain text. Max 16 files. Unselected files stay hidden. Example: {\"artifact_ids\":[\"art_…\"]}".to_string(),
+        description: "Select final deliverables (max 16); unselected files stay hidden. Never send contents/bytes/base64/data URLs. Final references: [label](artifact:art_ID), images ![description](artifact:art_ID); known IDs need no call. Hide QA screenshots/frames/drafts/failed attempts by default. Example: {\"artifact_ids\":[\"art_…\"]}".to_string(),
         source: "native".to_string(),
         server_id: None,
         server_name: Some("Kivio".to_string()),
@@ -703,14 +778,14 @@ pub fn native_present_artifacts_tool() -> ChatToolDefinition {
             "properties": {
                 "artifact_ids": {
                     "type": "array",
-                    "description": "Copy `art_…` ids from tool results verbatim. For local files passed in paths, omit artifact_ids or use []; never supply dummy or placeholder IDs. Short strings only — not file names, paths, bytes, base64, or data URLs. Generated files have these ids and no usable path.",
+                    "description": "Exact returned `art_…` IDs; never placeholders. Omit/[] for local paths. Generated files use IDs, not invented paths.",
                     "items": { "type": "string", "minLength": 1 },
                     "minItems": 0,
                     "maxItems": 16
                 },
                 "paths": {
                     "type": "array",
-                    "description": "Existing disk paths for files you already read or wrote. Omit or use [] when selecting only artifact_ids. For a local file, use paths with artifact_ids: []. Do not use for generated artifacts (those use artifact_ids). Never file contents.",
+                    "description": "Existing files read/written; obtains art_ IDs. Omit/[] for ID-only selection; never select the same file both ways.",
                     "items": { "type": "string", "minLength": 1 },
                     "minItems": 0,
                     "maxItems": 16
@@ -718,11 +793,11 @@ pub fn native_present_artifacts_tool() -> ChatToolDefinition {
                 "mode": {
                     "type": "string",
                     "enum": ["prepare", "preview"],
-                    "description": "Defaults to prepare: register only selected final deliverables for inline references, without expanding them during work. preview immediately displays files for an explicit user preview/choice."
+                    "description": "Default prepare: register without display. preview: immediate display only for explicit user preview/necessary choice."
                 },
                 "caption": {
                     "type": "string",
-                    "description": "Optional plain-text caption (max 300 chars). Not for file contents or base64.",
+                    "description": "Optional plain-text caption.",
                     "maxLength": 300
                 }
             },
@@ -959,143 +1034,27 @@ pub fn native_web_fetch_tool() -> ChatToolDefinition {
     }
 }
 
-fn native_automation_tool(
-    name: &str,
-    description: &str,
-    input_schema: serde_json::Value,
-    sensitive: bool,
-) -> ChatToolDefinition {
+pub fn native_automation_tool() -> ChatToolDefinition {
     ChatToolDefinition {
-        id: format!("native__{name}"),
-        name: name.to_string(),
-        description: description.to_string(),
-        source: "native".to_string(),
-        server_id: None,
-        server_name: Some("Kivio".to_string()),
-        input_schema,
-        sensitive,
-        annotations: None,
-        output_schema: None,
+        id: "native__automation".into(), name: "automation".into(),
+        description: "Manage Kivio workflow graphs; use schedule action=create for timed prompts. List first to avoid duplicates. get/set_enabled/run/runs/delete require id; set_enabled also needs enabled. upsert needs a complete automation graph; omit its id to create and positions to auto-layout. Validation errors return allowedNodeTypes and schemaHint. run waits (default 600s, max 1800), then returns runId to poll with runs; delete is permanent.".into(),
+        source: "native".into(), server_id: None, server_name: Some("Kivio".into()),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "action": {"type":"string", "enum":["list","get","upsert","set_enabled","run","runs","delete"]},
+                "id": {"type":"string"},
+                "automation": {"type":"object", "description":"Complete graph: {id?, name, enabled, nodes:[{id,type,data}], edges:[{id,source,target,sourceHandle?,targetHandle?}]}."},
+                "dry_run": {"type":"boolean", "description":"Validate a complete graph without saving; not for discovering node types."},
+                "enabled": {"type":"boolean"},
+                "input": {"description":"run payload: string or {text,json}; available as {{output}} / {{json.input.*}}."},
+                "timeout_seconds": {"type":"integer"},
+                "run_id": {"type":"string", "description":"runs: fetch one run's per-node details."}
+            },
+            "required":["action"]
+        }),
+        sensitive: true, annotations: None, output_schema: None,
     }
-}
-
-pub fn native_automation_list_tool() -> ChatToolDefinition {
-    native_automation_tool(
-        "automation_list",
-        "List Kivio automations (id, name, enabled, trigger type). Call this once to avoid duplicates, then create with automation_upsert. Do not discover node types by trial.",
-        serde_json::json!({
-            "type": "object",
-            "properties": {},
-            "additionalProperties": false
-        }),
-        false,
-    )
-}
-
-pub fn native_automation_get_tool() -> ChatToolDefinition {
-    native_automation_tool(
-        "automation_get",
-        "Get the full graph JSON for one automation by id (nodes, edges, viewport).",
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "id": { "type": "string", "description": "Automation id from automation_list." }
-            },
-            "required": ["id"]
-        }),
-        false,
-    )
-}
-
-pub fn native_automation_upsert_tool() -> ChatToolDefinition {
-    native_automation_tool(
-        "automation_upsert",
-        "Create or replace a Kivio automation graph in ONE call. Only when the user explicitly asks for an automation/workflow; for 定时任务 or reminders use schedule_create instead. Omit id to create. Omit node positions to auto-layout. Consult available workflow guidance for node types and examples. Validation errors return allowedNodeTypes and schemaHint.",
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "automation": {
-                    "type": "object",
-                    "description": "Complete graph: {name, enabled, nodes:[{id, type, data}], edges:[{id, source, target, sourceHandle?, targetHandle?}]}. schemaVersion is set by Kivio. Validation errors return allowedNodeTypes and schemaHint."
-                },
-                "dry_run": {
-                    "type": "boolean",
-                    "description": "Validate a COMPLETE candidate graph without saving. Never use this to discover node types."
-                }
-            },
-            "required": ["automation"]
-        }),
-        true,
-    )
-}
-
-pub fn native_automation_set_enabled_tool() -> ChatToolDefinition {
-    native_automation_tool(
-        "automation_set_enabled",
-        "Enable or disable an automation. Enabled graphs honor schedule and hotkey triggers.",
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "id": { "type": "string" },
-                "enabled": { "type": "boolean" }
-            },
-            "required": ["id", "enabled"]
-        }),
-        true,
-    )
-}
-
-pub fn native_automation_run_tool() -> ChatToolDefinition {
-    native_automation_tool(
-        "automation_run",
-        "Run an automation and wait for it to finish. Optional input is exposed to later nodes as {{output}} / {{json.input.*}}. Returns per-node status plus the last step's output. If it is still running after timeout_seconds, returns runId so you can poll with automation_runs.",
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "id": { "type": "string", "description": "Automation id to run." },
-                "input": {
-                    "description": "Optional payload: a string, or { text, json }. Downstream nodes read it via {{output}} and {{json.input.*}}."
-                },
-                "timeout_seconds": {
-                    "type": "integer",
-                    "description": "How long to wait (default 600, max 1800). On timeout the run continues in the background."
-                }
-            },
-            "required": ["id"]
-        }),
-        true,
-    )
-}
-
-pub fn native_automation_runs_tool() -> ChatToolDefinition {
-    native_automation_tool(
-        "automation_runs",
-        "List recent runs for an automation, or fetch one run's per-node details when run_id is set.",
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "id": { "type": "string" },
-                "run_id": { "type": "string", "description": "Optional run id from automation_run." }
-            },
-            "required": ["id"]
-        }),
-        false,
-    )
-}
-
-pub fn native_automation_delete_tool() -> ChatToolDefinition {
-    native_automation_tool(
-        "automation_delete",
-        "Delete an automation and its run history. This cannot be undone.",
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "id": { "type": "string" }
-            },
-            "required": ["id"]
-        }),
-        true,
-    )
 }
 
 /// `knowledge_search` — retrieve passages from the user's knowledge bases
@@ -1179,14 +1138,9 @@ pub fn list_native_builtin_tool_defs(
         .collect()
 }
 
-/// OpenAI / Gemini / Anthropic function names share a 64-char cap
-/// (`^[a-zA-Z0-9_-]{1,64}$`). Naive left-truncate turns
-/// `mcp__<uuid>__ui_to_artifact` and `mcp__<uuid>__ui_diff_check` into the
-/// same `...-ui` and Gemini silently drops the rest.
+#[cfg(test)]
 const MAX_WIRE_TOOL_NAME: usize = 64;
-const WIRE_NAME_HASH_LEN: usize = 8;
-/// Server ids longer than this eat the 64-char budget; replace with a hash.
-const LONG_MCP_SERVER_ID: usize = 16;
+pub use kivio_agent_sdk::mcp::sanitize_openai_tool_name;
 
 /// Shared wire-name builder for [`ChatToolDefinition`] and `ModelTool`.
 pub fn wire_tool_name(source: &str, name: &str, id: &str, server_id: Option<&str>) -> String {
@@ -1194,63 +1148,8 @@ pub fn wire_tool_name(source: &str, name: &str, id: &str, server_id: Option<&str
         // Native and Skill tools are model-facing APIs owned by Kivio. Keep their names
         // aligned with the system prompt so models can call exactly what we instruct.
         "native" | "skill" | "mixer" => apply_reserved_wire_alias(&sanitize_openai_tool_name(name)),
-        _ => sanitize_openai_tool_name(&compact_mcp_tool_id(id, server_id)),
+        _ => kivio_agent_sdk::mcp::wire_mcp_tool_id(id, server_id),
     }
-}
-
-/// `mcp__<very-long-server-id>__<tool>` → `mcp__<8-hex>__<tool>` so the
-/// distinguishing tool suffix survives the 64-char cap. Short / already-compact
-/// ids are left alone. `sanitize_openai_tool_name` still hash-suffixes if the
-/// compact form itself exceeds 64.
-fn compact_mcp_tool_id(id: &str, server_id: Option<&str>) -> String {
-    let Some(server_id) =
-        server_id.filter(|s| !s.is_empty() && s.chars().count() > LONG_MCP_SERVER_ID)
-    else {
-        return id.to_string();
-    };
-    let prefix = format!("mcp__{server_id}__");
-    let Some(tool) = id.strip_prefix(&prefix).filter(|t| !t.is_empty()) else {
-        return id.to_string();
-    };
-    format!("mcp__{}__{tool}", short_stable_hash(server_id))
-}
-
-fn short_stable_hash(value: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(value.as_bytes());
-    digest
-        .iter()
-        .flat_map(|byte| [hex_digit(byte >> 4), hex_digit(byte & 0x0f)])
-        .take(WIRE_NAME_HASH_LEN)
-        .collect()
-}
-
-fn hex_digit(nibble: u8) -> char {
-    b"0123456789abcdef"[nibble as usize] as char
-}
-
-pub fn sanitize_openai_tool_name(name: &str) -> String {
-    let mut out = String::with_capacity(name.len());
-    for c in name.chars() {
-        if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
-            out.push(c);
-        } else {
-            out.push('_');
-        }
-    }
-    let trimmed = out.trim_matches('_');
-    if trimmed.is_empty() {
-        return "tool".to_string();
-    }
-    if trimmed.chars().count() <= MAX_WIRE_TOOL_NAME {
-        return trimmed.to_string();
-    }
-    // Left-truncate used to collide (issue #33). Keep a stable unique suffix:
-    // `<prefix>_<8-hex>` always 64 chars, deterministic, legal on the wire.
-    let digest = short_stable_hash(trimmed);
-    let prefix_len = MAX_WIRE_TOOL_NAME - 1 - WIRE_NAME_HASH_LEN;
-    let prefix: String = trimmed.chars().take(prefix_len).collect();
-    format!("{prefix}_{digest}")
 }
 
 pub fn looks_sensitive_tool(name: &str) -> bool {
@@ -1267,6 +1166,39 @@ pub fn looks_sensitive_tool(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merged_tool_legacy_names_route_and_preserve_their_action() {
+        let settings = crate::settings::Settings::default();
+        for tool in [
+            native_automation_tool(),
+            crate::scheduled_tasks::tools::tool_definition(),
+        ] {
+            let definition = tool.for_run(&settings);
+            for (legacy, canonical) in LEGACY_TOOL_ALIASES
+                .iter()
+                .filter(|(_, canonical)| *canonical == tool.name)
+            {
+                assert_eq!(
+                    crate::chat::agent::execute::match_tool_call(
+                        std::slice::from_ref(&definition),
+                        legacy
+                    )
+                    .unwrap()
+                    .label
+                    .name,
+                    *canonical
+                );
+                let mut arguments = serde_json::json!({"action":"delete", "id":"existing"});
+                inject_legacy_tool_action(legacy, &mut arguments);
+                assert_eq!(
+                    arguments["action"],
+                    legacy.strip_prefix(&format!("{canonical}_")).unwrap()
+                );
+                assert_eq!(arguments["id"], "existing");
+            }
+        }
+    }
 
     #[test]
     fn voice_orchestration_tool_schemas_match_their_contract() {
@@ -1420,8 +1352,8 @@ mod tests {
     }
 
     #[test]
-    fn automation_upsert_tool_description_stays_short() {
-        let def = native_automation_upsert_tool();
+    fn automation_tool_description_stays_short() {
+        let def = native_automation_tool();
         assert!(
             def.description.contains("Validation errors return"),
             "{}",
@@ -1493,6 +1425,23 @@ mod tests {
         assert!(native_write_file_tool().sensitive);
         assert!(native_edit_file_tool().sensitive);
         assert!(native_run_command_tool().sensitive);
+    }
+
+    #[test]
+    fn bash_timeout_schema_accepts_zero_and_values_above_the_cap() {
+        let tool = native_run_command_tool();
+        for timeout in [0, 600_001] {
+            assert!(crate::chat::tool_runtime::validate_tool_arguments(
+                &tool,
+                &serde_json::json!({ "command": "echo ok", "timeout_ms": timeout })
+            )
+            .is_ok());
+        }
+        assert!(crate::chat::tool_runtime::validate_tool_arguments(
+            &tool,
+            &serde_json::json!({ "command": "echo ok", "timeout_ms": -1 })
+        )
+        .is_err());
     }
 
     #[test]
@@ -1685,6 +1634,7 @@ mod tests {
         assert_eq!(tool.output_schema.as_ref(), Some(&output_schema));
         assert_eq!(tool.read_only_hint(), Some(true));
         assert!(tool.is_read_only_tool());
+        assert!(tool.parallel_safe());
         assert!(tool.sensitive);
     }
 
@@ -1759,6 +1709,7 @@ mod tests {
 
         assert!(tool.sensitive);
         assert!(!tool.is_read_only_tool());
+        assert!(!tool.parallel_safe());
     }
 
     #[test]

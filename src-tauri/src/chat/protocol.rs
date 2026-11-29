@@ -81,13 +81,36 @@ pub enum ChatProtocolScope {
     Conversation,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, TS, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 #[ts(rename_all = "snake_case")]
 pub enum ChatSegmentKind {
     Text,
     Reasoning,
     Tool,
+    Subagent(SubagentTimelineEntry),
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, TS, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentTimelineStatus {
+    Started,
+    Completed,
+    Failed,
+    Interrupted,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename_all = "camelCase")]
+pub struct SubagentTimelineEntry {
+    pub agent_id: String,
+    pub name: String,
+    pub status: SubagentTimelineStatus,
+    pub parent_tool_call_id: String,
+    pub after_segment_id: Option<String>,
+    pub after_order: Option<u32>,
+    pub text_chars: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, TS, PartialEq, Eq)]
@@ -98,6 +121,8 @@ pub enum ChatSegmentPhase {
     Plain,
     ToolLoop,
     Synthesis,
+    /// Explicit provider answer, including a partial answer.
+    Answer,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS, PartialEq, Eq)]
@@ -108,7 +133,7 @@ pub struct ChatSegmentPayload {
     pub kind: ChatSegmentKind,
     pub phase: ChatSegmentPhase,
     pub order: u32,
-    pub step_number: Option<u8>,
+    pub step_number: Option<u32>,
     pub round: Option<u32>,
     pub text: Option<String>,
     pub tool_call_id: Option<String>,
@@ -118,16 +143,20 @@ impl From<&crate::chat::ChatMessageSegment> for ChatSegmentPayload {
     fn from(segment: &crate::chat::ChatMessageSegment) -> Self {
         Self {
             id: segment.id.clone(),
-            kind: match segment.kind {
+            kind: match &segment.kind {
                 crate::chat::ChatMessageSegmentKind::Text => ChatSegmentKind::Text,
                 crate::chat::ChatMessageSegmentKind::Reasoning => ChatSegmentKind::Reasoning,
                 crate::chat::ChatMessageSegmentKind::Tool => ChatSegmentKind::Tool,
+                crate::chat::ChatMessageSegmentKind::Subagent(entry) => {
+                    ChatSegmentKind::Subagent(entry.clone())
+                }
             },
             phase: match segment.phase {
                 crate::chat::ChatMessageSegmentPhase::Auxiliary => ChatSegmentPhase::Auxiliary,
                 crate::chat::ChatMessageSegmentPhase::Plain => ChatSegmentPhase::Plain,
                 crate::chat::ChatMessageSegmentPhase::ToolLoop => ChatSegmentPhase::ToolLoop,
                 crate::chat::ChatMessageSegmentPhase::Synthesis => ChatSegmentPhase::Synthesis,
+                crate::chat::ChatMessageSegmentPhase::Answer => ChatSegmentPhase::Answer,
             },
             order: segment.order,
             step_number: segment.step_number,
@@ -311,9 +340,9 @@ impl From<&crate::chat::AgentTodoState> for ChatTodoStatePayload {
 #[serde(rename_all = "snake_case")]
 #[ts(rename_all = "snake_case")]
 pub enum ChatPlanMode {
+    #[serde(alias = "orchestrate")]
     Act,
     Plan,
-    Orchestrate,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS, PartialEq, Eq)]
@@ -344,7 +373,6 @@ impl From<&crate::chat::AgentPlanState> for ChatPlanStatePayload {
             mode: match state.mode {
                 crate::chat::AgentPlanMode::Act => ChatPlanMode::Act,
                 crate::chat::AgentPlanMode::Plan => ChatPlanMode::Plan,
-                crate::chat::AgentPlanMode::Orchestrate => ChatPlanMode::Orchestrate,
             },
             status: match state.status {
                 crate::chat::AgentPlanStatus::Empty => ChatPlanStatus::Empty,
@@ -754,9 +782,21 @@ pub enum ChatRunEvent {
     },
     SubagentUpdated {
         parent_tool_call_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        external_session_id: Option<String>,
         task_id: String,
         name: String,
         model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        generation: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        child_run_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        progress: Option<Value>,
         depth: u8,
         status: String,
         preview: Option<String>,
@@ -778,6 +818,7 @@ pub enum ChatRunEvent {
     },
     SessionConsentRequested,
     ToolApprovalRequested {
+        interaction_id: String,
         tool_call_id: String,
         name: String,
         source: String,
@@ -787,12 +828,13 @@ pub enum ChatRunEvent {
         sensitivity: String,
     },
     ToolApprovalWithdrawn {
-        tool_call_id: String,
+        interaction_id: String,
     },
     UserPromptResolved {
-        tool_call_id: String,
+        interaction_id: String,
     },
     UserPromptRequested {
+        interaction_id: String,
         tool_call_id: String,
         name: String,
         source: String,
@@ -894,6 +936,7 @@ pub struct ChatRunEventEnvelope {
 )]
 #[ts(tag = "type", rename_all = "snake_case")]
 pub enum ChatConversationEvent {
+    SubagentActivityAdded,
     TitleUpdated {
         title: String,
     },
@@ -1155,9 +1198,21 @@ pub enum ChatRunStatus {
 pub enum ChatSubagentSnapshot {
     SubagentUpdated {
         parent_tool_call_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        external_session_id: Option<String>,
         task_id: String,
         name: String,
         model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        generation: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        child_run_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        progress: Option<Value>,
         depth: u8,
         status: String,
         preview: Option<String>,
@@ -1190,6 +1245,7 @@ pub enum ChatCompactionSnapshot {
 pub enum ChatPendingInteractionSnapshot {
     SessionConsentRequested,
     ToolApprovalRequested {
+        interaction_id: String,
         tool_call_id: String,
         name: String,
         source: String,
@@ -1199,6 +1255,7 @@ pub enum ChatPendingInteractionSnapshot {
         sensitivity: String,
     },
     UserPromptRequested {
+        interaction_id: String,
         tool_call_id: String,
         name: String,
         source: String,
@@ -1374,6 +1431,36 @@ pub struct ChatProtocolHub {
 }
 
 impl ChatProtocolHub {
+    /// The live run that dispatched a sub-agent: its own run, or the live run whose
+    /// message holds the dispatching `task` call. Lifecycle events never move into a
+    /// later, unrelated run; once the dispatching turn ended there is no live owner.
+    fn dispatching_run(
+        &self,
+        conversation_id: &str,
+        origin_run_id: &str,
+        dispatch_call: &str,
+    ) -> Option<String> {
+        self.runs
+            .values()
+            .filter(|run| {
+                run.snapshot.conversation_id == conversation_id && run.terminal_at.is_none()
+            })
+            .find(|run| {
+                run.snapshot.run_id == origin_run_id
+                    || run
+                        .snapshot
+                        .tools
+                        .iter()
+                        .any(|tool| tool.id == dispatch_call)
+                    || run
+                        .snapshot
+                        .segments
+                        .iter()
+                        .any(|item| item.tool_call_id.as_deref() == Some(dispatch_call))
+            })
+            .map(|run| run.snapshot.run_id.clone())
+    }
+
     /// Read the authoritative, already folded tool records of this exact live run.
     /// Goal validation must not wait for the assistant's final message to be saved.
     pub(crate) fn running_snapshot(
@@ -1409,7 +1496,7 @@ impl ChatProtocolHub {
     }
 
     #[cfg(test)]
-    fn register(
+    pub(crate) fn register(
         &mut self,
         conversation_id: &str,
         run_id: &str,
@@ -1470,7 +1557,11 @@ impl ChatProtocolHub {
             .ok()
     }
 
-    fn push(&mut self, run_id: &str, event: ChatRunEvent) -> Result<ChatRunEventEnvelope, String> {
+    pub(crate) fn push(
+        &mut self,
+        run_id: &str,
+        event: ChatRunEvent,
+    ) -> Result<ChatRunEventEnvelope, String> {
         let run = self
             .runs
             .get_mut(run_id)
@@ -1640,7 +1731,7 @@ impl ChatProtocolHub {
         }
     }
 
-    fn withdraw_tool_approval(&mut self, tool_call_id: &str) -> Option<ChatRunEventEnvelope> {
+    fn withdraw_tool_approval(&mut self, interaction_id: &str) -> Option<ChatRunEventEnvelope> {
         let run_id = self.runs.iter().find_map(|(run_id, run)| {
             run.snapshot
                 .pending_interactions
@@ -1649,9 +1740,9 @@ impl ChatProtocolHub {
                     matches!(
                         event,
                         ChatPendingInteractionSnapshot::ToolApprovalRequested {
-                            tool_call_id: pending_id,
+                            interaction_id: pending_id,
                             ..
-                        } if pending_id == tool_call_id
+                        } if pending_id == interaction_id
                     )
                 })
                 .then(|| run_id.clone())
@@ -1659,7 +1750,7 @@ impl ChatProtocolHub {
         self.push(
             &run_id,
             ChatRunEvent::ToolApprovalWithdrawn {
-                tool_call_id: tool_call_id.to_string(),
+                interaction_id: interaction_id.to_string(),
             },
         )
         .ok()
@@ -1680,7 +1771,7 @@ impl ChatProtocolHub {
     fn resolve_user_prompt(
         &mut self,
         run_id: &str,
-        tool_call_id: &str,
+        interaction_id: &str,
     ) -> Option<ChatRunEventEnvelope> {
         let pending = self
             .runs
@@ -1690,8 +1781,8 @@ impl ChatProtocolHub {
             .iter()
             .any(|pending| {
                 matches!(pending, ChatPendingInteractionSnapshot::UserPromptRequested {
-                tool_call_id: pending_id, ..
-            } if pending_id == tool_call_id)
+                interaction_id: pending_id, ..
+            } if pending_id == interaction_id)
             });
         if !pending {
             return None;
@@ -1699,7 +1790,7 @@ impl ChatProtocolHub {
         self.push(
             run_id,
             ChatRunEvent::UserPromptResolved {
-                tool_call_id: tool_call_id.to_string(),
+                interaction_id: interaction_id.to_string(),
             },
         )
         .ok()
@@ -1770,25 +1861,16 @@ fn fold_snapshot(snapshot: &mut ChatRunSnapshot, event: &ChatRunEvent) {
             } else {
                 snapshot.tools.push(tool.clone());
             }
-            snapshot
-                .pending_interactions
-                .retain(|pending| match pending {
-                    ChatPendingInteractionSnapshot::UserPromptRequested {
-                        tool_call_id, ..
-                    } => tool_call_id != &tool.id,
-                    // 会话级授权不带 tool_call_id，无法按工具匹配，所以这里一条都不能清：
-                    // 一轮最多 12 个并行工具，B 完成时 A 可能还在等授权，无条件清会把 A 的
-                    // 授权卡从快照里抹掉（live 流没事，但重开窗口/sync 恢复出来就没卡可答，
-                    // A 干等 60s 超时按拒绝处理）。清理统一交给 resolve_session_consent，
-                    // request_session_consent 的三条出口（应答/取消/超时）都会调它。
-                    _ => true,
-                });
         }
         ChatRunEvent::SubagentUpdated {
             parent_tool_call_id,
+            external_session_id,
             task_id,
             name,
             model,
+            generation,
+            child_run_id,
+            progress,
             depth,
             status,
             preview,
@@ -1796,24 +1878,44 @@ fn fold_snapshot(snapshot: &mut ChatRunSnapshot, event: &ChatRunEvent) {
         } => {
             let update = ChatSubagentSnapshot::SubagentUpdated {
                 parent_tool_call_id: parent_tool_call_id.clone(),
+                external_session_id: external_session_id.clone(),
                 task_id: task_id.clone(),
                 name: name.clone(),
                 model: model.clone(),
+                generation: *generation,
+                child_run_id: child_run_id.clone(),
+                progress: progress.clone(),
                 depth: *depth,
                 status: status.clone(),
                 preview: preview.clone(),
                 steps: steps.clone(),
             };
+            let native_task = snapshot.tools.iter().any(|tool| {
+                tool.id == *parent_tool_call_id
+                    && tool.source == "native"
+                    && matches!(tool.name.as_str(), "task" | "native__task")
+            });
             if let Some(existing) = snapshot.subagents.iter_mut().find(|pending| {
                 matches!(
                     pending,
                     ChatSubagentSnapshot::SubagentUpdated {
+                        parent_tool_call_id: pending_tool_id,
                         task_id: pending_id,
                         ..
-                    } if pending_id == task_id
+                    } if pending_id == task_id && pending_tool_id == parent_tool_call_id
                 )
             }) {
-                *existing = update;
+                let ChatSubagentSnapshot::SubagentUpdated {
+                    status: previous, ..
+                } = &*existing;
+                if !native_task
+                    || !matches!(
+                        previous.as_str(),
+                        "completed" | "failed" | "aborted" | "cancelled"
+                    )
+                {
+                    *existing = update;
+                }
             } else {
                 snapshot.subagents.push(update);
             }
@@ -1836,6 +1938,7 @@ fn fold_snapshot(snapshot: &mut ChatRunSnapshot, event: &ChatRunEvent) {
             .pending_interactions
             .push(ChatPendingInteractionSnapshot::SessionConsentRequested),
         ChatRunEvent::ToolApprovalRequested {
+            interaction_id,
             tool_call_id,
             name,
             source,
@@ -1846,6 +1949,7 @@ fn fold_snapshot(snapshot: &mut ChatRunSnapshot, event: &ChatRunEvent) {
         } => {
             snapshot.pending_interactions.push(
                 ChatPendingInteractionSnapshot::ToolApprovalRequested {
+                    interaction_id: interaction_id.clone(),
                     tool_call_id: tool_call_id.clone(),
                     name: name.clone(),
                     source: source.clone(),
@@ -1857,6 +1961,7 @@ fn fold_snapshot(snapshot: &mut ChatRunSnapshot, event: &ChatRunEvent) {
             );
         }
         ChatRunEvent::UserPromptRequested {
+            interaction_id,
             tool_call_id,
             name,
             source,
@@ -1865,6 +1970,7 @@ fn fold_snapshot(snapshot: &mut ChatRunSnapshot, event: &ChatRunEvent) {
         } => {
             snapshot.pending_interactions.push(
                 ChatPendingInteractionSnapshot::UserPromptRequested {
+                    interaction_id: interaction_id.clone(),
                     tool_call_id: tool_call_id.clone(),
                     name: name.clone(),
                     source: source.clone(),
@@ -1873,20 +1979,20 @@ fn fold_snapshot(snapshot: &mut ChatRunSnapshot, event: &ChatRunEvent) {
                 },
             );
         }
-        ChatRunEvent::UserPromptResolved { tool_call_id } => {
+        ChatRunEvent::UserPromptResolved { interaction_id } => {
             snapshot.pending_interactions.retain(|pending| !matches!(pending,
-                ChatPendingInteractionSnapshot::UserPromptRequested { tool_call_id: pending_id, .. }
-                if pending_id == tool_call_id
+                ChatPendingInteractionSnapshot::UserPromptRequested { interaction_id: pending_id, .. }
+                if pending_id == interaction_id
             ));
         }
-        ChatRunEvent::ToolApprovalWithdrawn { tool_call_id } => {
+        ChatRunEvent::ToolApprovalWithdrawn { interaction_id } => {
             snapshot
                 .pending_interactions
                 .retain(|pending| match pending {
                     ChatPendingInteractionSnapshot::ToolApprovalRequested {
-                        tool_call_id: pending_id,
+                        interaction_id: pending_id,
                         ..
-                    } => pending_id != tool_call_id,
+                    } => pending_id != interaction_id,
                     _ => true,
                 });
         }
@@ -2243,6 +2349,432 @@ pub fn emit_run_event(app: &AppHandle, run_id: &str, event: ChatRunEvent) {
     }
 }
 
+/// Non-delta event for a run that may already be terminal or never registered
+/// (subagent progress outliving its spawning turn): record it when the hub still
+/// accepts the run, otherwise emit it live only. One lock, so never sent twice.
+pub fn emit_run_event_or_live(
+    app: &AppHandle,
+    conversation_id: &str,
+    run_id: &str,
+    event: ChatRunEvent,
+) {
+    if let ChatRunEvent::SubagentUpdated {
+        task_id, status, ..
+    } = &event
+    {
+        if app
+            .state::<AppState>()
+            .sub_agents
+            .registry
+            .get(conversation_id, task_id)
+            .is_some_and(|record| !record.published)
+        {
+            return;
+        }
+        if matches!(
+            status.as_str(),
+            "completed" | "failed" | "aborted" | "cancelled"
+        ) {
+            let app = app.clone();
+            let conversation_id = conversation_id.to_string();
+            let run_id = run_id.to_string();
+            tauri::async_runtime::spawn(async move {
+                if let Err(error) =
+                    emit_run_event_or_live_durable(&app, &conversation_id, &run_id, event).await
+                {
+                    eprintln!("Cannot persist subagent progress for {conversation_id}: {error}");
+                }
+            });
+            return;
+        }
+    }
+    emit_run_event_or_live_now(app, conversation_id, run_id, event);
+}
+
+fn place_subagent_activity(
+    app: &AppHandle,
+    conversation_id: &str,
+    origin_run_id: &str,
+    segment: &mut crate::chat::ChatMessageSegment,
+) -> Option<String> {
+    use crate::chat::ChatMessageSegmentKind;
+    let state = app.state::<AppState>();
+    let mut hub = state.chat_protocol().hub();
+    for run in hub
+        .runs
+        .values()
+        .filter(|run| run.snapshot.conversation_id == conversation_id)
+    {
+        if let Some(existing) = run
+            .snapshot
+            .segments
+            .iter()
+            .find(|item| item.id == segment.id)
+        {
+            if let ChatSegmentKind::Subagent(entry) = &existing.kind {
+                segment.kind = ChatMessageSegmentKind::Subagent(entry.clone());
+                segment.order = existing.order;
+                return Some(run.snapshot.message_id.clone());
+            }
+        }
+    }
+    let ChatMessageSegmentKind::Subagent(entry) = &segment.kind else {
+        return None;
+    };
+    let run_id = hub.dispatching_run(conversation_id, origin_run_id, &entry.parent_tool_call_id)?;
+    if let Some(envelope) = hub.flush_pending_delta(&run_id) {
+        emit_protocol(app, ChatProtocolEvent::Run(envelope));
+    }
+    let snapshot = &hub.runs.get(&run_id)?.snapshot;
+    let message_id = snapshot.message_id.clone();
+    let ChatMessageSegmentKind::Subagent(entry) = &mut segment.kind else {
+        return None;
+    };
+    if let Some(anchor) = snapshot
+        .segments
+        .iter()
+        .rev()
+        .find(|item| !matches!(item.kind, ChatSegmentKind::Subagent(_)))
+    {
+        entry.after_segment_id = Some(anchor.id.clone());
+        entry.after_order = Some(anchor.order);
+        if anchor.kind == ChatSegmentKind::Text {
+            entry.text_chars = anchor
+                .text
+                .as_deref()
+                .filter(|text| text.len() < SNAPSHOT_SEGMENT_MAX_BYTES - 3)
+                .map(|text| text.chars().count() as u32);
+        }
+    }
+    segment.order = snapshot
+        .last_seq
+        .saturating_add(1)
+        .min(u64::from(u32::MAX - 1)) as u32;
+    let envelope = hub
+        .push(
+            &run_id,
+            ChatRunEvent::TextDelta {
+                delta: String::new(),
+                segment: Some(ChatSegmentPayload::from(&*segment)),
+            },
+        )
+        .ok()?;
+    emit_protocol(app, ChatProtocolEvent::Run(envelope));
+    Some(message_id)
+}
+
+pub(crate) struct SubagentActivityPlacement {
+    message_id: Option<String>,
+    segment: crate::chat::ChatMessageSegment,
+}
+
+pub(crate) fn capture_subagent_activity(
+    app: &AppHandle,
+    conversation_id: &str,
+    run_id: &str,
+    event: &ChatRunEvent,
+    status: SubagentTimelineStatus,
+) -> Option<SubagentActivityPlacement> {
+    use crate::chat::{ChatMessageSegment, ChatMessageSegmentKind, ChatMessageSegmentPhase};
+    let ChatRunEvent::SubagentUpdated {
+        parent_tool_call_id,
+        task_id,
+        child_run_id,
+        name,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    if parent_tool_call_id.is_empty() {
+        return None;
+    }
+    let record = app
+        .state::<AppState>()
+        .sub_agents
+        .registry
+        .get(conversation_id, task_id)?;
+    if !record.published || record.parent_id != crate::chat::sub_agent::MAIN_AGENT_ID {
+        return None;
+    }
+    let mut segment = ChatMessageSegment {
+        id: format!(
+            "subagent-{}-{}-{}-{}",
+            parent_tool_call_id,
+            task_id,
+            child_run_id.as_deref().unwrap_or(run_id),
+            if status == SubagentTimelineStatus::Started {
+                "start"
+            } else {
+                "finish"
+            }
+        ),
+        kind: ChatMessageSegmentKind::Subagent(SubagentTimelineEntry {
+            agent_id: task_id.clone(),
+            name: name.clone(),
+            status,
+            parent_tool_call_id: parent_tool_call_id.clone(),
+            after_segment_id: None,
+            after_order: None,
+            text_chars: None,
+        }),
+        phase: ChatMessageSegmentPhase::Auxiliary,
+        order: 0,
+        step_number: None,
+        round: None,
+        text: None,
+        tool_call_id: None,
+    };
+    let message_id = place_subagent_activity(app, conversation_id, run_id, &mut segment);
+    Some(SubagentActivityPlacement {
+        message_id,
+        segment,
+    })
+}
+
+/// Stored message that owns the dispatching `task` call; the latest visible message
+/// only when that call is not stored yet.
+fn dispatching_message_id(
+    messages: &[crate::chat::ChatMessage],
+    dispatch_call: &str,
+) -> Option<String> {
+    messages
+        .iter()
+        .rev()
+        .find(|message| {
+            message
+                .tool_calls
+                .iter()
+                .any(|call| call.id == dispatch_call)
+        })
+        .or_else(|| {
+            messages
+                .iter()
+                .rev()
+                .find(|message| !message.id.starts_with("subagent-result-"))
+        })
+        .map(|message| message.id.clone())
+}
+
+async fn save_subagent_activity(
+    app: &AppHandle,
+    conversation_id: &str,
+    mut progress: crate::chat::sub_agent::progress::TaskProgressRecord,
+    placement: Option<SubagentActivityPlacement>,
+) -> Result<(), String> {
+    use crate::chat::ChatMessageSegmentKind;
+    let mut target_message = None;
+    let saved = crate::chat::repository::repository(app)
+        .mutate(app, conversation_id, |conversation| {
+            if let Some(SubagentActivityPlacement {
+                message_id,
+                mut segment,
+            }) = placement
+            {
+                let existing = conversation
+                    .messages
+                    .iter()
+                    .find(|message| message.segments.iter().any(|entry| entry.id == segment.id));
+                let message_id = existing
+                    .map(|message| message.id.clone())
+                    .or(message_id)
+                    .or_else(|| {
+                        let ChatMessageSegmentKind::Subagent(entry) = &mut segment.kind else {
+                            return None;
+                        };
+                        entry.after_order = Some(u32::MAX);
+                        dispatching_message_id(&conversation.messages, &entry.parent_tool_call_id)
+                    });
+                if let Some(message_id) = message_id {
+                    target_message = Some(message_id.clone());
+                    progress.timeline = Some((message_id, segment));
+                }
+            }
+            crate::chat::sub_agent::progress::append(app, conversation_id, &progress)
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    if target_message.is_some_and(|id| saved.messages.iter().any(|message| message.id == id)) {
+        emit_conversation_event(
+            app,
+            conversation_id,
+            saved.revision,
+            ChatConversationEvent::SubagentActivityAdded,
+        );
+    }
+    Ok(())
+}
+
+pub(crate) async fn record_subagent_started(
+    app: &AppHandle,
+    record: &crate::chat::sub_agent::registry::AgentRecord,
+    run_id: &str,
+    tool_call_id: &str,
+) {
+    let event = ChatRunEvent::SubagentUpdated {
+        external_session_id: None,
+        parent_tool_call_id: tool_call_id.into(),
+        task_id: record.id.clone(),
+        name: record.display_name.clone(),
+        generation: Some(record.generation),
+        child_run_id: record.run_id.clone(),
+        depth: record.depth,
+        model: None,
+        progress: None,
+        status: "running".into(),
+        preview: None,
+        steps: Vec::new(),
+    };
+    let Some(placement) = capture_subagent_activity(
+        app,
+        &record.root,
+        run_id,
+        &event,
+        SubagentTimelineStatus::Started,
+    ) else {
+        return;
+    };
+    let progress = crate::chat::sub_agent::progress::TaskProgressRecord {
+        message_id: None,
+        tool_call_id: tool_call_id.into(),
+        task_id: record.id.clone(),
+        name: record.display_name.clone(),
+        generation: Some(record.generation),
+        run_id: record.run_id.clone(),
+        depth: record.depth,
+        status: "running".into(),
+        model: None,
+        progress: None,
+        preview: None,
+        steps: Vec::new(),
+        timeline: None,
+    };
+    if let Err(error) = save_subagent_activity(app, &record.root, progress, Some(placement)).await {
+        eprintln!("Cannot persist subagent start: {error}");
+    }
+}
+
+pub async fn emit_run_event_or_live_durable(
+    app: &AppHandle,
+    conversation_id: &str,
+    run_id: &str,
+    event: ChatRunEvent,
+) -> Result<(), String> {
+    emit_run_event_or_live_durable_at(app, conversation_id, run_id, event, None).await
+}
+
+pub(crate) async fn emit_run_event_or_live_durable_at(
+    app: &AppHandle,
+    conversation_id: &str,
+    run_id: &str,
+    mut event: ChatRunEvent,
+    placement: Option<SubagentActivityPlacement>,
+) -> Result<(), String> {
+    let progress = if let ChatRunEvent::SubagentUpdated {
+        parent_tool_call_id,
+        task_id,
+        name,
+        model,
+        generation,
+        child_run_id,
+        progress: detail,
+        depth,
+        status,
+        preview,
+        steps,
+        ..
+    } = &event
+    {
+        let state = app.state::<AppState>();
+        match state.sub_agents.registry.get(conversation_id, task_id) {
+            Some(record) if !record.published => return Ok(()),
+            Some(record)
+                if record.parent_id == crate::chat::sub_agent::MAIN_AGENT_ID
+                    && matches!(
+                        status.as_str(),
+                        "completed" | "failed" | "aborted" | "cancelled"
+                    ) =>
+            {
+                let message_id = state
+                    .chat_protocol()
+                    .hub()
+                    .runs
+                    .get(run_id)
+                    .filter(|run| run.snapshot.conversation_id == conversation_id)
+                    .map(|run| run.snapshot.message_id.clone());
+                Some(crate::chat::sub_agent::progress::TaskProgressRecord {
+                    message_id,
+                    tool_call_id: parent_tool_call_id.clone(),
+                    task_id: task_id.clone(),
+                    name: name.clone(),
+                    model: model.clone(),
+                    generation: *generation,
+                    run_id: child_run_id.clone(),
+                    progress: detail.clone(),
+                    depth: *depth,
+                    status: status.clone(),
+                    preview: preview.clone(),
+                    steps: steps.clone(),
+                    timeline: None,
+                })
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let result = if let Some(progress) = progress {
+        if progress.tool_call_id.is_empty() {
+            Err("missing parent task tool-call identity".to_string())
+        } else {
+            let status = match progress.status.as_str() {
+                "completed" => SubagentTimelineStatus::Completed,
+                "failed" => SubagentTimelineStatus::Failed,
+                _ => SubagentTimelineStatus::Interrupted,
+            };
+            let placement = placement.or_else(|| {
+                capture_subagent_activity(app, conversation_id, run_id, &event, status)
+            });
+            save_subagent_activity(app, conversation_id, progress, placement).await
+        }
+    } else {
+        Ok(())
+    };
+    if let Err(error) = &result {
+        if let ChatRunEvent::SubagentUpdated { preview, .. } = &mut event {
+            let text = preview.get_or_insert_with(String::new);
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(&format!(
+                "Task progress save could not be confirmed: {error}"
+            ));
+        }
+    }
+    emit_run_event_or_live_now(app, conversation_id, run_id, event);
+    result
+}
+
+fn emit_run_event_or_live_now(
+    app: &AppHandle,
+    conversation_id: &str,
+    run_id: &str,
+    event: ChatRunEvent,
+) {
+    let state = app.state::<AppState>();
+    let mut hub = state.chat_protocol().hub();
+    if let Some(envelope) = hub.flush_pending_delta(run_id) {
+        emit_protocol(app, ChatProtocolEvent::Run(envelope));
+    }
+    match hub.push(run_id, event.clone()) {
+        Ok(envelope) => emit_protocol(app, ChatProtocolEvent::Run(envelope)),
+        Err(_) => {
+            drop(hub);
+            emit_live_run_event(app, conversation_id, event);
+        }
+    }
+}
+
 /// Hook 失败警告。run 还在 hub 里就入 replay；已被 prune 则只走直播（黄条仍能出）。
 pub fn emit_hook_failed(
     app: &AppHandle,
@@ -2349,12 +2881,12 @@ impl Drop for RegisteredRunGuard {
     }
 }
 
-pub fn withdraw_tool_approval(app: &AppHandle, tool_call_id: &str) {
+pub fn withdraw_tool_approval(app: &AppHandle, interaction_id: &str) {
     let state = app.state::<AppState>();
     let event = state
         .chat_protocol()
         .hub()
-        .withdraw_tool_approval(tool_call_id);
+        .withdraw_tool_approval(interaction_id);
     if let Some(event) = event {
         emit_protocol(app, ChatProtocolEvent::Run(event));
     }
@@ -2368,16 +2900,16 @@ pub fn resolve_session_consent(app: &AppHandle, run_id: &str) {
     crate::desktop_pet::resolve_interaction(app, run_id, None);
 }
 
-pub fn resolve_user_prompt(app: &AppHandle, run_id: &str, tool_call_id: &str) {
+pub fn resolve_user_prompt(app: &AppHandle, run_id: &str, interaction_id: &str) {
     let event = app
         .state::<AppState>()
         .chat_protocol()
         .hub()
-        .resolve_user_prompt(run_id, tool_call_id);
+        .resolve_user_prompt(run_id, interaction_id);
     if let Some(event) = event {
         emit_protocol(app, ChatProtocolEvent::Run(event));
     }
-    crate::desktop_pet::resolve_interaction(app, run_id, Some(tool_call_id));
+    crate::desktop_pet::resolve_interaction(app, run_id, Some(interaction_id));
 }
 
 pub fn emit_conversation_event(
@@ -2428,6 +2960,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn subagent_lifecycle_stays_with_the_dispatching_turn() {
+        let tool = |id: &str| -> ChatRunEvent {
+            serde_json::from_value(serde_json::json!({
+                "type":"tool_updated",
+                "tool":{"id":id,"name":"task","source":"native","serverId":null,"status":"running",
+                    "argumentsPreview":"{}","resultPreview":null,"error":null,"startedAt":null,
+                    "completedAt":null,"durationMs":null,"round":1,"sensitive":false,"artifacts":[],
+                    "traceId":null,"spanId":null,"structuredContent":null}
+            }))
+            .unwrap()
+        };
+        let mut hub = ChatProtocolHub::default();
+        hub.register("conv", "first", "first-message", 0).unwrap();
+        hub.push("first", tool("dispatch")).unwrap();
+        assert_eq!(
+            hub.dispatching_run("conv", "first", "dispatch").as_deref(),
+            Some("first")
+        );
+        // A continuation under a new run id still owns the message with the task call.
+        assert_eq!(
+            hub.dispatching_run("conv", "retired", "dispatch")
+                .as_deref(),
+            Some("first")
+        );
+        hub.runs.get_mut("first").unwrap().terminal_at = Some(Instant::now());
+        hub.register("conv", "second", "second-message", 0).unwrap();
+        assert_eq!(
+            hub.dispatching_run("conv", "first", "dispatch"),
+            None,
+            "an unrelated later turn must not adopt the finish event"
+        );
+
+        let messages: Vec<crate::chat::ChatMessage> = serde_json::from_value(serde_json::json!([
+            {"id":"user-1","role":"user","content":"start","timestamp":1},
+            {"id":"first-message","role":"assistant","content":"started","timestamp":2,
+             "tool_calls":[{"id":"dispatch","name":"task","arguments":"{}","status":"success"}]},
+            {"id":"user-2","role":"user","content":"next","timestamp":3},
+            {"id":"second-message","role":"assistant","content":"later","timestamp":4},
+            {"id":"subagent-result-x","role":"assistant","content":"report","timestamp":5}
+        ]))
+        .unwrap();
+        assert_eq!(
+            dispatching_message_id(&messages, "dispatch").as_deref(),
+            Some("first-message")
+        );
+        assert_eq!(
+            dispatching_message_id(&messages, "unknown").as_deref(),
+            Some("second-message")
+        );
+    }
+
+    #[test]
     fn protocol_owner_exposes_only_matching_live_run_snapshot() {
         let protocol = ChatProtocolState::default();
         protocol.hub().register("conversation", "run", "message", 1);
@@ -2441,6 +3025,39 @@ mod tests {
         assert!(protocol
             .running_snapshot("conversation", "run", "wrong-message")
             .is_none());
+    }
+
+    #[test]
+    fn sync_snapshot_keeps_terminal_task_progress_when_a_stale_event_arrives() {
+        let mut hub = ChatProtocolHub::default();
+        hub.register("conv", "run", "message", 0).unwrap();
+        let tool: ChatRunEvent = serde_json::from_value(serde_json::json!({
+            "type":"tool_updated",
+            "tool":{"id":"call","name":"task","source":"native","serverId":null,"status":"running",
+                "argumentsPreview":"{}","resultPreview":null,"error":null,"startedAt":null,
+                "completedAt":null,"durationMs":null,"round":1,"sensitive":false,"artifacts":[],
+                "traceId":null,"spanId":null,"structuredContent":null}
+        }))
+        .unwrap();
+        hub.push("run", tool).unwrap();
+        let update = |id: &str, status: &str, preview: &str| -> ChatRunEvent {
+            serde_json::from_value(serde_json::json!({
+                "type":"subagent_updated", "parentToolCallId":"call", "taskId":id,
+                "name":id, "model":null, "depth":1, "status":status, "preview":preview, "steps":[]
+            }))
+            .unwrap()
+        };
+        hub.push("run", update("a", "completed", "A final"))
+            .unwrap();
+        hub.push("run", update("b", "running", "B working"))
+            .unwrap();
+        hub.push("run", update("a", "running", "A stale")).unwrap();
+        let snapshot = &hub.runs.get("run").unwrap().snapshot;
+        let progress = serde_json::to_value(&snapshot.subagents).unwrap();
+        assert_eq!(progress[0]["status"], "completed");
+        assert_eq!(progress[0]["preview"], "A final");
+        assert_eq!(progress[1]["status"], "running");
+        assert_eq!(progress[1]["preview"], "B working");
     }
 
     #[test]
@@ -2506,13 +3123,13 @@ mod tests {
             }),
             serde_json::json!({"type": "session_consent_requested"}),
             serde_json::json!({
-                "type": "tool_approval_requested", "toolCallId": "tool", "name": "shell",
+                "type": "tool_approval_requested", "interactionId": "approve-1", "toolCallId": "tool", "name": "shell",
                 "source": "native", "serverId": null, "target": "repo",
                 "argumentsPreview": "cmd", "sensitivity": "sensitive"
             }),
-            serde_json::json!({"type": "tool_approval_withdrawn", "toolCallId": "tool"}),
+            serde_json::json!({"type": "tool_approval_withdrawn", "interactionId": "approve-1"}),
             serde_json::json!({
-                "type": "user_prompt_requested", "toolCallId": "ask", "name": "ask_user",
+                "type": "user_prompt_requested", "interactionId": "ask-1", "toolCallId": "ask", "name": "ask_user",
                 "source": "native", "prompt": {"title": null, "questions": []},
                 "structuredContent": null
             }),
@@ -3236,31 +3853,35 @@ mod tests {
         hub.register("conv", "run", "message", 0).unwrap();
         hub.push("run", ChatRunEvent::SessionConsentRequested)
             .unwrap();
-        hub.push(
-            "run",
-            ChatRunEvent::UserPromptRequested {
-                tool_call_id: "ask-1".to_string(),
-                name: "ask_user".to_string(),
-                source: "native".to_string(),
-                prompt: ChatAskUserPromptPayload {
-                    title: None,
-                    questions: Vec::new(),
+        for id in ["interaction-1", "interaction-2"] {
+            hub.push(
+                "run",
+                ChatRunEvent::UserPromptRequested {
+                    interaction_id: id.into(),
+                    tool_call_id: "same-tool".into(),
+                    name: "ask_user".into(),
+                    source: "native".into(),
+                    prompt: ChatAskUserPromptPayload {
+                        title: None,
+                        questions: Vec::new(),
+                    },
+                    structured_content: None,
                 },
-                structured_content: None,
-            },
-        )
-        .unwrap();
+            )
+            .unwrap();
+        }
 
         hub.resolve_session_consent("run");
         let resolved = hub
-            .resolve_user_prompt("run", "ask-1")
+            .resolve_user_prompt("run", "interaction-1")
             .expect("resolution must reach live clients");
         assert!(matches!(
             resolved.event,
             ChatRunEvent::UserPromptResolved { .. }
         ));
-        assert!(hub.resolve_user_prompt("run", "ask-1").is_none());
-
+        assert!(hub.resolve_user_prompt("run", "interaction-1").is_none());
+        assert_eq!(hub.runs["run"].snapshot.pending_interactions.len(), 1);
+        assert!(hub.resolve_user_prompt("run", "interaction-2").is_some());
         assert!(hub.runs["run"].snapshot.pending_interactions.is_empty());
     }
 

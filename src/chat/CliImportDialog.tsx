@@ -26,10 +26,6 @@ const AGENT_LABELS: Record<string, string> = {
   cursor: 'Cursor',
 }
 
-/// kimi 的 `session/load` 能绑定但不重放历史，本地 wire 也没有稳定可读的 assistant 正文，
-/// 所以导进来消息区是空的。这条必须在勾选前就说清楚，不能等导完让用户以为丢数据了。
-const NO_HISTORY_AGENTS = new Set(['kimi'])
-
 interface CliImportDialogProps {
   project: ChatProject
   onClose: () => void
@@ -227,7 +223,7 @@ export function CliImportDialog({
             <h3 className="text-[14px] font-semibold text-neutral-900">
               {t.chatImportFromCli}
             </h3>
-            <p className="mt-0.5 truncate text-[11px] text-neutral-500 dark:text-neutral-400">
+            <p className="mt-0.5 truncate text-[11px] text-neutral-500">
               {t.chatSkillCliImportScopeHint.replace('{path}', rootPath)}
             </p>
           </div>
@@ -239,12 +235,12 @@ export function CliImportDialog({
 
         <div className="min-h-[160px] flex-1 overflow-y-auto px-4 py-3">
           {loading ? (
-            <div className="flex items-center gap-2 py-8 text-[12px] text-neutral-500 dark:text-neutral-400">
+            <div className="flex items-center gap-2 py-8 text-[12px] text-neutral-500">
               <Loader2 strokeWidth={1.75} className="animate-spin" />
               {t.chatSkillCliScanningHint}
             </div>
           ) : !sessions.length ? (
-            <p className="py-8 text-center text-[12px] text-neutral-500 dark:text-neutral-400">
+            <p className="py-8 text-center text-[12px] text-neutral-500">
               {t.chatSkillCliNoSessions}
             </p>
           ) : (
@@ -255,8 +251,8 @@ export function CliImportDialog({
                     {AGENT_LABELS[agentId] ?? agentId}
                   </span>
                   <span className="text-[11px] text-neutral-400">{t.chatSkillCliCount.replace('{n}', String(list.length))}</span>
-                  {NO_HISTORY_AGENTS.has(agentId) && (
-                    <span className="text-[11px] text-amber-600 dark:text-amber-500">
+                  {list.some((session) => session.importHistory === 'fallback') && (
+                    <span className="text-[11px] text-warning">
                       {t.chatSkillCliNoHistoryHint}
                     </span>
                   )}
@@ -317,7 +313,7 @@ export function CliImportDialog({
         </div>
 
         {error && (
-          <p className="border-t border-neutral-200 px-4 py-2 text-[11px] text-red-600 dark:text-red-400">
+          <p className="border-t border-neutral-200 px-4 py-2 text-[11px] text-danger">
             {error}
           </p>
         )}

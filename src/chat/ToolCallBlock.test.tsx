@@ -1,6 +1,11 @@
-import { render, screen, within } from '@testing-library/react'
+import { fireEvent, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+
+beforeEach(() => {
+  HTMLDialogElement.prototype.showModal ??= function () { this.setAttribute('open', '') }
+  HTMLDialogElement.prototype.close ??= function () { this.removeAttribute('open') }
+})
 
 const openExternal = vi.fn(() => Promise.resolve())
 vi.mock('../api/tauri', () => ({
@@ -26,6 +31,7 @@ import { ImageReadCluster, ToolCallBlock, ToolCallCluster } from './ToolCallBloc
 import type { ChatMessageSegment, ToolCallRecord } from './types'
 import { i18n, LangContext } from '../components/i18n'
 import { ReasoningPreviewContext } from './reasoningPreview'
+import { mergeSubagentProgress } from './streamApply'
 
 function buildToolCall(overrides: Partial<ToolCallRecord> = {}): ToolCallRecord {
   return {
@@ -45,15 +51,89 @@ function toolIndex(...calls: ToolCallRecord[]): ReadonlyMap<string, ToolCallReco
   return new Map(calls.map(call => [call.id, call]))
 }
 
+describe('file tool icons', () => {
+  it.each([
+    ['read_file', 'main.py', 'python'],
+    ['write_file', 'main.rs', 'rust'],
+    ['edit_file', 'App.tsx', 'react'],
+  ])('uses the file type for %s', (toolName, path, token) => {
+    const { container } = render(<ToolCallBlock toolCall={buildToolCall({ toolName, arguments: { path } })} />)
+    expect(container.querySelector('use')).toHaveAttribute('href', `#file-tree-builtin-${token}`)
+  })
+  it('preserves the failure indicator for file operations', () => {
+    const { container } = render(<ToolCallBlock toolCall={buildToolCall({ status: 'error', arguments: { path: 'main.py' } })} />)
+    expect(container.querySelector('.lucide-circle-alert')).not.toBeNull()
+    expect(container.querySelector('use')).toBeNull()
+  })
+})
+
 describe('HTML tool labels', () => {
   it.each([
     ['html_render', 'Render HTML'],
     ['mcp__kivio__html_render', 'Render HTML'],
+    ['mcp__Kivio-server__html_render', 'Render HTML'],
+    ['Kivio-server.html_render', 'Render HTML'],
+    ['Kivio-server/html_render', 'Render HTML'],
+    ['Kivio-server__html_render', 'Render HTML'],
     ['html_preview', 'Preview HTML'],
     ['mcp__kivio__html_preview', 'Preview HTML'],
+    ['mcp__Kivio-server__html_preview', 'Preview HTML'],
+    ['Kivio-server.html_preview', 'Preview HTML'],
+    ['Kivio-server/html_preview', 'Preview HTML'],
+    ['Kivio-server__html_preview', 'Preview HTML'],
   ])('shows a friendly name for %s', (name, label) => {
     render(<ToolCallBlock toolCall={buildToolCall({ name, toolName: name, status: 'completed' })} />)
     expect(screen.getByText(label)).toBeInTheDocument()
+  })
+})
+
+describe('Kivio-server tool icons', () => {
+  it.each([
+    'mcp__Kivio-server__html_render', 'Kivio-server.html_preview',
+    'Kivio-server/html_render', 'Kivio-server__html_preview', 'mcp__kivio__html_render',
+  ])('uses the Kivio logo for %s', name => {
+    const { container } = render(<ToolCallBlock toolCall={buildToolCall({ name, toolName: name, source: 'external_cli' })} />)
+    expect(container.querySelector('img')).toHaveAttribute('src', '/kivio-server.png')
+  })
+
+  it.each([
+    { server_name: 'Kivio-server' },
+    { serverName: 'Kivio-server' },
+    { structured_content: { sessionUpdate: 'tool_call', name: 'Kivio-server/html_render' } },
+    { structuredContent: { sessionUpdate: 'tool_call_update', toolName: 'kivio/html_preview' } },
+    { structured_content: { sessionUpdate: 'tool_call_update', rawOutput: { metadata: {
+      toolCalls: [{ tool: 'Kivio-server.html_render', status: 'running' }],
+    } } } },
+  ] satisfies Partial<ToolCallRecord>[])('recognizes server identity from record metadata: %j', metadata => {
+    const { container } = render(<ToolCallBlock toolCall={buildToolCall({ toolName: 'execute', source: 'external_cli', ...metadata })} />)
+    expect(container.querySelector('img')).toHaveAttribute('src', '/kivio-server.png')
+  })
+
+  it.each(['pending', 'running', 'completed'] as const)('uses the logo in the cluster while %s', status => {
+    const call = buildToolCall({ toolName: 'mcp__Kivio-server__html_preview', status })
+    const { container } = render(<ToolCallCluster segments={toolSegments(call.id)} toolCalls={[call]} toolCallById={toolIndex(call)} messageStreaming={status !== 'completed'}>{() => null}</ToolCallCluster>)
+    expect(container.querySelector('img')).toHaveAttribute('src', '/kivio-server.png')
+  })
+
+  it.each(['error', 'cancelled', 'skipped'] as const)('preserves the %s status icon', status => {
+    const { container } = render(<ToolCallBlock toolCall={buildToolCall({ toolName: 'Kivio-server.html_render', status })} />)
+    expect(container.querySelector('img')).toBeNull()
+    expect(container.querySelector('.lucide-circle-alert, .lucide-circle-x, .lucide-circle-slash')).not.toBeNull()
+  })
+
+  it.each(['html_render', 'mcp__other__html_render', 'other-Kivio-server.html_render', 'Kivio-serverless.html_preview', 'execute'])('keeps the generic icon for %s', toolName => {
+    const { container } = render(<ToolCallBlock toolCall={buildToolCall({ toolName, source: 'external_cli' })} />)
+    expect(container.querySelector('img')).toBeNull()
+  })
+
+  it.each([
+    { toolCalls: [] }, { toolCalls: [null] }, { toolCalls: [{ tool: 'other.html_render' }] },
+    { toolCalls: [{ tool: 'Kivio-server.html_render' }, { tool: 'other.html_preview' }] },
+  ])('keeps the generic icon for unknown or mixed nested calls: %j', ({ toolCalls }) => {
+    const { container } = render(<ToolCallBlock toolCall={buildToolCall({ toolName: 'execute', source: 'external_cli',
+      structured_content: { sessionUpdate: 'tool_call_update', rawOutput: { metadata: { toolCalls } } },
+    })} />)
+    expect(container.querySelector('img')).toBeNull()
   })
 })
 
@@ -162,7 +242,7 @@ describe('ToolCallBlock', () => {
   })
 
   it.each([
-    ['Agent', /SUBAGENT/],
+    ['Agent', /开始工作/],
     ['web_search', /WEB SEARCH/],
   ] as const)('shows external %s partial output inside its specialized disclosure', async (toolName, label) => {
     render(<ToolCallBlock toolCall={buildToolCall({
@@ -450,29 +530,33 @@ describe('ToolCallBlock', () => {
     expect(within(button).queryByText(/exit_code/)).not.toBeInTheDocument()
   })
 
-  it('renders a legacy native subagent result in the current card without losing its task', async () => {
+  it('updates a Claude Code Task row from live subagent events through completion', async () => {
+    HTMLDialogElement.prototype.showModal ??= function () { this.setAttribute('open', '') }
+    HTMLDialogElement.prototype.close ??= function () { this.removeAttribute('open') }
     const user = userEvent.setup()
-    render(
-      <ToolCallBlock
-        toolCall={buildToolCall({
-          toolName: 'agent',
-          source: 'native',
-          status: 'success',
-          structured_content: { type: 'subagent', agentType: 'researcher', result: '调查结论' },
-          arguments: { subagent_type: 'researcher', prompt: '去调查一下这个问题' },
-        })}
-      />,
-    )
-    expect(screen.queryByText('SUBAGENT')).toBeNull()
-    expect(screen.getByText('子代理 · researcher')).toBeInTheDocument()
-    await user.click(screen.getByRole('button'))
-    expect(screen.getByText('去调查一下这个问题')).toBeInTheDocument()
-    expect(screen.getByText('调查结论')).toBeInTheDocument()
+    const call = buildToolCall({ toolName: 'Task', source: 'external_cli', status: 'running', result_preview: '', arguments: { description: 'Inspect source', prompt: 'Read the code' } })
+    const event = { parentConversationId: 'conv', parentRunId: 'run', parentToolCallId: call.id, taskId: 'child', name: 'Worker', depth: 1 }
+    const { rerender } = render(<ToolCallBlock toolCall={call} />)
+    expect(screen.queryByText('SUBAGENT')).not.toBeInTheDocument()
+    const running = mergeSubagentProgress(call, { ...event, status: 'running', preview: 'Inspecting', steps: ['read source'] })
+    rerender(<ToolCallBlock toolCall={running} />)
+    await user.click(screen.getByRole('button', { name: 'Inspect source 开始工作' }))
+    expect(screen.getByText('Inspecting')).toBeVisible()
+    expect(screen.queryByRole('button', { name: /^Inspect source 已/ })).not.toBeInTheDocument()
+    const completed = mergeSubagentProgress(running, { ...event, status: 'completed', preview: 'Finished result' })
+    rerender(<ToolCallBlock toolCall={completed} />)
+    expect(screen.getByRole('button', { name: 'Inspect source 已完成' })).toBeInTheDocument()
+    expect(screen.getByText('Finished result')).toBeVisible()
+    // claude 停掉的后台子代理报 `stopped`。
+    const stopped = mergeSubagentProgress(running, { ...event, status: 'stopped', preview: 'Inspect source' })
+    rerender(<ToolCallBlock toolCall={stopped} />)
+    expect(screen.getByRole('button', { name: 'Inspect source 已中断' })).toBeInTheDocument()
   })
 
-  // 外部 CLI（claude）的子代理调用没有 structured content：按 source+名字认进同一张
-  // SUBAGENT 卡，description 当人话任务名，终态结果从 result_preview 兜底。
-  it('renders an external CLI Agent call as a SUBAGENT consult card', async () => {
+  // Claude Code 的 `Agent` 与 Codex 子代理同样画成「开始工作 / 已完成」行，点名字看任务与回答。
+  it('renders a Claude Code Agent call as subagent lifecycle rows', async () => {
+    HTMLDialogElement.prototype.showModal ??= function () { this.setAttribute('open', '') }
+    HTMLDialogElement.prototype.close ??= function () { this.removeAttribute('open') }
     const user = userEvent.setup()
     render(
       <ToolCallBlock
@@ -489,10 +573,9 @@ describe('ToolCallBlock', () => {
         })}
       />,
     )
-    expect(screen.getByText('SUBAGENT')).toBeInTheDocument()
-    expect(screen.getByText('general-purpose')).toBeInTheDocument()
-    expect(screen.getByText('搜索最近 AI 资讯')).toBeInTheDocument()
-    await user.click(screen.getByRole('button'))
+    expect(screen.queryByText('SUBAGENT')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '搜索最近 AI 资讯 开始工作' })).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: '搜索最近 AI 资讯 已完成' }))
     expect(screen.getByText('用 WebSearch 搜索最近两周的 AI 资讯')).toBeInTheDocument()
     expect(screen.getByText('搜到 8 条本周 AI 资讯。')).toBeInTheDocument()
   })
@@ -517,15 +600,15 @@ describe('ToolCallBlock', () => {
     expect(screen.getByText('这样做')).toBeInTheDocument()
   })
 
-  it('renders an automation_run record as a live progress card', async () => {
+  it.each(['automation_run', 'automation'])('renders %s run as a live progress card', async (toolName) => {
     const user = userEvent.setup()
     render(
       <ToolCallBlock
         toolCall={buildToolCall({
-          toolName: 'automation_run',
+          toolName,
           source: 'native',
           status: 'running',
-          arguments: { id: 'auto-1' },
+          arguments: { id: 'auto-1', ...(toolName === 'automation' ? { action: 'run' } : {}) },
           structured_content: {
             type: 'automation_run',
             automationId: 'auto-1',
@@ -546,6 +629,17 @@ describe('ToolCallBlock', () => {
     expect(screen.getByText('打开工作流')).toBeInTheDocument()
     await user.click(screen.getByText('打开工作流'))
     expect(window.location.hash).toBe('#chat/automations/auto-1')
+  })
+
+  it.each([
+    ['automation', 'get', 'Get automation'],
+    ['automation_get', undefined, 'Get automation'],
+    ['schedule', 'update', '更新定时任务'],
+    ['schedule_update', undefined, '更新定时任务'],
+  ])('renders %s action %s with its label and target', (toolName, action, label) => {
+    render(<ToolCallBlock toolCall={buildToolCall({ toolName, source: 'native', arguments: { action, id: 'task-17' } })} />)
+    expect(screen.getByText(label)).toBeInTheDocument()
+    expect(screen.getByText('task-17')).toBeInTheDocument()
   })
 
   it('renders a knowledge_search record as a KNOWLEDGE consult card with query and hits', async () => {
@@ -715,7 +809,8 @@ describe('ToolCallBlock', () => {
         })}
       />,
     )
-    expect(screen.getByText('SUBAGENT')).toBeInTheDocument()
+    expect(screen.queryByText('SUBAGENT')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /开始工作/ }))
     expect(screen.getByText('web_search 最新AI资讯')).toBeInTheDocument()
     expect(screen.queryByText('运行中…')).not.toBeInTheDocument()
   })
@@ -735,8 +830,9 @@ describe('ToolCallBlock', () => {
         })}
       />,
     )
-    expect(screen.getByText('SUBAGENT')).toBeInTheDocument()
-    expect(screen.getByText('运行中…')).toBeInTheDocument()
+    expect(screen.queryByText('SUBAGENT')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /开始工作/ }))
+    expect(screen.getByText('运行中')).toBeInTheDocument()
     expect(screen.queryByText('已完成')).not.toBeInTheDocument()
     expect(screen.queryByText(/started subagent/)).not.toBeInTheDocument()
   })
@@ -756,13 +852,14 @@ describe('ToolCallBlock', () => {
         })}
       />,
     )
-    expect(screen.getByText('SUBAGENT')).toBeInTheDocument()
-    expect(screen.getByText('运行中…')).toBeInTheDocument()
+    expect(screen.queryByText('SUBAGENT')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /开始工作/ }))
+    expect(screen.getByText('运行中')).toBeInTheDocument()
     expect(screen.queryByText('已完成')).not.toBeInTheDocument()
     expect(screen.queryByText(/started background subagent job/)).not.toBeInTheDocument()
   })
 
-  it('renders a dsh subagent call as a SUBAGENT consult card', () => {
+  it('renders a dsh subagent call in the shared timeline', () => {
     render(
       <ToolCallBlock
         toolCall={buildToolCall({
@@ -776,8 +873,9 @@ describe('ToolCallBlock', () => {
         })}
       />,
     )
-    expect(screen.getByText('SUBAGENT')).toBeInTheDocument()
-    expect(screen.getByText('读协议')).toBeInTheDocument()
+    expect(screen.queryByText('SUBAGENT')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /开始工作/ }))
+    expect(screen.getByRole('dialog', { name: '读协议' })).toBeVisible()
   })
 
   it('maps dsh str_replace_editor and job_output off the raw JSON row', () => {

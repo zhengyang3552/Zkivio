@@ -7,6 +7,7 @@ import { recordChatPerfSample } from './chatPerformanceProbe'
 import { historyReferenceArtifacts, historyWindowStart, type ConversationHistoryPage } from './conversationHistoryWindow'
 import { resolveCompactionBoundaries } from './compactionBoundary'
 import { externalCliSettingsApi } from '../api/externalCliSettings'
+import { notifyError } from '../components/appNoticeStore'
 import type { ConversationPin } from './conversationPins'
 import type {
   AgentRuntimeConfig,
@@ -28,6 +29,11 @@ import type { ThinkingLevel, WebSearchMode, ModelRef, AdditionalDirectory } from
 import type { CliImportResult, ImportableCliSession } from './types'
 
 export type { AgentRuntimeConfig }
+export interface ConversationBranch {
+  id: string
+  label: string
+  active: boolean
+}
 export type { DetectedExternalAgent } from '../api/externalCliSettings'
 
 async function invokeGoalMutation(command: string, conversationId: string, extra: Record<string, unknown> = {}): Promise<Conversation> {
@@ -979,7 +985,7 @@ const mockChatApi = {
   async rewindToMessage(
     conversationId: string,
     messageId: string,
-  ): Promise<{ conversation: Conversation; content: string }> {
+  ): Promise<{ conversation: Conversation; content: string; attachments: PendingAttachment[] }> {
     const conversations = loadMockConversations()
     const index = conversations.findIndex((item) => item.id === conversationId)
     if (index < 0) throw new Error('Conversation not found')
@@ -995,17 +1001,17 @@ const mockChatApi = {
     conversation.contextState = contextState
     conversations[index] = conversation
     saveMockConversations(conversations)
-    return { conversation, content: target.content }
+    return { conversation, content: target.content, attachments: target.attachments ?? [] }
   },
 
-  async getContextStats(conversationId: string): Promise<{ contextState: ConversationContextState; conversation: Conversation }> {
+  async getContextStats(conversationId: string): Promise<{ contextState: ConversationContextState }> {
     const conversations = loadMockConversations()
     const index = conversations.findIndex((item) => item.id === conversationId)
     if (index < 0) throw new Error('Conversation not found')
     const conversation = withMockContext(conversations[index])
     conversations[index] = conversation
     saveMockConversations(conversations)
-    return { contextState: conversation.context_state ?? {}, conversation }
+    return { contextState: conversation.context_state ?? {} }
   },
 
   async compressContext(conversationId: string): Promise<{ contextState: ConversationContextState; conversation: Conversation }> {
@@ -1587,7 +1593,7 @@ export const chatApi = {
     const textAttachments = attachments
       .filter((a): a is PendingAttachment & { content: string } => a.content !== undefined)
       .map((a) => ({ name: a.name, content: a.content }))
-    const result = await invoke<{ success: boolean; conversation?: Conversation; error?: string }>(
+    const result = await invoke<{ success: boolean; conversation?: Conversation; warning?: string; error?: string }>(
       'chat_send_message',
       {
         conversationId,
@@ -1599,6 +1605,7 @@ export const chatApi = {
         userMessageId,
       }
     )
+    if (result.warning) notifyError(result.warning)
     if (!result.success || !result.conversation) {
       const error: Error & { conversation?: Conversation } = new Error(
         result.error || 'Failed to send message',
@@ -1681,6 +1688,22 @@ export const chatApi = {
   },
 
   // 更新对话
+  async createConversationWorktree(conversationId: string, baseBranch?: string | null): Promise<Conversation> {
+    if (!isTauriRuntime()) throw new Error('Worktree requires the desktop app')
+    const result = await invoke<{ success: boolean; conversation: Conversation }>(
+      'chat_create_conversation_worktree',
+      { conversationId, baseBranch: baseBranch ?? null },
+    )
+    if (!result.success) throw new Error('Failed to create worktree')
+    return result.conversation
+  },
+
+  /** 用标题摘要模型按暂存区改动写提交信息；失败时调用方退回按文件名生成。 */
+  async generateCommitMessage(workdir: string, conversationId: string | null): Promise<string> {
+    if (!isTauriRuntime()) throw new Error('Commit messages require the desktop app')
+    return invoke<string>('chat_generate_commit_message', { workdir, conversationId })
+  },
+
   async updateConversation(
     conversationId: string,
     updates: {
@@ -1770,11 +1793,13 @@ export const chatApi = {
     const result = await invoke<{
       success: boolean
       conversation?: Conversation
+      warning?: string
       error?: string
     }>('chat_update_message', { conversationId, messageId, content })
     if (!result.success || !result.conversation) {
       throw new Error(result.error || 'Failed to update message')
     }
+    if (result.warning) notifyError(result.warning)
     return result.conversation
   },
 
@@ -1785,11 +1810,13 @@ export const chatApi = {
     const result = await invoke<{
       success: boolean
       conversation?: Conversation
+      warning?: string
       error?: string
     }>('chat_delete_message', { conversationId, messageId })
     if (!result.success || !result.conversation) {
       throw new Error(result.error || 'Failed to delete message')
     }
+    if (result.warning) notifyError(result.warning)
     return result.conversation
   },
 
@@ -1805,11 +1832,32 @@ export const chatApi = {
     const result = await invoke<{
       success: boolean
       conversation?: Conversation
+      warning?: string
       error?: string
     }>('chat_set_group_selection', { conversationId, groupId, messageId })
     if (!result.success || !result.conversation) {
       throw new Error(result.error || 'Failed to set group selection')
     }
+    if (result.warning) notifyError(result.warning)
+    return result.conversation
+  },
+
+  async getBranches(conversationId: string): Promise<ConversationBranch[]> {
+    if (!isTauriRuntime()) return []
+    const result = await invoke<{ success: boolean; branches: ConversationBranch[]; error?: string }>(
+      'chat_get_branches', { conversationId },
+    )
+    if (!result.success) throw new Error(result.error || 'Failed to load branches')
+    return result.branches
+  },
+
+  async switchBranch(conversationId: string, branchId: string): Promise<Conversation> {
+    if (!isTauriRuntime()) throw new Error('Branch switching requires the desktop runtime')
+    const result = await invoke<{ success: boolean; conversation?: Conversation; warning?: string; error?: string }>(
+      'chat_switch_branch', { conversationId, branchId },
+    )
+    if (!result.success || !result.conversation) throw new Error(result.error || 'Failed to switch branch')
+    if (result.warning) notifyError(result.warning)
     return result.conversation
   },
 
@@ -1820,11 +1868,13 @@ export const chatApi = {
     const result = await invoke<{
       success: boolean
       conversation?: Conversation
+      warning?: string
       error?: string
     }>('chat_regenerate_message', { conversationId, messageId, newContent: newContent ?? null })
     if (!result.success || !result.conversation) {
       throw new Error(result.error || 'Failed to regenerate message')
     }
+    if (result.warning) notifyError(result.warning)
     return result.conversation
   },
 
@@ -1841,6 +1891,7 @@ export const chatApi = {
     const result = await invoke<{
       success: boolean
       conversation?: Conversation
+      warning?: string
       error?: string
     }>('chat_reply_with_model', {
       conversationId,
@@ -1852,14 +1903,15 @@ export const chatApi = {
     if (!result.success || !result.conversation) {
       throw new Error(result.error || 'Failed to reply with model')
     }
+    if (result.warning) notifyError(result.warning)
     return result.conversation
   },
 
-  // 一键 rewind：删掉该用户提问及其之后的消息，返回新会话 + 被删掉的原文（前端塞回输入框）。
+  // 一键 rewind：删掉该用户提问及其之后的消息，返回新会话、原文和附件供输入框恢复。
   async rewindToMessage(
     conversationId: string,
     messageId: string,
-  ): Promise<{ conversation: Conversation; content: string }> {
+  ): Promise<{ conversation: Conversation; content: string; attachments: PendingAttachment[] }> {
     if (!isTauriRuntime()) {
       return mockChatApi.rewindToMessage(conversationId, messageId)
     }
@@ -1867,12 +1919,15 @@ export const chatApi = {
       success: boolean
       conversation?: Conversation
       content?: string
+      attachments?: PendingAttachment[]
+      warning?: string
       error?: string
     }>('chat_rewind_to_message', { conversationId, messageId })
     if (!result.success || !result.conversation) {
       throw new Error(result.error || 'Failed to rewind conversation')
     }
-    return { conversation: result.conversation, content: result.content ?? '' }
+    if (result.warning) notifyError(result.warning)
+    return { conversation: result.conversation, content: result.content ?? '', attachments: result.attachments ?? [] }
   },
 
   // 对话分支（方案 B）：把源对话某消息及其之前的消息复制进一个新对话，返回新对话。不自动发送。
@@ -1883,26 +1938,27 @@ export const chatApi = {
     const result = await invoke<{
       success: boolean
       conversation?: Conversation
+      warning?: string
       error?: string
     }>('chat_fork_conversation', { conversationId, messageId, excludeAnchor: null })
     if (!result.success || !result.conversation) {
       throw new Error(result.error || 'Failed to fork conversation')
     }
+    if (result.warning) notifyError(result.warning)
     return result.conversation
   },
 
-  async getContextStats(conversationId: string): Promise<{ contextState: ConversationContextState; conversation: Conversation }> {
+  async getContextStats(conversationId: string): Promise<{ contextState: ConversationContextState }> {
     if (!isTauriRuntime()) return mockChatApi.getContextStats(conversationId)
     const result = await invoke<{
       success: boolean
       contextState?: ConversationContextState
-      conversation?: Conversation
       error?: string
     }>('chat_get_context_stats', { conversationId })
-    if (!result.success || !result.contextState || !result.conversation) {
+    if (!result.success || !result.contextState) {
       throw new Error(result.error || 'Failed to get context stats')
     }
-    return { contextState: result.contextState, conversation: result.conversation }
+    return { contextState: result.contextState }
   },
 
   async compressContext(conversationId: string): Promise<{ contextState: ConversationContextState; conversation: Conversation }> {
@@ -1925,11 +1981,13 @@ export const chatApi = {
       success: boolean
       contextState?: ConversationContextState
       conversation?: Conversation
+      warning?: string
       error?: string
     }>('chat_clear_context', { conversationId })
     if (!result.success || !result.contextState || !result.conversation) {
       throw new Error(result.error || 'Failed to clear context')
     }
+    if (result.warning) notifyError(result.warning)
     return { contextState: result.contextState, conversation: result.conversation }
   },
 
@@ -1980,9 +2038,9 @@ export const chatApi = {
     return result.conversation
   },
 
-  async cancelStream(conversationId: string): Promise<void> {
+  async cancelStream(conversationId: string, scope?: 'backgroundWait'): Promise<void> {
     if (!isTauriRuntime()) return
-    await invoke<void>('chat_cancel_stream', { conversationId })
+    await invoke<void>('chat_cancel_stream', { conversationId, scope })
   },
 
   ...externalCliSettingsApi,

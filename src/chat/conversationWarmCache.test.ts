@@ -8,6 +8,79 @@ const conversation = (id: string, revision = 1): Conversation => ({
 })
 
 describe('conversation warm cache', () => {
+  it('reuses a conversation after a minute away while still validating its revision', async () => {
+    vi.useFakeTimers()
+    try {
+      const cache = createConversationWarmCache()
+      const snapshot = conversation('returning')
+      cache.remember(snapshot)
+      vi.advanceTimersByTime(60_000)
+      expect(await cache.get(snapshot.id, async () => 1)).toBe(snapshot)
+      expect(await cache.get(snapshot.id, async () => 2)).toBeNull()
+      cache.clear()
+    } finally { vi.useRealTimers() }
+  })
+  it('drops a snapshot whose own validity ended, even at an unchanged revision', async () => {
+    const cache = createConversationWarmCache()
+    let running = true
+    cache.remember(conversation('run'), () => running)
+    cache.rememberSoon(conversation('soon'), () => running)
+    expect(await cache.get('run', async () => 1)).not.toBeNull()
+    running = false
+    expect(await cache.get('run', async () => 1)).toBeNull()
+    expect(await cache.get('soon', async () => 1)).toBeNull()
+    expect(cache.stats()).toEqual({ entries: 0, bytes: 0 })
+    cache.clear()
+  })
+  it.each(['remember', 'rememberSoon'] as const)('rejects a run that ends during revision validation (%s)', async (remember) => {
+    vi.useFakeTimers()
+    const cache = createConversationWarmCache()
+    try {
+      let running = true
+      cache[remember](conversation('run'), () => running)
+      let complete!: (revision: number) => void
+      const pending = cache.get('run', () => new Promise(resolve => { complete = resolve }))
+      running = false
+      complete(1)
+      expect(await pending).toBeNull()
+      vi.advanceTimersByTime(100)
+      expect(cache.stats()).toEqual({ entries: 0, bytes: 0 })
+    } finally {
+      cache.clear()
+      vi.useRealTimers()
+    }
+  })
+  it.each([true, false])('rechecks run validity after idle registration during validation (valid=%s)', async (stillRunning) => {
+    vi.useFakeTimers()
+    const cache = createConversationWarmCache()
+    try {
+      let running = true
+      const snapshot = conversation('run')
+      cache.rememberSoon(snapshot, () => running)
+      let complete!: (revision: number) => void
+      const pending = cache.get('run', () => new Promise(resolve => { complete = resolve }))
+      vi.advanceTimersByTime(100)
+      expect(cache.stats().entries).toBe(1)
+      running = stillRunning
+      complete(1)
+      expect(await pending).toBe(stillRunning ? snapshot : null)
+      expect(cache.stats().entries).toBe(stillRunning ? 1 : 0)
+    } finally {
+      cache.clear()
+      vi.useRealTimers()
+    }
+  })
+  it('releases idle snapshots without another cache operation', () => {
+    vi.useFakeTimers()
+    try {
+      const cache = createConversationWarmCache(() => 0)
+      cache.remember(conversation('idle'))
+      vi.advanceTimersByTime(5 * 60_000)
+      expect(cache.stats()).toEqual({ entries: 0, bytes: 0 })
+      cache.clear()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally { vi.useRealTimers() }
+  })
   it('evicts by aggregate bytes and keeps accounting correct after replacement and removal', () => {
     const cache = createConversationWarmCache()
     const large = (id: string) => ({ ...conversation(id), messages: [
@@ -35,7 +108,7 @@ describe('conversation warm cache', () => {
     expect(head).toHaveBeenCalledWith('a')
     expect(await cache.get('a', async () => 2)).toBeNull()
     cache.remember(a)
-    clock = 30_000
+    clock = 5 * 60_000
     expect(await cache.get('a', head)).toBeNull()
   })
 
@@ -90,8 +163,9 @@ describe('conversation warm cache', () => {
       vi.runAllTimers()
       expect(cache.stats().entries).toBe(0)
       cache.rememberSoon(conversation('a'))
-      vi.runAllTimers()
+      vi.advanceTimersByTime(100)
       expect(cache.stats().entries).toBe(1)
+      cache.clear()
     } finally {
       vi.useRealTimers()
     }

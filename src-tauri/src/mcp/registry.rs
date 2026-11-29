@@ -19,6 +19,8 @@ use super::types::{
 
 #[derive(Clone)]
 pub struct NativeToolContext<'a> {
+    pub run_tools: &'a [ChatToolDefinition],
+    pub control: Option<crate::chat::agent::control::AgentRunHandle>,
     pub conversation_id: String,
     pub message_id: String,
     pub provider: &'a crate::settings::ModelProvider,
@@ -35,11 +37,23 @@ pub struct NativeToolContext<'a> {
     pub round: u32,
     /// Sub-agent nesting depth of the issuing agent loop (0 = top-level).
     pub depth: u8,
+    /// The issuing run's frozen plan and effective MCP permissions.
+    pub plan_state: &'a crate::chat::types::AgentPlanState,
+    /// Exact (server ID, tool ID) pairs; empty means no MCP tools.
+    pub mcp_tool_ids: &'a [(String, String)],
+    pub mcp_server_ids: &'a [String],
+    pub approval_policy: &'a str,
+    pub interactive_host: bool,
 }
 
 impl<'a> NativeToolContext<'a> {
-    pub(crate) fn from_execution(ctx: &crate::chat::agent::ToolExecutionContext<'a>) -> Self {
+    pub(crate) fn from_execution(
+        ctx: &crate::chat::tool_runtime::ToolExecutionContext<'a>,
+        control: crate::chat::agent::control::AgentRunHandle,
+    ) -> Self {
         Self {
+            run_tools: ctx.run_tools,
+            control: Some(control),
             conversation_id: ctx.tool_conversation_id.to_string(),
             message_id: ctx.message_id.to_string(),
             provider: ctx.provider,
@@ -49,6 +63,11 @@ impl<'a> NativeToolContext<'a> {
             generation: ctx.generation,
             round: ctx.round,
             depth: ctx.depth,
+            plan_state: ctx.plan_state,
+            mcp_tool_ids: ctx.mcp_tool_ids,
+            mcp_server_ids: ctx.mcp_server_ids,
+            approval_policy: ctx.approval_policy,
+            interactive_host: ctx.interactive_host,
         }
     }
 }
@@ -68,6 +87,7 @@ pub struct McpTestResult {
     pub success: bool,
     pub tools: Vec<ChatToolDefinition>,
     pub error: Option<String>,
+    pub icons: Vec<super::icons::McpIconImage>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -137,6 +157,26 @@ pub async fn list_enabled_tool_catalog_for_run(
     allowed_mcp_server_ids: Option<&[String]>,
 ) -> EnabledToolCatalog {
     list_enabled_tool_catalog_inner(app, state, false, allowed_mcp_server_ids).await
+}
+
+/// Server authority includes resource-only servers; tool authority remains exact.
+pub(crate) fn mcp_grants(
+    tools: &[ChatToolDefinition],
+    settings: &crate::settings::Settings,
+    allowed_server_ids: Option<&[String]>,
+) -> (Vec<(String, String)>, Vec<String>) {
+    let mut tool_ids = Vec::new();
+    for tool in tools.iter().filter(|tool| tool.source == "mcp") {
+        if let Some(server_id) = tool.server_id.as_ref() {
+            tool_ids.push((server_id.clone(), tool.id.clone()));
+        }
+    }
+    let server_ids = eligible_mcp_servers(settings)
+        .into_iter()
+        .filter(|server| allowed_server_ids.is_none_or(|ids| ids.contains(&server.id)))
+        .map(|server| server.id.clone())
+        .collect();
+    (tool_ids, server_ids)
 }
 
 async fn list_enabled_tool_catalog_inner(
@@ -375,15 +415,17 @@ pub async fn chat_mcp_test_server(
     // tauri command 必须返回 Result 才能用 State<'_, _>；前端仍读 McpTestResult（永不 Err）。
     Ok(
         match list_server_tools(&state.http, &server, timeout_ms.unwrap_or(60_000)).await {
-            Ok(tools) => McpTestResult {
+            Ok((tools, icons)) => McpTestResult {
                 success: true,
                 tools,
                 error: None,
+                icons,
             },
             Err(err) => McpTestResult {
                 success: false,
                 tools: Vec::new(),
                 error: Some(err),
+                icons: Vec::new(),
             },
         },
     )
@@ -782,9 +824,11 @@ pub async fn call_tool(
     state: &AppState,
     tool: &ChatToolDefinition,
     arguments: Value,
-    skill_context: Option<&mut crate::skills::SkillRunContext>,
+    skill_context: Option<&crate::skills::SkillRunContext>,
     native_ctx: Option<NativeToolContext<'_>>,
 ) -> Result<McpToolCallResult, String> {
+    #[cfg(all(debug_assertions, target_os = "windows"))]
+    crate::chat::probe::log_stack("tool registry entered");
     if tool.source == "native" {
         return call_native_tool(app, state, tool, arguments, native_ctx).await;
     }
@@ -811,7 +855,13 @@ pub async fn call_tool(
         .ok_or_else(|| "MCP server is disabled or missing".to_string())?;
     // 走持久连接池：复用长连接、liveness 探活 + 透明重连、按 server_id 隔离。
     let mut result = state
-        .mcp_call_tool(Some(app), &server, &tool.name, arguments.clone())
+        .mcp_call_tool(
+            Some(app),
+            &server,
+            &tool.name,
+            arguments.clone(),
+            native_ctx.as_ref().and_then(|ctx| ctx.control.as_ref()),
+        )
         .await?;
     // R1：MCP 工具结果里的图片 artifact 直达模型——vision 主模型直喂原图，
     // 纯文本主模型走辅助视觉模型审查向分析（R2）。通用于所有 MCP server，非
@@ -851,14 +901,24 @@ async fn list_server_tools(
     http: &reqwest::Client,
     server: &ChatMcpServer,
     timeout_ms: u64,
-) -> Result<Vec<ChatToolDefinition>, String> {
-    let tools = tokio::time::timeout(
+) -> Result<(Vec<ChatToolDefinition>, Vec<super::icons::McpIconImage>), String> {
+    let (tools, info) = tokio::time::timeout(
         Duration::from_millis(timeout_ms.max(1_000)),
-        super::conn::list_tools_once(server, http),
+        super::conn::inspect_server_once(server, http),
     )
     .await
     .map_err(|_| format!("MCP connection to {} timed out", server.name))??;
-    Ok(tools_from_mcp(server, tools))
+    let icons = if let Some(info) = info {
+        let origin = if server.transport == "streamable_http" {
+            Some(server.url.as_str())
+        } else {
+            info.website_url.as_deref()
+        };
+        super::icons::load_icons(info.icons.as_deref().unwrap_or_default(), origin).await
+    } else {
+        Vec::new()
+    };
+    Ok((tools_from_mcp(server, tools), icons))
 }
 
 fn normalize_imported_transport(server: &CursorMcpServer) -> String {
@@ -976,6 +1036,12 @@ pub(crate) fn web_search_provider_configured(
         WebSearchProvider::Kimi => !settings.lens.web_search.kimi_api_key.trim().is_empty(),
         // Keyless public endpoint: always usable.
         WebSearchProvider::Keenable => true,
+        WebSearchProvider::Specstream => !settings
+            .lens
+            .web_search
+            .specstream_api_key
+            .trim()
+            .is_empty(),
         WebSearchProvider::Unknown => false,
     }
 }
@@ -1016,25 +1082,28 @@ async fn call_skill_tool(
     state: &AppState,
     tool: &ChatToolDefinition,
     arguments: Value,
-    skill_context: Option<&mut crate::skills::SkillRunContext>,
+    skill_context: Option<&crate::skills::SkillRunContext>,
 ) -> Result<McpToolCallResult, String> {
     let settings = state.settings_read().clone();
     let skill_name = crate::skills::extract_skill_name(&arguments)?;
-
-    let fallback;
-    let registry = if let Some(context) = skill_context.as_deref() {
-        context.registry()
+    if tool.name != "skill" {
+        return Err(format!("Unknown skill tool: {}", tool.name));
+    }
+    let context = if let Some(context) = skill_context {
+        context.clone()
     } else {
         let app = app.clone();
         let paths = settings.chat_tools.skill_scan_paths.clone();
-        fallback = tauri::async_runtime::spawn_blocking(move || {
+        let registry = tauri::async_runtime::spawn_blocking(move || {
             crate::skills::build_registry(&app, &paths)
         })
         .await
         .map_err(|e| e.to_string())??;
-        &fallback
+        crate::skills::for_run(std::sync::Arc::new(registry), None)
     };
-    let record = crate::skills::lookup_skill(&registry, &skill_name)
+    let record = context
+        .registry()
+        .find(&skill_name)
         .ok_or_else(|| format!("Skill not found: {skill_name}"))?;
     if let Some(err) = crate::settings::skill_global_unavailable_error(
         &settings.chat_tools,
@@ -1043,31 +1112,17 @@ async fn call_skill_tool(
     ) {
         return Err(err);
     }
-    // 助手技能白名单硬 gate(防绕过):模型报个不在目录里的技能名也会被这里拦下。
-    if let Some(cache) = skill_context.as_deref() {
-        if !cache.skill_id_allowed(&record.meta.id) {
-            return Err(format!(
-                "Skill is not allowed for the active assistant: {skill_name}"
-            ));
-        }
-    }
-
-    let record = record.clone();
-    let record =
-        tauri::async_runtime::spawn_blocking(move || crate::skills::read_skill_record(&record))
+    let output =
+        kivio_agent_sdk::tools::call_typed(&crate::skills::SkillTool::new(context), arguments)
             .await
-            .map_err(|e| e.to_string())??;
-    let content = match tool.name.as_str() {
-        "skill" => crate::skills::activate_skill(&record),
-        other => return Err(format!("Unknown skill tool: {other}")),
-    };
+            .map_err(|error| error.to_string())?;
 
     Ok(McpToolCallResult {
-        content,
-        is_error: false,
+        content: output.content,
+        is_error: output.is_error,
         raw: Value::Null,
-        artifacts: Vec::new(),
-        structured_content: None,
+        artifacts: output.host_data,
+        structured_content: output.structured_content,
         follow_up_user_messages: Vec::new(),
     })
 }
@@ -1092,6 +1147,9 @@ async fn call_native_tool(
     native_ctx: Option<NativeToolContext<'_>>,
 ) -> Result<McpToolCallResult, String> {
     use super::native_registry::{find_entry, text_tool_result, NativeCallCtx, NativeToolCall};
+
+    #[cfg(all(debug_assertions, target_os = "windows"))]
+    crate::chat::probe::log_stack("native tool entered");
 
     let Some(entry) = find_entry(&tool.name) else {
         return Err(format!("Unknown native tool: {}", tool.name));
@@ -1140,6 +1198,109 @@ async fn call_native_tool(
         return Err(format!("Unknown native tool: {}", tool.name));
     }
 
+    if tool.name == "write" {
+        if arguments
+            .get("path")
+            .and_then(Value::as_str)
+            .is_some_and(|path| path.starts_with("tool://"))
+        {
+            return Err("tool:// execution requires the run tool executor".into());
+        }
+        if let Some(path) = arguments
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|path| path.starts_with("agent://"))
+        {
+            let ctx = native_ctx
+                .as_ref()
+                .ok_or("write agent:// requires an agent context")?;
+            let sender = state.sub_agents.owner_for_run(&ctx.run_id);
+            if ctx.depth > 0 && sender == crate::chat::sub_agent::MAIN_AGENT_ID {
+                return Err("The sending agent is no longer active".into());
+            }
+            let content = arguments
+                .get("content")
+                .and_then(Value::as_str)
+                .ok_or("Agent messages require text content")?;
+            let runtime_conversation = state
+                .sub_agents
+                .registry
+                .find_by_run(&ctx.run_id)
+                .filter(|(root, _)| root == &ctx.conversation_id)
+                .and_then(|(root, id)| state.sub_agents.registry.get(&root, &id))
+                .map_or_else(
+                    || ctx.conversation_id.clone(),
+                    |record| record.child_conversation_id,
+                );
+            if !state
+                .chat_runtime()
+                .is_generation_active(&runtime_conversation, ctx.generation)
+            {
+                return Err("cancelled".into());
+            }
+            let receipt = tokio::select! {
+                biased;
+                _ = state.chat_runtime().wait_for_generation_inactive(&runtime_conversation, ctx.generation) => return Err("cancelled".into()),
+                receipt = crate::chat::sub_agent::irc::send(app, &ctx.conversation_id, &sender, path, content) => receipt?,
+            };
+            return Ok(McpToolCallResult {
+                content: serde_json::to_string(&receipt).map_err(|error| error.to_string())?,
+                structured_content: Some(
+                    serde_json::to_value(&receipt).map_err(|error| error.to_string())?,
+                ),
+                is_error: receipt.status == "failed",
+                ..Default::default()
+            });
+        }
+    }
+    if tool.name == "read" {
+        if let Some(path) = arguments.get("path").and_then(Value::as_str) {
+            if path.starts_with("tool://") {
+                let ctx = native_ctx
+                    .as_ref()
+                    .ok_or("read tool:// requires an agent context")?;
+                let content = crate::chat::tool_on_demand::read(ctx.run_tools, path)?;
+                return read_file_tool_result(crate::native_tools::read_text_content(
+                    path, content, &arguments,
+                )?);
+            }
+            if path.starts_with("mcp://") {
+                let ctx = native_ctx
+                    .as_ref()
+                    .ok_or("read mcp:// requires an agent context")?;
+                let content = crate::chat::runtime_injections::mcp::read(app, ctx, path).await?;
+                return read_file_tool_result(crate::native_tools::read_text_content(
+                    path, content, &arguments,
+                )?);
+            }
+            if path.starts_with("proc://") {
+                let ctx = native_ctx
+                    .as_ref()
+                    .ok_or("read proc:// requires an agent context")?;
+                let content = crate::chat::sub_agent::services::read(
+                    app,
+                    &ctx.conversation_id,
+                    &ctx.run_id,
+                    path,
+                )
+                .await?;
+                return read_file_tool_result(crate::native_tools::read_text_content(
+                    path, content, &arguments,
+                )?);
+            }
+            if path.starts_with("agent://") || path.starts_with("history://") {
+                let ctx = native_ctx.as_ref().ok_or_else(|| {
+                    "read requires an agent context for internal URLs".to_string()
+                })?;
+                let content =
+                    crate::chat::sub_agent::urls::read(app, &ctx.conversation_id, path).await?;
+                return read_file_tool_result(crate::native_tools::read_text_content(
+                    path, content, &arguments,
+                )?);
+            }
+        }
+    }
+
     let settings = state.settings_read().clone();
     let workspace = resolve_native_workspace(
         app,
@@ -1148,7 +1309,7 @@ async fn call_native_tool(
     )
     .await?;
 
-    match &entry.call {
+    let mut result = match &entry.call {
         NativeToolCall::SyncText(call) => Ok(text_tool_result(call(&workspace, &arguments)?)),
         NativeToolCall::SyncResult(call) => call(&workspace, &arguments),
         NativeToolCall::BlockingText(call) => {
@@ -1157,18 +1318,19 @@ async fn call_native_tool(
         }
         NativeToolCall::BlockingMutation(call) => {
             let result = run_blocking_file_mutation(&workspace, &arguments, *call).await?;
-            let mut tool_result = file_mutation_tool_result(result)?;
-            // If an ordinary-chat `write` lands inside that conversation's
-            // workbench, attach a downloadable file-card artifact. Explicit writes
-            // elsewhere and project edits do not become delivery cards.
-            if tool.name == "write" {
-                if let Some(artifact) =
-                    delivery_artifact_for_write(&workspace, &arguments, native_ctx.as_ref())
-                {
-                    tool_result.artifacts.push(artifact);
-                }
-            }
-            Ok(tool_result)
+            super::native_registry::notify_lsp_for_mutation(
+                &NativeCallCtx {
+                    app,
+                    state,
+                    settings: &settings,
+                    workspace: &workspace,
+                    arguments: &arguments,
+                    native_ctx: native_ctx.as_ref(),
+                },
+                &result,
+            )
+            .await;
+            file_mutation_tool_result(result)
         }
         NativeToolCall::Async(call) => {
             call(NativeCallCtx {
@@ -1184,7 +1346,15 @@ async fn call_native_tool(
         NativeToolCall::Conversation(_)
         | NativeToolCall::HostMediated
         | NativeToolCall::SubAgent(_) => unreachable!(),
+    }?;
+    if tool.name == "write" {
+        if let Some(artifact) =
+            delivery_artifact_for_write(&workspace, &arguments, native_ctx.as_ref())
+        {
+            result.artifacts.push(artifact);
+        }
     }
+    Ok(result)
 }
 
 /// Runs a file mutation tool on the blocking thread pool so in-process path
@@ -1206,31 +1376,8 @@ where
         .map_err(|err| format!("File mutation task failed: {err}"))?
 }
 
-/// 文件变更结果给模型的 diff 最多带多少行（对齐 clawspring 的 80 行裁剪）。
-const FILE_MUTATION_DIFF_MAX_LINES: usize = 80;
-
 pub fn file_mutation_tool_result(result: FileMutationResult) -> Result<McpToolCallResult, String> {
-    let summary = result.summary();
-    let mut content = summary;
-    if !result.warnings.is_empty() {
-        content = format!("{}\n{}", content, result.warnings.join("\n"));
-    }
-    // 成功只回传摘要和警告；完整 diff 仍留在 structured_content 中用于审阅。
-    // 失败保留原有诊断回显，不修改调用参数或实际文件内容。
-    if !result.ok && !result.diff.trim().is_empty() {
-        let lines: Vec<&str> = result.diff.lines().collect();
-        if lines.len() > FILE_MUTATION_DIFF_MAX_LINES {
-            let clipped = lines[..FILE_MUTATION_DIFF_MAX_LINES].join("\n");
-            content = format!(
-                "{}\n\n{}\n[... diff clipped: showing first {FILE_MUTATION_DIFF_MAX_LINES} of {} lines ...]",
-                content,
-                clipped,
-                lines.len()
-            );
-        } else {
-            content = format!("{}\n\n{}", content, result.diff);
-        }
-    }
+    let content = result.model_content();
     let is_error = !result.ok;
     let structured = serde_json::to_value(&result)
         .map_err(|err| format!("Serialize file mutation result failed: {err}"))?;
@@ -1331,19 +1478,31 @@ async fn resolve_native_workspace(
     let Some(native_ctx) = native_ctx else {
         return Ok(NativeToolWorkspace::standalone());
     };
+    if let Some(directory) = crate::chat::sub_agent::lifecycle::cwd_for_run(
+        &app.state::<AppState>().sub_agents,
+        &native_ctx.run_id,
+    ) {
+        return Ok(NativeToolWorkspace::conversation(directory));
+    }
     if let Some(workspace) = crate::automation::workspace_for_conversation(
         working_directory,
         &native_ctx.conversation_id,
     ) {
         return workspace;
     }
-    let conversation = crate::chat::storage::load_conversation(app, &native_ctx.conversation_id)
-        .map_err(|err| {
-            format!(
-                "Resolve native tool workspace failed for conversation {}: {err}",
-                native_ctx.conversation_id
-            )
-        })?;
+    let (owned_app, id) = (app.clone(), native_ctx.conversation_id.clone());
+    let conversation = tokio::task::spawn_blocking(move || {
+        crate::chat::storage::load_conversation(&owned_app, &id)
+    })
+    .await
+    .map_err(|err| err.to_string())
+    .and_then(|loaded| loaded)
+    .map_err(|err| {
+        format!(
+            "Resolve native tool workspace failed for conversation {}: {err}",
+            native_ctx.conversation_id
+        )
+    })?;
     let Some(project) = crate::chat::storage::resolve_conversation_project(app, &conversation)?
     else {
         let directory = crate::chat::repository::repository(app)
@@ -1362,6 +1521,266 @@ async fn resolve_native_workspace(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn mcp_grants_keep_exposed_tools_separate_from_server_authority() {
+        let mut first = crate::mcp::types::native_read_file_tool();
+        first.source = "mcp".into();
+        first.id = "mcp__allowed__read".into();
+        first.server_id = Some("allowed".into());
+        let mut second = first.clone();
+        second.id = "mcp__allowed__search".into();
+        let mut malformed = first.clone();
+        malformed.server_id = None;
+        let tools = vec![
+            first,
+            second,
+            malformed,
+            crate::mcp::types::native_read_file_tool(),
+        ];
+        let settings =
+            settings_with_servers(vec![enabled_server("allowed"), enabled_server("resources")]);
+        let (tool_ids, server_ids) = super::mcp_grants(&tools, &settings, None);
+        assert_eq!(
+            tool_ids,
+            vec![
+                ("allowed".to_string(), "mcp__allowed__read".to_string()),
+                ("allowed".to_string(), "mcp__allowed__search".to_string()),
+            ]
+        );
+        assert_eq!(
+            server_ids,
+            vec!["allowed".to_string(), "resources".to_string()]
+        );
+        assert_eq!(
+            super::mcp_grants(&[], &settings, Some(&[])),
+            (Vec::new(), Vec::new())
+        );
+    }
+
+    #[test]
+    fn resource_only_server_keeps_authority_without_exposing_tools() {
+        let settings = settings_with_servers(vec![enabled_server("resources")]);
+        let (tools, servers) = super::mcp_grants(&[], &settings, None);
+        assert!(tools.is_empty());
+        assert_eq!(servers, vec![settings.chat_tools.servers[0].id.clone()]);
+    }
+
+    #[test]
+    fn mcp_server_authority_obeys_assistant_and_live_configuration_limits() {
+        let mut disabled = enabled_server("disabled");
+        disabled.enabled = false;
+        let mut settings = settings_with_servers(vec![
+            enabled_server("resources"),
+            enabled_server("other"),
+            disabled,
+        ]);
+        assert_eq!(
+            mcp_grants(
+                &[],
+                &settings,
+                Some(&["resources".into(), "disabled".into(), "missing".into()])
+            )
+            .1,
+            vec!["resources"]
+        );
+        assert!(mcp_grants(&[], &settings, Some(&[])).1.is_empty());
+        settings.chat_tools.enabled = false;
+        assert!(mcp_grants(&[], &settings, None).1.is_empty());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn resource_only_server_is_discovered_and_read_by_native_dispatch() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut context = tauri::generate_context!();
+        context.config_mut().identifier = directory.path().to_string_lossy().into_owned();
+        context.config_mut().app.windows.clear();
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../crates/kivio-agent-sdk/tests/fixtures/resource_server.py");
+        let marker = directory.path().join("mcp-requests.txt");
+        let server = ChatMcpServer {
+            id: "resources-only".into(),
+            name: "Resources only".into(),
+            enabled: true,
+            command: "py".into(),
+            args: vec![
+                "-X".into(),
+                "utf8".into(),
+                "-u".into(),
+                script.to_string_lossy().into_owned(),
+            ],
+            env: HashMap::from([
+                ("MCP_RESOURCE_ONLY".into(), "1".into()),
+                (
+                    "MCP_RESOURCE_MARKER".into(),
+                    marker.to_string_lossy().into_owned(),
+                ),
+            ]),
+            ..Default::default()
+        };
+        let state = crate::state::test_app_state();
+        crate::settings::update_settings_in_memory(&state, |settings| {
+            settings.chat_tools.enabled = true;
+            settings.chat_tools.servers = vec![server.clone()];
+            Ok(())
+        })
+        .unwrap();
+        let application = tauri::Builder::default()
+            .any_thread()
+            .manage(state)
+            .build(context)
+            .unwrap();
+        let app = application.handle();
+        tauri::async_runtime::block_on(async {
+            let state = app.state::<AppState>();
+            let catalog =
+                list_enabled_tool_catalog_for_run(app, &state, Some(&[server.id.clone()])).await;
+            assert!(!catalog.tools.iter().any(|tool| tool.source == "mcp"));
+            assert!(catalog.unavailable_mcp_servers.is_empty());
+            let settings = state.settings_read().clone();
+            let (tool_ids, server_ids) =
+                mcp_grants(&catalog.tools, &settings, Some(&[server.id.clone()]));
+            assert!(tool_ids.is_empty());
+            let provider = crate::chat::agent::loop_::tests::test_provider("http://unused");
+            let plan_state = Default::default();
+            let native = NativeToolContext {
+                run_tools: &[],
+                control: None,
+                conversation_id: "resource-owner".into(),
+                message_id: "message".into(),
+                provider: &provider,
+                model: "test",
+                tool_call_id: None,
+                run_id: "resource-run".into(),
+                generation: 0,
+                round: 0,
+                depth: 0,
+                plan_state: &plan_state,
+                mcp_tool_ids: &tool_ids,
+                mcp_server_ids: &server_ids,
+                approval_policy: "auto",
+                interactive_host: false,
+            };
+            state.runtime_injections.queue(
+                &native.conversation_id,
+                &native.conversation_id,
+                state.background_commands_handle(),
+            );
+            let read = super::super::types::native_read_file_tool();
+            let discovery = call_tool(
+                app,
+                &state,
+                &read,
+                serde_json::json!({"path":"mcp://"}),
+                None,
+                Some(native.clone()),
+            )
+            .await
+            .unwrap();
+            assert!(
+                discovery.content.contains("mcp://resources-only"),
+                "{}",
+                discovery.content
+            );
+            let catalog = call_tool(
+                app,
+                &state,
+                &read,
+                serde_json::json!({"path":"mcp://resources-only"}),
+                None,
+                Some(native.clone()),
+            )
+            .await
+            .unwrap();
+            assert!(
+                catalog.content.contains("test%3A%2F%2Fresource%2Fcurrent"),
+                "{}",
+                catalog.content
+            );
+            let resource = call_tool(
+                app,
+                &state,
+                &read,
+                serde_json::json!({"path":"mcp://resources-only/test%3A%2F%2Fresource%2Fcurrent"}),
+                None,
+                Some(native.clone()),
+            )
+            .await
+            .unwrap();
+            assert!(
+                resource.content.contains("resource-body-1"),
+                "{}",
+                resource.content
+            );
+            let requests = fs::read_to_string(&marker).unwrap();
+            assert!(requests.contains("resources/list"));
+            assert!(requests.contains("resources/read"));
+            assert!(!requests.contains("tools/list"));
+            assert!(!requests.contains("tools/call"));
+
+            let (_, denied_servers) = mcp_grants(&[], &settings, Some(&[]));
+            let denied = NativeToolContext {
+                mcp_server_ids: &denied_servers,
+                ..native.clone()
+            };
+            let discovery = call_tool(
+                app,
+                &state,
+                &read,
+                serde_json::json!({"path":"mcp://"}),
+                None,
+                Some(denied.clone()),
+            )
+            .await
+            .unwrap();
+            assert!(!discovery.content.contains("resources-only"));
+            assert!(call_tool(
+                app,
+                &state,
+                &read,
+                serde_json::json!({"path":"mcp://resources-only"}),
+                None,
+                Some(denied)
+            )
+            .await
+            .is_err());
+            crate::settings::update_settings_in_memory(&state, |settings| {
+                settings.chat_tools.enabled = false;
+                Ok(())
+            })
+            .unwrap();
+            assert!(call_tool(
+                app,
+                &state,
+                &read,
+                serde_json::json!({"path":"mcp://resources-only"}),
+                None,
+                Some(native.clone())
+            )
+            .await
+            .is_err());
+            crate::settings::update_settings_in_memory(&state, |settings| {
+                settings.chat_tools.enabled = true;
+                settings.chat_tools.servers[0].enabled = false;
+                Ok(())
+            })
+            .unwrap();
+            assert!(call_tool(
+                app,
+                &state,
+                &read,
+                serde_json::json!({"path":"mcp://resources-only"}),
+                None,
+                Some(native)
+            )
+            .await
+            .is_err());
+            state.runtime_injections.forget("resource-owner");
+            state.mcp_disconnect_all().await;
+            let _ = fs::remove_dir_all(&state.usage_dir);
+        });
+    }
+
+    #[test]
     fn successful_file_receipt_omits_code_but_preserves_disk_and_review() {
         let dir = tempfile::tempdir().unwrap();
         let workspace = crate::native_tools::NativeToolWorkspace::global(&[dir
@@ -1371,9 +1790,10 @@ mod tests {
         let source = "def answer():\n    return 42\n".repeat(100);
         let mut mutation = crate::native_tools::write_file(
             &workspace,
-            &serde_json::json!({
-                "path": "answer.py", "content": source,
-            }),
+            &crate::native_tools::WriteArgs {
+                path: "answer.py".into(),
+                content: source.clone(),
+            },
         )
         .unwrap();
         mutation.warnings.push("retained warning".into());

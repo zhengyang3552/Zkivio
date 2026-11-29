@@ -385,14 +385,14 @@ pub async fn run_captured_command(
     })
 }
 
-/// Optional foreground kill deadline for `bash`. `None` = wait until the
-/// process exits (user stop still cancels). Explicit `timeout_ms` is a kill,
-/// not a promote-to-background.
+/// Foreground kill deadline for `bash`. Omission defaults to five minutes;
+/// explicit zero disables the deadline. User stop still cancels the process.
 pub fn bash_foreground_timeout_ms(arguments: &Value) -> Option<u64> {
-    arguments
-        .get("timeout_ms")
-        .and_then(|value| value.as_u64())
-        .map(|ms| ms.clamp(CHAT_TOOL_MIN_TIMEOUT_MS, CHAT_TOOL_MAX_TIMEOUT_MS))
+    match arguments.get("timeout_ms").and_then(|value| value.as_u64()) {
+        Some(0) => None,
+        Some(ms) => Some(ms.clamp(CHAT_TOOL_MIN_TIMEOUT_MS, CHAT_TOOL_MAX_TIMEOUT_MS)),
+        None => Some(300_000),
+    }
 }
 
 pub async fn run_command(
@@ -582,6 +582,9 @@ fn parse_leading_cd_prefix(command: &str) -> Option<(String, String)> {
 
     let after_cd = trimmed.get(3..)?.trim_start();
     let (path_part, rest) = find_cd_and_separator(after_cd)?;
+    if path_part.contains(['>', '<', '|', ';', '&', '`']) || path_part.contains("$(") {
+        return None;
+    }
     let cd_path = strip_shell_quotes(path_part.trim());
     let rest = rest.trim();
     if cd_path.is_empty() || rest.is_empty() {
@@ -624,15 +627,27 @@ fn is_long_running_dev_command(command: &str) -> bool {
         return true;
     }
 
-    if lowered.contains("vite build") || lowered.contains("vite preview") {
-        return false;
-    }
-
-    lowered.starts_with("vite")
-        || lowered.starts_with("npx vite")
-        || lowered.contains(" npx vite")
-        || lowered.contains("&& vite")
-        || lowered.contains("; vite")
+    lowered.split(['&', ';', '|']).any(|part| {
+        let mut words = part.split_whitespace();
+        let mut command = words.next();
+        match command {
+            Some("npx" | "yarn" | "bunx") => command = words.next(),
+            Some("pnpm") => {
+                if !matches!(words.next(), Some("exec" | "dlx")) {
+                    return false;
+                }
+                command = words.next();
+            }
+            Some("npm") => {
+                if words.next() != Some("exec") {
+                    return false;
+                }
+                command = words.next();
+            }
+            _ => {}
+        }
+        command == Some("vite") && !matches!(words.next(), Some("build" | "preview" | "optimize"))
+    })
 }
 
 /// Filename prefix for per-job background-command logs in temp_dir. App startup
@@ -689,6 +704,8 @@ pub struct BackgroundCommand {
     /// tests). Sending requests a process-group kill + reap inside the waiter,
     /// which is the only place that still holds the live `Child`.
     pub kill_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Confirms the waiter has reaped the process before deletion removes its cwd.
+    pub reaped: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 /// Kill an entire process group / tree given the leader pid. Unix: SIGTERM the
@@ -799,17 +816,16 @@ async fn run_shell_command_background(
         });
     }
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| format!("Failed to start background command: {err}"))?;
-    let pid = child.id();
-    let pid_text = pid
-        .map(|id| id.to_string())
-        .unwrap_or_else(|| "unknown".to_string());
-
     // No registry (e.g. headless kivio-code without an AppState): fall back to
     // the legacy fire-and-forget shape so behavior never regresses.
     let Some(state) = state else {
+        let child = cmd
+            .spawn()
+            .map_err(|err| format!("Failed to start background command: {err}"))?;
+        let pid_text = child
+            .id()
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| "unknown".to_string());
         return Ok(format!(
             "background: true\npid: {pid_text}\ncwd: {}\ncommand: {command}\n\nStarted in the background. (No job registry available in this context; the process keeps running and is not tracked.)\n",
             cwd.display()
@@ -819,21 +835,40 @@ async fn run_shell_command_background(
     // One-shot kill channel: the waiter task owns the live Child, so it is the
     // only place that can safely race a self-exit against a kill request. The
     // registry only holds the sender, never kills a pid directly.
-    let (kill_tx, kill_rx) = tokio::sync::oneshot::channel::<()>();
-
-    state
+    let started = state
         .background_commands_handle()
-        .register(BackgroundCommand {
-            job_id: job_id.clone(),
-            conversation_id: conversation_id.map(str::to_string),
-            pid,
-            command: command.to_string(),
-            cwd: cwd.display().to_string(),
-            log_path: log_path.clone(),
-            status: BackgroundCommandStatus::Running,
-            started_at: SystemTime::now(),
-            kill_tx: Some(kill_tx),
+        .start(conversation_id, || {
+            let child = cmd
+                .spawn()
+                .map_err(|err| format!("Failed to start background command: {err}"))?;
+            let (kill_tx, kill_rx) = tokio::sync::oneshot::channel::<()>();
+            let (reaped_tx, reaped) = tokio::sync::watch::channel(false);
+            let job = BackgroundCommand {
+                job_id: job_id.clone(),
+                conversation_id: conversation_id.map(str::to_string),
+                pid: child.id(),
+                command: command.to_string(),
+                cwd: cwd.display().to_string(),
+                log_path: log_path.clone(),
+                status: BackgroundCommandStatus::Running,
+                started_at: SystemTime::now(),
+                kill_tx: Some(kill_tx),
+                reaped: Some(reaped),
+            };
+            Ok((job, (child, kill_rx, reaped_tx)))
         });
+    let (mut child, kill_rx, reaped_tx) = match started {
+        Ok(started) => started,
+        Err(error) => {
+            drop(cmd);
+            let _ = std::fs::remove_file(&log_path);
+            return Err(error);
+        }
+    };
+    let pid = child.id();
+    let pid_text = pid
+        .map(|id| id.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
 
     // Reap the child off-thread: race a self-exit against a kill request. The
     // waiter owns the Child for its whole lifetime, so a kill always targets the
@@ -855,11 +890,17 @@ async fn run_shell_command_background(
                 if let Some(pid) = pid {
                     kill_process_group(pid);
                 }
-                let _ = child.wait().await;
-                BackgroundCommandStatus::Killed
+                match child.wait().await {
+                    Ok(_) => BackgroundCommandStatus::Killed,
+                    Err(err) => BackgroundCommandStatus::Error { message: format!("wait failed: {err}") },
+                }
             }
         };
+        let reaped = !matches!(status, BackgroundCommandStatus::Error { .. });
         waiter_state.complete(&waiter_job, status);
+        if reaped {
+            let _ = reaped_tx.send(true);
+        }
     });
 
     Ok(format!(
@@ -1238,11 +1279,6 @@ async fn run_shell_command(
     exec_shell_command(build_shell_command(command), cwd, timeout_ms, state).await
 }
 
-/// Spawn an already-built shell `Command` and capture its output.
-/// `timeout_ms` is a kill deadline (Pi-style): omit it and the command runs
-/// until it exits. Split from `run_shell_command` so tests can exercise a
-/// specific shell builder (e.g. the PowerShell fallback) regardless of which
-/// shell `build_shell_command` would pick on this machine.
 async fn exec_shell_command(
     mut cmd: Command,
     cwd: PathBuf,
@@ -1478,6 +1514,7 @@ mod tests {
                 status: BackgroundCommandStatus::Exited { code: Some(0) },
                 started_at: SystemTime::now(),
                 kill_tx: None,
+                reaped: None,
             });
         let (_, first, offset, _) = snapshot_bash_output(&state, &job_id, 0, None).unwrap();
         assert_eq!(offset, MAX_INLINE_COMMAND_OUTPUT_BYTES as u64);
@@ -1763,6 +1800,7 @@ mod tests {
                 status: BackgroundCommandStatus::Exited { code: Some(0) },
                 started_at: SystemTime::now(),
                 kill_tx: None,
+                reaped: None,
             });
 
         // First read from offset 0 sees all bytes and reports next_offset = 5.
@@ -1810,6 +1848,7 @@ mod tests {
                     status: BackgroundCommandStatus::Running,
                     started_at: SystemTime::now(),
                     kill_tx: None,
+                    reaped: None,
                 });
         };
         let job_a = format!("conv-a-{}", uuid::Uuid::new_v4());
@@ -2074,6 +2113,7 @@ mod tests {
                 status: BackgroundCommandStatus::Running,
                 started_at: SystemTime::now(),
                 kill_tx: None,
+                reaped: None,
             });
         (job_id, log_path)
     }
@@ -2198,6 +2238,7 @@ mod tests {
                 status: BackgroundCommandStatus::Exited { code: Some(0) },
                 started_at: SystemTime::now(),
                 kill_tx: None,
+                reaped: None,
             });
         let _ = state.background_commands_handle().kill_all();
         // Registry cleared and the per-job log removed.
@@ -2227,6 +2268,7 @@ mod tests {
                     status: BackgroundCommandStatus::Running,
                     started_at: SystemTime::now(),
                     kill_tx: None,
+                    reaped: None,
                 });
             (job_id, log_path)
         };
@@ -2408,6 +2450,26 @@ mod tests {
     }
 
     #[test]
+    fn normalize_run_command_leaves_shell_syntax_untouched() {
+        for command in [
+            "cd /d/x 2>/dev/null && echo ok",
+            "cd /x < input && ls",
+            "cd /x | cat && ls",
+            "cd /x; pwd && ls",
+            "cd /x & pwd && ls",
+            "cd `pwd` && ls",
+            "cd $(pwd) && ls",
+        ] {
+            assert_eq!(
+                normalize_run_command(command, None).unwrap(),
+                (command.to_string(), None)
+            );
+        }
+        let error = normalize_run_command("cd \"/a b\" && ls", None).unwrap_err();
+        assert!(error.contains("Suggested cwd: /a b"));
+    }
+
+    #[test]
     fn normalize_run_command_rejects_cd_with_spaces() {
         let err = normalize_run_command("cd /Users/zmair/ZM database/foo && npm install", None)
             .expect_err("spaced cd path should require cwd");
@@ -2433,9 +2495,37 @@ mod tests {
         assert_eq!(cwd.as_deref(), Some("focus-pomodoro"));
     }
 
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn windows_run_command_extracts_drive_alias_cwd() {
+        let temp = std::env::temp_dir().to_string_lossy().replace('\\', "/");
+        let (drive, _) = temp.split_once(':').expect("temp directory has a drive");
+        let drive = drive.to_ascii_lowercase();
+        let expected = [format!("{drive}:\\"), format!("/{drive}")];
+        for alias in [format!("/{drive}"), format!("/mnt/{drive}")] {
+            let output = run_command(
+                &NativeToolWorkspace::standalone(),
+                &serde_json::json!({ "command": format!("cd {alias} && pwd"), "timeout_ms": 5_000 }),
+                None,
+                None,
+            )
+            .await
+            .expect("drive alias cwd should run");
+            assert!(
+                output.lines().any(|line| expected
+                    .iter()
+                    .any(|root| line.trim().eq_ignore_ascii_case(root))),
+                "unexpected cwd for {alias}: {output}"
+            );
+        }
+    }
+
     #[test]
-    fn bash_foreground_timeout_ms_is_none_when_omitted() {
-        assert_eq!(bash_foreground_timeout_ms(&serde_json::json!({})), None);
+    fn bash_foreground_timeout_ms_is_none_when_zero() {
+        assert_eq!(
+            bash_foreground_timeout_ms(&serde_json::json!({ "timeout_ms": 0 })),
+            None
+        );
         assert_eq!(
             bash_foreground_timeout_ms(&serde_json::json!({ "timeout_ms": 5_000 })),
             Some(5_000)
@@ -2443,6 +2533,34 @@ mod tests {
         assert_eq!(
             bash_foreground_timeout_ms(&serde_json::json!({ "timeout_ms": 1 })),
             Some(CHAT_TOOL_MIN_TIMEOUT_MS)
+        );
+    }
+
+    #[test]
+    fn bash_foreground_timeout_defaults_to_five_minutes() {
+        assert_eq!(
+            bash_foreground_timeout_ms(&serde_json::json!({})),
+            Some(300_000)
+        );
+    }
+
+    #[test]
+    fn bash_foreground_timeout_zero_is_unlimited_and_positive_values_are_clamped() {
+        assert_eq!(
+            bash_foreground_timeout_ms(&serde_json::json!({ "timeout_ms": 0 })),
+            None
+        );
+        assert_eq!(
+            bash_foreground_timeout_ms(&serde_json::json!({ "timeout_ms": 1 })),
+            Some(CHAT_TOOL_MIN_TIMEOUT_MS)
+        );
+        assert_eq!(
+            bash_foreground_timeout_ms(&serde_json::json!({ "timeout_ms": 5_000 })),
+            Some(5_000)
+        );
+        assert_eq!(
+            bash_foreground_timeout_ms(&serde_json::json!({ "timeout_ms": u64::MAX })),
+            Some(600_000)
         );
     }
 
@@ -2616,6 +2734,35 @@ mod tests {
         assert!(is_long_running_dev_command("npx vite --port 5173"));
         assert!(!is_long_running_dev_command("npm run build"));
         assert!(!is_long_running_dev_command("vite build"));
+        for command in [
+            "npx vitest run",
+            "npx vitest ls",
+            "vitest run",
+            "vitest",
+            "vite preview",
+            "vite optimize",
+            "pnpm exec vitest run",
+            "npm exec vitest run",
+            "echo text,vite",
+        ] {
+            assert!(!is_long_running_dev_command(command), "{command}");
+        }
+        for command in [
+            "vite",
+            "cd app && vite",
+            "vite dev",
+            "vite serve",
+            "pnpm exec vite",
+            "pnpm dlx vite",
+            "yarn vite",
+            "bunx vite",
+            "npm exec vite -- --port 5173",
+            "echo ok; vite",
+            "echo ok || vite",
+            "echo ok | vite",
+        ] {
+            assert!(is_long_running_dev_command(command), "{command}");
+        }
     }
 
     #[tokio::test]

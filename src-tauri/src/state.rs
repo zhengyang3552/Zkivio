@@ -45,7 +45,7 @@ pub struct AppState {
     #[cfg(target_os = "macos")]
     frontmost_apps: crate::window_focus::FrontmostAppState,
     /// Chat 运行、输入信箱与创建协调；索引由 chat 领域私有持有。
-    chat_runtime: crate::chat::runtime_state::ChatRuntimeState,
+    chat_runtime: std::sync::Arc<crate::chat::runtime_state::ChatRuntimeState>,
     /// Sequenced replay hub and live IPC subscribers share one protocol owner.
     chat_protocol: crate::chat::protocol::ChatProtocolState,
     /// Chat 审批、会话授权与 ask-user 的瞬态状态。领域句柄私有持有所有 map/lock，
@@ -78,8 +78,10 @@ pub struct AppState {
     /// RapidOCR 离线 OCR 客户端。模型 + onnxruntime dylib 都由用户在设置页面下载到 app data 目录,
     /// 安装包不带任何 ONNX Runtime 二进制。`status()` 检查 4 个文件齐不齐, 不齐让前端引导下载。
     pub rapidocr: std::sync::Arc<RapidOcrClient>,
-    /// 多 agent / 子 agent 任务表（P3）：spawn 的子 agent 状态、按名寻址、并发上限。
+    /// OMP 子 agent 注册表、作业和并发准入状态。
     pub sub_agents: crate::chat::sub_agent::SubAgentManager,
+    pub(crate) runtime_injections: crate::chat::runtime_injections::RuntimeInjections,
+    pub(crate) lsp: crate::native_tools::lsp::LspService,
     /// 后台 run_command 进程注册表：job_id → 跟踪中的后台命令。
     /// 与后台 subagent 不同：这些命令**跨 turn 存活**，只由显式 `kill_background`
     /// 或 app 退出 sweep 清理（对齐 Claude Code background bash，dev-server 友好），
@@ -93,6 +95,7 @@ pub struct AppState {
     /// 请求（脱敏 headers + body）+ 响应摘要。默认关闭（`chat_tools.request_debug_enabled`），
     /// 关闭时 adapter 短路、不构造记录。领域 owner 管理环形缓冲及既有磁盘镜像。
     request_debug: crate::chat::request_debug::RequestDebugState,
+    native_diagnostics: crate::external_agents::diagnostics::NativeDiagnostics,
     /// 自动化运行生命周期的领域句柄；内部索引与转换只由 automation 模块拥有。
     pub(crate) automation_runs: crate::automation::AutomationRunState,
 }
@@ -109,6 +112,11 @@ impl AppState {
         &self,
     ) -> &crate::external_agents::background_tasks::ExternalBackgroundTasks {
         &self.external_background_tasks
+    }
+    pub(crate) fn native_diagnostics(
+        &self,
+    ) -> &crate::external_agents::diagnostics::NativeDiagnostics {
+        &self.native_diagnostics
     }
     pub(crate) fn request_debug(&self) -> &crate::chat::request_debug::RequestDebugState {
         &self.request_debug
@@ -150,7 +158,9 @@ impl AppState {
         &self.external_discovery
     }
 
-    pub(crate) fn chat_runtime(&self) -> &crate::chat::runtime_state::ChatRuntimeState {
+    pub(crate) fn chat_runtime(
+        &self,
+    ) -> &std::sync::Arc<crate::chat::runtime_state::ChatRuntimeState> {
         &self.chat_runtime
     }
 
@@ -183,6 +193,10 @@ impl AppState {
     ) -> Self {
         let mcp_runtime = crate::mcp::McpRuntimeState::load(&usage_dir);
         let request_debug = crate::chat::request_debug::RequestDebugState::new(&usage_dir);
+        let native_diagnostics = crate::external_agents::diagnostics::NativeDiagnostics::new(
+            &usage_dir,
+            settings.chat_tools.request_debug_enabled,
+        );
         let provider_runtime = crate::chat::provider_runtime::ProviderRuntimeState::new(&settings);
         AppState {
             settings: RwLock::new(settings),
@@ -194,7 +208,9 @@ impl AppState {
             hotkeys_suspended: std::sync::atomic::AtomicBool::new(false),
             #[cfg(target_os = "macos")]
             frontmost_apps: crate::window_focus::FrontmostAppState::default(),
-            chat_runtime: crate::chat::runtime_state::ChatRuntimeState::default(),
+            chat_runtime: std::sync::Arc::new(
+                crate::chat::runtime_state::ChatRuntimeState::default(),
+            ),
             chat_protocol: crate::chat::protocol::ChatProtocolState::default(),
             chat_interactions: crate::chat::interaction_state::ChatInteractionState::default(),
             external_discovery:
@@ -215,12 +231,15 @@ impl AppState {
             offline_models,
             rapidocr,
             sub_agents: crate::chat::sub_agent::SubAgentManager::default(),
+            runtime_injections: Default::default(),
+            lsp: Default::default(),
             background_commands: Arc::new(
                 crate::native_tools::background_registry::BackgroundCommandRegistry::default(),
             ),
             external_background_tasks:
                 crate::external_agents::background_tasks::ExternalBackgroundTasks::default(),
             request_debug,
+            native_diagnostics,
             automation_runs: crate::automation::AutomationRunState::default(),
         }
     }
@@ -298,6 +317,8 @@ impl AppState {
         let canonical = build_canonical(&current).map_err(SettingsError::from)?;
         persist(&canonical).map_err(SettingsError::from)?;
         let mut current = self.settings.write().unwrap_or_else(|e| e.into_inner());
+        self.native_diagnostics
+            .set_enabled(canonical.chat_tools.request_debug_enabled);
         *current = canonical.clone();
         let revision = self.advance_settings_revision();
         Ok(SettingsSnapshot {
@@ -309,6 +330,8 @@ impl AppState {
     pub(crate) fn update_settings_for_test(&self, update: impl FnOnce(&mut Settings)) {
         let mut settings = self.settings.write().unwrap_or_else(|e| e.into_inner());
         update(&mut settings);
+        self.native_diagnostics
+            .set_enabled(settings.chat_tools.request_debug_enabled);
         self.advance_settings_revision();
     }
     pub(crate) fn settings_revision(&self) -> u64 {
@@ -339,11 +362,33 @@ impl AppState {
         self.chat_runtime.cancel_conversation(conversation_id);
     }
 
-    /// 对话被删除时清理其按 conversation_id 累积的运行态痕迹：活跃 generation 集合、
-    /// 会话级工具同意标记、按工具名的「总是允许」集合。
-    pub fn forget_chat_conversation_runtime(&self, conversation_id: &str) {
-        self.chat_runtime.forget_conversation(conversation_id);
-        self.chat_interactions.forget_conversation(conversation_id);
+    /// 删除对话及子代理的运行态，等待后台进程退出。失败时保留归属和退出确认以便重试。
+    pub async fn forget_chat_conversation_runtime(
+        &self,
+        conversation_id: &str,
+    ) -> Result<(), String> {
+        let mut owners = self.sub_agents.retire_conversation(conversation_id);
+        owners.extend(self.runtime_injections.forget(conversation_id));
+        owners.push(conversation_id.to_owned());
+        owners.sort_unstable();
+        owners.dedup();
+        for owner in &owners {
+            self.lsp.close_owner(owner);
+        }
+        self.background_commands
+            .retire_conversations(&owners)
+            .await?;
+        self.sub_agents.forget_conversation(conversation_id);
+        for owner in owners {
+            self.chat_runtime.forget_conversation(&owner);
+            self.chat_interactions.forget_conversation(&owner);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn invalidate_chat_context_notifications(&self, conversation_id: &str) {
+        self.runtime_injections.clear_context(conversation_id);
+        self.lsp.close_owner(conversation_id);
     }
 
     fn mcp_manager(&self) -> crate::mcp::McpManager<'_> {
@@ -352,6 +397,17 @@ impl AppState {
             crate::mcp::McpManagerConfig::from_settings(&settings)
         };
         crate::mcp::McpManager::new(&self.mcp_runtime, &self.http, config, self)
+    }
+
+    pub(crate) async fn mcp_resource_connection(
+        &self,
+        sink: crate::mcp::manager::McpEventSink<'_>,
+        server: &crate::settings::ChatMcpServer,
+        allowed_server_ids: &[String],
+    ) -> Result<crate::mcp::resources::McpResourceConnection, String> {
+        self.mcp_manager()
+            .mcp_resource_connection(sink, server, allowed_server_ids)
+            .await
     }
 
     pub fn mcp_idle_timeout(&self) -> Duration {
@@ -372,9 +428,10 @@ impl AppState {
         server: &crate::settings::ChatMcpServer,
         name: &str,
         arguments: serde_json::Value,
+        control: Option<&crate::chat::agent::control::AgentRunHandle>,
     ) -> Result<crate::mcp::types::McpToolCallResult, String> {
         self.mcp_manager()
-            .mcp_call_tool(sink, server, name, arguments)
+            .mcp_call_tool(sink, server, name, arguments, control)
             .await
     }
 
@@ -624,7 +681,7 @@ mod tests {
         };
 
         // probed 条目在长 TTL 内命中，短 fallback TTL 不影响它。
-        st.external_discovery().set_cached_external_agent_models(
+        st.external_discovery().set_models_if_current(
             "claude:/p".to_string(),
             CachedAgentModels {
                 models: vec![one("gpt-5")],
@@ -633,7 +690,9 @@ mod tests {
                 reasoning_by_model: Default::default(),
                 current_model: None,
                 current_reasoning: None,
+                probe_error: None,
             },
+            st.external_discovery().model_generation(),
         );
         assert!(st
             .external_discovery()
@@ -641,7 +700,7 @@ mod tests {
             .is_some());
 
         // fallback 条目按短 TTL 裁定：TTL=0 立即视为过期（负缓存到点即重探）。
-        st.external_discovery().set_cached_external_agent_models(
+        st.external_discovery().set_models_if_current(
             "codex:/p".to_string(),
             CachedAgentModels {
                 models: vec![one("default")],
@@ -650,14 +709,16 @@ mod tests {
                 reasoning_by_model: Default::default(),
                 current_model: None,
                 current_reasoning: None,
+                probe_error: None,
             },
+            st.external_discovery().model_generation(),
         );
         assert!(st
             .external_discovery()
             .get_cached_external_agent_models("codex:/p", Duration::from_secs(300), Duration::ZERO)
             .is_none());
         // 同一 fallback 条目在足够长的 fallback TTL 内仍命中。
-        st.external_discovery().set_cached_external_agent_models(
+        st.external_discovery().set_models_if_current(
             "codex:/p".to_string(),
             CachedAgentModels {
                 models: vec![one("default")],
@@ -666,7 +727,9 @@ mod tests {
                 reasoning_by_model: Default::default(),
                 current_model: None,
                 current_reasoning: None,
+                probe_error: None,
             },
+            st.external_discovery().model_generation(),
         );
         let hit = st.external_discovery().get_cached_external_agent_models(
             "codex:/p",
@@ -970,8 +1033,8 @@ mod tests {
         assert!(!st.chat_interactions().has_session_consent("conv-2"));
     }
 
-    #[test]
-    fn chat_tool_always_allow_is_per_conversation_and_tool() {
+    #[tokio::test]
+    async fn chat_tool_always_allow_is_per_conversation_and_tool() {
         let st = test_state();
         assert!(!st
             .chat_interactions()
@@ -993,7 +1056,7 @@ mod tests {
         assert!(!st
             .chat_interactions()
             .has_tool_always_allow("conv-2", "write"));
-        st.forget_chat_conversation_runtime("conv-1");
+        st.forget_chat_conversation_runtime("conv-1").await.unwrap();
         assert!(!st
             .chat_interactions()
             .has_tool_always_allow("conv-1", "write"));
@@ -1037,7 +1100,7 @@ mod tests {
 
     #[test]
     fn cancel_is_per_conversation() {
-        // 取消 conv-1 不影响 conv-2（含 sub-agent 用独立合成 conversation_id 的级联语义）。
+        // 取消 conv-1 不影响 conv-2。
         let st = test_state();
         let gen1 = st.chat_runtime().begin_generation("conv-1");
         let gen2 = st.chat_runtime().begin_generation("conv-2");
@@ -1060,12 +1123,12 @@ mod tests {
         assert!(st.chat_runtime().try_begin_reply("conv", "run-1"));
     }
 
-    #[test]
-    fn forget_conversation_clears_active_generations() {
+    #[tokio::test]
+    async fn forget_conversation_clears_active_generations() {
         let st = test_state();
         let gen = st.chat_runtime().begin_generation("conv");
         assert!(st.chat_runtime().is_generation_active("conv", gen));
-        st.forget_chat_conversation_runtime("conv");
+        st.forget_chat_conversation_runtime("conv").await.unwrap();
         assert!(!st.chat_runtime().is_generation_active("conv", gen));
     }
 

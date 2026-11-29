@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use crate::chat::agent::prepare as agent_prepare;
+use crate::chat::agent_preparation as agent_prepare;
 use crate::chat::model::ModelUsage;
 use crate::chat::model_metadata::context_window_for_model;
 use crate::chat::types::{ContextUsageSegment, Conversation, ConversationContextState};
@@ -522,6 +522,11 @@ mod tests {
 
     fn empty_conversation() -> Conversation {
         Conversation {
+            builtin_history: None,
+            external_history: None,
+            external_cwd: None,
+            worktree: None,
+            runtime_locked: false,
             id: "c1".to_string(),
             revision: 0,
             title: "t".to_string(),
@@ -564,6 +569,7 @@ mod tests {
 
     fn message(id: &str, role: &str, content: &str, usage: Option<ModelUsage>) -> ChatMessage {
         ChatMessage {
+            irc_message: None,
             id: id.to_string(),
             role: role.to_string(),
             content: content.to_string(),
