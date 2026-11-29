@@ -31,6 +31,7 @@ pub mod macos_ocr;
 pub mod market;
 pub mod mcp;
 pub mod native_tools;
+pub mod network_proxy;
 pub mod notes;
 pub mod offline_models;
 mod opencode_free;
@@ -72,7 +73,7 @@ use tauri::{Emitter, Manager, State};
 use tauri_plugin_autostart::MacosLauncher;
 use tauri_plugin_single_instance::init as init_single_instance;
 
-use api::build_http_client;
+use api::shared_http_client;
 use commands::initialize_launch_at_startup;
 use native_tools::cleanup_stale_sandbox_exports;
 use screenshot::cleanup_orphan_temp_files;
@@ -357,6 +358,8 @@ pub fn run() {
             }
 
             let mut settings = load_settings(&app.handle());
+            // Before any client, child process or window exists: everything follows one route.
+            network_proxy::install(&settings.network_proxy);
             external_agents::overrides::sync_from_settings(&settings);
             if let Err(err) = chat::storage::sync_builtin_assistants(&app.handle()) {
                 eprintln!("Failed to sync built-in assistants: {err}");
@@ -381,11 +384,11 @@ pub fn run() {
             });
 
             let offline_models =
-                offline_models::OfflineModelManager::new(&app.handle(), build_http_client());
+                offline_models::OfflineModelManager::new(&app.handle(), shared_http_client());
             app.manage(AppState::base(
                 settings,
                 usage_dir,
-                build_http_client(),
+                shared_http_client(),
                 #[cfg(target_os = "macos")]
                 macos_ocr::MacOcrClient::new(&app.handle()),
                 offline_models.clone(),
@@ -573,6 +576,7 @@ pub fn run() {
             backup::webdav::webdav_load,
             backup::webdav::webdav_save,
             backup::webdav::webdav_test,
+            network_proxy::network_proxy_test,
             backup::webdav::webdav_list,
             backup::webdav::webdav_upload,
             backup::webdav::webdav_download,
@@ -757,6 +761,7 @@ pub fn run() {
             external_agents::commands::chat_external_cli_fetch_relay_models,
             external_agents::installer::chat_external_cli_install_info,
             external_agents::installer::chat_external_cli_install,
+            external_agents::installer::chat_external_cli_cancel_install_wait,
             external_agents::installer::chat_external_cli_open_config_dir,
             external_agents::pi_extensions::chat_pi_extensions_inventory,
             external_agents::pi_extensions::chat_pi_extension_set_enabled,
@@ -828,10 +833,13 @@ pub fn run() {
             plugins::plugins_set_enabled,
             plugins::plugins_uninstall,
             notes::notes_list,
+            notes::notes_search,
             notes::notes_read,
             notes::notes_create,
             notes::notes_update,
             notes::notes_delete,
+            notes::notes_trash_list,
+            notes::notes_restore,
             notes::notes_folders_list,
             notes::notes_folder_create,
             notes::notes_folder_rename,
