@@ -8,6 +8,50 @@ async function open(page) {
   await page.waitForFunction(() => window.chatTimeline)
 }
 
+test('keeps the running tool name readable beside a long argument preview', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 640 })
+  await open(page)
+  await page.evaluate(() => chatTimeline.beginTool({
+    name: 'Check dependencies', argumentsPreview: `{"path":"${'directory/'.repeat(80)}"}`,
+  }))
+  const header = page.locator('[data-tool-call-cluster] > button')
+  const name = header.getByText('Check dependencies', { exact: true })
+  await expect(name).toBeInViewport()
+  expect(await name.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0)
+  await header.click()
+  await expect(header).toHaveAttribute('aria-expanded', 'true')
+  await expect(page.getByText('Check dependencies', { exact: true })).toBeVisible()
+})
+
+test('shows the full command in details when the live JSON preview is truncated', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 640 })
+  await open(page)
+  const command = `"C:\\Users\\Test\\pwsh.exe" -Command "Get-Content ${'directory/'.repeat(100)}last-file.txt\nGet-Date"`
+  await page.evaluate(command => chatTimeline.beginTool({
+    name: 'Bash', argumentsPreview: JSON.stringify({ command }).slice(0, 800) + '…', structuredContent: { command },
+  }), command)
+  const header = page.getByRole('button', { name: /^Run/ })
+  await expect(header.getByText(/^Get-Content directory\//)).toBeInViewport()
+  await header.click()
+  const details = page.locator('[data-work-scroll]').getByText(/last-file\.txt\s+Get-Date/)
+  await expect(details).toBeVisible()
+  expect(await details.textContent()).toBe(command)
+})
+
+test('keeps an expanded group row in bounds with a long MCP tool name', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 640 })
+  await open(page)
+  const name = 'mcp__browser_automation__take_accessibility_snapshot'
+  const argumentsPreview = JSON.stringify({ url: 'https://example.test/report' })
+  await page.evaluate(tool => chatTimeline.beginTool(tool), { name, argumentsPreview })
+  await page.locator('[data-tool-call-cluster] > button').click()
+  const group = page.locator('[data-work-scroll]')
+  const row = group.getByRole('button', { name: new RegExp(`^${name}`) })
+  await expect(row).toBeInViewport()
+  expect(await row.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+  await expect(group.getByText(argumentsPreview, { exact: true }).last()).toBeVisible()
+})
+
 async function readingPosition(page) {
   return page.locator(viewport).evaluate(view => {
     const bounds = view.getBoundingClientRect()
@@ -118,6 +162,11 @@ for (const transition of ['completion', 'stop and resume']) {
       await page.evaluate(() => { chatTimeline.finish(); chatTimeline.persist() })
       await expect(page.locator('[data-message-id=active-assistant]')).toHaveAttribute('data-chat-message-list-item', 'message')
       await expectRestored()
+      const worked = live.getByRole('button', { name: /^Worked/ })
+      await expect(worked).toContainText('Worked for 2.5s')
+      await expect(worked).toHaveAttribute('aria-expanded', 'true')
+      await page.getByRole('button', { name: '回到底部' }).click()
+      await expect(worked).toHaveAttribute('aria-expanded', 'false')
     } else {
       await page.evaluate(() => chatTimeline.freeze())
       await expectRestored()
@@ -164,8 +213,8 @@ test('keeps an answer in flight across chat switches and permits retry after fai
 })
 
 for (const history of [
-  { label: 'Single', conversation: 'alpha', other: 'beta', message: 'alpha-answer-13' },
-  { label: 'Grouped', conversation: 'beta', other: 'alpha', message: 'group-answer-a' },
+  { label: 'Single', conversation: 'alpha', other: 'beta', message: 'alpha-answer-13', workTitle: 'Worked for ≈1s' },
+  { label: 'Grouped', conversation: 'beta', other: 'alpha', message: 'group-answer-a', workTitle: 'Worked' },
 ]) {
   test(`keeps manually opened Work and tool details in ${history.label.toLowerCase()} history`, async ({ page }) => {
     await page.goto(`${fixture}?history-work`)
@@ -177,6 +226,7 @@ for (const history of [
       await expect(page.locator(viewport)).not.toHaveClass(/is-navigator-locking/)
     }
     const worked = row.getByRole('button', { name: /^Worked/ })
+    await expect(worked.getByText(history.workTitle, { exact: true })).toBeVisible()
     await expect(worked).toHaveAttribute('aria-expanded', 'false')
     await worked.click()
     await row.locator('[data-tool-call-cluster] button[data-chat-disclosure]').first().click()
@@ -357,6 +407,39 @@ test('shows project conversation marks through background completion, failure an
   await page.evaluate(() => window.finishStatusReply(false))
   await expect(mark).not.toHaveAttribute('data-running')
   await expect(mark).not.toHaveAttribute('data-mark')
+})
+
+test('retries a saved 429 failure from below its error card', async ({ page }) => {
+  const id = 'retry-saved-failure'
+  const question = '重试时用同一个问题'
+  const detail = '429 Too Many Requests (attempt 3/3)'
+  await page.addInitScript(({ id, question, detail }) => {
+    const key = 'kivio-chat-dev-conversations'
+    if (localStorage.getItem(key)) return
+    localStorage.setItem(key, JSON.stringify([{
+      id, title: '限流重试验收', revision: 1, created_at: 1, updated_at: 2,
+      provider_id: 'demo', model: 'dev-model', agent_runtime: { kind: 'builtin' },
+      messages: [
+        { id: 'question', role: 'user', content: question, timestamp: 1 },
+        { id: 'failed', role: 'assistant', content: '', timestamp: 2, stream_outcome: 'error',
+          degraded: { kind: 'rate_limited', reason: '模型服务限流', detail, text: '' } },
+      ],
+    }]))
+  }, { id, question, detail })
+  await page.goto('/#chat/' + id)
+
+  const errorRow = page.locator('[data-chat-message-list-item=error]')
+  const card = errorRow.getByRole('status')
+  const retry = errorRow.getByRole('button', { name: '重试', exact: true })
+  await expect(card).toContainText(detail)
+  await expect(retry).toBeVisible()
+  const cardBounds = await card.boundingBox()
+  expect((await retry.boundingBox()).y).toBeGreaterThanOrEqual(cardBounds.y + cardBounds.height)
+
+  await retry.click()
+  await expect(page.getByText(`（重新生成预览）${question}`, { exact: true })).toBeVisible()
+  await expect(page.getByText(question, { exact: true })).toHaveCount(1)
+  await expect(errorRow).toHaveCount(0)
 })
 
 test('switches agents in a populated conversation and keeps one handoff at its original position', async ({ page }) => {
