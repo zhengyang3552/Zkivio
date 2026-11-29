@@ -5842,7 +5842,8 @@ mod tests {
 
         assert_eq!(canonical.theme, "system");
         assert_eq!(canonical.theme_color, "neutral");
-        assert_eq!(canonical.retry_attempts, 1);
+        // 上游 v4.0.3 把重试预算改为「首次请求 + 10 次重试」= 11。
+        assert_eq!(canonical.retry_attempts, 11);
         // macOS/Windows：RapidOcr 选择被保留。Linux：sanitize_settings 的平台分支
         // 会把 System/RapidOcr 强制落回 CloudVision（本地 OCR 目前仅 macOS/Windows）。
         #[cfg(any(target_os = "macos", target_os = "windows"))]
