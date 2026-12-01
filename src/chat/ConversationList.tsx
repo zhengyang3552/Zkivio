@@ -290,13 +290,15 @@ export const ConversationList = memo(function ConversationList({
     menuConversation && conversationUsesExternalAgent(menuConversation),
   )
 
+  const menuConversationId = menuConversation?.id ?? null
+
   useEffect(() => {
-    if (!menuConversation || !menuUsesExternalAgent) {
+    if (!menuConversationId || !menuUsesExternalAgent) {
       setMenuNativeSessionId(null)
       setMenuNativeSessionLoading(false)
       return
     }
-    const conversationId = menuConversation.id
+    const conversationId = menuConversationId
     let cancelled = false
     setMenuNativeSessionLoading(true)
     setMenuNativeSessionId(null)
@@ -314,7 +316,7 @@ export const ConversationList = memo(function ConversationList({
     return () => {
       cancelled = true
     }
-  }, [menuConversation, menuUsesExternalAgent])
+  }, [menuConversationId, menuUsesExternalAgent])
 
   useEffect(() => {
     if (exitingIds.size === 0) return

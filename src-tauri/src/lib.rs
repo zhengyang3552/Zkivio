@@ -783,6 +783,7 @@ pub fn run() {
             chat::commands::catalog::chat_get_conversation_directory,
             chat::commands::catalog::chat_get_conversation_page,
             chat::commands::history_tool_results::chat_get_tool_result,
+            chat::turn_diff::chat_get_turn_diff,
             chat::export::chat_export_conversation_markdown,
             chat::export::chat_export_set_backup,
             chat::export::chat_import_set_backup,
@@ -1151,6 +1152,8 @@ pub fn run() {
             chat::export::chat_export_conversation_markdown,
             chat::export::chat_export_set_backup,
             chat::export::chat_import_set_backup,
+            // 轮次结束的文件更改摘要卡片（跨平台，纯 Git 只读实现）。
+            chat::turn_diff::chat_get_turn_diff,
             chat::commands::catalog::chat_create_conversation,
             chat::commands::catalog::chat_import_external_conversation,
             chat::commands::catalog::chat_create_builder_conversation,

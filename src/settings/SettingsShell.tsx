@@ -183,6 +183,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
   const [themeDraft, setThemeDraft] = useState<ThemeDefinition | null>(null)
   const [customProxyDraft, setCustomProxyDraft] = useState<CustomProxyDraft | null>(null)
   const [usageView, setUsageView] = useState<'app' | 'limits' | 'calls' | 'debug'>('app')
+  const [usageHeaderActionsHost, setUsageHeaderActionsHost] = useState<HTMLDivElement | null>(null)
   useEffect(() => {
     if (initialTab) setActiveTab(initialTab)
   }, [initialTab])
@@ -220,11 +221,13 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
       },
       export: api.exportChatBackup,
       restore: api.restoreChatBackup,
+      // App 分支统一走应用内 confirmDialog（不引 plugin-dialog 的 confirm，Android 上原生框
+      // 样式割裂且冻结页面）；文案跟随上游 v4.0.5：备份已涵盖知识库与笔记。
       confirmRestore: () => confirmDialog({
         title: lang === 'zh' ? '恢复聊天全量备份' : 'Restore full chat backup',
         message: lang === 'zh'
-          ? '将整体替换项目记录、助手、集和全部聊天数据，并重启应用。供应商配置和项目代码不受影响。恢复前的数据会保留在本机。继续？'
-          : 'Replace project records, assistants, sets and all chat data, then restart? Provider settings and project files are unchanged. Previous chat data is retained locally.',
+          ? '将替换项目记录、助手、集和全部聊天数据。备份涵盖的笔记、文件夹、回收站、L1/L2 记忆和知识库也会被替换。恢复后应用会重启，原数据保留在本机。继续？'
+          : 'Replace project records, assistants, sets and all chat data? The restore also replaces notes, folders, Trash, L1/L2 memory and knowledge bases when covered by the archive. The app restarts after restore and retains your previous data locally.',
         confirmLabel: lang === 'zh' ? '继续' : 'Continue',
         danger: true,
       }),
@@ -631,6 +634,20 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
       : 'flex items-center justify-center h-full bg-[var(--theme-surface-soft)]'
 
   if (loading) {
+    if (variant === 'embedded') {
+      return (
+        <div
+          className={`settings-embedded kv flex min-h-0 min-w-0 flex-1 ${
+            reserveTrafficLightSpace ? 'settings-embedded--traffic-safe' : ''
+          }`}
+        >
+          {!hideNav && <aside className="settings-embedded-nav" onMouseDown={handleSettingsDragMouseDown} />}
+          <main className="kv-content settings-embedded-main flex items-center justify-center">
+            <div className="w-6 h-6 border-2 border-[var(--theme-surface-border)] border-t-[var(--text)] rounded-full animate-spin" />
+          </main>
+        </div>
+      )
+    }
     return (
       <div className={loadingShellClass}>
         <div className="w-6 h-6 border-2 border-[var(--theme-surface-border)] border-t-[var(--text)] rounded-full animate-spin" />
@@ -880,15 +897,15 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
     )
 
   const settingsMain = (
-        <main className={`kv-content ${variant === 'embedded' ? 'settings-embedded-main' : ''}${activeTab === 'sessions' ? ' kv-content--wide' : ''}`}>
+        <main className={`kv-content ${variant === 'embedded' ? 'settings-embedded-main' : ''}${activeTab === 'sessions' ? ' kv-content--wide' : activeTab === 'usage' ? ' kv-content--usage' : ''}`}>
           <header
-            className={`kv-page-header ${variant === 'embedded' ? 'settings-embedded-header' : ''}`}
+            className={`kv-page-header ${variant === 'embedded' ? 'settings-embedded-header' : ''}${activeTab === 'usage' ? ' kv-page-header--usage' : ''}`}
             onMouseDown={handleSettingsDragMouseDown}
           >
-            <div key={activeTab} className={`settings-section-title-enter${activeTab === 'usage' ? ' settings-usage-title' : ''}`}>
-              {/* 页头一行：返回键 + 标题 +（使用统计页的）三段切换。窄屏（360px）下
-                  不换行时标题被挤成一字一行，这里允许换行，切换器自然落到第二行。 */}
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+            <div className={activeTab === 'usage' ? 'settings-usage-title' : undefined}>
+              {/* 页头一行：返回键（手机二级页）+ 标题 +（使用统计页的）分段切换与动作槽。
+                  窄屏下允许换行，切换器自然落到第二行，标题不会被挤成一字一行。 */}
+              <div className={activeTab === 'usage' ? 'usage-header-bar' : 'flex flex-wrap items-center gap-x-3 gap-y-2'}>
                 {/* 移动端二级页返回：回到一级设置列表。 */}
                 {variant === 'embedded' && paneNavigation && mobilePane !== null && (
                   <button
@@ -903,40 +920,40 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                 )}
                 <div className="kv-page-title">{pageMeta[activeTab].title}</div>
                 {activeTab === 'usage' && (
-                  <div className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-[var(--bg-input-subtle)] p-0.5" data-tauri-drag-region="false">
-                    {([
-                      { id: 'app' as const, label: lang === 'zh' ? '应用用量' : 'App usage' },
-                      { id: 'limits' as const, label: t.cliLimitsTitle },
-                      { id: 'calls' as const, label: lang === 'zh' ? '调用明细' : 'Call details' },
-                      { id: 'debug' as const, label: lang === 'zh' ? '请求调试' : 'Request debug' },
-                    ]).map(option => (
-                      <button
-                        key={option.id}
-                        type="button"
-                        className={`shrink-0 whitespace-nowrap rounded-full px-2.5 py-0.5 text-[12px] leading-5 ${
-                          usageView === option.id
-                            ? 'bg-[var(--bg)] text-[var(--text)] shadow-sm'
-                            : 'text-[var(--text-muted)]'
-                        }`}
-                        onClick={() => setUsageView(option.id)}
-                        data-tauri-drag-region="false"
-                      >
-                        {option.label}
-                      </button>
-                    ))}
-                  </div>
+                  <>
+                    <div className="usage-nav-tabs" role="tablist" aria-label={pageMeta.usage.title} data-tauri-drag-region="false">
+                      {([
+                        { id: 'app' as const, label: lang === 'zh' ? '应用用量' : 'App usage' },
+                        { id: 'limits' as const, label: t.cliLimitsTitle },
+                        { id: 'calls' as const, label: lang === 'zh' ? '调用明细' : 'Call details' },
+                        { id: 'debug' as const, label: lang === 'zh' ? '请求调试' : 'Request debug' },
+                      ]).map(option => (
+                        <button
+                          key={option.id}
+                          type="button"
+                          role="tab"
+                          aria-selected={usageView === option.id}
+                          className={`usage-nav-tab${usageView === option.id ? ' active' : ''}`}
+                          onClick={() => setUsageView(option.id)}
+                          data-tauri-drag-region="false"
+                        >
+                          {option.label}
+                        </button>
+                      ))}
+                    </div>
+                    <div ref={setUsageHeaderActionsHost} className="usage-header-actions" data-tauri-drag-region="false" />
+                  </>
                 )}
               </div>
               {pageMeta[activeTab].subtitle ? (
                 <div className="kv-page-sub">{pageMeta[activeTab].subtitle}</div>
               ) : null}
             </div>
-            <div className="kv-page-header-right">{pageMeta[activeTab].right}</div>
+            {pageMeta[activeTab].right ? <div className="kv-page-header-right">{pageMeta[activeTab].right}</div> : null}
           </header>
 
           <div
-            key={activeTab}
-            className={`kv-scroll custom-scrollbar settings-section-enter ${variant === 'embedded' ? 'settings-embedded-scroll' : ''}${activeTab === 'sessions' ? ' kv-scroll--fill' : ''}`}
+            className={`kv-scroll custom-scrollbar ${variant === 'embedded' ? 'settings-embedded-scroll' : ''}${activeTab === 'sessions' ? ' kv-scroll--fill' : ''}`}
           >
             {activeTab === 'themes' && (
               <ThemeTab settings={settings} lang={lang} draft={themeDraft}
@@ -1088,9 +1105,15 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                   onToggleEnabled={(v) => updateChatTools({ requestDebugEnabled: v })}
                 />
               ) : usageView === 'limits' ? (
-                <UsageLimitsPanel lang={lang} providers={settings.providers} providerIcons={settings.providerIcons} />
+                <UsageLimitsPanel
+                  lang={lang}
+                  providers={settings.providers}
+                  providerIcons={settings.providerIcons}
+                  headerActionsHost={usageHeaderActionsHost}
+                />
               ) : (
                 <UsageStatsPanel
+                  key={usageView}
                   lang={lang}
                   view={usageView}
                   providers={settings.providers}
