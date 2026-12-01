@@ -70,7 +70,7 @@
 
 ## 功能
 
-完整记录见 [Releases](https://github.com/zhengyang3552/kivio-linux/releases) · 当前版本说明：[v3.1.9](docs/releases/v3.1.9.md)
+完整记录见 [Releases](https://github.com/zhengyang3552/kivio-linux/releases) · 当前版本说明：[v4.0.5](docs/releases/v4.0.5.md)
 
 ### 聊天与 Agent
 
