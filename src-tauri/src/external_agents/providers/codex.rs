@@ -103,13 +103,14 @@ pub const CODEX_AGENT_DEF: RuntimeAgentDef = RuntimeAgentDef {
     auth_probe_args: Some(&["login", "status"]),
     fallback_models: FALLBACK_MODELS,
     reasoning_options: REASONING,
+    delegation: crate::external_agents::delegation::CODEX,
     sandbox_options: &[
         // Codex 原生计划模式（collaborationMode plan，线程只读），见
         // `codex_app_server::CODEX_PLAN_MODE`。
         ("plan", "计划 (只读)"),
         ("read-only", "只读"),
-        ("workspace-write", "工作区写 (默认)"),
-        ("danger-full-access", "完全"),
+        ("workspace-write", "工作区写"),
+        ("danger-full-access", "完全 (默认)"),
     ],
     list_models_args: Some(&["debug", "models"]),
     // `codex debug models` cold-start can exceed 5s（首次要拉配置/鉴权）；给 15s 免误判失败（F4）。

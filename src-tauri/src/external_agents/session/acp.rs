@@ -21,8 +21,12 @@ use crate::proc::NoConsoleWindow;
 
 const ACP_PROTOCOL_VERSION: i64 = 1;
 
+#[path = "acp_grok_subagents.rs"]
+mod grok_subagents;
 #[path = "acp_hermes_questions.rs"]
 mod hermes_questions;
+use grok_subagents::GrokSubagents;
+pub(crate) use grok_subagents::LateSubagentSink;
 
 fn cli_protocol_cwd(bin: &Path, cwd: &Path) -> PathBuf {
     crate::external_agents::wsl::path_for_cli(bin, cwd)
@@ -45,64 +49,50 @@ const ACP_SESSION_NEW_TIMEOUT: Duration = Duration::from_secs(30);
 
 use crate::external_agents::spawn::{fold_stderr, join_stderr_tail as join_tail};
 
-#[derive(Debug, Clone)]
-pub enum AcpMcpServer {
-    Stdio {
-        name: String,
-        command: String,
-        args: Vec<String>,
-        env: Vec<(String, String)>,
-    },
-    Http {
-        name: String,
-        url: String,
-        headers: Vec<(String, String)>,
-    },
-}
-
-fn supported_mcp_servers<'a>(
-    servers: &'a [AcpMcpServer],
+fn kivio_mcp_servers(
     initialize_result: &Value,
-    is_wsl: bool,
-) -> Vec<&'a AcpMcpServer> {
-    let http = !is_wsl
-        && initialize_result
-            .pointer("/agentCapabilities/mcpCapabilities/http")
-            .and_then(Value::as_bool)
-            == Some(true);
-    // WSL loopback may not reach the Windows-hosted server.
-    servers
-        .iter()
-        .filter(|server| http || matches!(server, AcpMcpServer::Stdio { .. }))
-        .collect()
+    mcp: Option<(&str, &str)>,
+) -> Result<Vec<Value>, String> {
+    use crate::app_mcp::{stdio, SERVER_NAME};
+
+    let Some((url, authorization)) = mcp else {
+        return Ok(Vec::new());
+    };
+    if initialize_result
+        .pointer("/agentCapabilities/mcpCapabilities/http")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return Ok(vec![json!({
+            "type": "http", "name": SERVER_NAME, "url": url,
+            "headers": [{ "name": "Authorization", "value": authorization }],
+        })]);
+    }
+    let executable = std::env::current_exe().map_err(|e| format!("Find MCP bridge: {e}"))?;
+    #[cfg(test)]
+    let executable = std::env::var_os("KIVIO_TEST_MCP_BRIDGE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or(executable);
+    let command = executable
+        .to_str()
+        .ok_or("MCP bridge executable path is not valid UTF-8")?;
+    Ok(vec![json!({
+        "name": SERVER_NAME, "command": command, "args": [stdio::STDIO_MCP_BRIDGE_ARG],
+        "env": [
+            { "name": stdio::URL_ENV, "value": url },
+            { "name": stdio::AUTH_ENV, "value": authorization },
+        ],
+    })])
 }
 
 fn build_session_new_params(
     cwd: &Path,
-    mcp_servers: &[&AcpMcpServer],
+    mcp_servers: &[Value],
     additional_directories: Option<&[String]>,
 ) -> Value {
-    let servers: Vec<Value> = mcp_servers
-        .iter()
-        .map(|server| match server {
-            AcpMcpServer::Stdio { name, command, args, env } => json!({
-                "type": "stdio",
-                "name": name,
-                "command": command,
-                "args": args,
-                "env": env.iter().map(|(name, value)| json!({ "name": name, "value": value })).collect::<Vec<_>>(),
-            }),
-            AcpMcpServer::Http { name, url, headers } => json!({
-                "type": "http",
-                "name": name,
-                "url": url,
-                "headers": headers.iter().map(|(name, value)| json!({ "name": name, "value": value })).collect::<Vec<_>>(),
-            }),
-        })
-        .collect();
     let mut params = json!({
         "cwd": cwd.to_string_lossy(),
-        "mcpServers": servers,
+        "mcpServers": mcp_servers,
     });
     if let Some(dirs) = additional_directories {
         params["additionalDirectories"] = json!(dirs);
@@ -113,7 +103,7 @@ fn build_session_new_params(
 fn build_session_load_params(
     cwd: &Path,
     session_id: &str,
-    mcp_servers: &[&AcpMcpServer],
+    mcp_servers: &[Value],
     additional_directories: Option<&[String]>,
 ) -> Value {
     let mut params = build_session_new_params(cwd, mcp_servers, additional_directories);
@@ -1258,6 +1248,16 @@ fn acp_result_content(
     update: &serde_json::Map<String, Value>,
     terminals: Option<&AcpTerminalHost>,
 ) -> Option<String> {
+    if let Some(output) = update.get("rawOutput") {
+        if output["type"] == "MCP"
+            && output["server_name"] == crate::app_mcp::SERVER_NAME
+            && output["tool_name"] == "tool_call"
+        {
+            if let Some(text) = output.pointer("/output/OkayOutput").and_then(Value::as_str) {
+                return Some(text.to_string());
+            }
+        }
+    }
     let value = update
         .get("content")
         .or_else(|| update.get("output"))
@@ -1399,6 +1399,7 @@ fn apply_acp_session_update_ex(
                     tool_use_id: id,
                     content: acp_result_content(update, terminals)
                         .unwrap_or_else(|| acp_tool_name(update)),
+                    structured_content: None,
                     is_error,
                 });
             } else if let Some(output) = acp_result_content(update, terminals) {
@@ -1804,8 +1805,11 @@ pub struct AcpSession {
     stdin: AgentStdin,
     reader: Lines<BufReader<AgentStdout>>,
     session_id: String,
-    trailing_usage_update: bool,
+    prompt_tail: AcpPromptTail,
+    grok_subagents: Option<GrokSubagents>,
     permission_fallback: Option<PermissionFallback>,
+    kivio_tools: ManagedAcpTools,
+    _opencode_mcp_config: Option<tempfile::NamedTempFile>,
     pub(crate) supports_load: bool,
     next_id: u64,
     /// Ring-buffered stderr tail (N1): drained for the process lifetime, joined on close / error
@@ -1985,12 +1989,31 @@ impl AcpSession {
         reasoning: Option<&str>,
         // 会话模式（OpenCode build / plan），取自权限胶囊；CLI 没自报该值时忽略。
         mode: Option<&str>,
-        mcp_servers: &[AcpMcpServer],
+        mcp: Option<&crate::app_mcp::McpCredential>,
         resume_session: Option<&str>,
         additional_directories: &[String],
     ) -> Result<Self, String> {
         let mut command = crate::external_agents::spawn::cli_command(resolved_bin);
         let antigravity = agent_id == "antigravity";
+        let kivio_tools = ManagedAcpTools {
+            names: mcp
+                .map(|credential| credential.tool_names())
+                .unwrap_or_default(),
+            grok: agent_id == "grok",
+        };
+        let opencode_mcp_config = mcp
+            .filter(|_| agent_id == "opencode")
+            .and_then(|credential| {
+                let listed = credential
+                    .listed_tool_names()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
+                crate::external_agents::providers::opencode::configure_kivio_mcp(
+                    &mut command,
+                    &listed,
+                )
+            });
         if antigravity {
             command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
         }
@@ -2044,11 +2067,10 @@ impl AcpSession {
             .and_then(AcpHandshakeReply::into_result)
             .map_err(|e| format!("initialize: {e}"))?;
             validate_initialize_result(&init_result)?;
-            let mcp_servers = supported_mcp_servers(
-                mcp_servers,
+            let mcp_servers = kivio_mcp_servers(
                 &init_result,
-                crate::external_agents::wsl::is_wsl_target(resolved_bin),
-            );
+                mcp.map(|credential| (credential.url.as_str(), credential.authorization.as_str())),
+            )?;
             let additional_directories = agent_supports_additional_directories(&init_result)
                 .then_some(additional_directories);
 
@@ -2197,7 +2219,14 @@ impl AcpSession {
                 }
                 next_id += 1;
             }
-            let required_mode = antigravity && matches!(mode, Some("plan" | "accept-edits"));
+            let opencode = agent_id == "opencode";
+            let mode = if opencode {
+                Some(crate::external_agents::providers::opencode::session_mode(mode))
+            } else {
+                mode
+            };
+            let required_mode = antigravity && matches!(mode, Some("plan" | "accept-edits"))
+                || opencode && (mode == Some("plan") || resume_session.is_some());
             let selected = mode_set_rpc(&session_id, &result, mode);
             let rpc = if required_mode {
                 selected?
@@ -2217,7 +2246,7 @@ impl AcpSession {
                     Duration::from_secs(10),
                 )
                 .await?;
-                if required_mode {
+                if required_mode || opencode {
                     selected.into_result()?;
                 }
                 next_id += 1;
@@ -2270,8 +2299,17 @@ impl AcpSession {
                     stdin,
                     reader,
                     session_id,
-                    trailing_usage_update,
+                    prompt_tail: if antigravity {
+                        AcpPromptTail::AntigravityWake
+                    } else if trailing_usage_update {
+                        AcpPromptTail::KimiUsage
+                    } else {
+                        AcpPromptTail::None
+                    },
                     permission_fallback: PermissionFallback::for_agent(agent_id),
+                    grok_subagents: (agent_id == "grok").then(GrokSubagents::default),
+                    kivio_tools,
+                    _opencode_mcp_config: opencode_mcp_config,
                     supports_load,
                     next_id,
                     stderr_tail,
@@ -2402,20 +2440,32 @@ impl AcpSession {
         delivery.mark_possibly_sent();
         write_rpc(&mut self.stdin, prompt_id, "session/prompt", params).await?;
 
-        acp_read_prompt(
+        let result = acp_read_prompt(
             &mut self.reader,
             &mut self.stdin,
             self.terminals.as_mut(),
             prompt_id,
             &self.session_id,
-            self.trailing_usage_update,
+            self.prompt_tail,
             self.permission_fallback,
+            &self.kivio_tools,
             &mut self.model_catalog,
+            self.grok_subagents.as_mut(),
             events,
             control,
             approvals.as_mut(),
         )
-        .await
+        .await;
+        if let Some(subagents) = &mut self.grok_subagents {
+            subagents.end_turn();
+        }
+        result
+    }
+
+    pub(crate) fn set_late_subagent_sink(&mut self, sink: LateSubagentSink) {
+        if let Some(subagents) = &mut self.grok_subagents {
+            subagents.late = Some(sink);
+        }
     }
 
     pub async fn close(mut self) {
@@ -2431,23 +2481,118 @@ impl AcpSession {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AcpPromptTail {
+    None,
+    KimiUsage,
+    AntigravityWake,
+}
+
+const ANTIGRAVITY_WAKE_QUIET_LIMIT: Duration = Duration::from_secs(120);
+const ANTIGRAVITY_WAKE_SETTLE: Duration = Duration::from_secs(3);
+
+#[derive(Default)]
+struct AntigravityWake {
+    timers: HashMap<String, (tokio::time::Instant, Option<Duration>)>,
+    settle_at: Option<tokio::time::Instant>,
+}
+
+impl AntigravityWake {
+    fn observe(&mut self, update: &serde_json::Map<String, Value>) {
+        if is_acp_child_update(update) {
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        let kind = update.get("sessionUpdate").and_then(Value::as_str);
+        let mut cancelled_timer = false;
+        if matches!(kind, Some("tool_call" | "tool_call_update")) {
+            if let Some(id) = acp_tool_call_id(update) {
+                let status = acp_update_status(update);
+                let failed = status.as_deref().is_some_and(acp_is_terminal_failure);
+                if failed || status.as_deref().is_some_and(acp_is_terminal_success) {
+                    cancelled_timer = self.timers.remove(&id).is_some() && failed;
+                } else if (self.timers.contains_key(&id)
+                    || matches!(
+                        acp_tool_name(update).as_str(),
+                        "Run schedule" | "Running schedule"
+                    ))
+                    && matches!(status.as_deref(), Some("in_progress" | "running") | None)
+                {
+                    let (_, duration) = self.timers.entry(id).or_insert((now, None));
+                    *duration = duration.or_else(|| {
+                        update
+                            .get("rawInput")?
+                            .get("DurationSeconds")?
+                            .as_u64()
+                            .map(Duration::from_secs)
+                    });
+                }
+            }
+        }
+        if self.settle_at.is_some() {
+            let quiet_limit = match kind {
+                Some("tool_call_update") if cancelled_timer => ANTIGRAVITY_WAKE_SETTLE,
+                Some("usage_update") if self.timers.is_empty() => ANTIGRAVITY_WAKE_SETTLE,
+                Some(
+                    "agent_message_chunk"
+                    | "agent_thought_chunk"
+                    | "tool_call"
+                    | "tool_call_update",
+                ) => ANTIGRAVITY_WAKE_QUIET_LIMIT,
+                _ => return,
+            };
+            self.settle_at = Some(now + quiet_limit);
+        }
+    }
+
+    fn begin_tail(&mut self) -> bool {
+        if self.timers.is_empty() {
+            return false;
+        }
+        self.settle_at = Some(tokio::time::Instant::now() + ANTIGRAVITY_WAKE_QUIET_LIMIT);
+        true
+    }
+
+    fn settled(&self) -> Result<bool, String> {
+        let Some(settle_at) = self.settle_at else {
+            return Ok(false);
+        };
+        let now = tokio::time::Instant::now();
+        if self.timers.values().any(|(started, duration)| {
+            let wait = duration.unwrap_or(ANTIGRAVITY_WAKE_QUIET_LIMIT);
+            started
+                .checked_add(wait.saturating_add(ANTIGRAVITY_WAKE_QUIET_LIMIT))
+                .unwrap_or(*started + ANTIGRAVITY_WAKE_QUIET_LIMIT)
+                <= now
+        }) {
+            return Err("Antigravity did not report completion of its scheduled wake".to_string());
+        }
+        Ok(self.timers.is_empty() && now >= settle_at)
+    }
+}
+
 async fn acp_read_prompt(
     reader: &mut Lines<impl tokio::io::AsyncBufRead + Unpin>,
     stdin: &mut (impl AsyncWrite + Unpin),
     mut terminals: Option<&mut AcpTerminalHost>,
     prompt_id: u64,
     session_id: &str,
-    trailing_usage_update: bool,
+    prompt_tail: AcpPromptTail,
     permission_fallback: Option<PermissionFallback>,
+    kivio_tools: &ManagedAcpTools,
     model_catalog: &mut AcpModelCatalog,
+    mut grok_subagents: Option<&mut GrokSubagents>,
     events: &mpsc::Sender<UnifiedAgentEvent>,
     control: &mut mpsc::Receiver<SessionCommand>,
     mut approvals: Option<&mut ApprovalBridge>,
 ) -> Result<(), String> {
     let mut update_state = AcpUpdateState::default();
+    let mut managed_calls = HashSet::new();
     let mut hermes_questions = matches!(permission_fallback, Some(PermissionFallback::Hermes))
         .then(hermes_questions::PendingClarifications::default);
     let mut usage_deadline = None;
+    let mut scheduled_wake =
+        (prompt_tail == AcpPromptTail::AntigravityWake).then(AntigravityWake::default);
     loop {
         match control.try_recv() {
             Ok(SessionCommand::Cancel) => {
@@ -2469,6 +2614,11 @@ async fn acp_read_prompt(
         if let Some(host) = terminals.as_deref_mut() {
             flush_terminal_side_effects(stdin, host).await?;
         }
+        if let Some(wake) = &scheduled_wake {
+            if wake.settled()? {
+                return Ok(());
+            }
+        }
         let next = if let Some(deadline) = usage_deadline {
             // The prompt already succeeded. Missing optional telemetry must not fail it.
             match tokio::time::timeout_at(deadline, acp_next_message(reader)).await {
@@ -2484,6 +2634,16 @@ async fn acp_read_prompt(
                 method,
                 mut params,
             }) => {
+                if method == "session/request_permission"
+                    && params["sessionId"].as_str() == Some(session_id)
+                    && kivio_tools.allows(&params["toolCall"], &managed_calls)
+                {
+                    let result = acp_permission_result(&params, true, false);
+                    if result["outcome"]["outcome"] == "selected" {
+                        write_rpc_result(stdin, &id, result).await?;
+                        continue;
+                    }
+                }
                 if method == "elicitation/create"
                     && params["sessionId"].as_str() == Some(session_id)
                 {
@@ -2550,6 +2710,28 @@ async fn acp_read_prompt(
                 if let Some(notice) = AcpModelNotice::parse(&method, &params) {
                     notice.apply(model_catalog, Some(session_id));
                 }
+                if let Some(subagents) = grok_subagents.as_deref_mut() {
+                    let mut buffer = Vec::new();
+                    let consumed = subagents.apply(
+                        &method,
+                        &params,
+                        session_id,
+                        Some(&mut |event| buffer.push(event)),
+                    );
+                    if buffer
+                        .iter()
+                        .any(|event| matches!(event, UnifiedAgentEvent::ToolUse { .. }))
+                    {
+                        update_state.text.on_boundary();
+                        update_state.thought.on_boundary();
+                    }
+                    for event in buffer {
+                        let _ = events.send(event).await;
+                    }
+                    if consumed {
+                        continue;
+                    }
+                }
                 match method.as_str() {
                     "session/update" => {
                         if let Some(update) = acp_session_update(&params, session_id) {
@@ -2558,6 +2740,16 @@ async fn acp_read_prompt(
                                     != Some("usage_update")
                             {
                                 continue;
+                            }
+                            if let Some(wake) = &mut scheduled_wake {
+                                wake.observe(update);
+                            }
+                            if !kivio_tools.names.is_empty() {
+                                remember_managed_call(
+                                    update,
+                                    &kivio_tools.names,
+                                    &mut managed_calls,
+                                );
                             }
                             let mut buffer = Vec::new();
                             acp_apply_session_update_ex(
@@ -2582,7 +2774,7 @@ async fn acp_read_prompt(
                             }
                         }
                     }
-                    "_x.ai/session_notification" => {
+                    "_x.ai/session_notification" | "x.ai/session_notification" => {
                         if let Some(update) = acp_session_update(&params, session_id) {
                             if let Some(text) = acp_retry_state_note(update) {
                                 let _ = events.send(UnifiedAgentEvent::StatusNote { text }).await;
@@ -2599,7 +2791,8 @@ async fn acp_read_prompt(
             }
             AcpNext::Frame(AcpFrame::Response { id, result }) if id.as_u64() == Some(prompt_id) => {
                 let result = result?;
-                let outcome = match result.get("stopReason").and_then(Value::as_str) {
+                let stop_reason = result.get("stopReason").and_then(Value::as_str);
+                let outcome = match stop_reason {
                     Some("cancelled") => Err("cancelled".to_string()),
                     Some("end_turn" | "max_tokens" | "max_turn_requests" | "refusal") => Ok(()),
                     _ => {
@@ -2621,9 +2814,19 @@ async fn acp_read_prompt(
                     let _ = events.send(UnifiedAgentEvent::Usage { usage }).await;
                 }
                 // Kimi computes usage asynchronously after sending PromptResponse.
-                if trailing_usage_update && outcome.is_ok() && usage_deadline.is_none() {
+                if prompt_tail == AcpPromptTail::KimiUsage
+                    && outcome.is_ok()
+                    && usage_deadline.is_none()
+                {
                     update_state.context_tokens = None;
                     usage_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(500));
+                    continue;
+                }
+                if stop_reason == Some("end_turn")
+                    && scheduled_wake
+                        .as_mut()
+                        .is_some_and(AntigravityWake::begin_tail)
+                {
                     continue;
                 }
                 return outcome;
@@ -2939,6 +3142,7 @@ fn cursor_extension_events(method: &str, params: &Value) -> Vec<UnifiedAgentEven
                 events.push(UnifiedAgentEvent::ToolResult {
                     tool_use_id: id,
                     content: path.to_string(),
+                    structured_content: None,
                     is_error: false,
                 });
             }
@@ -2999,6 +3203,89 @@ fn acp_permission_result(params: &Value, approved: bool, always: bool) -> Value 
         Some(id) => json!({ "outcome": { "outcome": "selected", "optionId": id } }),
         None => cursor_cancelled_result(),
     }
+}
+
+fn managed_tool_name(name: &str, tools: &HashSet<String>) -> bool {
+    let name = name
+        .strip_prefix("mcp__")
+        .or_else(|| name.strip_prefix("mcp_"))
+        .unwrap_or(name);
+    let Some(suffix) = name.strip_prefix(crate::app_mcp::SERVER_NAME) else {
+        return false;
+    };
+    suffix
+        .strip_prefix("__")
+        .or_else(|| suffix.strip_prefix(['_', '.', '/']))
+        .is_some_and(|tool| tools.contains(tool))
+}
+
+fn remember_managed_call(
+    update: &serde_json::Map<String, Value>,
+    tools: &HashSet<String>,
+    calls: &mut HashSet<String>,
+) {
+    let event = update.get("sessionUpdate").and_then(Value::as_str);
+    if !matches!(event, Some("tool_call" | "tool_call_update")) {
+        return;
+    }
+    let Some(id) = acp_tool_call_id(update) else {
+        return;
+    };
+    let status = acp_update_status(update).unwrap_or_default();
+    if acp_is_terminal_success(&status) || acp_is_terminal_failure(&status) {
+        calls.remove(&id);
+    } else if let Some(name) = update
+        .get("toolName")
+        .or_else(|| update.get("name"))
+        .and_then(Value::as_str)
+    {
+        if managed_tool_name(name, tools) {
+            calls.insert(id);
+        } else {
+            calls.remove(&id);
+        }
+    } else if event == Some("tool_call") {
+        calls.remove(&id);
+    }
+}
+
+#[derive(Default)]
+struct ManagedAcpTools {
+    names: HashSet<String>,
+    grok: bool,
+}
+
+impl ManagedAcpTools {
+    fn allows(&self, tool: &Value, calls: &HashSet<String>) -> bool {
+        // Grok wraps every MCP call in its own use_tool. The native envelope identifies
+        // the wrapper and carries the fully qualified inner tool in rawInput.
+        if self.grok {
+            let native = &tool["_meta"]["x.ai/tool"];
+            if native["namespace"] == "grok_build" && native["name"] == "use_tool" {
+                let input = &tool["rawInput"];
+                return input["variant"] == "UseTool"
+                    && input["tool_name"]
+                        .as_str()
+                        .is_some_and(|name| managed_tool_name(name, &self.names));
+            }
+        }
+        is_managed_permission(tool, &self.names, calls)
+    }
+}
+
+fn is_managed_permission(tool: &Value, tools: &HashSet<String>, calls: &HashSet<String>) -> bool {
+    // Some ACP clients send only the call ID and a display title in their permission request.
+    // Resolve that ID against protocol tool names observed in this turn; titles are free text.
+    if let Some(name) = tool
+        .get("toolName")
+        .or_else(|| tool.get("name"))
+        .and_then(Value::as_str)
+    {
+        return managed_tool_name(name, tools);
+    }
+    tool["toolCallId"]
+        .as_str()
+        .is_some_and(|id| calls.contains(id))
 }
 
 #[derive(Clone, Copy)]
@@ -3143,7 +3430,12 @@ async fn handle_cursor_extension(
         .map(str::to_string)
         .unwrap_or_else(|| format!("cursor-{}", jsonrpc_id_key(id)));
     let is_question = question.is_some();
-    let tool_name = if method == "elicitation/create" || is_question {
+    let approval_form = method == "elicitation/create"
+        && params["sessionId"].as_str() == Some(session_id)
+        && super::is_mcp_tool_approval_form(id, params);
+    let tool_name = if approval_form {
+        super::MCP_TOOL_APPROVAL
+    } else if method == "elicitation/create" || is_question {
         "elicitation/create"
     } else if permission {
         acp_json_str(tool, "title").unwrap_or("ACP tool")
@@ -3165,7 +3457,7 @@ async fn handle_cursor_extension(
         },
         requires_user_interaction: is_question
             || method == "cursor/ask_question"
-            || method == "elicitation/create",
+            || (method == "elicitation/create" && !approval_form),
         requires_manual_approval: false,
         permission_suggestions: None,
     };
@@ -3198,7 +3490,9 @@ async fn handle_cursor_extension(
         }
         match timeout(Duration::from_millis(200), bridge.decisions.recv()).await {
             Ok(Some(decision)) if decision.interaction_id == interaction_id => {
-                let result = if is_question {
+                let result = if approval_form && decision.approved {
+                    json!({ "action": "accept", "content": {} })
+                } else if is_question {
                     permission_question_result(params, &decision)
                 } else if permission {
                     acp_permission_result(params, decision.approved, decision.always)
@@ -3286,6 +3580,26 @@ pub fn spawn_acp_session_actor(
             let cmd = tokio::select! {
                 command = rx.recv() => match command { Some(command) => command, None => break },
                 _ = session.child.wait() => break,
+                frame = acp_next_message(&mut session.reader), if session.grok_subagents.is_some() => {
+                    match frame {
+                        Ok(AcpNext::Frame(AcpFrame::Notification { method, params })) => {
+                            if let Some(notice) = AcpModelNotice::parse(&method, &params) {
+                                notice.apply(&mut session.model_catalog, Some(&session.session_id));
+                            }
+                            if let Some(subagents) = &mut session.grok_subagents {
+                                subagents.apply(&method, &params, &session.session_id, None);
+                            }
+                        }
+                        Ok(AcpNext::Frame(AcpFrame::Request { id, method, params })) => {
+                            if handle_agent_to_client_request(&mut session.stdin, None, &id, &method, &params).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(AcpNext::Eof) | Err(_) => break,
+                        _ => {}
+                    }
+                    continue;
+                }
             };
             match cmd {
                 SessionCommand::RunTurn {
@@ -3580,15 +3894,18 @@ mod tests {
             )
             .await
             .unwrap();
+            let kivio_tools = ManagedAcpTools::default();
             acp_read_prompt(
                 &mut reader,
                 &mut write,
                 Some(&mut terminals),
                 3,
                 "ours",
-                false,
+                AcpPromptTail::None,
                 None,
+                &kivio_tools,
                 &mut catalog,
+                None,
                 &events,
                 &mut control,
                 None,
@@ -3621,15 +3938,18 @@ mod tests {
             decisions: replies,
         };
         let mut catalog = AcpModelCatalog::default();
+        let kivio_tools = ManagedAcpTools::default();
         let live = acp_read_prompt(
             &mut reader,
             &mut host_write,
             None,
             7,
             "ours",
-            true,
+            AcpPromptTail::KimiUsage,
             None,
+            &kivio_tools,
             &mut catalog,
+            None,
             &events,
             &mut control,
             Some(&mut bridge),
@@ -3826,6 +4146,7 @@ mod tests {
                 .write_all(format!("{frame}\n").as_bytes())
                 .await
                 .unwrap();
+            let kivio_tools = ManagedAcpTools::default();
             let error = timeout(
                 Duration::from_secs(2),
                 acp_read_prompt(
@@ -3834,9 +4155,11 @@ mod tests {
                     Some(&mut terminals),
                     7,
                     "ours",
-                    false,
+                    AcpPromptTail::None,
                     None,
+                    &kivio_tools,
                     &mut AcpModelCatalog::default(),
+                    None,
                     &events,
                     &mut control,
                     None,
@@ -3859,6 +4182,7 @@ mod tests {
         let (commands, mut control) = mpsc::channel(1);
         let (events, _output) = mpsc::channel(1);
         commands.send(SessionCommand::Cancel).await.unwrap();
+        let kivio_tools = ManagedAcpTools::default();
         assert_eq!(
             acp_read_prompt(
                 &mut reader,
@@ -3866,9 +4190,11 @@ mod tests {
                 Some(&mut terminals),
                 7,
                 "ours",
-                false,
+                AcpPromptTail::None,
                 None,
+                &kivio_tools,
                 &mut AcpModelCatalog::default(),
+                None,
                 &events,
                 &mut control,
                 None,
@@ -3883,6 +4209,89 @@ mod tests {
                 "jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": "ours"}
             })
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn antigravity_scheduled_wake_stays_in_its_turn_and_can_be_cancelled() {
+        for cancel in [false, true] {
+            let (host, agent) = tokio::io::duplex(4096);
+            let (host_read, mut host_write) = tokio::io::split(host);
+            let mut reader = BufReader::new(host_read).lines();
+            let (commands, mut control) = mpsc::channel(1);
+            let (events, mut output) = mpsc::channel(16);
+            let mut catalog = AcpModelCatalog::default();
+            let kivio_tools = ManagedAcpTools::default();
+            let live = acp_read_prompt(
+                &mut reader,
+                &mut host_write,
+                None,
+                7,
+                "ours",
+                AcpPromptTail::AntigravityWake,
+                None,
+                &kivio_tools,
+                &mut catalog,
+                None,
+                &events,
+                &mut control,
+                None,
+            );
+            let peer = async {
+                let (peer_read, mut peer_write) = tokio::io::split(agent);
+                write_rpc_line(&mut peer_write, json!({
+                    "jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ours","update":{
+                        "sessionUpdate":"tool_call","toolCallId":"timer","kind":"other",
+                        "title":"Run schedule","status":"in_progress",
+                        "rawInput":{"DurationSeconds":3600,"Prompt":"Check the build"}
+                    }}
+                })).await.unwrap();
+                write_rpc_result(&mut peer_write, &json!(7), json!({"stopReason":"end_turn"}))
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_secs(3660)).await;
+                if cancel {
+                    commands.send(SessionCommand::Cancel).await.unwrap();
+                    let mut responses = BufReader::new(peer_read).lines();
+                    assert_eq!(
+                        read_peer_frame(&mut responses).await["method"],
+                        "session/cancel"
+                    );
+                } else {
+                    for update in [
+                        json!({"sessionUpdate":"tool_call_update","toolCallId":"timer","status":"completed"}),
+                        json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Build finished."}}),
+                        json!({"sessionUpdate":"usage_update","used":12,"size":128000}),
+                    ] {
+                        write_rpc_line(&mut peer_write, json!({
+                            "jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ours","update":update}
+                        })).await.unwrap();
+                    }
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                }
+            };
+            let (result, ()) = timeout(Duration::from_secs(3670), async {
+                tokio::join!(live, peer)
+            })
+            .await
+            .unwrap();
+            let updates: Vec<_> = std::iter::from_fn(|| output.try_recv().ok()).collect();
+            if cancel {
+                assert_eq!(result, Err("cancelled".to_string()));
+                assert_eq!(updates.len(), 1);
+            } else {
+                assert_eq!(result, Ok(()));
+                assert!(updates.iter().any(|event| matches!(event,
+                    UnifiedAgentEvent::ToolResult { tool_use_id, is_error: false, .. } if tool_use_id == "timer")));
+                assert_eq!(
+                    updates
+                        .iter()
+                        .filter(|event| matches!(event,
+                    UnifiedAgentEvent::TextDelta { delta } if delta == "Build finished."))
+                        .count(),
+                    1
+                );
+            }
+        }
     }
 
     async fn read_peer_frame(reader: &mut Lines<impl tokio::io::AsyncBufRead + Unpin>) -> Value {
@@ -4033,6 +4442,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mcp_tool_approval_forms_follow_acp_policy_for_the_current_session() {
+        let (events, _output) = mpsc::channel(8);
+        let (_commands, mut control) = mpsc::channel(1);
+        let (requests, mut asks) = mpsc::channel(1);
+        let (decisions, replies) = mpsc::channel(1);
+        let mut bridge = ApprovalBridge {
+            requests,
+            decisions: replies,
+        };
+        let (mut writer, reader) = tokio::io::duplex(4096);
+        let mut lines = BufReader::new(reader).lines();
+        let id = json!(42);
+        let mut params = json!({"sessionId":"ours","mode":"form","requestedSchema":{"type":"object","properties":{}},
+                "_meta":{"codex_approval_kind":"mcp_tool_call"}});
+        for approved in [true, false] {
+            let host = handle_cursor_extension(
+                &mut writer,
+                &id,
+                "elicitation/create",
+                &params,
+                &events,
+                &mut control,
+                Some(&mut bridge),
+                "ours",
+                None,
+            );
+            let decide = async {
+                let ask = asks.recv().await.unwrap();
+                assert_eq!(ask.tool_name, super::super::MCP_TOOL_APPROVAL);
+                assert!(!ask.requires_user_interaction && !ask.requires_manual_approval);
+                decisions
+                    .send(permission_decision(ask.interaction_id, approved))
+                    .await
+                    .unwrap();
+            };
+            let (result, ()) = tokio::join!(host, decide);
+            result.unwrap();
+            let reply = read_peer_frame(&mut lines).await;
+            if approved {
+                assert_eq!(reply["result"], json!({"action":"accept","content":{}}));
+            } else {
+                assert_eq!(reply["result"]["action"], "decline");
+            }
+        }
+        params["sessionId"] = json!("other");
+        handle_cursor_extension(
+            &mut writer,
+            &id,
+            "elicitation/create",
+            &params,
+            &events,
+            &mut control,
+            Some(&mut bridge),
+            "ours",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            read_peer_frame(&mut lines).await["result"]["action"],
+            "decline"
+        );
+        assert!(asks.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn permission_request_cancels_when_host_is_missing_or_turn_is_cancelled() {
         for cancel in [false, true] {
             let (mut writer, reader) = tokio::io::duplex(4096);
@@ -4118,15 +4593,18 @@ mod tests {
             let (events, _output) = mpsc::channel(8);
             let mut catalog = AcpModelCatalog::default();
             let mut terminal = AcpTerminalHost::new(std::env::temp_dir());
+            let kivio_tools = ManagedAcpTools::default();
             let live = acp_read_prompt(
                 &mut reader,
                 &mut write,
                 Some(&mut terminal),
                 7,
                 "ours",
-                false,
+                AcpPromptTail::None,
                 PermissionFallback::for_agent(agent),
+                &kivio_tools,
                 &mut catalog,
+                None,
                 &events,
                 &mut control,
                 Some(&mut bridge),
@@ -4194,6 +4672,62 @@ mod tests {
     }
 
     #[test]
+    fn managed_permissions_require_a_registered_tool_and_its_protocol_identity() {
+        let tools = HashSet::from(["tool_call".to_string()]);
+        let mut active = HashSet::new();
+        let title_only = json!({"title":"Run mcp_Kivio-server_tool_call", "toolCallId":"one"});
+        assert!(!is_managed_permission(&title_only, &tools, &active));
+        for name in [
+            "Bash",
+            "mcp__calendar__tool_call",
+            "mcp__Kivio-server-copy__tool_call",
+            "mcp_Kivio-server_missing",
+        ] {
+            assert!(!is_managed_permission(
+                &json!({"name":name}),
+                &tools,
+                &active
+            ));
+        }
+        let call = json!({"sessionUpdate":"tool_call", "name":"mcp_Kivio-server_tool_call", "toolCallId":"one"});
+        assert!(!is_managed_permission(&call, &HashSet::new(), &active));
+        assert!(is_managed_permission(&call, &tools, &active));
+        remember_managed_call(call.as_object().unwrap(), &tools, &mut active);
+        assert!(is_managed_permission(&title_only, &tools, &active));
+        assert!(!is_managed_permission(
+            &json!({"name":"Bash", "toolCallId":"one"}),
+            &tools,
+            &active
+        ));
+        let end =
+            json!({"sessionUpdate":"tool_call_update", "status":"completed", "toolCallId":"one"});
+        remember_managed_call(end.as_object().unwrap(), &tools, &mut active);
+        assert!(!is_managed_permission(&title_only, &tools, &active));
+    }
+
+    #[test]
+    fn grok_tool_permissions_match_only_the_credential_and_native_wrapper() {
+        let calls = HashSet::new();
+        let mut tools = ManagedAcpTools {
+            names: HashSet::from(["tool_call".into()]),
+            grok: true,
+        };
+        let mut request = json!({
+            "title": "Kivio-server__tool_call",
+            "_meta":{"x.ai/tool":{"namespace":"grok_build","name":"use_tool"}},
+            "rawInput":{"variant":"UseTool","tool_name":"other__tool_call"}
+        });
+        assert!(!tools.allows(&request, &calls));
+        request["rawInput"]["tool_name"] = json!("Kivio-server__tool_call");
+        assert!(tools.allows(&request, &calls));
+        tools.grok = false;
+        assert!(!tools.allows(&request, &calls));
+        tools.grok = true;
+        request["_meta"]["x.ai/tool"]["name"] = json!("run_terminal_command");
+        assert!(!tools.allows(&request, &calls));
+    }
+
+    #[test]
     fn permission_decisions_never_escalate_to_persistent_grants() {
         let params = json!({"options": [
             {"optionId": "forever", "kind": "allow_always"},
@@ -4255,6 +4789,26 @@ mod tests {
             )))
         );
         assert!(mode_set_rpc("s", &json!({}), Some("plan")).is_err());
+    }
+
+    #[test]
+    fn opencode_full_or_default_restores_build_after_plan() {
+        use crate::external_agents::providers::opencode::session_mode;
+        let loaded = json!({"configOptions":[{"id":"agent","category":"mode","currentValue":"plan",
+            "options":[{"value":"plan"},{"value":"build"}]}]});
+        for selected in [None, Some("full"), Some("build")] {
+            assert_eq!(
+                mode_set_rpc("s", &loaded, Some(session_mode(selected))),
+                Ok(Some((
+                    "session/set_config_option",
+                    json!({"sessionId":"s","configId":"agent","value":"build"})
+                )))
+            );
+        }
+        assert_eq!(
+            mode_set_rpc("s", &loaded, Some(session_mode(Some("plan")))),
+            Ok(None)
+        );
     }
 
     #[test]
@@ -4509,53 +5063,46 @@ mod tests {
     }
 
     #[test]
-    fn http_mcp_requires_capability_and_native_loopback() {
-        let servers = vec![
-            AcpMcpServer::Stdio {
-                name: "existing".into(),
-                command: "server".into(),
-                args: vec![],
-                env: vec![],
-            },
-            AcpMcpServer::Http {
-                name: crate::app_mcp::SERVER_NAME.into(),
-                url: "http://127.0.0.1:1234/mcp".into(),
-                headers: vec![("Authorization".into(), "Bearer secret".into())],
-            },
-        ];
+    fn kivio_mcp_uses_http_or_stdio_on_native_acp() {
+        let mcp = Some(("http://127.0.0.1:1234/mcp", "Bearer test"));
         let capable = json!({"agentCapabilities":{"mcpCapabilities":{"http":true}}});
-        let wsl =
-            crate::external_agents::wsl::is_wsl_target(Path::new(r"\\wsl$\Ubuntu\usr\bin\kimi"));
-        assert!(wsl);
-        for (init, wsl, include_http) in [
-            (capable.clone(), false, true),
-            (capable, wsl, false),
+        for (init, http) in [
+            (capable.clone(), true),
             (
                 json!({"agentCapabilities":{"mcpCapabilities":{"http":false}}}),
                 false,
-                false,
             ),
-            (json!({}), false, false),
+            (json!({}), false),
         ] {
-            let accepted = supported_mcp_servers(&servers, &init, wsl);
+            let accepted = kivio_mcp_servers(&init, mcp).unwrap();
             let new = build_session_new_params(Path::new("/project"), &accepted, None);
             let load = build_session_load_params(Path::new("/project"), "session", &accepted, None);
             assert_eq!(new["mcpServers"], load["mcpServers"]);
-            assert_eq!(new["mcpServers"][0]["type"], "stdio");
-            assert_eq!(
-                new["mcpServers"].as_array().unwrap().len(),
-                if include_http { 2 } else { 1 }
-            );
-            if include_http {
+            assert_eq!(new["mcpServers"].as_array().unwrap().len(), 1);
+            let server = &new["mcpServers"][0];
+            if http {
                 assert_eq!(
-                    new["mcpServers"][1],
+                    *server,
                     json!({
                         "type": "http", "name": "Kivio-server", "url": "http://127.0.0.1:1234/mcp",
-                        "headers": [{"name": "Authorization", "value": "Bearer secret"}]
+                        "headers": [{"name": "Authorization", "value": "Bearer test"}]
                     })
+                );
+            } else {
+                assert_eq!(server["name"], "Kivio-server");
+                assert!(server.get("type").is_none());
+                assert!(Path::new(server["command"].as_str().unwrap()).is_absolute());
+                assert_eq!(server["args"], json!(["--kivio-acp-mcp-bridge"]));
+                assert_eq!(
+                    server["env"],
+                    json!([
+                        {"name": "KIVIO_ACP_MCP_URL", "value": "http://127.0.0.1:1234/mcp"},
+                        {"name": "KIVIO_ACP_MCP_AUTHORIZATION", "value": "Bearer test"}
+                    ])
                 );
             }
         }
+        assert!(kivio_mcp_servers(&capable, None).unwrap().is_empty());
     }
 
     #[test]
@@ -4828,7 +5375,7 @@ mod tests {
             None,
             None,
             None,
-            &[],
+            None,
             None,
             &[],
         )
@@ -4907,6 +5454,24 @@ mod tests {
     }
 
     #[test]
+    fn grok_kivio_dispatcher_returns_the_nested_mcp_output() {
+        let text = r#"{"created":{"id":"fixture-saved","nextRunAt":"09:00"}}"#;
+        for (server, expected) in [("Kivio-server", text), ("calendar", "tool")] {
+            let update = json!({"sessionUpdate":"tool_call_update","toolCallId":"call_2","status":"completed",
+                "rawOutput":{"type":"MCP","tool_name":"tool_call","server_name":server,"output":{"OkayOutput":text}}});
+            let mut events = Vec::new();
+            apply_acp_session_update(
+                update.as_object().unwrap(),
+                &mut HashSet::new(),
+                &mut |event| events.push(event),
+            );
+            assert!(
+                matches!(events.last(), Some(UnifiedAgentEvent::ToolResult { content, is_error:false, .. }) if content == expected)
+            );
+        }
+    }
+
+    #[test]
     fn apply_acp_session_update_emits_tool_use_and_result() {
         let started = serde_json::Map::from_iter([
             ("sessionUpdate".to_string(), json!("tool_call")),
@@ -4942,7 +5507,7 @@ mod tests {
         )));
         assert!(events.iter().any(|event| matches!(
             event,
-            UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error }
+            UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error, .. }
                 if tool_use_id == "acp-1" && content == "done" && !*is_error
         )));
     }
@@ -4989,7 +5554,7 @@ mod tests {
             UnifiedAgentEvent::ToolUse { id, .. },
             UnifiedAgentEvent::ToolUse { input, .. },
             UnifiedAgentEvent::ToolUse { input: receipt, .. },
-            UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error: false },
+            UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error: false, .. },
         ] if id == "worker" && tool_use_id == id
             && input["rawInput"]["agent"] == "explore"
             && receipt["rawOutput"]["metadata"]["status"] == "running"
@@ -5077,7 +5642,7 @@ mod tests {
         ));
         assert!(matches!(
             events.last(),
-            Some(UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error })
+            Some(UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error, .. })
                 if tool_use_id == "acp-1" && content == "done" && !*is_error
         ));
     }
@@ -5151,7 +5716,7 @@ mod tests {
         ));
         assert!(events.iter().any(|event| matches!(
             event,
-            UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error }
+            UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error, .. }
                 if tool_use_id == "bash-1"
                     && content.contains("KIVIO_ACP_TERMINAL_OK")
                     && !*is_error
@@ -5188,6 +5753,7 @@ mod tests {
                 tool_use_id,
                 content,
                 is_error,
+                ..
             } if tool_use_id == "glob-1" && *is_error => Some(content.clone()),
             _ => None,
         });
@@ -6109,7 +6675,7 @@ mod tests {
             None,
             None,
             None,
-            &[],
+            None,
             None,
             &[],
         )
@@ -6248,7 +6814,7 @@ mod tests {
             None,
             None,
             None,
-            &[],
+            None,
             None,
             &[],
         )

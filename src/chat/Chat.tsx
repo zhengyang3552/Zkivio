@@ -132,7 +132,7 @@ import {
 } from '../api/tauri'
 import { getSettingsCached, subscribeSettings, updateSettingsCached } from '../api/settingsCache'
 import { knownChatConversationRevision, recordChatConversationRevision, setExclusiveConversationIds } from '../api/chatProtocol'
-import { notifyError } from '../components/appNoticeStore'
+import { notifyError, publishNotice } from '../components/appNoticeStore'
 import { OnboardingShell } from '../onboarding/public/shell'
 import type { SettingsShellHandle, SettingsTab } from '../settings/public/shell'
 import { AppDialogHost } from '../components/AppDialog'
@@ -347,6 +347,8 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
   useKeyboardInset()
   const extensions = useExtensions()
   const [dockToolbarHost, setDockToolbarHost] = useState<HTMLDivElement | null>(null)
+  const [imageViewerToolbarHost, setImageViewerToolbarHost] = useState<HTMLDivElement | null>(null)
+  const [automationToolbarHost, setAutomationToolbarHost] = useState<HTMLDivElement | null>(null)
   const extensionId = extensionIdForPath(useExtensionPath())
   useEffect(() => { void initializeExtensions().catch(() => {}) }, [])
   const [chatView, setChatView] = useState<ChatView>(() => {
@@ -514,7 +516,14 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
   // 堆一个可滚动的失败列表没有对应的用户动作。
   const [hookWarning, setHookWarning] = useState<ChatHookPayload | null>(null)
   const [protocolVersionMismatch, setProtocolVersionMismatch] = useState(false)
-  const [imageViewerItem, setImageViewerItem] = useState<ChatImageViewerItem | null>(null)
+  const [imageViewer, setImageViewer] = useState<{ item: ChatImageViewerItem; conversationId: string | null } | null>(null)
+  const activeImageViewerItem =
+    chatView === 'conversation'
+    && !conversationOccupied
+    && imageViewer
+    && imageViewer.conversationId === (currentConversation?.id ?? null)
+      ? imageViewer.item
+      : null
   // 导入的对话：CLI 那边是否已经有新内容（ADR-0002）。只提示，不同步。
   const [importedHistoryStale, setImportedHistoryStale] = useState(false)
   const currentConversationIdRef = useRef<string | null>(null)
@@ -572,7 +581,18 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
   // A 合帧（render coalescing）：高频 stream/tool/subagent/userprompt 事件不再每条都同步
   // setState 重渲，而是把"待显示的快照"记到 ref，用 requestAnimationFrame 每帧最多 flush 一次。
 
-  useEffect(() => onChatImageViewerOpen(setImageViewerItem), [])
+  useEffect(() => onChatImageViewerOpen((item) => {
+    setImageViewer({ item, conversationId: currentConversationRef.current?.id ?? null })
+  }), [])
+
+  useEffect(() => {
+    const activeId = currentConversation?.id ?? null
+    setImageViewer((current) => {
+      if (!current) return null
+      if (chatView !== 'conversation' || conversationOccupied || current.conversationId !== activeId) return null
+      return current
+    })
+  }, [chatView, conversationOccupied, currentConversation?.id])
 
   const generatingConversationIdsRef = useRef<Set<string>>(new Set())
   const syncGeneratingConversationIds = useCallback(() => {
@@ -821,6 +841,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     resumingIdRef.current = null
     setResumingId(null)
     currentConversationIdRef.current = null
+    setImageViewer(null)
     applyConversation(null)
     restoreStreamingPreview(null)
   }, [applyConversation, restoreStreamingPreview])
@@ -1072,6 +1093,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     focusPopout: (conversationId) => { void chatApi.focusConversationPopout(conversationId) },
     occupyPopout: (conversationId) => occupyConversationInMain(conversationId, currentConversationRef.current),
     prepareSelection: (focusMessageId, fresh, focusReasoning) => {
+      setImageViewer(null)
       if (fresh) {
         setAssistantStreamStatsByMessageId({})
         setHookWarning(null)
@@ -1420,6 +1442,17 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
       },
     }), [clearStreamSnapshot, finishStreamingRun, finishStreamingRunWithConversation, freezeStreamSnapshot, queueCommands, recordRunOutcome, wakeAfterRun])
 
+  useTauriEvent(api.onPeerReview, kind => {
+    const zh = uiLangRef.current === 'zh'
+    publishNotice({
+      id: 'peer-review',
+      tone: 'info',
+      message: kind === 'link' ? (zh ? '有设备连接请求待处理' : 'A device connection needs your approval')
+        : (zh ? '有跨设备任务待审阅' : 'A task from a linked device needs your review'),
+      actionLabel: zh ? '连接设置' : 'Connection settings',
+      onAction: handleOpenChatSettings,
+    })
+  }, [handleOpenChatSettings])
   useTauriEvent(api.onChatProtocolIssue, ({ issue, conversationId }) => {
     if (issue === 'version_mismatch') {
       setProtocolVersionMismatch(true)
@@ -2407,7 +2440,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
   // ---------- Right Dock ----------
   const dock = useRightDock({
     conversationId: currentConversation?.id ?? null,
-    projectId: selectedProject?.id ?? null,
+    projectId: currentConversation ? conversationProject?.id ?? null : selectedProject?.id ?? null,
     agentRuntimeKind: activeAgentRuntime.kind,
     worktreePath: currentConversation?.worktree?.path,
   })
@@ -2658,10 +2691,12 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
       busy={savingSelection || isCurrentConversationBusy() || streamCoarse.streaming || streamCoarse.streamFrozen || streamCoarse.cancelling}
       onOpenPopout={(conversationId) => { void handleOpenConversationPopout(conversationId) }}
       onToggleDock={handleToggleDock}
-      workdir={dockWorkdir}
+      workdir={dock.workspaceWorkdir}
+      workspaceReadOnly={dock.workspaceReadOnly}
       projectName={selectedProject?.name || conversationProject?.name || null}
       onOpenGitPanel={handleOpenDockGit}
       onOpenTasks={handleOpenDockTasks}
+      onOpenConversation={handleSidebarSelectConversation}
       historyBranches={currentConversation && !usesExternalRuntime ? {
         revision: currentConversation.revision,
         disabled: isCurrentConversationBusy() || streamCoarse.streaming || streamCoarse.streamFrozen || streamCoarse.cancelling || conversationOccupied,
@@ -2704,9 +2739,11 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     handleRuntimeChange,
     handleThinkingLevelChange,
     handleToggleDock,
-    dockWorkdir,
+    dock.workspaceWorkdir,
+    dock.workspaceReadOnly,
     handleOpenDockGit,
     handleOpenDockTasks,
+    handleSidebarSelectConversation,
     handleSwitchBranch,
     isCurrentConversationBusy,
     savingSelection,
@@ -2735,7 +2772,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     runAfterLeavingEditors(() => void handleNewConversation())
   }, [handleNewConversation, runAfterLeavingEditors])
   const handleDismissHookWarning = useCallback(() => setHookWarning(null), [])
-  const handleCloseImageViewer = useCallback(() => setImageViewerItem(null), [])
+  const handleCloseImageViewer = useCallback(() => setImageViewer(null), [])
 
   const inputBarProps = useMemo<InputBarProps>(() => resuming ? {
     conversationId: currentConversation?.id, usesExternalRuntime, autoFocus: true,
@@ -2856,6 +2893,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     const conversation = currentConversation
     const history = {
       conversationId: conversation?.id,
+      externalAgentId: usesExternalRuntime ? activeAgentRuntime.externalAgentId ?? undefined : undefined,
       messages: displayMessages,
       agentHandoffs: conversation?.agent_handoffs,
       externalHistory: conversation?.external_history,
@@ -2932,6 +2970,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     uiLang,
     messageFocus,
     usesExternalRuntime,
+    activeAgentRuntime.externalAgentId,
     activeAgentPlanMode,
   ])
 
@@ -2982,7 +3021,13 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
           dockToolbarRef={setDockToolbarHost}
           onToggleDock={showConversationDock ? handleToggleDock : undefined}
         >
-          {chatView === 'conversation' ? conversationTitlebarControls : null}
+          {chatView === 'conversation'
+            ? (activeImageViewerItem
+              ? <div ref={setImageViewerToolbarHost} className="flex min-w-0 flex-1 items-center gap-2 pr-2" data-tauri-drag-region />
+              : conversationTitlebarControls)
+            : chatView === 'automations'
+              ? <div ref={setAutomationToolbarHost} className="flex min-w-0 flex-1 items-center pr-2" data-tauri-drag-region />
+              : null}
         </ChatTitlebar>
       )}
       {/* relative：收起中的侧面板以绝对定位浮在这一行上层淡出。 */}
@@ -2997,6 +3042,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
           lang={uiLang}
           currentConversationId={currentConversation?.id}
           generatingConversationIds={generatingConversationIds}
+          waitingConversations={interactionSnapshot.waitingConversations}
           conversationRunMarks={conversationRunMarks}
           optimisticConversations={optimisticSidebarConversations}
           openConversation={openSidebarConversation}
@@ -3133,6 +3179,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
                 onOpenConversation={handleSidebarSelectConversation}
                 registerLeaveGuard={registerTasksLeaveGuard}
                 onCreateByChat={handleCreateTaskByChat}
+                titlebarHost={usesNativeTitlebar ? null : automationToolbarHost}
               />
             </Suspense>
           </div>
@@ -3208,7 +3255,9 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
             onRemoveQueuedMessage={handleRemoveQueuedMessage}
             onRestoreQueuedMessage={handleRestoreQueuedMessage}
             lang={uiLang}
-            imageViewerItem={imageViewerItem}
+            imageViewerItem={activeImageViewerItem}
+            imageViewerToolbarInTitlebar={!usesNativeTitlebar}
+            imageViewerToolbarHost={usesNativeTitlebar ? null : imageViewerToolbarHost}
             onCloseImageViewer={handleCloseImageViewer}
             onRender={onChatPerfProfiler}
           />
@@ -3226,12 +3275,15 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
               workdir={dockWorkdir}
               lang={uiLang}
               conversationId={currentConversation?.id ?? null}
+              conversationMessages={currentConversation?.messages}
+              externalAgentId={usesExternalRuntime ? activeAgentRuntime.externalAgentId ?? undefined : undefined}
               treeExpanded={dock.treeExpanded}
               revealRequest={dock.reveal}
               previewRequest={dock.preview}
               conversationTitle={currentConversation?.title}
               subagent={dock.subagent.selection}
               onBackFromSubagent={dock.subagent.close}
+              onOpenConversation={handleSidebarSelectConversation}
               onToggleTab={dock.setTab}
               onOpenTabRequestHandled={dock.onOpenTabRequestHandled}
               onWidthChange={dock.setWidth}

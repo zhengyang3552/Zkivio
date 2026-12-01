@@ -11,6 +11,8 @@ mod android_keyring;
 pub mod api;
 pub mod app_data;
 mod app_mcp;
+#[doc(hidden)]
+pub use app_mcp::stdio::{run_stdio_mcp_bridge, STDIO_MCP_BRIDGE_ARG};
 pub mod automation;
 pub mod backup;
 pub mod capture_geometry;
@@ -21,6 +23,11 @@ pub mod connectors;
 #[cfg(not(target_os = "android"))]
 pub mod desktop_pet;
 #[cfg(not(target_os = "android"))]
+pub mod dock;
+/// Android 版 Dock：只有文件 / git 工具（桌面面板与 PTY 不编译），
+/// 供 orchestration 工作树解析、app_mcp workspace 工具、附件打开复用。
+#[cfg(target_os = "android")]
+#[path = "dock_mobile.rs"]
 pub mod dock;
 #[path = "../../extensions/sdk/native.rs"]
 mod extension_sdk;
@@ -486,6 +493,12 @@ pub fn run() {
             app.manage(connectors::OAuthFlows::default());
             app.manage(voice_codex::VoiceCodexService::default());
             app.manage(app_mcp::KivioServer::default());
+            match chat::orchestration_queue::OrchestrationQueue::load(
+                &app.path().app_data_dir()?.join("orchestration"),
+            ) {
+                Ok(queue) => { app.manage(queue); }
+                Err(error) => eprintln!("Failed to load orchestration queue: {error}"),
+            }
 
             // 崩溃残留的中断草稿日志:按每个 message_id 的最后一行合并回会话文件后删除。
             // setup 返回前完成草稿恢复，确保 UI run 不与日志恢复/删除并发。
@@ -519,8 +532,12 @@ pub fn run() {
 
             crate::automation::spawn_scheduler(app.handle().clone());
             crate::scheduled_tasks::spawn_scheduler(app.handle().clone());
+            if let Some(queue) = app.try_state::<chat::orchestration_queue::OrchestrationQueue>() {
+                queue.resume(app.handle());
+                app.state::<app_mcp::KivioServer>().resume_developer(app.handle());
+            }
             // 全局热键 / 墨墨桌宠 / 托盘都是桌面形态：Android 没有系统级热键、没有
-            // 独立桌宠进程、也没有托盘，这三项整体关闭。
+            // 独立桌宠进程、也没有托盘，这三项整体关闭（`shortcuts` 模块在 Android 不编译）。
             #[cfg(not(target_os = "android"))]
             {
                 if let Err(err) = register_hotkeys(&app.handle()) {
@@ -750,6 +767,8 @@ pub fn run() {
             chat::protocol::chat_protocol_subscribe,
             // Chat 模块命令
             chat::commands::catalog::chat_get_conversations,
+            chat::commands::catalog::chat_get_conversation_summaries,
+            app_mcp::peers::kivio_peer_settings,
             chat::commands::interaction::chat_list_background_tasks,
             chat::commands::interaction::chat_clear_finished_background_tasks,
             chat::commands::interaction::chat_stop_external_background_task,
@@ -757,6 +776,9 @@ pub fn run() {
             chat::commands::catalog::chat_search_conversations,
             chat::commands::catalog::chat_query_conversations,
             chat::commands::catalog::chat_get_conversation,
+            chat::orchestration::chat_get_delegated_task,
+            chat::orchestration::chat_get_delegation_projection,
+            chat::orchestration::chat_cancel_delegated_task,
             chat::commands::catalog::chat_get_conversation_window,
             chat::commands::catalog::chat_get_conversation_directory,
             chat::commands::catalog::chat_get_conversation_page,
@@ -956,6 +978,7 @@ pub fn run() {
             automation::commands::automation_validate,
             automation::commands::automation_cancel,
             automation::commands::automation_active_run,
+            automation::commands::chat_workflow_runs,
             automation::commands::automation_export,
             automation::commands::automation_import,
             automation::commands::automation_runs_list,
@@ -1025,9 +1048,12 @@ pub fn run() {
             dock::git::dock_git_diff_stat,
             dock::git::dock_git_add_to_gitignore,
             dock::pull_requests::dock_pr_list,
+            dock::pull_requests::dock_pr_links,
             dock::pull_requests::dock_pr_detail,
             dock::pull_requests::dock_pr_checkout,
             dock::pull_requests::dock_pr_create,
+            app_mcp::device::dock_device_control,
+            html_render::live::dock_preview_control,
             dock::watch::dock_workspace_watch_set,
             dock::terminal::dock_terminal_create,
             dock::terminal::dock_terminal_write,
@@ -1100,6 +1126,7 @@ pub fn run() {
             chat::protocol::chat_protocol_subscribe,
             // Chat 模块命令
             chat::commands::catalog::chat_get_conversations,
+            chat::commands::catalog::chat_get_conversation_summaries,
             // 对话技能目录、内置模型库、生成 HTML 预览：三者都是跨平台实现，
             // 桌面命令表里有而移动端漏登记，前端调用会得到 "Command ... not found"。
             chat::commands::catalog::chat_session_skills,
@@ -1107,7 +1134,12 @@ pub fn run() {
             chat::model_database::update_model_database,
             html_preview::create_html_preview,
             html_preview::release_html_preview,
+            app_mcp::device::dock_device_control,
+            html_render::live::dock_preview_control,
             chat::commands::interaction::chat_list_background_tasks,
+            chat::orchestration::chat_get_delegation_projection,
+            chat::orchestration::chat_get_delegated_task,
+            chat::orchestration::chat_cancel_delegated_task,
             chat::commands::interaction::chat_clear_finished_background_tasks,
             chat::commands::interaction::chat_stop_external_background_task,
             chat::commands::interaction::chat_kill_background_command,
@@ -1255,6 +1287,7 @@ pub fn run() {
             automation::commands::automation_validate,
             automation::commands::automation_cancel,
             automation::commands::automation_active_run,
+            automation::commands::chat_workflow_runs,
             automation::commands::automation_export,
             automation::commands::automation_import,
             automation::commands::automation_runs_list,

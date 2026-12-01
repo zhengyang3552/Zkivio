@@ -5,7 +5,7 @@ import type { Lang } from '../components/i18n'
 
 export interface SettingsMemoryPort {
   get(): Promise<ChatMemoryState>
-  save(layer: MemoryLayerKey, content: string): Promise<ChatMemoryLayerContent>
+  save(layer: MemoryLayerKey, content: string, expectedContent: string): Promise<ChatMemoryLayerContent>
   openFolder(): Promise<{ success: boolean; path?: string | null; error?: string | null }>
 }
 
@@ -54,23 +54,23 @@ export function useSettingsMemoryEditor(
     }))
   }, [commit])
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (reloadLayer?: MemoryLayerKey) => {
+    const draftsAtStart = viewRef.current.drafts
     const sequence = ++refreshSequence.current
     commit((current) => ({ ...current, loading: true, error: '' }))
     try {
       const result = await port.get()
       if (sequence !== refreshSequence.current) return
-      const snapshots = { l1: result.l1.content, l2: result.l2.content }
-      commit((current) => ({
-        ...current,
-        snapshots,
-        drafts: {
-          l1: current.drafts.l1 === current.snapshots.l1 ? snapshots.l1 : current.drafts.l1,
-          l2: current.drafts.l2 === current.snapshots.l2 ? snapshots.l2 : current.drafts.l2,
-        },
-        dir: result.dir,
-        success: '',
-      }))
+      commit((current) => {
+        const drafts = { ...current.drafts }
+        const snapshots = { ...current.snapshots }
+        for (const layer of ['l1', 'l2'] as const) {
+          if (drafts[layer] === snapshots[layer] || (reloadLayer === layer && drafts[layer] === draftsAtStart[layer])) {
+            drafts[layer] = snapshots[layer] = result[layer].content
+          }
+        }
+        return { ...current, drafts, snapshots, dir: result.dir, success: '' }
+      })
     } catch (error) {
       if (sequence === refreshSequence.current) {
         commit((current) => ({ ...current, error: error instanceof Error ? error.message : String(error) }))
@@ -84,12 +84,23 @@ export function useSettingsMemoryEditor(
   // 编辑框的「保存」和条目的「改写 / 删除」都走这里，同一时刻只允许一次写入。
   const writeLayer = useCallback(async (layer: MemoryLayerKey, next: string) => {
     if (saving.current) return
+    // 乐观并发：带上这次编辑所基于的基线内容，磁盘被别处改过就让后端拒绝。
+    const expected = viewRef.current.snapshots[layer]
+    if (layer === 'l1' && utf8ByteLength(next) > MEMORY_L1_MAX_BYTES) {
+      commit((current) => ({
+        ...current,
+        error: lang === 'zh'
+          ? `L1 超过 ${MEMORY_L1_MAX_BYTES} 字节，请先精简或归档到 L2。`
+          : `L1 exceeds ${MEMORY_L1_MAX_BYTES} bytes. Shorten it or archive details into L2.`,
+      }))
+      return
+    }
     saving.current = true
     // A read started before this save must not restore a stale baseline later.
     refreshSequence.current += 1
     commit((current) => ({ ...current, savingLayer: layer, loading: false, error: '', success: '' }))
     try {
-      const saved = await port.save(layer, next)
+      const saved = await port.save(layer, next, expected)
       commit((current) => ({
         ...current,
         // 只有没被本地改动过的草稿才跟着新基线走，正在输入的内容不被覆盖。
@@ -107,19 +118,10 @@ export function useSettingsMemoryEditor(
     }
   }, [commit, lang, port])
 
-  const save = useCallback(async (layer: MemoryLayerKey) => {
-    const submitted = viewRef.current.drafts[layer]
-    if (layer === 'l1' && utf8ByteLength(submitted) > MEMORY_L1_MAX_BYTES) {
-      commit((current) => ({
-        ...current,
-        error: lang === 'zh'
-          ? `L1 超过 ${MEMORY_L1_MAX_BYTES} 字节，请先精简或归档到 L2。`
-          : `L1 exceeds ${MEMORY_L1_MAX_BYTES} bytes. Shorten it or archive details into L2.`,
-      }))
-      return
-    }
-    await writeLayer(layer, submitted)
-  }, [commit, lang, writeLayer])
+  const save = useCallback(
+    (layer: MemoryLayerKey) => writeLayer(layer, viewRef.current.drafts[layer]),
+    [writeLayer],
+  )
 
   /** 条目管理（浏览 / 编辑 / 删除）用：基于已保存的内容整份回写。 */
   const replaceContent = useCallback(

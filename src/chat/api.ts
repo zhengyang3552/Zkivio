@@ -329,6 +329,11 @@ function toListItem(conversation: Conversation): ConversationListItem {
       conversation.assistant_snapshot?.name
       ?? conversation.assistantSnapshot?.name
       ?? null,
+    agent_runtime: conversation.agent_runtime ?? conversation.agentRuntime,
+    agentRuntime: conversation.agent_runtime ?? conversation.agentRuntime,
+    forked_from: conversation.forked_from ?? conversation.forkedFrom ?? null,
+    forkedFrom: conversation.forked_from ?? conversation.forkedFrom ?? null,
+    worktree: conversation.worktree ?? null,
   }
 }
 
@@ -1213,7 +1218,25 @@ const mockChatApi = {
   },
 }
 
+export interface SidebarConversations {
+  conversations: ConversationListItem[]
+  delegatedParents: Record<string, ConversationListItem>
+}
+
 export const chatApi = {
+  async getSidebarConversations(): Promise<SidebarConversations> {
+    const limit = 80
+    if (!isTauriRuntime()) {
+      return { conversations: await chatApi.getConversations(0, limit), delegatedParents: {} }
+    }
+    const result = await invoke<SidebarConversations & { success: boolean }>(
+      'chat_get_conversations',
+      { offset: 0, limit, sidebar: true },
+    )
+    if (!result.success) throw new Error('Failed to get sidebar conversations')
+    return { conversations: result.conversations, delegatedParents: result.delegatedParents ?? {} }
+  },
+
   // 获取对话列表
   async getConversations(
     offset = 0,
@@ -1231,6 +1254,13 @@ export const chatApi = {
       throw new Error('Failed to get conversations')
     }
     return result.conversations
+  },
+
+  async getConversationSummaries(ids: string[]): Promise<ConversationListItem[]> {
+    if (!ids.length) return []
+    if (isTauriRuntime()) return invoke<ConversationListItem[]>('chat_get_conversation_summaries', { ids })
+    const wanted = new Set(ids)
+    return loadMockConversations().filter(item => wanted.has(item.id)).map(toListItem)
   },
 
   // 全量索引搜索对话（覆盖所有对话，不止侧栏默认加载的前 N 个）

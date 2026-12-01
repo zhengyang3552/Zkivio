@@ -84,7 +84,7 @@ export type ChatStreamSegment = GeneratedChatSegmentPayload
 
 export type ChatStreamPayload = Extract<
   ChatRunEventEnvelope,
-  { type: 'run_started' | 'text_delta' | 'text_segment_replaced' | 'reasoning_delta' | 'stream_attempt_discarded' | 'run_completed' | 'run_cancelled' | 'run_failed' }
+  { type: 'run_started' | 'text_delta' | 'text_segment_replaced' | 'reasoning_delta' | 'stream_attempt_discarded' | 'cli_connection_updated' | 'run_completed' | 'run_cancelled' | 'run_failed' }
 > & {
   restoredFromSnapshot?: boolean
   snapshotPendingInteractions?: readonly ChatPendingInteractionSnapshot[]
@@ -550,19 +550,8 @@ export type SkillFileEntry = {
   sizeBytes: number
 }
 
-export type AgentRuntimeConfig = {
-  kind: 'builtin' | 'external'
-  externalAgentId?: string | null
-  external_agent_id?: string | null
-  externalModel?: string | null
-  external_model?: string | null
-  externalReasoning?: string | null
-  external_reasoning?: string | null
-  externalSandbox?: string | null
-  external_sandbox?: string | null
-  externalAgentPreset?: string | null
-  external_agent_preset?: string | null
-}
+import type { AgentRuntimeConfig } from './externalCliSettings'
+export type { AgentRuntimeConfig } from './externalCliSettings'
 
 export type ChatModeConfig = {
   systemPrompt?: string
@@ -587,6 +576,7 @@ export type ChatConfig = {
   defaultAgentRuntime?: AgentRuntimeConfig
   /** 本地 CLI Agent 的每-CLI 覆盖，key = agent id。 */
   externalCliAgents?: Record<string, ExternalCliAgentConfig>
+  antigravityQuotaEnabled?: boolean
   /** Kivio Chat 运行时专属设置（与 Agent 分离）。 */
   chatMode?: ChatModeConfig
 }
@@ -762,6 +752,14 @@ export type SkillDetail = SkillMeta & {
 }
 
 /** Background tasks 面板的一条任务：内置后台命令或外部 CLI 后台任务（后台 Bash / 后台子代理）。 */
+export type ThreadWorkflowRun = {
+  id: string
+  workflow: string
+  status: 'waiting' | 'running' | 'succeeded' | 'paused' | 'cancelled'
+  wait: { name: string; question: { prompt: string } | null } | null
+  error: string | null
+}
+
 export type BackgroundTaskInfo = {
   id: string
   source: 'builtin' | 'external'
@@ -1014,8 +1012,6 @@ export type ModelInfo = {
 }
 
 // AI 模型提供商配置
-// apiKeys 是密钥池；activeKeyIndex 是用户点选的当前 Key。
-// 鉴权/配额失败时后端仍会自动切到池里其它 Key。
 export type ProviderOAuthConfig = { provider: 'chatgpt' | 'codex' | 'kimi' | 'antigravity'; credentialId?: string; requiresReauthorization?: boolean }
 export type ChatGPTAccount = { credentialId: string; clientId: string; subject: string | null; email?: string | null; connected: boolean; planEnabled: boolean }
 export const CHATGPT_USAGE_URL = 'https://chatgpt.com/settings/usage'
@@ -1041,7 +1037,8 @@ export function isOpenCodeFree(provider: ModelProvider): boolean {
 export function providerAuthenticationReady(provider: ModelProvider): boolean {
   // API keys are optional for local/anonymous endpoints; OAuth still requires login.
   const auth = provider.request.oauth
-  return !auth || Boolean(auth.credentialId && !auth.requiresReauthorization)
+  if (auth) return Boolean(auth.credentialId && !auth.requiresReauthorization)
+  return !provider.apiKeys.some(key => key.trim()) || preferredApiKey(provider) !== null
 }
 
 export type SubagentRoleSummary = {
@@ -1052,8 +1049,11 @@ export type SubagentRoleSummary = {
   unsupported: string[]
 }
 
+export type ProviderProxyMode = 'inherit' | 'direct'
+
 export type ProviderRequestConfig = {
   oauth?: ProviderOAuthConfig | null
+  proxyMode: ProviderProxyMode
   /** 附加到该供应商所有请求上的自定义头。同名时覆盖 CLI 身份预设。 */
   customHeaders: { key: string; value: string }[]
   /**
@@ -1076,8 +1076,7 @@ export type ModelProvider = {
   id: string
   name: string
   apiKeys: string[]
-  /** 用户点选的当前 Key 下标。缺省 / 越界按 0。 */
-  activeKeyIndex?: number
+  disabledKeyIndices?: number[]
   baseUrl: string
   availableModels: string[]
   enabledModels: string[]
@@ -1096,8 +1095,7 @@ export type ProviderConnectionInput = {
   id?: string
   baseUrl: string
   apiKeys: string[]
-  /** 测试 / 拉模型时用这条；不传则后端回落已保存的点选下标。 */
-  activeKeyIndex?: number
+  disabledKeyIndices?: number[]
   model?: string
   apiFormat?: string
   /** 编辑中（可能尚未保存）的请求配置。不传则后端回落已保存的那份。 */
@@ -1192,6 +1190,7 @@ export type WebSearchProviderId =
   | 'kimi'
   | 'keenable'
   | 'specstream'
+  | 'sofya'
 
 export type WebSearchMcpAuth = NonNullable<ChatMcpServer['auth']>
 
@@ -1232,6 +1231,8 @@ export type WebSearchConfig = {
   keenableBaseUrl?: string
   specstreamApiKey?: string
   specstreamBaseUrl?: string
+  sofyaApiKey?: string
+  sofyaBaseUrl?: string
   maxResults: number
   searchDepth: 'ultra-fast' | 'fast' | 'basic' | 'advanced'
 }
@@ -1731,19 +1732,8 @@ export type OfflineModelProgress = {
   error?: string | null
 }
 
-/** 把点选下标夹到密钥池范围内；空池为 0。 */
-export function clampedActiveKeyIndex(apiKeys: string[], index?: number): number {
-  if (apiKeys.length <= 0) return 0
-  if (!Number.isFinite(index) || (index ?? 0) < 0) return 0
-  return Math.min(Math.floor(index ?? 0), apiKeys.length - 1)
-}
-
-/** 删掉一条 Key 后，当前点选下标怎么跟着挪。 */
-export function activeKeyIndexAfterRemove(current: number, removedIdx: number, remaining: number): number {
-  if (remaining <= 0) return 0
-  if (removedIdx < current) return Math.max(0, current - 1)
-  if (removedIdx === current) return Math.min(current, remaining - 1)
-  return Math.min(current, remaining - 1)
+export function preferredApiKey(provider: ModelProvider): string | null {
+  return provider.apiKeys.find((key, i) => key.trim() && !provider.disabledKeyIndices?.includes(i))?.trim() || null
 }
 
 /**
@@ -1912,6 +1902,19 @@ export type VoiceCodexEvent = { sessionId: string } & (
 )
 
 
+export const peerSettingsApi = {
+    list: () => invoke<{
+      requests: { id: string; hint: string; thread: string }[]
+      incoming: { id: string; name: string; paired: boolean; repeatable_task: string | null; tasks: { id: string; title: string | null; text: string; execution?: { cwd?: string; sandbox?: string; project?: string; agent?: string }; route?: { agent?: string; model?: string; provider_id?: string; project_id?: string }; output_schema: Record<string, unknown> | null }[] }[]
+    }>('kivio_peer_settings', { action: { action: 'list' } }),
+    targets: () => invoke<{ targets: { id: string; name: string }[] }>('kivio_peer_settings', { action: { action: 'targets' } }),
+    invite: (thread: string, repeatableTask: string | null) => invoke<{ invitation: string; port: string; id: string }>('kivio_peer_settings', { action: { action: 'invite', thread, repeatable_task: repeatableTask } }),
+    connect: (requestId: string, invitation: string, port: number | null) => invoke<{ linked: string; notified: boolean }>('kivio_peer_settings', { action: { action: 'connect', request_id: requestId, invitation, port } }),
+    dismiss: (requestId: string) => invoke('kivio_peer_settings', { action: { action: 'dismiss', request_id: requestId } }),
+    revoke: (id: string) => invoke('kivio_peer_settings', { action: { action: 'revoke', id } }),
+    decide: (linkId: string, taskId: string, approve: boolean) => invoke('kivio_peer_settings', { action: { action: 'decide', link_id: linkId, task_id: taskId, approve } }),
+}
+
 export const api = {
   /** 工作区状态：进页面读一次，之后靠 android-rootfs-progress 事件推送。 */
   androidRootfsState: () => invoke<AndroidRootfsState>('android_rootfs_state'),
@@ -1920,7 +1923,7 @@ export const api = {
     invoke<AndroidRootfsState>('android_rootfs_install', { variant }),
   /** 卸载（格式化）：清掉工作区里的全部内容，包含 agent 写过的文件。 */
   androidRootfsUninstall: () => invoke<AndroidRootfsState>('android_rootfs_uninstall'),
-
+  onPeerReview: (listener: (kind: 'link' | 'task') => void) => on('kivio-peer-review', listener),
   voiceLiveStart: (args: { offerSdp: string; providerId?: string | null; model?: string | null }) =>
     invoke<VoiceLiveStart>('voice_live_start', args),
   voiceDelegate: (args: { conversationId: string; request: string }) =>
@@ -1941,13 +1944,14 @@ export const api = {
   },
 
   providerOAuthChatGPTAccounts: () => invoke<ChatGPTAccount[]>('provider_oauth_chatgpt_accounts'),
-  providerOAuthStart: (provider: ProviderOAuthConfig['provider'], credentialId?: string) =>
-    invoke<ProviderOAuthLogin>('provider_oauth_start', { provider, credentialId }),
+  providerOAuthStart: (args: { provider: ProviderOAuthConfig['provider']; proxyMode: ProviderProxyMode; credentialId?: string }) =>
+    invoke<ProviderOAuthLogin>('provider_oauth_start', args),
   providerOAuthPoll: (loginId: string) => invoke<ProviderOAuthPoll>('provider_oauth_poll', { loginId }),
   providerOAuthCancel: (loginId: string) => invoke<void>('provider_oauth_cancel', { loginId }),
   providerOAuthAccount: (provider: ModelProvider) => invoke<ProviderOAuthAccount>('provider_oauth_account', { provider }),
   providerOAuthUsage: (provider: ModelProvider) => invoke<ProviderOAuthUsage>('provider_oauth_usage', { provider }),
-  providerOAuthDisconnect: (credentialId: string) => invoke<string | null>('provider_oauth_disconnect', { credentialId }),
+  providerOAuthDisconnect: (args: { credentialId: string; proxyMode: ProviderProxyMode }) =>
+    invoke<string | null>('provider_oauth_disconnect', args),
   desktopPetGetEnabled: () => invoke<boolean>('desktop_pet_get_enabled'),
   desktopPetSetEnabled: (enabled: boolean) =>
     invoke<boolean>('desktop_pet_set_enabled', { enabled }),
@@ -2119,6 +2123,8 @@ export const api = {
     invoke<void>('automation_export', { id, path }),
   automationImport: (path: string) => invoke<Automation>('automation_import', { path }),
   automationRunsList: (id: string) => invoke<AutomationRunSummary[]>('automation_runs_list', { id }),
+  chatWorkflowRuns: (conversationId: string) => invoke<{ runs: ThreadWorkflowRun[] }>('chat_workflow_runs', { conversationId }),
+  onThreadWorkflowsChanged: (listener: (conversationId: string) => void) => on<string>('thread-workflows-changed', listener),
   automationActiveRun: (id: string) => invoke<AutomationRun | null>('automation_active_run', { id }),
   automationRunGet: (id: string, runId: string) => invoke<AutomationRun>('automation_run_get', { id, runId }),
   automationTestNode: (id: string, nodeId: string, input: NodeOutput) =>
@@ -2214,6 +2220,7 @@ export const api = {
         || event.type === 'text_segment_replaced'
         || event.type === 'reasoning_delta'
         || event.type === 'stream_attempt_discarded'
+        || event.type === 'cli_connection_updated'
         || event.type === 'run_completed'
         || event.type === 'run_cancelled'
         || event.type === 'run_failed'
@@ -2578,8 +2585,8 @@ export const api = {
     invoke<void>('chat_kill_background_command', { jobId }),
   chatMemoryGet: () =>
     invoke<ChatMemoryState>('chat_memory_get'),
-  chatMemorySave: (layer: 'l1' | 'l2', content: string) =>
-    invoke<ChatMemoryLayerContent>('chat_memory_save', { layer, content }),
+  chatMemorySave: (layer: 'l1' | 'l2', content: string, expectedContent: string) =>
+    invoke<ChatMemoryLayerContent>('chat_memory_save', { layer, content, expectedContent }),
   chatMemoryOpenFolder: () =>
     invoke<{ success: boolean; path?: string | null; error?: string | null }>(
       'chat_memory_open_folder',

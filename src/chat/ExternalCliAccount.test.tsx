@@ -58,6 +58,40 @@ it('reads quota on mount and ignores identity responses from a previous CLI', as
   expect(screen.getByText(/current@example\.test/)).toBeInTheDocument()
 })
 
+it('only fetches Antigravity quota after opt-in and discards replies after opt-out', async () => {
+  const settings = makeSettings()
+  vi.mocked(peekSettings).mockReturnValue(settings)
+  const agent = { id: 'antigravity', name: 'Antigravity CLI', capabilities }
+  const reading: Account = {
+    agentId: agent.id, account: null, credits: null, unavailable: null, checkedAt: 123,
+    windows: [{ name: 'Weekly', usedPercent: 40, resetsAt: null, windowDurationMins: 10080 }],
+  }
+  render(<ExternalCliAccount agent={agent} conversation={{ id: 'antigravity-chat' }} />)
+  await act(async () => { await refreshCliAccount(agent.id) })
+  expect(get).not.toHaveBeenCalled()
+
+  const listener = vi.mocked(subscribeSettings).mock.calls[0][0]
+  get.mockResolvedValue(reading)
+  act(() => listener({ ...settings, chat: { ...settings.chat, antigravityQuotaEnabled: true } }))
+  const indicator = await screen.findByRole('button', { name: 'CLI 账号与额度' })
+  expect(indicator).toHaveAttribute('title', '剩余 60%')
+
+  let reply!: (value: Account) => void
+  get.mockReturnValueOnce(new Promise<Account>(resolve => { reply = resolve }))
+  let refresh!: Promise<void>
+  await act(async () => { refresh = refreshCliAccount(agent.id) })
+  expect(get).toHaveBeenLastCalledWith(agent.id, null, 'refresh')
+  act(() => listener(settings))
+  await act(async () => { reply(reading); await refresh })
+  expect(screen.queryByRole('button', { name: 'CLI 账号与额度' })).not.toBeInTheDocument()
+  get.mockClear()
+  await act(async () => {
+    window.dispatchEvent(new Event('focus'))
+    await refreshCliAccount(agent.id)
+  })
+  expect(get).not.toHaveBeenCalled()
+})
+
 it('refreshes changed CLI settings and discards the previous account response', async () => {
   let stale!: (value: Account) => void
   get.mockReturnValueOnce(new Promise<Account>((resolve) => { stale = resolve }))
@@ -189,4 +223,36 @@ it.each([null, 'first'])('keeps the quota on first send in scope %s and isolates
   view.rerender(<ExternalCliAccount agent={agent} draftProjectId="second" />)
   expect(screen.queryByRole('button', { name: 'CLI 账号与额度' })).toBeNull()
   expect(await screen.findByRole('button', { name: 'CLI 账号与额度' })).toHaveAttribute('title', '剩余 10%')
+})
+
+it('treats epoch-zero reset timestamps as unknown and renders plan badges, countdowns, and credits', async () => {
+  const settings = makeSettings()
+  vi.mocked(peekSettings).mockReturnValue({ ...settings, chat: { ...settings.chat, antigravityQuotaEnabled: true } })
+  const futureReset = Math.floor((Date.now() + 2 * 3_600_000 + 15 * 60_000) / 1000)
+  const agent = { id: 'antigravity', name: 'Antigravity CLI', capabilities }
+  get.mockResolvedValue({
+    agentId: 'antigravity',
+    account: { email: 'user@example.test', type: 'firstParty', plan: 'Google AI Pro' },
+    windows: [
+      { name: 'Gemini Models · 5h', usedPercent: 37, resetsAt: futureReset, windowDurationMins: 300 },
+      { name: 'Claude and GPT models · 7d', usedPercent: 0, resetsAt: 0, windowDurationMins: 10080 },
+      { name: 'Claude and GPT models · 5h', usedPercent: 0, resetsAt: '1970-01-01T00:00:00Z', windowDurationMins: 300 },
+    ],
+    credits: { label: 'Credits', balance: '59877.35' },
+    resetCredits: { availableCount: 2, nextExpiresAt: null, accountKey: 'k', cards: [] },
+    unavailable: null,
+    checkedAt: 1700000000,
+  })
+  render(<ExternalCliAccount agent={agent} draftProjectId="antigravity-ui-test" />)
+  const trigger = await screen.findByRole('button', { name: 'CLI 账号与额度' })
+  fireEvent.click(trigger)
+  const badge = await screen.findByText('Google AI Pro')
+  expect(badge).toHaveAttribute('data-tone', 'advanced')
+  expect(screen.getByText('63% 剩余')).toBeVisible()
+  expect(screen.getByText(/小时.*后重置/)).toBeVisible()
+  // Never render 1970/1/1 for epoch-0 placeholder timestamps.
+  expect(screen.queryByText(/1970/)).not.toBeInTheDocument()
+  expect(screen.getAllByText('重置时间未知')).toHaveLength(2)
+  expect(screen.getByText('59,877.35')).toBeVisible()
+  expect(screen.getByText('2 张可用')).toBeVisible()
 })

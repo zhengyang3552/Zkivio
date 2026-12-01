@@ -1,8 +1,8 @@
 //! App-wide outbound proxy: the single owner of how Kivio reaches the network.
 //!
-//! One setting (`Settings.network_proxy`) decides the route for every outbound HTTP client,
-//! every child process (CLI agents, MCP stdio servers, shells, installers, the HTML preview
-//! browser) and, on Windows, the WebView2 windows:
+//! `Settings.network_proxy` supplies the default for outbound HTTP clients, child processes
+//! (CLI agents, MCP stdio servers, shells, installers, the HTML preview browser) and, on Windows,
+//! the WebView2 windows. Individual providers can choose a direct HTTP client.
 //!
 //! - `system`: OS / inherited environment proxy (the behaviour before this setting existed).
 //! - `none`: always connect directly.
@@ -160,8 +160,7 @@ pub fn install(settings: &NetworkProxySettings) {
 // HTTP clients
 // ---------------------------------------------------------------------------
 
-/// A `reqwest::Client::builder()` that follows the app-wide proxy. Every outbound client in
-/// Kivio starts here; only loopback-only clients use a plain `no_proxy()` builder.
+/// A `reqwest::Client::builder()` that follows the app-wide proxy.
 pub fn client_builder() -> reqwest::ClientBuilder {
     // Android：reqwest 的 rustls feature 默认走 rustls-platform-verifier（需要 Kotlin AAR），
     // 未初始化时构造客户端会 panic。http.rs 统一换成内置 Mozilla 根证书。

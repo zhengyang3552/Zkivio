@@ -13,6 +13,8 @@
   --border-strong: var(--theme-surface-border-strong);
   --border-input: var(--theme-surface-border-strong);
   --divider: var(--theme-surface-titlebar);
+  /* 浅色主题也给出 --accent-ring：上游只在暗色块里定义，浅色下 `:focus-visible` 的
+     box-shadow 会解析失败、焦点环消失。 */
   --accent-ring: color-mix(in srgb, var(--accent) 32%, transparent);
   /* -soft 是「浅底 + 深字」标签（.kv-tag.ok / .warn）的背景色。构建器会给 color-mix
      生成 `var(--success)` 这类纯色兜底，而 Android WebView 110 及更旧的系统 WebView 不认识
@@ -36,7 +38,10 @@
 
 .dark .kv,
 .kv[data-theme="dark"] {
-  --accent-ring: color-mix(in srgb, var(--accent) 32%, transparent);
+  --accent-ring: color-mix(in srgb, var(--accent) 22%, transparent);
+  --kv-focus-ring: color-mix(in srgb, var(--text) 42%, transparent);
+  --kv-focus-border: color-mix(in srgb, var(--text) 38%, var(--theme-surface-border-strong));
+  --kv-focus-halo: color-mix(in srgb, var(--text) 14%, transparent);
   --warn: #e6a04a;
   --success: #58c08a;
   /* 与 .kv 的浅底同源：这里是暗色下的半透明版本，靠透明度叠加到卡片底色上。 */
@@ -591,13 +596,12 @@ summary.kv-group-title {
 /* ===== 共享基础控件 =====
    按钮、输入、选择、开关、分段、复选框的唯一样式来源。尺寸取自 index.css 的 --kv-control-*：
    同一行里的按钮、输入框、下拉框等高（md 28px / sm 24px），圆角一致。
-   状态约定：悬停加深边框或底色；键盘聚焦画强调色轮廓；文本输入聚焦为强调色边框 + 光环；
+   状态约定：悬停加深边框或底色；键盘聚焦画中性墨灰柔环；文本输入聚焦为深一阶中性边 + 淡光晕；
    禁用降低不透明度并换成禁止光标。页面样式只负责布局，不在外部重写这些状态。 */
 
-/* 键盘聚焦环。鼠标操作期间由 shared-surfaces.css 的 data-focus-source 规则统一隐藏。
-   选择器带 html[data-focus-source]，优先级需高于聊天外壳的 button:focus { outline: none }。 */
-html[data-focus-source="keyboard"] :is(.kv-btn, .kv-icon-btn, .kv-toggle, .kv-seg button, .kv-suggest-input-toggle, .kv-hotkey-clear, .kv-chip-x, .kv-search-clear):focus-visible {
-  outline: 2px solid var(--accent);
+/* 键盘聚焦环。鼠标操作期间由 shared-surfaces.css 的 data-focus-source 规则统一隐藏。 */
+html[data-focus-source="keyboard"] :is(.kv-btn, .kv-icon-btn, .kv-toggle, .kv-seg button, .kv-checkbox, .kv-suggest-input-toggle, .kv-hotkey-clear, .kv-chip-x, .kv-search-clear):focus-visible {
+  outline: 2px solid var(--kv-focus-ring);
   outline-offset: 1px;
 }
 html[data-focus-source="keyboard"] .kv-btn.primary:focus-visible {
@@ -712,8 +716,8 @@ html[data-focus-source="keyboard"] .kv-btn.primary:focus-visible {
 .kv-select:focus-visible,
 .kv-select[aria-expanded="true"] {
   outline: none;
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-ring);
+  border-color: var(--kv-focus-border);
+  box-shadow: 0 0 0 3px var(--kv-focus-halo);
 }
 .kv-select:focus { outline: none; }
 :is(.kv-input, .kv-textarea, .kv-select):disabled {
@@ -981,10 +985,6 @@ input[type="search"]::-webkit-search-decoration {
 .kv-checkbox:is(:checked, :indeterminate)::before {
   opacity: 1;
   transform: none;
-}
-.kv-checkbox:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
 }
 .kv-checkbox:disabled {
   opacity: 0.5;
@@ -1566,7 +1566,7 @@ input[type="search"]::-webkit-search-decoration {
 .kv-provider-card:hover { border-color: var(--border-strong); }
 .kv-provider-card:active { background: var(--bg-input-subtle); }
 html[data-focus-source="keyboard"] .kv-provider-card:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--kv-focus-ring);
   outline-offset: 1px;
 }
 /* 合成层提升只在拖拽排序期间启用，常态开启会让 WebView2 间歇性吞掉首个 pointer 事件。 */
@@ -2495,7 +2495,7 @@ html[data-focus-source="keyboard"] .kv-provider-card:focus-visible {
   cursor: default;
 }
 html[data-focus-source="keyboard"] .kv-cli-nav-select:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--kv-focus-ring);
   outline-offset: -2px;
 }
 /* 停用 / 未安装的压暗，选中或悬停时恢复，方便看清要操作的是谁。 */
@@ -2931,7 +2931,7 @@ a.kv-btn { text-decoration: none; }
   background: var(--text-onaccent);
 }
 html[data-focus-source="keyboard"] .kv-cli-radio:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--kv-focus-ring);
   outline-offset: 1px;
 }
 
@@ -3070,7 +3070,7 @@ code.kv-cli-mono {
   opacity: 1;
 }
 html[data-focus-source="keyboard"] .kv-cli-entry:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--kv-focus-ring);
   outline-offset: 2px;
   border-radius: 6px;
 }
@@ -3782,7 +3782,8 @@ dialog.kv-modal::backdrop {
   outline: none;
 }
 .kv-pasted-text-editor-textarea:focus {
-  border-color: var(--ring, color-mix(in srgb, var(--accent) 45%, transparent));
+  border-color: var(--kv-focus-border);
+  box-shadow: 0 0 0 3px var(--kv-focus-halo);
 }
 .kv-model-picker-header {
   display: flex;
@@ -4305,8 +4306,8 @@ dialog.kv-modal::backdrop {
   transition: border-color var(--kv-dur-fast) var(--kv-ease-out), background-color var(--kv-dur-fast) var(--kv-ease-out);
 }
 .theme-card:hover:not(:disabled) { border-color: var(--theme-surface-border-strong); background: var(--theme-surface-soft); }
-.theme-card.is-selected { border-color: var(--accent); }
-.theme-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.theme-card.is-selected { border-color: var(--kv-focus-border); background: var(--theme-surface-soft); }
+.theme-card:focus-visible { outline: 2px solid var(--kv-focus-ring); outline-offset: 3px; }
 .theme-card:disabled { opacity: 0.55; cursor: not-allowed; }
 .theme-card-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 .theme-card-mini { display: flex; height: 56px; overflow: hidden; border: 1px solid; border-radius: 6px; }

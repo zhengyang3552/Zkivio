@@ -530,21 +530,8 @@ export interface AgentPlanState {
 export type { GoalStatus, GoalCriterion, GoalState } from '../api/goalContracts'
 import type { GoalState } from '../api/goalContracts'
 
-export interface AgentRuntimeConfig {
-  kind: 'builtin' | 'chat' | 'external'
-  externalAgentId?: string | null
-  external_agent_id?: string | null
-  externalModel?: string | null
-  external_model?: string | null
-  externalReasoning?: string | null
-  external_reasoning?: string | null
-  externalServiceTier?: string | null
-  external_service_tier?: string | null
-  externalSandbox?: string | null
-  external_sandbox?: string | null
-  externalAgentPreset?: string | null
-  external_agent_preset?: string | null
-}
+import type { AgentRuntimeConfig } from '../api/externalCliSettings'
+export type { AgentRuntimeConfig } from '../api/externalCliSettings'
 
 /// 一条可从本地 CLI 导入的原生会话。后端 `ImportableSession` 的镜像。
 export interface ImportableCliSession {
@@ -705,6 +692,7 @@ export type WebSearchMode = 'off' | 'builtin' | 'third_party'
 
 export interface ConversationListItem {
   id: string
+  triage?: { settled: boolean; unread: boolean; snoozed_until: number | null }
   revision?: number
   title: string
   preview: string
@@ -728,6 +716,7 @@ export interface ConversationListItem {
   agentRuntime?: AgentRuntimeConfig
   forked_from?: ForkOrigin | null
   forkedFrom?: ForkOrigin | null
+  worktree?: ConversationWorktree | null
 }
 
 /** 全局搜索命中：列表项 + 首个匹配位置（后端 flatten 序列化）。 */

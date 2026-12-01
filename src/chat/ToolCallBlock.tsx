@@ -5,20 +5,25 @@ import { ChatDisclosureBody } from './ChatDisclosureBody'
 import { FileIcon } from '../components/FileIcon'
 import { Button } from '../components/Button'
 import { ExternalSubagentEvents, SubagentTimelineEvents } from './SubagentTimelineEvents'
-import { AlertCircle, Bot, Brain, CheckCircle2, ChevronDown, CircleSlash, Clock, Copy, Download, ExternalLink, Eye, Film, FileSearch, FolderInput, FolderPlus, ImageOff, ImagePlus, ListChecks, Loader2, MessageCircleQuestion, Plug, Save, ScrollText, Search, SquareTerminal, Trash2, Workflow, Wrench, XCircle } from 'lucide-react'
+import { McpActionReceipt, ScheduledTasksLink } from './McpActionReceipt'
+import { mcpActionReceipt, scheduleCallLabel, type McpActionReceiptData, type ScheduleCall } from './mcpActionReceipts'
+import { AlertCircle, Bot, Brain, ChevronDown, CircleSlash, CircleStop, ClipboardList, Clock, Copy, Download, ExternalLink, Eye, Film, FilePenLine, FileSearch, FolderInput, FolderPlus, ImageOff, ImagePlus, ListChecks, MessageCircleQuestion, MessagesSquare, PackageOpen, PanelsTopLeft, Pencil, Plug, Route, Save, ScanLine, ScrollText, Search, Send, SlidersHorizontal, SquareCode, SquareTerminal, Target, Trash2, Workflow, Wrench, XCircle } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import type { AgentTodoItem, AgentTodoState, AgentTodoStatus, ChatMessageSegment, ToolCallRecord, ToolCallStatus } from './types'
+import { ExternalSubagentRuntimeContext } from './externalSubagentMember'
 import { normalizeToolCallStatus } from './toolStatus'
 import { formatToolResultPreview } from './toolResultPreview'
 import { hasAskUserStructuredContent, isAskUserToolName } from './askUserTools'
-import { canonicalToolName, isExternalChildToolCall, isImageReadToolCall, isNativeTaskToolCall, isNativeWaitToolCall, imageReadCount, imageReadItems, lifecycleSubagentProvider, summarizeToolGroup, toolCallDiffStats, toolRecordRawName, toolRecordId } from './segments'
+import { antigravitySchedule, canonicalToolName, isAcpToolCall, isExternalChildToolCall, isImageReadToolCall, isNativeTaskToolCall, isNativeWaitToolCall, imageReadCount, imageReadItems, lifecycleSubagentProvider, summarizeToolGroup, toolCallDiffStats, toolDisplayArguments, toolRecordRawName, toolRecordId } from './segments'
 import { requestDockDiffPreview, requestDockPreview } from './dock/dockPreview'
 import { DiffView } from './dock/DiffView'
 import { knowledgeSearchHits, type KbHitView } from './knowledgeBaseHits'
 import { webSearchCardView, type WebCitationView } from './webSearchCitations'
 import { AskUserBlock } from './AskUserBlock'
 import { ChatMarkdown } from './ChatMarkdown'
-import { WebSearchIcon } from '../settings/public/icons'
+import { messageFromKivioTool } from './artifactPresentation'
+import { kivioMcpInvocation, kivioMcpResultText, kivioMcpWorkLabel, kivioMcpWorkTarget } from './kivioMcpTool'
+import { KnowledgeIcon, WebSearchIcon } from '../settings/public/icons'
 import { api } from '../api/tauri'
 import { HistoricalToolResult } from './HistoricalToolResult'
 import { useT, type I18n } from '../components/i18n'
@@ -32,6 +37,7 @@ export interface ToolCallBlockProps {
   toolCall: ToolCallRecord
   defaultOpen?: boolean
   conversationId?: string | null
+  actionReceipt?: McpActionReceiptData
 }
 
 interface FileMutationFile {
@@ -79,18 +85,7 @@ function previewValue(value: unknown, max = 220): string {
 }
 
 function parsedArguments(toolCall: ToolCallRecord): Record<string, unknown> | null {
-  const value = toolCall.arguments ?? toolCall.args ?? toolCall.input
-  if (!value) return null
-  if (typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>
-  if (typeof value !== 'string') return null
-  try {
-    const parsed = JSON.parse(value)
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? parsed as Record<string, unknown>
-      : null
-  } catch {
-    return null
-  }
+  return kivioMcpInvocation(toolCall)?.args ?? toolDisplayArguments(toolCall)
 }
 
 function isKivioToolDraft(toolCall: ToolCallRecord): boolean {
@@ -110,6 +105,7 @@ function toolRawName(toolCall: ToolCallRecord): string {
 function toolActionName(toolCall: ToolCallRecord): string {
   const name = toolRawName(toolCall)
   if (name !== 'automation' && name !== 'schedule') return name
+  if (name === 'schedule' && toolCall.source && toolCall.source !== 'native') return name
   const action = parsedArguments(toolCall)?.action
   return typeof action === 'string'
     ? `${name}_${action}`
@@ -133,15 +129,35 @@ function toolPathArgument(args: Record<string, unknown> | null): string {
   )
 }
 
-function toolGlyph(toolCall: ToolCallRecord): LucideIcon | ComponentType<{ size?: number; strokeWidth?: number; className?: string }> {
+function toolGlyph(toolCall: ToolCallRecord): LucideIcon | ComponentType<{ size?: number; strokeWidth?: number; className?: string }> | undefined {
+  if (antigravitySchedule(toolCall)) return Clock
   const raw = toolRawName(toolCall)
   switch (raw) {
+    case 'read':
+    case 'read_file':
+      return toolCall.source === 'external_cli' ? Eye : undefined
+    case 'image_view':
+      return Eye
+    case 'edit':
+    case 'edit_file':
+      return toolCall.source === 'external_cli' ? Pencil : undefined
+    case 'write':
+    case 'write_file':
+      return toolCall.source === 'external_cli' ? FilePenLine : undefined
     case 'bash':
     case 'run_command':
+    case 'bash_output':
       return SquareTerminal
+    case 'kill_background':
+      return CircleStop
+    case 'eval':
+      return SquareCode
     case 'grep':
     case 'search_files':
+    case 'tool_search':
       return Search
+    case 'tool_call':
+      return Route
     case 'find':
     case 'glob':
     case 'glob_files':
@@ -161,9 +177,23 @@ function toolGlyph(toolCall: ToolCallRecord): LucideIcon | ComponentType<{ size?
     case 'stat_path':
       return FileSearch
     case 'web_search':
+    case 'search_web':
       return WebSearchIcon
     case 'web_fetch':
       return Download
+    case 'knowledge_search':
+      return KnowledgeIcon
+    case 'advisor':
+      return MessagesSquare
+    case 'html_render':
+    case 'html_preview':
+      return PanelsTopLeft
+    case 'present_artifacts':
+      return PackageOpen
+    case 'kivio_inspect':
+      return ScanLine
+    case 'kivio_configure':
+      return SlidersHorizontal
     case 'skill':
     case 'skill_activate':
       return ScrollText
@@ -173,6 +203,16 @@ function toolGlyph(toolCall: ToolCallRecord): LucideIcon | ComponentType<{ size?
     case 'taskupdate':
     case 'tasklist':
       return ListChecks
+    case 'save_plan':
+      return ClipboardList
+    case 'initialize_goal_criteria':
+    case 'report_goal_progress':
+    case 'goal_complete':
+    case 'goal_blocked':
+    case 'goal_wait':
+      return Target
+    case 'yield':
+      return Send
     case 'memory_read':
     case 'memory_search':
     case 'memory_modify':
@@ -206,17 +246,7 @@ function toolGlyph(toolCall: ToolCallRecord): LucideIcon | ComponentType<{ size?
     case 'schedule_update':
     case 'schedule_delete':
       return Clock
-    default:
-      break
   }
-  const isMcp =
-    toolCall.source === 'mcp' ||
-    ((toolCall.server_name || toolCall.serverName) &&
-      toolCall.source !== 'native' &&
-      toolCall.source !== 'skill' &&
-      toolCall.source !== 'mixer')
-  if (isMcp) return Plug
-  return Wrench
 }
 
 function isKivioServerToolName(name: unknown): boolean {
@@ -224,7 +254,8 @@ function isKivioServerToolName(name: unknown): boolean {
 }
 
 function isKivioServerToolCall(toolCall: ToolCallRecord): boolean {
-  if (/^(?:kivio-server|kivio)$/i.test(toolCall.server_name || toolCall.serverName || '')
+  if (kivioMcpInvocation(toolCall)
+    || /^(?:kivio-server|kivio)$/i.test(toolCall.server_name || toolCall.serverName || '')
     || isKivioServerToolName(toolRecordRawName(toolCall))) return true
   const input = objectValue(toolCall.structured_content ?? toolCall.structuredContent)
   if (toolCall.source !== 'external_cli'
@@ -332,50 +363,6 @@ function stringValue(value: unknown): string {
   return typeof value === 'string' ? value : ''
 }
 
-function CardEyebrow({ running = false }: { running?: boolean }) {
-  // 品牌标记：7×7 实心方块（黑/白随主题）。运行中像终端光标一样步进闪烁，呼应官网运行轨迹方块。
-  return (
-    <span
-      className={`inline-block h-[7px] w-[7px] shrink-0 bg-neutral-900 dark:bg-neutral-100 ${running ? 'kv-card-eyebrow--running' : ''}`}
-      aria-hidden="true"
-    />
-  )
-}
-
-/** 卡片状态标记：完成用中性灰 ✓（不用应用全局那枚 accent blue ✓，保持 STYLE.md 纯灰阶
- *  调色板）；出错/取消/跳过沿用 StatusIcon 的中性图标；运行态不在此渲染（由 eyebrow 闪烁 +
- *  状态文字流光表达）。 */
-function CardStatusMark({ status }: { status: ToolCallStatus }) {
-  if (status === 'completed' || status === 'success') {
-    return <CheckCircle2 size={13} strokeWidth={1.9} className="shrink-0 text-neutral-500" />
-  }
-  return <StatusIcon status={status} />
-}
-
-/** Mono-gray metadata chip in a consult-card header (agent type, model, count…). */
-function CardChip({ children, tabular = false }: { children: ReactNode; tabular?: boolean }) {
-  return (
-    <span
-      className={`shrink-0 font-mono text-[11px] text-neutral-400 dark:text-neutral-500${
-        tabular ? ' tabular-nums' : ''
-      }`}
-    >
-      {children}
-    </span>
-  )
-}
-
-/** Labeled section in a consult-card body (Task / Result / Question / Query…). */
-function CardSection({ label, children }: { label: string; children: ReactNode }) {
-  return (
-    <div>
-      <div className="mb-0.5 font-mono text-[10px] uppercase tracking-[0.16em] text-neutral-400 dark:text-neutral-500">
-        {label}
-      </div>
-      {children}
-    </div>
-  )
-}
 function externalPartialOutput(toolCall: ToolCallRecord): string {
   if (toolCall.source !== 'external_cli' || normalizeToolCallStatus(toolCall.status) !== 'running') return ''
   return toolCall.result_preview ?? toolCall.resultPreview ?? ''
@@ -390,77 +377,6 @@ function StreamingToolOutput({ output }: { output: string }) {
     <pre ref={ref} tabIndex={0} className="custom-scrollbar max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-[1.5] text-neutral-500">
       {output}
     </pre>
-  )
-}
-
-/** Shared boxed "consult card" shell for standalone delegations/consultations
- *  (ADVISOR / KNOWLEDGE). Owns the eyebrow + uppercase mono label +
- *  status mark + status line + collapse; callers supply identity chips, metric
- *  chips, and the expandable body. Header order matches the original hand-rolled
- *  cards: eyebrow · LABEL · identity chips · status mark · metric chips ·
- *  status line · chevron. */
-function ConsultCard({
-  toolCall,
-  label,
-  status,
-  identityChips,
-  metricChips,
-  statusLine,
-  defaultOpen = false,
-  children,
-}: {
-  toolCall: ToolCallRecord
-  label: string
-  status: ToolCallStatus
-  identityChips?: ReactNode
-  metricChips?: ReactNode
-  statusLine?: string
-  defaultOpen?: boolean
-  children?: ReactNode | (() => ReactNode)
-}) {
-  const [open, setOpen] = useWorkDisclosure('tool', toolRecordId(toolCall), defaultOpen)
-  const hasBody = Boolean(children)
-  const running = status === 'running'
-  return (
-    <div className="not-prose mb-2 rounded-md border border-neutral-200 bg-neutral-50/70 px-3 py-2 leading-5 text-neutral-500 transition-colors hover:bg-neutral-100/70">
-      <button
-        type="button"
-        onClick={() => { if (hasBody) setOpen(!open) }}
-        aria-expanded={hasBody ? open : undefined}
-        data-chat-disclosure={hasBody || undefined}
-        className={`flex w-full max-w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-left ${hasBody ? '' : 'cursor-default'}`}
-        data-tauri-drag-region="false"
-      >
-        <CardEyebrow running={running} />
-        <span className="shrink-0 font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-neutral-800">
-          {label}
-        </span>
-        {identityChips}
-        {!running && (
-          <span className="shrink-0">
-            <CardStatusMark status={status} />
-          </span>
-        )}
-        {metricChips}
-        {statusLine && (
-          <span
-            className={`min-w-0 truncate font-mono text-[11px] ${
-              running ? 'reasoning-shimmer-text' : 'text-neutral-400 dark:text-neutral-500'
-            }`}
-          >
-            {statusLine}
-          </span>
-        )}
-      </button>
-
-      {hasBody && (
-        <ChatDisclosureBody open={open}>
-          {() => <div className="mt-2 space-y-2 border-t border-neutral-200 pt-2 text-[12px]">
-            {typeof children === 'function' ? children() : children}
-          </div>}
-        </ChatDisclosureBody>
-      )}
-    </div>
   )
 }
 
@@ -484,63 +400,6 @@ function structuredAdvisor(toolCall: ToolCallRecord): AdvisorView | null {
     question: stringValue(structured.question) || undefined,
     advice: stringValue(structured.advice) || undefined,
   }
-}
-
-function isAdvisorRecord(toolCall: ToolCallRecord): boolean {
-  if (structuredAdvisor(toolCall)) return true
-  return toolCall.source === 'native' && toolRawName(toolCall) === 'advisor'
-}
-
-/** Dedicated card for an `advisor` consultation: a standalone card whose body
- *  (question + advice) is collapsible, collapsed by default to stay compact. */
-function AdvisorCard({ toolCall }: ToolCallBlockProps) {
-  const t = useT()
-  const status = normalizeToolCallStatus(toolCall.status)
-  const view = useMemo(() => structuredAdvisor(toolCall), [toolCall])
-  const args = useMemo(() => parsedArguments(toolCall), [toolCall])
-
-  const model = view?.model || ''
-  const question = view?.question || stringValue(args?.question)
-  const advice = view?.advice || ''
-  const error = toolCall.error ? compactToolError(toolCall.error) : ''
-  const duration = formatDuration(getDuration(toolCall))
-  const statusLine =
-    status === 'running' ? t.toolCardAdvisorRunning : status === 'error' ? (error || t.toolCardAdvisorFailed) : ''
-
-  const hasBody = Boolean(question || advice || error)
-
-  return (
-    <ConsultCard
-      toolCall={toolCall}
-      label="ADVISOR"
-      status={status}
-      identityChips={model ? <CardChip>{model}</CardChip> : undefined}
-      metricChips={duration ? <CardChip tabular>{duration}</CardChip> : undefined}
-      statusLine={statusLine}
-    >
-      {hasBody && (
-        <>
-          {question && (
-            <CardSection label="Question">
-              <div className="whitespace-pre-wrap break-words text-neutral-500">
-                {compactText(question, 600)}
-              </div>
-            </CardSection>
-          )}
-          {advice && (
-            <CardSection label="Advice">
-              <ChatMarkdown content={advice} />
-            </CardSection>
-          )}
-          {!advice && error && (
-            <div className="whitespace-pre-wrap break-words text-neutral-500">
-              {error}
-            </div>
-          )}
-        </>
-      )}
-    </ConsultCard>
-  )
 }
 
 interface AutomationRunNodeView {
@@ -589,7 +448,7 @@ function isAutomationRunRecord(toolCall: ToolCallRecord): boolean {
   return toolActionName(toolCall) === 'automation_run'
 }
 
-function AutomationRunCard({ toolCall }: ToolCallBlockProps) {
+function AutomationRunBlock({ toolCall, defaultOpen }: ToolCallBlockProps) {
   const t = useT()
   const status = normalizeToolCallStatus(toolCall.status)
   const view = useMemo(() => structuredAutomationRun(toolCall), [toolCall])
@@ -655,24 +514,14 @@ function AutomationRunCard({ toolCall }: ToolCallBlockProps) {
       : status === 'cancelled'
         ? t.chatAutomationCancelled
         : ''
-  const error = toolCall.error ? compactToolError(toolCall.error) : ''
-  const result = status !== 'running' && status !== 'pending' ? resultPreviewReader(t, toolCall) : null
+  const target = [name || automationId, statusLine].filter(Boolean).join(' · ')
 
   return (
-    <ConsultCard
+    <DefaultToolCallBlock
       toolCall={toolCall}
-      label="AUTOMATION"
-      status={status}
-      defaultOpen={status === 'running' || nodes.length > 0}
-      identityChips={
-        <>
-          {name ? <CardChip>{name}</CardChip> : null}
-          {automationId && !name ? <CardChip>{compactText(automationId, 18)}</CardChip> : null}
-        </>
-      }
-      statusLine={statusLine}
-    >
-      {() => (
+      defaultOpen={defaultOpen ?? (status === 'running' || nodes.length > 0)}
+      target={target}
+      extraDetails={(nodes.length > 0 || automationId) ? (
         <>
           {nodes.length > 0 && (
             <div className="space-y-0.5 font-mono text-[11px] text-neutral-500">
@@ -686,31 +535,18 @@ function AutomationRunCard({ toolCall }: ToolCallBlockProps) {
               ))}
             </div>
           )}
-          {status !== 'running' && result && (
-            <CardSection label="Result">
-              <div className="whitespace-pre-wrap break-words text-neutral-500">
-                {compactText(result(), 800)}
-              </div>
-            </CardSection>
-          )}
-          {error && status !== 'running' && (
-            <div className="whitespace-pre-wrap break-words text-neutral-500">
-              {error}
-            </div>
-          )}
-          {automationId ? (
-            <button
-              type="button"
-              className="text-[12px] text-neutral-600 underline-offset-2 hover:underline"
-              data-tauri-drag-region="false"
+          {automationId && (
+            <Button
+              variant="ghost"
+              size="sm"
               onClick={() => setHash(automationHash(automationId))}
             >
               {t.chatAutomationOpenWorkflow}
-            </button>
-          ) : null}
+            </Button>
+          )}
         </>
-      )}
-    </ConsultCard>
+      ) : undefined}
+    />
   )
 }
 
@@ -785,72 +621,6 @@ function KnowledgeHits({ hits }: { hits: KbHitView[] }) {
   )
 }
 
-function isKnowledgeSearchRecord(toolCall: ToolCallRecord): boolean {
-  return toolCall.source === 'native' && toolRawName(toolCall) === 'knowledge_search'
-}
-
-/** Dedicated card for a `knowledge_search` (RAG) consultation: same consult-card
- *  shell as ADVISOR. Body shows the query plus the retrieved [n]
- *  passages (KnowledgeHits) or, when nothing matched, the plain result text. */
-function KnowledgeCard({ toolCall }: ToolCallBlockProps) {
-  const t = useT()
-  const status = normalizeToolCallStatus(toolCall.status)
-  const args = useMemo(() => parsedArguments(toolCall), [toolCall])
-  const hits = useMemo(() => knowledgeSearchHits(toolCall), [toolCall])
-
-  const query = stringValue(args?.query)
-  const duration = formatDuration(getDuration(toolCall))
-  const readResult = status !== 'running' && !hits ? resultPreviewReader(t, toolCall) : null
-  const error = toolCall.error ? compactToolError(toolCall.error) : ''
-  const count = hits?.length ?? 0
-  const statusLine =
-    status === 'running' ? t.toolCardKnowledgeRunning : status === 'error' ? (error || t.toolCardKnowledgeFailed) : ''
-
-  const hasBody = Boolean(query || hits || readResult || error)
-
-  return (
-    <ConsultCard
-      toolCall={toolCall}
-      label="KNOWLEDGE"
-      status={status}
-      identityChips={count > 0 ? <CardChip>{t.chatToolSegmentsCount.replace('{n}', String(count))}</CardChip> : undefined}
-      metricChips={duration ? <CardChip tabular>{duration}</CardChip> : undefined}
-      statusLine={statusLine}
-    >
-      {hasBody && (() => (
-        <>
-          {query && (
-            <CardSection label="Query">
-              <div className="whitespace-pre-wrap break-words text-neutral-500">
-                {compactText(query, 300)}
-              </div>
-            </CardSection>
-          )}
-          {hits ? (
-            <KnowledgeHits hits={hits} />
-          ) : (
-            readResult && (
-              <div className="whitespace-pre-wrap break-words text-neutral-500">
-                {readResult()}
-              </div>
-            )
-          )}
-          {!hits && error && (
-            <div className="whitespace-pre-wrap break-words text-neutral-500">
-              {error}
-            </div>
-          )}
-        </>
-      ))}
-    </ConsultCard>
-  )
-}
-
-function isWebSearchRecord(toolCall: ToolCallRecord): boolean {
-  const name = toolRawName(toolCall)
-  return name === 'web_search' || name === 'search_web'
-}
-
 /** 联网搜索来源目录：编号 + 可点标题（浏览器打开）+ 域名/日期 + 摘要。
  *  行样式对齐 Lens 的 WebSearchBlock，编号与答案正文 `[n]` 角标一致。 */
 function WebSources({ citations }: { citations: WebCitationView[] }) {
@@ -890,84 +660,6 @@ function WebSources({ citations }: { citations: WebCitationView[] }) {
         </button>
       ))}
     </div>
-  )
-}
-
-/** Dedicated card for a `web_search` (builtin hosted search / third-party search_web):
- *  same consult-card shell as ADVISOR/KNOWLEDGE. Body shows the queries plus
- *  the numbered, clickable source directory; falls back to the plain result text when
- *  structured citations are absent (old persisted records). */
-function WebSearchCard({ toolCall }: ToolCallBlockProps) {
-  const t = useT()
-  const status = normalizeToolCallStatus(toolCall.status)
-  const args = useMemo(() => parsedArguments(toolCall), [toolCall])
-  const view = useMemo(() => webSearchCardView(toolCall), [toolCall])
-
-  const queries = view?.queries ?? (stringValue(args?.query) ? [stringValue(args?.query)] : [])
-  const citations = view?.citations ?? []
-  const provider = view?.provider || ''
-  const duration = formatDuration(getDuration(toolCall))
-  const readResult = status !== 'running' && status !== 'pending' && !citations.length ? resultPreviewReader(t, toolCall) : null
-  const partialOutput = externalPartialOutput(toolCall)
-  const error = toolCall.error ? compactToolError(toolCall.error) : ''
-  const statusLine =
-    status === 'running' ? t.toolCardWebRunning : status === 'error' ? (error || t.toolCardWebFailed) : ''
-
-  const hasBody = Boolean(
-    queries.length ||
-      citations.length ||
-      partialOutput ||
-      readResult ||
-      error,
-  )
-
-  return (
-    <ConsultCard
-      toolCall={toolCall}
-      label="WEB SEARCH"
-      status={status}
-      identityChips={provider ? <CardChip>{provider}</CardChip> : undefined}
-      metricChips={
-        <>
-          {citations.length > 0 && <CardChip tabular>{t.chatToolSourcesCount.replace('{n}', String(citations.length))}</CardChip>}
-          {duration && status !== 'running' && <CardChip tabular>{duration}</CardChip>}
-        </>
-      }
-      statusLine={statusLine}
-    >
-      {hasBody && (() => (
-        <>
-          {queries.length > 0 && (
-            <CardSection label="Query">
-              <div className="whitespace-pre-wrap break-words text-neutral-500">
-                {compactText(queries.join(' · '), 300)}
-              </div>
-            </CardSection>
-          )}
-          {partialOutput && (
-            <CardSection label={t.toolCardResult}>
-              <StreamingToolOutput output={partialOutput} />
-            </CardSection>
-          )}
-          {citations.length > 0 ? (
-            <WebSources citations={citations} />
-          ) : (
-            readResult && (
-              <CardSection label={t.toolCardResult}>
-                <div className="whitespace-pre-wrap break-words text-neutral-500">
-                  {readResult()}
-                </div>
-              </CardSection>
-            )
-          )}
-          {error && (
-            <div className="whitespace-pre-wrap break-words text-neutral-500">
-              {error}
-            </div>
-          )}
-        </>
-      ))}
-    </ConsultCard>
   )
 }
 
@@ -1212,27 +904,13 @@ function fileToolArgumentPreview(t: I18n, toolCall: ToolCallRecord, args: Record
   return ''
 }
 
-function formatDuration(ms?: number): string {
-  if (ms == null || !Number.isFinite(ms) || ms < 0) return ''
-  if (ms < 1000) return `${Math.round(ms)}ms`
-  if (ms < 10_000) return `${(ms / 1000).toFixed(1)}s`
-  return `${Math.round(ms / 1000)}s`
-}
-
-function getDuration(toolCall: ToolCallRecord): number | undefined {
-  if (toolCall.duration_ms != null) return toolCall.duration_ms
-  if (toolCall.durationMs != null) return toolCall.durationMs
-
-  const startedAt = toolCall.started_at ?? toolCall.startedAt
-  const completedAt = toolCall.completed_at ?? toolCall.completedAt
-  if (startedAt == null || completedAt == null) return undefined
-
-  const delta = completedAt - startedAt
-  return delta > 0 && delta < 10_000 ? delta * 1000 : delta
-}
-
 function getToolName(t: I18n, toolCall: ToolCallRecord): string {
+  if (antigravitySchedule(toolCall)) return t.chatNativeSchedule
   const raw = toolActionName(toolCall) || 'Tool'
+  const kivio = kivioMcpInvocation(toolCall)
+  if (kivio && !['web_search', 'web_fetch', 'knowledge_search', 'mixer_generate_image'].includes(raw)) {
+    return kivioMcpWorkLabel(kivio.name, kivio.args)
+  }
   // default 分支要回落的**原始**名（MCP 工具名大小写有意义，归一化后的名字不能拿来显示）。
   const displayName = toolRecordRawName(toolCall) || 'Tool'
 
@@ -1246,6 +924,8 @@ function getToolName(t: I18n, toolCall: ToolCallRecord): string {
     case 'read':
     case 'read_file':
       return 'Read'
+    case 'image_view':
+      return 'View image'
     case 'write':
     case 'write_file':
       return 'Write'
@@ -1279,7 +959,7 @@ function getToolName(t: I18n, toolCall: ToolCallRecord): string {
     default:
       break
   }
-  if (raw === 'web_search') {
+  if (raw === 'web_search' || raw === 'search_web') {
     // 结果里带了实际使用的搜索服务名（后端 structured_content.provider），显示为「Web search · Ollama」。
     const structured = objectValue(toolCall.structured_content ?? toolCall.structuredContent) ?? {}
     const provider = stringValue(structured.provider)
@@ -1287,6 +967,7 @@ function getToolName(t: I18n, toolCall: ToolCallRecord): string {
   }
   if (raw === 'web_fetch') return 'Fetch'
   if (raw === 'knowledge_search') return 'Knowledge search'
+  if (raw === 'advisor') return 'Advisor'
   if (raw === 'automation_run') return 'Run automation'
   if (raw === 'automation_list') return 'List automations'
   if (raw === 'automation_get') return 'Get automation'
@@ -1339,12 +1020,25 @@ function basename(path: string): string {
   return idx >= 0 ? trimmed.slice(idx + 1) : trimmed
 }
 
+function fileDisplayPath(toolCall: ToolCallRecord, path: string): string {
+  const title = toolRecordRawName(toolCall)
+  if (toolCall.source === 'external_cli' && title.startsWith('File ')) {
+    const relativePath = title.slice(5).trim().replace(/\\/g, '/').replace(/^\.\//, '')
+    const fullPath = path.replace(/\\/g, '/')
+    if (relativePath && !/^(?:[a-z]:)?\//i.test(relativePath) && !relativePath.split('/').includes('..') &&
+      (fullPath === relativePath || fullPath.endsWith('/' + relativePath))) {
+      return relativePath
+    }
+  }
+  return basename(path)
+}
+
 /** read 的行号范围 `L起-止`：优先用结果里的真实 start/end（structured_content 保留了
  *  ReadFileResult），流式未出结果时回退到请求窗口 offset/limit；整文件读取则为空。 */
 function readLineLabel(toolCall: ToolCallRecord, args: Record<string, unknown> | null): string {
   const structured = objectValue(toolCall.structured_content ?? toolCall.structuredContent)
-  const start = numberValue(structured?.start_line ?? structured?.startLine)
-  const end = numberValue(structured?.end_line ?? structured?.endLine)
+  const start = numberValue(structured?.start_line ?? structured?.startLine ?? args?.StartLine)
+  const end = numberValue(structured?.end_line ?? structured?.endLine ?? args?.EndLine)
   if (start > 0 && end > 0) return `L${start}-${end}`
   const offset = numberValue(args?.offset)
   const limit = numberValue(args?.limit)
@@ -1398,7 +1092,16 @@ function formatReadFilePreview(t: I18n, view: ReadFileView): string {
 /** 折叠行的「目标」：以输入参数为主（文件名 / 命令 / pattern / url），不含动词、不含结果。
  *  Cursor 风格 —— 行内只呈现「动词 + 目标」，其余细节（结果、diff、错误）放展开区。 */
 function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
+  const schedule = antigravitySchedule(toolCall)
+  if (schedule) {
+    const delay = schedule.seconds === undefined ? '' : fill(t.chatNativeScheduleDelay, 'n', schedule.seconds)
+    return [delay, compactText(schedule.prompt, 120)].filter(Boolean).join(' · ')
+  }
   const raw = toolActionName(toolCall)
+  const kivio = kivioMcpInvocation(toolCall)
+  if (kivio && !['web_search', 'web_fetch', 'knowledge_search', 'mixer_generate_image'].includes(raw)) {
+    return compactText(kivioMcpWorkTarget(kivio.name, kivio.args), 140)
+  }
   const args = parsedArguments(toolCall)
   const path = toolPathArgument(args)
   const primary = ((): string => {
@@ -1408,7 +1111,9 @@ function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
         return firstString(args?.name, args?.skill)
       case 'read':
       case 'read_file':
-        return [basename(path), readLineLabel(toolCall, args)].filter(Boolean).join(' ')
+        return [fileDisplayPath(toolCall, path), readLineLabel(toolCall, args)].filter(Boolean).join(' ')
+      case 'image_view':
+        return basename(path)
       case 'write':
       case 'write_file':
       case 'edit':
@@ -1418,7 +1123,7 @@ function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
           return fill(t.toolCardFileCount, 'n', mutation.files!.length)
         }
         const target = (mutation && fileMutationTarget(t, mutation)) || path
-        return target.includes('/') || target.includes('\\') ? basename(target) : target
+        return fileDisplayPath(toolCall, target)
       }
       case 'bash':
       case 'run_command': {
@@ -1428,6 +1133,7 @@ function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
           unwrapShellCommand(firstString(commandArgs?.command)),
           commandArgs?.job_id,
           commandArgs?.jobId,
+          !toolCall.sensitive && isAcpToolCall(toolCall) ? toolRecordRawName(toolCall) : '',
         ), 160)
       }
       case 'grep':
@@ -1456,8 +1162,11 @@ function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
       case 'web_fetch':
         return compactText(firstString(args?.url), 140)
       case 'web_search':
+      case 'search_web':
       case 'knowledge_search':
         return compactText(firstString(args?.query), 140)
+      case 'advisor':
+        return compactText(firstString(args?.question), 140)
       case 'schedule_create':
       case 'schedule_update':
       case 'schedule_delete':
@@ -1510,14 +1219,24 @@ function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
         return ''
     }
   })()
-  if (primary) return primary
-  return getArgumentPreview(t, toolCall)
+  return primary || (isAcpToolCall(toolCall) ? '' : getArgumentPreview(t, toolCall))
 }
 
 function getArgumentPreview(t: I18n, toolCall: ToolCallRecord): string {
+  const schedule = antigravitySchedule(toolCall)
+  if (schedule) return schedule.prompt
   if (isKivioToolDraft(toolCall)) return ''
   const rawName = toolRawName(toolCall)
   const args = parsedArguments(toolCall)
+  if (['read', 'read_file', 'edit', 'edit_file', 'write', 'write_file'].includes(rawName) && isAcpToolCall(toolCall)) {
+    const path = toolPathArgument(args)
+    if (path) {
+      const target = [path, readLineLabel(toolCall, args)].filter(Boolean).join(' ')
+      const options = { ...args }
+      for (const key of ['Path', 'path', 'filePath', 'file_path', 'target_file', 'StartLine', 'EndLine']) delete options[key]
+      return Object.keys(options).length ? `${target}\n\n${previewValue(options, 800)}` : target
+    }
+  }
   if (!toolCall.sensitive && (rawName === 'bash' || rawName === 'run_command')) {
     const commandArgs = shellToolArguments(toolCall, args)
     if (typeof commandArgs?.command === 'string' && commandArgs.command.trim()) {
@@ -1562,6 +1281,8 @@ function getArgumentPreview(t: I18n, toolCall: ToolCallRecord): string {
     const count = typeof args?.n === 'number' && Number.isFinite(args.n) ? countLabel(args.n, t.toolCardImageOne, t.toolCardImageMany) : ''
     return [prompt, size, quality, count].filter(Boolean).join(' · ')
   }
+  if (kivioMcpInvocation(toolCall)?.name === 'kivio_web_fetch') return stringValue(args?.url)
+  if (isAcpToolCall(toolCall)) return args && Object.keys(args).length ? previewValue(args, 800) : ''
   return (
     toolCall.argument_preview ||
     toolCall.argumentPreview ||
@@ -1593,6 +1314,8 @@ function resultPreviewReader(t: I18n, toolCall: ToolCallRecord): (() => string) 
   if (readFile) {
     return readFile.content || readFile.notices.length ? () => formatReadFilePreview(t, readFile) : null
   }
+  const kivioText = kivioMcpInvocation(toolCall) ? kivioMcpResultText(toolCall) : undefined
+  if (kivioText?.trim()) return () => kivioText
   const stored = toolCall.result_preview || toolCall.resultPreview
   if (stored) return stored.trim() ? () => formatToolResultPreview(stored) : null
   const value = toolCall.result ?? toolCall.output
@@ -1602,46 +1325,6 @@ function resultPreviewReader(t: I18n, toolCall: ToolCallRecord): (() => string) 
 
 function compactToolError(error: string): string {
   return compactText(error, 260)
-}
-
-function StatusIcon({ status }: { status: ToolCallStatus }) {
-  // 仅在「实时」由非完成态切到完成态时让 ✓ 弹入；历史消息（挂载即完成态）不 pop，
-  // 避免切换会话时大量历史工具的 ✓ 同时弹动造成视觉噪声。
-  const prevStatusRef = useRef(status)
-  const isDone = status === 'completed' || status === 'success'
-  const wasDone = prevStatusRef.current === 'completed' || prevStatusRef.current === 'success'
-  const justCompleted = isDone && !wasDone
-  const isBad = status === 'error' || status === 'cancelled' || status === 'skipped'
-  const wasBad =
-    prevStatusRef.current === 'error' ||
-    prevStatusRef.current === 'cancelled' ||
-    prevStatusRef.current === 'skipped'
-  const justFailed = isBad && !wasBad
-  useEffect(() => {
-    prevStatusRef.current = status
-  }, [status])
-  if (status === 'running') {
-    return <Loader2 className="shrink-0 animate-spin" size={14} />
-  }
-  if (isDone) {
-    return (
-      <CheckCircle2
-        className={`shrink-0 text-accent${justCompleted ? ' chat-motion-pop' : ''}`}
-        size={14}
-        strokeWidth={1.9}
-      />
-    )
-  }
-  if (status === 'error') {
-    return <AlertCircle className={`shrink-0 text-neutral-400 dark:text-neutral-500${justFailed ? ' chat-motion-pop' : ''}`} size={14} strokeWidth={1.9} />
-  }
-  if (status === 'skipped') {
-    return <CircleSlash className={`shrink-0${justFailed ? ' chat-motion-pop' : ''}`} size={14} strokeWidth={1.9} />
-  }
-  if (status === 'cancelled') {
-    return <XCircle className={`shrink-0${justFailed ? ' chat-motion-pop' : ''}`} size={14} strokeWidth={1.9} />
-  }
-  return <Wrench className="shrink-0" size={14} strokeWidth={1.85} />
 }
 
 function ToolTypeIcon({ toolCall, status }: { toolCall: ToolCallRecord; status: ToolCallStatus }) {
@@ -1668,15 +1351,21 @@ function ToolTypeIcon({ toolCall, status }: { toolCall: ToolCallRecord; status: 
   if (status === 'cancelled') {
     return <XCircle className={`shrink-0${justFailed ? ' chat-motion-pop' : ''}`} size={14} strokeWidth={1.9} />
   }
-  if (isKivioServerToolCall(toolCall)) {
+  const actionIcon = toolGlyph(toolCall)
+  if (!actionIcon && isKivioServerToolCall(toolCall)) {
     return <img src="/kivio-server.png" alt="" aria-hidden="true" width={14} height={14}
-      className={`shrink-0 object-contain${status === 'running' ? ' animate-pulse' : justCompleted ? ' chat-motion-pop' : ''}`} />
+      className={`shrink-0 scale-175 object-contain${status === 'running' ? ' animate-pulse' : justCompleted ? ' chat-motion-pop' : ''}`} />
   }
-  if (['read', 'read_file', 'write', 'write_file', 'edit', 'edit_file'].includes(toolRawName(toolCall))) {
+  if (!actionIcon && ['read', 'read_file', 'write', 'write_file', 'edit', 'edit_file'].includes(toolRawName(toolCall))) {
     return <FileIcon name={toolPathArgument(parsedArguments(toolCall))} size={14}
       className={`shrink-0${status === 'running' ? ' animate-pulse' : justCompleted ? ' chat-motion-pop' : ''}`} />
   }
-  const Glyph = toolGlyph(toolCall)
+  const isMcp = toolCall.source === 'mcp' ||
+    ((toolCall.server_name || toolCall.serverName) &&
+      toolCall.source !== 'native' &&
+      toolCall.source !== 'skill' &&
+      toolCall.source !== 'mixer')
+  const Glyph = actionIcon ?? (isMcp ? Plug : Wrench)
   if (status === 'running') {
     return (
       <Glyph
@@ -1803,14 +1492,29 @@ export function ToolCallCluster({
 function DefaultToolCallBlock({
   toolCall,
   defaultOpen = false,
-}: ToolCallBlockProps) {
+  target: automationTarget,
+  scheduleCall,
+  extraDetails,
+}: ToolCallBlockProps & { target?: string; extraDetails?: ReactNode; scheduleCall?: ScheduleCall }) {
   const t = useT()
-  const status = normalizeToolCallStatus(toolCall.status)
+  const status = scheduleCall?.status ?? normalizeToolCallStatus(toolCall.status)
   const [open, setOpen] = useWorkDisclosure('tool', toolRecordId(toolCall), defaultOpen)
 
-  const toolName = getToolName(t, toolCall)
-  const target = useMemo(() => getToolTarget(t, toolCall), [t, toolCall])
+  const webSearch = useMemo(() => webSearchCardView(toolCall), [toolCall])
+  const advisor = useMemo(() => structuredAdvisor(toolCall), [toolCall])
+  const toolName = scheduleCall ? scheduleCallLabel(t, scheduleCall)
+    : advisor ? 'Advisor' : webSearch?.provider ? `Web search · ${webSearch.provider}` : getToolName(t, toolCall)
   const args = useMemo(() => parsedArguments(toolCall), [toolCall])
+  const raw = toolRawName(toolCall)
+  const webSources = webSearch?.citations.length ? webSearch.citations : undefined
+  const question = advisor?.question || (raw === 'advisor' ? stringValue(args?.question) : '')
+  const searchQuery = webSearch?.queries.join(' · ') || (['web_search', 'search_web', 'knowledge_search'].includes(raw) ? stringValue(args?.query) : '')
+  const argumentSummary = question || searchQuery
+  const target = useMemo(
+    () => scheduleCall ? compactText(scheduleCall.target, 140)
+      : automationTarget || compactText(argumentSummary, 140) || getToolTarget(t, toolCall),
+    [scheduleCall, automationTarget, argumentSummary, t, toolCall],
+  )
   const fileMutation = useMemo(() => structuredFileMutation(toolCall), [toolCall])
   const inlineStats = useMemo(
     () => fileMutationInlineStats(toolCall, fileMutation),
@@ -1823,11 +1527,12 @@ function DefaultToolCallBlock({
   }, [toolCall, fileMutation, args])
   const knowledgeHits = useMemo(() => knowledgeSearchHits(toolCall), [toolCall])
   const partialOutput = externalPartialOutput(toolCall)
+  const structuredResult = webSources || knowledgeHits || advisor?.advice
   const readResult = useMemo(
-    () => partialOutput || knowledgeHits ? null : resultPreviewReader(t, toolCall),
-    [partialOutput, knowledgeHits, t, toolCall],
+    () => partialOutput || structuredResult ? null : resultPreviewReader(t, toolCall),
+    [partialOutput, structuredResult, t, toolCall],
   )
-  const deferred = !readResult && !partialOutput && !knowledgeHits ? toolCall.deferredToolResult : undefined
+  const deferred = !readResult && !partialOutput && !structuredResult ? toolCall.deferredToolResult : undefined
   // 文件类工具（Read/Write/Edit）的目标路径：折叠行文件名可点，跳到右侧 dock 查看器预览。
   const previewPath = useMemo(() => {
     const raw = toolRawName(toolCall)
@@ -1852,11 +1557,11 @@ function DefaultToolCallBlock({
       fileMutation.diagnostics?.length
     ),
   )
-  const otherDetails = Boolean(readResult || deferred || partialOutput || error || hasFileMutationDetails || knowledgeHits || edits.length)
+  const otherDetails = Boolean(readResult || deferred || partialOutput || error || hasFileMutationDetails || structuredResult || advisor?.model || extraDetails || edits.length)
   // Arguments may be the sole detail on a stored or still-running tool.
   const soleArgumentPreview = useMemo(
-    () => otherDetails ? undefined : getArgumentPreview(t, toolCall),
-    [otherDetails, t, toolCall],
+    () => otherDetails ? undefined : argumentSummary || getArgumentPreview(t, toolCall),
+    [otherDetails, argumentSummary, t, toolCall],
   )
   const hasDetails = otherDetails || Boolean(soleArgumentPreview)
   const canPreview = Boolean((previewPath && target) || (hasDiff && (target || inlineStats)))
@@ -1895,12 +1600,14 @@ function DefaultToolCallBlock({
             {stats}
           </Button>
         ) : stats}
+        {scheduleCall?.status === 'completed' && (scheduleCall.action === 'create' || scheduleCall.action === 'update')
+          && <ScheduledTasksLink />}
       </div>
 
       {hasDetails && (
         <ChatDisclosureBody open={open}>
           {() => {
-            const argumentPreview = soleArgumentPreview ?? getArgumentPreview(t, toolCall)
+            const argumentPreview = argumentSummary || soleArgumentPreview || getArgumentPreview(t, toolCall)
             const argDiff = edits.length ? argEditDiff(edits) : ''
             return <div className="mt-1.5 ml-1.5 space-y-1.5 border-l border-neutral-900/[0.08] pl-2.5">
               {argumentPreview && (
@@ -1913,13 +1620,16 @@ function DefaultToolCallBlock({
                   </div>
                 </div>
               )}
-              {(partialOutput || readResult || deferred) && (
+              {advisor?.model && <div className="text-neutral-500">{advisor.model}</div>}
+              {(partialOutput || advisor?.advice || readResult || deferred) && (
                 <div>
                   <div className="text-[11px] font-medium text-neutral-400 dark:text-neutral-500">
                     {t.toolCardResult}
                   </div>
                   {partialOutput ? (
                     <StreamingToolOutput output={partialOutput} />
+                  ) : advisor?.advice ? (
+                    <ChatMarkdown content={advisor.advice} />
                   ) : (
                     <div className="whitespace-pre-wrap break-words text-neutral-500">
                       {deferred
@@ -1929,7 +1639,9 @@ function DefaultToolCallBlock({
                   )}
                 </div>
               )}
+              {webSources && <WebSources citations={webSources} />}
               {knowledgeHits && <KnowledgeHits hits={knowledgeHits} />}
+              {extraDetails}
               {fileMutation && hasFileMutationDetails && (
                 <FileMutationDetails mutation={fileMutation} />
               )}
@@ -2098,11 +1810,19 @@ export function ImageReadCluster({ toolCalls, conversationId, defaultOpen = fals
 }
 
 function ToolCallBlockComponent(props: ToolCallBlockProps) {
+  const externalAgentId = useContext(ExternalSubagentRuntimeContext)
+  const actionReceipt = props.actionReceipt ?? mcpActionReceipt(props.toolCall)
+  if (actionReceipt?.resource === 'schedule-call') return <DefaultToolCallBlock {...props} scheduleCall={actionReceipt} />
+  if (actionReceipt) return <McpActionReceipt receipt={actionReceipt} />
+  const message = messageFromKivioTool(props.toolCall)
+  if (message) {
+    return <ChatMarkdown content={message} />
+  }
   if (isNativeWaitToolCall(props.toolCall) || isExternalChildToolCall(props.toolCall)) return null
   if (isNativeTaskToolCall(props.toolCall)) {
     return <SubagentTimelineEvents toolCall={props.toolCall} conversationId={props.conversationId} />
   }
-  if (lifecycleSubagentProvider(props.toolCall)) {
+  if (lifecycleSubagentProvider(props.toolCall, externalAgentId)) {
     return <ExternalSubagentEvents toolCalls={[props.toolCall]} />
   }
   if (isAskUserTool(props.toolCall)) {
@@ -2111,20 +1831,11 @@ function ToolCallBlockComponent(props: ToolCallBlockProps) {
   if (isImageReadToolCall(props.toolCall)) {
     return <ImageReadCluster toolCalls={[props.toolCall]} conversationId={props.conversationId} defaultOpen={props.defaultOpen} />
   }
-  if (isAdvisorRecord(props.toolCall)) {
-    return <AdvisorCard {...props} />
-  }
   if (isAutomationRunRecord(props.toolCall)) {
-    return <AutomationRunCard {...props} />
-  }
-  if (isKnowledgeSearchRecord(props.toolCall)) {
-    return <KnowledgeCard {...props} />
-  }
-  if (isWebSearchRecord(props.toolCall)) {
-    return <WebSearchCard {...props} />
+    return <AutomationRunBlock {...props} />
   }
   return <DefaultToolCallBlock {...props} />
 }
 
-// memo：折叠某块 / 流式更新时，props 不变的工具块跳过重渲染（尤其 knowledge_search 的大段源卡片）
+// memo：折叠某块 / 流式更新时，props 不变的工具块跳过重渲染。
 export const ToolCallBlock = memo(ToolCallBlockComponent)

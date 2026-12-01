@@ -533,6 +533,7 @@ pub struct RuntimeAgentDef {
     /// unchanged by its argument or protocol builder. Empty means there is no meaningful
     /// user-selectable sandbox capability.
     pub sandbox_options: &'static [(&'static str, &'static str)],
+    pub(crate) delegation: super::delegation::DelegationPolicy,
     pub list_models_args: Option<&'static [&'static str]>,
     pub list_models_timeout_secs: Option<u64>,
     pub models_from_stderr: bool,
@@ -657,6 +658,8 @@ pub enum UnifiedAgentEvent {
     ToolResult {
         tool_use_id: String,
         content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        structured_content: Option<Value>,
         is_error: bool,
     },
     Usage {

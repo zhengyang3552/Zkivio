@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { api, clampedActiveKeyIndex, type ModelProvider, type ProviderOAuthUsage } from '../api/tauri'
+import { api, preferredApiKey, type ModelProvider, type ProviderOAuthUsage } from '../api/tauri'
 
 /**
  * 供应商账户额度：OAuth 会话、带额度接口的 API Key 套餐与可查余额的 API Key 共用一份读取、缓存与文案。
@@ -42,12 +42,6 @@ export function isApiKeyPlanUsage(provider: ModelProvider): boolean {
   return !provider.request.oauth && kind !== null && kind !== 'balance'
 }
 
-function preferredApiKey(provider: ModelProvider): string | null {
-  const keys = provider.apiKeys
-  const key = keys[clampedActiveKeyIndex(keys, provider.activeKeyIndex)]?.trim()
-  return key || keys.map(item => item.trim()).find(Boolean) || null
-}
-
 export function accountUsageKind(provider: ModelProvider): AccountUsageKind | null {
   const auth = provider.request.oauth
   if (auth) {
@@ -58,12 +52,12 @@ export function accountUsageKind(provider: ModelProvider): AccountUsageKind | nu
   return key ? apiKeyUsageKind(provider.baseUrl, key) : null
 }
 
-/** 额度归属的账户标识；切换凭据、Key 或请求端点都会换一份读数。不支持时为 null。 */
+/** 额度缓存键随账户、端点和代理模式切换。不支持时为 null。 */
 export function accountUsageKey(provider: ModelProvider): string | null {
   const kind = accountUsageKind(provider)
   if (!kind) return null
   const account = provider.request.oauth ? provider.request.oauth.credentialId : preferredApiKey(provider)
-  return JSON.stringify([kind, account, provider.baseUrl, provider.apiFormat])
+  return JSON.stringify([kind, account, provider.baseUrl, provider.apiFormat, provider.request.proxyMode])
 }
 
 function fetchUsage(provider: ModelProvider, usageKey: string) {

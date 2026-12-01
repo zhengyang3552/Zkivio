@@ -2,6 +2,7 @@ import { lazy, memo, Profiler, Suspense, useRef, type ProfilerOnRenderCallback, 
 import { TriangleAlert, X } from 'lucide-react'
 import { ChatImageViewer } from './ChatImageViewer'
 import { ConversationLoadingState } from './ConversationLoadingState'
+import { DelegationComposerStatus, DelegationOrigin } from './DelegationConversationStatus'
 import { ChatTitlebarActions } from './ChatTitlebarActions'
 import { useConversationTransition } from './conversationTransitionStore'
 import { useStreamCoarse } from './streamingStore'
@@ -113,6 +114,8 @@ export interface ChatConversationPaneProps {
   onRestoreQueuedMessage: (messageId: string) => void
   lang: Lang
   imageViewerItem: ChatImageViewerItem | null
+  imageViewerToolbarInTitlebar?: boolean
+  imageViewerToolbarHost?: HTMLDivElement | null
   onCloseImageViewer: () => void
   onRender: ProfilerOnRenderCallback
 }
@@ -152,6 +155,8 @@ export const ChatConversationPane = memo(function ChatConversationPane({
   onRestoreQueuedMessage,
   lang,
   imageViewerItem,
+  imageViewerToolbarInTitlebar = false,
+  imageViewerToolbarHost = null,
   onCloseImageViewer,
   onRender,
 }: ChatConversationPaneProps) {
@@ -194,6 +199,8 @@ export const ChatConversationPane = memo(function ChatConversationPane({
       )}
 
       <div className="relative flex min-h-0 flex-1 flex-col">
+        <DelegationOrigin conversationId={awaitingConversation ? null : currentConversationId} lang={lang}
+          onOpenConversation={messageListProps.onOpenConversation} />
         {showEmptyHero ? (
           <div data-momo-region className="chat-content-inset chat-empty-hero custom-scrollbar flex flex-1 flex-col items-center px-6 pb-10">
             <div className="chat-empty-hero-stack relative z-10 w-full max-w-4xl">
@@ -260,7 +267,9 @@ export const ChatConversationPane = memo(function ChatConversationPane({
             {pendingSlot}
 
             <VoiceComposerOrb lang={lang} conversationId={currentConversationId} />
-            <InputBar {...inputBarProps} goalSlot={goalSlot} onStopBackgroundWait={stopBackgroundWait} />
+            <InputBar {...inputBarProps} goalSlot={goalSlot} onStopBackgroundWait={stopBackgroundWait}
+              backgroundTaskSlot={!streaming && !streamFrozen && !awaitingConversation && currentConversationId
+                ? <DelegationComposerStatus conversationId={currentConversationId} lang={lang} /> : undefined} />
           </>
         )}
         {awaitingConversation && <ConversationLoadingState />}
@@ -268,7 +277,15 @@ export const ChatConversationPane = memo(function ChatConversationPane({
 
       {imageViewerItem && (
         <div className="absolute inset-0 z-40 flex flex-col">
-          <ChatImageViewer item={imageViewerItem} onClose={onCloseImageViewer} />
+          <ChatImageViewer
+            item={imageViewerItem}
+            onClose={onCloseImageViewer}
+            toolbarInTitlebar={imageViewerToolbarInTitlebar}
+            toolbarHost={imageViewerToolbarHost}
+            usesNativeTitlebar={usesNativeTitlebar}
+            sidebarCollapsed={sidebarCollapsed}
+            titlebarMacInsetClass={titlebarMacInsetClass}
+          />
         </div>
       )}
     </div>
