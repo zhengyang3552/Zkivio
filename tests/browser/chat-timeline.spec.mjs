@@ -3,8 +3,516 @@ import { expect, test } from '@playwright/test'
 const fixture = '/scripts/fixtures/chat-timeline.html'
 const viewport = '.chat-scroll-viewport'
 
-test('keeps the chat column in place while restoring a project conversation', async ({ page }) => {
-  await page.emulateMedia({ reducedMotion: 'reduce' })
+test('shows Grok subagents during a live chat reply', async ({ page }) => {
+  await page.clock.setFixedTime(new Date('2026-11-30T08:00:00Z'))
+  await open(page)
+  const input = { provider: 'grok', description: 'Review project structure', prompt: 'Find the entry points.' }
+  await page.evaluate(input => {
+    const startedAt = Date.now() / 1000 - 12
+    chatTimeline.beginTool({ name: 'subagent', startedAt, argumentsPreview: JSON.stringify(input), structuredContent: input })
+    const second = { ...input, description: 'Review tests', prompt: 'Find missing coverage.' }
+    chatTimeline.updateTool({ id: 'tool-2', toolCallId: 'tool-2', name: 'subagent',
+      argumentsPreview: JSON.stringify(second), structuredContent: second })
+  }, input)
+  const group = page.getByRole('button', { name: /2 subagents|2 个子代理/ })
+  await expect(group).toBeVisible()
+  await group.click()
+  const running = page.getByRole('button', { name: /Review project structure (running|运行中)/i })
+  await expect(running).toBeVisible()
+  await expect(running.getByText('12s', { exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: /Review tests (running|运行中)/i })).toBeVisible()
+  await running.click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog.getByText(input.prompt, { exact: true })).toBeVisible()
+  await page.evaluate(input => chatTimeline.updateTool({
+    name: 'subagent', status: 'success', resultPreview: 'Found three entry points.',
+    startedAt: Date.now() / 1000 - 12, completedAt: Date.now() / 1000 - 2,
+    argumentsPreview: JSON.stringify(input), structuredContent: input,
+  }), input)
+  const completed = page.getByRole('button', { name: /Review project structure (completed|已完成)/i })
+  await expect(completed).toBeVisible()
+  await expect(completed.getByText('10s', { exact: true })).toBeVisible()
+  await expect(dialog.getByText('Found three entry points.', { exact: true })).toBeVisible()
+})
+
+for (const [provider, name, args] of [
+  ['grok', 'subagent', { provider: 'grok', description: 'reviewer' }],
+  ['gemini', "Running subagent 'reviewer' with inputs: { task: review public examples }", { sessionUpdate: 'tool_call', kind: 'think' }],
+]) {
+  test(`shows a saved ${provider} subagent in the workspace panel`, async ({ page }) => {
+    await page.addInitScript(({ provider, name, args }) => {
+      localStorage.setItem('kivio-chat-workspace-panel', 'true')
+      localStorage.setItem('kivio-chat-dev-conversations', JSON.stringify([{
+        id: 'cli-workspace', title: 'CLI workspace example', created_at: 1, updated_at: 2,
+        provider_id: '', model: '', agent_runtime: { kind: 'external', externalAgentId: provider },
+        messages: [
+          { id: 'question', role: 'user', timestamp: 1, content: 'Review the public examples.' },
+          { id: 'answer', role: 'assistant', timestamp: 2, content: 'The examples are reviewed.', tool_calls: [{
+            id: 'review', name, source: 'external_cli', status: 'success',
+            arguments: JSON.stringify({ title: name, ...args }),
+            started_at: 1796030000, completed_at: 1796030124, result_preview: 'All examples are current.',
+          }] },
+        ],
+      }]))
+    }, { provider, name, args })
+    await page.goto('/#chat')
+    await page.getByRole('button', { name: 'CLI workspace example', exact: true }).click()
+    const workspace = page.locator('[data-workspace-panel]')
+    if (!await workspace.isVisible()) await page.getByRole('button', { name: /^(工作区|Workspace)/ }).click()
+    await expect(workspace.getByText(/^(子代理|Subagents)$/)).toBeVisible()
+    await workspace.getByText(/^(已结束|Finished) · 1$/).click()
+    const task = workspace.getByRole('button', { name: /reviewer/ })
+    await expect(task.getByText('2m 4s', { exact: true })).toBeVisible()
+    await task.click()
+    await expect(page.getByRole('dialog', { name: 'reviewer' }).getByText('All examples are current.')).toBeVisible()
+  })
+}
+
+for (const provider of ['Codex', 'Antigravity']) {
+  test(`shows the ${provider} schedule call during creation and its reported result`, async ({ page }) => {
+    await open(page)
+    const args = { action: 'create', name: 'Daily news', prompt: 'Collect the latest AI news',
+      schedule: { kind: 'daily', time: '09:00' } }
+    const input = { name: 'schedule', arguments: args }
+    const call = provider === 'Codex'
+      ? { name: 'mcp__Kivio-server__tool_call', structuredContent: input }
+      : { name: 'Run mcp_Kivio-server_tool_call', structuredContent: {
+        sessionUpdate: 'tool_call', name: 'mcp_Kivio-server_tool_call', rawInput: input, args: input,
+      } }
+    await page.evaluate(call => chatTimeline.beginTool({
+      ...call, argumentsPreview: JSON.stringify(call.structuredContent),
+    }), call)
+    await expect(page.getByRole('button', { name: '正在创建定时任务 Daily news' })).toBeVisible()
+    await page.evaluate(({ call, provider }) => {
+      const receipt = { created: { id: 'daily-news', name: 'Daily news', nextRunAt: '2026-12-01 09:00 +08:00 (Tue)' } }
+      const wire = JSON.stringify({ content: [{ type: 'text', text: JSON.stringify(receipt) }], structuredContent: receipt })
+      chatTimeline.updateTool({ ...call, argumentsPreview: JSON.stringify(call.structuredContent), status: 'success',
+        resultPreview: provider === 'Codex' ? wire.slice(0, -10) + '...' : call.name,
+        structuredContent: provider === 'Codex' ? { ...call.structuredContent, kivioMcpResult: receipt }
+          : { ...call.structuredContent, kivioMcpText: call.name },
+      })
+    }, { call, provider })
+    await expect(page.getByRole('button', { name: '正在创建定时任务 Daily news' })).toHaveCount(0)
+    if (provider === 'Codex') {
+      await expect(page.getByText('已创建定时任务', { exact: true })).toBeVisible()
+      await expect(page.getByText('下次执行 2026-12-01 09:00 +08:00 (Tue)', { exact: true })).toBeVisible()
+    } else {
+      await expect(page.getByRole('button', { name: '创建定时任务 · 调用已结束 Daily news' })).toBeVisible()
+      await expect(page.getByText('已创建定时任务', { exact: true })).toHaveCount(0)
+    }
+    await page.getByRole('button', { name: '查看定时任务' }).click()
+    await expect(page).toHaveURL(/#chat\/schedules$/)
+  })
+}
+
+test('shows Antigravity scheduled wakes as waiting and keeps the prompt readable', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 640 })
+  await open(page)
+  const prompt = '检查 Kivio Dev 是否编译完成。'
+  const name = 'Run schedule'
+  const input = { DurationSeconds: 90, Prompt: prompt }
+  const argumentsPreview = JSON.stringify({ title: name, rawInput: input, args: input })
+  await page.evaluate(tool => chatTimeline.beginTool(tool), { name, argumentsPreview })
+
+  const waiting = page.getByRole('button', { name: 'Waiting for scheduled wake', exact: true })
+  await expect(waiting).toBeInViewport()
+  await expect(page.getByText('In 90s', { exact: false })).toBeInViewport()
+  await expect(page.getByText('DurationSeconds', { exact: false })).toHaveCount(0)
+  await page.locator('[data-tool-call-cluster] > button').click()
+  await page.getByRole('button', { name: /Scheduled wake In 90s/ }).click()
+  await expect(page.getByText(prompt, { exact: true })).toBeVisible()
+
+  await page.evaluate(() => chatTimeline.updateTool({ status: 'success' }))
+  await expect(waiting).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Working' })).toBeVisible()
+})
+
+test('reopens a stopped Antigravity timer without showing it as running', async ({ page }) => {
+  await open(page)
+  await page.evaluate(() => chatTimeline.showConversation({
+    id: 'alpha', title: 'Reopened', created_at: 1, updated_at: 2, messages: [
+      { id: 'question', role: 'user', timestamp: 1, content: 'Check the build later.' },
+      { id: 'stopped', role: 'assistant', timestamp: 2, content: 'Timer set.',
+        stream_outcome: 'cancelled', run_duration_ms: 22000,
+        tool_calls: [{ id: 'timer', name: 'Run schedule', source: 'external_cli', status: 'running',
+          arguments: JSON.stringify({ rawInput: { DurationSeconds: 60, Prompt: 'Check the build.' } }) }],
+        segments: [
+          { id: 'timer-segment', kind: 'tool', phase: 'tool_loop', order: 0, tool_call_id: 'timer' },
+          { id: 'answer', kind: 'text', phase: 'answer', order: 1, text: 'Timer set.' },
+        ] },
+    ],
+  }))
+  const work = page.getByRole('button', { name: /Worked for 22s/ })
+  await expect(work).toBeVisible()
+  if (await work.getAttribute('aria-expanded') === 'false') await work.click()
+  const activity = page.locator('[data-tool-call-cluster] > button')
+  if (await activity.getAttribute('aria-expanded') === 'false') await activity.click()
+  const timer = page.getByRole('button', { name: /Scheduled wake In 60s/ })
+  await expect(timer.locator('svg.lucide-circle-x')).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Waiting for scheduled wake', exact: true })).toHaveCount(0)
+})
+
+test('renders saved web searches at the same height as command rows', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 640 })
+  await open(page)
+  await page.evaluate(() => {
+    const tools = [
+      { id: 'search', name: 'web_search', arguments: { query: 'release notes' }, structured_content: {
+        citations: [{ title: 'Kivio releases', url: 'https://example.test/releases' }],
+      } },
+      { id: 'shell', name: 'bash', arguments: { command: 'git status' }, result_preview: 'Clean' },
+    ]
+    chatTimeline.showConversation({ id: 'search-history', messages: [
+      { id: 'answer', role: 'assistant', timestamp: 1, content: '',
+        tool_calls: tools.map(tool => ({ ...tool, source: 'native', status: 'success' })),
+        segments: tools.map(({ id }, order) => ({ id: `segment-${id}`, kind: 'tool', phase: 'tool_loop', order, tool_call_id: id })),
+      },
+    ] })
+  })
+  await page.getByRole('button', { name: 'Worked', exact: true, expanded: false }).click()
+  const activity = page.locator('[data-tool-call-cluster] > button')
+  if (await activity.getAttribute('aria-expanded') === 'false') await activity.click()
+  const group = page.locator('[data-work-scroll]')
+  const search = group.getByRole('button', { name: /web search/i })
+  const run = group.getByRole('button', { name: 'Run git status' })
+  const rowHeight = button => button.evaluate(el => el.closest('.not-prose').getBoundingClientRect().height)
+  expect(await rowHeight(search)).toEqual(await rowHeight(run))
+  await expect(search).toHaveAccessibleName('Web search release notes')
+  await search.click()
+  await expect(group.getByRole('button', { name: /Kivio releases/ })).toBeVisible()
+})
+
+test('shows Antigravity file actions and command targets in saved activity', async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 960, height: 480 })
+  await open(page)
+  const conversationPath = 'C:/Users/Example/AppData/Roaming/com.zmair.kivio/conversations/conv_example.json'
+  const projectPath = 'C:/Work/Kivio/src/chat/scheduledTasks/ScheduledTasksCenter.tsx'
+  await page.evaluate(({ conversationPath, projectPath }) => {
+    const tools = [
+      { title: 'File ../../../Users/Example/AppData/Roaming/com.zmair.kivio/conversations/conv_example.json',
+        kind: 'read', name: 'read_file', path: conversationPath, rawInput: { Path: conversationPath } },
+      { title: 'File src/chat/scheduledTasks/ScheduledTasksCenter.tsx', kind: 'edit', name: 'edit_file',
+        path: projectPath, rawInput: { Path: projectPath, Target: 'old value', Replacement: 'new value' } },
+      { title: 'File src/chat/automation/AutomationList.tsx', kind: 'edit', name: 'write_file',
+        rawInput: { Path: 'src/chat/automation/AutomationList.tsx', Content: 'updated list' } },
+      { title: 'Search project', kind: 'search', rawInput: { Pattern: 'schedule' } },
+      { title: 'cmd /c "npx vitest run src/chat/scheduledTasks"', kind: 'execute', name: 'run_command',
+        rawInput: { CommandLine: 'cmd /c "npx vitest run src/chat/scheduledTasks"' } },
+    ].map(({ path, ...event }, order) => {
+      const structured_content = { sessionUpdate: 'tool_call', ...event,
+        ...(path ? { locations: [{ path }] } : {}),
+      }
+      return { id: `agy-${order}`, source: 'external_cli', status: 'success', name: event.title,
+        arguments: JSON.stringify({ args: event.rawInput, ...structured_content }), structured_content,
+        result_preview: 'Tool completed.',
+      }
+    })
+    chatTimeline.showConversation({ id: 'antigravity-activity', messages: [
+      { id: 'q', role: 'user', timestamp: 1, content: '检查任务列表并运行测试。' },
+      { id: 'agy-work', role: 'assistant', timestamp: 2, stream_outcome: 'completed', run_duration_ms: 14000,
+        content: '已检查任务列表并运行测试。',
+        tool_calls: tools,
+        segments: [
+          ...tools.map(({ id }, order) => ({ id: `segment-${id}`, kind: 'tool', phase: 'tool_loop', order, tool_call_id: id })),
+          { id: 'agy-answer', kind: 'text', phase: 'answer', order: tools.length, text: '已检查任务列表并运行测试。' },
+        ],
+      },
+    ] })
+  }, { conversationPath, projectPath })
+  const work = page.locator('[data-message-id="agy-work"]')
+  await work.getByRole('button', { name: /^Worked/, expanded: false }).click()
+  const cluster = work.locator('[data-tool-call-cluster]')
+  const summary = cluster.locator(':scope > button')
+  if (await summary.getAttribute('aria-expanded') === 'false') await summary.click()
+  const activity = cluster.locator('[data-work-scroll]')
+  await expect(activity).toBeVisible()
+  await page.screenshot({ path: testInfo.outputPath('antigravity-activity.png'), animations: 'disabled' })
+
+  await expect(activity.getByRole('button', { name: 'Read', exact: true })).toBeVisible()
+  await expect(activity.getByTitle(conversationPath)).toHaveText('conv_example.json')
+  await expect(activity.getByRole('button', { name: 'Edit', exact: true })).toBeVisible()
+  await expect(activity.getByTitle(projectPath)).toHaveText('src/chat/scheduledTasks/ScheduledTasksCenter.tsx')
+  await expect(activity.getByRole('button', { name: 'Write', exact: true })).toBeVisible()
+  await expect(activity.getByRole('button', { name: 'Grep schedule', exact: true })).toBeVisible()
+  await expect(activity.getByRole('button', { name: 'Run npx vitest run src/chat/scheduledTasks', exact: true })).toBeVisible()
+  await expect(activity.getByRole('button', { name: 'Read', exact: true }).locator('svg.lucide-eye')).toBeVisible()
+  await expect(activity.getByRole('button', { name: 'Edit', exact: true }).locator('svg.lucide-pencil')).toBeVisible()
+  await expect(activity.getByRole('button', { name: 'Write', exact: true }).locator('svg.lucide-file-pen-line')).toBeVisible()
+  await expect(activity.getByRole('button', { name: /^Run npx vitest/ }).locator('svg.lucide-square-terminal')).toBeVisible()
+  await expect(activity).not.toContainText('"Path"')
+  await activity.getByRole('button', { name: 'Read', exact: true }).click()
+  await expect(activity.getByText(conversationPath, { exact: true })).toBeVisible()
+  await expect(activity.getByText('Tool completed.', { exact: true })).toBeVisible()
+  await activity.getByRole('button', { name: 'Edit', exact: true }).click()
+  await expect(activity.getByText(/"Target":\s*"old value"/)).toBeVisible()
+  await summary.click()
+  await expect(summary).toContainText('编辑 2 个文件和执行 1 条命令')
+
+  await page.evaluate(path => {
+    chatTimeline.switchTo('alpha')
+    chatTimeline.beginTool({
+      name: 'File src/chat/scheduledTasks/ScheduledTasksCenter.tsx',
+      argumentsPreview: '{"args":{"Path":',
+      structuredContent: { sessionUpdate: 'tool_call', kind: 'read',
+        locations: [{ path }], rawInput: { Path: path, StartLine: 5, EndLine: 12 },
+      },
+    })
+  }, projectPath)
+  const running = page.locator('[data-tool-call-cluster]')
+  await expect(running.getByText('Read', { exact: true })).toBeVisible()
+  if (await running.locator(':scope > button').getAttribute('aria-expanded') === 'false') {
+    await running.locator(':scope > button').click()
+  }
+  await expect(running.getByTitle(projectPath)).toHaveText('src/chat/scheduledTasks/ScheduledTasksCenter.tsx L5-12')
+})
+
+test('shows an agent message once during delivery and after reopening its turn', async ({ page }) => {
+  await open(page)
+  const name = 'mcp__Kivio-server__tool_call'
+  const text = 'Read the **full report** before continuing.'
+  const rich = { id: 'deliver-1', name: 'send_to_user', source: 'mcp', server_id: 'Kivio-server',
+    status: 'success', arguments: '{}', structured_content: { kivioMessage: text } }
+  await page.evaluate(({ name, text, rich }) => {
+    const args = JSON.stringify({ name: 'send_to_user', arguments: { message: text } })
+    chatTimeline.beginTool({ name, argumentsPreview: args })
+    chatTimeline.updateTool({ id: rich.id, toolCallId: rich.id, name: rich.name, source: rich.source,
+      serverId: rich.server_id, status: rich.status, structuredContent: rich.structured_content })
+    chatTimeline.updateTool({ name, argumentsPreview: args, status: 'success',
+      structuredContent: { kivioMcpResult: { sent: true, message_id: rich.id } } })
+  }, { name, text, rich })
+  const markdown = page.getByText('full report', { exact: true })
+  await expect(markdown).toHaveCount(1)
+  await expect(markdown).toBeVisible()
+  await expect(page.getByText('Send to user', { exact: true })).toHaveCount(0)
+
+  await page.reload()
+  await page.waitForFunction(() => window.chatTimeline)
+  await page.evaluate(rich => chatTimeline.showConversation({
+    id: 'alpha', title: 'Reopened', created_at: 1, updated_at: 2,
+    messages: [{ id: 'prompt', role: 'user', content: 'Send the report', timestamp: 1 }, {
+      id: 'saved', role: 'assistant', content: 'Final answer.', timestamp: 2, stream_outcome: 'completed',
+      tool_calls: [{ ...rich, id: 'tool-1' }], segments: [
+        { id: 'before-answer', kind: 'tool', phase: 'tool_loop', order: 0, tool_call_id: 'tool-1' },
+        { id: 'after-delivery', kind: 'text', phase: 'answer', order: 1, text: 'Final answer.' },
+      ],
+    }],
+  }), rich)
+  const answer = page.getByText('Final answer.', { exact: true })
+  await expect(markdown).toHaveCount(1)
+  await expect(markdown).toBeVisible()
+  await expect(answer).toBeVisible()
+  expect((await markdown.boundingBox()).y).toBeLessThan((await answer.boundingBox()).y)
+})
+
+test('places a live delegation under Working and replaces its tool row', async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 952, height: 439 })
+  await page.addInitScript(() => {
+    window.delegatedChildren = []
+    window.__TAURI_INTERNALS__ = {
+      transformCallback: callback => { window.delegationChanged = callback; return 1 },
+      invoke: async command => command === 'chat_get_delegation_projection'
+        ? { children: structuredClone(window.delegatedChildren), parent: null } : null,
+    }
+    window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} }
+  })
+  await open(page)
+  await page.evaluate(() => chatTimeline.showConversation({
+    id: 'alpha', title: 'Parent', created_at: 1, updated_at: 2,
+    messages: [{ id: 'question', role: 'user', content: '你派codex去查一下最新的ai新闻', timestamp: 1 }],
+  }))
+  const dispatch = {
+    name: 'mcp__Kivio-server__delegate_task',
+    argumentsPreview: JSON.stringify({ agent: 'codex', title: '查询最新AI新闻', task: '查询最新AI新闻' }),
+  }
+  await page.evaluate(tool => chatTimeline.beginTool(tool), dispatch)
+  const working = page.getByRole('button', { name: 'Working', exact: true })
+  const rawCall = page.getByText('Delegate task', { exact: true })
+  await expect(rawCall).toBeVisible()
+  await page.evaluate(() => {
+    window.delegatedChildren = [{
+      taskId: 'news-task', threadId: 'news-chat', parentMessageId: 'active-assistant',
+      title: '查询最新AI新闻', runtime: 'codex', model: null, status: 'running', waitingForInput: false,
+      activity: null, result: null, error: null, createdAt: Date.now(), startedAt: Date.now(), finishedAt: null,
+    }]
+    window.delegationChanged({ event: 'chat-delegation-changed', id: 1, payload: null })
+  })
+  const child = page.locator('[data-subagent-group]').getByRole('button', { name: '查询最新AI新闻', exact: true })
+  await expect(child).toBeVisible()
+  await expect(working).toBeVisible()
+  expect((await child.boundingBox()).y).toBeGreaterThan((await working.boundingBox()).y)
+  await expect(rawCall).toHaveCount(0)
+  await page.screenshot({ path: testInfo.outputPath('live-delegation.png'), animations: 'disabled' })
+
+  await page.evaluate(tool => {
+    chatTimeline.updateTool({ ...tool, status: 'success', structuredContent: {
+      kivioMcpResult: { id: 'news-task', thread_id: 'news-chat', status: 'running' },
+    } })
+    chatTimeline.updateTool({ ...tool, id: 'rejected', toolCallId: 'rejected', status: 'error',
+      resultPreview: 'Target rejected a separate dispatch' })
+  }, dispatch)
+  await expect(rawCall).toHaveCount(1)
+  await expect(child).toHaveCount(1)
+  expect((await rawCall.boundingBox()).y).toBeGreaterThan((await child.boundingBox()).y)
+  await expect(rawCall).toBeVisible()
+})
+
+test('groups parallel Kivio subagents before any CLI tool receipt arrives', async ({ page }) => {
+  await page.addInitScript(() => {
+    const child = {
+      parentMessageId: 'dispatch', status: 'running', waitingForInput: false,
+      activity: null, result: null, error: null, model: null, createdAt: 1,
+      startedAt: Date.now(), finishedAt: null,
+    }
+    window.delegatedChildren = [
+      { ...child, taskId: 'review', threadId: 'review-chat', title: 'Review with Pi', runtime: 'pi', activity: 'Reading sources' },
+      { ...child, taskId: 'verify', threadId: 'verify-chat', title: 'Verify with Codex', runtime: 'codex', waitingForInput: true },
+    ]
+    window.__TAURI_INTERNALS__ = {
+      transformCallback: () => 1,
+      invoke: async (command, { conversationId } = {}) =>
+        command === 'chat_get_delegation_projection' && conversationId === 'alpha'
+          ? { children: structuredClone(window.delegatedChildren), parent: null } : null,
+    }
+    window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} }
+  })
+  await page.goto(fixture)
+  await page.evaluate(() => window.chatTimeline.showConversation({
+    id: 'alpha', title: 'Parent', created_at: 1, updated_at: 2,
+    messages: [
+      { id: 'question', role: 'user', content: 'Review and verify in parallel', timestamp: 1 },
+      { id: 'dispatch', role: 'assistant', content: 'Both checks have started.', timestamp: 2 },
+      { id: 'next-reply', role: 'assistant', content: 'I can continue here.', timestamp: 3 },
+    ],
+  }))
+  const origin = page.locator('[data-message-id="dispatch"] [data-subagent-group]')
+  const group = origin.getByRole('button', { name: /2 subagents|2 个子代理/ })
+  await expect(group).toHaveAttribute('aria-expanded', 'false')
+  await expect(group).toContainText(/awaiting input|等待确认/i)
+  await expect(origin).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)')
+  await expect(origin).toHaveCSS('border-width', '0px')
+  await group.hover()
+  await expect(group).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)')
+  await group.press('Enter')
+  await expect(origin.getByText('Reading sources')).toBeVisible()
+  await expect(origin.getByText('Verify with Codex')).toBeVisible()
+  const rows = origin.getByRole('list')
+  await expect(rows).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)')
+  await expect(rows).toHaveCSS('border-width', '0px')
+  const heading = await group.boundingBox()
+  const child = await rows.getByRole('listitem').first().boundingBox()
+  expect(child.x).toBeGreaterThan(heading.x)
+  await rows.getByRole('listitem').first().hover()
+  const preview = origin.locator('.kv-subagent-hover')
+  await expect(preview).toHaveCSS('opacity', '1')
+  await expect(preview).toContainText('Reading sources')
+  await page.keyboard.press('Escape')
+  await expect(preview).toHaveCount(0)
+  await expect(page.locator('[data-message-id="next-reply"] [data-subagent-group]')).toHaveCount(0)
+  await page.evaluate(() => {
+    Object.assign(window.delegatedChildren[0], {
+      status: 'completed', activity: null, result: 'Pi verified the sources.', finishedAt: Date.now(),
+    })
+  })
+  await expect(origin.getByText('Pi verified the sources.')).toBeVisible()
+})
+
+test('keeps a batch delegation expanded after its message is recycled', async ({ page }) => {
+  await page.addInitScript(() => {
+    const children = ['Review with Pi', 'Verify with Codex'].map((title, index) => ({
+      taskId: `task-${index}`, threadId: `child-${index}`, parentMessageId: 'dispatch',
+      title, status: 'completed', waitingForInput: false, activity: null, result: 'Task complete',
+      error: null, model: null, runtime: index === 0 ? 'pi' : 'codex', createdAt: 1, startedAt: 1, finishedAt: 2,
+    }))
+    window.__TAURI_INTERNALS__ = {
+      transformCallback: () => 1,
+      invoke: async command => command === 'chat_get_delegation_projection' ? { children, parent: null } : null,
+    }
+    window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} }
+  })
+  await page.goto(fixture)
+  await page.waitForFunction(() => window.chatTimeline)
+  await page.evaluate(() => {
+    const batch = {
+      id: 'batch', name: 'mcp__Kivio-server__create_threads', source: 'external_cli', status: 'success',
+      arguments: JSON.stringify({ threads: [
+        { title: 'Review with Pi', prompt: 'Review' }, { title: 'Verify with Codex', prompt: 'Verify' },
+      ] }),
+      result_preview: JSON.stringify({ structuredContent: { threads: [0, 1].map(index => ({
+        id: `task-${index}`, thread_id: `child-${index}`, status: 'queued', index,
+      })) } }),
+    }
+    const history = Array.from({ length: 48 }, (_, index) => ({
+      id: `history-${index}`, role: index % 2 === 0 ? 'user' : 'assistant', timestamp: index + 20,
+      content: Array.from({ length: 10 }, (_, line) => `Historical paragraph ${index}-${line}`).join('\n\n'),
+    }))
+    window.chatTimeline.showConversation({ id: 'alpha', title: 'Parent', created_at: 1, updated_at: 2, messages: [
+      { id: 'question', role: 'user', content: 'Review and verify in parallel', timestamp: 1 },
+      { id: 'dispatch', role: 'assistant', content: 'Both checks have started.', timestamp: 2,
+        stream_outcome: 'completed', tool_calls: [batch], segments: [
+          { id: 'batch-step', kind: 'tool', phase: 'tool_loop', order: 0, tool_call_id: 'batch' },
+          { id: 'final', kind: 'text', phase: 'answer', order: 1, text: 'Both checks have started.' },
+        ],
+      },
+      ...history,
+    ] })
+  })
+  await page.locator(viewport).evaluate(node => { node.scrollTop = 0 })
+  const origin = page.locator('[data-message-id="dispatch"]')
+  const group = origin.getByRole('button', { name: /2 subagents|2 个子代理/ })
+  await expect(group).toHaveAttribute('aria-expanded', 'false')
+  await group.click()
+  await expect(group).toHaveAttribute('aria-expanded', 'true')
+  await expect(origin.getByText('Review with Pi', { exact: true })).toHaveCount(1)
+  await expect(origin.getByText('Verify with Codex', { exact: true })).toHaveCount(1)
+  await page.getByRole('button', { name: /第 25 轮|Turn 25\b/ }).click()
+  await expect(origin).toHaveCount(0)
+  await page.getByRole('button', { name: /第 1 轮|Turn 1\b/ }).click()
+  await expect(group).toHaveAttribute('aria-expanded', 'true')
+  await expect(origin.getByText('Review with Pi', { exact: true })).toBeVisible()
+})
+
+test('opens a child conversation from its Kivio MCP receipt in the chat timeline', async ({ page }) => {
+  await page.addInitScript(() => {
+    const runtime = { kind: 'external', externalAgentId: 'codex' }
+    localStorage.setItem('kivio-chat-dev-conversations', JSON.stringify([
+      {
+        id: 'conv_parent', title: 'Kivio parent', created_at: 1, updated_at: 2, revision: 1,
+        provider_id: '', model: '', agent_runtime: runtime,
+        messages: [
+          { id: 'parent-prompt', role: 'user', content: 'Open a separate conversation for the release notes', timestamp: 1 },
+          {
+            id: 'parent-answer', role: 'assistant', content: 'The release notes conversation is ready.', timestamp: 2,
+            stream_outcome: 'completed',
+            tool_calls: [{
+              id: 'create', name: 'mcp__Kivio-server__tool_call', source: 'external_cli', status: 'success',
+              arguments: JSON.stringify({ name: 'kivio_thread_launch', arguments: { title: 'Release notes' } }),
+              result_preview: JSON.stringify({ structuredContent: { thread_id: 'conv_release_notes' } }),
+            }],
+            segments: [
+              { id: 'create-step', kind: 'tool', phase: 'tool_loop', order: 0, tool_call_id: 'create' },
+              { id: 'final', kind: 'text', phase: 'answer', order: 1, text: 'The release notes conversation is ready.' },
+            ],
+          },
+        ],
+      },
+      {
+        id: 'conv_release_notes', title: 'Release notes', created_at: 1, updated_at: 1, revision: 1,
+        provider_id: '', model: '', agent_runtime: runtime,
+        messages: [{ id: 'child-prompt', role: 'user', content: 'Review the release notes draft', timestamp: 1 }],
+      },
+    ]))
+  })
+  await page.goto('/#chat')
+  await page.getByRole('button', { name: 'Kivio parent', exact: true }).click()
+  const child = page.locator(viewport).getByRole('button', { name: /打开 Release notes|Open Release notes/ })
+  await expect(child).toBeVisible()
+  await child.click()
+  await expect(page).toHaveURL(/#chat\/conv_release_notes$/)
+  await expect(page.getByText('Review the release notes draft', { exact: true })).toBeVisible()
+})
+
+test('keeps the chat column and workspace panel steady while restoring a project conversation', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'no-preference' })
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.addInitScript(() => {
     localStorage.setItem('kivio-chat-workspace-panel', 'true')
@@ -12,7 +520,7 @@ test('keeps the chat column in place while restoring a project conversation', as
       { id: 'project', name: 'Project', root_path: 'C:/project', created_at: 1, updated_at: 1 },
     ]))
     localStorage.setItem('kivio-chat-dev-conversations', JSON.stringify(['alpha', 'bravo'].map(id => ({
-      id, title: id, revision: 1, created_at: 1, updated_at: 2, project_id: 'project', provider_id: '', model: '',
+      id, title: id, revision: 1, created_at: 1, updated_at: 2, project_id: 'project', folder: 'Project', provider_id: '', model: '',
       agent_runtime: { kind: 'external', externalAgentId: 'codex', externalModel: 'gpt-5.5' },
       messages: [{ id: id + '-question', role: 'user', content: id + ' question', timestamp: 1 }],
     }))))
@@ -20,6 +528,21 @@ test('keeps the chat column in place while restoring a project conversation', as
   await page.goto('/#chat')
   const select = id => page.getByRole('button', { name: id, exact: true }).click()
   const workspace = page.locator('[data-workspace-panel][data-inline]')
+  await page.evaluate(async () => {
+    const { dockApi } = await import('/src/chat/dock/api.ts')
+    dockApi.resolveCwd = async conversationId => {
+      if (conversationId === 'alpha' && window.pauseWorkspaceCwd) {
+        await new Promise(resolve => { window.finishWorkspaceCwd = resolve })
+      }
+      return 'C:/project'
+    }
+    dockApi.availableEditors = async () => ['vscode']
+    dockApi.gitBranches = async () => ({ branches: [], remotes: ['origin'], remoteBranches: [], defaultBranch: 'main' })
+    dockApi.gitSnapshot = async workdir => ({
+      state: { status: 'ready', repoRoot: workdir, head: 'main', upstream: 'origin/main', ahead: 15, behind: 0, stashCount: 0, entries: [] },
+      diffStat: { filesChanged: 1, additions: 28, deletions: 0, files: [] },
+    })
+  })
   const chatLayout = () => page.locator('.chat-main-pane').evaluate(pane => {
     const bounds = selector => {
       const { left, width } = pane.querySelector(selector).getBoundingClientRect()
@@ -31,10 +554,25 @@ test('keeps the chat column in place while restoring a project conversation', as
   await expect(page.getByText('alpha question', { exact: true })).toBeVisible()
   await select('bravo')
   await expect(page.getByText('bravo question', { exact: true })).toBeVisible()
-  await expect(workspace).toBeVisible()
+  const editor = workspace.getByText('用 VS Code 打开', { exact: true })
+  const branch = workspace.getByText('main', { exact: true })
+  const diff = workspace.getByText('+28', { exact: true })
+  await expect(editor).toBeVisible()
+  await expect(branch).toBeVisible()
+  await expect(diff).toBeVisible()
+  await diff.evaluate(stat => Promise.all(
+    stat.parentElement.getAnimations().map(animation => animation.finished),
+  ))
   const settledLayout = await chatLayout()
 
   await page.evaluate(async () => {
+    window.pauseWorkspaceCwd = true
+    window.workspaceAnimations = []
+    document.addEventListener('animationstart', event => {
+      if (event.target.closest('[data-workspace-panel][data-inline]')) {
+        window.workspaceAnimations.push(event.animationName)
+      }
+    })
     const { chatApi } = await import('/src/chat/api.ts')
     const sync = chatApi.syncConversation
     chatApi.syncConversation = async (...args) => {
@@ -44,14 +582,23 @@ test('keeps the chat column in place while restoring a project conversation', as
   })
   await select('alpha')
   await page.waitForFunction(() => window.finishWorkspaceReplay)
+  await page.waitForFunction(() => window.finishWorkspaceCwd)
   await expect(page.getByText('alpha question', { exact: true })).toBeVisible()
   expect(await chatLayout()).toEqual(settledLayout)
-  await expect(workspace).toBeVisible()
+  await expect(editor).toBeVisible()
+  await expect(branch).toBeVisible()
+  await expect(diff).toBeVisible()
   await expect(workspace).toHaveAttribute('inert', '')
   await page.evaluate(() => window.finishWorkspaceReplay())
+  await expect(page.getByRole('button', { name: '在新窗口打开', exact: true })).toBeEnabled()
+  await expect(workspace).toHaveAttribute('inert', '')
+  await page.evaluate(() => window.finishWorkspaceCwd())
   await expect(page.getByRole('button', { name: '工作区', exact: true })).toBeEnabled()
   await expect(workspace).not.toHaveAttribute('inert')
   expect(await chatLayout()).toEqual(settledLayout)
+  expect(await page.evaluate(() => new Promise(resolve => {
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve(window.workspaceAnimations)))
+  }))).toEqual([])
 })
 
 test('keeps the target model and effort visible throughout a conversation switch', async ({ page }) => {

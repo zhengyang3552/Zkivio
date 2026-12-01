@@ -26,6 +26,7 @@ type PopoutTitlebarProps = {
   /** 关联项目且有工作目录时显示工作区面板；弹出窗口始终以浮层打开。 */
   workdir: string
   projectName: string | null
+  onOpenConversation?: (id: string) => void
   historyBranches?: HistoryBranchActions | null
   lang: Lang
 }
@@ -45,6 +46,7 @@ function TitlebarPills({
   busy,
   workdir,
   projectName,
+  onOpenConversation,
   historyBranches,
   lang,
 }: PopoutTitlebarProps) {
@@ -109,9 +111,12 @@ function TitlebarPills({
           workdir={workdir}
           projectName={projectName}
           conversationId={conversation?.id ?? null}
+          conversationMessages={conversation?.messages}
+          externalAgentId={runtime.kind === 'external' ? runtime.externalAgentId ?? undefined : undefined}
           dockOpen={false}
           lang={lang}
           inlineAllowed={false}
+          onOpenConversation={onOpenConversation}
           historyBranches={historyBranches}
         />
       )}

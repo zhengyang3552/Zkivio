@@ -697,6 +697,13 @@ pub async fn resolve_binary(def: &RuntimeAgentDef) -> Option<PathBuf> {
     try_resolve_binary(def).await.ok().flatten()
 }
 
+pub(crate) async fn external_agent_available(def: &RuntimeAgentDef, local_only: bool) -> bool {
+    !crate::external_agents::overrides::is_disabled(def.id)
+        && resolve_binary(def)
+            .await
+            .is_some_and(|path| !local_only || !crate::external_agents::wsl::is_wsl_target(path))
+}
+
 pub(super) async fn try_resolve_binary(
     def: &RuntimeAgentDef,
 ) -> Result<Option<PathBuf>, CliSpawnInterrupted> {
@@ -704,12 +711,36 @@ pub(super) async fn try_resolve_binary(
     // 与实际跑的东西对不上，比诚实报「未安装」更难查。
     if let Some(path) = crate::external_agents::overrides::custom_path(def.id) {
         let path = crate::external_agents::wsl::normalize_custom_path(path).await;
+        if !crate::external_agents::wsl::is_wsl_target(&path) && !path.is_file() {
+            return Ok(None);
+        }
         return Ok(probe_executable_cached(&path, def.version_args)
             .await?
             .then_some(path));
     }
     for candidate in std::iter::once(def.bin).chain(def.fallback_bins.iter().copied()) {
         for path in which_all(candidate).await {
+            if probe_executable_cached(&path, def.version_args).await? {
+                return Ok(Some(path));
+            }
+        }
+    }
+    if def.id == "claude" {
+        let launcher = if cfg!(windows) {
+            ".local/bin/claude.exe"
+        } else {
+            ".local/bin/claude"
+        };
+        let native = directories::UserDirs::new().map(|dirs| dirs.home_dir().join(launcher));
+        if let Some(path) = native.filter(|path| path.is_file()) {
+            if probe_executable_cached(&path, def.version_args).await? {
+                return Ok(Some(path));
+            }
+        }
+        // The npm install plan can succeed before its prefix appears on the desktop process's PATH.
+        if let Some(path) =
+            super::installer::find_global_npm_agent(def, &std::env::vars_os().collect()).await
+        {
             if probe_executable_cached(&path, def.version_args).await? {
                 return Ok(Some(path));
             }

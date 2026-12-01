@@ -50,6 +50,7 @@ serde_yaml = { package = "serde_yaml_ng", version = "0.10" }
 yaml-edit = { version = "0.3.6", default-features = false }
 # OpenCode 官方配置允许 JSONC；与 cc-switch 一样用 JSON5 解析器兼容注释与尾逗号。
 json5 = "0.4"
+jsonc-parser = { version = "0.34", features = ["cst"] }
 schemars = "1.2.2"
 ts-rs = { version = "12.0.1", features = ["serde-json-impl"] }
 # gzip：api.rs 请求体压缩开关 + rapidocr 模型解包（跨平台）
@@ -88,10 +89,10 @@ rcgen = "0.13"
 
 # HTTP 客户端与异步运行时
 reqwest = { version = "0.13", features = ["json", "rustls", "multipart", "form", "stream", "socks"] }
-tokio = { version = "1", features = ["time", "process", "io-util", "net", "sync", "rt-multi-thread", "macros", "fs"] }
+tokio = { version = "1", features = ["time", "process", "io-std", "io-util", "net", "sync", "rt-multi-thread", "macros", "fs"] }
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 quick-xml = { version = "0.41", features = ["serialize"] }
-tokio-util = { version = "0.7", features = ["io"] }
+tokio-util = { version = "0.7", features = ["codec", "io"] }
 scraper = "0.23"
 html-escape = "0.2"
 regex = "1"

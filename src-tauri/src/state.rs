@@ -196,7 +196,7 @@ impl AppState {
             &usage_dir,
             settings.chat_tools.request_debug_enabled,
         );
-        let provider_runtime = crate::chat::provider_runtime::ProviderRuntimeState::new(&settings);
+        let provider_runtime = crate::chat::provider_runtime::ProviderRuntimeState::default();
         AppState {
             settings: RwLock::new(settings),
             settings_transaction: std::sync::Mutex::new(()),
@@ -266,13 +266,16 @@ impl AppState {
         self.http.get()
     }
 
-    /// 该供应商应当使用的 HTTP 客户端。代理统一由全局网络代理设置决定；
     /// OAuth 供应商使用禁止重定向的推理客户端。
     pub fn client_for(&self, provider: &crate::settings::ModelProvider) -> Client {
+        let mode = provider.request.proxy_mode;
         if provider.request.oauth.is_some() {
-            return crate::provider_oauth::inference_client();
+            return crate::provider_oauth::inference_client(mode);
         }
-        self.http()
+        match mode {
+            crate::settings::ProviderProxyMode::Inherit => self.http(),
+            crate::settings::ProviderProxyMode::Direct => crate::api::direct_http_client(),
+        }
     }
 
     /// 安全读取设置（锁中毒时返回内部数据，不 panic）
@@ -615,12 +618,16 @@ mod tests {
         test_app_state()
     }
 
+    fn test_keys(count: usize) -> Vec<String> {
+        (0..count).map(|i| i.to_string()).collect()
+    }
+
     #[test]
     fn pick_active_key_returns_none_when_total_zero() {
         let st = test_state();
         assert_eq!(
             st.provider_runtime()
-                .pick_active_key("p", 0, &HashSet::new()),
+                .pick_active_key("p", &test_keys(0), &HashSet::new()),
             None
         );
     }
@@ -872,7 +879,7 @@ mod tests {
         let st = test_state();
         assert_eq!(
             st.provider_runtime()
-                .pick_active_key("p", 3, &HashSet::new()),
+                .pick_active_key("p", &test_keys(3), &HashSet::new()),
             Some(0)
         );
     }
@@ -913,25 +920,25 @@ mod tests {
     }
 
     #[test]
-    fn pick_active_key_prefers_last_known_good_idx() {
+    fn successful_backup_does_not_override_list_priority() {
         let st = test_state();
-        st.provider_runtime().mark_key_ok("p", 2);
+        st.provider_runtime().mark_key_ok("p", "2");
         assert_eq!(
             st.provider_runtime()
-                .pick_active_key("p", 3, &HashSet::new()),
-            Some(2)
+                .pick_active_key("p", &test_keys(3), &HashSet::new()),
+            Some(0)
         );
     }
 
     #[test]
-    fn prefer_key_sets_active_and_clears_cooldowns() {
+    fn cooldown_follows_the_key_when_order_changes() {
         let st = test_state();
-        st.provider_runtime().mark_key_failed("p", 1);
-        st.provider_runtime().prefer_key("p", 1);
+        st.provider_runtime().mark_key_failed("p", "0");
+        let keys = ["1".to_owned(), "0".to_owned()];
         assert_eq!(
             st.provider_runtime()
-                .pick_active_key("p", 3, &HashSet::new()),
-            Some(1)
+                .pick_active_key("p", &keys, &HashSet::new()),
+            Some(0)
         );
     }
 
@@ -942,7 +949,8 @@ mod tests {
         tried.insert(0);
         // active 是 0（没记录过 ok），但 0 已 tried → 应返回 1（环绕扫描下一个）
         assert_eq!(
-            st.provider_runtime().pick_active_key("p", 3, &tried),
+            st.provider_runtime()
+                .pick_active_key("p", &test_keys(3), &tried),
             Some(1)
         );
     }
@@ -950,11 +958,11 @@ mod tests {
     #[test]
     fn pick_active_key_skips_cooled_down_indices() {
         let st = test_state();
-        st.provider_runtime().mark_key_failed("p", 0); // 0 进入冷却
-                                                       // active 默认 0；0 在冷却 → 应跳到 1
+        st.provider_runtime().mark_key_failed("p", "0"); // 0 进入冷却
+                                                         // active 默认 0；0 在冷却 → 应跳到 1
         assert_eq!(
             st.provider_runtime()
-                .pick_active_key("p", 3, &HashSet::new()),
+                .pick_active_key("p", &test_keys(3), &HashSet::new()),
             Some(1)
         );
     }
@@ -963,13 +971,13 @@ mod tests {
     fn pick_active_key_falls_back_to_cooled_when_all_cooled_but_untried() {
         let st = test_state();
         // 三个 key 全部冷却
-        st.provider_runtime().mark_key_failed("p", 0);
-        st.provider_runtime().mark_key_failed("p", 1);
-        st.provider_runtime().mark_key_failed("p", 2);
+        st.provider_runtime().mark_key_failed("p", "0");
+        st.provider_runtime().mark_key_failed("p", "1");
+        st.provider_runtime().mark_key_failed("p", "2");
         // 但都没试过 → 兜底返回某个 idx（不是 None），让用户至少有 key 用
         assert!(st
             .provider_runtime()
-            .pick_active_key("p", 3, &HashSet::new())
+            .pick_active_key("p", &test_keys(3), &HashSet::new())
             .is_some());
     }
 
@@ -980,24 +988,28 @@ mod tests {
         tried.insert(0);
         tried.insert(1);
         tried.insert(2);
-        assert_eq!(st.provider_runtime().pick_active_key("p", 3, &tried), None);
+        assert_eq!(
+            st.provider_runtime()
+                .pick_active_key("p", &test_keys(3), &tried),
+            None
+        );
     }
 
     #[test]
     fn mark_key_ok_clears_cooldown() {
         let st = test_state();
-        st.provider_runtime().mark_key_failed("p", 0);
+        st.provider_runtime().mark_key_failed("p", "0");
         // 此时 0 在冷却
         assert_ne!(
             st.provider_runtime()
-                .pick_active_key("p", 2, &HashSet::new()),
+                .pick_active_key("p", &test_keys(2), &HashSet::new()),
             Some(0)
         );
         // 标记成功后冷却被清除 + active 设为 0
-        st.provider_runtime().mark_key_ok("p", 0);
+        st.provider_runtime().mark_key_ok("p", "0");
         assert_eq!(
             st.provider_runtime()
-                .pick_active_key("p", 2, &HashSet::new()),
+                .pick_active_key("p", &test_keys(2), &HashSet::new()),
             Some(0)
         );
     }
@@ -1005,11 +1017,11 @@ mod tests {
     #[test]
     fn cooldowns_are_per_provider() {
         let st = test_state();
-        st.provider_runtime().mark_key_failed("p1", 0);
+        st.provider_runtime().mark_key_failed("p1", "0");
         // p1 idx 0 冷却不影响 p2 idx 0
         assert_eq!(
             st.provider_runtime()
-                .pick_active_key("p2", 2, &HashSet::new()),
+                .pick_active_key("p2", &test_keys(2), &HashSet::new()),
             Some(0)
         );
     }
@@ -1019,10 +1031,10 @@ mod tests {
         // 用户原来有 5 个 key，active=4；删了 3 个，现在 total=2
         // pick_active_key 应该 clamp 到 total-1，不 panic
         let st = test_state();
-        st.provider_runtime().mark_key_ok("p", 4);
+        st.provider_runtime().mark_key_ok("p", "4");
         let result = st
             .provider_runtime()
-            .pick_active_key("p", 2, &HashSet::new());
+            .pick_active_key("p", &test_keys(2), &HashSet::new());
         assert!(result.is_some());
         assert!(result.unwrap() < 2);
     }

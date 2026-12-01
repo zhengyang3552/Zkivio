@@ -18,11 +18,8 @@ pub(super) fn resolve_reply_provider<'a>(
     let provider = settings
         .get_provider(provider_id)
         .ok_or_else(|| "Chat provider not found".to_string())?;
-    if !provider.authentication_ready() {
-        return Err(crate::chat::format_chat_login_required_error(
-            &provider.name,
-        ));
-    }
+    provider
+        .require_authentication(|| crate::chat::format_chat_login_required_error(&provider.name))?;
     if model.trim().is_empty() {
         return Err(crate::chat::chat_missing_model_error());
     }
@@ -100,8 +97,12 @@ impl<'a> ChatSendReservation<'a> {
         self.interruption_epoch
     }
 
+    pub(super) fn id(&self) -> &str {
+        &self.run_id
+    }
+
     /// Queued variant: waits while the conversation is replying, then reserves.
-    pub(super) async fn acquire_when_idle(state: &'a AppState, conversation_id: &str) -> Self {
+    pub(crate) async fn acquire_when_idle(state: &'a AppState, conversation_id: &str) -> Self {
         let run_id = format!("chat-send-reservation-{}", Uuid::new_v4());
         let interruption_epoch = state
             .chat_runtime()
@@ -144,7 +145,7 @@ impl<'a> ChatReplyGuard<'a> {
     ) -> Option<Self> {
         if !state
             .chat_runtime()
-            .try_begin_reply(conversation_id, run_id)
+            .try_register_reply(conversation_id, run_id, Some(generation))
         {
             return None;
         }

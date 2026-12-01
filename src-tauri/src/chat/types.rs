@@ -292,6 +292,8 @@ pub enum GoalStatus {
 pub struct GoalCriterion {
     pub id: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_evidence_kind: Option<GoalEvidenceKind>,
     #[serde(default)]
     pub verified: bool,
     #[serde(default)]
@@ -300,6 +302,26 @@ pub struct GoalCriterion {
     pub evidence_kind: Option<String>,
     #[serde(default)]
     pub evidence_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalEvidenceKind {
+    ToolResult,
+    Artifact,
+    Source,
+    ModelSelfCheck,
+}
+
+impl GoalEvidenceKind {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::ToolResult => "tool_result",
+            Self::Artifact => "artifact",
+            Self::Source => "source",
+            Self::ModelSelfCheck => "model_self_check",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1060,6 +1082,9 @@ pub struct ConversationListItem {
     /// 对话分支来源（方案 B）。旧索引缺字段正常反序列化。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_from: Option<ForkOrigin>,
+    /// 独立 worktree 工作目录与分支。旧索引缺字段正常反序列化。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<ConversationWorktree>,
 }
 
 /// 侧栏全局搜索命中：在列表元数据上附带首个匹配位置，供高亮片段与跳转消息。
@@ -1348,6 +1373,7 @@ impl From<&Conversation> for ConversationListItem {
                 .map(|snapshot| snapshot.name.clone()),
             agent_runtime: conv.agent_runtime.clone(),
             forked_from: conv.forked_from.clone(),
+            worktree: conv.worktree.clone(),
         }
     }
 }

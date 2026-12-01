@@ -89,6 +89,7 @@ pub const GROK_AGENT_DEF: RuntimeAgentDef = RuntimeAgentDef {
     auth_probe_args: Some(&["models"]),
     fallback_models: FALLBACK_MODELS,
     reasoning_options: REASONING,
+    delegation: crate::external_agents::delegation::GROK,
     sandbox_options: &[
         ("ask", "工具请求时确认"),
         ("strict", "严格沙箱"),
@@ -315,7 +316,7 @@ mod tests {
             None,
             None,
             None,
-            &[],
+            None,
             None,
             &[],
         )
@@ -372,7 +373,7 @@ mod tests {
             None,
             Some("low"),
             None,
-            &[],
+            None,
             None,
             &[],
         )

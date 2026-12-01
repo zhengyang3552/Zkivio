@@ -26,7 +26,6 @@ use crate::external_agents::prompt::{
 };
 use crate::external_agents::providers::claude::append_system_prompt_file_args;
 use crate::external_agents::registry::get_agent_def;
-use crate::external_agents::session::acp::AcpMcpServer;
 use crate::external_agents::session::live::{LaunchConfig, SessionLease};
 use crate::external_agents::session::{
     persist_delivered_session, resolve_agent_resume_context, save_live_binding, stable_prompt_hash,
@@ -294,6 +293,11 @@ async fn run_external_cli_reply_owned(
             def.name
         )
     })?;
+    let workspace_only =
+        match app.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>() {
+            Some(queue) => queue.delegated_workspace_only(app, conversation, &resolved_bin)?,
+            None => false,
+        };
     let launch_identity =
         crate::external_agents::overrides::LaunchIdentity::capture(def, &resolved_bin);
     if crate::external_agents::overrides::launch_revision(def.id) != Some(launch_revision) {
@@ -380,7 +384,7 @@ async fn run_external_cli_reply_owned(
     } else {
         live_set_system_prompt(app, conversation)
     };
-    let daemon_instructions = build_external_daemon_instructions(
+    let mut daemon_instructions = build_external_daemon_instructions(
         if is_slash {
             ""
         } else {
@@ -393,6 +397,15 @@ async fn run_external_cli_reply_owned(
             .as_ref(),
         &conversation.additional_directories,
     );
+    let schedule_mcp = settings.chat_tools.native_tools.scheduled_tasks
+        && !crate::external_agents::wsl::is_wsl_target(&resolved_bin)
+        && app
+            .try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
+            .is_some();
+    if !is_slash && schedule_mcp {
+        daemon_instructions.push_str("\n\n");
+        daemon_instructions.push_str(crate::scheduled_tasks::tools::CLI_INSTRUCTIONS);
+    }
 
     // A1：部分 CLI（目前只有 claude）的系统指令走**启动 flag** 而不是 prompt 正文。
     //
@@ -639,7 +652,11 @@ async fn run_external_cli_reply_owned(
         }
     }
 
-    let mut extra_dirs = extra_allowed_dirs_for_agent(def, &settings.chat_tools.skill_scan_paths);
+    let mut extra_dirs = if workspace_only {
+        Vec::new()
+    } else {
+        extra_allowed_dirs_for_agent(def, &settings.chat_tools.skill_scan_paths)
+    };
     // 降级图片 / 文件需要 CLI 自己从磁盘读 → 把本会话附件目录加进 allowed-dir。
     if include_attachments && (!degraded_image_paths.is_empty() || !file_paths.is_empty()) {
         if let Ok(dir) = crate::chat::storage::conversation_attachments_dir(app, &conversation.id) {
@@ -954,23 +971,30 @@ async fn run_external_cli_reply_owned(
     // （`--permission-prompt-tool stdio`），从 argv 读回来就不可能与 `build_args` 分叉。
     // 没有这条 flag 的 CLI（dsh 的 `session/ask`）靠 `ask_user::needs_host` 开通道，
     // 否则问用户会卡在 `NO_PROVIDER`。
-    let approval_host = (turn_needs_approval_host(&args, def)
-        || use_chat_mcp_questions(def, &resolved_bin))
-    .then(|| ApprovalHost {
-        app,
-        state,
-        conversation_id: &conversation_id,
-        run_id: &run_id,
-        generation: run_generation,
-        agent_id: &agent_id,
-        auto_allow_tools: std::sync::atomic::AtomicBool::new(
-            permission_mode_from_args(&args).is_some_and(
-                crate::external_agents::providers::claude::claude_mode_auto_allows_tools,
-            ) || (matches!(def.run.approval, ApprovalStrategy::GrokAlwaysApprove)
-                && args.iter().any(|arg| arg == "--always-approve"))
-                || crate::external_agents::ask_user::auto_allow_ordinary_tools(&agent_id),
-        ),
-    });
+    let approval_host =
+        (turn_needs_approval_host(&args, def) || use_chat_mcp_questions(def, &resolved_bin)).then(
+            || ApprovalHost {
+                app,
+                state,
+                conversation_id: &conversation_id,
+                run_id: &run_id,
+                generation: run_generation,
+                agent_id: &agent_id,
+                auto_allow_tools: std::sync::atomic::AtomicBool::new(
+                    permission_mode_from_args(&args).is_some_and(
+                        crate::external_agents::providers::claude::claude_mode_auto_allows_tools,
+                    ) || (matches!(def.run.approval, ApprovalStrategy::GrokAlwaysApprove)
+                        && args.iter().any(|arg| arg == "--always-approve"))
+                        || crate::external_agents::ask_user::auto_allow_ordinary_tools(&agent_id)
+                        || (matches!(
+                            def.stream_format,
+                            StreamFormat::AcpJsonRpc | StreamFormat::AntigravityAcp
+                        ) && build_options.sandbox.as_deref().map(str::trim).is_none_or(
+                            |mode| mode.is_empty() || def.delegation.is_unrestricted(Some(mode)),
+                        )),
+                ),
+            },
+        );
 
     // Drain stderr concurrently with the stdout read below: keeps a full stderr pipe from
     // blocking the child, and captures failure text a silent (non-JSON, empty-stdout) run would
@@ -1006,6 +1030,10 @@ async fn run_external_cli_reply_owned(
                     &additional_dirs_key,
                 );
                 launch_config.identity = Some(launch_identity.clone());
+                // The MCP catalog is fixed when the resident CLI receives its credential.
+                if schedule_mcp {
+                    launch_config.flags.push_str("|kivio-schedule");
+                }
                 if def.stream_format == StreamFormat::CodexAppServer {
                     crate::external_agents::providers::codex::append_service_tier_fingerprint(
                         &mut launch_config.flags,
@@ -1035,12 +1063,12 @@ async fn run_external_cli_reply_owned(
                     .then(|| chrono::Utc::now().timestamp_millis());
                 let result = run_persistent_turn(
                     app,
+                    &run_id,
                     state,
                     lease,
                     run_generation,
                     conversation,
-                    &agent_id,
-                    def.stream_format,
+                    def,
                     &resolved_bin,
                     &args,
                     &cwd,
@@ -1328,6 +1356,10 @@ async fn run_external_cli_reply_owned(
             record.structured_content = Some(answer);
         }
     }
+    merge_cli_messages(
+        &mut tool_calls,
+        state.chat_protocol().take_cli_messages(&run_id),
+    );
     push_assistant_message(
         app,
         state,
@@ -1340,7 +1372,7 @@ async fn run_external_cli_reply_owned(
         } else {
             Some(reasoning)
         },
-        vec![],
+        state.chat_protocol().take_cli_artifacts(&run_id),
         tool_calls,
         vec![],
         segments,
@@ -1743,12 +1775,12 @@ struct PiRegenerateRequest {
 #[allow(clippy::too_many_arguments)]
 async fn run_persistent_turn<E, C>(
     app: &AppHandle,
+    run_id: &str,
     state: &State<'_, AppState>,
     lease: &Arc<SessionLease>,
     run_generation: u64,
     conversation: &Conversation,
-    agent_id: &str,
-    protocol: StreamFormat,
+    def: &RuntimeAgentDef,
     resolved_bin: &std::path::Path,
     args: &[String],
     cwd: &std::path::Path,
@@ -1783,6 +1815,8 @@ where
     use crate::external_agents::session::{load_live_handle, LiveSessionHandle};
 
     let conversation_id = conversation.id.as_str();
+    let agent_id = def.id;
+    let protocol = def.stream_format;
     let cwd_str = cwd.to_string_lossy().to_string();
     let protocol_tag = persistent_protocol_tag(protocol);
 
@@ -1829,13 +1863,27 @@ where
     if cancel() {
         return Err("cancelled".into());
     }
-    let mut _busy = None;
-    let reusable_control = match state.external_live_sessions().claim_control(
+    let claimed_control = state.external_live_sessions().claim_control(
         conversation_id,
         agent_id,
         &cwd_str,
         launch_config,
-    )? {
+    )?;
+    let report_connection = |connecting: bool| {
+        emit_run_event(
+            app,
+            run_id,
+            ChatRunEvent::CliConnectionUpdated {
+                agent: connecting.then(|| def.name.to_owned()),
+            },
+        );
+    };
+    let mut connecting = force_reconnect || !matches!(&claimed_control, Some((_, _, true)));
+    if connecting {
+        report_connection(true);
+    }
+    let mut _busy = None;
+    let reusable_control = match claimed_control {
         Some((control, claimed, true)) if !force_reconnect => {
             _busy = Some(claimed);
             Some(control)
@@ -1854,7 +1902,14 @@ where
         pi_regenerate.filter(|_| matches!(protocol, StreamFormat::PiRpc))
     {
         let chat_credential = if !crate::external_agents::wsl::is_wsl_target(resolved_bin) {
-            Some(crate::app_mcp::issue_chat_credential(app, conversation_id, None).await?)
+            Some(
+                crate::app_mcp::issue_chat_credential(
+                    app,
+                    conversation_id,
+                    crate::app_mcp::ChatMcpClient::Standard,
+                )
+                .await?,
+            )
         } else {
             None
         };
@@ -2165,11 +2220,13 @@ where
             &control,
             &delivery,
             &|| match launch_config.identity.as_ref() {
-                Some(identity) => identity.owner().ensure_current(
-                    get_agent_def(agent_id).ok_or("unknown external CLI")?,
-                    resolved_bin,
-                ),
+                Some(identity) => identity.owner().ensure_current(def, resolved_bin),
                 None => Ok(()),
+            },
+            || {
+                if std::mem::take(&mut connecting) {
+                    report_connection(false);
+                }
             },
             state
                 .chat_runtime()
@@ -2250,15 +2307,13 @@ where
             // the conversation forever.
             PersistentFailureAction::RetryFresh => {
                 retried_after_failure = true;
-                emit(
-                    UnifiedAgentEvent::StatusNote {
-                        text: "reconnect".to_string(),
-                    },
-                    None,
-                );
             }
         }
 
+        if !connecting {
+            connecting = true;
+            report_connection(true);
+        }
         // Removing the registry entry does not close the actor while this local sender still
         // exists. dsh now enforces one writer per native session, so wait for the old process
         // before reopening that same id after a failed turn.
@@ -2850,6 +2905,7 @@ pub(crate) async fn drive_persistent_turn<E, C>(
     control: &crate::external_agents::session::live::SessionControl,
     delivery: &crate::external_agents::session::live::TurnDelivery,
     validate_launch: &impl Fn() -> Result<(), String>,
+    on_dispatched: impl FnOnce(),
     cancelled: Option<tokio_util::sync::CancellationToken>,
     state: &AppState,
     conversation_id: &str,
@@ -2949,6 +3005,7 @@ where
             })
         })
         .ok_or_else(|| "cancelled".to_string())?;
+    on_dispatched();
 
     // 在飞的审批（可以有多条：claude 会并行调工具）。放 `FuturesUnordered` 而不是 spawn：
     // 借用 `app`/`state` 就够，不需要 `'static`，而且本函数返回时它们自然被丢弃。
@@ -3102,6 +3159,7 @@ where
                 UnifiedAgentEvent::ToolResult {
                     tool_use_id: id,
                     content: String::new(),
+                    structured_content: None,
                     is_error: false,
                 },
                 actor_id,
@@ -3354,6 +3412,7 @@ impl ApprovalHost<'_> {
         // 例外是 CLI 标了必须人工确认的安全检查（危险 `rm` 等）：bypass 下 CLI 仍然问，
         // 正是要等一个人，宿主替他点「允许」就把这道保护拆了。
         if !ask.requires_manual_approval
+            && !ask.requires_user_interaction
             && self
                 .auto_allow_tools
                 .load(std::sync::atomic::Ordering::Relaxed)
@@ -3367,7 +3426,8 @@ impl ApprovalHost<'_> {
                 always: false,
             };
         }
-        let outcome = crate::chat::commands::interaction::request_tool_approval_outcome(
+        // A generic approval form has no stable per-tool grant key.
+        let outcome = crate::chat::commands::interaction::request_scoped_tool_approval(
             self.app,
             self.state,
             self.conversation_id,
@@ -3375,6 +3435,7 @@ impl ApprovalHost<'_> {
             self.generation,
             &record,
             &ask.interaction_id,
+            ask.tool_name != crate::external_agents::session::MCP_TOOL_APPROVAL,
         )
         .await;
         // 「总是允许」也告诉 claude 自己（t3code 同款），否则它在本会话里照样每次都来问，
@@ -3579,7 +3640,7 @@ fn dsh_idle_sink(
             .external_live_sessions()
             .with_current(&conversation_id, &identity, || match effect {
                 DshIdleEffect::Event(event) => {
-                    apply_idle_dsh_event(&app, &conversation_id, event, &identity)
+                    apply_idle_external_event(&app, &conversation_id, event, &identity)
                 }
                 DshIdleEffect::Wake { text, model, usage } => {
                     let app = app.clone();
@@ -3799,7 +3860,7 @@ async fn persist_dsh_idle_ask_message(
     }
 }
 
-fn apply_idle_dsh_event(
+fn apply_idle_external_event(
     app: &AppHandle,
     conversation_id: &str,
     event: UnifiedAgentEvent,
@@ -3843,6 +3904,7 @@ fn apply_idle_dsh_event(
             preview,
             steps,
         } => {
+            let summary = (status != "running" && !preview.is_empty()).then(|| preview.clone());
             emit_live_subagent_progress(
                 app,
                 conversation_id,
@@ -3859,7 +3921,7 @@ fn apply_idle_dsh_event(
                 status,
                 preview,
                 steps,
-                None,
+                summary,
                 identity.clone(),
             ));
         }
@@ -3880,7 +3942,7 @@ fn apply_idle_dsh_event(
 
 /// 轮间到达的子代理卡更新怎么对应到卡。
 enum SubagentCardKey {
-    /// dsh / codex：精确匹配任务或子会话 id。
+    /// dsh / codex / grok：精确匹配任务、派工调用或子会话 id。
     Task(String),
     /// claude：任务帧直接带派出它的 `tool_use_id`，只认这一张卡。
     LaunchedBy(String),
@@ -4263,18 +4325,18 @@ async fn connect_persistent_session(
                 StreamFormat::ClaudeStreamJson
                     | StreamFormat::CodexAppServer
                     | StreamFormat::AcpJsonRpc
+                    | StreamFormat::AntigravityAcp
                     | StreamFormat::PiRpc
                     | StreamFormat::DshJsonRpc
             ) && !crate::external_agents::wsl::is_wsl_target(resolved_bin)
             {
-                Some(
-                    crate::app_mcp::issue_chat_credential(
-                        app,
-                        conversation_id,
-                        gemini_questions.clone(),
-                    )
-                    .await?,
-                )
+                use crate::app_mcp::ChatMcpClient;
+                let client = match gemini_questions.clone() {
+                    Some(questions) => ChatMcpClient::Gemini(questions),
+                    None if protocol == StreamFormat::AntigravityAcp => ChatMcpClient::Antigravity,
+                    None => ChatMcpClient::Standard,
+                };
+                Some(crate::app_mcp::issue_chat_credential(app, conversation_id, client).await?)
             } else {
                 None
             };
@@ -4417,23 +4479,11 @@ async fn connect_persistent_session(
                     .identified(&identity))
                 }
                 StreamFormat::AcpJsonRpc | StreamFormat::AntigravityAcp => {
-                    let mcp_servers: Vec<AcpMcpServer> = chat_credential
-                        .as_ref()
-                        .map(|credential| AcpMcpServer::Http {
-                            name: crate::app_mcp::SERVER_NAME.to_string(),
-                            url: credential.url.clone(),
-                            headers: vec![(
-                                "Authorization".to_string(),
-                                credential.authorization.clone(),
-                            )],
-                        })
-                        .into_iter()
-                        .collect();
                     let sid = resume_native
                         .as_deref()
                         .map(str::trim)
                         .filter(|id| !id.is_empty());
-                    let session = AcpSession::connect(
+                    let mut session = AcpSession::connect(
                         agent_id,
                         resolved_bin,
                         args,
@@ -4441,11 +4491,28 @@ async fn connect_persistent_session(
                         model,
                         reasoning,
                         sandbox,
-                        &mcp_servers,
+                        chat_credential.as_ref(),
                         sid,
                         additional_directories,
                     )
                     .await?;
+                    if agent_id == "grok" {
+                        let app = app.clone();
+                        let conversation_id = conversation_id.to_owned();
+                        let identity = identity.clone();
+                        session.set_late_subagent_sink(std::sync::Arc::new(move |event| {
+                            app.state::<AppState>()
+                                .external_live_sessions()
+                                .with_current(&conversation_id, &identity, || {
+                                    apply_idle_external_event(
+                                        &app,
+                                        &conversation_id,
+                                        event,
+                                        &identity,
+                                    );
+                                });
+                        }));
+                    }
                     let id = session.session_id().to_string();
                     let child_pid = session.child_pid();
                     let supports_load = session.supports_load;
@@ -4483,7 +4550,7 @@ async fn connect_persistent_session(
                             reasoning,
                             sandbox,
                             preset,
-                            mcp,
+                            chat_credential.as_ref(),
                             imported,
                         )
                         .await
@@ -4516,7 +4583,7 @@ async fn connect_persistent_session(
                         reasoning,
                         sandbox,
                         preset,
-                        mcp,
+                        chat_credential.as_ref(),
                         false,
                     )
                     .await?;
@@ -4946,12 +5013,16 @@ fn apply_unified_event(
         UnifiedAgentEvent::ToolResult {
             tool_use_id,
             content: result_content,
+            structured_content,
             is_error,
         } => {
             if let Some(idx) = tool_map.get(&tool_use_id).copied() {
                 if let Some(record) = tool_calls.get_mut(idx) {
                     apply_external_tool_result(record, &result_content, is_error, now);
                     attach_external_html_render(record, conversation_id, &result_content, is_error);
+                    if !is_error {
+                        preserve_kivio_mcp_result(record, &result_content, structured_content);
+                    }
                     // 问用户答完时留下的 `askUser` 载荷（问题 + 用户选的答案）在这里落进记录，
                     // 覆盖流解析层塞的原始入参 —— 否则消息流里那块刷新一次就只剩一行灰字。
                     if let Some(answered) = app
@@ -5168,7 +5239,26 @@ fn apply_unified_event(
                         )
                 })
             {
-                merge_subagent_progress(record, &preview, &steps, &status, &task_id);
+                if status != "running"
+                    && record
+                        .structured_content
+                        .as_ref()
+                        .is_some_and(|input| input["provider"] == "grok")
+                {
+                    apply_subagent_card_update(
+                        record,
+                        &SubagentCardKey::Task(task_id.clone()),
+                        &SubagentCardUpdate {
+                            summary: Some(preview.clone()),
+                            status: status.clone(),
+                            preview: preview.clone(),
+                            steps: steps.clone(),
+                        },
+                        now,
+                    );
+                } else {
+                    merge_subagent_progress(record, &preview, &steps, &status, &task_id);
+                }
                 emit_chat_tool_record(app, run_id, record);
                 crate::chat::protocol::emit_run_event(
                     app,
@@ -5326,6 +5416,7 @@ fn is_qualified_html_render_name(tool_name: &str) -> bool {
     // Keep old names readable in persisted CLI history.
     [
         format!("mcp__{server}__html_render"),
+        format!("mcp_{server}_html_render"),
         format!("{server}.html_render"),
         format!("{server}/html_render"),
         format!("{server}__html_render"),
@@ -5406,12 +5497,36 @@ fn attach_external_html_render(
                             .is_some_and(is_qualified_html_render_name)
                 })
             });
-    if !is_qualified_html_render_name(&record.name) && !acp_title && !acp_name && !acp_nested {
+    // agy omits the MCP result body from ACP tool updates, but includes the original arguments.
+    let antigravity_arguments = acp
+        .then(|| {
+            let name = record.name.strip_prefix("Run ").unwrap_or(&record.name);
+            let server = crate::app_mcp::SERVER_NAME;
+            let args = input.get("rawInput")?;
+            if name == format!("mcp_{server}_html_render") {
+                Some(args)
+            } else if name == format!("mcp_{server}_tool_call") && args["name"] == "html_render" {
+                args.get("arguments")
+            } else {
+                None
+            }
+        })
+        .flatten();
+    if antigravity_arguments.is_none()
+        && !is_qualified_html_render_name(&record.name)
+        && !acp_title
+        && !acp_name
+        && !acp_nested
+    {
         return;
     }
-    if let Some(reference) = render_attachment_id(result_content)
-        .and_then(|id| crate::html_render::take_pending_render(conversation_id, id))
-    {
+    let reference = match render_attachment_id(result_content) {
+        Some(id) => crate::html_render::take_pending_render(conversation_id, id),
+        None => antigravity_arguments.and_then(|args| {
+            crate::html_render::take_pending_render_by_arguments(conversation_id, args)
+        }),
+    };
+    if let Some(reference) = reference {
         if let Ok(reference) = serde_json::to_value(reference) {
             record.structured_content = Some(reference);
         }
@@ -5483,6 +5598,150 @@ fn apply_external_tool_result(
         Some(truncate_for_preview(result_content, 800))
     };
     record.completed_at = Some(now);
+}
+
+fn merge_cli_messages(tool_calls: &mut Vec<ToolCallRecord>, messages: Vec<ToolCallRecord>) {
+    for mut message in messages {
+        if let Some(call) = tool_calls.iter_mut().find(|call| {
+            call.structured_content.as_ref().is_some_and(|value| {
+                let receipt = &value["kivioMcpResult"];
+                receipt["sent"].as_bool() == Some(true)
+                    && receipt["message_id"].as_str() == Some(message.id.as_str())
+            })
+        }) {
+            // Keep the CLI segment's position when the adapter returned the delivery receipt.
+            message.id = std::mem::take(&mut call.id);
+            message.started_at = call.started_at.or(message.started_at);
+            message.completed_at = call.completed_at;
+            message.round = call.round;
+            *call = message;
+        } else {
+            tool_calls.push(message);
+        }
+    }
+}
+
+fn acp_wrapped_schedule(input: &serde_json::Value) -> bool {
+    if !matches!(
+        input["sessionUpdate"].as_str(),
+        Some("tool_call" | "tool_call_update")
+    ) {
+        return false;
+    }
+    let raw = &input["rawInput"];
+    let grok = &input["_meta"]["x.ai/tool"];
+    if grok["namespace"] == "grok_build" && grok["name"] == "use_tool" {
+        return raw["tool_name"] == "Kivio-server__tool_call"
+            && raw["tool_input"]["name"] == "schedule";
+    }
+    // Gemini's generated ID repeats the dispatcher name before a timestamp and index.
+    let qualified_id = input["toolCallId"]
+        .as_str()
+        .and_then(|id| id.strip_prefix("mcp_Kivio-server_tool_call__mcp_Kivio-server_tool_call_"))
+        .and_then(|tail| tail.split_once('_'))
+        .is_some_and(|(stamp, index)| {
+            [stamp, index]
+                .into_iter()
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        });
+    if !qualified_id {
+        return false;
+    }
+    if !raw.is_null() {
+        return raw["name"] == "schedule";
+    }
+    input["title"].as_str().is_some_and(|title| {
+        title == "tool_call(name: schedule)" || title.starts_with("tool_call(name: schedule,")
+    })
+}
+
+fn preserve_kivio_mcp_result(
+    record: &mut ToolCallRecord,
+    content: &str,
+    structured_content: Option<serde_json::Value>,
+) {
+    let Some(input) = record.structured_content.as_mut() else {
+        return;
+    };
+    let name = [
+        Some(record.name.as_str()),
+        input["name"].as_str(),
+        input["toolName"].as_str(),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|name| {
+        let name = name.strip_prefix("Run ").unwrap_or(name);
+        let name = name
+            .strip_prefix("mcp__")
+            .or_else(|| name.strip_prefix("mcp_"))
+            .unwrap_or(name);
+        let (server, name) = name.split_once(['_', '.', '/'])?;
+        (server.eq_ignore_ascii_case(crate::app_mcp::SERVER_NAME)
+            || server.eq_ignore_ascii_case("kivio"))
+        .then_some(name.strip_prefix('_').unwrap_or(name))
+    });
+    let name = match name {
+        Some("tool_call") => input.get("rawInput").unwrap_or(input)["name"].as_str(),
+        name => name,
+    };
+    if !acp_wrapped_schedule(input)
+        && !matches!(
+            name,
+            Some(
+                "delegate_task"
+                    | "kivio_thread_launch"
+                    | "create_threads"
+                    | "kivio_thread_transfer"
+                    | "schedule"
+                    | "kivio_web_search"
+                    | "kivio_web_fetch"
+                    | "kivio_knowledge_search"
+                    | "kivio_generate_image"
+                    | "send_to_user"
+            )
+        )
+    {
+        return;
+    }
+    let envelope: serde_json::Value = if structured_content.is_none() {
+        serde_json::from_str(content).unwrap_or(serde_json::Value::Null)
+    } else {
+        serde_json::Value::Null
+    };
+    let blocks = envelope
+        .as_array()
+        .or_else(|| envelope["content"].as_array());
+    let text = blocks.map(|blocks| {
+        blocks
+            .iter()
+            .filter(|block| block["type"] == "text")
+            .filter_map(|block| block["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+    let text = text.as_deref().unwrap_or(content);
+    let structured = structured_content
+        .or_else(|| {
+            envelope
+                .get("structuredContent")
+                .filter(|value| value.is_object())
+                .cloned()
+        })
+        .or_else(|| {
+            serde_json::from_str::<serde_json::Value>(text)
+                .ok()
+                .filter(|value| value.is_object())
+        });
+    if let Some(input) = input.as_object_mut() {
+        if let Some(structured) = structured {
+            input.insert("kivioMcpResult".into(), structured);
+        }
+        input.insert(
+            "kivioMcpText".into(),
+            truncate_for_preview(text, 800).into(),
+        );
+    }
 }
 
 fn attach_background_task_id(record: &mut ToolCallRecord, task_id: &str) {
@@ -5899,6 +6158,94 @@ mod tests {
     }
 
     #[test]
+    fn grok_and_gemini_keep_complete_schedule_receipts_only_for_their_kivio_dispatcher() {
+        let result = serde_json::json!({"created":{"id":"fixture-saved","prompt":"x".repeat(1200),"nextRunAt":"09:00"}});
+        let content = result.to_string();
+        let title = "tool_call(name: schedule, arguments: (action: create))";
+        for (name, input, expected) in [
+            (
+                "use_tool",
+                serde_json::json!({"sessionUpdate":"tool_call","title":"use_tool","_meta":{"x.ai/tool":{"name":"use_tool","namespace":"grok_build"}},
+                "rawInput":{"variant":"UseTool","tool_name":"Kivio-server__tool_call","tool_input":{"name":"schedule","arguments":{"action":"create"}}}}),
+                true,
+            ),
+            (
+                title,
+                serde_json::json!({"sessionUpdate":"tool_call","title":title,
+                "toolCallId":"mcp_Kivio-server_tool_call__mcp_Kivio-server_tool_call_1795976487861_0"}),
+                true,
+            ),
+            (
+                title,
+                serde_json::json!({"sessionUpdate":"tool_call","title":title,
+                "toolCallId":"mcp_Calendar_tool_call__mcp_Kivio-server_tool_call_1795976487861_0"}),
+                false,
+            ),
+            (
+                title,
+                serde_json::json!({"sessionUpdate":"tool_call","title":title,"rawInput":{"name":"other"},
+                "toolCallId":"mcp_Kivio-server_tool_call__mcp_Kivio-server_tool_call_1795976487861_0"}),
+                false,
+            ),
+        ] {
+            let mut record = render_test_record(name, input);
+            apply_external_tool_result(&mut record, &content, false, 3);
+            preserve_kivio_mcp_result(&mut record, &content, None);
+            let saved = record
+                .structured_content
+                .as_ref()
+                .unwrap()
+                .get("kivioMcpResult");
+            assert_eq!(saved, expected.then_some(&result));
+        }
+    }
+
+    #[test]
+    fn pi_mcp_image_results_keep_the_plain_preview_and_structured_links() {
+        let result =
+            serde_json::json!({"images":[{"id":"art_pi_image","url":"artifact://art_pi_image"}]});
+        let text = "Generated 1 image.\n[image.png](artifact://art_pi_image)";
+        for (tool, arguments) in [
+            (
+                "kivio_generate_image",
+                serde_json::json!({"prompt":"a marigold"}),
+            ),
+            (
+                "tool_call",
+                serde_json::json!({"name":"kivio_generate_image","arguments":{"prompt":"a marigold"}}),
+            ),
+        ] {
+            let name = format!("mcp__Kivio-server__{tool}");
+            let frame = serde_json::json!({
+                "type":"tool_execution_end","toolCallId":"tool-1","toolName":name,
+                "result":{"content":[{"type":"text","text":text}],"structuredContent":result},
+                "isError":false,
+            });
+            let mut events = Vec::new();
+            crate::external_agents::session::pi_rpc::map_pi_rpc_event(&frame, &mut |event| {
+                events.push(event)
+            });
+            let Some(UnifiedAgentEvent::ToolResult {
+                content,
+                structured_content,
+                is_error,
+                ..
+            }) = events.pop()
+            else {
+                panic!("expected Pi tool result");
+            };
+            let mut record = render_test_record(&name, arguments);
+            apply_external_tool_result(&mut record, &content, is_error, 3);
+            preserve_kivio_mcp_result(&mut record, &content, structured_content);
+            assert_eq!(record.result_preview.as_deref(), Some(text));
+            assert_eq!(
+                record.structured_content.as_ref().unwrap()["kivioMcpResult"],
+                result
+            );
+        }
+    }
+
+    #[test]
     fn chat_mcp_questions_require_a_native_binary_with_the_capability() {
         let gemini = get_agent_def("gemini").unwrap();
         assert!(use_chat_mcp_questions(gemini, Path::new("gemini")));
@@ -5976,6 +6323,7 @@ mod tests {
         crate::html_render::record_pending_render(
             conversation_id,
             serde_json::from_value(reference.clone()).unwrap(),
+            &serde_json::Value::Null,
         );
         reference
     }
@@ -6045,6 +6393,43 @@ mod tests {
             );
             assert_eq!(record.structured_content, Some(reference), "{key}");
         }
+    }
+
+    #[test]
+    fn antigravity_proxy_attaches_the_page_without_a_result_body() {
+        let conversation = format!("conv_{}", Uuid::new_v4());
+        let render_args =
+            serde_json::json!({"html": "<p>Chart</p>", "title": "Chart", "height": 480});
+        let attachment_id = format!("htmlrender-{}", Uuid::new_v4());
+        let expected = serde_json::json!({
+            "type": "html_render", "attachmentId": attachment_id, "title": "Chart", "height": 480
+        });
+        crate::html_render::record_pending_render(
+            &conversation,
+            serde_json::from_value(expected.clone()).unwrap(),
+            &render_args,
+        );
+        let name = "Run mcp_Kivio-server_tool_call";
+        let input = serde_json::json!({
+            "sessionUpdate": "tool_call_update",
+            "status": "completed",
+            "rawInput": {"name": "html_render", "arguments": render_args, "toolSummary": "Publish chart"},
+        });
+        let mut wrong_args = input.clone();
+        wrong_args["rawInput"]["arguments"]["html"] = serde_json::json!("<p>Other chart</p>");
+        for (name, input, error) in [
+            ("Run mcp_other_tool_call", &input, false),
+            (name, &wrong_args, false),
+            (name, &input, true),
+        ] {
+            let mut record = render_test_record(name, input.clone());
+            attach_external_html_render(&mut record, &conversation, name, error);
+            assert_eq!(record.structured_content.as_ref(), Some(input));
+        }
+        let mut record = render_test_record(name, input.clone());
+        attach_external_html_render(&mut record, &conversation, name, false);
+        assert_eq!(record.structured_content, Some(expected));
+        assert!(crate::html_render::take_pending_render(&conversation, &attachment_id).is_none());
     }
 
     #[test]
@@ -7427,6 +7812,7 @@ mod tests {
                         )
                     }
                 },
+                || {},
                 None,
                 &state,
                 "conversation",
@@ -8028,7 +8414,7 @@ mod tests {
         assert!(with(Some("sonnet")).accepts(&with(None)));
     }
 
-    /// Codex sandbox 切档需重连以重新解析策略：未选与「工作区写」是同一档。
+    /// Codex sandbox 切档需重连以重新解析策略：未选与「完全」是同一档。
     /// model / effort 每轮都能带，换它们不该重连。
     #[test]
     fn codex_sandbox_change_forces_a_reconnect() {
@@ -8043,15 +8429,16 @@ mod tests {
                 "",
             )
         };
-        let workspace = with(None, None, None);
+        let workspace = with(None, None, Some("workspace-write"));
         assert_eq!(workspace.flags, "workspace-write");
         assert!(workspace.instructions.is_none());
         assert!(workspace.accepts(&with(None, None, Some("workspace-write"))));
-        assert!(workspace.accepts(&with(Some("gpt-5.6-sol"), Some("high"), None)));
+        assert!(!workspace.accepts(&with(Some("gpt-5.6-sol"), Some("high"), None)));
         assert!(!workspace.accepts(&with(None, None, Some("danger-full-access"))));
         assert!(!workspace.accepts(&with(None, None, Some("read-only"))));
         let full = with(None, None, Some("danger-full-access"));
         assert_eq!(full.flags, "danger-full-access");
+        assert!(full.accepts(&with(None, None, None)));
         assert!(full.accepts(&with(
             Some("gpt-5.5"),
             Some("low"),

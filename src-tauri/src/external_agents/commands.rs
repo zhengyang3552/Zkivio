@@ -207,15 +207,20 @@ pub async fn chat_detect_external_agent_models(
     state: tauri::State<'_, AppState>,
     agent_id: String,
     conversation_id: Option<String>,
+    project_id: Option<String>,
     force: Option<bool>,
     snapshot_only: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     let def = get_agent_def(&agent_id).ok_or_else(|| format!("未知外部 Agent: {agent_id}"))?;
+    if conversation_id.is_some() && project_id.is_some() {
+        return Err("模型探测只能指定对话或项目中的一个".into());
+    }
     let (models, cached, refreshing) = discover_agent_models(
         &app,
         &state,
         def,
         conversation_id.as_deref(),
+        project_id.as_deref(),
         force.unwrap_or(false),
         snapshot_only.unwrap_or(false),
     )
@@ -232,12 +237,16 @@ pub(super) async fn discover_agent_models(
     state: &AppState,
     def: &crate::external_agents::types::RuntimeAgentDef,
     conversation_id: Option<&str>,
+    project_id: Option<&str>,
     force: bool,
     snapshot_only: bool,
 ) -> Result<(CachedAgentModels, bool, Option<bool>), String> {
     let started = std::time::Instant::now();
     let agent_id = def.id;
-    let cwd = resolve_detection_cwd(app, conversation_id)?;
+    let cwd = match project_id {
+        Some(id) => super::workspace::project_cli_root_by_id(app, id)?,
+        None => resolve_detection_cwd(app, conversation_id)?,
+    };
     let cwd_key = cwd.to_string_lossy().into_owned();
     let key = cache_key(agent_id, &cwd_key);
     let discovery = state.external_discovery();
@@ -706,6 +715,10 @@ pub async fn chat_external_cli_account(
     let mode = mode.unwrap_or_default();
     let def = get_agent_def(&agent_id).ok_or("未知 CLI")?;
     let probe = def.account.ok_or("此 CLI 未提供账号额度查询")?;
+    let quota_enabled = || {
+        probe.protocol != AccountProtocol::AntigravityUsage
+            || state.settings_read().chat.antigravity_quota_enabled
+    };
     // These two reports read the CLI profile's account, independent of the chat workspace.
     let (conversation, project) = match probe.protocol {
         AccountProtocol::KimiWeb | AccountProtocol::AntigravityUsage => (None, None),
@@ -720,9 +733,11 @@ pub async fn chat_external_cli_account(
         None
     };
     for _ in 0..2 {
+        if !quota_enabled() {
+            return Ok(None);
+        }
         let cwd = match (conversation, project) {
-            (None, Some(id)) => crate::chat::storage::find_project_by_id(&app, id)
-                .and_then(super::workspace::project_cli_root),
+            (None, Some(id)) => super::workspace::project_cli_root_by_id(&app, id),
             _ => resolve_detection_cwd(&app, conversation),
         };
         let cwd = match cwd {
@@ -762,7 +777,12 @@ pub async fn chat_external_cli_account(
                 (identity, scope),
                 mode,
                 requested,
-                |launch| launch.ensure_current(def, &bin),
+                |launch| {
+                    if !quota_enabled() {
+                        return Err("Antigravity quota fetching is disabled".into());
+                    }
+                    launch.ensure_current(def, &bin)
+                },
                 || async {
                     let _resource = super::session::live::ResourceLease::pending(def.id)?;
                     account::probe(def, probe, &bin, &cwd).await

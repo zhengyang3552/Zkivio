@@ -54,7 +54,7 @@ pub(super) async fn complete_assistant_reply(
     active_skill_id: Option<&str>,
     entry: crate::chat::agent::AgentRunEntry,
     resumed_jobs: Option<&[String]>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let mut outcome = complete_assistant_reply_inner(
         app,
         state,
@@ -69,7 +69,9 @@ pub(super) async fn complete_assistant_reply(
         resumed_jobs,
     )
     .await;
-    while outcome.is_ok() {
+    let supports_goal =
+        conversation.agent_runtime.kind == crate::chat::types::AgentRuntimeKind::Builtin;
+    while supports_goal && outcome.as_ref().is_ok_and(|reply| reply.error.is_none()) {
         if !conversation
             .goal_state
             .as_ref()
@@ -100,7 +102,13 @@ pub(super) async fn complete_assistant_reply(
         .await;
         outcome = next;
     }
-    if let Err(error) = &outcome {
+    let error = match &outcome {
+        Err(error) => Some(error.as_str()),
+        Ok(reply) => reply.error.as_deref(),
+    };
+    if let Some(error) =
+        error.or_else(|| (!supports_goal).then_some("Goal mode is available only for Kivio Agent"))
+    {
         if let Some(goal) = conversation
             .goal_state
             .as_ref()
@@ -120,7 +128,7 @@ pub(super) async fn complete_assistant_reply(
             }
         }
     }
-    if outcome.is_ok()
+    if error.is_none()
         && !conversation
             .goal_state
             .as_ref()
@@ -132,7 +140,7 @@ pub(super) async fn complete_assistant_reply(
             conversation,
         );
     }
-    outcome.map(|_| ())
+    outcome.map(|reply| reply.error)
 }
 
 #[derive(Clone, Copy)]
@@ -312,16 +320,15 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             )
             .await
             .map(|outcome| {
-                PreparedReply::Finished(match outcome {
-                    crate::external_agents::ExternalCliTurnOutcome::Completed
-                    | crate::external_agents::ExternalCliTurnOutcome::Failed(_)
-                    | crate::external_agents::ExternalCliTurnOutcome::Cancelled => {
-                        ArmReplyOutcome {
-                            history: None,
-                            message: None,
-                            error: None,
+                PreparedReply::Finished(ArmReplyOutcome {
+                    history: None,
+                    message: None,
+                    error: match outcome {
+                        crate::external_agents::ExternalCliTurnOutcome::Failed(summary) => {
+                            Some(summary)
                         }
-                    }
+                        _ => None,
+                    },
                 })
             });
         }
@@ -751,6 +758,7 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             &resources.agents,
             chat_mode,
             builder_mode,
+            arm.is_some(),
         );
         if settings.chat_tools.native_tools.scheduled_tasks
             && !plan_mode
@@ -1420,15 +1428,10 @@ fn append_voice_orchestration_tools(
     is_brain: bool,
 ) {
     if is_brain {
-        tools.extend([
-            crate::mcp::types::native_kivio_list_agents_tool(),
-            crate::mcp::types::native_kivio_list_projects_tool(),
-            crate::mcp::types::native_kivio_list_conversations_tool(),
-            crate::mcp::types::native_kivio_read_conversation_tool(),
-            crate::mcp::types::native_kivio_create_conversation_tool(),
-            crate::mcp::types::native_kivio_send_message_tool(),
-            crate::mcp::types::native_kivio_interrupt_tool(),
-        ]);
+        tools.extend(
+            [crate::app_mcp::TOOL_SEARCH, crate::app_mcp::TOOL_CALL]
+                .map(crate::app_mcp::native_voice_gateway),
+        );
     }
 }
 
@@ -1520,9 +1523,15 @@ fn append_main_subagent_tools(
     agents: &[crate::agents::AgentDefinition],
     chat_mode: bool,
     builder_mode: bool,
+    parallel_answer: bool,
 ) {
     if !chat_mode && !builder_mode {
         crate::chat::sub_agent::append_tool_definitions(tools, settings, agents);
+        if parallel_answer {
+            tools.retain(|tool| {
+                tool.source != "native" || tool.name != crate::chat::sub_agent::TASK_TOOL_NAME
+            });
+        }
     }
 }
 
@@ -1566,16 +1575,24 @@ mod tests {
             ..Default::default()
         };
         let mut settings = crate::settings::Settings::default();
-        for (chat_mode, builder_mode, depth, expected_task, expected_wait) in [
-            (false, false, 2, true, true),
-            (false, false, 0, false, true),
-            (false, false, -1, true, true),
-            (true, false, 2, false, false),
-            (false, true, 2, false, false),
+        for (chat_mode, builder_mode, parallel_answer, depth, expected_task, expected_wait) in [
+            (false, false, false, 2, true, true),
+            (false, false, false, 0, false, true),
+            (false, false, false, -1, true, true),
+            (true, false, false, 2, false, false),
+            (false, true, false, 2, false, false),
+            (false, false, true, 2, false, true),
         ] {
             settings.chat_tools.task_max_recursion_depth = depth;
             let mut tools = Vec::new();
-            append_main_subagent_tools(&mut tools, &settings, &[], chat_mode, builder_mode);
+            append_main_subagent_tools(
+                &mut tools,
+                &settings,
+                &[],
+                chat_mode,
+                builder_mode,
+                parallel_answer,
+            );
             let task = tools
                 .iter()
                 .any(|tool| tool.name == crate::chat::sub_agent::TASK_TOOL_NAME);
@@ -1584,6 +1601,13 @@ mod tests {
                 .any(|tool| tool.name == crate::chat::sub_agent::WAIT_TOOL_NAME);
             assert_eq!(task, expected_task);
             assert_eq!(wait, expected_wait);
+            assert_eq!(
+                crate::chat::sub_agent::task::require_task_tool(&tools).is_ok(),
+                expected_task,
+            );
+            if parallel_answer {
+                assert!(tools.iter().any(|tool| tool.name == "eval"));
+            }
             assert_eq!(
                 crate::chat::plan::format_prompt(&plan, task.then_some("# Delegation"))
                     .contains("read-only planning investigations"),
@@ -1622,16 +1646,7 @@ mod tests {
                 .iter()
                 .map(|tool| tool.name.as_str())
                 .collect::<Vec<_>>(),
-            [
-                "web_fetch",
-                "kivio_list_agents",
-                "kivio_list_projects",
-                "kivio_list_conversations",
-                "kivio_read_conversation",
-                "kivio_create_conversation",
-                "kivio_send_message",
-                "kivio_interrupt",
-            ]
+            ["web_fetch", "tool_search", "tool_call",]
         );
     }
 

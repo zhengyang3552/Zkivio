@@ -59,43 +59,23 @@ pub struct ProviderConnectionInput {
     /// **正在编辑**的这份，否则「测试通过、聊天 403」，用户完全查不出原因。
     #[serde(default)]
     pub request: Option<crate::settings::ProviderRequestConfig>,
-    /// 用户点选的当前 Key 下标。测试连接只用这一条，不遍历整池。
     #[serde(default)]
-    pub active_key_index: Option<usize>,
+    pub disabled_key_indices: Vec<usize>,
 }
 
 impl ProviderConnectionInput {
-    /// 整理出非空 key 列表：优先 api_keys，回退到 api_key。
-    pub fn merged_keys(&self) -> Vec<String> {
-        let mut keys: Vec<String> = self
-            .api_keys
-            .iter()
-            .map(|k| k.trim().to_string())
-            .filter(|k| !k.is_empty())
-            .collect();
+    fn request_keys(&self) -> Result<Vec<String>, String> {
+        let keys = settings::enabled_request_keys(&self.api_keys, &self.disabled_key_indices)?;
         if keys.is_empty() {
-            if let Some(legacy) = self.api_key.as_deref() {
-                let trimmed = legacy.trim().to_string();
-                if !trimmed.is_empty() {
-                    keys.push(trimmed);
-                }
-            }
+            return Ok(self
+                .api_key
+                .iter()
+                .map(|k| k.trim().to_owned())
+                .filter(|k| !k.is_empty())
+                .collect());
         }
-        keys
+        Ok(keys)
     }
-}
-
-/// 按用户点选的下标取一条非空 Key；该槽为空则退回池里第一条非空。
-pub fn pick_key_at(keys: &[String], idx: usize) -> Option<String> {
-    if keys.is_empty() {
-        return None;
-    }
-    let clamped = idx.min(keys.len() - 1);
-    let at = keys[clamped].trim();
-    if !at.is_empty() {
-        return Some(keys[clamped].clone());
-    }
-    keys.iter().find(|k| !k.trim().is_empty()).cloned()
 }
 
 /// 解析供应商的凭据信息（base_url + 多 key 列表）
@@ -113,14 +93,14 @@ pub fn resolve_provider_credentials(
             .unwrap_or(true);
 
         if id_matches {
-            return Ok((input.base_url.clone(), input.merged_keys()));
+            return Ok((input.base_url.clone(), input.request_keys()?));
         }
     }
 
     let provider = settings
         .get_provider(provider_id)
         .ok_or_else(|| "Provider not found".to_string())?;
-    Ok((provider.base_url.clone(), provider.api_keys.clone()))
+    Ok((provider.base_url.clone(), provider.request_keys()?))
 }
 
 /// 普通非流式 API 请求的总超时。
@@ -190,7 +170,10 @@ pub fn attach_json_body(
 /// 连接池加保活 + 缩短空闲淘汰：长时间运行后不再复用被对端静默关闭的陈旧连接
 /// （见任务 07-24-http-connection-pool-diagnosis）。
 pub fn build_http_client() -> Client {
-    build_client(crate::network_proxy::client_builder())
+    build_client(crate::network_proxy::client_builder()).unwrap_or_else(|err| {
+        eprintln!("Failed to build HTTP client: {err}");
+        Client::new()
+    })
 }
 
 /// 跟随全局代理设置自动重建的共享客户端（代理变更后下一次取用时重建）。
@@ -200,10 +183,19 @@ pub fn shared_http_client() -> crate::network_proxy::SharedHttp {
 
 /// 回环专用客户端：同样的连接池调优，但不走任何代理。仅用于只访问本机的请求。
 pub fn build_loopback_http_client() -> Client {
-    build_client(Client::builder().no_proxy())
+    build_client(Client::builder().no_proxy()).expect("Direct TLS client initialization")
 }
 
-fn build_client(builder: reqwest::ClientBuilder) -> Client {
+pub(crate) fn direct_http_client() -> Client {
+    static CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            build_client(Client::builder().no_proxy()).expect("Direct TLS client initialization")
+        })
+        .clone()
+}
+
+fn build_client(builder: reqwest::ClientBuilder) -> Result<Client, reqwest::Error> {
     builder
         .connect_timeout(HTTP_CONNECT_TIMEOUT)
         .read_timeout(HTTP_READ_IDLE_TIMEOUT)
@@ -213,10 +205,6 @@ fn build_client(builder: reqwest::ClientBuilder) -> Client {
         .http2_keep_alive_timeout(HTTP2_KEEPALIVE_TIMEOUT)
         .http2_keep_alive_while_idle(true)
         .build()
-        .unwrap_or_else(|err| {
-            eprintln!("Failed to build HTTP client: {err}");
-            Client::new()
-        })
 }
 
 /// 流式 UTF-8 增量解码器：SSE 分片可能在多字节字符（如中文 3 字节）中间切开，
@@ -599,7 +587,7 @@ where
                 ModelErrorKind::Cancelled,
             ));
         }
-        let idx = match runtime.pick_active_key(provider_id, total, &tried) {
+        let idx = match runtime.pick_active_key(provider_id, api_keys, &tried) {
             Some(i) => i,
             None => break,
         };
@@ -608,7 +596,7 @@ where
 
         // 是否还有未试过的备用 key —— 决定 429 是否在阈值处提前交回外层换 key。
         let has_backup_key = runtime
-            .pick_active_key(provider_id, total, &tried)
+            .pick_active_key(provider_id, api_keys, &tried)
             .is_some();
         let rate_limit_cap = if has_backup_key {
             Some(RATE_LIMIT_KEY_SWITCH_THRESHOLD)
@@ -627,12 +615,12 @@ where
         .await
         {
             Ok(resp) => {
-                runtime.mark_key_ok(provider_id, idx);
+                runtime.mark_key_ok(provider_id, key);
                 return Ok(resp);
             }
             Err(err_msg) => {
                 if matches!(err_msg.status, Some(401 | 402 | 403 | 429)) && tried.len() < total {
-                    runtime.mark_key_failed(provider_id, idx);
+                    runtime.mark_key_failed(provider_id, key);
                     eprintln!(
                         "[failover] {} key #{}/{} failed, switching to next: {}",
                         label,
@@ -650,7 +638,7 @@ where
                 }
                 // 非 failover 错误（或已穷举所有 key）→ 直接返回
                 if matches!(err_msg.status, Some(401 | 402 | 403 | 429)) {
-                    runtime.mark_key_failed(provider_id, idx);
+                    runtime.mark_key_failed(provider_id, key);
                 }
                 return Err(err_msg);
             }

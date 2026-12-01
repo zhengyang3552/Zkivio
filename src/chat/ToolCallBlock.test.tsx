@@ -52,6 +52,32 @@ function toolIndex(...calls: ToolCallRecord[]): ReadonlyMap<string, ToolCallReco
   return new Map(calls.map(call => [call.id, call]))
 }
 
+it('shows the Kivio mid-turn message as Markdown', () => {
+  render(<ToolCallBlock toolCall={buildToolCall({ serverId: 'Kivio-server', toolName: 'send_to_user',
+    structuredContent: { kivioMessage: '**Draft before confirmation**' } })} />)
+  expect(screen.getByText('Draft before confirmation')).toBeVisible()
+  expect(screen.queryByText('**Draft before confirmation**')).toBeNull()
+})
+
+it.each([
+  ['tool_search', { query: 'project catalog' }, 'Find Kivio tools', 'project catalog'],
+  ['kivio_thread_queue', { action: 'reorder' }, 'Reorder queued messages', ''],
+  ['kivio_project_clone', { url: 'https://example.com/repo' }, 'Clone project', 'https://example.com/repo'],
+  ['kivio_workflow_stop', {}, 'Stop workflow', ''],
+  ['pull_request_review', { url: 'https://example.com/pull/1' }, 'Review pull request', 'https://example.com/pull/1'],
+  ['device_screenshot', {}, 'Screenshot device', ''],
+])('shows a readable work record for the Kivio tool %s', (name, args, label, target) => {
+  render(<ToolCallBlock toolCall={buildToolCall({
+    toolName: 'mcp__Kivio-server__tool_call', source: 'external_cli',
+    arguments: JSON.stringify({ name, arguments: args }),
+    result_preview: JSON.stringify({ content: [{ type: 'text', text: 'Result details' }] }),
+  })} />)
+  const disclosure = screen.getByRole('button', { name: [label, target].filter(Boolean).join(' ') })
+  expect(disclosure).toBeVisible()
+  fireEvent.click(disclosure)
+  expect(screen.getByText('Result details')).toBeVisible()
+})
+
 describe('file tool icons', () => {
   it.each([
     ['read_file', 'main.py', 'python'],
@@ -65,6 +91,43 @@ describe('file tool icons', () => {
     const { container } = render(<ToolCallBlock toolCall={buildToolCall({ status: 'error', arguments: { path: 'main.py' } })} />)
     expect(container.querySelector('.lucide-circle-alert')).not.toBeNull()
     expect(container.querySelector('use')).toBeNull()
+  })
+})
+
+it.each([
+  { name: 'Grep', kind: 'read', rawInput: { pattern: 'TODO' }, label: 'Grep', target: 'TODO', icon: 'search' },
+  { name: 'glob', kind: 'search', rawInput: { pattern: '**/*.ts' }, label: 'Glob', target: '**/*.ts', icon: 'file-search' },
+  { name: 'Write', kind: 'edit', rawInput: { file_path: 'notes.txt' }, label: 'Write', target: 'notes.txt', icon: 'file-pen-line' },
+  { name: 'Write `notes.txt`', kind: 'edit', rawInput: { variant: 'Write', file_path: 'notes.txt' }, label: 'Write', target: 'notes.txt', icon: 'file-pen-line' },
+  { name: 'write_file: notes.txt', kind: 'edit', rawInput: { path: 'notes.txt' }, label: 'Write', target: 'notes.txt', icon: 'file-pen-line' },
+  { name: 'git status', kind: 'execute', label: 'Run', target: 'git status', icon: 'square-terminal' },
+  { name: 'delegate_task: Check the build', kind: 'execute', rawInput: { goal: 'Check the build' }, label: 'delegate_task: Check the build', icon: 'wrench' },
+  { name: 'Read', rawInput: { file_path: 'notes.txt' }, label: 'Read', target: 'notes.txt', icon: 'eye' },
+  { name: 'Edit', rawInput: { file_path: 'notes.txt' }, label: 'Edit', target: 'notes.txt', icon: 'pencil' },
+  { name: 'image_view', rawInput: { path: 'preview.png' }, label: 'View image', target: 'preview.png', icon: 'eye' },
+])('shows the reported local CLI action $name', ({ name, kind, rawInput, label, target, icon }) => {
+  const frame = kind ? { sessionUpdate: 'tool_call', kind, title: name, rawInput } : undefined
+  const { container } = render(<ToolCallBlock toolCall={buildToolCall({
+    toolName: name,
+    source: 'external_cli',
+    arguments: frame ?? rawInput,
+    structuredContent: frame,
+  })} />)
+  expect(screen.getByText(label, { exact: true })).toBeVisible()
+  if (target) expect(screen.getByText(target, { exact: true })).toBeVisible()
+  expect(container.querySelector(`svg.lucide-${icon}`)).toBeVisible()
+  expect(container).not.toHaveTextContent('sessionUpdate')
+})
+
+describe('tool-specific icons', () => {
+  it.each([
+    ['knowledge_search', 'native', {}, 'svg:has([data-nav-motion="knowledge"])'],
+    ['mcp__Kivio-server__kivio_knowledge_search', 'external_cli', {}, 'svg:has([data-nav-motion="knowledge"])'],
+    ['mcp__Kivio-server__tool_call', 'external_cli', { name: 'kivio_knowledge_search', arguments: {} }, 'svg:has([data-nav-motion="knowledge"])'],
+    ['advisor', 'native', {}, 'svg.lucide-messages-square'],
+  ] as const)('shows the action icon for %s', (toolName, source, args, icon) => {
+    const { container } = render(<ToolCallBlock toolCall={buildToolCall({ toolName, source, arguments: args })} />)
+    expect(container.querySelector(icon)).toBeInTheDocument()
   })
 })
 
@@ -85,6 +148,26 @@ describe('HTML tool labels', () => {
   ])('shows a friendly name for %s', (name, label) => {
     render(<ToolCallBlock toolCall={buildToolCall({ name, toolName: name, status: 'completed' })} />)
     expect(screen.getByText(label)).toBeInTheDocument()
+  })
+})
+
+describe('Kivio-server tool labels', () => {
+  it.each([
+    [{ read_id: 'paper' }, 'Read Kivio theme'],
+    [{ appearance: 'dark' }, 'Update Kivio theme'],
+    [{ color: 'paper' }, 'Update Kivio theme'],
+    [{ publish: { name: 'Paper' } }, 'Publish Kivio theme'],
+  ])('uses the appropriate theme action for %j', (args, label) => {
+    render(<ToolCallBlock toolCall={buildToolCall({ toolName: 'mcp__Kivio-server__kivio_theme', arguments: args })} />)
+    expect(screen.getByText(label)).toBeInTheDocument()
+  })
+
+  it('shows the number for a failed PR operation through tool_call', () => {
+    render(<ToolCallBlock toolCall={buildToolCall({
+      toolName: 'mcp__Kivio-server__tool_call', arguments: { name: 'link_pull_request', arguments: { number: 26 } },
+      status: 'error',
+    })} />)
+    expect(screen.getByRole('button', { name: 'Link PR #26' })).toBeInTheDocument()
   })
 })
 
@@ -287,14 +370,14 @@ describe('ToolCallBlock', () => {
   })
 
   it.each([
-    ['Agent', /开始工作/],
-    ['web_search', /WEB SEARCH/],
-  ] as const)('shows external %s partial output inside its specialized disclosure', async (toolName, label) => {
+    ['Agent', /运行中/],
+    ['web_search', /Web search/],
+  ] as const)('shows external %s partial output inside its disclosure', async (toolName, label) => {
     render(<ToolCallBlock toolCall={buildToolCall({
       toolName, source: 'external_cli', status: 'running', result_preview: 'partial\noutput',
     })} />)
     await userEvent.click(screen.getByRole('button', { name: label }))
-    expect(screen.getByText(/partial/).textContent).toBe('partial\noutput')
+    expect(within(screen.queryByRole('dialog') ?? document.body).getByText(/partial/).textContent).toBe('partial\noutput')
   })
 
   it.each([
@@ -594,21 +677,22 @@ describe('ToolCallBlock', () => {
     expect(screen.queryByText('SUBAGENT')).not.toBeInTheDocument()
     const running = mergeSubagentProgress(call, { ...event, status: 'running', preview: 'Inspecting', steps: ['read source'] })
     rerender(<ToolCallBlock toolCall={running} />)
-    await user.click(screen.getByRole('button', { name: 'Inspect source 开始工作' }))
-    expect(screen.getByText('Inspecting')).toBeVisible()
+    const card = screen.getByRole('button', { name: 'Inspect source 运行中' })
+    await user.click(card)
+    const dialog = within(screen.getByRole('dialog'))
+    expect(dialog.getByText('Inspecting')).toBeVisible()
     expect(screen.queryByRole('button', { name: /^Inspect source 已/ })).not.toBeInTheDocument()
     const completed = mergeSubagentProgress(running, { ...event, status: 'completed', preview: 'Finished result' })
     rerender(<ToolCallBlock toolCall={completed} />)
-    expect(screen.getByRole('button', { name: 'Inspect source 已完成' })).toBeInTheDocument()
-    expect(screen.getByText('Finished result')).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Inspect source 已完成' })).toBe(card)
+    expect(dialog.getByText('Finished result')).toBeVisible()
     // claude 停掉的后台子代理报 `stopped`。
     const stopped = mergeSubagentProgress(running, { ...event, status: 'stopped', preview: 'Inspect source' })
     rerender(<ToolCallBlock toolCall={stopped} />)
     expect(screen.getByRole('button', { name: 'Inspect source 已中断' })).toBeInTheDocument()
   })
 
-  // Claude Code 的 `Agent` 与 Codex 子代理同样画成「开始工作 / 已完成」行，点名字看任务与回答。
-  it('renders a Claude Code Agent call as subagent lifecycle rows', async () => {
+  it('renders a completed Claude Code Agent call with its reply in a details dialog', async () => {
     HTMLDialogElement.prototype.showModal ??= function () { this.setAttribute('open', '') }
     HTMLDialogElement.prototype.close ??= function () { this.removeAttribute('open') }
     const user = userEvent.setup()
@@ -628,13 +712,13 @@ describe('ToolCallBlock', () => {
       />,
     )
     expect(screen.queryByText('SUBAGENT')).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '搜索最近 AI 资讯 开始工作' })).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: '搜索最近 AI 资讯 已完成' }))
-    expect(screen.getByText('用 WebSearch 搜索最近两周的 AI 资讯')).toBeInTheDocument()
-    expect(screen.getByText('搜到 8 条本周 AI 资讯。')).toBeInTheDocument()
+    const dialog = within(screen.getByRole('dialog'))
+    expect(dialog.getByText('用 WebSearch 搜索最近两周的 AI 资讯')).toBeInTheDocument()
+    expect(dialog.getByText('搜到 8 条本周 AI 资讯。')).toBeInTheDocument()
   })
 
-  it('renders an advisor record as an ADVISOR consult card, expandable to the advice', async () => {
+  it('opens the advisor row to show its model, question and advice', async () => {
     const user = userEvent.setup()
     render(
       <ToolCallBlock
@@ -646,15 +730,13 @@ describe('ToolCallBlock', () => {
         })}
       />,
     )
-    expect(screen.getByText('ADVISOR')).toBeInTheDocument()
-    expect(screen.getByText('opus')).toBeInTheDocument()
-    await user.click(screen.getByRole('button'))
-    expect(screen.getByText('Question')).toBeInTheDocument()
-    expect(screen.getByText('Advice')).toBeInTheDocument()
+    const row = screen.getByRole('button', { name: 'Advisor 该怎么办', expanded: false })
+    await user.click(row)
+    expect(screen.getByText('opus')).toBeVisible()
     expect(screen.getByText('这样做')).toBeInTheDocument()
   })
 
-  it.each(['automation_run', 'automation'])('renders %s run as a live progress card', async (toolName) => {
+  it.each(['automation_run', 'automation'])('renders %s as a tool row with live progress', async (toolName) => {
     const user = userEvent.setup()
     render(
       <ToolCallBlock
@@ -676,9 +758,7 @@ describe('ToolCallBlock', () => {
         })}
       />,
     )
-    expect(screen.getByText('AUTOMATION')).toBeInTheDocument()
-    expect(screen.getByText('日报')).toBeInTheDocument()
-    expect(screen.getByText('正在执行: action.agent')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Run automation 日报 · 正在执行: action.agent', expanded: true })).toBeVisible()
     expect(screen.getByText('action.agent')).toBeInTheDocument()
     expect(screen.getByText('打开工作流')).toBeInTheDocument()
     await user.click(screen.getByText('打开工作流'))
@@ -688,15 +768,15 @@ describe('ToolCallBlock', () => {
   it.each([
     ['automation', 'get', 'Get automation'],
     ['automation_get', undefined, 'Get automation'],
-    ['schedule', 'update', '更新定时任务'],
-    ['schedule_update', undefined, '更新定时任务'],
+    ['schedule', 'update', '更新定时任务 · 调用已结束'],
+    ['schedule_update', undefined, '更新定时任务 · 调用已结束'],
   ])('renders %s action %s with its label and target', (toolName, action, label) => {
     render(<ToolCallBlock toolCall={buildToolCall({ toolName, source: 'native', arguments: { action, id: 'task-17' } })} />)
     expect(screen.getByText(label)).toBeInTheDocument()
     expect(screen.getByText('task-17')).toBeInTheDocument()
   })
 
-  it('renders a knowledge_search record as a KNOWLEDGE consult card with query and hits', async () => {
+  it('opens the knowledge search row to show source passages', async () => {
     const user = userEvent.setup()
     render(
       <ToolCallBlock
@@ -713,18 +793,12 @@ describe('ToolCallBlock', () => {
         })}
       />,
     )
-    expect(screen.getByText('KNOWLEDGE')).toBeInTheDocument()
-    expect(screen.getByText('1 段')).toBeInTheDocument()
-    await user.click(screen.getByRole('button'))
-    expect(screen.getByText('Query')).toBeInTheDocument()
-    expect(screen.getByText('替换翻译怎么工作')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Knowledge search 替换翻译怎么工作', expanded: false }))
     expect(screen.getByText('命中片段内容')).toBeInTheDocument()
     expect(screen.getByText('[1]')).toBeInTheDocument()
   })
 
-  it('renders the built-in web search record as a dedicated source card', async () => {
-    // 内置搜索从「默认工具卡」升级为独立 WEB SEARCH 卡：头部带 provider 与来源计数，
-    // 展开后是编号可点的来源目录（标题 / 域名 / 日期 / 摘要）。
+  it('opens a built-in web search row to show clickable sources', async () => {
     const user = userEvent.setup()
     render(
       <ToolCallBlock
@@ -750,12 +824,8 @@ describe('ToolCallBlock', () => {
         })}
       />,
     )
-    expect(screen.getByText('WEB SEARCH')).toBeInTheDocument()
-    expect(screen.getByText('OpenAI')).toBeInTheDocument()
-    expect(screen.getByText('2 来源')).toBeInTheDocument()
-    // 展开前来源目录不渲染。
     expect(screen.queryByText('A 站')).not.toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: /WEB SEARCH/ }))
+    await user.click(screen.getByRole('button', { name: 'Web search · OpenAI kivio release', expanded: false }))
     expect(screen.getByText('A 站')).toBeInTheDocument()
     expect(screen.getByText('a.com')).toBeInTheDocument()
     expect(screen.getByText(/b\.com · 2025-06-01/)).toBeInTheDocument() // www 前缀剥离 + 日期
@@ -766,12 +836,12 @@ describe('ToolCallBlock', () => {
     expect(openExternal).toHaveBeenCalledWith('https://a.com')
   })
 
-  it('renders third-party search_web sources via the same card', async () => {
+  it('opens a legacy search_web row to show third-party sources', async () => {
     const user = userEvent.setup()
     render(
       <ToolCallBlock
         toolCall={buildToolCall({
-          toolName: 'web_search',
+          toolName: 'search_web',
           source: 'native',
           status: 'success',
           arguments: JSON.stringify({ query: '天气' }),
@@ -791,10 +861,68 @@ describe('ToolCallBlock', () => {
         })}
       />,
     )
-    expect(screen.getByText('Tavily')).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: /WEB SEARCH/ }))
+    await user.click(screen.getByRole('button', { name: 'Web search · Tavily 天气' }))
     expect(screen.getByText(/weather\.example/)).toBeInTheDocument()
     expect(screen.getByText('今天晴')).toBeInTheDocument()
+  })
+
+  it('opens citations returned by Kivio web search through the tool row', async () => {
+    const user = userEvent.setup()
+    render(<ToolCallBlock toolCall={buildToolCall({
+      source: 'external_cli',
+      toolName: 'mcp__Kivio-server__tool_call',
+      arguments: JSON.stringify({ name: 'kivio_web_search', arguments: { query: 'Kivio manual' } }),
+      structured_content: { kivioMcpResult: {
+        provider: 'Tavily', queries: ['Kivio manual'], citations: [
+          { title: 'Kivio reference', url: 'https://example.org/kivio', snippet: 'Start with the manual.' },
+        ],
+      } },
+    })} />)
+    await user.click(screen.getByRole('button', { name: 'Web search · Tavily Kivio manual' }))
+    expect(screen.getByText('Start with the manual.')).toBeVisible()
+    await user.click(screen.getByRole('button', { name: /Kivio reference/ }))
+    expect(openExternal).toHaveBeenCalledWith('https://example.org/kivio')
+  })
+
+  it('shows the Kivio knowledge search query and source passages', async () => {
+    const user = userEvent.setup()
+    render(<ToolCallBlock toolCall={buildToolCall({
+      source: 'external_cli',
+      toolName: 'mcp__Kivio-server__kivio_knowledge_search',
+      arguments: JSON.stringify({ query: 'Warranty period' }),
+      result_preview: JSON.stringify({ structuredContent: { hits: [
+        { n: 1, docName: 'Warranty.md', score: 0.96, text: 'Your warranty lasts two years.' },
+      ] } }),
+    })} />)
+    await user.click(screen.getByRole('button', { name: 'Knowledge search Warranty period' }))
+    expect(screen.getByText('Warranty.md')).toBeVisible()
+    expect(screen.getByText('Your warranty lasts two years.')).toBeVisible()
+  })
+
+  it('shows the fetched URL and extracted content for a Kivio web fetch', async () => {
+    const user = userEvent.setup()
+    const url = 'https://example.org/manual'
+    const envelope = { content: [{ type: 'text', text: 'Extracted manual text.' }], isError: false }
+    render(<ToolCallBlock toolCall={buildToolCall({
+      source: 'external_cli',
+      toolName: 'Kivio-server.kivio_web_fetch',
+      arguments: { url },
+      result_preview: JSON.stringify(envelope),
+    })} />)
+    await user.click(screen.getByRole('button', { name: `Fetch ${url}` }))
+    expect(screen.getByText('Extracted manual text.')).toBeVisible()
+    expect(screen.queryByText(/"isError"/)).not.toBeInTheDocument()
+  })
+
+  it('shows the image prompt during a Kivio image generation call', () => {
+    render(<ToolCallBlock toolCall={buildToolCall({
+      source: 'external_cli',
+      toolName: 'mcp__Kivio-server__tool_call',
+      status: 'running',
+      arguments: { name: 'kivio_generate_image', arguments: { prompt: 'A paper marigold' } },
+      result_preview: undefined,
+    })} />)
+    expect(screen.getByRole('button', { name: 'Generate image A paper marigold' })).toBeVisible()
   })
 
   it('falls back to the plain result text when structured citations are absent', async () => {
@@ -812,7 +940,7 @@ describe('ToolCallBlock', () => {
         })}
       />,
     )
-    await user.click(screen.getByRole('button', { name: /WEB SEARCH/ }))
+    await user.click(screen.getByRole('button', { name: 'Web search · Tavily x' }))
     expect(screen.getByText(/Web search context/)).toBeInTheDocument()
     expect(screen.getByText(/URL: https:\/\/a\.com/)).toBeInTheDocument()
   })
@@ -863,7 +991,7 @@ describe('ToolCallBlock', () => {
       />,
     )
     expect(screen.queryByText('SUBAGENT')).not.toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: /开始工作/ }))
+    fireEvent.click(screen.getByRole('button', { name: /运行中/ }))
     expect(screen.getByText('web_search 最新AI资讯')).toBeInTheDocument()
     expect(screen.queryByText('运行中…')).not.toBeInTheDocument()
   })
@@ -884,8 +1012,8 @@ describe('ToolCallBlock', () => {
       />,
     )
     expect(screen.queryByText('SUBAGENT')).not.toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: /开始工作/ }))
-    expect(screen.getByText('运行中')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /运行中/ }))
+    expect(within(screen.getByRole('dialog')).getByText('运行中')).toBeInTheDocument()
     expect(screen.queryByText('已完成')).not.toBeInTheDocument()
     expect(screen.queryByText(/started subagent/)).not.toBeInTheDocument()
   })
@@ -906,8 +1034,8 @@ describe('ToolCallBlock', () => {
       />,
     )
     expect(screen.queryByText('SUBAGENT')).not.toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: /开始工作/ }))
-    expect(screen.getByText('运行中')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /运行中/ }))
+    expect(within(screen.getByRole('dialog')).getByText('运行中')).toBeInTheDocument()
     expect(screen.queryByText('已完成')).not.toBeInTheDocument()
     expect(screen.queryByText(/started background subagent job/)).not.toBeInTheDocument()
   })
@@ -927,7 +1055,7 @@ describe('ToolCallBlock', () => {
       />,
     )
     expect(screen.queryByText('SUBAGENT')).not.toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: /开始工作/ }))
+    fireEvent.click(screen.getByRole('button', { name: /运行中/ }))
     expect(screen.getByRole('dialog', { name: '读协议' })).toBeVisible()
   })
 

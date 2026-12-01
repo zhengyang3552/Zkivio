@@ -900,6 +900,9 @@ pub enum ChatRunEvent {
         #[ts(optional)]
         retry: Option<ChatRetryStatusPayload>,
     },
+    CliConnectionUpdated {
+        agent: Option<String>,
+    },
     /// Pi `clear_queue` 在取消时退回的立刻引导 / follow-up 原文，前端写回输入框。
     /// 只在直播路径消费；快照回放忽略（避免打开旧对话时污染输入框）。
     QueuedTextsRestored {
@@ -948,6 +951,7 @@ impl ChatRunEvent {
                 | Self::TodoUpdated { .. }
                 | Self::PlanUpdated { .. }
                 | Self::StatusNoteUpdated { .. }
+                | Self::CliConnectionUpdated { .. }
                 | Self::QueuedTextsRestored { .. }
                 | Self::HookFailed { .. }
         )
@@ -1075,6 +1079,7 @@ pub struct ChatProtocolSubscriber {
 #[derive(Default)]
 pub(crate) struct ChatProtocolState {
     hub: Mutex<ChatProtocolHub>,
+    wait_changed: tokio::sync::Notify,
     subscribers: Mutex<HashMap<String, ChatProtocolSubscriber>>,
 }
 
@@ -1087,6 +1092,136 @@ impl ChatProtocolState {
         self.subscribers
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+    }
+
+    pub(crate) fn single_running_id(&self, conversation_id: &str) -> Option<String> {
+        self.single_running(conversation_id, |run| run.run_id.clone())
+    }
+
+    pub(crate) fn single_running<T>(
+        &self,
+        conversation_id: &str,
+        read: impl FnOnce(&ChatRunSnapshot) -> T,
+    ) -> Option<T> {
+        let hub = self.hub();
+        let mut runs = hub.runs.values().filter(|run| {
+            run.snapshot.conversation_id == conversation_id
+                && run.snapshot.status == ChatRunStatus::Running
+        });
+        let run = &runs.next()?.snapshot;
+        runs.next().is_none().then(|| read(run))
+    }
+
+    /// Images from the shared MCP server are delivered with the owning CLI reply,
+    /// including when the CLI omits tool results from its event stream.
+    pub(crate) fn publish_cli_artifacts(
+        &self,
+        conversation: &str,
+        run_id: &str,
+        publish: impl FnOnce() -> Result<Vec<crate::mcp::types::ChatToolArtifact>, String>,
+    ) -> Result<Vec<crate::mcp::types::ChatToolArtifact>, String> {
+        let mut hub = self.hub();
+        let pending = hub
+            .runs
+            .get_mut(run_id)
+            .filter(|run| {
+                run.snapshot.conversation_id == conversation
+                    && run.snapshot.status == ChatRunStatus::Running
+            })
+            .and_then(|run| run.cli_artifacts.as_mut())
+            .ok_or("The Kivio turn ended before image delivery")?;
+        let files = publish()?;
+        pending.extend(files.iter().cloned());
+        Ok(files)
+    }
+
+    pub(crate) fn take_cli_artifacts(
+        &self,
+        run_id: &str,
+    ) -> Vec<crate::mcp::types::ChatToolArtifact> {
+        self.hub()
+            .runs
+            .get_mut(run_id)
+            .and_then(|run| run.cli_artifacts.take())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn stage_cli_message(
+        &self,
+        conversation: &str,
+        run_id: &str,
+        record: super::ToolCallRecord,
+    ) -> Result<(), String> {
+        let mut hub = self.hub();
+        let messages = hub
+            .runs
+            .get_mut(run_id)
+            .filter(|run| {
+                run.snapshot.conversation_id == conversation
+                    && run.snapshot.status == ChatRunStatus::Running
+            })
+            .and_then(|run| run.cli_messages.as_mut())
+            .ok_or("The Kivio turn ended before message delivery")?;
+        messages.push(record);
+        Ok(())
+    }
+
+    pub(crate) fn take_cli_messages(&self, run_id: &str) -> Vec<super::ToolCallRecord> {
+        self.hub()
+            .runs
+            .get_mut(run_id)
+            .and_then(|run| run.cli_messages.take())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn run_status(
+        &self,
+        conversation_id: &str,
+        run_id: &str,
+    ) -> Option<(ChatRunStatus, String)> {
+        let hub = self.hub();
+        let snapshot = &hub.runs.get(run_id)?.snapshot;
+        (snapshot.conversation_id == conversation_id)
+            .then(|| (snapshot.status.clone(), snapshot.message_id.clone()))
+    }
+
+    pub(crate) fn has_pending_input(&self, thread: &str) -> bool {
+        self.hub().runs.values().any(|r| {
+            r.snapshot.conversation_id == thread
+                && r.snapshot.status == ChatRunStatus::Running
+                && !r.snapshot.pending_interactions.is_empty()
+        })
+    }
+
+    pub(crate) async fn wait_for_human_input(&self, thread: &str) {
+        loop {
+            let changed = self.wait_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.has_pending_input(thread) {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    pub(crate) async fn wait_run(
+        &self,
+        conversation_id: &str,
+        run_id: &str,
+    ) -> Result<(ChatRunStatus, String), String> {
+        loop {
+            let done = self.wait_changed.notified();
+            tokio::pin!(done);
+            done.as_mut().enable();
+            let result = self
+                .run_status(conversation_id, run_id)
+                .ok_or("The run is not retained in this thread")?;
+            if result.0 != ChatRunStatus::Running {
+                return Ok(result);
+            }
+            done.await;
+        }
     }
 
     pub(crate) fn running_snapshot(
@@ -1380,6 +1515,9 @@ pub struct ChatRunSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub retry_status: Option<ChatRetryStatusPayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cli_connecting_agent: Option<String>,
     pub terminal: Option<ChatTerminalSnapshot>,
 }
 
@@ -1496,6 +1634,8 @@ impl PendingDelta {
 }
 
 struct RunState {
+    cli_artifacts: Option<Vec<crate::mcp::types::ChatToolArtifact>>,
+    cli_messages: Option<Vec<super::ToolCallRecord>>,
     snapshot: ChatRunSnapshot,
     replay: VecDeque<(usize, ChatRunEventEnvelope)>,
     replay_bytes: usize,
@@ -1648,11 +1788,14 @@ impl ChatProtocolHub {
             warnings: Vec::new(),
             status_note: None,
             retry_status: None,
+            cli_connecting_agent: None,
             terminal: None,
         };
         self.runs.insert(
             run_id.to_string(),
             RunState {
+                cli_artifacts: Some(Vec::new()),
+                cli_messages: Some(Vec::new()),
                 snapshot,
                 replay: VecDeque::new(),
                 replay_bytes: 0,
@@ -2132,6 +2275,9 @@ fn fold_snapshot(snapshot: &mut ChatRunSnapshot, event: &ChatRunEvent) {
             snapshot.status_note = note.clone();
             snapshot.retry_status = retry.clone();
         }
+        ChatRunEvent::CliConnectionUpdated { agent } => {
+            snapshot.cli_connecting_agent.clone_from(agent);
+        }
         ChatRunEvent::RunCompleted {
             full,
             conversation_revision,
@@ -2145,6 +2291,7 @@ fn fold_snapshot(snapshot: &mut ChatRunSnapshot, event: &ChatRunEvent) {
             snapshot.pending_interactions.clear();
             snapshot.status_note = None;
             snapshot.retry_status = None;
+            snapshot.cli_connecting_agent = None;
         }
         ChatRunEvent::RunFailed {
             error,
@@ -2161,6 +2308,7 @@ fn fold_snapshot(snapshot: &mut ChatRunSnapshot, event: &ChatRunEvent) {
             snapshot.pending_interactions.clear();
             snapshot.status_note = None;
             snapshot.retry_status = None;
+            snapshot.cli_connecting_agent = None;
         }
         ChatRunEvent::RunCancelled {
             full,
@@ -2175,6 +2323,7 @@ fn fold_snapshot(snapshot: &mut ChatRunSnapshot, event: &ChatRunEvent) {
             snapshot.pending_interactions.clear();
             snapshot.status_note = None;
             snapshot.retry_status = None;
+            snapshot.cli_connecting_agent = None;
         }
         _ => {}
     }
@@ -2460,6 +2609,13 @@ fn schedule_delta_flush<R: tauri::Runtime>(app: &AppHandle<R>, run_id: &str) {
 
 pub fn emit_run_event<R: tauri::Runtime>(app: &AppHandle<R>, run_id: &str, event: ChatRunEvent) {
     let state = app.state::<AppState>();
+    let wait_changed = event.is_terminal()
+        || matches!(
+            event,
+            ChatRunEvent::SessionConsentRequested
+                | ChatRunEvent::ToolApprovalRequested { .. }
+                | ChatRunEvent::UserPromptRequested { .. }
+        );
     let mut schedule = false;
     {
         // emit 留在锁内：入库（拿 seq）与发出必须是同一个临界区，否则与
@@ -2494,6 +2650,9 @@ pub fn emit_run_event<R: tauri::Runtime>(app: &AppHandle<R>, run_id: &str, event
     }
     if schedule {
         schedule_delta_flush(app, run_id);
+    }
+    if wait_changed {
+        state.chat_protocol().wait_changed.notify_waiters();
     }
 }
 

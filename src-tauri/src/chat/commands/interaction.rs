@@ -9,6 +9,7 @@ use crate::chat::attachments::{compose_text_attachments_for_api, TextAttachmentI
 use crate::chat::{AgentPlanState, ChatMessage, ChatMessageSegment, Conversation, ToolCallRecord};
 use crate::external_agents::types::CapabilitySupport;
 use crate::state::AppState;
+use crate::utils::strip_control_chars;
 
 use super::catalog::strip_transcripts_for_frontend;
 
@@ -441,7 +442,13 @@ pub(crate) fn chat_list_background_tasks(
     state: State<AppState>,
     conversation_id: Option<String>,
 ) -> Vec<serde_json::Value> {
-    let wanted = conversation_id.as_deref();
+    background_task_rows(&state, conversation_id.as_deref())
+}
+
+pub(crate) fn background_task_rows(
+    state: &AppState,
+    wanted: Option<&str>,
+) -> Vec<serde_json::Value> {
     let mut out: Vec<(std::time::SystemTime, serde_json::Value)> = Vec::new();
 
     {
@@ -526,29 +533,42 @@ pub(crate) async fn chat_stop_external_background_task(
     conversation_id: String,
     task_id: String,
 ) -> Result<(), String> {
+    request_external_background_stop(&state, &conversation_id, &task_id, None).await?;
+    Ok(())
+}
+
+pub(crate) async fn request_external_background_stop(
+    state: &AppState,
+    conversation_id: &str,
+    task_id: &str,
+    required_kind: Option<&str>,
+) -> Result<bool, String> {
     let tasks = state.external_background_tasks();
-    let Some(target) = tasks.lookup_stop(&conversation_id, &task_id) else {
-        return Ok(());
+    let Some(target) = tasks.lookup_stop(conversation_id, task_id) else {
+        return Ok(false);
     };
-    if target.status != "running" {
-        return Ok(());
+    if target.status != "running" || required_kind.is_some_and(|kind| target.kind != kind) {
+        return Ok(false);
     }
     if state
         .external_live_sessions()
-        .is_identity_current(&conversation_id, &target.owner)
+        .is_identity_current(conversation_id, &target.owner)
     {
         if let Some(control) = target.owner.sender() {
-            let _ = control
+            control
                 .send(
                     crate::external_agents::session::live::SessionCommand::StopTask {
                         task_id: target.native_task_id,
                     },
                 )
-                .await;
+                .await
+                .map_err(|_| "The external CLI session closed before accepting the stop request")?;
+            tasks.mark_stopped(conversation_id, task_id);
+            return Ok(true);
         }
     }
-    tasks.mark_stopped(&conversation_id, &task_id);
-    Ok(())
+    tasks.mark_stopped(conversation_id, task_id);
+    Ok(false)
 }
 
 /// 从 UI 终止一个后台命令。复用 agent 的 `kill_background`（整组杀 + 标记 Killed）。
@@ -1002,11 +1022,35 @@ pub(crate) async fn request_tool_approval_outcome<R: tauri::Runtime>(
     record: &ToolCallRecord,
     interaction_id: &str,
 ) -> crate::chat::interaction_state::ToolApprovalOutcome {
+    request_scoped_tool_approval(
+        app,
+        state,
+        conversation_id,
+        run_id,
+        generation,
+        record,
+        interaction_id,
+        true,
+    )
+    .await
+}
+
+pub(crate) async fn request_scoped_tool_approval<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    conversation_id: &str,
+    run_id: &str,
+    generation: u64,
+    record: &ToolCallRecord,
+    interaction_id: &str,
+    remember: bool,
+) -> crate::chat::interaction_state::ToolApprovalOutcome {
     // 用户此前对该工具按过「总是允许」→ 本对话内直接放行，不弹卡、不占挂起表。
     // 内置 agent 与外部 CLI 都走这个函数，所以一处判断两条路同时生效。
-    if state
-        .chat_interactions()
-        .has_tool_always_allow(conversation_id, &record.name)
+    if remember
+        && state
+            .chat_interactions()
+            .has_tool_always_allow(conversation_id, &record.name)
     {
         return crate::chat::interaction_state::ToolApprovalOutcome {
             approved: true,
@@ -1014,10 +1058,11 @@ pub(crate) async fn request_tool_approval_outcome<R: tauri::Runtime>(
             always: true,
         };
     }
-    let rx = state.chat_interactions().begin_tool_approval(
+    let rx = state.chat_interactions().begin_scoped_tool_approval(
         interaction_id,
         conversation_id,
         &record.name,
+        remember,
     );
     let summary = format_tool_approval_summary(record);
     crate::chat::protocol::emit_run_event(
@@ -1031,7 +1076,7 @@ pub(crate) async fn request_tool_approval_outcome<R: tauri::Runtime>(
             server_id: record.server_id.clone(),
             target: summary.target,
             arguments_preview: summary.detail,
-            sensitivity: "sensitive".to_string(),
+            sensitivity: if remember { "sensitive" } else { "once" }.to_string(),
         },
     );
     // 墙钟超时会把晚到的「允许」变成 Codex 的 `Rejected("rejected by user")`：卡片撤了，
@@ -1182,6 +1227,30 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
                 .map(str::to_string)
         })
     };
+    if record.server_id.as_deref() == Some(crate::app_mcp::SERVER_NAME) {
+        match record.name.as_str() {
+            "kivio_feedback" => {
+                let title = parsed.as_ref().and_then(|value| value["title"].as_str());
+                let body = parsed.as_ref().and_then(|value| value["body"].as_str());
+                if let (Some(title), Some(body)) = (title, body) {
+                    return ToolApprovalSummary {
+                        target: Some(title.to_owned()),
+                        detail: format!("{title}\n\n{body}"),
+                    };
+                }
+            }
+            "kivio_environment" | "kivio_theme" => {
+                return ToolApprovalSummary {
+                    target: None,
+                    detail: parsed
+                        .as_ref()
+                        .and_then(|value| serde_json::to_string_pretty(value).ok())
+                        .unwrap_or_else(|| record.arguments.clone()),
+                };
+            }
+            _ => {}
+        }
+    }
     let mut target = None;
     let mut lines = Vec::new();
     // 工具名归一化：内置 agent 用小写 snake_case（`bash` / `write`），而**外部 CLI 报的是
@@ -1189,6 +1258,22 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
     // 的话外部 CLI 的审批卡永远落进 `_` 分支、只剩一坨截断的 JSON（与 spec 第 23 条前端
     // 工具卡踩过的是同一个坑）。字段名同理：claude 用 `file_path`，我们用 `path`。
     match record.name.to_ascii_lowercase().as_str() {
+        crate::chat::interaction_state::DELEGATED_RUNTIME_APPROVAL => {
+            target = field(&["agent"]);
+            let mode = match (field(&["sandbox_label"]), field(&["sandbox"])) {
+                (Some(label), Some(id)) => format!("{label} ({id})"),
+                (_, Some(id)) => id,
+                _ => "CLI 当前配置".into(),
+            };
+            lines.push(format!("目标运行模式：{mode}"));
+            if let Some(cwd) = field(&["cwd"]) {
+                lines.push(format!("工作目录：{cwd}"));
+            }
+            lines.push("目标 CLI 无法保证沿用当前对话的权限限制。允许后，这条子对话及后续发给它的消息将使用上面的运行模式。".into());
+            if let Some(task) = field(&["task", "title"]) {
+                lines.push(format!("任务：{}", truncate_chars(&task, 600)));
+            }
+        }
         "bash" | "run_command" | "write_stdin" => {
             if let Some(command) = field(&["command"]) {
                 target = Some(truncate_chars(
@@ -1357,22 +1442,4 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
             detail: lines.join("\n"),
         }
     }
-}
-
-fn strip_control_chars(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\u{1b}' {
-            // CSI `ESC [ … final-byte`; other escapes drop just the next char.
-            if chars.next_if_eq(&'[').is_some() {
-                while chars.next().is_some_and(|c| !('@'..='~').contains(&c)) {}
-            } else {
-                chars.next();
-            }
-        } else if c == '\n' || c == '\t' || !c.is_control() {
-            out.push(c);
-        }
-    }
-    out.trim().to_string()
 }

@@ -624,17 +624,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
     }
   }, [editorController])
 
-  // 哪些 API Key 输入框处于明文显示（按 `${providerId}-${idx}` 记），默认全部隐藏。
-  const [revealedKeys, setRevealedKeys] = useState<Set<string>>(new Set())
   const [gzipInfoOpen, setGzipInfoOpen] = useState<Set<string>>(new Set())
-  const toggleKeyReveal = useCallback((keyId: string) => {
-    setRevealedKeys((prev) => {
-      const next = new Set(prev)
-      if (next.has(keyId)) next.delete(keyId)
-      else next.add(keyId)
-      return next
-    })
-  }, [])
 
   const updateDefaultModel = useCallback((
     key: keyof SettingsData['defaultModels'],
@@ -1309,7 +1299,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                 memoryDrafts={memoryEditor.view.drafts}
                 memorySnapshots={memoryEditor.view.snapshots}
                 onUpdateChatMemory={updateChatMemory}
-                onRefresh={() => void memoryEditor.refresh()}
+                onRefresh={(layer) => void memoryEditor.refresh(layer)}
                 onOpenFolder={() => void memoryEditor.openFolder()}
                 onDraftChange={memoryEditor.edit}
                 onSaveLayer={(layer) => void memoryEditor.save(layer)}
@@ -1390,7 +1380,6 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                 t={t}
                 lang={lang}
                 selectedProvider={selectedProvider}
-                revealedKeys={revealedKeys}
                 gzipInfoOpen={gzipInfoOpen}
                 onSelectProvider={providerModals.select}
                 onReorderProviders={reorderProviders}
@@ -1405,7 +1394,6 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                   else next.add(id)
                   return next
                 })}
-                onToggleKeyReveal={toggleKeyReveal}
                 onOpenModelPicker={openModelPicker}
                 onFetchModels={providerCatalog.fetchModels}
                 onOpenModelTest={providerModals.openTest}
@@ -1503,7 +1491,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
             providerId={p.id}
             baseUrl={p.baseUrl}
             apiKeys={p.apiKeys}
-            activeKeyIndex={p.activeKeyIndex}
+            disabledKeyIndices={p.disabledKeyIndices}
             apiFormat={p.apiFormat}
             request={p.request}
             models={p.enabledModels}

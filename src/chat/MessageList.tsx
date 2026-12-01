@@ -16,10 +16,12 @@ import {
   type Virtualizer,
 } from '@tanstack/react-virtual'
 import type { AgentPlanState, ChatMessage, ChatToolArtifact, Conversation, ConversationContextState, DegradedAnswer } from './types'
+import { ExternalSubagentRuntimeContext } from './externalSubagentMember'
 import type { QueuedMessage } from './hooks/useMessageQueue'
 import { QueuedMessages } from './QueuedMessages'
 import { isNativeTaskToolCall, isSubagentTimelineSegment, userSteerId, userFollowUpId } from './segments'
 import { MessageBubble, type TurnWorkDisclosure } from './MessageBubble'
+import { DelegationProjectionContext, OpenDelegatedConversation, useDelegationProjection } from './delegation'
 import { DegradedAnswerCard } from './DegradedAnswerCard'
 import { MessageGroup } from './MessageGroup'
 import { useMultiAnswerViewMode } from './multiAnswerViewMode'
@@ -108,6 +110,7 @@ function sameOutlineItems(a: readonly MarkdownHeadingOutlineItem[], b: readonly 
 }
 
 export interface MessageListProps {
+  externalAgentId?: string
   waitingForBackgroundTasks?: boolean
   density?: 'default' | 'compact'
   conversationId?: string | null
@@ -347,6 +350,7 @@ const MessageRowBubble = memo(function MessageRowBubble({
         {...bubbleProps}
         message={liveMessage}
         messageStreaming={live.messageStreaming}
+        cliConnectingAgent={snapshot.cliConnectingAgent}
         markdownStreaming={live.markdownStreaming}
         reasoningStreaming={live.reasoningLive && snapshot.reasoningStreaming}
         reasoningDurationMs={snapshot.reasoningDurationMs}
@@ -405,6 +409,7 @@ function MessageListBase({
   historyLoadError,
   onFocusHistoryMessage,
 }: MessageListProps) {
+  const delegationProjection = useDelegationProjection(conversationId ?? null)
   // The turn rail reads its full directory only when the reader uses it. Keep
   // the window anchors available while a request is pending or superseded.
   const [railInterest, setRailInterest] = useState<string | null>(null)
@@ -3182,6 +3187,8 @@ function MessageListBase({
 
       >
         <ScrollFollowingContext.Provider value={followContext}>
+        <OpenDelegatedConversation.Provider value={onOpenConversation}>
+        <DelegationProjectionContext.Provider value={delegationProjection}>
         <div ref={setContentEl} className={`chat-message-list-inner mx-auto w-full px-6 ${hasWideGroups ? 'chat-message-list-inner--wide' : 'max-w-4xl'}`}>
           <div data-chat-rows-root className="relative w-full">
             <div aria-hidden="true" style={{ height: historySize }} />
@@ -3190,6 +3197,8 @@ function MessageListBase({
             </div>
           </div>
         </div>
+        </DelegationProjectionContext.Provider>
+        </OpenDelegatedConversation.Provider>
         </ScrollFollowingContext.Provider>
       </div>
       {/* 上下边界渐变遮罩，纯覆盖层。颜色必须跟 .chat-main-pane 的底色走（--theme-surface）——
@@ -3225,4 +3234,8 @@ function MessageListBase({
 }
 
 // memo：列表本身订阅 streamingStore，父级 Chat 重渲（非流式 state 变化）时不跟着白渲。
-export const MessageList = memo(MessageListBase)
+export const MessageList = memo(function MessageList(props: MessageListProps) {
+  return <ExternalSubagentRuntimeContext.Provider value={props.externalAgentId}>
+    <MessageListBase {...props} />
+  </ExternalSubagentRuntimeContext.Provider>
+})
