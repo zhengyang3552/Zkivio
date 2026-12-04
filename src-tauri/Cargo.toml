@@ -2,7 +2,7 @@
 [package]
 # v3.1.5 发行说明见 docs/releases/v3.1.5.md（本提交仅用于触发 push 型打包，产物与 tag v3.1.5 一致）。
 name = "kivio"
-version = "4.0.5"
+version = "4.0.6"
 description = "Kivio Desktop - Screen-level AI assistant for macOS/Windows"
 authors = ["ZM"]
 license = "GPL-3.0-or-later"
@@ -139,6 +139,7 @@ lopdf = { version = "0.42.0", default-features = false }
 calamine = "0.38.0"
 # 知识库存储：SQLite 单文件（bundled 自带 FTS5）+ sqlite-vec 向量扩展（编译期静态链接，无 native 库分发）。
 rusqlite = { version = "0.41", features = ["bundled"] }
+prost = "0.14"
 sqlite-vec = "0.1"
 
 # RapidOCR 离线识别：用 oar-ocr 封装好的 PaddleOCR pipeline。
