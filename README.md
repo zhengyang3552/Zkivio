@@ -48,7 +48,7 @@ Zkivio 是 [Kivio](https://github.com/ZMGID/kivio) 的**二次开发（增强）
 - **屏幕级工具** — 快速翻译、选中翻译、截图翻译、替换翻译（译文画回原位置）；Lens 冻结屏幕后提问、标注，并可把对话交回客户端
 - **自带 Key** — OpenAI Chat Completions / Responses、Anthropic、Gemini、Grok（xAI Responses）；翻译、截图、Lens、每条对话可各用不同模型
 - **扩展** — Skills、MCP、知识库、子代理、插件、连接器；右侧 Dock 带文件树、Git 与终端
-- **发行版覆盖** — x86_64，.deb / Arch / AppImage / Nix / 便携包，Tauri 2 原生应用
+- **三端发布** — macOS（Apple Silicon）、Windows 10 / 11、Linux（x86_64，.deb / Arch / AppImage / Nix / 便携包），Tauri 2 原生应用
 
 ## 截图
 
@@ -106,28 +106,43 @@ Zkivio 是 [Kivio](https://github.com/ZMGID/kivio) 的**二次开发（增强）
 
 都是开关，可在设置里改。
 
-| 功能 | Linux |
-|---|---|
-| 打开聊天 | `Ctrl+Shift+K` |
-| 快速翻译 | `Ctrl+Alt+T` |
-| 截图翻译 | `Ctrl+Shift+A` |
-| 选中翻译 | `Ctrl+Shift+T` |
-| 替换翻译 | `Ctrl+Shift+R` |
-| Lens | `Ctrl+Shift+G` |
+| 功能 | macOS | Windows | Linux |
+|---|---|---|---|
+| 打开聊天 | `⌘⇧K` | `Ctrl+Shift+K` | `Ctrl+Shift+K` |
+| 快速翻译 | `⌘⌥T` | `Ctrl+Alt+T` | `Ctrl+Alt+T` |
+| 截图翻译 | `⌘⇧A` | `Ctrl+Shift+A` | `Ctrl+Shift+A` |
+| 选中翻译 | `⌘⇧T` | `Ctrl+Shift+T` | `Ctrl+Shift+T` |
+| 替换翻译 | `⌘⇧R` | `Ctrl+Shift+R` | `Ctrl+Shift+R` |
+| Lens | `⌘⇧G` | `Ctrl+Shift+G` | `Ctrl+Shift+G` |
+| 标注截图 | `⌘⇧S` | `Ctrl+Shift+S` | `Ctrl+Shift+S` |
+| 关闭聊天 | `⌘⇧W` | `Ctrl+Shift+W` | `Ctrl+Shift+W` |
 
 ## 下载安装
 
 ### 系统要求
 
+- **macOS**：Apple Silicon（DMG 为 ad-hoc 签名、未公证）
+- **Windows**：Windows 10 / 11（Edge WebView2，通常已自带）
 - **Linux**：x86_64，主流发行版（Debian / Ubuntu / Mint、Fedora / RHEL、Arch / Manjaro 等）
 
-从 [Releases](https://github.com/zhengyang3552/Zkivio/releases/latest) 下载：
+从 [Releases](https://github.com/zhengyang3552/Zkivio/releases/latest) 下载，三端同一版本号：
 
+- macOS：`Kivio.Desktop_*_aarch64.dmg`
+- Windows 安装包：`Kivio.Desktop_*_x64-setup.exe`
+- Windows 便携版：`Kivio.Desktop_*_x64-portable.zip`
 - Debian / Ubuntu / Mint：`kivio-desktop_*_amd64.deb`
 - Arch / Manjaro：`kivio-desktop-*-x86_64.pkg.tar.zst`
 - AppImage：`kivio-desktop-*-x86_64.AppImage`
 - NixOS：`kivio-desktop-bin-*-nix/`（closure 导出 + derivation）
-- 便携版：`Kivio_*_linux_x64.tar.gz`（解压即用）
+- Linux 便携版：`Kivio_*_linux_x64.tar.gz`（解压即用）
+
+macOS 首次启动：右键 → 打开，或
+
+```bash
+xattr -cr "/Applications/Kivio Desktop.app"
+```
+
+并授予「辅助功能」与「屏幕录制」权限。
 
 **Debian / Ubuntu / Mint 用户推荐使用 apt 源**，一次配置，之后常规 `apt upgrade` 自动拿新版：
 
@@ -153,7 +168,7 @@ Wayland 下首次使用全局热键或截图时，会请求 xdg-desktop-portal �
 
 1. 从 [Zkivio Releases](https://github.com/zhengyang3552/Zkivio/releases/latest) 下载安装（Debian / Ubuntu / Mint 用户推荐 apt 源，见上文），打开并完成首次引导（供应商 + 热键）。
 2. **添加供应商**：设置 → 供应商 → 添加驱动 → 选预设（或自定义），填入 API Key。
-3. **聊天**：`Ctrl+Shift+K` 打开客户端，选模型后发送。需要本机 CLI 时，在运行时选择器里切换。
+3. **聊天**：`⌘⇧K` / `Ctrl+Shift+K` 打开客户端，选模型后发送。需要本机 CLI 时，在运行时选择器里切换。
 4. **屏幕**：用热键翻译或打开 Lens；Wayland 下首次会请求 xdg-desktop-portal 权限。
 
 ## 常见问题
@@ -163,6 +178,8 @@ Wayland 下首次使用全局热键或截图时，会请求 xdg-desktop-portal �
 
 不需要账号。Key 写在本机 `settings.json` 里，对话、知识库、笔记都在应用数据目录：
 
+- macOS：`~/Library/Application Support/com.zmair.kivio`
+- Windows：`%APPDATA%\com.zmair.kivio`
 - Linux：`$XDG_DATA_HOME/com.zmair.kivio`（通常为 `~/.local/share/com.zmair.kivio`）
 
 无遥测，请求只发往你配置的供应商。
@@ -199,7 +216,7 @@ Wayland 下首次使用全局热键或截图时，会请求 xdg-desktop-portal �
 <details>
 <summary><strong>和上游 Kivio 是什么关系？能用上游的安装包吗？</strong></summary>
 
-Zkivio 基于上游 Kivio 代码做二次开发，应用标识与上游一致，但发布物由本仓库独立构建，**不要混用上游的 macOS / Windows 安装包与这里的安装包**。问题请提到本仓库。
+Zkivio 基于上游 Kivio 代码做二次开发，应用标识与上游一致，但三端发布物都由本仓库构建，**不要与上游 Kivio 的安装包混用**。问题请提到本仓库。
 
 </details>
 

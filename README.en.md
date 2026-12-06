@@ -48,7 +48,7 @@ Text on screen, a captured region, and coding CLIs you already installed do not 
 - **Screen tools** — quick, selection, screenshot, and in-place replace translation; Lens freezes the display, lets you ask and annotate, and can hand the thread back to chat
 - **Bring your own keys** — OpenAI Chat Completions / Responses, Anthropic, Gemini, Grok (xAI Responses). Translator, screenshot, Lens, and each conversation can use a different model
 - **Extensions** — Skills, MCP, knowledge base, sub-agents, plugins, connectors; a right dock with file tree, Git, and a terminal
-- **Wide distribution coverage** — x86_64, .deb / Arch / AppImage / Nix / portable builds, built with Tauri 2
+- **Three platforms** — macOS (Apple Silicon), Windows 10 / 11, and Linux (x86_64: .deb / Arch / AppImage / Nix / portable), built with Tauri 2
 
 ## Screenshots
 
@@ -106,28 +106,43 @@ Full history in [Releases](https://github.com/zhengyang3552/Zkivio/releases) · 
 
 These are the release defaults. You can change them in Settings.
 
-| Action | Linux |
-|---|---|
-| Open chat | `Ctrl+Shift+K` |
-| Quick translate | `Ctrl+Alt+T` |
-| Screenshot translate | `Ctrl+Shift+A` |
-| Selection translate | `Ctrl+Shift+T` |
-| Replace translate | `Ctrl+Shift+R` |
-| Lens | `Ctrl+Shift+G` |
+| Action | macOS | Windows | Linux |
+|---|---|---|---|
+| Open chat | `⌘⇧K` | `Ctrl+Shift+K` | `Ctrl+Shift+K` |
+| Quick translate | `⌘⌥T` | `Ctrl+Alt+T` | `Ctrl+Alt+T` |
+| Screenshot translate | `⌘⇧A` | `Ctrl+Shift+A` | `Ctrl+Shift+A` |
+| Selection translate | `⌘⇧T` | `Ctrl+Shift+T` | `Ctrl+Shift+T` |
+| Replace translate | `⌘⇧R` | `Ctrl+Shift+R` | `Ctrl+Shift+R` |
+| Lens | `⌘⇧G` | `Ctrl+Shift+G` | `Ctrl+Shift+G` |
+| Annotate screenshot | `⌘⇧S` | `Ctrl+Shift+S` | `Ctrl+Shift+S` |
+| Close chat | `⌘⇧W` | `Ctrl+Shift+W` | `Ctrl+Shift+W` |
 
 ## Download
 
 ### Requirements
 
+- **macOS**: Apple Silicon (the DMG is ad-hoc signed and unnotarized)
+- **Windows**: Windows 10 / 11 (Edge WebView2; usually already installed)
 - **Linux**: x86_64, mainstream distributions (Debian / Ubuntu / Mint, Fedora / RHEL, Arch / Manjaro, ...)
 
-Get the latest from [Releases](https://github.com/zhengyang3552/Zkivio/releases/latest):
+Get the latest from [Releases](https://github.com/zhengyang3552/Zkivio/releases/latest); all three platforms share the same version:
 
+- macOS: `Kivio.Desktop_*_aarch64.dmg`
+- Windows installer: `Kivio.Desktop_*_x64-setup.exe`
+- Windows portable: `Kivio.Desktop_*_x64-portable.zip`
 - Debian / Ubuntu / Mint: `kivio-desktop_*_amd64.deb`
 - Arch / Manjaro: `kivio-desktop-*-x86_64.pkg.tar.zst`
 - AppImage: `kivio-desktop-*-x86_64.AppImage`
 - NixOS: `kivio-desktop-bin-*-nix/` (closure export + derivation)
-- Portable: `Kivio_*_linux_x64.tar.gz` (extract and run)
+- Linux portable: `Kivio_*_linux_x64.tar.gz` (extract and run)
+
+On first launch on macOS, right-click → Open, or:
+
+```bash
+xattr -cr "/Applications/Kivio Desktop.app"
+```
+
+macOS needs **Accessibility** and **Screen Recording** permissions.
 
 **Debian / Ubuntu / Mint users should use the apt repository** — configure once, then `apt upgrade` picks up new versions:
 
@@ -153,7 +168,7 @@ On Wayland, the first global-hotkey or capture request asks xdg-desktop-portal f
 
 1. Install from [Zkivio Releases](https://github.com/zhengyang3552/Zkivio/releases/latest) (Debian / Ubuntu / Mint users: apt repository above) and finish onboarding (provider + hotkeys).
 2. **Add a provider**: Settings → Providers → Add → pick a preset or custom endpoint. Enter an API key.
-3. **Chat**: `Ctrl+Shift+K`, pick a model, send. Switch to a local CLI from the runtime picker when you need one.
+3. **Chat**: `⌘⇧K` / `Ctrl+Shift+K`, pick a model, send. Switch to a local CLI from the runtime picker when you need one.
 4. **Screen**: use a translate hotkey or Lens; on Wayland, grant the portal permission on first use.
 
 ## FAQ
@@ -163,6 +178,8 @@ On Wayland, the first global-hotkey or capture request asks xdg-desktop-portal f
 
 No account is required. API keys live in local `settings.json`. Conversations, knowledge bases, and notes live under the app data directory:
 
+- macOS: `~/Library/Application Support/com.zmair.kivio`
+- Windows: `%APPDATA%\com.zmair.kivio`
 - Linux: `$XDG_DATA_HOME/com.zmair.kivio` (usually `~/.local/share/com.zmair.kivio`)
 
 No telemetry; requests go only to the provider you configure.
@@ -197,7 +214,7 @@ Import is a display snapshot. The history still belongs to the original CLI. Con
 <details>
 <summary><strong>How does this relate to upstream Kivio? Can I mix installers?</strong></summary>
 
-Zkivio is built from upstream Kivio sources and keeps the same app identifier, but releases are built by this repository. Do not mix upstream macOS / Windows installers with the packages here. Report problems in this repository.
+Zkivio is built from upstream Kivio sources and keeps the same app identifier, but all three platform builds are produced by this repository. Do not mix them with upstream Kivio installers. Report problems in this repository.
 
 </details>
 

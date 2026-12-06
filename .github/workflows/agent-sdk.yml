@@ -15,7 +15,7 @@ on:
       - 'LICENSE'
   push:
     branches:
-      - main
+      - Linux
     paths:
       - 'crates/kivio-agent-sdk/**'
       - 'tests/fixtures/agent-sdk-consumer/**'
@@ -60,7 +60,7 @@ jobs:
             crates/kivio-agent-sdk -> target
             tests/fixtures/agent-sdk-consumer -> target
           cache-workspace-crates: false
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/Linux' }}
 
       - name: Check SDK boundaries
         run: |

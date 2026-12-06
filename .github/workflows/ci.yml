@@ -1,8 +1,16 @@
-# Zkivio(Kivio 二次开发增强版)质量门。工作流名保持不变,避免影响分支保护里按
-# "CI / <job>" 配置的必需检查。
+# Zkivio(Kivio 二次开发增强版)质量门。
+# - app-checks:本仓库的 Linux 侧检查(lint / typecheck / 单测 / 前端构建 / 版本一致性)
+# - frontend-tests / quality / rust:沿用上游的 macOS / Windows 作业
+# 工作流名与 job 名保持不变,避免影响分支保护里按 "CI / <job>" 配置的必需检查。
 name: CI
 
 on:
+  workflow_call:
+    inputs:
+      sha:
+        description: Commit verified and built by the release workflow
+        type: string
+        required: true
   push:
     branches: [Linux]
     paths-ignore:
@@ -33,6 +41,13 @@ on:
       - '/Release.gpg'
       - '/InRelease'
       - '/key.gpg'
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: '20'
+
 jobs:
   app-checks:
     runs-on: ubuntu-latest
@@ -43,11 +58,13 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.sha || github.sha }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: ${{ env.NODE_VERSION }}
           cache: npm
 
       - name: Install dependencies
@@ -119,4 +136,91 @@ jobs:
             exit 1
           fi
 
-  # Rust/Tauri 侧门禁在 rust-check.yml(仅 src-tauri 变更时触发),与本文件职责分开。
+  # ── 以下为上游 macOS / Windows 作业 ────────────────────────────────────────
+  frontend-tests:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.sha || github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - id: dependencies
+        run: npm ci
+      - run: npm test
+      - name: Vite and CLI bridge tests
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        run: node --test scripts/vite-watch.test.mjs scripts/pi-mcp.test.mjs scripts/dsh-bridge.test.mjs
+
+  quality:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.sha || github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - run: npm run models:check && node --test scripts/model-database.test.mjs
+      - run: npm run icons:check
+      - run: npm run package:check && npm run test:packaging
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          cache-workspace-crates: false
+          save-if: ${{ github.ref == 'refs/heads/Linux' }}
+      - run: npm run build:swift
+      - run: npm run lint
+      - run: npm run architecture:check
+      - run: npm run typecheck
+      - run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+
+  rust:
+    name: Rust (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.sha || github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          cache-workspace-crates: false
+          save-if: ${{ github.ref == 'refs/heads/Linux' }}
+      - run: npm run build:word
+      - id: sidecar
+        run: npm run build:swift
+      - name: Rust tests
+        run: |
+          cargo test --locked --config profile.dev.package.kivio.debug=1 --config profile.test.package.kivio.debug=1 --manifest-path src-tauri/Cargo.toml --lib
+          cargo test --locked --config profile.dev.package.kivio.debug=1 --config profile.test.package.kivio.debug=1 --manifest-path src-tauri/Cargo.toml --bins --tests
+      - name: Antigravity recovery across desktop restarts
+        if: ${{ !cancelled() && runner.os == 'macOS' && steps.sidecar.outcome == 'success' }}
+        shell: bash
+        run: |
+          TAURI_CONFIG="$(cat src-tauri/tauri.test.conf.json)" cargo build --locked --config profile.dev.package.kivio.debug=1 --manifest-path src-tauri/Cargo.toml --no-default-features --bin kivio
+          python3 scripts/probe-antigravity-recovery.py src-tauri/target/debug/kivio
+      - name: Rust Clippy
+        if: ${{ !cancelled() && steps.sidecar.outcome == 'success' }}
+        run: cargo clippy --locked --config profile.dev.package.kivio.debug=1 --config profile.test.package.kivio.debug=1 --manifest-path src-tauri/Cargo.toml --all-targets
+
+  # Rust/Tauri 的 Linux 侧门禁在 rust-check.yml(仅 src-tauri 变更时触发),与本文件职责分开。
