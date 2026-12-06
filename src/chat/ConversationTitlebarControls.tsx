@@ -195,7 +195,10 @@ export const ConversationTitlebarControls = memo(function ConversationTitlebarCo
         {showWorkspace && (
           <WorkspaceActionsMenu workdir={workdir} projectName={projectName} conversationId={conversationId}
             conversationMessages={conversation?.messages} externalAgentId={activeAgentRuntime.kind === 'external' ? activeAgentRuntime.externalAgentId ?? undefined : undefined}
-            dockOpen={dockOpen} lang={uiLang} readOnly={readOnly || workspaceReadOnly} onOpenGitPanel={onOpenGitPanel} onOpenTasks={onOpenTasks} onOpenConversation={onOpenConversation} historyBranches={historyBranches} environment={environment} usage={usage} contextState={contextState} />
+            dockOpen={dockOpen} lang={uiLang} readOnly={readOnly || workspaceReadOnly} onOpenGitPanel={onOpenGitPanel} onOpenTasks={onOpenTasks} onOpenConversation={onOpenConversation} historyBranches={historyBranches} environment={environment} usage={usage} contextState={contextState}
+            /* 工作区是「卡片」：永远以浮层压对话，不内联常驻、不占一列宽度（--chat-details-inset）。
+               与弹出窗口 PopoutTitlebar 保持一致。 */
+            inlineAllowed={false} />
         )}
         {usesNativeTitlebar && !usesChatRuntime && !dockOpen && (
           <div className="shrink-0" data-tauri-drag-region="false">
