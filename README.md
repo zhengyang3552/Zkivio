@@ -289,7 +289,7 @@ Kivio 发版时自动同步最新兼容的模型库，并让 macOS 和 Windows �
 
 ## Star History
 
-[![Star History Chart](docs/star-history.svg)](https://github.com/ZMGID/kivio/stargazers)
+[![Star History Chart](https://api.star-history.com/chart?repos=zhengyang3552/zkivio&type=date&legend=top-left)](https://www.star-history.com/?repos=zhengyang3552%2Fzkivio&type=date&legend=top-left)
 
 ## License
 
