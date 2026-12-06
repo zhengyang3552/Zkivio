@@ -14,7 +14,7 @@ type ChatWindowHostProps = {
 
 const effectPlatform: ChatEffectPlatform = isMac ? 'macos' : isWindows ? 'windows' : 'linux'
 
-/** Mica 变体要跟应用主题走（见 chatWindowEffects）。主题由 App.tsx 切 html.dark 类，
+/** 材质变体要跟应用主题走（见 chatWindowEffects）。主题由 App.tsx 切 html.dark 类，
  *  没有事件可订阅，只能观察 class。 */
 function useDocumentDark(): boolean {
   const [dark, setDark] = useState(() => document.documentElement.classList.contains('dark'))
@@ -211,7 +211,7 @@ export function ChatWindowHost({ children, translucentSidebar }: ChatWindowHostP
     }
   }, [])
 
-  // 系统窗口材质的输入采集：物理尺寸 + 焦点。Microsoft 明确规定桌面 Mica 在失焦时
+  // 系统窗口材质的输入采集：物理尺寸 + 焦点。桌面材质（Mica / Acrylic）在失焦时都会
   // 退回实色；Windows 下必须在失焦帧撤掉透明 CSS 外壳，重新聚焦后再应用一次主题变体。
   useEffect(() => {
     if (!isTauriRuntime() || effectPlatform === 'linux') return

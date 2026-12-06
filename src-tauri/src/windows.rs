@@ -182,20 +182,89 @@ fn apply_windows_chat_window_frame(window: &WebviewWindow) {
     }
 }
 
-/// 给 chat 窗口上 Mica，返回「材质是否真的生效」。
+/// 把材质应用结果记进 app data 下的 `window-effect.log`。
+///
+/// 便携版没有控制台，stderr 等于不可见；「开关打开了却没反应」只能靠这个文件确认
+/// 到底是 DWM 拒绝了材质、还是材质上了但被不透明层盖住。
+#[cfg(target_os = "windows")]
+fn log_window_effect(message: &str) {
+    eprintln!("[chat-window] {message}");
+    use std::io::Write;
+    let Some(dir) = crate::app_data::app_data_dir() else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("window-effect.log"))
+    {
+        let _ = writeln!(
+            file,
+            "[{}] {message}",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+        );
+    }
+}
+
+/// Acrylic 不负责明暗，单独把 DWM 的深色模式设上，标题栏 / 边框才跟应用主题。
+#[cfg(target_os = "windows")]
+fn apply_windows_dark_mode(window: &WebviewWindow, dark: bool) {
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    let hwnd = windows::Win32::Foundation::HWND(hwnd.0);
+    let value: u32 = u32::from(dark);
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &value as *const _ as *const std::ffi::c_void,
+            std::mem::size_of_val(&value) as u32,
+        );
+    }
+}
+
+/// 给 chat 窗口上系统材质，返回「材质是否真的生效」。
+///
+/// 这里选 Acrylic 而不是 Mica：Mica 是**不透明**的壁纸取色（深色壁纸下和主题深灰几乎同色），
+/// 根本做不到「侧边栏透出桌面」；Acrylic 才是窗口背后的实时模糊。Win11 走
+/// `DWMSBT_TRANSIENTWINDOW`（window-vibrancy 在 build >= 22621 上自动选它），Win10 退回
+/// legacy accent acrylic；Acrylic 被 DWM 拒绝时再退回 Mica，至少不会透出桌面和别的窗口。
 ///
 /// 不能用 `window.set_effects()`：tauri 的 `vibrancy::apply_effects` 直接丢弃
-/// `apply_mica` 的 Result，`set_effects` 又是 `let _ =`，于是 Win10（build < 22000，
-/// 根本没有 Mica）上前端也会收到 resolve，误判「材质已生效」把外壳设成 transparent
-/// —— 透明窗口 + 没有材质 = 直接透出后面的桌面和别的窗口。
+/// `apply_*` 的 Result，`set_effects` 又是 `let _ =`，于是 Win10 上前端也会收到 resolve，
+/// 误判「材质已生效」把外壳设成 transparent —— 透明窗口 + 没有材质 = 直接透出桌面。
 #[tauri::command]
-pub fn chat_window_apply_mica(window: WebviewWindow, dark: bool) -> bool {
+pub fn chat_window_apply_material(window: WebviewWindow, dark: bool) -> bool {
     #[cfg(target_os = "windows")]
     {
+        // 只有 Win10 的 legacy accent acrylic 吃这个 tint；Win11 由 DWM 自己取主题色。
+        // alpha 压到 96：scrim 之上还有一层 CSS 底色，别把模糊压成实色。
+        let tint = if dark {
+            (18u8, 18u8, 18u8, 96u8)
+        } else {
+            (245u8, 245u8, 245u8, 96u8)
+        };
+        match window_vibrancy::apply_acrylic(&window, Some(tint)) {
+            Ok(()) => {
+                apply_windows_dark_mode(&window, dark);
+                log_window_effect(&format!(
+                    "acrylic ok (dark={dark})；若仍看不到效果，检查 设置→个性化→颜色→透明效果 是否开启"
+                ));
+                return true;
+            }
+            Err(error) => log_window_effect(&format!("acrylic failed: {error}")),
+        }
         match window_vibrancy::apply_mica(&window, Some(dark)) {
-            Ok(()) => true,
+            Ok(()) => {
+                log_window_effect("mica ok (acrylic fallback)");
+                true
+            }
             Err(error) => {
-                eprintln!("[chat-window] failed to apply Mica: {error}");
+                log_window_effect(&format!("mica failed: {error}"));
                 false
             }
         }

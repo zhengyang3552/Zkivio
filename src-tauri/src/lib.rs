@@ -580,7 +580,7 @@ pub fn run() {
             commands::get_settings,
             commands::set_hotkeys_suspended,
             commands::list_gnome_system_shortcuts,
-            windows::chat_window_apply_mica,
+            windows::chat_window_apply_material,
             windows::chat_window_set_material_appearance,
             windows::chat_window_set_opaque,
             windows::chat_traffic_light_center_y,

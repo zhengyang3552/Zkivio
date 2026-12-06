@@ -2192,10 +2192,11 @@ export const api = {
     on<ScheduledTasksChangedEvent>('scheduled-tasks-changed', handler),
 
   // 窗口控制
-  /** 给当前（chat）窗口上 Mica，返回材质是否真的生效。Win10 没有 Mica 时为 false —— 这条
-   *  路走后端而不是 window.setEffects()，因为 tauri 把 apply_mica 的失败静默吞掉了。 */
-  chatWindowApplyMica: (dark: boolean): Promise<boolean> =>
-    invoke('chat_window_apply_mica', { dark }),
+  /** 给当前（chat）窗口上系统材质（Win11 Acrylic / Win10 legacy acrylic / Mica 兜底），
+   *  返回材质是否真的生效。走后端而不是 window.setEffects()，因为 tauri 把 apply_* 的
+   *  失败静默吞掉了；结果同时写进 app data 下的 window-effect.log。 */
+  chatWindowApplyMaterial: (dark: boolean): Promise<boolean> =>
+    invoke('chat_window_apply_material', { dark }),
   /** 只同步 macOS 毛玻璃视图，不改变应用或 WebView 的系统主题来源。 */
   chatWindowSetMaterialAppearance: (dark: boolean): Promise<boolean> =>
     invoke('chat_window_set_material_appearance', { dark }),

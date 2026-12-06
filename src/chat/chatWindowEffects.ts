@@ -6,10 +6,10 @@ export const CHAT_EFFECT_MAX_HEIGHT = 2160
 
 export type ChatEffectPlatform = 'macos' | 'windows' | 'linux'
 
-/** Win10 没有 Mica，但 tauri 的 set_effects 静默吞掉 apply_mica 的失败
- *  （vibrancy/windows.rs 丢返回值），前端拿不到真话就会误判「材质已生效」而让外壳透明，
- *  于是透明窗口直接透出桌面和别的窗口。所以 Windows 走后端命令，它返回材质是否真的上了。 */
-type ApplyMica = (dark: boolean) => Promise<boolean>
+/** tauri 的 set_effects 静默吞掉 apply_* 的失败（vibrancy/windows.rs 丢返回值），
+ *  前端拿不到真话就会误判「材质已生效」而让外壳透明，于是透明窗口直接透出桌面和别的窗口。
+ *  所以 Windows 走后端命令：它依次尝试 Acrylic → Mica，并返回材质是否真的上了。 */
+type ApplyMaterial = (dark: boolean) => Promise<boolean>
 
 type EffectWindow = {
   setEffects: (effects: {
@@ -35,7 +35,7 @@ export async function syncChatWindowEffect(
   focused: boolean,
   size: Pick<PhysicalSize, 'width' | 'height'>,
   dark: boolean,
-  applyMica: ApplyMica = api.chatWindowApplyMica,
+  applyMaterial: ApplyMaterial = api.chatWindowApplyMaterial,
 ): Promise<boolean> {
   if (platform === 'linux') return false
   if (!chatWindowEffectEligible(platform, enabled, size)) {
@@ -49,11 +49,11 @@ export async function syncChatWindowEffect(
   // fallback flashing through a dark app and makes refocus re-apply the variant.
   if (platform === 'windows' && !focused) return false
 
-  // Windows：materials 由后端上，因为只有它能报告 Mica 是否真的生效（见 ApplyMica）。
-  // 变体跟应用主题走（→ DWMWA_USE_IMMERSIVE_DARK_MODE）：裸 Mica 跟**系统**主题，
+  // Windows：材质由后端上，因为只有它能报告是否真的生效（见 ApplyMaterial）。
+  // 变体跟应用主题走（→ DWMWA_USE_IMMERSIVE_DARK_MODE）：裸材质跟**系统**主题，
   // 亮色系统下暗色应用会从卡片缝隙里透出一片白。
   if (platform === 'windows') {
-    const applied = await applyMica(dark).catch(() => false)
+    const applied = await applyMaterial(dark).catch(() => false)
     if (!applied) await window.clearEffects().catch(() => {})
     return applied
   }

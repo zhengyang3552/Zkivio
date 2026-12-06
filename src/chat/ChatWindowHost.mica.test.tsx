@@ -11,7 +11,7 @@ const hoisted = vi.hoisted(() => ({
   resizeHandlers: [] as ResizeHandler[],
   focusHandlers: [] as FocusHandler[],
   isFocusedQueue: [] as Array<Promise<boolean>>,
-  applyMica: vi.fn(async () => true),
+  applyMaterial: vi.fn(async () => true),
 }))
 
 vi.mock('./platform', () => ({ isMac: false, isWindows: true, usesNativeTitlebar: false }))
@@ -19,7 +19,7 @@ vi.mock('./utils', () => ({ isTauriRuntime: () => true }))
 vi.mock('../api/tauri', () => ({
   api: {
     chatReportNotificationView: vi.fn(async () => {}),
-    chatWindowApplyMica: () => hoisted.applyMica(),
+    chatWindowApplyMaterial: () => hoisted.applyMaterial(),
     chatWindowSetOpaque: vi.fn(),
     chatTrafficLightCenterY: vi.fn(),
   },
@@ -69,7 +69,7 @@ beforeEach(() => {
   hoisted.resizeHandlers.length = 0
   hoisted.focusHandlers.length = 0
   hoisted.isFocusedQueue = []
-  hoisted.applyMica.mockClear()
+  hoisted.applyMaterial.mockClear()
 })
 
 afterEach(() => {

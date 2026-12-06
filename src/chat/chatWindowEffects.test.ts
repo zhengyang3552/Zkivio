@@ -14,8 +14,8 @@ function effectWindow() {
   }
 }
 
-/** 后端 chat_window_apply_mica 的替身：Win11 上 true，Win10（没有 Mica）上 false。 */
-const mica = (applied: boolean) => vi.fn().mockResolvedValue(applied)
+/** 后端 chat_window_apply_material 的替身：材质上成功为 true，被 DWM 拒绝为 false。 */
+const material = (applied: boolean) => vi.fn().mockResolvedValue(applied)
 
 describe('chat window native effects', () => {
   it('uses the physical resize payload with an inclusive two-axis 4K cutoff', () => {
@@ -52,39 +52,39 @@ describe('chat window native effects', () => {
     expect(window.clearEffects).toHaveBeenCalledTimes(1)
   })
 
-  it('applies Windows Mica through the backend command', async () => {
+  it('applies the Windows backdrop through the backend command', async () => {
     const window = effectWindow()
-    const applyMica = mica(true)
-    expect(await syncChatWindowEffect(window, 'windows', true, true, { width: 1280, height: 800 }, true, applyMica)).toBe(true)
-    expect(applyMica).toHaveBeenCalledWith(true)
-    // setEffects 不能用：tauri 会吞掉 apply_mica 的失败，Win10 上也 resolve。
+    const applyMaterial = material(true)
+    expect(await syncChatWindowEffect(window, 'windows', true, true, { width: 1280, height: 800 }, true, applyMaterial)).toBe(true)
+    expect(applyMaterial).toHaveBeenCalledWith(true)
+    // setEffects 不能用：tauri 会吞掉 apply_* 的失败，Win10 上也 resolve。
     expect(window.setEffects).not.toHaveBeenCalled()
     expect(window.clearEffects).not.toHaveBeenCalled()
   })
 
-  // 裸 Mica 跟系统主题：亮色系统 + 暗色应用会从卡片缝里透出白条，所以必须显式选变体。
+  // 裸材质跟系统主题：亮色系统 + 暗色应用会从卡片缝里透出白条，所以必须显式选变体。
   it('picks the Mica variant from the app theme, not the system theme', async () => {
-    const applyMica = mica(true)
-    await syncChatWindowEffect(effectWindow(), 'windows', true, true, { width: 1280, height: 800 }, false, applyMica)
-    expect(applyMica).toHaveBeenCalledWith(false)
+    const applyMaterial = material(true)
+    await syncChatWindowEffect(effectWindow(), 'windows', true, true, { width: 1280, height: 800 }, false, applyMaterial)
+    expect(applyMaterial).toHaveBeenCalledWith(false)
   })
 
   it('uses the opaque CSS fallback while a Windows window is inactive', async () => {
     const window = effectWindow()
-    const applyMica = mica(true)
+    const applyMaterial = material(true)
 
-    expect(await syncChatWindowEffect(window, 'windows', true, false, { width: 1280, height: 800 }, true, applyMica)).toBe(false)
-    expect(applyMica).not.toHaveBeenCalled()
-    // Keep Mica installed underneath the opaque shell. Clearing and rebuilding it
+    expect(await syncChatWindowEffect(window, 'windows', true, false, { width: 1280, height: 800 }, true, applyMaterial)).toBe(false)
+    expect(applyMaterial).not.toHaveBeenCalled()
+    // Keep the backdrop installed underneath the opaque shell. Clearing and rebuilding it
     // during every focus animation causes extra DWM work and leaves more race windows.
     expect(window.clearEffects).not.toHaveBeenCalled()
   })
 
   it('clears effects when disabled or unsupported', async () => {
     const disabledWindow = effectWindow()
-    const applyMica = mica(true)
-    expect(await syncChatWindowEffect(disabledWindow, 'windows', false, true, { width: 1280, height: 800 }, true, applyMica)).toBe(false)
-    expect(applyMica).not.toHaveBeenCalled()
+    const applyMaterial = material(true)
+    expect(await syncChatWindowEffect(disabledWindow, 'windows', false, true, { width: 1280, height: 800 }, true, applyMaterial)).toBe(false)
+    expect(applyMaterial).not.toHaveBeenCalled()
     expect(disabledWindow.clearEffects).toHaveBeenCalledTimes(1)
 
     const linuxWindow = effectWindow()
