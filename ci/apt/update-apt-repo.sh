@@ -85,7 +85,7 @@ rm -f Release Release.gpg InRelease
 apt-ftparchive release \
   -o APT::FTPArchive::Release::Origin="kivio-desktop" \
   -o APT::FTPArchive::Release::Label="kivio-desktop" \
-  -o APT::FTPArchive::Release::Description="Kivio Desktop Linux packages" \
+  -o APT::FTPArchive::Release::Description="Zkivio (Kivio fork) Linux packages" \
   "$STAGE" > Release
 
 # 6) 签名:Release.gpg(分离签名) + InRelease(内嵌清签名),apt update 二者认其一

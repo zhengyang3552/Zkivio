@@ -1,5 +1,6 @@
 name: Build Linux Binary
 
+# Zkivio(Kivio 二次开发增强版)的便携包构建。
 # 产出 Linux x64 可直接运行的 tar.gz 包(Tauri 主二进制 + skills 资源 + OCR sidecar stub)。
 # 前端资源由 Tauri 编译期嵌入二进制(frontendDist),不随包分发。
 #

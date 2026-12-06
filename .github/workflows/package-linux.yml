@@ -1,6 +1,7 @@
 name: Package Linux
 
-# 仓库从上游同步(push 到 Linux)后自动编译并打包全部 Linux 发行版格式;也可手动触发。
+# Zkivio(Kivio 二次开发增强版)的 Linux 发布流程:push 到 Linux 后自动编译并打包全部发行版格式;
+# 也可手动触发。deb / Arch / AppImage / Nix 与 apt 源由本仓库维护。
 # 发布:网页上创建 Release(写说明)时,自动把最近一次成功构建的产物原样挂上,不重新编译。
 # apt 源:正式 Release 挂完资产后,更新 Pages 托管的 apt 仓库(deb 拷入 pool/ + 重建索引),
 #        Filename 写相对路径,deb 随 Pages 一起托管(apt 不支持绝对 URL Filename);
@@ -262,8 +263,8 @@ jobs:
             echo "Installed-Size: ${INSTALLED_SIZE}"
             # Tauri(WebKit)应用,链接系统 webkit/gtk 运行库,必须声明依赖
             echo "Depends: libwebkit2gtk-4.1-0, libgtk-3-0t64 | libgtk-3-0, librsvg2-2"
-            echo "Homepage: https://github.com/zhengyang3552/kivio-linux"
-            echo "Description: Kivio Desktop — screen-level AI assistant for Linux"
+            echo "Homepage: https://github.com/zhengyang3552/Zkivio"
+            echo "Description: Zkivio (Kivio fork) — screen-level AI assistant for Linux"
             echo " Screen-level AI assistant built with Tauri. Installs the main binary"
             echo " with skills resources under /opt/kivio-desktop; the frontend is"
             echo " embedded in the binary. The OCR sidecar is macOS-only and ships as"
@@ -291,10 +292,10 @@ jobs:
           {
             echo "pkgname = kivio-desktop"
             echo "pkgver = ${V}-1"
-            echo "pkgdesc = Kivio Desktop — screen-level AI assistant (self-contained Linux binary)"
-            echo "url = https://github.com/zhengyang3552/kivio-linux"
+            echo "pkgdesc = Zkivio (Kivio fork) — screen-level AI assistant (self-contained Linux binary)"
+            echo "url = https://github.com/zhengyang3552/Zkivio"
             echo "builddate = $(date +%s)"
-            echo "packager = kivio-linux CI"
+            echo "packager = Zkivio CI"
             echo "size = ${SIZE}"
             echo "arch = x86_64"
             echo "license = GPL3"

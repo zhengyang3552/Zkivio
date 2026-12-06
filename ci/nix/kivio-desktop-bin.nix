@@ -1,6 +1,6 @@
 # kivio-desktop-bin — NixOS 二进制包 derivation
 #
-# 包装官方预编译 Linux tar.gz(Kivio_<ver>_linux_x64.tar.gz):
+# 包装本仓库发布的 Linux tar.gz(Kivio_<ver>_linux_x64.tar.gz):
 #   $out/opt/kivio-desktop/  kivio 二进制 + skills/ 资源 + OCR sidecar stub
 #   $out/bin/kivio-desktop   启动器,数据目录由 Tauri 管理(~/.local/share/com.zmair.kivio)
 #
@@ -20,7 +20,7 @@
 }:
 let
   remoteSrc = fetchurl {
-    url = "https://github.com/zhengyang3552/kivio-linux/releases/download/v${version}/Kivio_${version}_linux_x64.tar.gz";
+    url = "https://github.com/zhengyang3552/Zkivio/releases/download/v${version}/Kivio_${version}_linux_x64.tar.gz";
     inherit sha256;
   };
 in
@@ -65,7 +65,7 @@ stdenvNoCC.mkDerivation {
       sidecar is a stub on Linux and disabled at runtime.
       Data directory: ~/.local/share/com.zmair.kivio (managed by Tauri).
     '';
-    homepage = "https://github.com/zhengyang3552/kivio-linux";
+    homepage = "https://github.com/zhengyang3552/Zkivio";
     license = licenses.gpl3Plus;
     platforms = [ "x86_64-linux" ];
     mainProgram = "kivio-desktop";

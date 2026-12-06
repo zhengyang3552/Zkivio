@@ -1,4 +1,4 @@
-# Rust/Tauri 侧门禁:仅在 src-tauri 变更时触发,cargo test 作门禁
+# Zkivio(Kivio 二次开发增强版)Rust/Tauri 侧门禁:仅在 src-tauri 变更时触发,cargo test 作门禁
 # (完整 tauri build 仍在本地/发布流程)。
 name: Rust
 

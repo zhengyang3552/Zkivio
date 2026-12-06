@@ -1,22 +1,23 @@
 <div align="center">
 
-<img src="public/icon.png" width="120" height="120" alt="Kivio Desktop">
+<img src="public/icon.png" width="120" height="120" alt="Zkivio">
 
-# Kivio Desktop
+# Zkivio
 
-### Linux 屏幕级 AI 助手：Agent 客户端，加上翻译、截图 OCR 与视觉问答
+### Kivio 二次开发增强版 · 屏幕级 AI 助手
 
-[![Release](https://img.shields.io/github/v/release/zhengyang3552/kivio-linux?style=flat-square&color=4f46e5&label=release)](https://github.com/zhengyang3552/kivio-linux/releases/latest)
-[![Platform](https://img.shields.io/badge/platform-Linux-blue?style=flat-square)](https://github.com/zhengyang3552/kivio-linux/releases)
+[![Release](https://img.shields.io/github/v/release/zhengyang3552/Zkivio?style=flat-square&color=4f46e5&label=release)](https://github.com/zhengyang3552/Zkivio/releases/latest)
+[![Platform](https://img.shields.io/badge/platform-Linux-blue?style=flat-square)](https://github.com/zhengyang3552/Zkivio/releases)
+[![Upstream](https://img.shields.io/badge/upstream-ZMGID%2Fkivio-8b5cf6?style=flat-square)](https://github.com/ZMGID/kivio)
 [![Tauri](https://img.shields.io/badge/built%20with-Tauri%202-orange?style=flat-square)](https://tauri.app/)
-[![Downloads](https://img.shields.io/github/downloads/zhengyang3552/kivio-linux/total?style=flat-square)](https://github.com/zhengyang3552/kivio-linux/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/zhengyang3552/Zkivio/total?style=flat-square)](https://github.com/zhengyang3552/Zkivio/releases/latest)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](LICENSE)
 
-**中文** · [English](README.en.md) · [更新日志](https://github.com/zhengyang3552/kivio-linux/releases)
+**中文** · [English](README.en.md) · [更新日志](https://github.com/zhengyang3552/Zkivio/releases)
 
-[下载](https://github.com/zhengyang3552/kivio-linux/releases/latest) · [功能](#功能) · [帮助](#帮助) · QQ 群 **1104450740**
+[下载](https://github.com/zhengyang3552/Zkivio/releases/latest) · [功能](#功能) · [与上游的关系](#与上游的关系) · [帮助](#帮助) · QQ 群 **1104450740**
 
-<img src="docs/screenshots/qq-group.png" width="220" alt="Kivio QQ 群 1104450740">
+<img src="docs/screenshots/qq-group.png" width="220" alt="Zkivio QQ 群 1104450740">
 
 </div>
 
@@ -24,35 +25,30 @@
 
 自带 Key，无账号、无中转；数据只留本机，无遥测。
 
-## ❤️ 赞助
+## 与上游的关系
 
-> 想出现在这里？欢迎通过 [GitHub Issues](https://github.com/ZMGID/kivio/issues) 或 QQ 群 **1104450740** 联系。
+Zkivio 是 [Kivio](https://github.com/ZMGID/kivio) 的**二次开发（增强）版**，由社区独立维护，**不是上游官方发行版**。
 
-<details open>
-<summary>点击折叠</summary>
+- **代码基线** — 来自上游 `main`（当前 v4.0.6，`9eaf091d`）。上游的通用修复与功能通过定期合并 `upstream/main` 进入本仓库；平台适配与打包相关改动只在这里维护。
+- **应用标识** — 应用内名称仍是 **Kivio Desktop**，应用标识 `com.zmair.kivio` 与上游一致，配置、对话与技能目录可以直接沿用，升级不需要迁移。
+- **反馈渠道** — 本仓库的问题请提到 [Zkivio Issues](https://github.com/zhengyang3552/Zkivio/issues)，不要提到上游仓库。
 
-<table>
-<tr>
-<td width="180" align="center" valign="middle">
-<a href="https://hezubus.cc"><img src="docs/sponsors/hezubus.png" alt="合租巴士 Hezubus" width="150"></a>
-</td>
-<td>
-感谢 <a href="https://hezubus.cc">合租巴士</a> 赞助本项目。<a href="https://hezubus.cc">合租巴士</a> 提供 GPT / Claude 等多款模型的官方稳定极速 API 中转服务，支持企业级定制、报销开票、7×16h 专属技术支持，更有独家适配的 WebSocket 连接方式，畅享极速首字速度。Codex 补贴倍率低至 0.08。<a href="https://hezubus.cc">点此注册</a>。
-</td>
-</tr>
-</table>
+### 本仓库维护的增强
 
-</details>
+- **桌面集成** — Wayland 全局热键与截图（xdg-desktop-portal）、X11 直连、选中文本翻译读 PRIMARY selection
+- **发行版打包** — `.deb` / Arch `.pkg.tar.zst` / AppImage / Nix / 便携 `tar.gz`，系统包统一装到 `/opt/kivio-desktop`
+- **apt 源** — GitHub Pages 托管，配置一次后 `apt upgrade` 自动升级
+- **平台侧修复** — 离线 OCR 的 `tar.gz` 解包路径、Wayland 权限页接入、按平台区分的运行时体积断言等
 
 ## 为什么用 Kivio
 
 屏幕上的字、框选的画面、本机已装的编码 CLI，不必拆成三套软件。Kivio 把它们收进同一个托盘应用：热键随时呼出，对话走你自己的供应商。
 
-- **一个循环，多种宿主** — 内置 Agent、只读研究用的 Kivio Chat、以及本机外部 CLI（Claude Code、Codex、Cursor、OpenCode、Gemini、Kimi、Pi、Hermes、Grok、DeepSeek Harness），共用同一套聊天界面
+- **一个循环，多种宿主** — 内置 Agent、只读研究用的 Kivio Chat、以及本机外部 CLI（Claude Code、Codex、Cursor、OpenCode、Gemini、Kimi、Pi、Hermes、Grok、DeepSeekRuntime），共用同一套聊天界面
 - **屏幕级工具** — 快速翻译、选中翻译、截图翻译、替换翻译（译文画回原位置）；Lens 冻结屏幕后提问、标注，并可把对话交回客户端
 - **自带 Key** — OpenAI Chat Completions / Responses、Anthropic、Gemini、Grok（xAI Responses）；翻译、截图、Lens、每条对话可各用不同模型
 - **扩展** — Skills、MCP、知识库、子代理、插件、连接器；右侧 Dock 带文件树、Git 与终端
-- **跨平台** — Linux（x86_64 / aarch64，.deb / .rpm / AppImage），Tauri 2 原生应用
+- **发行版覆盖** — x86_64，.deb / Arch / AppImage / Nix / 便携包，Tauri 2 原生应用
 
 ## 截图
 
@@ -70,13 +66,13 @@
 
 ## 功能
 
-完整记录见 [Releases](https://github.com/zhengyang3552/kivio-linux/releases) · 当前版本说明：[v4.0.6](docs/releases/v4.0.6.md)
+完整记录见 [Releases](https://github.com/zhengyang3552/Zkivio/releases) · 当前版本说明：[v4.0.6](docs/releases/v4.0.6.md)
 
 ### 聊天与 Agent
 
 - 工具循环、子代理、Skills、MCP、知识库、附件；一问多模型对比
 - 三种运行时：Kivio Agent（完整工具）、Kivio Chat（检索 / 抓取 / 知识库等只读能力）、外部 CLI
-- 对话可交给本机已装的 Claude Code、Codex、Cursor、OpenCode、Gemini、Kimi、Pi、Hermes、Grok 或 DeepSeek Harness
+- 对话可交给本机已装的 Claude Code、Codex、Cursor、OpenCode、Gemini、Kimi、Pi、Hermes、Grok 或 DeepSeekRuntime
 - 可从本机 CLI 导入原生会话（钉在原 CLI 与原工作目录上续聊）
 - 媒体站：生成图片与视频；视频结果和创作记录详情在播放前加载首帧画面，不自动播放
 - 聊天 SVG 渐进预览：`svg` 代码块和以 SVG 为根的纯 `html` 图形在生成中逐步显示；可切换源码，标签、属性或字符实体未完成时保留已有画面，包括 Markdown 补入末尾换行的情况。普通 HTML 页面仍在生成结束后隔离预览
@@ -123,37 +119,39 @@
 
 ### 系统要求
 
-- **Linux**：x86_64 / aarch64，主流发行版（Debian / Ubuntu / Mint、Fedora / RHEL、Arch / Manjaro 等）
+- **Linux**：x86_64，主流发行版（Debian / Ubuntu / Mint、Fedora / RHEL、Arch / Manjaro 等）
 
-从 [Releases](https://github.com/zhengyang3552/kivio-linux/releases/latest) 下载：
+从 [Releases](https://github.com/zhengyang3552/Zkivio/releases/latest) 下载：
 
 - Debian / Ubuntu / Mint：`kivio-desktop_*_amd64.deb`
 - Arch / Manjaro：`kivio-desktop-*-x86_64.pkg.tar.zst`
 - AppImage：`kivio-desktop-*-x86_64.AppImage`
+- NixOS：`kivio-desktop-bin-*-nix/`（closure 导出 + derivation）
 - 便携版：`Kivio_*_linux_x64.tar.gz`（解压即用）
 
 **Debian / Ubuntu / Mint 用户推荐使用 apt 源**，一次配置，之后常规 `apt upgrade` 自动拿新版：
 
 ```bash
-curl -fsSL https://zhengyang3552.github.io/kivio-linux/key.gpg \
+curl -fsSL https://zhengyang3552.github.io/Zkivio/key.gpg \
   | sudo gpg --dearmor -o /usr/share/keyrings/kivio-desktop.gpg
-echo "deb [signed-by=/usr/share/keyrings/kivio-desktop.gpg] https://zhengyang3552.github.io/kivio-linux/ ./" \
+echo "deb [signed-by=/usr/share/keyrings/kivio-desktop.gpg] https://zhengyang3552.github.io/Zkivio/ ./" \
   | sudo tee /etc/apt/sources.list.d/kivio-desktop.list
 sudo apt update && sudo apt install kivio-desktop
 ```
+
+> 仓库已从 `kivio-linux` 更名为 `Zkivio`，Pages 地址随之变化，旧的 `.../kivio-linux/` 源已失效。之前配置过旧源的用户，重新执行上面的命令覆盖 `kivio-desktop.list` 即可，已安装的包和本地数据不受影响。
 
 Wayland 下首次使用全局热键或截图时，会请求 xdg-desktop-portal 的相应权限。启动后按引导填供应商即可。
 
 ## 帮助
 
-- [更新日志](https://github.com/zhengyang3552/kivio-linux/releases) — 各版本下载与亮点
-- [问题反馈](https://github.com/zhengyang3552/kivio-linux/issues)
-- [LINUX DO](https://linux.do)
+- [更新日志](https://github.com/zhengyang3552/Zkivio/releases) — 各版本下载与亮点
+- [问题反馈](https://github.com/zhengyang3552/Zkivio/issues)
 - QQ 群 **1104450740**
 
 ## 快速开始
 
-1. 从 [kivio-linux Releases](https://github.com/zhengyang3552/kivio-linux/releases/latest) 下载安装（Debian / Ubuntu / Mint 用户推荐 apt 源，见上文），打开并完成首次引导（供应商 + 热键）。
+1. 从 [Zkivio Releases](https://github.com/zhengyang3552/Zkivio/releases/latest) 下载安装（Debian / Ubuntu / Mint 用户推荐 apt 源，见上文），打开并完成首次引导（供应商 + 热键）。
 2. **添加供应商**：设置 → 供应商 → 添加驱动 → 选预设（或自定义），填入 API Key。
 3. **聊天**：`Ctrl+Shift+K` 打开客户端，选模型后发送。需要本机 CLI 时，在运行时选择器里切换。
 4. **屏幕**：用热键翻译或打开 Lens；Wayland 下首次会请求 xdg-desktop-portal 权限。
@@ -174,7 +172,7 @@ Wayland 下首次使用全局热键或截图时，会请求 xdg-desktop-portal �
 <details>
 <summary><strong>支持哪些外部 CLI？</strong></summary>
 
-本机已安装即可作为对话后端：Claude Code、Codex、Cursor、OpenCode、Gemini、Kimi、Pi、Hermes、Grok、DeepSeek Harness。可用性按本机探测；模型列表按所选 CLI 懒加载。
+本机已安装即可作为对话后端：Claude Code、Codex、Cursor、OpenCode、Gemini、Kimi、Pi、Hermes、Grok、DeepSeekRuntime。可用性按本机探测；模型列表按所选 CLI 懒加载。
 
 在 Kivio 打开的本机 CLI 聊天里，直接对 Codex 说「让 Antigravity 审查当前工作区的改动，完成后告诉我结论」。CLI 可以直接调用 Kivio-server 的 `delegate_task` 派工。需要确认目标时，先用 `orchestrator_capabilities` 查看本机可用代理和模型。子任务默认完成后通知父对话，`task_status` 可以读取文字或通过 JSON Schema 校验的结果。
 
@@ -195,6 +193,13 @@ Wayland 下首次使用全局热键或截图时，会请求 xdg-desktop-portal �
 <summary><strong>导入的 CLI 对话为什么不能换模型续聊？</strong></summary>
 
 导入只做显示快照，历史真身仍在原 CLI。续聊走该 CLI 的原生会话，并钉在原来的工作目录。详见 [ADR-0001](docs/adr/0001-imported-cli-conversations-stay-on-their-cli.md)、[ADR-0002](docs/adr/0002-imported-history-is-a-snapshot.md)。
+
+</details>
+
+<details>
+<summary><strong>和上游 Kivio 是什么关系？能用上游的安装包吗？</strong></summary>
+
+Zkivio 基于上游 Kivio 代码做二次开发，应用标识与上游一致，但发布物由本仓库独立构建，**不要混用上游的 macOS / Windows 安装包与这里的安装包**。问题请提到本仓库。
 
 </details>
 
@@ -275,11 +280,11 @@ npm run protocol:check
 
 模型资料在公开仓库 [kivio-models](https://github.com/ZMGID/kivio-models) 维护。在「设置 → 关于 → 检查更新」点击「更新模型库」，即可更新模型名称、上下文、能力和参考价格，无需升级应用。更新成功后立即用于后续请求，保留用户自定义设置；启动时不自动联网更新，下载失败继续使用原库。
 
-Kivio 发版时自动同步最新兼容的模型库，并让 macOS 和 Windows 携带同一个提交的快照。开发时 `npm run models:check` 校验内置数据，`npm run models:sync` 手动同步；可通过 `-- --ref <模型库提交 SHA>` 固定来源。遇到 GitHub API 限流，可设置 `GITHUB_TOKEN` 或指定提交 SHA。模型资料的修改和升版方式见模型库仓库的 README。
+上游发版时自动同步最新兼容的模型库，并让 macOS 和 Windows 包携带同一个提交的快照。开发时 `npm run models:check` 校验内置数据，`npm run models:sync` 手动同步；可通过 `-- --ref <模型库提交 SHA>` 固定来源。遇到 GitHub API 限流，可设置 `GITHUB_TOKEN` 或指定提交 SHA。模型资料的修改和升版方式见模型库仓库的 README。
 
 ## 贡献
 
-欢迎 [Issues](https://github.com/zhengyang3552/kivio-linux/issues) 与 PR。提交前请确保：
+欢迎 [Issues](https://github.com/zhengyang3552/Zkivio/issues) 与 PR。提交前请确保：
 
 - `npm run lint`
 - `npm run typecheck`
@@ -287,10 +292,12 @@ Kivio 发版时自动同步最新兼容的模型库，并让 macOS 和 Windows �
 
 较大的功能请先开 issue 讨论。议题约定见 [docs/agents/issue-tracker.md](docs/agents/issue-tracker.md)。
 
+打包、apt 源、Wayland / X11 适配相关的改动请提交到本仓库。
+
 ## Star History
 
 [![Star History Chart](https://api.star-history.com/chart?repos=zhengyang3552/zkivio&type=date&legend=top-left)](https://www.star-history.com/?repos=zhengyang3552%2Fzkivio&type=date&legend=top-left)
 
 ## License
 
-[GPL-3.0-or-later](LICENSE) © ZM
+[GPL-3.0-or-later](LICENSE) © ZM（上游 Kivio）。本仓库的二次开发改动同样以 GPL-3.0-or-later 发布。

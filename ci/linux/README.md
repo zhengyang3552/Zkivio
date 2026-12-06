@@ -1,7 +1,9 @@
 # Linux 打包(CI)
 
-`Package Linux` 工作流(`.github/workflows/package-linux.yml`)在仓库从上游同步
-(push 到 main)后自动编译并产出全部 Linux 发行版格式,也可在 Actions 页手动触发。
+Zkivio 的 Linux 打包与 apt 源由本仓库维护。
+
+`Package Linux` 工作流(`.github/workflows/package-linux.yml`)在 push 到 `Linux`
+分支后自动编译并产出全部 Linux 发行版格式,也可在 Actions 页手动触发。
 
 ## 产物(均 x86_64 / amd64)
 
