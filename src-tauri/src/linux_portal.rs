@@ -361,7 +361,13 @@ fn parse_stored_triggers(dump: &str) -> HashMap<String, StoredShortcut> {
             .captures(entry_text)
             .map(|c| c.get(1).map(|m| m.as_str().to_string()))
             .flatten();
-        out.insert(id, StoredShortcut { triggers, description });
+        out.insert(
+            id,
+            StoredShortcut {
+                triggers,
+                description,
+            },
+        );
     }
     out
 }
@@ -453,9 +459,10 @@ pub fn verify_gnome_shortcut_bindings(entries: &[PortalShortcutEntry]) -> Vec<St
         .filter(|entry| {
             let expected = normalize_trigger(&entry.trigger);
             match stored.get(entry.id) {
-                Some(item) => {
-                    !item.triggers.iter().any(|t| normalize_trigger(t) == expected)
-                }
+                Some(item) => !item
+                    .triggers
+                    .iter()
+                    .any(|t| normalize_trigger(t) == expected),
                 None => true,
             }
         })

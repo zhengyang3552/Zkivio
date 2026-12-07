@@ -452,9 +452,7 @@ fn wait_child_with_timeout(
 fn clipboard_text_with_timeout(timeout: Duration) -> Option<String> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let result = Clipboard::new()
-            .ok()
-            .and_then(|mut cb| cb.get_text().ok());
+        let result = Clipboard::new().ok().and_then(|mut cb| cb.get_text().ok());
         let _ = tx.send(result);
     });
     let text = rx.recv_timeout(timeout).ok().flatten()?;
@@ -1042,64 +1040,62 @@ fn register_hotkeys_portal(app: &AppHandle, settings: &Settings) -> Result<(), S
         .as_deref()
         .map(|l| l.eq_ignore_ascii_case("en") || l.starts_with("en"))
         .unwrap_or(false);
-    let mut add_entry = |scope: HotkeyScope,
-                         hotkey: &str,
-                         id: &'static str,
-                         action: LinuxHotkeyAction| {
-        let (desc_zh, desc_en): (&str, &str) = match scope {
-            HotkeyScope::Translator => ("输入翻译", "Input Translation"),
-            HotkeyScope::Chat => ("打开 Kivio Agent", "Open Kivio Agent"),
-            HotkeyScope::CloseChat => ("关闭 Kivio Agent", "Close Kivio Agent"),
-            HotkeyScope::Screenshot => ("截图快捷键", "Screenshot hotkey"),
-            HotkeyScope::ScreenshotText => ("选中文本快捷键", "Selected text hotkey"),
-            HotkeyScope::ScreenshotReplace => ("替换翻译快捷键", "Replace translation hotkey"),
-            HotkeyScope::ScreenshotAnnotate => ("截图标注", "Screenshot annotate"),
-            HotkeyScope::Lens => ("Lens", "Lens"),
-            HotkeyScope::Automation => ("自动化快捷键", "Automation hotkey"),
-        };
-        let description = if is_en { desc_en } else { desc_zh };
-        let hotkey_key = hotkey.to_lowercase();
-        if !registered.insert(hotkey_key) {
-            errors.push(HotkeyError {
-                kind: HotkeyErrorKind::Duplicate,
-                scope,
-                hotkey: hotkey.to_string(),
-                raw: None,
-            });
-            return;
-        }
-        match crate::linux_portal::tauri_hotkey_to_portal_trigger(hotkey) {
-            Some(trigger) => {
-                let scope_name = match scope {
-                    HotkeyScope::Translator => "translator",
-                    HotkeyScope::Chat => "chat",
-                    HotkeyScope::CloseChat => "close_chat",
-                    HotkeyScope::Screenshot => "screenshot",
-                    HotkeyScope::ScreenshotText => "screenshot_text",
-                    HotkeyScope::ScreenshotReplace => "screenshot_replace",
-                    HotkeyScope::ScreenshotAnnotate => "screenshot_annotate",
-                    HotkeyScope::Lens => "lens",
-                    HotkeyScope::Automation => "automation",
-                };
-                entries.push(PortalShortcutEntry {
-                    id,
-                    trigger,
-                    description: description.to_string(),
-                    action,
-                    scope_name,
-                    source_hotkey: hotkey.to_string(),
+    let mut add_entry =
+        |scope: HotkeyScope, hotkey: &str, id: &'static str, action: LinuxHotkeyAction| {
+            let (desc_zh, desc_en): (&str, &str) = match scope {
+                HotkeyScope::Translator => ("输入翻译", "Input Translation"),
+                HotkeyScope::Chat => ("打开 Kivio Agent", "Open Kivio Agent"),
+                HotkeyScope::CloseChat => ("关闭 Kivio Agent", "Close Kivio Agent"),
+                HotkeyScope::Screenshot => ("截图快捷键", "Screenshot hotkey"),
+                HotkeyScope::ScreenshotText => ("选中文本快捷键", "Selected text hotkey"),
+                HotkeyScope::ScreenshotReplace => ("替换翻译快捷键", "Replace translation hotkey"),
+                HotkeyScope::ScreenshotAnnotate => ("截图标注", "Screenshot annotate"),
+                HotkeyScope::Lens => ("Lens", "Lens"),
+                HotkeyScope::Automation => ("自动化快捷键", "Automation hotkey"),
+            };
+            let description = if is_en { desc_en } else { desc_zh };
+            let hotkey_key = hotkey.to_lowercase();
+            if !registered.insert(hotkey_key) {
+                errors.push(HotkeyError {
+                    kind: HotkeyErrorKind::Duplicate,
+                    scope,
+                    hotkey: hotkey.to_string(),
+                    raw: None,
                 });
-                entry_scopes.push(scope);
-                entry_hotkeys.push(hotkey.to_string());
+                return;
             }
-            None => errors.push(HotkeyError {
-                kind: HotkeyErrorKind::Other,
-                scope,
-                hotkey: hotkey.to_string(),
-                raw: Some("无法解析为 Wayland 门户快捷键格式".to_string()),
-            }),
-        }
-    };
+            match crate::linux_portal::tauri_hotkey_to_portal_trigger(hotkey) {
+                Some(trigger) => {
+                    let scope_name = match scope {
+                        HotkeyScope::Translator => "translator",
+                        HotkeyScope::Chat => "chat",
+                        HotkeyScope::CloseChat => "close_chat",
+                        HotkeyScope::Screenshot => "screenshot",
+                        HotkeyScope::ScreenshotText => "screenshot_text",
+                        HotkeyScope::ScreenshotReplace => "screenshot_replace",
+                        HotkeyScope::ScreenshotAnnotate => "screenshot_annotate",
+                        HotkeyScope::Lens => "lens",
+                        HotkeyScope::Automation => "automation",
+                    };
+                    entries.push(PortalShortcutEntry {
+                        id,
+                        trigger,
+                        description: description.to_string(),
+                        action,
+                        scope_name,
+                        source_hotkey: hotkey.to_string(),
+                    });
+                    entry_scopes.push(scope);
+                    entry_hotkeys.push(hotkey.to_string());
+                }
+                None => errors.push(HotkeyError {
+                    kind: HotkeyErrorKind::Other,
+                    scope,
+                    hotkey: hotkey.to_string(),
+                    raw: Some("无法解析为 Wayland 门户快捷键格式".to_string()),
+                }),
+            }
+        };
 
     let translator_hotkey = settings.hotkey.trim().to_string();
     if !translator_hotkey.is_empty() {

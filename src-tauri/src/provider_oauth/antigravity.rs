@@ -432,9 +432,11 @@ mod tests {
         // macOS, and on Linux a parallel test can be handed the freed ephemeral
         // port (the runner parallelises the whole test binary). Probe the address
         // instead — whatever answers there must not be this callback server.
-        if let Ok(Ok(mut socket)) =
-            tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(address))
-                .await
+        if let Ok(Ok(mut socket)) = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::net::TcpStream::connect(address),
+        )
+        .await
         {
             let _ = tokio::time::timeout(
                 Duration::from_secs(5),

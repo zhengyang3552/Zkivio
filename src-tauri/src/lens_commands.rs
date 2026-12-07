@@ -843,9 +843,10 @@ fn register_captured_image(
             // 自动归档（在 insert 前直接用 path，避免二次加锁）
             archive_captured_image(app, &path, &image_id);
 
-            if let Err(path) = state
-                .lens()
-                .register_current_image(session_seq, image_id.clone(), path)
+            if let Err(path) =
+                state
+                    .lens()
+                    .register_current_image(session_seq, image_id.clone(), path)
             {
                 cleanup_temp_file(&path);
                 return serde_json::json!({ "success": false, "error": "Lens is no longer active" });
@@ -943,7 +944,8 @@ pub(crate) async fn lens_capture_region(
         result,
         freeze_frame_image_id.as_deref(),
         session_seq,
-    ))}
+    ))
+}
 
 /// 多轮提问：调用 vision API 流式发出 lens-stream 事件。
 /// 字段全部独立。空字符串使用默认值：

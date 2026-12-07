@@ -5111,7 +5111,10 @@ mod tests {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         assert_eq!(s.screenshot_translation.ocr_mode, Some(OcrMode::RapidOcr));
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        assert_eq!(s.screenshot_translation.ocr_mode, Some(OcrMode::CloudVision));
+        assert_eq!(
+            s.screenshot_translation.ocr_mode,
+            Some(OcrMode::CloudVision)
+        );
     }
 
     #[test]

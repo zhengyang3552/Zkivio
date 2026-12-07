@@ -531,7 +531,8 @@ mod tests {
         let command = format!("cat <<'EOF'\n{}\nEOF", "x".repeat(4000));
         let arguments = serde_json::json!({ "command": command, "description": "run" }).to_string();
         let encoded = ui_tool_arguments(&arguments);
-        let parsed: Value = serde_json::from_str(&encoded).expect("live arguments must stay valid JSON");
+        let parsed: Value =
+            serde_json::from_str(&encoded).expect("live arguments must stay valid JSON");
         assert_eq!(parsed["command"], command.as_str());
         assert_eq!(parsed["description"], "run");
     }
