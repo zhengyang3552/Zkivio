@@ -91,7 +91,7 @@ describe('StreamStatusLine', () => {
     })
     render(<StreamStatusLine active lang="zh" />)
     expect(screen.getByTestId('blob').dataset.mood).toBe('wait')
-    expect(screen.getByText(/3s · 1 running/)).toBeTruthy()
+    expect(screen.getByText(/3 秒 · 1 个进行中/)).toBeTruthy()
     act(() => {
       vi.advanceTimersByTime(quipPlan('wait')!.first)
     })
@@ -117,7 +117,7 @@ describe('StreamStatusLine', () => {
     const wait: ToolCallRecord = { ...tool('native__wait', 'running'), source: 'native' }
     patchSnapshot({ streaming: true, startedAt: Date.now(), toolCalls: [wait, { ...wait, id: 'second' }] })
     render(<StreamStatusLine active lang="zh" />)
-    expect(screen.getByText('0s')).toBeVisible()
+    expect(screen.getByText('0 秒')).toBeVisible()
     expect(screen.getByRole('status')).toHaveTextContent('等待任务结果')
     expect(screen.getByRole('status')).toHaveClass('sr-only')
     patchSnapshot({ toolCalls: [{ ...wait, status: 'completed' }] })
@@ -129,13 +129,13 @@ describe('StreamStatusLine', () => {
     const timer = { ...tool('Running schedule', 'running'), source: 'external_cli' }
     patchSnapshot({ startedAt: Date.now(), toolCalls: [timer] })
     render(<StreamStatusLine active lang="zh" />)
-    expect(screen.getByText('0s · Waiting for scheduled wake')).toBeVisible()
+    expect(screen.getByText('0 秒 · 等待定时唤醒')).toBeVisible()
     expect(screen.getByTestId('blob')).toHaveAttribute('data-mood', 'wait')
 
     patchSnapshot({ toolCalls: [{ ...timer, status: 'success' }, tool('run_command', 'running')] })
     act(() => { vi.advanceTimersByTime(250) })
-    expect(screen.queryByText(/Waiting for scheduled wake/)).not.toBeInTheDocument()
-    expect(screen.getByText(/1 running/)).toBeVisible()
+    expect(screen.queryByText(/等待定时唤醒/)).not.toBeInTheDocument()
+    expect(screen.getByText(/1 个进行中/)).toBeVisible()
   })
 
   it('shows idle background waiting only for the current conversation', async () => {
@@ -179,7 +179,7 @@ describe('StreamStatusLine', () => {
     expect(result.current).toBeUndefined()
   })
 
-  it('shows an English retry countdown and clears it when output resumes', () => {
+  it('shows a localized retry countdown and clears it when output resumes', () => {
     patchSnapshot({
       streaming: true,
       startedAt: Date.now(),
@@ -187,11 +187,11 @@ describe('StreamStatusLine', () => {
       retryStatus: { attempt: 2, maxRetries: 10, retryAtMs: Date.now() + 8000, reason: 'Server overloaded' },
     })
     render(<StreamStatusLine active lang="zh" />)
-    expect(screen.getByText(/Server overloaded · retry 2\/10 · in 8s/)).toBeTruthy()
+    expect(screen.getByText(/Server overloaded · 重试 2\/10 · 8 秒后/)).toBeTruthy()
     act(() => { vi.advanceTimersByTime(3000) })
-    expect(screen.getByText(/retry 2\/10 · in 5s/)).toBeTruthy()
+    expect(screen.getByText(/重试 2\/10 · 5 秒后/)).toBeTruthy()
     act(() => { vi.advanceTimersByTime(5000) })
-    expect(screen.getByText(/retry 2\/10 · Retrying…/)).toBeTruthy()
+    expect(screen.getByText(/重试 2\/10 · 正在重试/)).toBeTruthy()
     patchSnapshot({ statusNote: null, retryStatus: null, content: 'Recovered' })
     act(() => { vi.advanceTimersByTime(250) })
     expect(screen.queryByText(/retry 2\/10/)).toBeNull()
@@ -251,6 +251,6 @@ describe('StreamStatusLine', () => {
     rerender(<StreamStatusLine active lang="zh" />)
     expect(container.firstElementChild).toBe(root)
     expect(root).not.toHaveClass('chat-motion-fade-up')
-    expect(screen.getByText('0s')).toBeVisible()
+    expect(screen.getByText('0 秒')).toBeVisible()
   })
 })

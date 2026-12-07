@@ -7,8 +7,16 @@ describe('formatToolResultPreview', () => {
     expect(formatToolResultPreview('   ')).toBe('')
   })
 
-  it('compacts plain text previews', () => {
-    expect(formatToolResultPreview('  hello\n   world  ')).toBe('hello world')
+  it('keeps line breaks in plain text previews', () => {
+    expect(formatToolResultPreview('  hello\n   world  ')).toBe('hello\n   world')
+  })
+
+  it('clamps very long output without collapsing its lines', () => {
+    const raw = Array.from({ length: 400 }, (_, i) => `line ${i}`).join('\n')
+    const preview = formatToolResultPreview(raw)
+    expect(preview.endsWith('…')).toBe(true)
+    expect(preview).toContain('\nline 1\n')
+    expect(preview.length).toBeLessThan(raw.length)
   })
 
   it('extracts Tavily answer from JSON stdout', () => {

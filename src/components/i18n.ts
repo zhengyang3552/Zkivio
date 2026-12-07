@@ -2,7 +2,14 @@ import { createContext, useContext } from 'react'
 
 export type Lang = 'zh' | 'en'
 
-const scheduledWakeLabels = {
+// 两个语言各一份：之前把同一份英文对象 spread 进 zh，中文界面会直接显示英文。
+const scheduledWakeLabelsZh = {
+  chatNativeSchedule: '定时唤醒',
+  chatNativeScheduleDelay: '{n} 秒后',
+  chatWaitingForScheduledWake: '等待定时唤醒',
+}
+
+const scheduledWakeLabelsEn = {
   chatNativeSchedule: 'Scheduled wake',
   chatNativeScheduleDelay: 'In {n}s',
   chatWaitingForScheduledWake: 'Waiting for scheduled wake',
@@ -1029,6 +1036,7 @@ export const i18n = {
     toolCardWebRunning: '搜索中…',
     toolCardWebFailed: '搜索失败',
     toolCardFileCount: '{n} 个文件',
+    toolCardTaskCount: '{n} 个任务',
     toolCardFileOpCreate: '新增',
     toolCardFileOpOverwrite: '覆盖',
     toolCardFileOpEdit: '修改',
@@ -2233,7 +2241,15 @@ export const i18n = {
     chatToolWarnings: '警告',
     chatToolDiagnostics: '诊断',
     chatToolActivitiesCount: '{n} 项活动',
-    ...scheduledWakeLabels,
+    ...scheduledWakeLabelsZh,
+    chatMsgThinking: '思考中',
+    chatMsgThought: '思考',
+    chatMsgThinkingSection: '思考过程',
+    chatMsgWorking: '正在工作',
+    chatMsgWorked: '已工作',
+    chatMsgWorkedDuration: '已工作 {duration}',
+    chatMsgWorkedEstimate: '已工作 ≈{duration}',
+    chatMsgConnecting: '正在连接 {agent}',
     chatToolStoppedCount: '{n} 项已停止',
     chatMdErrorDetails: '错误详情',
     chatMdCopyCode: '复制代码',
@@ -3908,6 +3924,7 @@ export const i18n = {
     toolCardWebRunning: 'Searching…',
     toolCardWebFailed: 'Search failed',
     toolCardFileCount: '{n} files',
+    toolCardTaskCount: '{n} tasks',
     toolCardFileOpCreate: 'Created',
     toolCardFileOpOverwrite: 'Overwritten',
     toolCardFileOpEdit: 'Edited',
@@ -5118,7 +5135,15 @@ export const i18n = {
     chatToolWarnings: 'Warnings',
     chatToolDiagnostics: 'Diagnostics',
     chatToolActivitiesCount: '{n} activities',
-    ...scheduledWakeLabels,
+    ...scheduledWakeLabelsEn,
+    chatMsgThinking: 'Thinking…',
+    chatMsgThought: 'Thought',
+    chatMsgThinkingSection: 'Thinking',
+    chatMsgWorking: 'Working',
+    chatMsgWorked: 'Worked',
+    chatMsgWorkedDuration: 'Worked for {duration}',
+    chatMsgWorkedEstimate: 'Worked for ≈{duration}',
+    chatMsgConnecting: 'Connecting {agent}',
     chatToolStoppedCount: '{n} stopped',
     chatMdErrorDetails: 'Error details',
     chatMdCopyCode: 'Copy code',

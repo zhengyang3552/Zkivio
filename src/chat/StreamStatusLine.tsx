@@ -46,11 +46,16 @@ function moodFromRun(active: boolean, doneUntil: number, now: number): BlobMood 
   })
 }
 
-function formatElapsed(ms: number): string {
+function formatElapsed(ms: number, lang: Lang): string {
   const total = Math.max(0, Math.floor(ms / 1000))
   const h = Math.floor(total / 3600)
   const m = Math.floor((total % 3600) / 60)
   const s = total % 60
+  if (lang === 'zh') {
+    if (h > 0) return `${h} 小时 ${m} 分`
+    if (m > 0) return s > 0 ? `${m} 分 ${s} 秒` : `${m} 分`
+    return `${s} 秒`
+  }
   if (h > 0) return `${h}h ${m}m ${s}s`
   if (m > 0) return `${m}m ${s}s`
   return `${s}s`
@@ -173,13 +178,15 @@ export const StreamStatusLine = memo(function StreamStatusLine({ active, convers
 
   const parts: string[] = []
   if (liveStats) {
-    parts.push(formatElapsed(liveStats.elapsedMs))
+    parts.push(formatElapsed(liveStats.elapsedMs, lang))
     if (liveStats.tokens > 0) parts.push(`${formatTokens(liveStats.tokens)} tokens`)
-    if (liveStats.running > 0) parts.push(`${liveStats.running} running`)
+    if (liveStats.running > 0) parts.push(lang === 'zh' ? `${liveStats.running} 个进行中` : `${liveStats.running} running`)
     if (liveStats.retryStatus) {
       const retry = liveStats.retryStatus
       const seconds = Math.max(0, Math.ceil((retry.retryAtMs - liveStats.now) / 1000))
-      parts.push(`${retry.reason} · retry ${retry.attempt}/${retry.maxRetries} · ${seconds > 0 ? `in ${seconds}s` : 'Retrying…'}`)
+      parts.push(lang === 'zh'
+        ? `${retry.reason} · 重试 ${retry.attempt}/${retry.maxRetries} · ${seconds > 0 ? `${seconds} 秒后` : '正在重试'}`
+        : `${retry.reason} · retry ${retry.attempt}/${retry.maxRetries} · ${seconds > 0 ? `in ${seconds}s` : 'Retrying…'}`)
     } else if (liveStats.statusNote) parts.push(liveStats.statusNote)
     else if (liveStats.waitingForWake) parts.push(i18n[lang].chatWaitingForScheduledWake)
   }

@@ -169,7 +169,7 @@ export function BackgroundTasksPanel({ active, lang, conversationId, conversatio
             </div>
             <div className="mt-0.5 truncate text-[11px] text-neutral-400" title={task.summary ?? undefined}>
               {task.pid != null ? `pid ${task.pid} · ` : ''}
-              {formatTaskElapsed(task.elapsedSecs)}
+              {formatTaskElapsed(task.elapsedSecs, lang)}
               {/* 运行中的 summary 是进度尾巴（子代理的 task_progress：tokens · tools · 最近工具） */}
               {task.summary ? ` · ${task.summary}` : ''}
             </div>

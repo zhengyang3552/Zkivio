@@ -324,11 +324,11 @@ describe('ToolCallCluster', () => {
         <ToolCallCluster segments={[segment]} toolCalls={[]} toolCallById={toolIndex()} messageStreaming latestReasoning={{ text: 'private thought', streaming: true }}>{() => null}</ToolCallCluster>
       </ReasoningPreviewContext.Provider>,
     )
-    expect(screen.getByRole('button')).toHaveTextContent('Thinking…')
+    expect(screen.getByRole('button')).toHaveTextContent('思考中')
     expect(screen.getByRole('button')).toHaveAttribute('title', '展开完整思考')
     expect(screen.queryByText('private thought')).not.toBeInTheDocument()
     rerender(<ToolCallCluster segments={[segment]} toolCalls={[]} toolCallById={toolIndex()} messageStreaming={false}>{() => null}</ToolCallCluster>)
-    expect(screen.getByRole('button')).toHaveTextContent('Thought')
+    expect(screen.getByRole('button')).toHaveTextContent('思考')
   })
 })
 
@@ -1852,7 +1852,7 @@ describe('ToolCallBlock', () => {
 
     it.each([
       { toolName: 'image_generation', args: { prompt: 'an isometric icon' }, label: 'Generate image', target: 'an isometric icon', icon: 'svg[data-tool-icon="image-gen"]' },
-      { toolName: 'sleep', args: { durationMs: 1500 }, label: 'Wait', target: '1.5s', icon: 'svg[data-tool-icon="schedule"]' },
+      { toolName: 'sleep', args: { durationMs: 1500 }, label: 'Wait', target: '1.5 秒', icon: 'svg[data-tool-icon="schedule"]' },
       { toolName: 'clock', args: { currentTime: '2026-12-01T01:00:00Z' }, label: 'Clock', target: '2026-12-01T01:00:00Z', icon: 'svg[data-tool-icon="schedule"]' },
       { toolName: 'web_search', args: { action: 'openPage', url: 'https://openai.com/docs', query: 'https://openai.com/docs' }, label: 'Fetch', target: 'https://openai.com/docs', icon: 'svg[data-tool-icon="fetch"]' },
       { toolName: 'web_search', args: { action: 'findInPage', pattern: 'ThreadItem', url: 'https://developers.openai.com/codex' }, label: 'Find in page', target: 'ThreadItem · developers.openai.com', icon: 'svg[data-tool-icon="search"]' },
@@ -1984,7 +1984,7 @@ describe('ToolCallBlock', () => {
       { cli: 'Kimi', toolName: 'FetchURL', args: { url: 'https://platform.moonshot.cn/docs' }, label: 'Fetch', target: 'https://platform.moonshot.cn/docs', icon: 'svg[data-tool-icon="fetch"]' },
       { cli: 'Kimi', toolName: 'StrReplaceFile', args: { path: 'src/chat/segments.ts', old_string: 'a', new_string: 'b' }, label: 'Edit', target: 'segments.ts', icon: 'svg[data-tool-icon="edit"]' },
       { cli: 'Kimi', toolName: 'SetTodoList', args: { todos: [{ title: 'One', status: 'done' }, { title: 'Two', status: 'pending' }] }, label: 'Update todos', target: '1/2', icon: 'svg[data-tool-icon="tasks"]' },
-      { cli: 'Kimi', toolName: 'WaitFor', args: { task_ids: ['a', 'b'] }, label: 'Wait tasks', target: '2 tasks', icon: 'svg[data-tool-icon="schedule"]' },
+      { cli: 'Kimi', toolName: 'WaitFor', args: { task_ids: ['a', 'b'] }, label: 'Wait tasks', target: '2 个任务', icon: 'svg[data-tool-icon="schedule"]' },
       { cli: 'Kimi', toolName: 'NotifyUser', args: { title: 'Build finished' }, label: 'Notify', target: 'Build finished', icon: 'svg[data-tool-icon="notify"]' },
       { cli: 'Gemini', toolName: 'google_web_search', args: { query: 'gemini cli acp' }, label: 'Google search', target: 'gemini cli acp', icon: 'svg[data-tool-icon="google-brand"]' },
       { cli: 'Gemini', toolName: 'read_many_files', args: { paths: ['a.ts', 'b.ts'] }, label: 'Read', target: '2 个文件', icon: 'svg[data-tool-icon="read"]' },

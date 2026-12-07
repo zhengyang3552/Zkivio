@@ -93,10 +93,10 @@ describe('chat window native effects', () => {
     expect(linuxWindow.clearEffects).not.toHaveBeenCalled()
   })
 
-  // Win10 没有 Mica → 后端返回 false → 外壳必须回到不透明，否则透明窗口透出桌面。
-  it('falls back to the opaque shell when Mica did not apply', async () => {
+  // 材质被 DWM 拒绝 → 后端返回 false → 外壳必须回到不透明，否则透明窗口透出桌面。
+  it('falls back to the opaque shell when the backdrop did not apply', async () => {
     const window = effectWindow()
-    expect(await syncChatWindowEffect(window, 'windows', true, true, { width: 1280, height: 800 }, true, mica(false))).toBe(false)
+    expect(await syncChatWindowEffect(window, 'windows', true, true, { width: 1280, height: 800 }, true, material(false))).toBe(false)
     expect(window.clearEffects).toHaveBeenCalledTimes(1)
 
     const rejected = effectWindow()
