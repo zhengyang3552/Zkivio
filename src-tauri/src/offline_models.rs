@@ -1232,8 +1232,8 @@ fn extract_archive_entry(
     let archive_file = std::fs::File::open(archive_path).map_err(|e| e.to_string())?;
     let mut archive = zip::ZipArchive::new(archive_file).map_err(|e| e.to_string())?;
     let mut entry = archive
-        .by_name(entry)
-        .map_err(|e| format!("{entry}: {e}"))?;
+        .by_name(entry_suffix)
+        .map_err(|e| format!("{entry_suffix}: {e}"))?;
     let mut file = std::fs::File::create(output).map_err(|e| e.to_string())?;
     std::io::copy(&mut entry, &mut file).map_err(|e| e.to_string())?;
     Ok(())

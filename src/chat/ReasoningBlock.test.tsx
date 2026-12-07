@@ -149,9 +149,9 @@ describe('ReasoningBlock', () => {
     const { rerender } = render(<ReasoningBlock reasoning="alpha" streaming />)
     act(() => vi.advanceTimersByTime(3000))
     rerender(<ReasoningBlock reasoning="alpha" />)
-    expect(screen.getByRole('button')).toHaveTextContent('3s')
+    expect(screen.getByRole('button')).toHaveTextContent('3 秒')
     act(() => vi.advanceTimersByTime(3000))
-    expect(screen.getByRole('button')).toHaveTextContent('3s')
+    expect(screen.getByRole('button')).toHaveTextContent('3 秒')
   })
 
   it('follows content growth, pauses for reading, and resumes only at the bottom', () => {

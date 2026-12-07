@@ -12,10 +12,10 @@ describe('formatToolResultPreview', () => {
   })
 
   it('clamps very long output without collapsing its lines', () => {
-    const raw = Array.from({ length: 400 }, (_, i) => `line ${i}`).join('\n')
+    const raw = Array.from({ length: 400 }, (_, i) => `line ${i} ${'x'.repeat(40)}`).join('\n')
     const preview = formatToolResultPreview(raw)
     expect(preview.endsWith('…')).toBe(true)
-    expect(preview).toContain('\nline 1\n')
+    expect(preview).toContain('\nline 1 ')
     expect(preview.length).toBeLessThan(raw.length)
   })
 

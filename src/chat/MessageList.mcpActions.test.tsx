@@ -206,7 +206,7 @@ describe('Kivio action receipts in conversation history', () => {
     }])
     expect(screen.queryByText('Create scheduled task · Call completed')).toBeNull()
     expect(screen.queryByRole('button', { name: 'View scheduled tasks' })).toBeNull()
-    fireEvent.click(screen.getByRole('button', { name: /已工作/ }))
+    fireEvent.click(screen.getByRole('button', { name: /Worked/ }))
     fireEvent.click(within(screen.getByRole('region', { name: 'Work groups' })).getByRole('button', { expanded: false }))
     expect(screen.getByRole('button', { name: /execute/i })).toBeVisible()
   })

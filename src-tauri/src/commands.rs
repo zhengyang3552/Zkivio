@@ -79,16 +79,19 @@ pub(crate) fn set_hotkeys_suspended(state: State<AppState>, suspended: bool) {
 
 /// GNOME 系统快捷键列表（Linux）；其他平台返回空。
 /// 供设置页把“系统占用”计入快捷键冲突检查。
+///
+/// 返回类型里带 `linux_portal::SystemShortcutInfo`，只能整函数按平台分叉：
+/// 该模块在非 Linux 上根本不编译，写在签名里会让 Windows / macOS 直接编译失败。
+#[cfg(target_os = "linux")]
 #[tauri::command]
 pub(crate) fn list_gnome_system_shortcuts() -> Vec<crate::linux_portal::SystemShortcutInfo> {
-    #[cfg(target_os = "linux")]
-    {
-        crate::linux_portal::list_system_shortcuts()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        Vec::new()
-    }
+    crate::linux_portal::list_system_shortcuts()
+}
+
+#[cfg(not(target_os = "linux"))]
+#[tauri::command]
+pub(crate) fn list_gnome_system_shortcuts() -> Vec<serde_json::Value> {
+    Vec::new()
 }
 
 /// 获取当前应用设置

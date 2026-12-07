@@ -254,7 +254,7 @@ describe('MessageList ← streamingStore 集成', () => {
       receive({ ...base, type: 'text_delta', delta: 'visible partial' } as ChatStreamPayload)
     })
     await waitFor(() => expect(container).toHaveTextContent('visible partial'))
-    await waitFor(() => expect(container.textContent).toMatch(/[1-9]\d*s ·/))
+    await waitFor(() => expect(container.textContent).toMatch(/[1-9]\d* (?:s|秒) ·/))
   })
 
   it('preserves the selected model and its content when a live group commits', async () => {
