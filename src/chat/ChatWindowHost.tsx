@@ -7,9 +7,19 @@ import { WindowMaximizedContext } from './windowMaximizedContext'
 import { syncChatWindowEffect, type ChatEffectPlatform } from './chatWindowEffects'
 import { observeNotificationView } from './notificationView'
 
+export type ChatWindowBackground = {
+  /** data URL；空串 = 不启用。 */
+  image: string
+  /** 0–100 */
+  opacity: number
+  /** 0–40px */
+  blur: number
+}
+
 type ChatWindowHostProps = {
   children: ReactNode
   translucentSidebar: boolean
+  background?: ChatWindowBackground
 }
 
 const effectPlatform: ChatEffectPlatform = isMac ? 'macos' : isWindows ? 'windows' : 'linux'
@@ -32,7 +42,20 @@ function useDocumentDark(): boolean {
  * macOS 全屏时系统隐藏交通灯，撤掉顶栏为灯预留的左缩进（否则空一大块）；
  * 并驱动系统窗口材质（macOS Menu / Windows Mica）的开关。
  */
-export function ChatWindowHost({ children, translucentSidebar }: ChatWindowHostProps) {
+export function ChatWindowHost({ children, translucentSidebar, background }: ChatWindowHostProps) {
+  const backgroundImage = background?.image?.trim() ?? ''
+  const hasBackground = backgroundImage.length > 0
+  const backgroundLayer = hasBackground ? (
+    <div
+      aria-hidden="true"
+      className="chat-window-background"
+      style={{
+        backgroundImage: `url("${backgroundImage}")`,
+        opacity: Math.min(100, Math.max(0, background?.opacity ?? 100)) / 100,
+        filter: background?.blur ? `blur(${Math.min(40, Math.max(0, background.blur))}px)` : undefined,
+      }}
+    />
+  ) : null
   useEffect(() => {
     if (!isTauriRuntime()) return
     return observeNotificationView(api.chatReportNotificationView)
@@ -311,13 +334,16 @@ export function ChatWindowHost({ children, translucentSidebar }: ChatWindowHostP
     }
   }, [translucentSidebar, effectInput, dark])
 
-  const nativeEffectClass = nativeEffectActive ? ' chat-window-host--native-effect' : ''
+  // 原生材质和自定义背景共用同一套「透明外壳 + scrim」：只要有一个生效，
+  // shell 就让位给后面的材质 / 背景图。
+  const transparentShellClass = (nativeEffectActive || hasBackground) ? ' chat-window-host--transparent-shell' : ''
 
   if (usesNativeTitlebar) {
     return (
       <div
-        className={`chat-window-host chat-window-host--mac-titlebar h-full w-full${macFullscreen ? ' chat-window-host--mac-fullscreen' : ''}${nativeEffectClass}`}
+        className={`chat-window-host chat-window-host--mac-titlebar h-full w-full${macFullscreen ? ' chat-window-host--mac-fullscreen' : ''}${transparentShellClass}`}
       >
+        {backgroundLayer}
         {children}
       </div>
     )
@@ -327,12 +353,13 @@ export function ChatWindowHost({ children, translucentSidebar }: ChatWindowHostP
     'chat-window-host h-full w-full',
     isWindows ? 'chat-window-host--win' : '',
     maximized ? 'chat-window-host--maximized' : '',
-    nativeEffectActive ? 'chat-window-host--native-effect' : '',
+    (nativeEffectActive || hasBackground) ? 'chat-window-host--transparent-shell' : '',
   ].filter(Boolean).join(' ')
 
   return (
     <WindowMaximizedContext.Provider value={maximized}>
       <div className={hostClassName}>
+        {backgroundLayer}
         {children}
       </div>
     </WindowMaximizedContext.Provider>

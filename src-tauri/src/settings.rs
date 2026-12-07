@@ -2190,6 +2190,15 @@ pub struct Settings {
     pub custom_themes: Vec<ThemeDefinition>,
     #[serde(default = "default_false")]
     pub translucent_sidebar: bool,
+    /// 自定义窗口背景图（data URL，空串 = 不启用）。前端上传时已压到 1920px 内。
+    #[serde(default)]
+    pub background_image: String,
+    /// 背景不透明度 0–100（100 = 原图）。
+    #[serde(default = "default_background_opacity")]
+    pub background_opacity: u8,
+    /// 背景模糊半径 0–40（px）。
+    #[serde(default)]
+    pub background_blur: u8,
     /// UI 整体缩放（作用于聊天窗口根元素 zoom），范围 0.8–1.4，1.0 为默认。
     #[serde(default = "default_ui_font_scale")]
     pub ui_font_scale: f32,
@@ -2413,6 +2422,9 @@ impl Default for Settings {
             theme_color: default_theme_color(),
             custom_themes: Vec::new(),
             translucent_sidebar: false,
+            background_image: String::new(),
+            background_opacity: default_background_opacity(),
+            background_blur: 0,
             ui_font_scale: default_ui_font_scale(),
             ui_font_family: String::new(),
             ui_font_mono: String::new(),
@@ -3428,6 +3440,13 @@ pub fn sanitize_settings(mut settings: Settings) -> Settings {
         }
     }
 
+    // 背景：只接受前端上传的 data URL 图片；透明度 / 模糊拉回合法范围（settings.json 可手改）。
+    if !settings.background_image.starts_with("data:image/") {
+        settings.background_image.clear();
+    }
+    settings.background_opacity = settings.background_opacity.min(100);
+    settings.background_blur = settings.background_blur.min(40);
+
     settings.onboarding_status = normalize_onboarding_status(&settings);
 
     sanitize_external_cli_agents(&mut settings.chat.external_cli_agents);
@@ -4082,6 +4101,10 @@ fn default_theme() -> String {
 
 fn default_theme_color() -> String {
     "neutral".to_string()
+}
+
+fn default_background_opacity() -> u8 {
+    100
 }
 
 fn default_ui_font_scale() -> f32 {

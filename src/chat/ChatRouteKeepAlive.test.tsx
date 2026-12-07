@@ -59,7 +59,7 @@ describe('ChatRouteKeepAlive', () => {
     document.documentElement.classList.add('theme-transitions-ready')
     try {
       const { container, rerender } = render(
-        <div className="chat-window-host chat-window-host--native-effect">
+        <div className="chat-window-host chat-window-host--transparent-shell">
           <ChatRouteKeepAlive activeKey="conversation">
             <main>chat</main>
           </ChatRouteKeepAlive>
@@ -69,7 +69,7 @@ describe('ChatRouteKeepAlive', () => {
       expect(getComputedStyle(surface).transition).toBe('none')
 
       rerender(
-        <div className="chat-window-host chat-window-host--native-effect">
+        <div className="chat-window-host chat-window-host--transparent-shell">
           <ChatRouteKeepAlive activeKey="settings">
             <section>settings loading</section>
           </ChatRouteKeepAlive>
