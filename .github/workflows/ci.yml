@@ -145,7 +145,7 @@ jobs:
           ref: ${{ inputs.sha || github.sha }}
       - uses: actions/setup-node@v4
         with:
-          node-version: ${{ env.NODE_VERSION }}
+          node-version: '24'
           cache: npm
       - id: dependencies
         run: npm ci
@@ -162,7 +162,7 @@ jobs:
           ref: ${{ inputs.sha || github.sha }}
       - uses: actions/setup-node@v4
         with:
-          node-version: ${{ env.NODE_VERSION }}
+          node-version: '24'
           cache: npm
       - run: npm ci
       - run: npm run models:check && node --test scripts/model-database.test.mjs
@@ -195,7 +195,7 @@ jobs:
           ref: ${{ inputs.sha || github.sha }}
       - uses: actions/setup-node@v4
         with:
-          node-version: ${{ env.NODE_VERSION }}
+          node-version: '24'
           cache: npm
       - run: npm ci
       - uses: dtolnay/rust-toolchain@stable

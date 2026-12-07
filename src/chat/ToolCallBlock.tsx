@@ -2024,7 +2024,7 @@ function DefaultToolCallBlock({
   const target = useMemo(
     () => scheduleCall ? compactText(scheduleCall.target, 140)
       : automationTarget || compactText(argumentSummary, 140) || getToolTarget(t, lang, toolCall),
-    [scheduleCall, automationTarget, argumentSummary, t, toolCall],
+    [scheduleCall, automationTarget, argumentSummary, t, lang, toolCall],
   )
   const fileMutation = useMemo(() => structuredFileMutation(toolCall), [toolCall])
   const inlineStats = useMemo(
