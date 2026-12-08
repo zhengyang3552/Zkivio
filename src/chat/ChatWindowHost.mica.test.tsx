@@ -62,7 +62,7 @@ function renderHost() {
   return container.querySelector('.chat-window-host') as HTMLElement
 }
 
-const isTranslucent = (host: HTMLElement) => host.classList.contains('chat-window-host--native-effect')
+const isTranslucent = (host: HTMLElement) => host.classList.contains('chat-window-host--transparent-shell')
 
 beforeEach(() => {
   vi.useFakeTimers()
@@ -126,5 +126,23 @@ describe('ChatWindowHost 的 Mica 透明外壳', () => {
       hoisted.focusHandlers.forEach(cb => cb({ payload: false }))
     })
     expect(isTranslucent(host)).toBe(false)
+  })
+
+  it('把用户背景铺在最底层，并让外壳走透明 scrim', () => {
+    const { container } = render(
+      <ChatWindowHost
+        translucentSidebar={false}
+        background={{ image: 'data:image/jpeg;base64,abc', opacity: 40, blur: 12 }}
+      >
+        <div>chat</div>
+      </ChatWindowHost>,
+    )
+    const host = container.querySelector('.chat-window-host') as HTMLElement
+    expect(host.classList.contains('chat-window-host--transparent-shell')).toBe(true)
+    const layer = container.querySelector('.chat-window-background') as HTMLElement
+    expect(layer).toBeTruthy()
+    expect(layer.style.backgroundImage).toContain('data:image/jpeg;base64,abc')
+    expect(layer.style.opacity).toBe('0.4')
+    expect(layer.style.filter).toBe('blur(12px)')
   })
 })

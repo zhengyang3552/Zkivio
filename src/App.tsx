@@ -280,6 +280,7 @@ function App() {
 
   const [mode, setMode] = useState(getMode)
   const [translucentSidebar, setTranslucentSidebar] = useState(false)
+  const [background, setBackground] = useState({ image: '', opacity: 100, blur: 0 })
   const [translateSource, setTranslateSource] = useState<string>('')
   const [lang, setLang] = useState<Lang>('zh')
   const [targetLang, setTargetLang] = useState<string | null>(null)
@@ -328,6 +329,11 @@ function App() {
     if (generation !== applyGeneration.current) return
     applyThemeSettings(settings)
     setTranslucentSidebar(settings.translucentSidebar)
+    setBackground({
+      image: settings.backgroundImage ?? '',
+      opacity: settings.backgroundOpacity ?? 100,
+      blur: settings.backgroundBlur ?? 0,
+    })
     // UI 字号（整体缩放）+ 自定义字体：仅作用于聊天窗口，翻译窗/Lens 保持原始几何与布局。
     // 直接读 hash（稳定的 import）而非 mode state，避免让 applyTheme 变成不稳定依赖。
     const root = document.documentElement
@@ -564,7 +570,7 @@ function App() {
   )
   if (mode === 'chat-popout') {
     return (
-      <ChatWindowHost translucentSidebar={translucentSidebar}>
+      <ChatWindowHost translucentSidebar={translucentSidebar} background={background}>
         <AppNoticeHost lang={lang} />
         <Suspense fallback={chatSuspenseFallback}>
           <ChatErrorBoundary>
@@ -576,7 +582,7 @@ function App() {
   }
   if (mode === 'chat') {
     return (
-      <ChatWindowHost translucentSidebar={translucentSidebar}>
+      <ChatWindowHost translucentSidebar={translucentSidebar} background={background}>
         <AppNoticeHost lang={lang} />
         <Suspense fallback={chatSuspenseFallback}>
           <ChatErrorBoundary>

@@ -1282,6 +1282,12 @@ export type Settings = {
   /** 自定义主题。旧快照可省略；后端 canonical 响应总是返回完整数组。 */
   customThemes?: ThemeDefinition[]
   translucentSidebar: boolean
+  /** 自定义窗口背景（data URL）；空 = 不启用。 */
+  backgroundImage?: string
+  /** 背景不透明度 0–100。 */
+  backgroundOpacity?: number
+  /** 背景模糊半径 0–40（px）。 */
+  backgroundBlur?: number
   uiFontScale?: number
   uiFontFamily?: string
   uiFontMono?: string

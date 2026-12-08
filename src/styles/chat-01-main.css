@@ -1116,50 +1116,75 @@ button.chat-composer-status-item:hover {
 }
 
 
+/* ===== 自定义背景（用户上传的图片） =====
+   图层铺在窗口最底层，shell / 侧栏 / Dock 走和原生材质同一套透明 + scrim：
+   背景图不会盖住正文阅读面（.chat-main-pane 仍是实色）。 */
+.chat-window-host {
+  position: relative;
+}
+
+.chat-window-background {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+  /* 模糊会把边缘拉出透明带，放大一点裁掉。 */
+  transform: scale(1.06);
+  transform-origin: center;
+}
+
+/* 内容永远压在背景层上面。 */
+.chat-window-shell {
+  z-index: 1;
+}
+
 /* 系统窗口材质（macOS Menu / Windows Acrylic）激活：外壳透明，侧栏 / Dock 只留一层 scrim 保证文字对比度 —— 材质本身不保证可读性，
    所以两端都要留，不能像纯透明那样把字直接放到壁纸上。
    主区卡片刻意不透：那是长文本阅读面，正文压在壁纸取色上会掉可读性。
    模糊由系统合成器负责，这里绝不加 backdrop-filter。 */
-.chat-window-host--native-effect .chat-window-shell,
-.dark .chat-window-host--native-effect .chat-window-shell {
+.chat-window-host--transparent-shell .chat-window-shell,
+.dark .chat-window-host--transparent-shell .chat-window-shell {
   background: transparent;
 }
 
-.chat-window-host--native-effect .settings-embedded-nav,
-.chat-window-host--native-effect .chat-sidebar-shell,
-.chat-window-host--native-effect .chat-titlebar-panel-bg,
-.chat-window-host--native-effect .chat-dock-shell {
+.chat-window-host--transparent-shell .settings-embedded-nav,
+.chat-window-host--transparent-shell .chat-sidebar-shell,
+.chat-window-host--transparent-shell .chat-titlebar-panel-bg,
+.chat-window-host--transparent-shell .chat-dock-shell {
   background: color-mix(in srgb, var(--theme-surface-soft) 72%, transparent);
 }
 
 /* 暗色 scrim 更薄：深底材质本身偏暗，66% 实色会把背后的模糊吃没，读成「没开半透明」。 */
-.dark .chat-window-host--native-effect .settings-embedded-nav,
-.dark .chat-window-host--native-effect .chat-sidebar-shell,
-.dark .chat-window-host--native-effect .chat-titlebar-panel-bg,
-.dark .chat-window-host--native-effect .chat-dock-shell {
+.dark .chat-window-host--transparent-shell .settings-embedded-nav,
+.dark .chat-window-host--transparent-shell .chat-sidebar-shell,
+.dark .chat-window-host--transparent-shell .chat-titlebar-panel-bg,
+.dark .chat-window-host--transparent-shell .chat-dock-shell {
   background: color-mix(in srgb, var(--theme-surface-soft) 48%, transparent);
 }
 
 /* Menu 材质比 Mica 更容易透出窗口后的亮色；macOS 用更厚的主题底色稳定对比度。 */
-.dark .chat-window-host--mac-titlebar.chat-window-host--native-effect .settings-embedded-nav,
-.dark .chat-window-host--mac-titlebar.chat-window-host--native-effect .chat-sidebar-shell,
-.dark .chat-window-host--mac-titlebar.chat-window-host--native-effect .chat-titlebar-panel-bg,
-.dark .chat-window-host--mac-titlebar.chat-window-host--native-effect .chat-dock-shell {
+.dark .chat-window-host--mac-titlebar.chat-window-host--transparent-shell .settings-embedded-nav,
+.dark .chat-window-host--mac-titlebar.chat-window-host--transparent-shell .chat-sidebar-shell,
+.dark .chat-window-host--mac-titlebar.chat-window-host--transparent-shell .chat-titlebar-panel-bg,
+.dark .chat-window-host--mac-titlebar.chat-window-host--transparent-shell .chat-dock-shell {
   background: color-mix(in srgb, var(--theme-surface-soft) 76%, transparent);
 }
 
 /* 设置页导航和聊天侧栏一样透出材质：去掉路由常驻层的实色底，改由设置主区自己铺不透明阅读底。
    必须禁掉 .theme-transitions-ready 给 .chat-themed-surface 加的 220ms background-color 过渡 ——
    否则进设置时全宽白底会垫在半透明设置左栏后面慢速淡出，造成左边栏闪白。 */
-.theme-transitions-ready .chat-window-host--native-effect .chat-themed-surface,
-.chat-window-host--native-effect .chat-themed-surface {
+.theme-transitions-ready .chat-window-host--transparent-shell .chat-themed-surface,
+.chat-window-host--transparent-shell .chat-themed-surface {
   transition: none;
 }
-.chat-window-host--native-effect .chat-themed-surface.is-settings-route,
-.chat-window-host--native-effect .chat-themed-surface:has(> :not([hidden]) .settings-embedded-nav) {
+.chat-window-host--transparent-shell .chat-themed-surface.is-settings-route,
+.chat-window-host--transparent-shell .chat-themed-surface:has(> :not([hidden]) .settings-embedded-nav) {
   background: transparent;
 }
-.chat-window-host--native-effect .settings-embedded-main {
+.chat-window-host--transparent-shell .settings-embedded-main {
   background: var(--theme-surface);
 }
 

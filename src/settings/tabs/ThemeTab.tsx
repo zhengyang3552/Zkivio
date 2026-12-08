@@ -4,7 +4,7 @@ import { Button } from '../../components/Button'
 import { ErrorNotice } from '../../components/AppNotice'
 import { confirmDialog } from '../../components/dialogQueue'
 import { Input, Select, TextArea, Toggle } from '../public/controls'
-import { SettingRow, SettingsGroup } from '../components'
+import { SettingRow, SettingsGroup, SliderField } from '../components'
 import type { Settings } from '../../api/tauri'
 import type { Lang } from '../../components/i18n'
 import { copyToClipboard } from '../../utils/clipboard'
@@ -56,6 +56,30 @@ function ThemePreview({ theme, mode, lang }: { theme: ThemeDefinition; mode: 'li
   )
 }
 
+
+/** 把用户选的图片压成 data URL：最长边 1920，JPEG 0.82；仍超过 ~2.8MB 再降一档。 */
+async function backgroundDataUrl(file: File): Promise<string> {
+  if (!file.type.startsWith('image/')) throw new Error('请选择图片文件 / Please choose an image file')
+  if (file.size > 24 * 1024 * 1024) throw new Error('图片太大（上限 24MB）/ Image is too large (24MB max)')
+  const bitmap = await createImageBitmap(file)
+  try {
+    const scale = Math.min(1, 1920 / Math.max(bitmap.width, bitmap.height))
+    const width = Math.max(1, Math.round(bitmap.width * scale))
+    const height = Math.max(1, Math.round(bitmap.height * scale))
+    const canvas = document.createElement('canvas')
+    canvas.width = width
+    canvas.height = height
+    const context = canvas.getContext('2d')
+    if (!context) throw new Error('无法读取图片 / Cannot read the image')
+    context.drawImage(bitmap, 0, 0, width, height)
+    let url = canvas.toDataURL('image/jpeg', 0.82)
+    if (url.length > 2_800_000) url = canvas.toDataURL('image/jpeg', 0.6)
+    return url
+  } finally {
+    bitmap.close?.()
+  }
+}
+
 export function ThemeTab({ settings, lang, draft, onDraftChange, onCommit }: {
   settings: Settings
   lang: Lang
@@ -71,6 +95,14 @@ export function ThemeTab({ settings, lang, draft, onDraftChange, onCommit }: {
   const [error, setError] = useState('')
   const [busy, setBusy] = useState<'save' | 'apply' | 'settings' | 'delete' | 'copy' | null>(null)
   const [notice, setNotice] = useState('')
+  // 背景：滑块先走本地状态保证跟手，停手 250ms 后再落盘。
+  const [bgOpacity, setBgOpacity] = useState(settings.backgroundOpacity ?? 100)
+  const [bgBlur, setBgBlur] = useState(settings.backgroundBlur ?? 0)
+  const bgFileRef = useRef<HTMLInputElement>(null)
+  const bgTimer = useRef<number | undefined>(undefined)
+  useEffect(() => { setBgOpacity(settings.backgroundOpacity ?? 100) }, [settings.backgroundOpacity])
+  useEffect(() => { setBgBlur(settings.backgroundBlur ?? 0) }, [settings.backgroundBlur])
+  useEffect(() => () => { if (bgTimer.current !== undefined) window.clearTimeout(bgTimer.current) }, [])
   const flight = useRef(false)
   const cardRefs = useRef<(HTMLButtonElement | null)[]>([])
   const editorRef = useRef<HTMLElement | null>(null)
@@ -114,6 +146,34 @@ export function ThemeTab({ settings, lang, draft, onDraftChange, onCommit }: {
     catch (failure) { setError(failure instanceof Error ? failure.message : String(failure)) }
     finally { flight.current = false; setBusy(null) }
   }
+  /**
+   * 背景字段和「半透明侧边栏」走同一套两步写：主题编辑器 flush 失败时会把
+   * theme/themeColor/customThemes/translucentSidebar 一起回滚，背景字段也必须直写兜底。
+   */
+  const commitBackground = (patch: Partial<Settings>, delay = 0) => {
+    const write = () => void run('settings', async () => {
+      try {
+        await onCommit(current => ({ ...current, ...patch }))
+      } finally {
+        await updateSettingsCached(current => ({ ...current, ...patch })).catch(() => {})
+      }
+    })
+    if (bgTimer.current !== undefined) window.clearTimeout(bgTimer.current)
+    if (delay > 0) bgTimer.current = window.setTimeout(write, delay)
+    else write()
+  }
+
+  const pickBackground = async (file: File | undefined) => {
+    if (!file) return
+    try {
+      const dataUrl = await backgroundDataUrl(file)
+      commitBackground({ backgroundImage: dataUrl })
+      setNotice(zh ? '背景已更新。' : 'Background updated.')
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : String(failure))
+    }
+  }
+
   const selectTheme = (id: string) => {
     setSelectedId(id)
     setError('')
@@ -168,6 +228,38 @@ export function ThemeTab({ settings, lang, draft, onDraftChange, onCommit }: {
               }
             })} />
         </SettingRow>
+      </SettingsGroup>}
+
+      {!draft && <SettingsGroup
+        title={zh ? '背景' : 'Background'}
+        description={zh ? '用一张自己的图片做窗口背景，侧栏、标题栏与右侧 Dock 会透出它。' : 'Use your own image behind the window; the sidebar, titlebar and dock show it through.'}
+      >
+        <SettingRow label={zh ? '背景图片' : 'Background image'}
+          description={zh ? '最长边压到 1920px，JPEG 存储；正文阅读区仍保持不透明。' : 'Scaled to 1920px and stored as JPEG; the reading surface stays opaque.'}>
+          <div className="flex items-center gap-2">
+            <input ref={bgFileRef} type="file" accept="image/*" className="hidden"
+              onChange={event => {
+                const file = event.target.files?.[0]
+                event.target.value = ''
+                void pickBackground(file)
+              }} />
+            <Button size="sm" disabled={Boolean(busy)} onClick={() => bgFileRef.current?.click()}>
+              <Upload size={13} aria-hidden />{zh ? '选择图片' : 'Choose image'}
+            </Button>
+            {settings.backgroundImage && (
+              <Button size="sm" variant="ghost" disabled={Boolean(busy)} onClick={() => {
+                commitBackground({ backgroundImage: '' })
+                setNotice(zh ? '背景已移除。' : 'Background removed.')
+              }}>
+                {zh ? '移除' : 'Remove'}
+              </Button>
+            )}
+          </div>
+        </SettingRow>
+        <SliderField label={zh ? '背景不透明度' : 'Background opacity'} min={0} max={100} suffix="%"
+          value={bgOpacity} onChange={value => { setBgOpacity(value); commitBackground({ backgroundOpacity: value }, 250) }} />
+        <SliderField label={zh ? '背景模糊' : 'Background blur'} min={0} max={40} suffix="px"
+          value={bgBlur} onChange={value => { setBgBlur(value); commitBackground({ backgroundBlur: value }, 250) }} />
       </SettingsGroup>}
 
       {!draft && <section className="theme-library" aria-labelledby={`${inputId}-library`}>
