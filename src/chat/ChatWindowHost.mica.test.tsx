@@ -54,9 +54,11 @@ async function flush() {
   })
 }
 
+const SIDEBAR = { mode: 'acrylic' as const, opacity: 60, blur: 18, showBackground: true }
+
 function renderHost() {
   const { container } = render(
-    <ChatWindowHost translucentSidebar>
+    <ChatWindowHost sidebar={SIDEBAR}>
       <div>chat</div>
     </ChatWindowHost>,
   )
@@ -146,11 +148,25 @@ describe('ChatWindowHost 的 Mica 透明外壳', () => {
     expect(isTranslucent(micaHost)).toBe(false)
   })
 
+  // 纯 CSS 透明模式不该去申请系统材质：材质在 Linux 不存在，Windows 上也只会盖成 Mica 的实色回退。
+  it('blur 模式不申请原生材质，但外壳仍是透明的', async () => {
+    const { container } = render(
+      <ChatWindowHost sidebar={{ mode: 'blur', opacity: 60, blur: 18, showBackground: true }}>
+        <div>chat</div>
+      </ChatWindowHost>,
+    )
+    await flush()
+    const host = container.querySelector('.chat-window-host') as HTMLElement
+    expect(hoisted.applyMaterial).not.toHaveBeenCalled()
+    expect(host.classList.contains('chat-window-host--sb-blur')).toBe(true)
+    expect(isTranslucent(host)).toBe(true)
+  })
+
   it('把用户背景铺在最底层，并让外壳走透明 scrim', () => {
     const { container } = render(
       <ChatWindowHost
-        translucentSidebar={false}
-        background={{ image: 'data:image/jpeg;base64,abc', opacity: 40, blur: 12 }}
+        sidebar={SIDEBAR}
+        background={{ image: 'data:image/jpeg;base64,abc', opacity: 40, blur: 12, surfaceOpacity: 82 }}
       >
         <div>chat</div>
       </ChatWindowHost>,

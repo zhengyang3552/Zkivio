@@ -2188,8 +2188,22 @@ pub struct Settings {
     /// 保存时总是写出完整数组。非法条目在 `sanitize_settings` 里整条丢弃。
     #[serde(default, deserialize_with = "deserialize_custom_themes")]
     pub custom_themes: Vec<ThemeDefinition>,
-    #[serde(default = "default_false")]
-    pub translucent_sidebar: bool,
+    /// 侧栏 / 标题栏 / Dock 的透明材质：`off` | `acrylic` | `transparent` | `translucent` | `blur`。
+    /// 空串 = 旧版 settings（由 `legacy_translucent_sidebar` 迁移）。
+    #[serde(default)]
+    pub sidebar_mode: String,
+    /// 半透明模式的不透明度 0–100（0 = 全透，100 = 实色）。
+    #[serde(default = "default_sidebar_opacity")]
+    pub sidebar_opacity: u8,
+    /// 模糊模式的模糊半径 0–40（px）。
+    #[serde(default = "default_sidebar_blur")]
+    pub sidebar_blur: u8,
+    /// 侧栏是否透出自定义背景图（false = 侧栏保持实色，图只在主区透出）。
+    #[serde(default = "default_true")]
+    pub sidebar_show_background: bool,
+    /// 旧版单个布尔开关：只用于迁移成 `sidebar_mode`，不再写出。
+    #[serde(default, rename = "translucentSidebar", skip_serializing)]
+    pub legacy_translucent_sidebar: bool,
     /// 自定义窗口背景图（data URL，空串 = 不启用）。前端上传时已压到 1920px 内。
     #[serde(default)]
     pub background_image: String,
@@ -2199,6 +2213,9 @@ pub struct Settings {
     /// 背景模糊半径 0–40（px）。
     #[serde(default)]
     pub background_blur: u8,
+    /// 背景图之上那层默认底色的不透明度 0–100（100 = 完全盖住图）。
+    #[serde(default = "default_background_surface_opacity")]
+    pub background_surface_opacity: u8,
     /// UI 整体缩放（作用于聊天窗口根元素 zoom），范围 0.8–1.4，1.0 为默认。
     #[serde(default = "default_ui_font_scale")]
     pub ui_font_scale: f32,
@@ -2421,10 +2438,15 @@ impl Default for Settings {
             theme: "system".to_string(),
             theme_color: default_theme_color(),
             custom_themes: Vec::new(),
-            translucent_sidebar: false,
+            sidebar_mode: "off".to_string(),
+            sidebar_opacity: default_sidebar_opacity(),
+            sidebar_blur: default_sidebar_blur(),
+            sidebar_show_background: true,
+            legacy_translucent_sidebar: false,
             background_image: String::new(),
             background_opacity: default_background_opacity(),
             background_blur: 0,
+            background_surface_opacity: default_background_surface_opacity(),
             ui_font_scale: default_ui_font_scale(),
             ui_font_family: String::new(),
             ui_font_mono: String::new(),
@@ -3440,12 +3462,24 @@ pub fn sanitize_settings(mut settings: Settings) -> Settings {
         }
     }
 
+    // 侧栏材质：未知值回落到 off（settings.json 可手改）；旧版布尔开关只在新字段缺失时迁移。
+    let sidebar_mode = settings.sidebar_mode.trim().to_ascii_lowercase();
+    settings.sidebar_mode = match sidebar_mode.as_str() {
+        "acrylic" | "transparent" | "translucent" | "blur" => sidebar_mode,
+        "off" => "off".to_string(),
+        _ if settings.legacy_translucent_sidebar => "acrylic".to_string(),
+        _ => "off".to_string(),
+    };
+    settings.sidebar_opacity = settings.sidebar_opacity.min(100);
+    settings.sidebar_blur = settings.sidebar_blur.min(40);
+
     // 背景：只接受前端上传的 data URL 图片；透明度 / 模糊拉回合法范围（settings.json 可手改）。
     if !settings.background_image.starts_with("data:image/") {
         settings.background_image.clear();
     }
     settings.background_opacity = settings.background_opacity.min(100);
     settings.background_blur = settings.background_blur.min(40);
+    settings.background_surface_opacity = settings.background_surface_opacity.min(100);
 
     settings.onboarding_status = normalize_onboarding_status(&settings);
 
@@ -4107,6 +4141,20 @@ fn default_background_opacity() -> u8 {
     100
 }
 
+/// 半透明侧栏的默认不透明度：60% 主题底色 + 40% 背后的图 / 桌面，暗色下也还能读正文。
+fn default_sidebar_opacity() -> u8 {
+    60
+}
+
+fn default_sidebar_blur() -> u8 {
+    18
+}
+
+/// 自定义背景图之上默认压 82% 主题底色（深浅统一，用户可调）。
+fn default_background_surface_opacity() -> u8 {
+    82
+}
+
 fn default_ui_font_scale() -> f32 {
     1.0
 }
@@ -4755,9 +4803,52 @@ mod tests {
 
     #[test]
     fn legacy_settings_disable_translucent_sidebar_by_default() {
-        let settings: Settings =
-            serde_json::from_str("{}").expect("legacy settings should deserialize");
-        assert!(!settings.translucent_sidebar);
+        let settings = sanitize_settings(
+            serde_json::from_str::<Settings>("{}").expect("legacy settings should deserialize"),
+        );
+        assert_eq!(settings.sidebar_mode, "off");
+        assert!(settings.sidebar_show_background);
+        assert_eq!(settings.sidebar_opacity, default_sidebar_opacity());
+        assert_eq!(settings.sidebar_blur, default_sidebar_blur());
+        assert_eq!(
+            settings.background_surface_opacity,
+            default_background_surface_opacity()
+        );
+    }
+
+    #[test]
+    fn legacy_translucent_sidebar_migrates_to_acrylic_mode() {
+        let settings = sanitize_settings(
+            serde_json::from_str::<Settings>(r#"{"translucentSidebar": true}"#)
+                .expect("legacy flag should deserialize"),
+        );
+        assert_eq!(settings.sidebar_mode, "acrylic");
+        // 旧键不再写出：新版本重写 settings.json 后不应留 stale 字段。
+        let written = serde_json::to_value(&settings).expect("settings serialize");
+        assert!(written.get("translucentSidebar").is_none());
+        assert_eq!(written["sidebarMode"], "acrylic");
+    }
+
+    #[test]
+    fn sidebar_mode_unknown_values_fall_back_to_off() {
+        for raw in [
+            serde_json::json!({"sidebarMode": "glass"}),
+            serde_json::json!({"sidebarMode": "  "}),
+            serde_json::json!({"sidebarMode": "Blur"}),
+        ] {
+            let settings = sanitize_settings(serde_json::from_value(raw.clone()).expect("settings parse"));
+            let expected = if raw["sidebarMode"] == "Blur" { "blur" } else { "off" };
+            assert_eq!(settings.sidebar_mode, expected, "{raw}");
+        }
+        let clamped = sanitize_settings(serde_json::from_value(serde_json::json!({
+            "sidebarMode": "translucent",
+            "sidebarOpacity": 250,
+            "sidebarBlur": 200,
+            "backgroundSurfaceOpacity": 240
+        })).expect("settings parse"));
+        assert_eq!(clamped.sidebar_opacity, 100);
+        assert_eq!(clamped.sidebar_blur, 40);
+        assert_eq!(clamped.background_surface_opacity, 100);
     }
 
     #[test]
@@ -6725,7 +6816,8 @@ mod custom_theme_tests {
         assert_eq!(settings.hotkey, "Alt+T");
         assert_eq!(settings.theme, "dark");
         assert_eq!(settings.theme_color, "cool");
-        assert!(settings.translucent_sidebar);
+        assert_eq!(settings.sidebar_mode, "acrylic");
+        assert!(settings.legacy_translucent_sidebar);
         assert_eq!(settings.favorite_models, vec!["prov:model".to_string()]);
         assert_eq!(settings.providers.len(), 1);
         assert_eq!(settings.providers[0].id, "keep-me");

@@ -5,6 +5,8 @@ import { isMac, isWindows, usesNativeTitlebar } from './platform'
 import { isTauriRuntime } from './utils'
 import { WindowMaximizedContext } from './windowMaximizedContext'
 import { syncChatWindowEffect, type ChatEffectPlatform } from './chatWindowEffects'
+import { modeUsesCssTransparency, resolveSidebarMode, sidebarHostModifiers } from './sidebarAppearance'
+import type { SidebarMode } from '../api/tauri'
 import { observeNotificationView } from './notificationView'
 
 export type ChatWindowBackground = {
@@ -14,11 +16,23 @@ export type ChatWindowBackground = {
   opacity: number
   /** 0–40px */
   blur: number
+  /** 背景图之上默认底色的浓度 0–100。 */
+  surfaceOpacity: number
+}
+
+export type ChatWindowSidebar = {
+  mode: SidebarMode
+  /** 半透明模式的浓度 0–100。 */
+  opacity: number
+  /** 模糊模式的半径 0–40px。 */
+  blur: number
+  /** 是否让背景图透到侧栏。 */
+  showBackground: boolean
 }
 
 type ChatWindowHostProps = {
   children: ReactNode
-  translucentSidebar: boolean
+  sidebar: ChatWindowSidebar
   background?: ChatWindowBackground
 }
 
@@ -42,9 +56,21 @@ function useDocumentDark(): boolean {
  * macOS 全屏时系统隐藏交通灯，撤掉顶栏为灯预留的左缩进（否则空一大块）；
  * 并驱动系统窗口材质（macOS Menu / Windows Mica）的开关。
  */
-export function ChatWindowHost({ children, translucentSidebar, background }: ChatWindowHostProps) {
+export function ChatWindowHost({ children, sidebar, background }: ChatWindowHostProps) {
   const backgroundImage = background?.image?.trim() ?? ''
   const hasBackground = backgroundImage.length > 0
+  const sidebarMode = resolveSidebarMode({
+    mode: sidebar.mode,
+    showBackground: sidebar.showBackground,
+    hasBackground,
+  })
+  const sidebarCssTransparent = modeUsesCssTransparency(sidebarMode)
+  const sidebarModifiers = sidebarHostModifiers({
+    mode: sidebarMode,
+    opacity: sidebar.opacity,
+    blur: sidebar.blur,
+    surfaceOpacity: background?.surfaceOpacity,
+  })
   const backgroundLayer = hasBackground ? (
     <div
       aria-hidden="true"
@@ -316,27 +342,33 @@ export function ChatWindowHost({ children, translucentSidebar, background }: Cha
         const active = await syncChatWindowEffect(
           getCurrentWindow(),
           effectPlatform,
-          translucentSidebar,
+          // 只有 acrylic 模式才要系统材质；其它模式靠 CSS 自己透。
+          sidebarMode === 'acrylic',
           effectInput.focused,
           effectInput.size,
           dark,
         )
         if (cancelled || generation !== effectSyncGenerationRef.current) return
         setNativeEffectActive(active)
-        // 材质没上就把窗口设回 opaque：内容本来铺满整窗，非 opaque 只是白付合成开销
-        // （台前调度缩放整窗时掉帧）。macOS 专属，其他平台后端 no-op。
-        if (effectPlatform === 'macos') void api.chatWindowSetOpaque(!active)
+        // 材质没上、也不靠 CSS 透出背后时，把窗口设回 opaque：内容本来铺满整窗，非 opaque
+        // 只是白付合成开销（台前调度缩放整窗时掉帧）。macOS 专属，其他平台后端 no-op。
+        if (effectPlatform === 'macos') {
+          void api.chatWindowSetOpaque(!(active || sidebarCssTransparent || hasBackground))
+        }
       })
     effectSyncQueueRef.current = task
 
     return () => {
       cancelled = true
     }
-  }, [translucentSidebar, effectInput, dark])
+  }, [sidebarMode, sidebarCssTransparent, hasBackground, effectInput, dark])
 
   // 原生材质和自定义背景共用同一套「透明外壳 + scrim」：只要有一个生效，
-  // shell 就让位给后面的材质 / 背景图。
-  const transparentShellClass = (nativeEffectActive || hasBackground) ? ' chat-window-host--transparent-shell' : ''
+  // shell 就让位给后面的材质 / 背景图。CSS 透明模式（纯透/半透/模糊）同样要求外壳透明，
+  // 否则 .chat-window-shell 自己那层 --theme-surface 会把桌面 / 背景图完全盖住。
+  // acrylic 不在这里：它是否透明以材质是否真的上了为准（Mica 失活退回实色，外壳必须跟上）。
+  const shellTransparent = nativeEffectActive || sidebarCssTransparent || hasBackground
+  const transparentShellClass = shellTransparent ? ' chat-window-host--transparent-shell' : ''
   // 有背景图时额外标记：主阅读面 / 输入区 / 设置主区要改成半透明底色，背景才铺满整窗
   // 而不是只在侧栏露一条（见 styles/chat-01-main.css 的 .chat-window-host--custom-bg）。
   const customBackgroundClass = hasBackground ? ' chat-window-host--custom-bg' : ''
@@ -344,7 +376,8 @@ export function ChatWindowHost({ children, translucentSidebar, background }: Cha
   if (usesNativeTitlebar) {
     return (
       <div
-        className={`chat-window-host chat-window-host--mac-titlebar h-full w-full${macFullscreen ? ' chat-window-host--mac-fullscreen' : ''}${transparentShellClass}${customBackgroundClass}`}
+        className={`chat-window-host chat-window-host--mac-titlebar h-full w-full${macFullscreen ? ' chat-window-host--mac-fullscreen' : ''}${transparentShellClass}${customBackgroundClass}${sidebarModifiers.className}`}
+        style={sidebarModifiers.style}
       >
         {backgroundLayer}
         {children}
@@ -356,13 +389,14 @@ export function ChatWindowHost({ children, translucentSidebar, background }: Cha
     'chat-window-host h-full w-full',
     isWindows ? 'chat-window-host--win' : '',
     maximized ? 'chat-window-host--maximized' : '',
-    (nativeEffectActive || hasBackground) ? 'chat-window-host--transparent-shell' : '',
+    shellTransparent ? 'chat-window-host--transparent-shell' : '',
     hasBackground ? 'chat-window-host--custom-bg' : '',
+    sidebarModifiers.className.trim(),
   ].filter(Boolean).join(' ')
 
   return (
     <WindowMaximizedContext.Provider value={maximized}>
-      <div className={hostClassName}>
+      <div className={hostClassName} style={sidebarModifiers.style}>
         {backgroundLayer}
         {children}
       </div>

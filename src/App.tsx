@@ -9,6 +9,8 @@ import { applyThemeSettings, disposeTheme } from './theme/theme'
 import { i18n, type Lang } from './components/i18n'
 import { useWindowInteractionFocus } from './api/windowFocus'
 import { ChatWindowHost } from './chat/ChatWindowHost'
+import type { ChatWindowBackground, ChatWindowSidebar } from './chat/ChatWindowHost'
+import { DEFAULT_SIDEBAR_BLUR, DEFAULT_SIDEBAR_OPACITY, DEFAULT_SURFACE_OPACITY, normalizeSidebarMode } from './chat/sidebarAppearance'
 import {
   getRememberedChatRoute,
   hashPath,
@@ -279,8 +281,18 @@ function App() {
   }
 
   const [mode, setMode] = useState(getMode)
-  const [translucentSidebar, setTranslucentSidebar] = useState(false)
-  const [background, setBackground] = useState({ image: '', opacity: 100, blur: 0 })
+  const [sidebar, setSidebar] = useState<ChatWindowSidebar>({
+    mode: 'off',
+    opacity: DEFAULT_SIDEBAR_OPACITY,
+    blur: DEFAULT_SIDEBAR_BLUR,
+    showBackground: true,
+  })
+  const [background, setBackground] = useState<ChatWindowBackground>({
+    image: '',
+    opacity: 100,
+    blur: 0,
+    surfaceOpacity: DEFAULT_SURFACE_OPACITY,
+  })
   const [translateSource, setTranslateSource] = useState<string>('')
   const [lang, setLang] = useState<Lang>('zh')
   const [targetLang, setTargetLang] = useState<string | null>(null)
@@ -328,11 +340,17 @@ function App() {
     const settings = await getSettingsCached()
     if (generation !== applyGeneration.current) return
     applyThemeSettings(settings)
-    setTranslucentSidebar(settings.translucentSidebar)
+    setSidebar({
+      mode: normalizeSidebarMode(settings.sidebarMode),
+      opacity: settings.sidebarOpacity ?? DEFAULT_SIDEBAR_OPACITY,
+      blur: settings.sidebarBlur ?? DEFAULT_SIDEBAR_BLUR,
+      showBackground: settings.sidebarShowBackground !== false,
+    })
     setBackground({
       image: settings.backgroundImage ?? '',
       opacity: settings.backgroundOpacity ?? 100,
       blur: settings.backgroundBlur ?? 0,
+      surfaceOpacity: settings.backgroundSurfaceOpacity ?? DEFAULT_SURFACE_OPACITY,
     })
     // UI 字号（整体缩放）+ 自定义字体：仅作用于聊天窗口，翻译窗/Lens 保持原始几何与布局。
     // 直接读 hash（稳定的 import）而非 mode state，避免让 applyTheme 变成不稳定依赖。
@@ -570,7 +588,7 @@ function App() {
   )
   if (mode === 'chat-popout') {
     return (
-      <ChatWindowHost translucentSidebar={translucentSidebar} background={background}>
+      <ChatWindowHost sidebar={sidebar} background={background}>
         <AppNoticeHost lang={lang} />
         <Suspense fallback={chatSuspenseFallback}>
           <ChatErrorBoundary>
@@ -582,7 +600,7 @@ function App() {
   }
   if (mode === 'chat') {
     return (
-      <ChatWindowHost translucentSidebar={translucentSidebar} background={background}>
+      <ChatWindowHost sidebar={sidebar} background={background}>
         <AppNoticeHost lang={lang} />
         <Suspense fallback={chatSuspenseFallback}>
           <ChatErrorBoundary>

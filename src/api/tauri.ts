@@ -1271,6 +1271,9 @@ export type NetworkProxySettings = {
 
 export type NetworkProxyTestResult = { latencyMs: number; status: number }
 
+/** 侧栏 / 标题栏 / Dock 的透明材质：不透明 / 亚克力（系统材质）/ 纯透 / 半透（浓度可调）/ 模糊（半径可调）。 */
+export type SidebarMode = 'off' | 'acrylic' | 'transparent' | 'translucent' | 'blur'
+
 export type Settings = {
   hotkey: string
   chatHotkey: string
@@ -1281,13 +1284,22 @@ export type Settings = {
   themeColor: string
   /** 自定义主题。旧快照可省略；后端 canonical 响应总是返回完整数组。 */
   customThemes?: ThemeDefinition[]
-  translucentSidebar: boolean
+  /** 侧栏 / 标题栏 / Dock 的透明材质；缺省（旧设置）= off。 */
+  sidebarMode?: SidebarMode
+  /** 半透明模式的不透明度 0–100（0 = 全透，100 = 实色）。 */
+  sidebarOpacity?: number
+  /** 模糊模式的模糊半径 0–40（px）。 */
+  sidebarBlur?: number
+  /** 侧栏是否透出自定义背景图；false = 侧栏保持实色。 */
+  sidebarShowBackground?: boolean
   /** 自定义窗口背景（data URL）；空 = 不启用。 */
   backgroundImage?: string
   /** 背景不透明度 0–100。 */
   backgroundOpacity?: number
   /** 背景模糊半径 0–40（px）。 */
   backgroundBlur?: number
+  /** 背景图之上那层默认底色的不透明度 0–100（100 = 完全盖住图）。 */
+  backgroundSurfaceOpacity?: number
   uiFontScale?: number
   uiFontFamily?: string
   uiFontMono?: string

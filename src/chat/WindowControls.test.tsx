@@ -36,7 +36,7 @@ const { WindowControls } = await import('./WindowControls')
 async function renderControls() {
   render(
     <LangContext.Provider value="zh">
-      <ChatWindowHost translucentSidebar={false}><WindowControls /></ChatWindowHost>
+      <ChatWindowHost sidebar={{ mode: 'off', opacity: 60, blur: 18, showBackground: true }}><WindowControls /></ChatWindowHost>
     </LangContext.Provider>,
   )
   await act(async () => { await vi.advanceTimersByTimeAsync(0) })

@@ -88,4 +88,23 @@ describe('ThemeTab', () => {
     await user.click(modes.getByRole('button', { name: /深色/ }))
     expect(screen.getByRole('textbox', { name: 'dark.surface' })).toHaveValue('#bad')
   })
+
+  it('switches the sidebar material and only offers the slider that mode uses', async () => {
+    const user = userEvent.setup()
+    render(<Harness />)
+    // fixture 是 acrylic：浓度和模糊滑块都不该出现。
+    expect(screen.queryByText('侧边栏不透明度')).not.toBeInTheDocument()
+    expect(screen.queryByText('模糊程度')).not.toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: '侧边栏材质' }))
+    await user.click(screen.getByRole('option', { name: '半透明' }))
+    expect(await screen.findByText('侧边栏不透明度')).toBeInTheDocument()
+    expect(screen.queryByText('模糊程度')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '侧边栏材质' })).toHaveTextContent('半透明')
+
+    await user.click(screen.getByRole('button', { name: '侧边栏材质' }))
+    await user.click(screen.getByRole('option', { name: '模糊' }))
+    expect(await screen.findByText('模糊程度')).toBeInTheDocument()
+    expect(screen.queryByText('侧边栏不透明度')).not.toBeInTheDocument()
+  })
 })

@@ -5,7 +5,9 @@ import { ErrorNotice } from '../../components/AppNotice'
 import { confirmDialog } from '../../components/dialogQueue'
 import { Input, Select, TextArea, Toggle } from '../public/controls'
 import { SettingRow, SettingsGroup, SliderField } from '../components'
-import type { Settings } from '../../api/tauri'
+import type { Settings, SidebarMode } from '../../api/tauri'
+import { DEFAULT_SIDEBAR_BLUR, DEFAULT_SIDEBAR_OPACITY, DEFAULT_SURFACE_OPACITY, normalizeSidebarMode } from '../../chat/sidebarAppearance'
+import { isMac, isWindows } from '../../chat/platform'
 import type { Lang } from '../../components/i18n'
 import { copyToClipboard } from '../../utils/clipboard'
 import { updateSettingsCached } from '../../api/settingsCache'
@@ -95,13 +97,21 @@ export function ThemeTab({ settings, lang, draft, onDraftChange, onCommit }: {
   const [error, setError] = useState('')
   const [busy, setBusy] = useState<'save' | 'apply' | 'settings' | 'delete' | 'copy' | null>(null)
   const [notice, setNotice] = useState('')
-  // 背景：滑块先走本地状态保证跟手，停手 250ms 后再落盘。
+  // 背景 / 侧栏：滑块先走本地状态保证跟手，停手 250ms 后再落盘。
   const [bgOpacity, setBgOpacity] = useState(settings.backgroundOpacity ?? 100)
   const [bgBlur, setBgBlur] = useState(settings.backgroundBlur ?? 0)
+  const [surfaceOpacity, setSurfaceOpacity] = useState(settings.backgroundSurfaceOpacity ?? DEFAULT_SURFACE_OPACITY)
+  const [sidebarMode, setSidebarMode] = useState<SidebarMode>(normalizeSidebarMode(settings.sidebarMode))
+  const [sidebarOpacity, setSidebarOpacity] = useState(settings.sidebarOpacity ?? DEFAULT_SIDEBAR_OPACITY)
+  const [sidebarBlur, setSidebarBlur] = useState(settings.sidebarBlur ?? DEFAULT_SIDEBAR_BLUR)
   const bgFileRef = useRef<HTMLInputElement>(null)
   const bgTimer = useRef<number | undefined>(undefined)
   useEffect(() => { setBgOpacity(settings.backgroundOpacity ?? 100) }, [settings.backgroundOpacity])
   useEffect(() => { setBgBlur(settings.backgroundBlur ?? 0) }, [settings.backgroundBlur])
+  useEffect(() => { setSurfaceOpacity(settings.backgroundSurfaceOpacity ?? DEFAULT_SURFACE_OPACITY) }, [settings.backgroundSurfaceOpacity])
+  useEffect(() => { setSidebarMode(normalizeSidebarMode(settings.sidebarMode)) }, [settings.sidebarMode])
+  useEffect(() => { setSidebarOpacity(settings.sidebarOpacity ?? DEFAULT_SIDEBAR_OPACITY) }, [settings.sidebarOpacity])
+  useEffect(() => { setSidebarBlur(settings.sidebarBlur ?? DEFAULT_SIDEBAR_BLUR) }, [settings.sidebarBlur])
   useEffect(() => () => { if (bgTimer.current !== undefined) window.clearTimeout(bgTimer.current) }, [])
   const flight = useRef(false)
   const cardRefs = useRef<(HTMLButtonElement | null)[]>([])
@@ -147,10 +157,10 @@ export function ThemeTab({ settings, lang, draft, onDraftChange, onCommit }: {
     finally { flight.current = false; setBusy(null) }
   }
   /**
-   * 背景字段和「半透明侧边栏」走同一套两步写：主题编辑器 flush 失败时会把
-   * theme/themeColor/customThemes/translucentSidebar 一起回滚，背景字段也必须直写兜底。
+   * 外观字段（侧栏材质 / 背景）走同一套两步写：主题编辑器 flush 失败时会把
+   * theme/themeColor/customThemes 一起回滚，这些字段必须直写兜底。
    */
-  const commitBackground = (patch: Partial<Settings>, delay = 0) => {
+  const commitSettings = (patch: Partial<Settings>, delay = 0) => {
     const write = () => void run('settings', async () => {
       try {
         await onCommit(current => ({ ...current, ...patch }))
@@ -167,7 +177,7 @@ export function ThemeTab({ settings, lang, draft, onDraftChange, onCommit }: {
     if (!file) return
     try {
       const dataUrl = await backgroundDataUrl(file)
-      commitBackground({ backgroundImage: dataUrl })
+      commitSettings({ backgroundImage: dataUrl })
       setNotice(zh ? '背景已更新。' : 'Background updated.')
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : String(failure))
@@ -214,19 +224,35 @@ export function ThemeTab({ settings, lang, draft, onDraftChange, onCommit }: {
             options={[{ value: 'system', label: zh ? '跟随系统' : 'System' }, { value: 'light', label: zh ? '浅色' : 'Light' }, { value: 'dark', label: zh ? '深色' : 'Dark' }]}
             onChange={value => void run('settings', () => onCommit(current => ({ ...current, theme: value as Settings['theme'] })))} />
         </SettingRow>
-        <SettingRow label={zh ? '半透明侧边栏' : 'Translucent sidebar'} description={zh ? '侧边栏透出桌面背景。' : 'Lets the desktop show through the sidebar.'}>
-          <Toggle checked={settings.translucentSidebar} disabled={Boolean(busy)} ariaLabel={zh ? '半透明侧边栏' : 'Translucent sidebar'}
+        <SettingRow label={zh ? '侧边栏材质' : 'Sidebar material'}
+          description={zh ? '亚克力用系统材质（仅 Windows / macOS）；纯透明、半透明、模糊由界面自己合成，三个平台都能用（Linux 窗口不透明，只能透出背景图）。' : 'Acrylic uses the system material (Windows / macOS only); clear, translucent and blur are composited by the UI on every platform (on Linux the window itself is opaque, so only the background image can show through).'}>
+          <Select value={sidebarMode} disabled={Boolean(busy)} className="kv-ctl" ariaLabel={zh ? '侧边栏材质' : 'Sidebar material'}
+            options={[
+              { value: 'off', label: zh ? '不透明（实色）' : 'Solid' },
+              // Linux 没有系统窗口材质：亚克力在那边只会是一层发灰的半透，不如不给选。
+              ...(isMac || isWindows ? [{ value: 'acrylic', label: zh ? '亚克力' : 'Acrylic' }] : []),
+              { value: 'transparent', label: zh ? '纯透明' : 'Clear' },
+              { value: 'translucent', label: zh ? '半透明' : 'Translucent' },
+              { value: 'blur', label: zh ? '模糊' : 'Blur' },
+            ]}
             // 两步写：① 让主题编辑器把新值纳入草稿并 flush（它同时是最主要的写盘通道）；
             // ② 再用 updateSettingsCached 兜一次——编辑器 flush 失败时会把
-            // theme/themeColor/customThemes/translucentSidebar 一起回滚成旧值，
-            // 那正是「打开后半透明闪一下又恢复、settings.json 里仍是 false」的来源。
-            onChange={value => void run('settings', async () => {
-              try {
-                await onCommit(current => ({ ...current, translucentSidebar: value }))
-              } finally {
-                await updateSettingsCached(current => ({ ...current, translucentSidebar: value })).catch(() => {})
-              }
-            })} />
+            // theme/themeColor/customThemes 一起回滚成旧值。
+            onChange={value => { const mode = normalizeSidebarMode(value); setSidebarMode(mode); commitSettings({ sidebarMode: mode }) }} />
+        </SettingRow>
+        {sidebarMode === 'translucent' && <SliderField label={zh ? '侧边栏不透明度' : 'Sidebar opacity'} min={0} max={100} suffix="%"
+          hint={zh ? '0% = 完全透出背后的图或桌面，100% = 实色。' : '0% shows the image or desktop behind it, 100% is solid.'}
+          value={sidebarOpacity} onChange={value => { setSidebarOpacity(value); commitSettings({ sidebarOpacity: value }, 250) }} />}
+        {sidebarMode === 'blur' && <SliderField label={zh ? '模糊程度' : 'Blur amount'} min={0} max={40} suffix="px"
+          hint={zh ? '只模糊侧栏背后的内容；0px 等于半透明。' : 'Blurs what is behind the sidebar; 0px behaves like translucent.'}
+          value={sidebarBlur} onChange={value => { setSidebarBlur(value); commitSettings({ sidebarBlur: value }, 250) }} />}
+        <SettingRow label={zh ? '侧边栏显示背景' : 'Sidebar shows background'}
+          description={settings.backgroundImage
+            ? (zh ? '关闭后侧栏保持实色，背景图只在主区透出。' : 'Turn off to keep the sidebar solid; the image then only shows in the main area.')
+            : (zh ? '先选一张背景图才会生效。' : 'Set a background image first.')}>
+          <Toggle checked={settings.sidebarShowBackground ?? true} disabled={Boolean(busy) || !settings.backgroundImage}
+            ariaLabel={zh ? '侧边栏显示背景' : 'Sidebar shows background'}
+            onChange={value => commitSettings({ sidebarShowBackground: value })} />
         </SettingRow>
       </SettingsGroup>}
 
@@ -248,7 +274,7 @@ export function ThemeTab({ settings, lang, draft, onDraftChange, onCommit }: {
             </Button>
             {settings.backgroundImage && (
               <Button size="sm" variant="ghost" disabled={Boolean(busy)} onClick={() => {
-                commitBackground({ backgroundImage: '' })
+                commitSettings({ backgroundImage: '' })
                 setNotice(zh ? '背景已移除。' : 'Background removed.')
               }}>
                 {zh ? '移除' : 'Remove'}
@@ -257,9 +283,12 @@ export function ThemeTab({ settings, lang, draft, onDraftChange, onCommit }: {
           </div>
         </SettingRow>
         <SliderField label={zh ? '背景不透明度' : 'Background opacity'} min={0} max={100} suffix="%"
-          value={bgOpacity} onChange={value => { setBgOpacity(value); commitBackground({ backgroundOpacity: value }, 250) }} />
+          value={bgOpacity} onChange={value => { setBgOpacity(value); commitSettings({ backgroundOpacity: value }, 250) }} />
         <SliderField label={zh ? '背景模糊' : 'Background blur'} min={0} max={40} suffix="px"
-          value={bgBlur} onChange={value => { setBgBlur(value); commitBackground({ backgroundBlur: value }, 250) }} />
+          value={bgBlur} onChange={value => { setBgBlur(value); commitSettings({ backgroundBlur: value }, 250) }} />
+        <SliderField label={zh ? '默认底色不透明度' : 'Base surface opacity'} min={0} max={100} suffix="%"
+          hint={zh ? '背景图之上那层主题底色的浓度：越低图越清楚，正文对比度也越低。' : 'How much of the theme surface covers the image: lower shows more of the image and less text contrast.'}
+          value={surfaceOpacity} onChange={value => { setSurfaceOpacity(value); commitSettings({ backgroundSurfaceOpacity: value }, 250) }} />
       </SettingsGroup>}
 
       {!draft && <section className="theme-library" aria-labelledby={`${inputId}-library`}>
