@@ -1,0 +1,274 @@
+# Zkivio 发布:在网页上创建 / 发布 Release 时,把三个 Package 工作流「最近一次成功」
+# 的产物原样挂到这个 Release 上,不重新编译——你下载测试过的包,就是发布出去的包。
+#
+# 包只存在 Actions artifact 里(30 天),这里直接取运行记录里的产物,不依赖任何历史
+# Release。取包顺序:
+#   1) tag 指向提交自身的成功打包运行(包与发布版本严格对应)
+#   2) 回退到 main 上最近一次成功运行(该提交只改了文档、没触发打包时)
+# 两种情况下都会核对产物版本必须等于 tag 指向提交的 tauri.conf.json 版本,不一致直接
+# 报错,避免把旧版本的包挂到新 Release 上。
+#
+# 正式(非 draft)Release 挂完资产后,顺带更新 Pages 托管的 apt 源:deb 入库 pool/、
+# 重建索引并提交回 main,用户 apt upgrade 即可拿到新版。
+# 需要仓库 Secret APT_GPG_PRIVATE_KEY(apt 源签名私钥,无私钥口令)。
+name: Release
+
+on:
+  release:
+    # created:创建 Release(含 draft)就挂包;published:从 draft 正式发布后
+    # 再跑一次,这次才更新 apt 源。两步都是幂等的,重复跑安全。
+    types: [created, published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '已存在的 Release tag(如 v4.0.6),用于失败后手动补挂'
+        required: true
+
+concurrency:
+  group: release-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write # 挂 Release 资产、apt 索引提交都需要写
+  actions: read  # 读取打包运行与 artifact
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  REPO: ${{ github.repository }}
+
+jobs:
+  attach:
+    name: Attach latest CI packages
+    # 安卓版本线(tag 形如 v0.0.2-app)与桌面端无关
+    if: ${{ !endsWith(github.event.release.tag_name || inputs.tag, '-app') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      tag: ${{ steps.t.outputs.tag }}
+      version: ${{ steps.t.outputs.version }}
+      draft: ${{ steps.rel.outputs.draft }}
+    steps:
+      - name: Resolve tag, commit and version
+        id: t
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "release" ]; then
+            TAG="${{ github.event.release.tag_name }}"
+          else
+            TAG="${{ github.event.inputs.tag }}"
+          fi
+          if [ -z "$TAG" ]; then
+            echo "::error::没有拿到 Release tag"
+            exit 1
+          fi
+          SHA="$(gh api "repos/$REPO/commits/$TAG" --jq .sha)"
+          # 版本号取自 tag 指向的提交,而不是 tag 字符串(tag 可能带 -zkivioN 后缀)
+          VER="$(gh api "repos/$REPO/contents/src-tauri/tauri.conf.json?ref=$SHA" --jq .content \
+            | tr -d '\n' | base64 -d | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')"
+          if [ -z "$VER" ]; then
+            echo "::error::无法解析 $SHA 的版本号"
+            exit 1
+          fi
+          {
+            echo "tag=$TAG"
+            echo "sha=$SHA"
+            echo "version=$VER"
+          } >> "$GITHUB_OUTPUT"
+          echo "Release $TAG → commit $SHA → version $VER"
+
+      - name: Find the release
+        id: rel
+        run: |
+          set -euo pipefail
+          # 列表接口能看到 draft,按 tag 过滤(gh release view 对 draft 不友好)
+          REL_ID="$(gh api "repos/$REPO/releases?per_page=100" --paginate \
+            --jq ".[] | select(.tag_name == \"${{ steps.t.outputs.tag }}\") | .id" | head -n1)"
+          if [ -z "$REL_ID" ]; then
+            echo "::error::找不到 Release ${{ steps.t.outputs.tag }}"
+            exit 1
+          fi
+          DRAFT="$(gh api "repos/$REPO/releases/$REL_ID" --jq .draft)"
+          {
+            echo "id=$REL_ID"
+            echo "draft=$DRAFT"
+          } >> "$GITHUB_OUTPUT"
+          echo "release #$REL_ID draft=$DRAFT"
+
+      - name: Find latest successful package runs
+        id: runs
+        run: |
+          set -euo pipefail
+          SHA="${{ steps.t.outputs.sha }}"
+          resolve() {
+            local wf="$1" id=""
+            # 1) tag 指向提交自身的成功打包运行
+            id="$(gh run list -R "$REPO" -w "$wf" -b main -s success -e push \
+                   --commit "$SHA" --limit 1 --json databaseId --jq '.[0].databaseId // empty')"
+            if [ -z "$id" ]; then
+              # 2) 回退:main 上最近一次成功运行
+              id="$(gh run list -R "$REPO" -w "$wf" -b main -s success -e push \
+                     --limit 1 --json databaseId --jq '.[0].databaseId // empty')"
+              if [ -n "$id" ]; then
+                echo "::warning::$wf 没有 $SHA 的成功运行,回退到最近一次成功运行 $id"
+              fi
+            fi
+            if [ -z "$id" ]; then
+              echo "::error::$wf 在 main 上没有成功的打包运行"
+              return 1
+            fi
+            printf '%s' "$id"
+          }
+          # 逐个赋值:resolve 失败时赋值语句非零退出,set -e 会终止本步骤
+          WIN="$(resolve package-windows.yml)"
+          MAC="$(resolve package-macos.yml)"
+          LINUX="$(resolve package-linux.yml)"
+          {
+            echo "windows=$WIN"
+            echo "macos=$MAC"
+            echo "linux=$LINUX"
+          } >> "$GITHUB_OUTPUT"
+          echo "windows=$WIN macos=$MAC linux=$LINUX"
+
+      - name: Verify the packages match the release version
+        env:
+          VER: ${{ steps.t.outputs.version }}
+        run: |
+          set -euo pipefail
+          check() {
+            local run="$1" name="$2"
+            if ! gh api "repos/$REPO/actions/runs/$run/artifacts" --jq '.artifacts[].name' | grep -qx "$name"; then
+              echo "::error::运行 $run 里没有 $name —— 最近成功的包不是 v$VER。等这次提交的打包跑完再发布,或手动重跑本工作流。"
+              exit 1
+            fi
+          }
+          check "${{ steps.runs.outputs.windows }}" "Kivio_${VER}_windows_x64_nsis"
+          check "${{ steps.runs.outputs.macos }}"   "Kivio_${VER}_macos_arm64_dmg"
+          check "${{ steps.runs.outputs.linux }}"   "Kivio_${VER}_linux_x64"
+          echo "三个平台的 v$VER 产物都在"
+
+      - name: Download artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p dl files
+          # 产物保留 30 天;超期后 gh run download 会失败,重新跑一次打包即可
+          for R in "${{ steps.runs.outputs.windows }}" "${{ steps.runs.outputs.macos }}" "${{ steps.runs.outputs.linux }}"; do
+            gh run download "$R" -R "$REPO" -D "dl/$R"
+          done
+          find dl -type f -exec cp -f {} files/ \;
+          # 空产物目录会让后面的 glob 变成字面量 files/*,提前失败更好排查
+          if ! ls files/* >/dev/null 2>&1; then
+            echo "::error::没有下载到任何产物(artifact 可能已过 30 天保留期)"
+            exit 1
+          fi
+          ls -lh files
+
+      - name: Attach assets to the Release
+        run: |
+          set -euo pipefail
+          REL_ID="${{ steps.rel.outputs.id }}"
+          UPLOAD_URL="$(gh api "repos/$REPO/releases/$REL_ID" --jq .upload_url | sed 's/{?name,label}//')"
+          EXISTING="$(gh api "repos/$REPO/releases/$REL_ID/assets?per_page=100" --paginate --jq '.[].name')"
+
+          # 幂等:资产已齐全就跳过(created → published 会跑两次本工作流)
+          MISSING=0
+          for f in files/*; do
+            grep -qx "$(basename "$f")" <<<"$EXISTING" || MISSING=1
+          done
+          if [ "$MISSING" -eq 0 ]; then
+            echo "资产已齐全,跳过重挂"
+            exit 0
+          fi
+
+          for f in files/*; do
+            name="$(basename "$f")"
+            # clobber:先删同名旧资产(部分触发身份删/传接口会 404,失败即跳过)
+            OLD_ID="$(gh api "repos/$REPO/releases/$REL_ID/assets?per_page=100" --paginate \
+              --jq ".[] | select(.name == \"$name\") | .id" | head -n1)"
+            if [ -n "$OLD_ID" ]; then
+              gh api -X DELETE "repos/$REPO/releases/$REL_ID/assets/$OLD_ID" >/dev/null || true
+            fi
+            code="$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Content-Type: application/octet-stream" \
+              "${UPLOAD_URL}?name=${name}" --data-binary @"$f")"
+            if [ "$code" != "201" ]; then
+              echo "::error::上传 $name 失败(HTTP $code)"
+              exit 1
+            fi
+            echo "uploaded $name"
+          done
+
+      - name: Summary
+        run: |
+          {
+            echo "### Release ${{ steps.t.outputs.tag }}"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "| --- | --- |"
+            echo "| 提交 | \`${{ steps.t.outputs.sha }}\` |"
+            echo "| 版本 | ${{ steps.t.outputs.version }} |"
+            echo "| draft | ${{ steps.rel.outputs.draft }} |"
+            echo "| Windows 运行 | ${{ steps.runs.outputs.windows }} |"
+            echo "| macOS 运行 | ${{ steps.runs.outputs.macos }} |"
+            echo "| Linux 运行 | ${{ steps.runs.outputs.linux }} |"
+            echo ""
+            echo '```'
+            ls -lh files
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  apt:
+    name: Update apt repository
+    needs: attach
+    # draft Release 的资产匿名不可下载;正式发布(published)后本工作流会再跑一次
+    if: ${{ needs.attach.outputs.draft == 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Install apt repo tools
+        run: |
+          APT="sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get"
+          $APT update
+          $APT install -y -o DPkg::Lock::Timeout=120 apt-utils
+
+      - name: Download deb from the Release
+        env:
+          TAG: ${{ needs.attach.outputs.tag }}
+          VER: ${{ needs.attach.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p files
+          gh release download "$TAG" -R "$REPO" \
+            -p "kivio-desktop_${VER}_amd64.deb" -D files
+          ls -lh files
+
+      - name: Import signing key
+        run: echo "${{ secrets.APT_GPG_PRIVATE_KEY }}" | gpg --batch --import
+
+      - name: Update apt index
+        env:
+          VER: ${{ needs.attach.outputs.version }}
+        run: bash ci/apt/update-apt-repo.sh "files/kivio-desktop_${VER}_amd64.deb"
+
+      # 用默认 GITHUB_TOKEN 推 main 不会再次触发工作流,不会死循环
+      - name: Commit & push index (Pages)
+        env:
+          VER: ${{ needs.attach.outputs.version }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Packages Packages.gz Release Release.gpg InRelease pool
+          if git diff --cached --quiet; then
+            echo "索引无变化,跳过提交"
+            exit 0
+          fi
+          # 先提交再 rebase:有暂存变更时 git pull --rebase 会直接拒绝
+          git commit -m "apt: publish kivio-desktop ${VER}"
+          git pull --rebase origin main
+          git push origin HEAD:main

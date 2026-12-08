@@ -2,9 +2,10 @@
 
 Zkivio 的 Linux 打包由本仓库维护。
 
-`Build` 工作流(`.github/workflows/build.yml`)在 push 到 `main` 后随 Windows /
-macOS 一起编译打包,也可在 Actions 页手动触发。Linux 侧的产物是便携 tar.gz、
-deb 与 AppImage,产物作为 artifact 上传,不发布 Release。
+`Package Linux` 工作流(`.github/workflows/package-linux.yml`)在 push 到 `main` 后编译打包,
+也可在 Actions 页手动触发。产物只作为 artifact 上传(30 天),工作流本身不创建 Release、
+不更新 apt 源;正式发布时由 `release.yml` 把最近一次成功的产物原样挂到 Release 上,
+并把 deb 入库 `pool/` 重建 apt 索引。
 
 ## 产物(均 x86_64 / amd64)
 
@@ -12,7 +13,10 @@ deb 与 AppImage,产物作为 artifact 上传,不发布 Release。
 |---|---|---|
 | 便携 tar.gz | `Kivio_<ver>_linux_x64.tar.gz` | 解压后 `./kivio/kivio` |
 | Debian/Ubuntu | `kivio-desktop_<ver>_amd64.deb` | `sudo apt install ./kivio-desktop_<ver>_amd64.deb` |
+| Arch/Manjaro | `kivio-desktop-<ver>-1-x86_64.pkg.tar.zst` | `sudo pacman -U <pkg>` |
 | AppImage | `kivio-desktop-<ver>-x86_64.AppImage` | `chmod +x` 后直接运行 |
+| 源码包 | `kivio-desktop-<ver>.tar.gz` | `git archive` 导出的被跟踪文件 |
+| NixOS | `kivio-desktop-bin-<ver>-nix-closure.tar.zst` + `kivio-desktop-bin.nix` | 见包内 `README.md`(`nix-store --import`) |
 
 ## 布局约定
 

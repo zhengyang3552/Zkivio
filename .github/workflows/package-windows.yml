@@ -1,0 +1,94 @@
+# Zkivio 打包:Windows x64(NSIS 安装包)。
+#
+# 只做「编译 + 打包 + 上传 artifact」:不跑 lint / typecheck / 单测,不创建 Release。
+# 产物只留在 Actions artifact(30 天),要发布由 release.yml 把这里最近一次成功的
+# 产物原样挂到 Release 上,不重新编译。
+name: Package Windows (NSIS)
+
+on:
+  push:
+    branches: [main]
+    # 只有「会改变产物」的提交才重建;文档、apt 源派生物(pool/、Packages 等)、
+    # Release 流程回写的内容都不触发打包。
+    paths:
+      - 'src/**'
+      - 'src-tauri/**'
+      - 'public/**'
+      - 'index.html'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.npmrc'
+      - 'vite.config.ts'
+      - 'tsconfig*.json'
+      - 'postcss.config.cjs'
+      - 'architecture-boundaries.json'
+      - 'crates/**'
+      - 'scripts/**'
+      - 'ci/**'
+      - '.github/workflows/package-windows.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: package-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: '20'
+
+jobs:
+  package:
+    name: Windows x64 (NSIS)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      # kivio-ocr-helper 真实实现是 macOS Swift;非 macOS 平台该脚本写空 stub,
+      # 让 Tauri externalBin 校验通过(运行时按平台禁用,不会 spawn)
+      - name: Build OCR sidecar
+        run: npm run build:swift
+
+      # beforeBuildCommand 会自己构建前端(build:word + vite build)并嵌入二进制
+      - name: Build NSIS installer
+        run: npx tauri build --bundles nsis
+
+      - name: Resolve version
+        id: ver
+        shell: bash
+        run: |
+          V="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          if [ -z "$V" ]; then
+            echo "::error::无法解析版本号"
+            exit 1
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "Package version: $V"
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kivio_${{ steps.ver.outputs.version }}_windows_x64_nsis
+          path: src-tauri/target/release/bundle/nsis/*.exe
+          if-no-files-found: error
+          retention-days: 30

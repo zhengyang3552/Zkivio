@@ -1,0 +1,341 @@
+# Zkivio 打包:Linux x64(tar.gz / deb / Arch / AppImage / 源码包 / Nix)。
+#
+# 只做「编译 + 打包 + 上传 artifact」:不跑 lint / typecheck / 单测,不创建 Release,
+# 也不更新 apt 源。产物只留在 Actions artifact(30 天);要发布由 release.yml 把这里
+# 最近一次成功的产物原样挂到 Release 上,并顺带更新 Pages 托管的 apt 源。
+#
+# 打包布局约定(deb / Arch / Nix 共用):
+#   /opt/kivio-desktop/     kivio 主二进制 + skills/ 资源 + kivio-ocr-helper stub
+#                           (Tauri 资源路径按 "exe 所在目录" 解析,二进制必须与 skills/ 同目录)
+#   /usr/bin/kivio-desktop  启动器(ci/linux/launcher.sh)
+# 所以 Linux 不用 `tauri build --bundles deb` 而是手工打包:Tauri 自带 bundler 会把资源
+# 放到 /usr/lib/<product>,运行时找不到。
+name: Package Linux
+
+on:
+  push:
+    branches: [main]
+    # 只有「会改变产物」的提交才重建;文档、apt 源派生物(pool/、Packages、
+    # InRelease 等由 Release 流程回写)都不触发打包。
+    paths:
+      - 'src/**'
+      - 'src-tauri/**'
+      - 'public/**'
+      - 'index.html'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.npmrc'
+      - 'vite.config.ts'
+      - 'tsconfig*.json'
+      - 'postcss.config.cjs'
+      - 'architecture-boundaries.json'
+      - 'crates/**'
+      - 'scripts/**'
+      - 'ci/**'
+      - '.github/workflows/package-linux.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: package-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: '20'
+
+jobs:
+  package:
+    name: Linux x64 (tar.gz / deb / Arch / AppImage / source / Nix)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install Tauri and packaging dependencies
+        run: |
+          # 防 apt 静默挂死:等锁最多 120s(超时报错而不是无限等);关交互提示;
+          # 停掉后台 unattended-upgrades 防抢锁
+          APT="sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get"
+          sudo systemctl stop unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer 2>/dev/null || true
+          $APT update
+          # imagemagick:ubuntu-24.04 runner 不再预装,图标缩放要用
+          # zstd / libarchive-tools:Arch 包(.pkg.tar.zst)与 Nix closure 要用
+          $APT install -y -o DPkg::Lock::Timeout=120 \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev \
+            imagemagick zstd libarchive-tools
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      # kivio-ocr-helper 真实实现是 macOS Swift;Linux 上写空 stub,让 Tauri
+      # externalBin 校验通过(运行时按平台禁用,不会 spawn)
+      - name: Build OCR sidecar stub
+        run: npm run build:swift
+
+      - name: Resolve version
+        id: ver
+        run: |
+          V="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          if [ -z "$V" ]; then
+            echo "::error::无法解析版本号"
+            exit 1
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "Package version: $V"
+
+      # ── 编译主二进制 ─────────────────────────────────────────────────────
+      # beforeBuildCommand 会自动构建前端(pyodide 资产 + vite build)并嵌入二进制;
+      # --no-bundle 只产出主二进制,各发行版格式全部在下方手工打。
+      - name: Compile Linux x64 binary
+        run: npx tauri build --no-bundle
+
+      - name: Assemble payload
+        run: |
+          set -euo pipefail
+          # mainBinaryName 未显式配置,产物名可能是 kivio 或 kivio-desktop,两者都探测
+          if [ -x src-tauri/target/release/kivio-desktop ]; then
+            BIN=src-tauri/target/release/kivio-desktop
+          elif [ -x src-tauri/target/release/kivio ]; then
+            BIN=src-tauri/target/release/kivio
+          else
+            echo "::error::未找到构建二进制"
+            ls -l src-tauri/target/release
+            exit 1
+          fi
+          mkdir -p payload/kivio/skills payload/meta/icons
+          install -m755 "$BIN" payload/kivio/kivio
+          # skills 资源必须与二进制同目录(Tauri 资源路径按 exe 所在目录解析)
+          cp -r src-tauri/resources/skills/. payload/kivio/skills/
+          # OCR sidecar 在 Linux 下是空 stub,随包保持 externalBin 布局完整
+          STUB="$(ls src-tauri/binaries/kivio-ocr-helper-* 2>/dev/null | head -1)"
+          if [ -n "$STUB" ]; then
+            install -m755 "$STUB" payload/kivio/kivio-ocr-helper
+          fi
+          test -x payload/kivio/kivio
+
+          cp ci/linux/kivio-desktop.desktop payload/meta/
+          install -m755 ci/linux/launcher.sh payload/meta/launcher.sh
+          install -m755 ci/linux/appimage-apprun.sh payload/meta/apprun.sh
+
+          # hicolor 图标集(源:src-tauri/icons/icon.png)
+          IM="$(command -v magick || command -v convert)"
+          for s in 32 48 64 128 256; do
+            "$IM" src-tauri/icons/icon.png -resize "${s}x${s}" "payload/meta/icons/kivio-desktop-${s}.png"
+          done
+
+      # ── 1) 便携 tar.gz ───────────────────────────────────────────────────
+      - name: Package portable tar.gz
+        env:
+          V: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          ( cd payload && tar czf "../Kivio_${V}_linux_x64.tar.gz" kivio/ )
+          ls -lh "Kivio_${V}_linux_x64.tar.gz"
+
+      # ── 2) Debian 包(amd64)────────────────────────────────────────────
+      - name: Build deb (amd64)
+        env:
+          V: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          ROOT=debroot
+          mkdir -p "$ROOT/DEBIAN" "$ROOT/opt/kivio-desktop" "$ROOT/usr/bin" \
+            "$ROOT/usr/share/applications"
+          cp -r payload/kivio/. "$ROOT/opt/kivio-desktop/"
+          install -m755 payload/meta/launcher.sh "$ROOT/usr/bin/kivio-desktop"
+          install -m644 payload/meta/kivio-desktop.desktop "$ROOT/usr/share/applications/"
+          for s in 32 48 64 128 256; do
+            install -Dm644 "payload/meta/icons/kivio-desktop-${s}.png" \
+              "$ROOT/usr/share/icons/hicolor/${s}x${s}/apps/kivio-desktop.png"
+          done
+          INSTALLED_SIZE="$(du -sk --exclude=DEBIAN "$ROOT" | cut -f1)"
+          {
+            echo "Package: kivio-desktop"
+            echo "Version: ${V}"
+            echo "Section: utils"
+            echo "Priority: optional"
+            echo "Architecture: amd64"
+            echo "Maintainer: zhengyang3552 <zhengyang3552@users.noreply.github.com>"
+            echo "Installed-Size: ${INSTALLED_SIZE}"
+            # Tauri(WebKit)应用,链接系统 webkit/gtk 运行库,必须声明依赖
+            echo "Depends: libwebkit2gtk-4.1-0, libgtk-3-0t64 | libgtk-3-0, librsvg2-2"
+            echo "Homepage: https://github.com/zhengyang3552/Zkivio"
+            echo "Description: Zkivio (Kivio fork) — screen-level AI assistant for Linux"
+            echo " Screen-level AI assistant built with Tauri. Installs the main binary"
+            echo " with skills resources under /opt/kivio-desktop; the frontend is"
+            echo " embedded in the binary. The OCR sidecar is macOS-only and ships as"
+            echo " a disabled stub on Linux. Data is stored in"
+            echo " ~/.local/share/com.zmair.kivio (managed by Tauri)."
+          } > "$ROOT/DEBIAN/control"
+          dpkg-deb --build --root-owner-group "$ROOT" "kivio-desktop_${V}_amd64.deb"
+          dpkg-deb --info "kivio-desktop_${V}_amd64.deb"
+
+      # ── 3) Arch 包(x86_64, .pkg.tar.zst)──────────────────────────────
+      - name: Build Arch pkg.tar.zst (x86_64)
+        env:
+          V: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          ROOT=archroot
+          mkdir -p "$ROOT/opt/kivio-desktop" "$ROOT/usr/bin" "$ROOT/usr/share/applications"
+          cp -r payload/kivio/. "$ROOT/opt/kivio-desktop/"
+          install -m755 payload/meta/launcher.sh "$ROOT/usr/bin/kivio-desktop"
+          install -m644 payload/meta/kivio-desktop.desktop "$ROOT/usr/share/applications/"
+          for s in 32 48 64 128 256; do
+            install -Dm644 "payload/meta/icons/kivio-desktop-${s}.png" \
+              "$ROOT/usr/share/icons/hicolor/${s}x${s}/apps/kivio-desktop.png"
+          done
+
+          SIZE="$(du -sb "$ROOT" | cut -f1)"
+          {
+            echo "pkgname = kivio-desktop"
+            echo "pkgver = ${V}-1"
+            echo "pkgdesc = Zkivio (Kivio fork) — screen-level AI assistant (self-contained Linux binary)"
+            echo "url = https://github.com/zhengyang3552/Zkivio"
+            echo "builddate = $(date +%s)"
+            echo "packager = Zkivio CI"
+            echo "size = ${SIZE}"
+            echo "arch = x86_64"
+            echo "license = GPL3"
+            # Tauri(WebKit)应用的运行库依赖
+            echo "depend = glibc"
+            echo "depend = webkit2gtk-4.1"
+            echo "depend = gtk3"
+            echo "depend = librsvg"
+          } > "$ROOT/.PKGINFO"
+
+          # .MTREE 与 makepkg 相同的字段集;包内文件强制 root:root
+          ( cd "$ROOT" && bsdtar --uid 0 --gid 0 --uname root --gname root \
+              -czf .MTREE --format mtree \
+              --options '!all,use-set,type,uid,gid,mode,time,size,md5,sha256,link' \
+              .PKGINFO usr opt )
+          ( cd "$ROOT" && bsdtar --uid 0 --gid 0 --uname root --gname root \
+              --zstd -cf "../kivio-desktop-${V}-1-x86_64.pkg.tar.zst" \
+              .PKGINFO .MTREE usr opt )
+          ls -lh "kivio-desktop-${V}-1-x86_64.pkg.tar.zst"
+
+      # ── 4) AppImage(x86_64)────────────────────────────────────────────
+      # 注意:不内置 webkit/gtk 系统库,目标机需已安装(见 ci/linux/README.md)
+      - name: Build AppImage
+        env:
+          V: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /tmp/appimagetool
+
+          APPDIR=AppDir
+          mkdir -p "$APPDIR"
+          # 二进制与 skills/ 必须同层(Tauri 资源路径按 exe 目录解析),直接平铺在 AppDir 根
+          cp -r payload/kivio/. "$APPDIR/"
+          cp payload/meta/kivio-desktop.desktop "$APPDIR/"
+          cp payload/meta/icons/kivio-desktop-256.png "$APPDIR/kivio-desktop.png"
+          install -m755 payload/meta/apprun.sh "$APPDIR/AppRun"
+
+          # runner 无 FUSE,用 extract-and-run 模式
+          ARCH=x86_64 /tmp/appimagetool --appimage-extract-and-run \
+            "$APPDIR" "kivio-desktop-${V}-x86_64.AppImage"
+          ls -lh "kivio-desktop-${V}-x86_64.AppImage"
+
+      # ── 5) 源码包(git archive,仅含被跟踪文件)─────────────────────────
+      - name: Source package
+        env:
+          V: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          git archive --format=tar.gz --prefix="kivio-desktop-${V}/" \
+            -o "kivio-desktop-${V}.tar.gz" HEAD
+          tar tzf "kivio-desktop-${V}.tar.gz" | head
+          ls -lh "kivio-desktop-${V}.tar.gz"
+
+      # ── 6) NixOS 二进制包 kivio-desktop-bin ─────────────────────────────
+      - name: Install Nix
+        uses: cachix/install-nix-action@v31
+        with:
+          nix_path: nixpkgs=channel:nixos-unstable
+
+      - name: Build kivio-desktop-bin & export closure
+        env:
+          V: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          nix-build --show-trace -E "
+            let pkgs = import <nixpkgs> {};
+            in pkgs.callPackage ${GITHUB_WORKSPACE}/ci/nix/kivio-desktop-bin.nix {
+              version = \"${V}\";
+              src = ${GITHUB_WORKSPACE}/Kivio_${V}_linux_x64.tar.gz;
+            }"
+          STORE_PATH="$(readlink -f ./result)"
+          echo "Nix store path: $STORE_PATH"
+
+          # closure 导出 = 可离线 import 的二进制包
+          nix-store --export $(nix-store -qR "$STORE_PATH") > /tmp/closure.tar
+          zstd -19 -T0 /tmp/closure.tar -o "kivio-desktop-bin-${V}-nix-closure.tar.zst"
+
+          mkdir -p nix-artifact
+          cp "kivio-desktop-bin-${V}-nix-closure.tar.zst" nix-artifact/
+          cp ci/nix/kivio-desktop-bin.nix nix-artifact/
+          {
+            echo "# kivio-desktop-bin ${V} — NixOS 二进制包"
+            echo ""
+            echo "Store path: \`${STORE_PATH}\`"
+            echo ""
+            echo "## 安装(x86_64-linux,任意 Nix/NixOS 机器)"
+            echo ""
+            echo "\`\`\`bash"
+            echo "# 多用户安装(需要 sudo);单用户安装去掉 sudo"
+            echo "zstd -d -c kivio-desktop-bin-${V}-nix-closure.tar.zst | sudo nix-store --import"
+            echo ""
+            echo "# 装入用户环境"
+            echo "nix-env -i ${STORE_PATH}"
+            echo "# 或 nix profile install ${STORE_PATH}"
+            echo "\`\`\`"
+            echo ""
+            echo "之后运行 \`kivio-desktop\`。数据目录由 Tauri 管理,默认"
+            echo "~/.local/share/com.zmair.kivio。"
+          } > nix-artifact/README.md
+
+      - name: Upload Linux packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kivio_${{ steps.ver.outputs.version }}_linux_x64
+          path: |
+            Kivio_${{ steps.ver.outputs.version }}_linux_x64.tar.gz
+            kivio-desktop_${{ steps.ver.outputs.version }}_amd64.deb
+            kivio-desktop-${{ steps.ver.outputs.version }}-1-x86_64.pkg.tar.zst
+            kivio-desktop-${{ steps.ver.outputs.version }}-x86_64.AppImage
+            kivio-desktop-${{ steps.ver.outputs.version }}.tar.gz
+            nix-artifact/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Summary
+        env:
+          V: ${{ steps.ver.outputs.version }}
+        run: |
+          echo "### Linux 打包产物 (v${V})" >> "$GITHUB_STEP_SUMMARY"
+          ls -lh \
+            "Kivio_${V}_linux_x64.tar.gz" \
+            "kivio-desktop_${V}_amd64.deb" \
+            "kivio-desktop-${V}-1-x86_64.pkg.tar.zst" \
+            "kivio-desktop-${V}-x86_64.AppImage" \
+            "kivio-desktop-${V}.tar.gz" \
+            "kivio-desktop-bin-${V}-nix-closure.tar.zst" >> "$GITHUB_STEP_SUMMARY"

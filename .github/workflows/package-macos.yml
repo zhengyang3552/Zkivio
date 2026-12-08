@@ -1,0 +1,91 @@
+# Zkivio 打包:macOS(Apple Silicon)DMG。
+#
+# 只做「编译 + 打包 + 上传 artifact」:不跑 lint / typecheck / 单测,不创建 Release。
+# 产物只留在 Actions artifact(30 天),要发布由 release.yml 把这里最近一次成功的
+# 产物原样挂到 Release 上,不重新编译。
+name: Package macOS
+
+on:
+  push:
+    branches: [main]
+    # 只有「会改变产物」的提交才重建;文档、apt 源派生物(pool/、Packages 等)、
+    # Release 流程回写的内容都不触发打包。
+    paths:
+      - 'src/**'
+      - 'src-tauri/**'
+      - 'public/**'
+      - 'index.html'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.npmrc'
+      - 'vite.config.ts'
+      - 'tsconfig*.json'
+      - 'postcss.config.cjs'
+      - 'architecture-boundaries.json'
+      - 'crates/**'
+      - 'scripts/**'
+      - 'ci/**'
+      - '.github/workflows/package-macos.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: package-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: '20'
+
+jobs:
+  package:
+    name: macOS arm64 (DMG)
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      # macOS 上是真实 Swift 实现(非 macOS 才写 stub)
+      - name: Build OCR sidecar
+        run: npm run build:swift
+
+      - name: Build macOS DMG
+        run: npx tauri build --bundles dmg
+
+      - name: Resolve version
+        id: ver
+        run: |
+          V="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          if [ -z "$V" ]; then
+            echo "::error::无法解析版本号"
+            exit 1
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "Package version: $V"
+
+      - name: Upload DMG
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kivio_${{ steps.ver.outputs.version }}_macos_arm64_dmg
+          path: src-tauri/target/release/bundle/dmg/*.dmg
+          if-no-files-found: error
+          retention-days: 30

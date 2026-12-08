@@ -34,44 +34,44 @@ npm run build
 
 GitHub release packaging (this is the official path — do not build installers locally):
 
+Zkivio 的 CI 只保留四个工作流,打包与发布彻底分开:
+
+| 工作流 | 触发 | 作用 |
+|---|---|---|
+| `.github/workflows/package-windows.yml` | push `main` / 手动 | Windows x64 NSIS 安装包 |
+| `.github/workflows/package-macos.yml` | push `main` / 手动 | macOS(Apple Silicon)DMG |
+| `.github/workflows/package-linux.yml` | push `main` / 手动 | Linux x64:tar.gz / deb / Arch / AppImage / 源码包 / Nix |
+| `.github/workflows/release.yml` | Release created / published / 手动 | 把最近成功的包挂到 Release,并更新 apt 源 |
+
+前三个只做「编译 + 打包 + 上传 artifact」,不跑 lint / typecheck / 单测,也不碰 Release;
+产物在 Actions artifact 里保留 30 天。第四个不重新编译,只搬运已经下载测过的包。
+
+Release steps:
+
 1. Bump versions in `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, and `src-tauri/tauri.conf.json`.
 2. Write the bilingual GitHub body under `docs/releases/vX.Y.Z.md`. On the READMEs, **only** bump the version pointer in 功能 / Features (see [README format](#readme-format)). Do not restyle or replace `README.md` / `README.en.md`.
-3. Commit and push `main`. Wait for `.github/workflows/ci.yml` on `main` to pass (lint / typecheck / frontend tests / Rust tests).
-4. Create or move the release tag, for example:
+3. Commit and push `main`, then wait for the three packaging runs of that commit:
    ```bash
-   git tag -f vX.Y.Z
-   git push origin main
-   git push origin -f vX.Y.Z
+   gh run list --repo zhengyang3552/Zkivio --branch main --limit 5
    ```
-   Pushing the `v*` tag is what starts packaging. To rebuild an existing tag after a workflow change:
+4. 在网页上创建 Release(tag `vX.Y.Z`,说明写双语正文)。`release.yml` 监听 `release: created`:
+   优先取 tag 指向提交自身的成功打包运行(没有就回退到 `main` 上最近一次成功运行),核对产物
+   版本等于该提交 `src-tauri/tauri.conf.json` 的版本,然后把三个平台的 artifact 原样挂上去。
+   版本对不上会直接失败——等打包跑完再发布即可。漏挂或失败时手动补跑:
    ```bash
-   gh workflow run release.yml --repo ZMGID/kivio --ref main -f tag=vX.Y.Z -f ref=vX.Y.Z
+   gh workflow run release.yml --repo zhengyang3552/Zkivio --ref main -f tag=vX.Y.Z
    ```
-   When desktop CI and SDK CI have already passed on the exact tagged commit and you only need to re-run packaging, you may pass `-f skip_checks=true` on `workflow_dispatch` to skip the `ci` and `sdk` jobs and proceed directly to `create-release` and `tauri-release` (model-database validation and tag-to-commit verification still run).
-5. `.github/workflows/release.yml` builds **both** installers on GitHub Actions and uploads them to the tag's release:
-   - Resolve the tag to a commit and run desktop CI and Agent SDK CI on that SHA before creating the release or packaging either installer (unless manually bypassed via `workflow_dispatch` with `skip_checks=true`). A manual build ref must resolve to the tagged commit.
-   - Resolve the online model database once for both platforms. If it is unavailable, invalid, or older than the checked-in catalog, warn and validate the build ref's bundled snapshot before using it on both platforms. Never bypass model-data validation.
-   - `macos-latest` (Apple Silicon / aarch64) with `--bundles dmg` → `Kivio.Desktop_X.Y.Z_aarch64.dmg`
-   - `windows-latest` (x64) with `--bundles nsis` → `Kivio.Desktop_X.Y.Z_x64-setup.exe`
-   - Windows extracts the NSIS installer to verify its resources, then checks and packages the portable ZIP with `scripts/package-windows-portable.ps1`. Both artifacts upload after these checks pass. Unzip `Kivio.Desktop_X.Y.Z_x64-portable.zip` and run `Kivio Desktop.exe` for portable use. In-app update still downloads the NSIS installer.
-   - GitHub normalizes spaces in `productName` to dots in the asset file names.
-   - The app in the DMG is **ad-hoc signed and unnotarized**. CI verifies its signature and bundled resources. On first launch, use right-click → Open, or `xattr -cr "/Applications/Kivio Desktop.app"`.
-6. Watch the workflow and inspect the release assets:
+5. 正式发布(`published`)后同一个工作流再更新 apt 源:deb 入库 `pool/`、重建
+   `Packages` / `Packages.gz` / `Release` / `InRelease` 并提交回 `main`,用户 `apt upgrade`
+   即可升级;draft Release 会跳过这一步(资产匿名不可下载)。
+6. Verify the release assets:
    ```bash
-   gh run watch <RUN_ID> --repo ZMGID/kivio --exit-status
-   gh release view vX.Y.Z --repo ZMGID/kivio --json url,assets
-   gh attestation verify Kivio.Desktop_X.Y.Z_x64-setup.exe --repo ZMGID/kivio --signer-workflow ZMGID/kivio/.github/workflows/release.yml
+   gh release view vX.Y.Z --repo zhengyang3552/Zkivio --json url,assets
    ```
-7. **Replace the CI-generated release body with hand-written bilingual notes.** The
-   workflow publishes the release with a boilerplate body ("Automated macOS…");
-   overwrite it to match the prior `v2.7.x` release format — title, a `## 下载 / Downloads`
-   block (Windows NSIS + Windows portable zip + macOS DMG, plus the macOS ad-hoc signing and first-launch note), a
-   `## 新版本亮点 / What's New` bilingual bullet list (中文 + English inline per bullet,
-   matching `docs/releases/vX.Y.Z.md`, not an inline README changelog), and a `完整变更 / Full changelog: …compare/vPREV...vX.Y.Z`
-   link:
-   ```bash
-   gh release edit vX.Y.Z --repo ZMGID/kivio --notes-file docs/releases/vX.Y.Z.md
-   ```
+   - DMG 是 **ad-hoc signed and unnotarized**:首次启动需右键 → 打开,或
+     `xattr -cr "/Applications/Kivio Desktop.app"`。Windows 安装包暂无发布者签名。
+   - 产物文件名里的空格会被 GitHub 换成点(`Kivio.Desktop_X.Y.Z_x64-setup.exe`)。
+   - Release 说明由你在网页里写,工作流只挂资产,不覆盖说明。
 
 ## Resources That Must Be Packaged
 
@@ -107,7 +107,8 @@ lockfile root package) and resource sources. `npm run test:packaging` covers ver
 drift, old MSI overrides, missing licenses, modified resources and retired skills.
 Resource test fixtures copy every mapping from `bundle.resources`, including plugins,
 so adding a bundled resource directory does not leave the fixture incomplete.
-Release jobs also pass `--version "$RELEASE_TAG"` to reject a tag/source mismatch.
+打包工作流不传 `--version`;`release.yml` 改为核对 tag 指向提交的 `tauri.conf.json`
+版本与产物版本是否一致,不一致直接失败,等价于挡住 tag/source 错配。
 Do not pin `bundle.windows.wix.version`: Tauri derives MSI versions from the app
 version. This follows the [Tauri WiX configuration contract](https://v2.tauri.app/reference/config/#wixconfig).
 
@@ -118,9 +119,9 @@ node scripts/check-desktop-package.mjs --resources-dir /path/to/app/resources
 ```
 
 This compares every mapped directory's file list and SHA-256 content against
-source, including unexpected old files. Release jobs check extracted NSIS/DMG
-contents; portable packaging copies all configured resource mappings and checks
-the staged contents before compression. Portable packaging also rejects an EXE
+source, including unexpected old files. 打包工作流只做编译打包,不再在 CI 里解包校验
+NSIS/DMG 内容,发版前请按本节手动跑一次;portable 打包(`scripts/package-windows-portable.ps1`)
+仍会复制全部资源配置并在压缩前校验暂存内容。Portable packaging also rejects an EXE
 whose embedded product version differs from the requested ZIP version.
 
 ## Release Verification
@@ -164,8 +165,9 @@ Windows and macOS use different outer margins. Keep their asset generation separ
   and `icon.png` with the existing ~80% artwork footprint. `tray-icon.png` is its
   monochrome template; the system handles menu-bar light/dark appearance.
 - `npm run icons:check` regenerates into a temporary directory and verifies the
-  checked-in Windows assets and required ICO sizes. CI and both release platforms
-  run this check. Do not run an unscoped icon generation into `src-tauri/icons`:
+  checked-in Windows assets and required ICO sizes. 发版前请在本地跑这个检查
+  (打包工作流只做编译打包,不再作为质量门运行它). Do not run an unscoped icon
+  generation into `src-tauri/icons`:
   it would overwrite macOS assets with Windows margins, or vice versa.
 
 The [Windows icon construction guide](https://learn.microsoft.com/en-us/windows/apps/design/style/iconography/app-icon-construction)
@@ -252,7 +254,8 @@ Full history: [Releases](https://github.com/ZMGID/kivio/releases) · current not
 
 Badges already resolve to `releases/latest`; do not hard-code the version in badge URLs.
 
-A README-only bump is docs; `.github/workflows/ci.yml` skips `**.md` / `docs/**` / `LICENSE` and will not run the quality job. That is expected.
+A README-only bump is docs; 三个 `Package *` 工作流只监听会改变产物的路径
+(`src/**`、`src-tauri/**`、`scripts/**` 等),所以 README / `docs/**` 提交不会重新打包。That is expected.
 
 ## Common Failure To Avoid
 
