@@ -106,7 +106,7 @@ describe('ReasoningBlock', () => {
   it('shows thinking duration beside the title when provided', () => {
     render(<ReasoningBlock reasoning="alpha" durationMs={65000} />)
     const section = screen.getByLabelText('思考过程')
-    expect(within(section).getByRole('button', { name: /思考/i })).toHaveTextContent('1 分 5 秒')
+    expect(within(section).getByRole('button', { name: /思考/ })).toHaveTextContent('1 分 5 秒')
   })
 
   it('expands full reasoning after toggle', async () => {
@@ -114,7 +114,7 @@ describe('ReasoningBlock', () => {
     const reasoning = 'alpha\nbeta\ngamma'
     render(<ReasoningBlock reasoning={reasoning} />)
     const section = screen.getByLabelText('思考过程')
-    await user.click(within(section).getByRole('button', { name: /思考/i }))
+    await user.click(within(section).getByRole('button', { name: /思考/ }))
     const text = within(section).getByTestId('reasoning-text')
     expect(within(section).getByTestId('reasoning-scroll')).toBeVisible()
     expect(text.textContent).toContain('alpha')

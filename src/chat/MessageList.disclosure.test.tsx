@@ -50,9 +50,9 @@ async function mount() {
 
 describe('MessageList disclosure scroll anchoring', () => {
   it.each([
-    { lang: 'zh', agent: 'Codex CLI', working: '正在工作', label: '正在连接 Codex' },
-    { lang: 'en', agent: 'Claude Code', working: 'Working', label: 'Connecting Claude Code' },
-  ] as const)('shows $label in the $lang UI until dispatch', async ({ lang, agent, working, label }) => {
+    { lang: 'zh', agent: 'Codex CLI', label: '正在连接 Codex', working: '正在工作' },
+    { lang: 'en', agent: 'Claude Code', label: 'Connecting Claude Code', working: 'Working' },
+  ] as const)('shows $label in the $lang UI until dispatch', async ({ lang, agent, label, working }) => {
     const preview = createStreamPreviewOwner()
     const owner = createChatStreamLifecycleOwner(createChatExecutionOwner(), preview)
     const identity = { scope: 'run', protocolVersion: CHAT_PROTOCOL_VERSION, conversationId: 'cli', runId: 'run', messageId: 'reply', seq: 1, baseRevision: 0 } as const

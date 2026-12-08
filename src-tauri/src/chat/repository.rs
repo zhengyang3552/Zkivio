@@ -589,6 +589,28 @@ impl ConversationRepository {
         Ok(conversations)
     }
 
+    pub(crate) async fn bot_conversation_ids(
+        &self,
+        app: &AppHandle,
+        bot_id: &str,
+    ) -> RepositoryResult<Vec<String>> {
+        let _barrier = self.barrier.read().await;
+        let app = app.clone();
+        let bot_id = bot_id.to_owned();
+        Self::spawn_storage(
+            move || {
+                Ok(super::storage::load_index_or_scan(&app)?
+                    .conversations
+                    .into_iter()
+                    .filter(|item| item.bot_id.as_deref() == Some(bot_id.as_str()))
+                    .map(|item| item.id)
+                    .collect())
+            },
+            "list all Bot conversations",
+        )
+        .await
+    }
+
     pub async fn list_by_ids(
         &self,
         app: &AppHandle,
@@ -618,6 +640,7 @@ impl ConversationRepository {
         owner: &str,
         query: &str,
         limit: usize,
+        scope: super::storage::ConversationSearchScope,
     ) -> RepositoryResult<Vec<super::ConversationSearchHit>> {
         let generation = self
             .search_generations
@@ -645,7 +668,7 @@ impl ConversationRepository {
         let hits = Self::spawn_storage(
             move || {
                 let _slot = slot;
-                super::storage::search_conversations(&app_for_read, &query, limit, || {
+                super::storage::search_conversations(&app_for_read, &query, limit, &scope, || {
                     generation.load(Ordering::Relaxed) != current
                 })
             },
@@ -907,13 +930,33 @@ impl ConversationRepository {
         let lock = self.conversation_lock(id);
         let _conversation = lock.lock().await;
         let mut latest = super::storage::load_conversation(app, id)?;
-        if super::storage::resolve_conversation_project(app, &latest)?.is_some() {
-            return super::storage::resolve_conversation_working_directory(
+        if latest.worktree.is_some()
+            || latest
+                .bot_id
+                .as_deref()
+                .is_some_and(|b| !b.trim().is_empty())
+            || super::storage::resolve_conversation_project(app, &latest)?.is_some()
+        {
+            let resolved = super::storage::resolve_conversation_working_directory(
                 app,
                 &latest,
                 ordinary_working_root,
-            )
-            .map_err(Into::into);
+            )?;
+            if latest.bot_id.is_some() {
+                let _ = std::fs::create_dir_all(&resolved);
+            }
+            return Ok(resolved);
+        }
+        if let Some(cwd) = latest
+            .external_cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            let path = PathBuf::from(cwd);
+            if path.is_dir() {
+                return Ok(path);
+            }
         }
 
         let legacy = crate::native_tools::legacy_outputs_dir(&latest.id)?;
@@ -958,12 +1001,18 @@ impl ConversationRepository {
         }
         let kb_backup = crate::chat::knowledge_base::try_lock_for_backup()?;
         let root = app.path().app_data_dir().map_err(|e| e.to_string())?;
+        let app = app.clone();
         Self::spawn_storage(
             move || {
                 let _barrier = barrier;
                 let _kb_backup = kb_backup;
                 let _catalog = super::storage::catalog_mutation_lock();
-                crate::backup::chat_archive::export(&root, &path)
+                let export = || crate::backup::chat_archive::export(&root, &path);
+                if let Some(bots) = crate::bots::try_service(&app) {
+                    bots.store.with_conn(|_| export())
+                } else {
+                    export()
+                }
             },
             "export chat backup",
         )

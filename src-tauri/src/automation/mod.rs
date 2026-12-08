@@ -31,7 +31,7 @@ pub(crate) mod workflow;
 mod workspace;
 
 pub use types::{Automation, AutomationMeta, SCHEMA_VERSION};
-pub use workspace::workspace_for_conversation;
+pub use workspace::{parse_bot_conversation_id, workspace_for_conversation};
 
 pub(crate) use hotkeys::enabled_bindings;
 pub(crate) use runner::{
@@ -39,4 +39,4 @@ pub(crate) use runner::{
 };
 pub(crate) use schedule::spawn as spawn_scheduler;
 pub(crate) use state::AutomationRunState;
-pub(crate) use types::RunOrigin;
+pub(crate) use types::{upsert_schema_hint, RunOrigin};

@@ -57,7 +57,7 @@ vi.mock('../../api/settingsCache', () => ({
   peekSettings: () => null,
   subscribeSettings: () => () => {},
 }))
-vi.mock('../../api/tauri', () => ({ api: {
+vi.mock('../../api/tauri', () => ({ isTauriRuntime: () => false, api: {
   openLocalFile: vi.fn(async () => {}),
   chatListBackgroundTasks: vi.fn(),
   chatWorkflowRuns: vi.fn(async () => ({ runs: [] })),
@@ -192,6 +192,7 @@ describe('RightDock tabs', () => {
     render(<DockHarness />)
     act(() => requestDockSubagent({ conversationId: 'another', agentId: 'Scout' }))
     expect(screen.queryByRole('region', { name: 'Review tests' })).not.toBeInTheDocument()
+    // 点时间线里的子代理 → 打开 dock 的任务页签展示 transcript（工作区卡片内改为弹浮层）。
     fireEvent.click(screen.getByRole('button', { name: 'Review tests 已完成' }))
     expect(await screen.findByText('Checked the tests.')).toBeVisible()
     expect(screen.getByRole('region', { name: 'Review tests' }).closest('aside')).not.toBeNull()

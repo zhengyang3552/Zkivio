@@ -2,6 +2,7 @@ import { requestDockPreview } from './dock/dockPreview'
 import { Fragment, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from 'react'
 import {
   AlertCircle,
+  ArrowUpRight,
   Check,
   ChevronRight,
   Copy,
@@ -9,12 +10,35 @@ import {
   ListChecks,
   Play,
   RotateCcw,
+  Terminal,
 } from 'lucide-react'
+import { FileIcon } from '../components/FileIcon'
+import { SkillIcon } from '../settings/public/icons'
+import { isSourceCodeFile } from '../components/fileIconVisual'
+import {
+  findComposerFileMentions,
+  findInlineCommandOrSkillTokens,
+  type ParsedInlineFileRef,
+} from './slashCommands'
 import { Button, IconButton } from '../components/Button'
 import { useLang, useT, type I18n, type Lang } from '../components/i18n'
 import { notifyError } from '../components/appNoticeStore'
 import { api } from '../api/tauri'
-import { isBotKickoffMessage } from '../api/botContracts'
+import {
+  botDirectMessageRef,
+  isBotKickoffMessage,
+  parseBotAvatarValue,
+  parseBotDirectPromptHeader,
+  parseBotDirectPromptMessageId,
+  parseBotSystemTurnMessage,
+  type ParsedBotSystemTurn,
+} from '../api/botContracts'
+import { BotAvatar } from './bots/BotAvatar'
+import { isVeryLightHex } from './bots/botAvatarUtils'
+import { BotDirectHistoryContext } from './bots/botDirectHistoryContext'
+import { findBotMentions, resolveBotByRef, resolveBotInkColor, useBotsSnapshot } from './bots/botsStore'
+import { findPluginMentions, useComposerPlugins, type ComposerPluginItem } from './composerPluginsStore'
+import { PluginEntityIcon } from './PluginEntityIcon'
 import { record } from '../api/subagents'
 import { copyToClipboard } from '../utils/clipboard'
 import { messageBodySegments, messageBodyText } from './messageBody'
@@ -48,7 +72,9 @@ import { SubagentLifecycleEvent, ExternalSubagentEvents } from './SubagentTimeli
 import { asRemoteSubagentMember, asSubagentMember, delegationForMessage, DelegationProjectionContext, OpenDelegatedConversation } from './delegation'
 import { SharedSubagentGroup } from './SharedSubagentGroup'
 import { DelegationCompletion } from './DelegationConversationStatus'
-import { mcpActionReceipt, type McpActionReceiptData } from './mcpActionReceipts'
+import { BotDirectReceiptOwners, directMessageReceipt, mcpActionReceipt, supersededBotCallErrors, type BotWorkReplyReceiptData, type McpActionReceiptData } from './mcpActionReceipts'
+import { BotWorkReplyReceipt } from './McpActionReceipt'
+import { BotDirectReceipt } from './bots/BotDirectHistory'
 import { ModelIcon } from '../components/ModelIcon'
 import { ToolCallBlock, ToolCallCluster, ImageReadCluster } from './ToolCallBlock'
 import { ToolCallErrorBoundary } from './ToolCallErrorBoundary'
@@ -140,11 +166,15 @@ interface MessageBubbleProps {
   onSaveMessageToNote?: (messageId: string) => Promise<boolean>
   agentPlanOverride?: AgentPlanState | null
   onExecuteAgentPlan?: (messageId: string) => Promise<void> | void
+  /** 仅当该 user 消息位于时间线最末尾且尚无后续回复时为 true（用于区分 Bot 首轮建档态）。 */
+  isTrailingUserTurn?: boolean
+  conversationStreaming?: boolean
   /** 仅已落库助手消息注册标题来源；live 行必须保持目录静默到 twin 提交。 */
   outlineEligible?: boolean
   onOutlineSourceChange?: (update: MarkdownOutlineSourceUpdate) => void
   /** 沙箱 HTML 页面或 MCP App 通过 sendPrompt / ui/message 发回当前对话时的唯一入口。 */
   onSendPrompt?: (prompt: string) => void
+  autoWorkReply?: BotWorkReplyReceiptData
 }
 
 function markdownImageSources(content: string): Set<string> {
@@ -382,11 +412,14 @@ function ToolPresentationBlock({
       fallback={<div className="my-3 text-[13px] text-[var(--text-muted)]" role="status">{t.chatMsgPageUnavailable}</div>} />
   }
   const mcpApp = mcpAppReferenceFromToolCall(toolCall)
-  if (mcpApp) {
+  if (mcpApp && conversationId && toolCall.id) {
     return (
       <McpAppFrame
+        key={`${conversationId}:${toolCall.id}:${mcpApp.serverId}:${mcpApp.resourceUri}`}
         reference={mcpApp}
+        conversationId={conversationId}
         toolCallId={toolCall.toolCallId ?? toolCall.call_id ?? toolCall.callId ?? toolCall.id}
+        originToolCallId={toolCall.id}
         toolArguments={toolCall.arguments ?? toolCall.args ?? toolCall.input}
         onSendPrompt={onSendPrompt}
         fallback={(
@@ -547,7 +580,7 @@ function ClusteredToolCalls({
   itemClassName,
 }: {
   toolCalls: ToolCallRecord[]
-  actionReceipts: ReadonlyMap<ToolCallRecord, McpActionReceiptData>
+  actionReceipts: ReadonlyMap<ToolCallRecord, McpActionReceiptData | null>
   artifacts: ChatToolArtifact[]
   conversationId?: string | null
   itemClassName?: string
@@ -600,7 +633,7 @@ function TimelineToolSegment({
 }: {
   segment: ChatMessageSegment
   toolCall?: ToolCallRecord
-  actionReceipt?: McpActionReceiptData
+  actionReceipt?: McpActionReceiptData | null
   artifacts: ChatToolArtifact[]
   conversationId?: string | null
   excludedArtifactIds?: ReadonlySet<string>
@@ -663,6 +696,7 @@ function TimelineTextSegment({
 const TimelineSegmentNode = memo(function TimelineSegmentNode({
   segment,
   toolCall,
+  actionReceipt,
   artifacts,
   citations,
   conversationId,
@@ -675,6 +709,7 @@ const TimelineSegmentNode = memo(function TimelineSegmentNode({
 }: {
   segment: ChatMessageSegment
   toolCall?: ToolCallRecord
+  actionReceipt?: McpActionReceiptData | null
   artifacts: ChatToolArtifact[]
   citations?: Map<CitationKey, CitationView>
   conversationId?: string | null
@@ -690,6 +725,7 @@ const TimelineSegmentNode = memo(function TimelineSegmentNode({
       <TimelineToolSegment
         segment={segment}
         toolCall={toolCall}
+        actionReceipt={actionReceipt}
         artifacts={artifacts}
         conversationId={conversationId}
       />
@@ -777,10 +813,18 @@ function workingGroupTitle(t: I18n, lang: Lang, generating: boolean, durationMs?
   return t.chatMsgWorked
 }
 
+function effectiveActionReceipt(
+  tool: ToolCallRecord,
+  overrides?: ReadonlyMap<ToolCallRecord, McpActionReceiptData | null>,
+): McpActionReceiptData | null {
+  return overrides?.has(tool) ? (overrides.get(tool) ?? null) : mcpActionReceipt(tool)
+}
+
 function renderProcessSegments({
   segments,
   externalAgentId,
   toolCallById,
+  actionReceipts,
   artifacts,
   citations,
   conversationId,
@@ -796,6 +840,7 @@ function renderProcessSegments({
   segments: ChatMessageSegment[]
   externalAgentId?: string
   toolCallById: ReadonlyMap<string, ToolCallRecord>
+  actionReceipts?: ReadonlyMap<ToolCallRecord, McpActionReceiptData | null>
   artifacts: ChatToolArtifact[]
   citations?: Map<CitationKey, CitationView>
   conversationId?: string | null
@@ -809,22 +854,26 @@ function renderProcessSegments({
   revealReasoning?: number
 }) {
   const nodes: ReactElement[] = []
-  const renderSegment = (segment: ChatMessageSegment, defaultReasoningOpen = false) => (
-    <TimelineSegmentNode
-      segment={segment}
-      toolCall={segment.kind === 'tool' ? toolCallById.get(segmentToolCallId(segment)) : undefined}
-      artifacts={artifacts}
-      citations={citations}
-      conversationId={conversationId}
-      reasoningStreaming={reasoningStreaming && segment.id === activeReasoningId}
-      reasoningDurationMs={reasoningDurationMsBySegmentId?.[segment.id]
-        ?? (reasoningSegmentCount === 1 ? reasoningDurationMs : null)}
-      reasoningPreviewActive={segment.id === activeReasoningId}
-      onReasoningExpand={onReasoningExpand}
-      defaultReasoningOpen={defaultReasoningOpen}
-      revealReasoning={revealReasoning}
-    />
-  )
+  const renderSegment = (segment: ChatMessageSegment, defaultReasoningOpen = false) => {
+    const tool = segment.kind === 'tool' ? toolCallById.get(segmentToolCallId(segment)) : undefined
+    return (
+      <TimelineSegmentNode
+        segment={segment}
+        toolCall={tool}
+        actionReceipt={tool && actionReceipts?.has(tool) ? actionReceipts.get(tool) : undefined}
+        artifacts={artifacts}
+        citations={citations}
+        conversationId={conversationId}
+        reasoningStreaming={reasoningStreaming && segment.id === activeReasoningId}
+        reasoningDurationMs={reasoningDurationMsBySegmentId?.[segment.id]
+          ?? (reasoningSegmentCount === 1 ? reasoningDurationMs : null)}
+        reasoningPreviewActive={segment.id === activeReasoningId}
+        onReasoningExpand={onReasoningExpand}
+        defaultReasoningOpen={defaultReasoningOpen}
+        revealReasoning={revealReasoning}
+      />
+    )
+  }
   const canGroup = (segment: ChatMessageSegment) => {
     if (segment.kind === 'reasoning') return true
     if (segment.kind !== 'tool') return false
@@ -837,7 +886,7 @@ function renderProcessSegments({
       && !lifecycleSubagentProvider(tool, externalAgentId)
       && !(tool.source === 'external_cli' && canonicalToolName(tool) === 'agent')
       && !isNativeTaskToolCall(tool)
-      && !mcpActionReceipt(tool)
+      && !effectiveActionReceipt(tool, actionReceipts)
   }
   for (let index = 0; index < segments.length; ) {
     const segment = segments[index]
@@ -978,6 +1027,7 @@ function TimelineGroupBlock({
   revealReasoning,
   toolCalls,
   toolCallById,
+  actionReceipts,
   artifacts,
   citations,
   conversationId,
@@ -999,6 +1049,7 @@ function TimelineGroupBlock({
   revealReasoning?: number
   toolCalls: ToolCallRecord[]
   toolCallById: ReadonlyMap<string, ToolCallRecord>
+  actionReceipts?: ReadonlyMap<ToolCallRecord, McpActionReceiptData | null>
   artifacts: ChatToolArtifact[]
   citations?: Map<CitationKey, CitationView>
   conversationId?: string | null
@@ -1043,6 +1094,7 @@ function TimelineGroupBlock({
               segments,
               externalAgentId,
               toolCallById,
+              actionReceipts,
               artifacts,
               citations,
               conversationId,
@@ -1110,7 +1162,7 @@ function TimelineSegments({
 }: {
   segments: ChatMessageSegment[]
   toolCalls: ToolCallRecord[]
-  actionReceipts?: ReadonlyMap<ToolCallRecord, McpActionReceiptData>
+  actionReceipts?: ReadonlyMap<ToolCallRecord, McpActionReceiptData | null>
   delegationAnchorId?: string
   delegationHostAnchorId?: string
   delegationRow?: ReactElement
@@ -1186,7 +1238,7 @@ function TimelineSegments({
         if (segment.id === delegationAnchorId) return 'presentation'
         const tool = toolCallById.get(segmentToolCallId(segment))
         if (!tool) return
-        if (mcpActionReceipt(tool) || messageFromKivioTool(tool) || isVisiblePresentation(tool) || isUserInjectedToolCall(tool)
+        if (effectiveActionReceipt(tool, actionReceipts) || messageFromKivioTool(tool) || isVisiblePresentation(tool) || isUserInjectedToolCall(tool)
           || isAwaitingAskUser(tool) || isPendingPermissionTool(tool)) return 'presentation'
         if (afterReply && tool.status) {
           const status = normalizeToolCallStatus(tool.status)
@@ -1216,7 +1268,7 @@ function TimelineSegments({
       return presentation?.mode === 'prepare' ? presentation.artifactIds : []
     }))].filter(id => !referencedIds.has(id) && !presentedIds.has(id))
     return { reasoningSegmentCount, groupItems, processGroups, allProcessSegments, presentationExclusions, fallbackIds }
-  }, [segments, toolCalls, toolCallById, completed, messageStreaming, delegationAnchorId])
+  }, [segments, toolCalls, toolCallById, actionReceipts, completed, messageStreaming, delegationAnchorId])
 
   const { reasoningSegmentCount, groupItems, processGroups, allProcessSegments, presentationExclusions, fallbackIds } = prepared
   const readingWork = !messageStreaming && Boolean(readingAnchor && (readingAnchor.inWork
@@ -1293,6 +1345,7 @@ function TimelineSegments({
         }}
         toolCalls={toolCalls}
         toolCallById={toolCallById}
+        actionReceipts={actionReceipts}
         artifacts={artifacts}
         citations={citations}
         conversationId={conversationId}
@@ -1417,8 +1470,270 @@ function TimelineSegments({
   )
 }
 
-function UserMessageText({ text }: { text: string }) {
+function estimateSystemCardLines(text: string): number {
+  let lines = 0
+  for (const rawLine of text.split('\n')) {
+    let units = 0
+    for (let i = 0; i < rawLine.length; i++) {
+      units += rawLine.charCodeAt(i) > 0x2e7f ? 2 : 1
+    }
+    lines += Math.max(1, Math.ceil(units / 90))
+  }
+  return lines
+}
+
+export function BotSystemTurnCard({
+  turn,
+  zh,
+  onOpenSourceConversation,
+}: {
+  turn: Exclude<ParsedBotSystemTurn, { kind: 'kickoff' }>
+  zh: boolean
+  onOpenSourceConversation?: ((conversationId: string, focusMessageId?: string) => void) | null
+}) {
   const t = useT()
+  const { bots } = useBotsSnapshot()
+  const [expanded, setExpanded] = useState(false)
+  const bodyId = useId()
+
+  if (turn.kind === 'item_wakeup') {
+    const wakeupBody = turn.lines.join('\n')
+    const collapsible = wakeupBody.length > 240 || estimateSystemCardLines(wakeupBody) > 5
+    return (
+      <div className="kv-bot-card-in my-1.5 rounded-xl border border-amber-200/75 bg-amber-50/55 px-3.5 py-2.5 text-[12px] dark:border-amber-800/50 dark:bg-amber-950/25">
+        <div className="flex items-center gap-2 font-medium text-amber-900 dark:text-amber-200">
+          <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-amber-500/15 text-amber-700 dark:text-amber-300" aria-hidden="true">
+            <ListChecks size={11.5} />
+          </span>
+          <span>{turn.header}</span>
+        </div>
+        {wakeupBody.length > 0 && (
+          <>
+            <div
+              id={bodyId}
+              className={`chat-bot-system-body mt-1.5 select-text whitespace-pre-wrap [overflow-wrap:anywhere] pl-7 text-[11.5px] leading-relaxed text-[var(--text)]${collapsible && !expanded ? ' is-collapsed' : ''}`}
+            >
+              {wakeupBody}
+            </div>
+            {collapsible && (
+              <div className="mt-1 flex justify-end">
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  aria-expanded={expanded}
+                  aria-controls={bodyId}
+                  onClick={() => setExpanded((v) => !v)}
+                >
+                  {expanded ? t.chatShowLess : t.chatMessageExpand}
+                </Button>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    )
+  }
+
+  const fromChat = turn.kind === 'work_request'
+  const senderBot = turn.kind === 'work_reply'
+    ? resolveBotByRef(bots, { id: turn.senderBotId, name: turn.senderName })
+    : undefined
+  const failed = turn.kind === 'work_reply' && turn.replyKind === 'failed'
+  const status = turn.kind === 'work_request'
+    ? turn.purpose === 'handoff' ? (zh ? '任务移交' : 'Handoff') : (zh ? '提问' : 'Question')
+    : failed ? (zh ? '协作失败' : 'Failed')
+      : turn.replyKind === 'needs_input' ? (zh ? '等待补充' : 'Needs input') : null
+  const sourceId = turn.sourceConversationId
+
+  return (
+    <div className="not-prose kv-timeline-notice" data-standalone="true">
+      <div className="kv-timeline-notice-row">
+        <button type="button" className="kv-timeline-notice-pill" aria-expanded={expanded}
+          aria-controls={bodyId} onClick={() => setExpanded(value => !value)}>
+          <span className="shrink-0">{fromChat ? (zh ? '消息来自对话' : 'Message from chat') : (zh ? '消息来自' : 'Message from')}</span>
+          <span className="kv-timeline-notice-entity">
+            {senderBot
+              ? <BotAvatar avatar={senderBot.avatar} color={senderBot.color} size={16} roundedFull />
+              : <GitBranch data-testid="bot-system-fallback-icon" size={14} aria-hidden="true" />}
+            <span className="kv-timeline-notice-name">{turn.senderName}</span>
+          </span>
+          {status && <span className={failed ? 'text-[var(--danger)]' : undefined}>· {status}</span>}
+          <ChevronRight size={12} aria-hidden="true" className={expanded ? 'rotate-90' : undefined} />
+        </button>
+      </div>
+      <div id={bodyId} hidden={!expanded} className="my-1 max-w-full select-text text-start text-xs text-[var(--text)]">
+        {turn.kind === 'work_request' && turn.subject && <p className="mb-1 font-medium">{turn.subject}</p>}
+        <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{turn.body}</p>
+        {sourceId && onOpenSourceConversation && (
+          <Button size="sm" variant="ghost" onClick={() => onOpenSourceConversation(sourceId, turn.sourceMessageId)}>
+            <ArrowUpRight size={13} aria-hidden="true" />
+            {zh ? '查看来源对话' : 'Open source chat'}
+          </Button>
+        )}
+      </div>
+    </div>
+  )
+}
+
+const USER_INLINE_BROWSER_SUFFIX = /\.(?:html?|xhtml)$/i
+const USER_INLINE_TEXT_SUFFIX = /\.(?:md|markdown|mdx|rst|txt|log|tex|bib|jsonc?|jsonl|ya?ml|toml|ini|cfg|conf|env|properties|xml|csv|tsv|lock|diff|patch|gitignore|gitattributes|editorconfig|cs|fs|dart|lua|pl|r|scala|gradle|clj|exs?|erl|hs|ml|mm?|s|asm|zig|proto|graphql|sass|styl|sol|tf|cmake|ipynb|fish|psm1|cmd|astro)$/i
+const USER_INLINE_EXTENSIONLESS = new Set(['makefile', 'dockerfile', 'license', 'readme', 'changelog', 'procfile', 'gemfile', 'rakefile', 'justfile'])
+
+function openUserInlineFile(
+  file: ParsedInlineFileRef,
+  conversationId: string | null | undefined,
+  openLinkFailedPrefix: string,
+) {
+  const lower = file.name.toLowerCase()
+  const preview = !file.folder
+    && (file.line !== undefined || !USER_INLINE_BROWSER_SUFFIX.test(file.name))
+    && (USER_INLINE_EXTENSIONLESS.has(lower) || isSourceCodeFile(file.name) || USER_INLINE_TEXT_SUFFIX.test(file.name))
+  if (preview && requestDockPreview(file.path, { line: file.line, conversationId })) return
+  void api.openLocalFile(file.path, conversationId).catch((err) => notifyError(openLinkFailedPrefix + String(err)))
+}
+
+function renderUserTextEntities(
+  part: string,
+  bots: ReturnType<typeof useBotsSnapshot>['bots'],
+  plugins: readonly ComposerPluginItem[],
+  excludeBotId: string | null | undefined,
+  openConversation: ((conversationId: string, messageId?: string) => void) | undefined,
+  conversationId: string | null | undefined,
+  openLinkFailedPrefix: string,
+): ReactNode {
+  type Span = { start: number; end: number; node: ReactNode }
+  const spans: Span[] = []
+  const overlaps = (start: number, end: number) => spans.some((s) => start < s.end && end > s.start)
+
+  for (const [idx, match] of findBotMentions(part, bots, excludeBotId).entries()) {
+    const ink = resolveBotInkColor(match.bot.color, match.bot.avatar.kind === 'mascot' ? match.bot.avatar.id : null)
+    const style = { ['--bot-mention-color' as string]: isVeryLightHex(ink) ? 'var(--text)' : ink }
+    const title = match.bot.soulSummary ? `${match.bot.name} — ${match.bot.soulSummary}` : match.bot.name
+    const inner = (
+      <>
+        <BotAvatar avatar={match.bot.avatar} color={match.bot.color} paused={match.bot.paused} size={17} roundedFull />
+        {'\u2060'}
+        <span>{match.bot.name}</span>
+      </>
+    )
+    const targetConvId = match.bot.homeConversationId
+    spans.push({
+      start: match.start,
+      end: match.end,
+      node: targetConvId && openConversation ? (
+        <button
+          key={`bot-${idx}-${match.start}`}
+          type="button"
+          className="chat-inline-entity"
+          data-entity-kind="bot"
+          data-bot-mention={match.bot.id}
+          style={style}
+          title={title}
+          onClick={() => openConversation(targetConvId)}
+        >
+          {inner}
+        </button>
+      ) : (
+        <span
+          key={`bot-${idx}-${match.start}`}
+          className="chat-inline-entity"
+          data-entity-kind="bot"
+          data-bot-mention={match.bot.id}
+          style={style}
+          title={title}
+        >
+          {inner}
+        </span>
+      ),
+    })
+  }
+
+  for (const [idx, match] of findPluginMentions(part, plugins).entries()) {
+    if (overlaps(match.start, match.end)) continue
+    const title = match.plugin.description ? `${match.plugin.name} — ${match.plugin.description}` : match.plugin.name
+    spans.push({
+      start: match.start,
+      end: match.end,
+      node: (
+        <span
+          key={`plugin-${idx}-${match.start}`}
+          className="chat-inline-entity"
+          data-entity-kind="plugin"
+          data-plugin-mention={match.plugin.id}
+          title={title}
+        >
+          <PluginEntityIcon plugin={match.plugin} size={15} />
+          {'\u2060'}
+          <span>{match.plugin.name}</span>
+        </span>
+      ),
+    })
+  }
+
+  for (const [idx, match] of findComposerFileMentions(part).entries()) {
+    if (overlaps(match.start, match.end)) continue
+    spans.push({
+      start: match.start,
+      end: match.end,
+      node: (
+        <button
+          key={`file-${idx}-${match.start}`}
+          type="button"
+          className="chat-inline-entity"
+          data-entity-kind="file"
+          data-file-mention={match.file.path}
+          title={match.file.path}
+          onClick={() => openUserInlineFile(match.file, conversationId, openLinkFailedPrefix)}
+        >
+          <FileIcon name={match.file.name} folder={match.file.folder} size="1em" className="inline-block" />
+          {'\u2060'}
+          <span>{match.file.displayName}</span>
+        </button>
+      ),
+    })
+  }
+
+  for (const [idx, match] of findInlineCommandOrSkillTokens(part).entries()) {
+    if (overlaps(match.start, match.end)) continue
+    spans.push({
+      start: match.start,
+      end: match.end,
+      node: (
+        <span
+          key={`cmd-${idx}-${match.start}`}
+          className="chat-inline-entity"
+          data-entity-kind={match.kind}
+          title={match.token}
+        >
+          {match.kind === 'skill'
+            ? <SkillIcon size={14} strokeWidth={1.85} className="inline-block h-[0.95em] w-[0.95em]" />
+            : <Terminal size="0.95em" strokeWidth={1.85} className="inline-block" aria-hidden="true" />}
+          {'\u2060'}
+          <span>{match.name}</span>
+        </span>
+      ),
+    })
+  }
+
+  if (spans.length === 0) return part
+  spans.sort((a, b) => a.start - b.start)
+  const out: ReactNode[] = []
+  let cursor = 0
+  for (const span of spans) {
+    if (span.start > cursor) out.push(part.slice(cursor, span.start))
+    out.push(span.node)
+    cursor = span.end
+  }
+  if (cursor < part.length) out.push(part.slice(cursor))
+  return out
+}
+
+function UserMessageText({ text, conversationId }: { text: string; conversationId?: string | null }) {
+  const t = useT()
+  const { bots } = useBotsSnapshot()
+  const plugins = useComposerPlugins()
+  const currentBotId = useContext(BotDirectHistoryContext)?.botId
+  const openDelegatedConversation = useContext(OpenDelegatedConversation)
   const [expanded, setExpanded] = useState(false)
   const bodyId = useId()
   const displayText = asyncReplyDisplayText(text) ?? text
@@ -1429,7 +1744,9 @@ function UserMessageText({ text }: { text: string }) {
       <div id={bodyId} className={`chat-user-message-text whitespace-pre-wrap [overflow-wrap:anywhere] text-[15px] leading-relaxed${collapsible && !expanded ? ' is-collapsed' : ''}`}>
         {displayText.split(/(\[[^\]\n]+\]\(#[^\s)]+\))/g).map((part, index) => {
           const link = /^\[([^\]]+)\]\((#[^\s)]+)\)$/.exec(part)
-          return link ? <a key={index} href={link[2]} className="underline underline-offset-2" onFocus={() => setExpanded(true)}>{link[1]}</a> : part
+          return link
+            ? <a key={index} href={link[2]} className="underline underline-offset-2" onFocus={() => setExpanded(true)}>{link[1]}</a>
+            : <Fragment key={index}>{renderUserTextEntities(part, bots, plugins, currentBotId, openDelegatedConversation, conversationId, t.chatMsgOpenLinkFailed)}</Fragment>
         })}
       </div>
       {collapsible && (
@@ -1471,9 +1788,12 @@ function MessageBubbleComponent({
   onSaveMessageToNote,
   agentPlanOverride = null,
   onExecuteAgentPlan,
+  isTrailingUserTurn = false,
+  conversationStreaming = false,
   outlineEligible = false,
   onOutlineSourceChange,
   onSendPrompt,
+  autoWorkReply,
 }: MessageBubbleProps) {
   const t = useT()
   const lang = useLang()
@@ -1481,9 +1801,11 @@ function MessageBubbleComponent({
     ? t.chatMsgConnecting.replace('{agent}', cliConnectingAgent.replace(/ CLI$/, ''))
     : undefined
   const isUser = message.role === 'user'
+  const lang = useLang()
   const zh = lang === 'zh'
   const { children: delegations } = useContext(DelegationProjectionContext)
   const openDelegatedConversation = useContext(OpenDelegatedConversation)
+  const botDirectReceiptOwners = useContext(BotDirectReceiptOwners)
   const externalAgentId = useContext(ExternalSubagentRuntimeContext)
   const inheritedSendPrompt = useContext(MessagePromptSenderContext)
   const effectiveSendPrompt = readOnly ? undefined : (onSendPrompt ?? inheritedSendPrompt)
@@ -1515,9 +1837,23 @@ function MessageBubbleComponent({
   const prepared = useMemo(() => {
     const attachments = message.attachments ?? []
     const deliveredMessageIds = new Set(recordedCalls.filter(messageFromKivioTool).map(toolRecordId))
+    const directMessageIds = new Set<string>()
+    const hiddenBotReceipt = (tool: ToolCallRecord) => {
+      const receipt = directMessageReceipt(tool)
+      if (receipt) {
+        if (receipt.silent) return true
+        const id = receipt.reference.messageId
+        const owner = botDirectReceiptOwners.get(id)
+        if ((owner && (owner.messageId !== message.id || owner.toolId !== toolRecordId(tool))) || directMessageIds.has(id)) return true
+        directMessageIds.add(id)
+        return false
+      }
+      const action = mcpActionReceipt(tool)
+      return action?.resource === 'bot-call' && Boolean(action.silent)
+    }
     const hiddenCalls = new Set(recordedCalls.filter(tool => delegated.represented.has(tool)
       || (deliveredMessageIds.size > 0 && deliveredMessageIds.has(kivioMessageReceiptId(tool) ?? ''))
-      || isNativeWaitToolCall(tool) || isNativeIrcToolCall(tool) || isExternalChildToolCall(tool)))
+      || isNativeWaitToolCall(tool) || isNativeIrcToolCall(tool) || isExternalChildToolCall(tool) || hiddenBotReceipt(tool)))
     const hiddenCallIds = new Set([...hiddenCalls].map(toolRecordId).filter(Boolean))
     const visibleCalls = hiddenCalls.size ? recordedCalls.filter(tool => !hiddenCalls.has(tool)) : recordedCalls
     const lifecycleAgentsByCall = new Map<string, string[]>()
@@ -1633,11 +1969,17 @@ function MessageBubbleComponent({
     const hasGeneratedImages = galleryImageArtifacts.length > 0
     const hasGeneratedFiles = generatedFileArtifacts.length > 0
 
+    const actionReceipts = new Map<ToolCallRecord, McpActionReceiptData | null>(delegated.remainingReceipts)
+    for (const superseded of supersededBotCallErrors(toolCalls)) {
+      actionReceipts.set(superseded, null)
+    }
+
     return {
       delegationAnchorId,
       delegationHostAnchorId,
       attachments,
       toolCalls,
+      actionReceipts,
       timelineSegments,
       hasTimelineSegments,
       renderArtifacts,
@@ -1648,12 +1990,13 @@ function MessageBubbleComponent({
       hasGeneratedImages,
       hasGeneratedFiles,
     }
-  }, [bodyText, cancelled, conversationArtifactsById, delegated, externalAgentId, isUser, message, messageStreaming, recordedCalls])
+  }, [bodyText, botDirectReceiptOwners, cancelled, conversationArtifactsById, delegated, externalAgentId, isUser, message, messageStreaming, recordedCalls])
   const {
     delegationAnchorId,
     delegationHostAnchorId,
     attachments,
     toolCalls,
+    actionReceipts,
     timelineSegments,
     hasTimelineSegments,
     renderArtifacts,
@@ -1745,16 +2088,102 @@ function MessageBubbleComponent({
     window.setTimeout(() => setCopied(false), 2000)
   }
 
+  const [kickoffGraceExpired, setKickoffGraceExpired] = useState(false)
+  const parsedBotSystemTurn = useMemo(
+    () => (isUser ? parseBotSystemTurnMessage(message.content) : null),
+    [isUser, message.content],
+  )
+  const isKickoff = isUser && isBotKickoffMessage(message.content)
+  useEffect(() => {
+    if (!isKickoff || !isTrailingUserTurn || conversationStreaming) {
+      setKickoffGraceExpired(false)
+      return
+    }
+    const ageMs = Math.max(0, Date.now() - (message.timestamp || 0) * 1000)
+    if (ageMs >= 4000) {
+      setKickoffGraceExpired(true)
+      return
+    }
+    const timer = window.setTimeout(() => setKickoffGraceExpired(true), 4000 - ageMs)
+    return () => window.clearTimeout(timer)
+  }, [conversationStreaming, isKickoff, isTrailingUserTurn, message.timestamp])
+
   if (isUser) {
-    if (isBotKickoffMessage(message.content)) {
+    if (isKickoff) {
+      if (!isTrailingUserTurn) {
+        return (
+          <div
+            className="flex items-center gap-2 py-1.5 text-[11.5px] text-[var(--text-muted)]"
+            role="status"
+          >
+            <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-emerald-500/12 text-emerald-600 dark:text-emerald-400" aria-hidden="true">
+              <Check size={10} strokeWidth={2.5} />
+            </span>
+            <span>{zh ? '已完成初始建档引导' : 'Initial setup'}</span>
+            <span className="h-px max-w-16 flex-1 bg-[var(--theme-surface-border)]" aria-hidden="true" />
+          </div>
+        )
+      }
+      if (!conversationStreaming && kickoffGraceExpired) {
+        return (
+          <div
+            className="kv-bot-card-in my-1 flex flex-wrap items-center gap-2 rounded-xl border border-amber-200/80 bg-amber-50/60 px-3 py-2 text-[12px] text-amber-800 dark:border-amber-800/50 dark:bg-amber-950/25 dark:text-amber-200"
+            role="status"
+          >
+            <AlertCircle size={13.5} className="shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+            <span>{zh ? '首轮招呼未完成，请检查智能体或模型配置' : 'Initial setup greeting did not complete'}</span>
+            {onRegenerateMessage && (
+              <Button size="sm" variant="ghost" onClick={() => void onRegenerateMessage(message.id)}>
+                {zh ? '重试' : 'Retry'}
+              </Button>
+            )}
+          </div>
+        )
+      }
       return (
         <div
-          className="flex items-center gap-2 py-2 text-[12px] text-neutral-400 dark:text-neutral-500"
+          className="flex items-center gap-2 py-2 text-[12px] text-[var(--text-muted)]"
           role="status"
         >
-          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500/80" aria-hidden="true" />
+          <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-500/85 animate-pulse" aria-hidden="true" />
           <span>{zh ? '正在准备就绪…' : 'Getting set up…'}</span>
         </div>
+      )
+    }
+
+    const rawDirect = message.botDirectMessage ?? message.bot_direct_message
+    const directMessage = botDirectMessageRef(rawDirect)
+    const directHeader = parseBotDirectPromptHeader(message.content)
+    const legacyDirectId = !directMessage && directHeader ? parseBotDirectPromptMessageId(message.content) : undefined
+    if (directMessage || legacyDirectId) {
+      const rawObj = record(rawDirect)
+      const msgRecord = message as unknown as Record<string, unknown>
+      const embeddedAvatar = parseBotAvatarValue(
+        rawObj.fromBotAvatar ?? rawObj.senderAvatar ?? rawObj.peerAvatar ?? rawObj.avatar
+        ?? msgRecord.fromBotAvatar ?? msgRecord.senderAvatar ?? msgRecord.avatar,
+      )
+      const embeddedColor = typeof rawObj.fromBotColor === 'string' ? rawObj.fromBotColor
+        : typeof rawObj.senderColor === 'string' ? rawObj.senderColor
+          : typeof rawObj.color === 'string' ? rawObj.color : undefined
+      return <BotDirectReceipt
+        reference={directMessage}
+        fallbackMessageId={legacyDirectId}
+        incoming
+        standalone
+        peerName={directHeader?.senderName ?? (typeof rawObj.fromBotName === 'string' ? rawObj.fromBotName : undefined)}
+        subject={directHeader?.subject || (typeof rawObj.subject === 'string' ? rawObj.subject : undefined)}
+        embeddedAvatar={embeddedAvatar}
+        embeddedColor={embeddedColor}
+      />
+    }
+    if (parsedBotSystemTurn && parsedBotSystemTurn.kind !== 'kickoff') {
+      return (
+        <BotSystemTurnCard
+          key={message.id}
+          turn={parsedBotSystemTurn}
+          zh={zh}
+          onOpenSourceConversation={openDelegatedConversation}
+        />
       )
     }
     const hasText = message.content.trim().length > 0
@@ -1789,8 +2218,11 @@ function MessageBubbleComponent({
               variant="user"
             />
           )}
+          {message.botDirectReplyTo && <span className="text-xs text-[var(--text-muted)]">
+            {zh ? '引用了私聊消息' : 'Quoted a private message'}
+          </span>}
           {hasText && (
-            <UserMessageText key={message.id} text={message.content} />
+            <UserMessageText key={message.id} text={message.content} conversationId={conversationId} />
           )}
           {hasText && (
             <div
@@ -1883,7 +2315,7 @@ function MessageBubbleComponent({
               <ChatDisclosureBody open={toolsExpanded}>
                 <ClusteredToolCalls
                   toolCalls={toolCalls}
-                  actionReceipts={delegated.remainingReceipts}
+                  actionReceipts={actionReceipts}
                   artifacts={renderArtifacts}
                   conversationId={conversationId}
                 />
@@ -1892,7 +2324,7 @@ function MessageBubbleComponent({
             {!toolsCollapsible && (
               <ClusteredToolCalls
                 toolCalls={toolCalls}
-                actionReceipts={delegated.remainingReceipts}
+                actionReceipts={actionReceipts}
                 artifacts={renderArtifacts}
                 conversationId={conversationId}
               />
@@ -1916,7 +2348,7 @@ function MessageBubbleComponent({
             <TimelineSegments
               segments={timelineSegments}
               toolCalls={toolCalls}
-              actionReceipts={delegated.remainingReceipts}
+              actionReceipts={actionReceipts}
               delegationAnchorId={delegationAnchorId}
               delegationHostAnchorId={delegationHostAnchorId}
               delegationRow={delegationRow}
@@ -1989,6 +2421,10 @@ function MessageBubbleComponent({
             conversationId={conversationId}
             changes={turnChanges}
           />
+        )}
+
+        {autoWorkReply && showAnswer && (
+          <BotWorkReplyReceipt receipt={autoWorkReply} standalone />
         )}
 
         {showAnswer && hasAnswerContent && (

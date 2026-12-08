@@ -1805,6 +1805,8 @@ fn editing_assistant_reply_replaces_final_text_segments_only() {
         turn_model: None,
         turn_diff: None,
         delegation_task_id: None,
+        bot_direct_reply_to: None,
+        bot_direct_message: None,
         irc_message: None,
         id: "msg_assistant".to_string(),
         role: "assistant".to_string(),
@@ -1907,6 +1909,8 @@ fn editing_assistant_reply_rewrites_replay_to_edited_final_answer() {
         turn_model: None,
         turn_diff: None,
         delegation_task_id: None,
+        bot_direct_reply_to: None,
+        bot_direct_message: None,
         irc_message: None,
         id: "msg_assistant".to_string(),
         role: "assistant".to_string(),
@@ -2000,6 +2004,8 @@ fn test_chat_message(id: &str, role: &str, content: &str, timestamp: i64) -> Cha
         turn_model: None,
         turn_diff: None,
         delegation_task_id: None,
+        bot_direct_reply_to: None,
+        bot_direct_message: None,
         irc_message: None,
         id: id.to_string(),
         role: role.to_string(),
@@ -3381,6 +3387,8 @@ fn build_chat_api_messages_replays_hidden_tool_transcript() {
                 turn_model: None,
                 turn_diff: None,
                 delegation_task_id: None,
+                bot_direct_reply_to: None,
+                bot_direct_message: None,
                 irc_message: None,
                 id: "msg_user_1".to_string(),
                 role: "user".to_string(),
@@ -3411,6 +3419,8 @@ fn build_chat_api_messages_replays_hidden_tool_transcript() {
                 turn_model: None,
                 turn_diff: None,
                 delegation_task_id: None,
+                bot_direct_reply_to: None,
+                bot_direct_message: None,
                 irc_message: None,
                 id: "msg_assistant_1".to_string(),
                 role: "assistant".to_string(),
@@ -3568,6 +3578,8 @@ fn build_chat_api_messages_sanitizes_image_payloads_in_replayed_history() {
             turn_model: None,
             turn_diff: None,
             delegation_task_id: None,
+            bot_direct_reply_to: None,
+            bot_direct_message: None,
             irc_message: None,
                     id: "msg_assistant_1".to_string(),
                     role: "assistant".to_string(),
@@ -4358,6 +4370,75 @@ fn remove_assistant_answer_keeps_selection_when_another_sibling_is_deleted() {
 }
 
 // ===== 对话分支（方案 B）=====
+
+// Wry supports creating the desktop app off the main thread on Windows.
+#[cfg(windows)]
+#[test]
+fn fork_saved_history_while_source_is_generating() {
+    use crate::chat::repository::{repository, ConversationRepository};
+    use crate::state::{test_app_state, AppState};
+    use tauri::{utils::config::AppDirectoriesOverride, Manager};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut context = tauri::test::mock_context(tauri::test::noop_assets());
+    context.config_mut().app.app_directories_override =
+        Some(AppDirectoriesOverride::Root(directory.path().to_path_buf()));
+    let application = tauri::Builder::<tauri::Wry>::default()
+        .any_thread()
+        .manage(test_app_state())
+        .manage(ConversationRepository::default())
+        .build(context)
+        .unwrap();
+    let app = application.handle();
+    tauri::async_runtime::block_on(async {
+        let mut source = test_conversation_with_messages(vec![
+            test_chat_message("question", "user", "q1", 1),
+            test_chat_message("anchor", "assistant", "a1", 2),
+            test_chat_message("next", "user", "q2", 3),
+        ]);
+        let goal = crate::chat::goal::start(&mut source, "Keep working in the original").unwrap();
+        let source = repository(app).create(app, source).await.unwrap();
+        let state = app.state::<AppState>();
+        let runtime = state.chat_runtime();
+        assert!(runtime.try_reserve_send(&source.id, "active-reply"));
+        let generation = runtime.begin_generation(&source.id);
+
+        let result = super::mutations::chat_fork_conversation(
+            app.clone(),
+            source.id.clone(),
+            "anchor".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        let fork_id = result["conversation"]["id"].as_str().unwrap();
+        let fork = crate::chat::storage::load_conversation(app, fork_id).unwrap();
+        assert_ne!(fork.id, source.id);
+        assert_eq!(
+            fork.messages
+                .iter()
+                .map(|message| message.id.as_str())
+                .collect::<Vec<_>>(),
+            ["question", "anchor"]
+        );
+        assert!(fork.goal_state.is_none());
+
+        let error = super::mutations::chat_fork_conversation(
+            app.clone(),
+            source.id.clone(),
+            "unsaved-reply".into(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, "消息不存在");
+        let original = crate::chat::storage::load_conversation(app, &source.id).unwrap();
+        assert_eq!(original.revision, source.revision);
+        assert_eq!(original.goal_state, Some(goal));
+        assert!(runtime.has_active_reply(&source.id));
+        assert!(runtime.is_generation_active(&source.id, generation));
+    });
+}
 
 #[test]
 fn build_fork_messages_keeps_prefix_including_anchor() {

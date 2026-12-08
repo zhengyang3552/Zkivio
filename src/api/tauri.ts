@@ -34,7 +34,12 @@ import type {
   BotHomeDocument,
   BotItem,
   BotItemDetail,
+  BotDirectContact,
+  BotReceivingTopic,
+  BotDirectMessagePage,
+  BotDirectMessageQuery,
   BotMemoryHistoryEntry,
+  BotPeerRequestStatus,
   BotsSnapshot,
   BotSummary,
   BotTemplate,
@@ -43,6 +48,15 @@ import type {
   TidyUpOutcome,
 } from './botContracts'
 import type { GoalState } from './goalContracts'
+import type {
+  CreateBoardWorkspaceInput,
+  CreateBoardWorkspaceResult,
+  WorkspaceBoardConfig,
+  WorkspaceBoardConfigPatch,
+  WorkspaceBoardEntry,
+  WorkspaceBoardItemPatch,
+  WorkspaceBoardSnapshotResponse,
+} from './workspaceBoardContracts'
 import { normalizeGitDiffStat, normalizeGitRepoState, type GitSnapshot } from './dockContracts'
 import type { ThemeDefinition } from '../theme/types'
 
@@ -453,6 +467,7 @@ export type McpOAuthClient = {
   clientId: string
   clientSecret?: string
   scopes?: string[]
+  redirectUri?: string
 }
 
 export type ConnectorOAuthArgs = { catalogId?: string; url?: string; name?: string; client?: McpOAuthClient }
@@ -482,6 +497,7 @@ export type ChatMcpServer = {
     clientId?: string
     clientSecret?: string
     scopes?: string[]
+    redirectUri?: string
     /** 真实账户标识（邮箱 / 工作区名 / 用户名）。授权时尽力提取，拿不到则缺省。 */
     account?: string
   }
@@ -1419,6 +1435,8 @@ export type Settings = {
   imageArchivePath?: string
   /** 收藏并置顶的模型键（"providerId:model"）；顺序即置顶顺序。chat 模型选择器用。 */
   favoriteModels: string[]
+  /** 已查看过的重大版本更新弹窗 ID 列表 */
+  seenReleaseHighlights?: string[]
 }
 
 /** Monotonic identity for one canonical settings snapshot.
@@ -1961,6 +1979,12 @@ export const peerSettingsApi = {
 /** 后端实际生效的系统材质：Windows Acrylic（失活后仍保留模糊）、Mica（失活后退回实色），
  *  空串 = DWM 两种都拒绝、没上材质。 */
 export type ChatWindowMaterial = 'acrylic' | 'mica' | ''
+export interface McpAppOrigin {
+  conversationId: string
+  serverId: string
+  resourceUri: string
+  originToolCallId: string
+}
 
 export const api = {
   onPeerReview: (listener: (kind: 'link' | 'task') => void) => on('kivio-peer-review', listener),
@@ -2011,6 +2035,9 @@ export const api = {
   /** 轻量持久化收藏模型；后端返回最终 canonical Settings 供缓存原样采用。 */
   setFavoriteModels: (models: string[]) =>
     invoke<SettingsSnapshot>('set_favorite_models', { models }).then(normalizeSettingsSnapshot),
+  /** 轻量记录已读的重大版本更新弹窗 ID；后端追加去重并返回最新 canonical Settings。 */
+  markReleaseHighlightsSeen: (ids: string[]) =>
+    invoke<SettingsSnapshot>('mark_release_highlights_seen', { ids }).then(normalizeSettingsSnapshot),
   /** 轻量持久化快速翻译卡宽度（拖拽缩放记忆；高度始终自动）。 */
   setTranslateCardSize: (width: number) =>
     invoke<SettingsSnapshot>('set_translate_card_size', { width }).then(normalizeSettingsSnapshot),
@@ -2018,15 +2045,18 @@ export const api = {
     const id = await invoke<string>('create_html_preview', { html })
     return { id, url: convertFileSrc(id, 'kivio-preview') }
   },
-  loadMcpAppResource: async (serverId: string, resourceUri: string) => {
-    const result = await invoke<{ previewId: string; mimeType: string; prefersBorder: boolean }>('mcp_app_load_resource', { serverId, resourceUri })
+  loadMcpAppResource: async (origin: McpAppOrigin) => {
+    const result = await invoke<{ previewId: string; mimeType: string; prefersBorder: boolean }>('mcp_app_load_resource', { origin })
     return {
       ...result,
       url: convertFileSrc(result.previewId, 'kivio-preview'),
     }
   },
-  callMcpAppTool: (serverId: string, toolName: string, args?: Record<string, unknown>) =>
-    invoke<unknown>('mcp_app_call_tool', { serverId, toolName, arguments: args ?? {} }),
+  callMcpAppTool: (request: {
+    origin: McpAppOrigin
+    toolName: string
+    arguments: Record<string, unknown>
+  }) => invoke<unknown>('mcp_app_call_tool', { request }),
   htmlRenderUrl: (conversationId: string, attachmentId: string): string | null => {
     if (!/^conv_[a-zA-Z0-9_-]+$/.test(conversationId) || !/^htmlrender-[0-9a-f-]{36}$/.test(attachmentId)) return null
     return convertFileSrc(`render/${conversationId}/${attachmentId}`, 'kivio-preview')
@@ -2850,6 +2880,10 @@ export const api = {
   onUpdateAvailable: (listener: (info: UpdateInfo) => void) =>
     on<UpdateInfo>('update-available', (payload) => listener(payload)),
 
+  /** 主聊天窗口被再次呼出（例如后台驻留时从托盘/快捷键重新打开页面）时触发 */
+  onChatOpenRequest: (listener: (payload: void) => void) =>
+    on<void>('chat-open-request', (payload) => listener(payload)),
+
   // ========== RapidOCR 离线 OCR ==========
 
   /** 查询 RapidOCR 两档模型 + onnxruntime dylib 是否就绪(standard/high 各自独立) */
@@ -2869,6 +2903,18 @@ export const api = {
 
   // ========== Bots（全能数字员工） ==========
   botsGetSnapshot: () => invoke<BotsSnapshot>('bots_get_snapshot'),
+  botsGetPeerRequest: (requestId: string) =>
+    invoke<BotPeerRequestStatus | null>('bots_get_peer_request', { requestId }),
+  onBotPeerChanged: (listener: (requestId: string) => void) =>
+    on<string>('bot-peer-changed', listener),
+  botDirectContacts: (botId: string) => invoke<BotDirectContact[]>('bot_dm_contacts', { botId }),
+  botDirectReceivingTopics: (botId: string) => invoke<BotReceivingTopic[]>('bot_dm_receiving_topics', { botId }),
+  botDirectPage: (query: BotDirectMessageQuery) => invoke<BotDirectMessagePage>('bot_dm_page', { ...query }),
+  botDirectRetry: (botId: string, messageId: string) => invoke('bot_dm_retry', { botId, messageId }),
+  botDirectRebind: (botId: string, messageId: string, conversationId: string, bindingVersion: number) =>
+    invoke('bot_dm_rebind', { botId, messageId, conversationId, bindingVersion }),
+  onBotDirectMessageChanged: (listener: (messageId: string) => void) =>
+    on<string>('bot-direct-message-changed', listener),
   botsListTemplates: () => invoke<BotTemplate[]>('bots_list_templates'),
   botsCreate: (input: BotCreateInput) => invoke<BotCreatedResult>('bots_create', { input }),
   botsOpenHomeChat: (botId: string) =>
@@ -2879,8 +2925,8 @@ export const api = {
     invoke<BotSummary>('bots_update', { botId, patch }),
   botsReorder: (orderedIds: string[]) =>
     invoke<BotsSnapshot>('bots_reorder', { orderedIds }),
-  botsDelete: (botId: string, deleteHomeFolder = false) =>
-    invoke<{ success: boolean }>('bots_delete', { botId, deleteHomeFolder }),
+  botsDelete: (botId: string) =>
+    invoke<{ success: boolean }>('bots_delete', { botId, deleteHomeFolder: true }),
   botsReadHomeDoc: (botId: string, fileName: 'SOUL.md' | 'MEMORY.md') =>
     invoke<BotHomeDocument>('bots_read_home_doc', { botId, fileName }),
   botsWriteHomeDoc: (
@@ -2914,4 +2960,17 @@ export const api = {
     invoke<TidyUpOutcome>('bots_run_tidy_up_now', { botId }),
   onBotsChanged: (listener: (snapshot: BotsSnapshot) => void) =>
     on<BotsSnapshot>('bots-changed', (payload) => listener(payload)),
+
+  // ========== 工作区看板（Workspace Board） ==========
+  workspaceBoardSnapshot: () => invoke<WorkspaceBoardSnapshotResponse>('workspace_board_snapshot'),
+  workspaceBoardProjectGit: (projectId: string) =>
+    invoke<WorkspaceBoardEntry[]>('workspace_board_project_git', { projectId }),
+  workspaceBoardUpdateConfig: (patch: WorkspaceBoardConfigPatch) =>
+    invoke<WorkspaceBoardConfig>('workspace_board_update_config', { patch }),
+  workspaceBoardUpdateItems: (updates: WorkspaceBoardItemPatch[]) =>
+    invoke<void>('workspace_board_update_items', { updates }),
+  workspaceBoardCreateWorkspace: (input: CreateBoardWorkspaceInput) =>
+    invoke<CreateBoardWorkspaceResult>('workspace_board_create_workspace', { input }),
+  onWorkspaceBoardChanged: (listener: (payload: void) => void) =>
+    on<void>('workspace-board-changed', payload => listener(payload)),
 }

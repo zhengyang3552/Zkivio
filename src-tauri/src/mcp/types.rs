@@ -313,18 +313,20 @@ pub fn mcp_app_resource_uri_from_meta(meta: Option<&serde_json::Value>) -> Optio
 /// `"model"` (for example `["app"]`), hide the tool from the LLM catalog while still
 /// allowing same-server MCP App iframes to invoke it through the host proxy.
 pub fn is_mcp_app_only_tool(tool: &McpTool) -> bool {
-    let Some(visibility) = tool
+    !mcp_tool_visible_to(tool, "model")
+}
+
+pub(crate) fn mcp_tool_visible_to(tool: &McpTool, audience: &str) -> bool {
+    let visibility = tool
         .meta
         .as_ref()
         .and_then(|meta| meta.get("ui"))
-        .and_then(|ui| ui.get("visibility"))
-        .and_then(serde_json::Value::as_array)
-    else {
-        return false;
-    };
-    !visibility
-        .iter()
-        .any(|entry| entry.as_str() == Some("model"))
+        .and_then(|ui| ui.get("visibility"));
+    visibility.is_none_or(|value| {
+        value
+            .as_array()
+            .is_some_and(|entries| entries.iter().any(|entry| entry.as_str() == Some(audience)))
+    })
 }
 
 pub fn tool_definition_from_mcp(server: &ChatMcpServer, tool: McpTool) -> ChatToolDefinition {
@@ -740,7 +742,7 @@ pub fn native_present_artifacts_tool() -> ChatToolDefinition {
     ChatToolDefinition {
         id: "native__present_artifacts".to_string(),
         name: "present_artifacts".to_string(),
-        description: "Select final deliverables (max 16); unselected files stay hidden. Never send contents/bytes/base64/data URLs. Final references: [label](artifact:art_ID), images ![description](artifact:art_ID); known IDs need no call. Hide QA screenshots/frames/drafts/failed attempts by default. Example: {\"artifact_ids\":[\"art_…\"]}".to_string(),
+        description: "Optionally show files during the turn (preview) or register them in Works (prepare), up to 16 files. Ordinary replies can link directly to local paths or existing IDs without this tool. Registered references: [label](artifact:art_ID) for files, ![description](artifact:art_ID) for images. Pass only paths or IDs. Never send contents/bytes/base64/data URLs. Example: {\"artifact_ids\":[\"art_…\"],\"mode\":\"preview\"}".to_string(),
         source: "native".to_string(),
         server_id: None,
         server_name: Some("Kivio".to_string()),
@@ -764,7 +766,7 @@ pub fn native_present_artifacts_tool() -> ChatToolDefinition {
                 "mode": {
                     "type": "string",
                     "enum": ["prepare", "preview"],
-                    "description": "Default prepare: register without display. preview: immediate display only for explicit user preview/necessary choice."
+                    "description": "prepare (default): register files in Works. preview: show files immediately when the user requests a preview or needs to choose."
                 },
                 "caption": {
                     "type": "string",
@@ -1006,6 +1008,10 @@ pub fn native_web_fetch_tool() -> ChatToolDefinition {
 }
 
 pub fn native_automation_tool() -> ChatToolDefinition {
+    let graph_desc = format!(
+        "Complete graph: {{id?, name, enabled, nodes:[{{id,type,data}}], edges:[{{id,source,target,sourceHandle?,targetHandle?}}]}}.\n{}",
+        crate::automation::upsert_schema_hint()
+    );
     ChatToolDefinition {
         id: "native__automation".into(), name: "automation".into(),
         description: "Manage Kivio workflow graphs; use schedule action=create for timed prompts. List first to avoid duplicates. get/set_enabled/run/runs/delete require id; set_enabled also needs enabled. upsert needs a complete automation graph; omit its id to create and positions to auto-layout. Validation errors return allowedNodeTypes and schemaHint. run waits (default 600s, max 1800), then returns runId to poll with runs; delete is permanent.".into(),
@@ -1015,7 +1021,7 @@ pub fn native_automation_tool() -> ChatToolDefinition {
             "properties": {
                 "action": {"type":"string", "enum":["list","get","upsert","set_enabled","run","runs","delete"]},
                 "id": {"type":"string"},
-                "automation": {"type":"object", "description":"Complete graph: {id?, name, enabled, nodes:[{id,type,data}], edges:[{id,source,target,sourceHandle?,targetHandle?}]}."},
+                "automation": {"type":"object", "description": graph_desc},
                 "dry_run": {"type":"boolean", "description":"Validate a complete graph without saving; not for discovering node types."},
                 "enabled": {"type":"boolean"},
                 "input": {"description":"run payload: string or {text,json}; available as {{output}} / {{json.input.*}}."},
@@ -1261,7 +1267,8 @@ mod tests {
     fn present_artifacts_tool_tells_model_to_pass_ids_only() {
         let def = native_present_artifacts_tool();
         assert!(
-            def.description.contains(r#"{"artifact_ids":["art_…"]}"#),
+            def.description
+                .contains(r#"{"artifact_ids":["art_…"],"mode":"preview"}"#),
             "{}",
             def.description
         );

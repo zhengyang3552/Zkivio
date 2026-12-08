@@ -489,6 +489,9 @@ impl Backend for AppBackend {
                     })
                     .ok();
                 let readable = source.is_some();
+                let workflow_bot = !readable
+                    && active_workflow_bot_grant(app, conversation_id)
+                        .is_some_and(|stamp| Some(&stamp) == orchestration_grant.as_ref());
                 let can_link = writable
                     && app
                         .state::<crate::chat::orchestration_queue::OrchestrationQueue>()
@@ -517,15 +520,27 @@ impl Backend for AppBackend {
                         .then(webhook::definition),
                 )
                 .chain(
-                    writable
+                    (readable
+                        && crate::automation::tools::mcp_enabled_for_conversation(
+                            app,
+                            conversation_id,
+                        ))
+                    .then(|| crate::automation::tools::mcp_definition(writable)),
+                )
+                .chain(
+                    (readable || workflow_bot)
                         .then(|| {
                             crate::bots::tools::mcp_definitions_for_conversation(
                                 app,
                                 conversation_id,
+                                writable || workflow_bot,
                             )
                         })
                         .into_iter()
-                        .flatten(),
+                        .flatten()
+                        .filter(|tool| {
+                            !workflow_bot || tool["name"] == crate::bots::tools::BOT_SEND_TOOL
+                        }),
                 )
                 .collect()
             }
@@ -549,7 +564,7 @@ impl Backend for AppBackend {
                 files,
                 links,
                 previews,
-                ..
+                client,
             } => {
                 let grant = orchestration_grant.as_deref();
                 if peers::handles(name, arguments) {
@@ -595,13 +610,60 @@ impl Backend for AppBackend {
                         .await?
                         .into());
                 }
-                if crate::bots::tools::is_bot_tool_name(name) {
+                if name == crate::automation::tools::TOOL_NAME {
+                    let require_writable =
+                        !crate::automation::tools::is_read_only_action(arguments);
                     crate::chat::orchestration::workspace_source(
                         app,
                         conversation_id,
                         grant,
-                        true,
+                        require_writable,
                     )?;
+                    let (text, structured) =
+                        crate::automation::tools::execute_mcp_tool(app, conversation_id, arguments)
+                            .await?;
+                    return Ok(ToolOutput {
+                        text,
+                        structured,
+                        image_png_base64: None,
+                        pending_image: None,
+                    });
+                }
+                if crate::bots::tools::is_bot_tool_name(name) {
+                    let require_writable =
+                        !crate::bots::tools::is_read_only_bot_tool_call(name, arguments);
+                    let source = crate::chat::orchestration::workspace_source(
+                        app,
+                        conversation_id,
+                        grant,
+                        require_writable,
+                    )
+                    .or_else(|error| {
+                        if name == crate::bots::tools::BOT_SEND_TOOL
+                            && active_workflow_bot_grant(app, conversation_id)
+                                .is_some_and(|stamp| Some(stamp.as_str()) == grant)
+                        {
+                            crate::chat::storage::load_conversation(app, conversation_id)
+                        } else {
+                            Err(error)
+                        }
+                    })?;
+                    if matches!(client, ChatMcpClient::Antigravity)
+                        && source.bot_id.is_some()
+                        && name == crate::bots::tools::BOT_SEND_TOOL
+                        && ((arguments["action"] == "send" && arguments["purpose"] != "status")
+                            || crate::bots::tools::has_create_initial_task(arguments)
+                            || (arguments["action"] == "reply"
+                                && (arguments["reply_to"].is_string()
+                                    || arguments["request_id"].as_str().is_some_and(|id| {
+                                        id.starts_with(crate::bots::direct::PREFIX)
+                                    }))))
+                        && arguments["operation_key"]
+                            .as_str()
+                            .is_none_or(|key| key.trim().is_empty())
+                    {
+                        return Err("此客户端的收发回执需要 operation_key。为本次发送指定唯一键，重试时沿用同一个键。".into());
+                    }
                     return crate::bots::tools::execute_bot_tool(
                         app,
                         conversation_id,
@@ -880,6 +942,26 @@ impl KivioServer {
     }
 }
 
+/// Only the archived conversation of a currently running workflow Bot can use this grant.
+/// The ordinary workspace grant deliberately rejects archived conversations.
+fn active_workflow_bot_grant(app: &AppHandle, id: &str) -> Option<String> {
+    if !id.starts_with("conv_auto_") {
+        return None;
+    }
+    let conversation = crate::chat::storage::load_conversation(app, id).ok()?;
+    let bot_id = conversation.bot_id.as_deref()?;
+    if !conversation.archived
+        || crate::chat::orchestration::is_read_only(&conversation)
+        || !crate::bots::try_service(app)?
+            .memory_turns
+            .is_active_bot_turn(bot_id, id)
+    {
+        return None;
+    }
+    let stamp = crate::chat::orchestration::credential_stamp(app, &conversation).ok()?;
+    Some(format!("workflow-bot:{bot_id}:{stamp}"))
+}
+
 pub(crate) async fn issue_chat_credential(
     app: &AppHandle,
     conversation_id: &str,
@@ -893,7 +975,8 @@ pub(crate) async fn issue_chat_credential(
             files: client::SessionFiles::default(),
             links: peers::Outgoing::default(),
             previews: html_render::live::PreviewBook::default(),
-            orchestration_grant: crate::chat::orchestration::credential_grant(app, conversation_id),
+            orchestration_grant: crate::chat::orchestration::credential_grant(app, conversation_id)
+                .or_else(|| active_workflow_bot_grant(app, conversation_id)),
         })
         .await
 }
@@ -905,7 +988,11 @@ fn voice_deferred_tools(app: &AppHandle) -> Vec<Value> {
     {
         return Vec::new();
     }
-    Tool::definitions(false).collect()
+    let mut tools: Vec<Value> = Tool::definitions(false).collect();
+    if crate::bots::try_service(app).is_some() {
+        tools.push(crate::bots::tools::mcp_bot_send_definition());
+    }
+    tools
 }
 
 async fn execute_voice_tool(
@@ -913,6 +1000,11 @@ async fn execute_voice_tool(
     name: &str,
     arguments: &Value,
 ) -> Result<ToolOutput, String> {
+    if name == crate::bots::tools::BOT_SEND_TOOL {
+        return crate::bots::tools::execute_voice_bot_tool(app, arguments)
+            .await
+            .map(Into::into);
+    }
     let tool = Tool::find(name).ok_or("Unknown orchestration tool")?;
     let value = tool.call(app, Caller::Voice, arguments.clone()).await?;
     Ok(value.into())

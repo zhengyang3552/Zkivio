@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { History, RefreshCw } from 'lucide-react'
 import { api } from '../../api/tauri'
 import type { ScheduledTaskDashboardRun, ScheduledTasksRunsDashboard } from '../../api/scheduledTaskContracts'
@@ -21,11 +21,9 @@ type DashboardStatusFilter = 'all' | 'succeeded' | 'failed' | 'active' | 'skippe
 export function ScheduledRunsDashboard({
   revision,
   onOpenRun,
-  viewToggle,
 }: {
   revision: number
   onOpenRun: (taskId: string, runId: string) => void
-  viewToggle: React.ReactNode
 }) {
   const t = useT()
   const lang = useLang()
@@ -34,17 +32,22 @@ export function ScheduledRunsDashboard({
   const [error, setError] = useState('')
   const [query, setQuery] = useState('')
   const [statusFilter, setStatusFilter] = useState<DashboardStatusFilter>('all')
+  // 请求代际序号：并发刷新时只应用最新一次响应，避免后到者覆盖先到者
+  const requestSeq = useRef(0)
 
   const reload = useCallback(async () => {
+    const seq = ++requestSeq.current
     setLoading(true)
     try {
       const result = await api.scheduledTasksRunsDashboard(200)
+      if (seq !== requestSeq.current) return
       setData(result)
       setError('')
     } catch (err) {
+      if (seq !== requestSeq.current) return
       setError(String(err))
     } finally {
-      setLoading(false)
+      if (seq === requestSeq.current) setLoading(false)
     }
   }, [])
 
@@ -86,17 +89,16 @@ export function ScheduledRunsDashboard({
     <div className="kv-tasks-scroll custom-scrollbar">
       <div className="kv-tasks-body-inner">
         <div className="kv-tasks-toolbar">
-          <div className="kv-tasks-toolbar-left">{viewToggle}</div>
+          <div className="kv-tasks-search-wrap">
+            <SearchInput
+              value={query}
+              onChange={setQuery}
+              placeholder={t.chatSchedulesRunsSearchPlaceholder}
+              clearLabel={t.chatSchedulesClearSearch}
+              aria-label={t.chatSchedulesRunsSearchPlaceholder}
+            />
+          </div>
           <div className="kv-tasks-toolbar-right">
-            <div className="kv-tasks-search-wrap">
-              <SearchInput
-                value={query}
-                onChange={setQuery}
-                placeholder={t.chatSchedulesRunsSearchPlaceholder}
-                clearLabel={t.chatSchedulesClearSearch}
-                aria-label={t.chatSchedulesRunsSearchPlaceholder}
-              />
-            </div>
             <Button size="sm" variant="ghost" disabled={loading} onClick={() => { void reload() }}>
               <RefreshCw size={13} strokeWidth={1.75} />
               {t.chatSchedulesRefresh}

@@ -461,6 +461,7 @@ pub fn run() {
                 queue.resume(app.handle());
                 app.state::<app_mcp::KivioServer>().resume_developer(app.handle());
             }
+            crate::bots::peer::spawn_delivery_worker(app.handle().clone());
             if let Err(err) = setup_tray(&app.handle()) {
                 eprintln!("Failed to setup tray: {err}");
             }
@@ -590,6 +591,7 @@ pub fn run() {
             commands::get_default_prompt_templates,
             commands::save_settings,
             commands::set_favorite_models,
+            commands::mark_release_highlights_seen,
             commands::set_translate_card_size,
             backup::webdav::webdav_load,
             backup::webdav::webdav_save,
@@ -762,6 +764,11 @@ pub fn run() {
             chat::commands::title::chat_regenerate_title,
             chat::commands::worktree::chat_create_conversation_worktree,
             chat::commands::worktree::chat_generate_commit_message,
+            chat::workspace_board::workspace_board_snapshot,
+            chat::workspace_board::workspace_board_project_git,
+            chat::workspace_board::workspace_board_update_config,
+            chat::workspace_board::workspace_board_update_items,
+            chat::workspace_board::workspace_board_create_workspace,
             chat::commands::prompt_optimize::chat_optimize_prompt,
             chat::commands::mutations::chat_bulk_update_conversations,
             chat::commands::mutations::chat_bulk_delete_conversations,
@@ -780,6 +787,7 @@ pub fn run() {
             external_agents::commands::chat_external_cli_account,
             external_agents::commands::chat_external_cli_redeem_codex_reset_credit,
             external_agents::commands::chat_list_external_cli_slash_commands,
+            external_agents::composer_plugins::chat_list_composer_plugins,
             external_agents::commands::chat_external_cli_pi_agent_dir,
             external_agents::commands::chat_external_cli_scan_cc_switch,
             external_agents::commands::chat_external_cli_import_cc_switch,
@@ -970,6 +978,12 @@ pub fn run() {
             dock::terminal::dock_terminal_resize,
             dock::terminal::dock_terminal_close,
             bots::commands::bots_get_snapshot,
+            bots::commands::bots_get_peer_request,
+            bots::commands::bot_dm_contacts,
+            bots::commands::bot_dm_receiving_topics,
+            bots::commands::bot_dm_page,
+            bots::commands::bot_dm_retry,
+            bots::commands::bot_dm_rebind,
             bots::commands::bots_list_templates,
             bots::commands::bots_create,
             bots::commands::bots_open_home_chat,

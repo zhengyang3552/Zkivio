@@ -205,6 +205,8 @@ export type TurnDiffFile = import('../generated/chatProtocol').TurnDiffFile
 export type TurnDiffSummary = import('../generated/chatProtocol').TurnDiffSummary
 
 export interface ChatMessage {
+  /** Frontend-only placeholder until the sent user message is loaded from storage. */
+  optimistic?: true
   delegation_task_id?: string | null
   turn_model?: TurnModel | null
   turn_diff?: TurnDiffSummary | null
@@ -212,6 +214,9 @@ export interface ChatMessage {
   id: string
   role: 'user' | 'assistant'
   content: string
+  botDirectMessage?: import('../api/botContracts').BotDirectMessageRef | null
+  bot_direct_message?: import('../api/botContracts').BotDirectMessageRef | null
+  botDirectReplyTo?: string | null
   irc_message?: import('../generated/chatProtocol').SubagentIrcMessage | null
   ircMessage?: import('../generated/chatProtocol').SubagentIrcMessage | null
   attachments?: Attachment[]
@@ -729,9 +734,18 @@ export interface ConversationListItem {
 }
 
 /** 全局搜索命中：列表项 + 首个匹配位置（后端 flatten 序列化）。 */
+export type ConversationSearchScope =
+  | { kind: 'ids' | 'sets'; ids: string[] }
+  | { kind: 'pinned' }
+  | { kind: 'bots'; home_ids: string[] }
+  | { kind: 'projects'; project_ids: string[] }
+  | { kind: 'project'; id: string; name: string }
+
 export interface ConversationSearchHit extends ConversationListItem {
   match_field?: string
   matchField?: string
+  match_role?: string | null
+  matchRole?: string | null
   match_message_id?: string | null
   matchMessageId?: string | null
   match_snippet?: string | null
@@ -777,5 +791,6 @@ export type ChatUserProfile = {
 /** Outcome of a manual compaction; cancellation consumes its queue entry. */
 export type ContextCompactionResult =
   | { status: 'completed'; conversation: Conversation }
+  | { status: 'skipped' }
   | { status: 'cancelled' }
   | { status: 'failed' }

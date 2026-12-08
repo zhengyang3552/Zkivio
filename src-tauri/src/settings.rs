@@ -1383,6 +1383,8 @@ pub struct ConnectorAuth {
     /// Uses the same local credential persistence as access_token.
     pub client_secret: Option<String>,
     pub scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_uri: Option<String>,
     /// 真实账户标识（邮箱 / 工作区名 / 用户名），授权时尽力提取，拿不到则 None。
     /// 明文存储，向后兼容（旧设置无此字段时反序列化为 None）。
     #[serde(default)]
@@ -2323,6 +2325,9 @@ pub struct Settings {
     /// 只在 chat 模型选择器里展示为顶部"收藏"组；失效项（provider 删/禁用/模型没了）展示时过滤。
     #[serde(default)]
     pub favorite_models: Vec<String>,
+    /// 已查看过的重大版本更新弹窗 ID 列表，防止同一更新介绍在后续打开时重复弹出。
+    #[serde(default)]
+    pub seen_release_highlights: Vec<String>,
     // 旧版字段，用于迁移
     #[serde(skip_serializing_if = "Option::is_none")]
     pub openai: Option<OpenAIConfig>,
@@ -2490,6 +2495,7 @@ impl Default for Settings {
             image_archive_enabled: false,
             image_archive_path: String::new(),
             favorite_models: Vec::new(),
+            seen_release_highlights: Vec::new(),
             openai: None,
         }
     }
@@ -3495,10 +3501,32 @@ pub fn sanitize_settings(mut settings: Settings) -> Settings {
     settings.background_surface_opacity = settings.background_surface_opacity.min(100);
 
     settings.onboarding_status = normalize_onboarding_status(&settings);
+    settings.seen_release_highlights =
+        normalize_release_highlight_ids(settings.seen_release_highlights);
 
     sanitize_external_cli_agents(&mut settings.chat.external_cli_agents);
 
     settings
+}
+
+pub(crate) fn normalize_release_highlight_ids(ids: Vec<String>) -> Vec<String> {
+    const MAX_SEEN_RELEASE_HIGHLIGHTS: usize = 64;
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for raw in ids {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    if out.len() > MAX_SEEN_RELEASE_HIGHLIGHTS {
+        let drop_count = out.len() - MAX_SEEN_RELEASE_HIGHLIGHTS;
+        out.drain(0..drop_count);
+    }
+    out
 }
 
 /// settings.json 是用户可手改的文件：环境变量名/模型 id 空白或全空格会被原样塞进子进程环境，
@@ -4024,7 +4052,7 @@ Choose placement by the attachment's purpose. When the user asks for an image, f
 
 Place each attachment reference in its own paragraph, separated from surrounding text by blank lines, so previews and file cards have a clear place in the message. Keep explanatory sentences, lists, tables, and code blocks complete before inserting an attachment. For multiple attachments, arrange them in the order discussed and identify each with a short, meaningful name; distinguish versions or formats when useful. For visual comparisons, keep each option's label, image, and explanation together.
 
-Present the selected result once per answer and refer to it by name elsewhere. Reuse the available attachment reference; use the relevant tool's documented syntax to render an image preview or file card. Include supporting files when they help the user use the result. Keep intermediate screenshots, extracted frames, drafts, and failed attempts in the working context unless the user needs to inspect them. Refer to user-uploaded attachments by name and present them again only when useful for the requested explanation or comparison.
+Present the selected result once per answer and refer to it by name elsewhere. Reuse the existing path or attachment reference. Include supporting files when they help the user use the result. Keep intermediate screenshots, extracted frames, drafts, and failed attempts in the working context unless the user needs to inspect them. Refer to user-uploaded attachments by name and present them again only when useful for the requested explanation or comparison.
 
 When the html_render tool is available, use it for a chart, diagram, mockup, or interactive view that Markdown tables, lists, and images cannot express well. Its page appears where the call occurs in the work timeline, above the final answer text, so it cannot be placed between paragraphs; in the answer, add only what the page does not already show.
 
@@ -7236,5 +7264,32 @@ mod custom_theme_tests {
         assert_eq!(settings.custom_themes[0].name, "Ocean");
         assert_eq!(settings.custom_themes[0].light, filled_palette("#112233"));
         assert_eq!(settings.custom_themes[0].dark, filled_palette("#445566"));
+    }
+
+    #[test]
+    fn seen_release_highlights_defaults_empty_and_sanitizes_duplicates_and_bounds() {
+        let legacy: Settings =
+            serde_json::from_value(legacy_body()).expect("legacy settings parse");
+        assert!(legacy.seen_release_highlights.is_empty());
+
+        let mut ids: Vec<String> = (0..70).map(|i| format!("release-{i}")).collect();
+        ids.push("  ".to_string());
+        ids.push(" release-69 ".to_string());
+
+        let mut settings = Settings::default();
+        settings.seen_release_highlights = ids;
+        let sanitized = sanitize_settings(settings);
+        assert_eq!(sanitized.seen_release_highlights.len(), 64);
+        assert_eq!(
+            sanitized
+                .seen_release_highlights
+                .first()
+                .map(String::as_str),
+            Some("release-6")
+        );
+        assert_eq!(
+            sanitized.seen_release_highlights.last().map(String::as_str),
+            Some("release-69")
+        );
     }
 }

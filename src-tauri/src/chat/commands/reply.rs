@@ -55,6 +55,15 @@ pub(super) async fn complete_assistant_reply(
     entry: crate::chat::agent::AgentRunEntry,
     resumed_jobs: Option<&[String]>,
 ) -> Result<Option<String>, String> {
+    let _bot_activity = conversation
+        .bot_id
+        .as_deref()
+        .map(|bot_id| {
+            crate::bots::service(app)
+                .inner()
+                .begin_activity(bot_id, &conversation.id)
+        })
+        .transpose()?;
     let bot_turn_meta = conversation
         .bot_id
         .as_deref()
@@ -163,24 +172,29 @@ pub(super) async fn complete_assistant_reply(
         );
     }
     if let Some((bot_id, conv_id, user_msg_id, user_content)) = bot_turn_meta {
-        let completed_ok = outcome.as_ref().is_ok_and(|reply| reply.error.is_none());
-        let assistant_text = conversation
-            .messages
-            .iter()
-            .rev()
-            .find(|m| {
+        let user_pos = user_msg_id
+            .as_deref()
+            .and_then(|uid| conversation.messages.iter().rposition(|m| m.id == uid));
+        let assistant_after_user = match user_pos {
+            Some(pos) => conversation.messages[pos + 1..].iter().rev().find(|m| {
                 m.role == "assistant"
                     && m.irc_message.is_none()
                     && !m.id.starts_with("subagent-result-")
-            })
-            .map(|m| m.content.clone());
+            }),
+            None => None,
+        };
+        let completed_ok = outcome.as_ref().is_ok_and(|reply| reply.error.is_none())
+            && assistant_after_user.is_some_and(|m| {
+                !matches!(
+                    m.stream_outcome.as_deref(),
+                    Some("cancelled" | "error" | "failed")
+                )
+            });
         crate::bots::runtime::on_bot_turn_finished(
             app,
             &bot_id,
             &conv_id,
-            user_msg_id.as_deref(),
             user_content.as_deref(),
-            assistant_text.as_deref(),
             completed_ok,
         );
     }
@@ -335,11 +349,21 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
                 .map(|m| {
                     let text_attachments = text_attachments_from_attachments(&m.attachments);
                     if text_attachments.is_empty() {
-                        m.content.clone()
-                    } else {
-                        compose_text_attachments_for_api(&m.content, &text_attachments)
+                        return Ok(m.content.clone());
                     }
+                    if conversation.agent_runtime.external_agent_id.as_deref() == Some("codex")
+                        && crate::external_agents::session::codex_app_server::is_codex_goal_command(
+                            &m.content,
+                        )
+                    {
+                        return Err("请单独发送 Codex /goal 命令，附件可以另发。".to_string());
+                    }
+                    Ok(compose_text_attachments_for_api(
+                        &m.content,
+                        &text_attachments,
+                    ))
                 })
+                .transpose()?
                 .unwrap_or_default();
             // 外部 CLI 也要带附件：图片走各协议原生块 / 降级，文件走路径说明。图片路径已由调用方
             // 算好（last_user_image_paths）；文件路径从最后一条 user 消息现解析（best-effort）。
@@ -727,6 +751,29 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
                 Some(session_model_for_conversation(conversation)),
             ),
         ) || video_plan.model.is_some();
+        let mentioned_builtin_plugins = if !builder_mode && user_content.contains('@') {
+            let catalog = crate::external_agents::composer_plugins::list_builtin_composer_plugins(
+                app,
+                state.inner(),
+            )
+            .await;
+            crate::external_agents::composer_plugins::find_mentioned_plugin_items(
+                user_content,
+                &catalog,
+            )
+            .into_iter()
+            .filter(|item| item.status == "connected")
+            .cloned()
+            .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let mentioned_mcp_server_ids: std::collections::HashSet<String> = mentioned_builtin_plugins
+            .iter()
+            .filter(|item| item.id.starts_with("kivio-mcp:"))
+            .filter_map(|item| item.runtime_ref_id.clone())
+            .collect();
+        let allowed_mcp = allowed_mcp_server_ids(conversation, &settings);
         let tool_list = await_chat_tool_discovery(
             state.inner(),
             &conversation.id,
@@ -736,7 +783,7 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
                 state.inner(),
                 &settings,
                 Some(session_model_for_conversation(conversation)),
-                allowed_mcp_server_ids(conversation, &settings),
+                allowed_mcp,
             ),
         )
         .await;
@@ -850,16 +897,15 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
         {
             crate::scheduled_tasks::tools::append_tools(app, &conversation.id, &mut tools);
         }
-        if conversation.bot_id.is_some()
-            && !chat_mode
-            && !builder_mode
+        if !builder_mode
+            && !is_brain
             && arm.is_none()
-            && !last_user_api_content.is_some_and(crate::bots::types::is_bot_kickoff_message)
+            && !(conversation.bot_id.is_some()
+                && (chat_mode
+                    || last_user_api_content
+                        .is_some_and(crate::bots::types::is_bot_kickoff_message)))
         {
-            crate::bots::tools::append_tools(app, &conversation.id, &mut tools);
-            if plan_mode {
-                // In plan mode, only read-only actions (`list`/`get`) remain permitted via native_registry.
-            }
+            crate::bots::tools::append_tools(app, &conversation.id, plan_mode, &mut tools);
         }
         let goal_tools_available = if !chat_mode && !plan_mode && arm.is_none() {
             append_goal_tools(&mut tools, conversation.goal_state.as_ref())
@@ -869,6 +915,7 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
         if let Some(assistant) = &conversation.assistant_snapshot {
             agent_prepare::apply_assistant_mcp_preferences(&mut tools, assistant);
         }
+        agent_prepare::apply_mentioned_mcp_preferences(&mut tools, &mentioned_mcp_server_ids);
         super::tooling::move_mcp_tools_to_end(&mut tools);
         crate::chat::tool_on_demand::configure_tools(
             &mut tools,
@@ -953,6 +1000,16 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
                 .context
                 .push_str(&format!("\n\n{dynamic_bot_ctx}"));
         }
+        if !mentioned_builtin_plugins.is_empty() {
+            let names: Vec<String> = mentioned_builtin_plugins
+                .iter()
+                .map(|item| format!("{} ({})", item.name, item.kind.to_uppercase()))
+                .collect();
+            prepared_prompt.context.push_str(&format!(
+                "\n\n[用户在本轮消息中显式指定使用以下已启用插件/MCP：{}，请优先调用其对应的工具或技能完成任务。]",
+                names.join("、")
+            ));
+        }
         crate::chat::tool_on_demand::update_prompt(&mut prepared_prompt.context, &tools);
         let mut conversation_context = String::new();
         let has_delegate_task = tools
@@ -969,6 +1026,16 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             has_submit_output,
         ) {
             conversation_context.push_str(&format!("\n\n{orchestration_prompt}"));
+        }
+        if tools
+            .iter()
+            .any(|tool| tool.source == "native" && tool.name == crate::bots::tools::BOT_SEND_TOOL)
+        {
+            if let Some(bots_roster_ctx) =
+                crate::bots::ordinary_chat_bots_context(app, conversation, last_user_api_content)
+            {
+                conversation_context.push_str(&format!("\n\n{bots_roster_ctx}"));
+            }
         }
         if !settings.chat.default_language.trim().is_empty() {
             conversation_context.push_str(&format!(
@@ -1047,10 +1114,10 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             skill_id.as_deref(),
             active_skill_detail.as_ref(),
             conversation.assistant_snapshot.as_ref(),
-            set_system_prompt.as_deref(),
+            effective_set_or_bot_prompt.as_deref(),
             runtime_prompts.custom_system_prompt.as_str(),
             runtime_prompts.is_chat_runtime,
-            memory_prompt.as_deref(),
+            effective_memory_prompt,
             fallback_plan_prompt.as_deref(),
             Some(&crate::chat::ask_user::format_prompt(false)),
             project_prompt_context.as_ref(),
@@ -1160,11 +1227,8 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             conversation.context_state.measurement_seq,
             conversation.context_state.request_measurement.as_ref(),
         );
-        let (mcp_tool_ids, mcp_server_ids) = crate::mcp::registry::mcp_grants(
-            &tools,
-            &settings,
-            allowed_mcp_server_ids(conversation, &settings),
-        );
+        let (mcp_tool_ids, mcp_server_ids) =
+            crate::mcp::registry::mcp_grants(&tools, &settings, allowed_mcp);
         let control = crate::chat::runtime_state::ChatRunControl::new(
             state.chat_runtime(),
             &conversation.id,

@@ -1,8 +1,10 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
+import type { ReactNode } from 'react'
 import { api } from '../api/tauri'
 import { dismissNotice, getNotices } from '../components/appNoticeStore'
+import { LangContext, type Lang } from '../components/i18n'
 import { MessageBubble } from './MessageBubble'
 import type { ChatMessage } from './types'
 
@@ -882,9 +884,11 @@ describe('MessageBubble timeline grouping', () => {
   })
 
   it.each([
-    { duration: 93_000, title: '已工作 1 分 33 秒' },
-    { duration: undefined, title: '已工作' },
-  ])('shows $title with the recorded reply duration $duration', ({ duration, title }) => {
+    { duration: 93_000, working: '正在工作', title: '已工作 1 分 33 秒' },
+    { duration: undefined, working: '正在工作', title: '已工作' },
+    { duration: 93_000, lang: 'en' as const, working: 'Working', title: 'Worked for 1m 33s' },
+  ])('shows $title with the recorded reply duration $duration', ({ duration, lang, working, title }) => {
+    const wrap = (node: ReactNode) => lang ? <LangContext.Provider value={lang as Lang}>{node}</LangContext.Provider> : node
     const message: ChatMessage = {
       id: 'msg-worked',
       role: 'assistant',
@@ -907,11 +911,11 @@ describe('MessageBubble timeline grouping', () => {
       timestamp: 1,
     }
 
-    const { rerender } = render(<MessageBubble message={message} messageStreaming />)
-    expect(screen.getByText('正在工作')).toBeInTheDocument()
-    rerender(<MessageBubble message={message} reasoningDurationMs={4000} />)
+    const { rerender } = render(wrap(<MessageBubble message={message} messageStreaming />))
+    expect(screen.getByText(working)).toBeInTheDocument()
+    rerender(wrap(<MessageBubble message={message} reasoningDurationMs={4000} />))
     expect(screen.getByText(title, { exact: true })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /^已工作/ })).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.getByRole('button', { name: title })).toHaveAttribute('aria-expanded', 'false')
     expect(screen.getByText('answer')).toBeInTheDocument()
   })
 

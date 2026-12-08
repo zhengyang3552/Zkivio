@@ -3,6 +3,101 @@ import { expect, test } from '@playwright/test'
 const fixture = '/scripts/fixtures/chat-performance.html'
 const viewport = '.chat-scroll-viewport'
 
+test('dims the conversation and closes image preview from the surrounding area', async ({ page }) => {
+  await page.addInitScript(() => {
+    const image = new URL('/search-icons/grok.png', location.origin)
+    localStorage.setItem('kivio-chat-dev-conversations', JSON.stringify([{
+      id: 'image-preview', title: '图片预览对话', created_at: 1, updated_at: 2, revision: 1,
+      provider_id: 'demo', model: 'dev-model', agent_runtime: { kind: 'native' },
+      messages: [
+        { id: 'question', role: 'user', content: '显示一张图片', timestamp: 1 },
+        { id: 'answer', role: 'assistant', content: `![示例图片](${image})`, timestamp: 2 },
+      ],
+    }]))
+  })
+  await page.goto('/#chat/image-preview')
+  const thumbnail = page.getByRole('button', { name: '预览图片', exact: true })
+  await thumbnail.click()
+
+  const preview = page.getByRole('region', { name: '图片查看' })
+  await preview.getByRole('img', { name: '示例图片' }).click()
+  await expect(preview).toBeVisible()
+  await page.getByRole('button', { name: '放大', exact: true }).click()
+  const zoom = page.getByRole('button', { name: '重置缩放' })
+  await expect(zoom).toHaveText('125%')
+  await zoom.click()
+
+  const bounds = await preview.boundingBox()
+  await page.mouse.click(bounds.x + 8, bounds.y + bounds.height / 2)
+  await expect(preview).toBeHidden()
+  await expect(thumbnail).toBeVisible()
+
+  await thumbnail.click()
+  const backgroundAlpha = await preview.evaluate(element => {
+    const context = document.createElement('canvas').getContext('2d')
+    context.fillStyle = getComputedStyle(element).backgroundColor
+    context.fillRect(0, 0, 1, 1)
+    return context.getImageData(0, 0, 1, 1).data[3]
+  })
+  expect(backgroundAlpha).toBeGreaterThan(0)
+  expect(backgroundAlpha).toBeLessThan(255)
+  await page.keyboard.press('Escape')
+  await expect(preview).toBeHidden()
+})
+
+test.describe('project sidebar conversation gestures', () => {
+  test.beforeEach(async ({ page }) => {
+    await page.addInitScript(() => {
+      localStorage.setItem('kivio-chat-dev-projects', JSON.stringify([
+        { id: 'gesture-project', name: '手势验收项目', created_at: 1, updated_at: 1 },
+      ]))
+      localStorage.setItem('kivio-chat-dev-conversations', JSON.stringify([
+        { id: 'gesture-first', title: '第一条对话', updated_at: 2 },
+        { id: 'gesture-second', title: '第二条对话', updated_at: 1 },
+      ].map(conversation => ({
+        ...conversation,
+        provider_id: 'demo', model: 'dev-model', project_id: 'gesture-project',
+        agent_runtime: { kind: 'native' }, revision: 1, created_at: 1,
+        messages: [{ id: `${conversation.id}-message`, role: 'user', content: '先前的问题', timestamp: 1 }],
+      }))))
+    })
+    await page.goto('/#chat/gesture-first')
+    await page.getByRole('button', { name: '项目', exact: true }).click()
+  })
+
+  for (const { name, dx, dy } of [
+    { name: 'a small vertical slip', dx: 0, dy: 8 },
+    { name: 'a horizontal slip', dx: 20, dy: 0 },
+  ]) {
+    test(`switches conversations after ${name}`, async ({ page }) => {
+      const title = page.getByRole('button', { name: '第二条对话', exact: true })
+      const { x, y, height } = await title.boundingBox()
+      const pointerX = x + 40
+      const pointerY = y + height / 2
+      await page.mouse.move(pointerX, pointerY)
+      await page.mouse.down()
+      await page.mouse.move(pointerX + dx, pointerY + dy)
+      await page.mouse.up()
+      await expect(page).toHaveURL(/#chat\/gesture-second$/)
+    })
+  }
+
+  test('a deliberate vertical drag reorders the conversation within its project', async ({ page }) => {
+    const first = page.getByRole('button', { name: '第一条对话', exact: true })
+    const second = page.getByRole('button', { name: '第二条对话', exact: true })
+    const from = await second.boundingBox()
+    const to = await first.boundingBox()
+    const x = from.x + 40
+    await page.mouse.move(x, from.y + from.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(x, to.y + to.height / 4, { steps: 4 })
+    await expect(page.locator('.kv-reorder-ghost')).toHaveText('第二条对话')
+    await page.mouse.up()
+    await expect.poll(async () => (await second.boundingBox()).y).toBeLessThan(to.y + to.height / 2)
+    await expect(page).toHaveURL(/#chat\/gesture-first$/)
+  })
+})
+
 async function show(page, id) {
   await page.evaluate(id => window.chatAcceptance.show(id), id)
 }

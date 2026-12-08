@@ -27,6 +27,7 @@ import type {
   ConversationLibraryQuery,
   ConversationListItem,
   ConversationSearchHit,
+  ConversationSearchScope,
   DeferredToolResult,
   AgentPlanMode,
   GoalState,
@@ -36,6 +37,10 @@ import type { ThinkingLevel, WebSearchMode, ModelRef, AdditionalDirectory } from
 import { assistantToolPolicy, type CliImportResult, type ImportableCliSession } from './types'
 
 export type { AgentRuntimeConfig }
+
+type CompressContextResponse =
+  | { status: 'completed'; contextState: ConversationContextState; conversation: Conversation }
+  | { status: 'skipped'; message: string }
 export interface ConversationBranch {
   id: string
   label: string
@@ -321,6 +326,7 @@ function toListItem(conversation: Conversation): ConversationListItem {
     created_at: conversation.created_at,
     updated_at: conversation.updated_at,
     pinned: conversation.pinned,
+    archived: conversation.archived,
     folder: conversation.folder,
     project_id: conversation.project_id ?? conversation.projectId ?? null,
     projectId: conversation.project_id ?? conversation.projectId ?? null,
@@ -332,6 +338,8 @@ function toListItem(conversation: Conversation): ConversationListItem {
     agent_runtime: conversation.agent_runtime ?? conversation.agentRuntime,
     agentRuntime: conversation.agent_runtime ?? conversation.agentRuntime,
     forked_from: conversation.forked_from ?? conversation.forkedFrom ?? null,
+    bot_id: conversation.bot_id ?? conversation.botId ?? null,
+    botId: conversation.bot_id ?? conversation.botId ?? null,
     forkedFrom: conversation.forked_from ?? conversation.forkedFrom ?? null,
     worktree: conversation.worktree ?? null,
   }
@@ -443,7 +451,10 @@ const mockChatApi = {
     return withMockContext(conversation)
   },
 
-  async getConversationWindow(conversationId: string, anchorMessageId?: string): Promise<Conversation> {
+  async getConversationWindow(
+    conversationId: string,
+    anchorMessageId?: string,
+  ): Promise<Conversation> {
     const conversation = await mockChatApi.getConversation(conversationId)
     const total = conversation.messages.length
     const tailStart = historyWindowStart(conversation.messages, total)
@@ -1126,7 +1137,7 @@ const mockChatApi = {
     return { contextState: conversation.context_state ?? {} }
   },
 
-  async compressContext(conversationId: string): Promise<{ contextState: ConversationContextState; conversation: Conversation }> {
+  async compressContext(conversationId: string): Promise<CompressContextResponse> {
     const conversations = loadMockConversations()
     const index = conversations.findIndex((item) => item.id === conversationId)
     if (index < 0) throw new Error('Conversation not found')
@@ -1134,7 +1145,7 @@ const mockChatApi = {
     const cutoff = Math.max(0, conversation.messages.length - 8)
     const source = conversation.messages.slice(0, cutoff)
     if (source.length < 2) {
-      throw new Error('没有足够的旧消息可以压缩')
+      return { status: 'skipped', message: '本次没有缩短上下文，已保留原有历史' }
     }
     const summary = {
       id: `ctxsum_dev_${crypto.randomUUID()}`,
@@ -1180,7 +1191,7 @@ const mockChatApi = {
     conversation.contextState = conversation.context_state
     conversations[index] = conversation
     saveMockConversations(conversations)
-    return { contextState: conversation.context_state, conversation }
+    return { status: 'completed', contextState: conversation.context_state, conversation }
   },
 
   async clearContext(conversationId: string): Promise<{ contextState: ConversationContextState; conversation: Conversation }> {
@@ -1237,6 +1248,20 @@ export const chatApi = {
     return { conversations: result.conversations, delegatedParents: result.delegatedParents ?? {} }
   },
 
+  async getBotConversations(botId: string): Promise<ConversationListItem[]> {
+    if (!isTauriRuntime()) {
+      return loadMockConversations()
+        .filter(c => !c.archived && (c.bot_id ?? c.botId) === botId)
+        .sort((a, b) => b.updated_at - a.updated_at)
+        .map(toListItem)
+    }
+    const result = await invoke<{ success: boolean; conversations: ConversationListItem[] }>(
+      'chat_get_conversations', { offset: 0, limit: Number.MAX_SAFE_INTEGER, botId },
+    )
+    if (!result.success) throw new Error('Failed to get bot conversations')
+    return result.conversations
+  },
+
   // 获取对话列表
   async getConversations(
     offset = 0,
@@ -1264,13 +1289,13 @@ export const chatApi = {
   },
 
   // 全量索引搜索对话（覆盖所有对话，不止侧栏默认加载的前 N 个）
-  async searchConversations(query: string, limit = 30): Promise<ConversationSearchHit[]> {
+  async searchConversations(query: string, limit = 30, scope?: ConversationSearchScope): Promise<ConversationSearchHit[]> {
     if (!isTauriRuntime()) return []
     const trimmed = query.trim()
     if (!trimmed) return []
     const result = await invoke<{ success: boolean; conversations: ConversationSearchHit[] }>(
       'chat_search_conversations',
-      { query: trimmed, limit }
+      { query: trimmed, limit, scope }
     )
     return result.success ? result.conversations : []
   },
@@ -1354,7 +1379,11 @@ export const chatApi = {
     return result.conversation
   },
 
-  async getConversationWindow(conversationId: string, anchorMessageId?: string): Promise<Conversation> {
+  async getConversationWindow(
+    conversationId: string,
+    anchorMessageId?: string,
+    options?: { markViewed?: boolean },
+  ): Promise<Conversation> {
     if (!isTauriRuntime()) return mockChatApi.getConversationWindow(conversationId, anchorMessageId)
     const started = performance.now()
     const result = await invoke<{
@@ -1370,7 +1399,12 @@ export const chatApi = {
       history_artifacts?: Conversation['history_artifacts']
       read_ms: number
       prepare_ms: number
-    } & HistoryToolResults>('chat_get_conversation_window', { conversationId, anchorMessageId, deferToolResults: true })
+    } & HistoryToolResults>('chat_get_conversation_window', {
+      conversationId,
+      anchorMessageId,
+      deferToolResults: true,
+      ...(options?.markViewed ? { markViewed: true } : {}),
+    })
     if (!result.success) throw new Error('Failed to get conversation window')
     recordChatPerfSample({
       name: 'conversation-window-load', durationMs: performance.now() - started,
@@ -1762,6 +1796,7 @@ export const chatApi = {
     activeSkillId?: string | null,
     planMessageId?: string,
     userMessageId?: string,
+    botDirectReplyTo?: string,
   ): Promise<Conversation> {
     if (!isTauriRuntime()) {
       return mockChatApi.sendMessage(conversationId, content, attachments, activeSkillId, planMessageId, userMessageId)
@@ -1781,6 +1816,7 @@ export const chatApi = {
         activeSkillId,
         planMessageId,
         userMessageId,
+        ...(botDirectReplyTo && { botDirectReplyTo }),
       }
     )
     if (result.warning) notifyError(result.warning)
@@ -2144,18 +2180,22 @@ export const chatApi = {
     return { contextState: result.contextState }
   },
 
-  async compressContext(conversationId: string): Promise<{ contextState: ConversationContextState; conversation: Conversation }> {
+  async compressContext(conversationId: string): Promise<CompressContextResponse> {
     if (!isTauriRuntime()) return mockChatApi.compressContext(conversationId)
     const result = await invoke<{
       success: boolean
       contextState?: ConversationContextState
       conversation?: Conversation
+      skipped?: string
       error?: string
     }>('chat_compress_context', { conversationId })
+    if (result.success && result.skipped) {
+      return { status: 'skipped', message: result.skipped }
+    }
     if (!result.success || !result.contextState || !result.conversation) {
       throw new Error(result.error || 'Failed to compress context')
     }
-    return { contextState: result.contextState, conversation: result.conversation }
+    return { status: 'completed', contextState: result.contextState, conversation: result.conversation }
   },
 
   async clearContext(conversationId: string): Promise<{ contextState: ConversationContextState; conversation: Conversation }> {
@@ -2231,6 +2271,7 @@ export const chatApi = {
   async listExternalCliSlashCommands(
     agentId: string,
     conversationId?: string | null,
+    projectId?: string | null,
   ): Promise<import('./externalCliSlashCommands').ExternalCliSlashCommandsResult> {
     if (!isTauriRuntime()) {
       return { supportsSlashCommands: false, commands: [], message: 'CLI slash commands unavailable in browser preview' }
@@ -2243,12 +2284,26 @@ export const chatApi = {
     }>('chat_list_external_cli_slash_commands', {
       agentId,
       conversationId: conversationId ?? null,
+      projectId: projectId ?? null,
     })
     return {
       supportsSlashCommands: result.supportsSlashCommands,
       commands: result.commands ?? [],
       message: result.message ?? null,
     }
+  },
+
+  async listComposerPlugins(
+    agentId?: string | null,
+    conversationId?: string | null,
+    projectId?: string | null,
+  ): Promise<import('./composerPluginsStore').ComposerPluginItem[]> {
+    if (!isTauriRuntime()) return []
+    return invoke<import('./composerPluginsStore').ComposerPluginItem[]>('chat_list_composer_plugins', {
+      agentId: agentId ?? null,
+      conversationId: conversationId ?? null,
+      projectId: projectId ?? null,
+    })
   },
 
   async setAgentRuntime(

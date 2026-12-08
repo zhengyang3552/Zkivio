@@ -1,3 +1,4 @@
+use super::codex_goal::{decode_goal, GoalCommand, MAX_OBJECTIVE_CHARS};
 use crate::external_agents::session::live::TurnDelivery;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -2156,6 +2157,13 @@ pub struct CodexAppServerSession {
     /// thread/start / resume 回报的模型，`collaborationMode.settings.model` 的兜底。
     thread_model: Option<String>,
     service_tier: Option<String>,
+    workspace_write_policy: Option<Value>,
+    pending_sandbox: Option<Option<String>>,
+    pending_service_tier: Option<Option<String>>,
+    mcp_config: Value,
+    developer_instructions: String,
+    pending_developer_instructions: Option<String>,
+    pending_mentions: Vec<(String, String)>,
 }
 
 /// Handshake timeouts (缺陷 4 / R3): 30s each, up from 15/20s.
@@ -2274,6 +2282,11 @@ impl CodexAppServerSession {
             .to_string_lossy()
             .into_owned();
         let chosen_model = model.filter(|m| !m.is_empty() && *m != "default");
+        let mcp_config = codex_thread_config(mcp);
+        let initial_instructions = developer_instructions
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
 
         let handshake = async {
             let mut next_id = 1u64;
@@ -2301,6 +2314,9 @@ impl CodexAppServerSession {
                 mcp,
                 developer_instructions,
             );
+            if let Some(thread_id) = params.get("threadId").and_then(Value::as_str) {
+                pause_goal_before_resume(&mut reader, &mut stdin, &mut next_id, thread_id).await?;
+            }
             let thread_rpc_id = next_id;
             next_id += 1;
             write_rpc(&mut stdin, thread_rpc_id, method, params.clone())
@@ -2321,8 +2337,7 @@ impl CodexAppServerSession {
                         && crate::external_agents::errors::is_archived_codex_thread_error(&err) =>
                 {
                     let unarchive_id = next_id;
-                    let retry_id = next_id + 1;
-                    next_id += 2;
+                    next_id += 1;
                     let unarchive = json!({ "threadId": params["threadId"] });
                     write_rpc(&mut stdin, unarchive_id, "thread/unarchive", unarchive)
                         .await
@@ -2330,6 +2345,12 @@ impl CodexAppServerSession {
                     read_until_response(&mut reader, &mut stdin, unarchive_id, thread_timeout)
                         .await
                         .map_err(|e| format!("thread-unarchive: {e}"))?;
+                    if let Some(thread_id) = params.get("threadId").and_then(Value::as_str) {
+                        pause_goal_before_resume(&mut reader, &mut stdin, &mut next_id, thread_id)
+                            .await?;
+                    }
+                    let retry_id = next_id;
+                    next_id += 1;
                     write_rpc(&mut stdin, retry_id, method, params)
                         .await
                         .map_err(|e| format!("thread-start: {e}"))?;
@@ -2365,30 +2386,41 @@ impl CodexAppServerSession {
         .await;
 
         match handshake {
-            Ok((thread_id, next_id, thread_model, sandbox_policy)) => Ok(Self {
-                child,
-                stdin,
-                reader,
-                thread_id,
-                cwd: cwd_str,
-                cli_bin: resolved_bin.to_path_buf(),
-                next_id,
-                emitted_tools: HashSet::new(),
-                active_turn_id: None,
-                seen_turn_ids: HashSet::new(),
-                child_threads: CodexChildThreads::default(),
-                stderr_tail,
-                approval_policy,
-                sandbox_policy,
-                plan_mode: tier == CODEX_PLAN_MODE,
-                thread_model,
-                service_tier: args
-                    .windows(2)
-                    .filter(|pair| pair[0] == "-c" || pair[0] == "--config")
-                    .filter_map(|pair| pair[1].strip_prefix("service_tier="))
-                    .filter_map(|value| serde_json::from_str::<String>(value).ok())
-                    .last(),
-            }),
+            Ok((thread_id, next_id, thread_model, sandbox_policy)) => {
+                let workspace_write_policy =
+                    (sandbox_mode == "workspace-write").then(|| sandbox_policy.clone());
+                Ok(Self {
+                    child,
+                    stdin,
+                    reader,
+                    thread_id,
+                    cwd: cwd_str,
+                    cli_bin: resolved_bin.to_path_buf(),
+                    next_id,
+                    emitted_tools: HashSet::new(),
+                    active_turn_id: None,
+                    seen_turn_ids: HashSet::new(),
+                    child_threads: CodexChildThreads::default(),
+                    stderr_tail,
+                    approval_policy,
+                    sandbox_policy,
+                    plan_mode: tier == CODEX_PLAN_MODE,
+                    thread_model,
+                    service_tier: args
+                        .windows(2)
+                        .filter(|pair| pair[0] == "-c" || pair[0] == "--config")
+                        .filter_map(|pair| pair[1].strip_prefix("service_tier="))
+                        .filter_map(|value| serde_json::from_str::<String>(value).ok())
+                        .last(),
+                    workspace_write_policy,
+                    pending_sandbox: None,
+                    pending_service_tier: None,
+                    mcp_config,
+                    developer_instructions: initial_instructions,
+                    pending_developer_instructions: None,
+                    pending_mentions: Vec::new(),
+                })
+            }
             Err(msg) => {
                 let tail = join_stderr_tail(&mut child, stderr_tail).await;
                 Err(fold_stderr(msg, &tail))
@@ -2471,14 +2503,280 @@ impl CodexAppServerSession {
         self.child.id()
     }
 
-    pub(crate) fn apply_turn_sandbox(&mut self, sandbox: Option<&str>) {
-        if let Some(sandbox) = sandbox {
-            self.plan_mode = normalize_codex_sandbox(Some(sandbox)) == CODEX_PLAN_MODE;
+    fn current_sandbox_mode(&self) -> Option<&'static str> {
+        match self.sandbox_policy.get("type").and_then(Value::as_str) {
+            Some("dangerFullAccess") => Some("danger-full-access"),
+            Some("readOnly") => Some("read-only"),
+            Some("workspaceWrite") => Some("workspace-write"),
+            _ => None,
         }
+    }
+
+    async fn request_before_turn(
+        &mut self,
+        method: &str,
+        params: Value,
+        limit: Duration,
+        control: &mut mpsc::Receiver<SessionCommand>,
+    ) -> Result<Value, String> {
+        let reconnect = || crate::external_agents::session::acp::NEEDS_RECONNECT.to_string();
+        let request = tokio::time::timeout(limit, self.request(method, params));
+        tokio::pin!(request);
+        loop {
+            tokio::select! {
+                result = &mut request => {
+                    return match result {
+                        Ok(Ok(value)) => Ok(value),
+                        _ => Err(reconnect()),
+                    };
+                }
+                command = control.recv() => match command {
+                    Some(SessionCommand::Cancel) => {
+                        return Err(crate::external_agents::session::live::CANCELLED_SESSION_LOST.into());
+                    }
+                    Some(SessionCommand::Close) | None => return Err("closed".into()),
+                    Some(SessionCommand::Steer { accepted, .. }) => { let _ = accepted.send(false); }
+                    Some(SessionCommand::RunTurn { done, .. }) => { let _ = done.send(Err("session busy".into())); }
+                    Some(
+                        SessionCommand::StopTask { .. }
+                        | SessionCommand::StageCodexTurnOptions { .. },
+                    ) => {}
+                }
+            }
+        }
+    }
+
+    async fn resolve_workspace_write_policy(
+        &mut self,
+        control: &mut mpsc::Receiver<SessionCommand>,
+    ) -> Result<Value, String> {
+        if cfg!(windows) {
+            return Err(crate::external_agents::session::acp::NEEDS_RECONNECT.to_string());
+        }
+        let reconnect = || crate::external_agents::session::acp::NEEDS_RECONNECT.to_string();
+        let cfg_params = if self.cwd.is_empty() {
+            json!({})
+        } else {
+            json!({ "cwd": self.cwd.clone() })
+        };
+        let cfg = self
+            .request_before_turn("config/read", cfg_params, Duration::from_secs(2), control)
+            .await?;
+        let reqs = self
+            .request_before_turn(
+                "configRequirements/read",
+                json!({}),
+                Duration::from_secs(2),
+                control,
+            )
+            .await?;
+        if reqs.get("requirements") != Some(&Value::Null) {
+            return Err(reconnect());
+        }
+        let config = cfg
+            .get("config")
+            .and_then(Value::as_object)
+            .ok_or_else(reconnect)?;
+        let sw = config
+            .get("sandbox_workspace_write")
+            .and_then(Value::as_object);
+        let mut writable_roots = Vec::<String>::new();
+        if let Some(roots) = sw
+            .and_then(|o| o.get("writable_roots"))
+            .and_then(Value::as_array)
+        {
+            for root in roots.iter().filter_map(Value::as_str) {
+                if !root.is_empty() && !writable_roots.iter().any(|r| r == root) {
+                    writable_roots.push(root.to_string());
+                }
+            }
+        }
+        let network_access = sw
+            .and_then(|o| o.get("network_access"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let exclude_tmpdir_env_var = sw
+            .and_then(|o| o.get("exclude_tmpdir_env_var"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let exclude_slash_tmp = sw
+            .and_then(|o| o.get("exclude_slash_tmp"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let policy = json!({
+            "type": "workspaceWrite",
+            "writableRoots": writable_roots,
+            "networkAccess": network_access,
+            "excludeTmpdirEnvVar": exclude_tmpdir_env_var,
+            "excludeSlashTmp": exclude_slash_tmp,
+        });
+        self.workspace_write_policy = Some(policy.clone());
+        Ok(policy)
+    }
+
+    async fn apply_turn_sandbox_change(
+        &mut self,
+        sandbox: Option<&str>,
+        control: &mut mpsc::Receiver<SessionCommand>,
+    ) -> Result<(), String> {
+        let Some(raw) = sandbox else {
+            return Ok(());
+        };
+        let tier = normalize_codex_sandbox(Some(raw));
+        let desired_mode = codex_thread_sandbox(tier);
+        let desired_approval = codex_approval_policy(Some(desired_mode));
+        let desired_plan = tier == CODEX_PLAN_MODE;
+        if self.current_sandbox_mode() == Some(desired_mode) {
+            self.approval_policy = desired_approval;
+            self.plan_mode = desired_plan;
+            return Ok(());
+        }
+        if cfg!(windows) {
+            return Err(crate::external_agents::session::acp::NEEDS_RECONNECT.to_string());
+        }
+        let policy = match desired_mode {
+            "danger-full-access" => json!({ "type": "dangerFullAccess" }),
+            "read-only" => json!({ "type": "readOnly" }),
+            "workspace-write" => match self.workspace_write_policy.clone() {
+                Some(cached) => cached,
+                None => self.resolve_workspace_write_policy(control).await?,
+            },
+            _ => return Err(crate::external_agents::session::acp::NEEDS_RECONNECT.to_string()),
+        };
+        self.approval_policy = desired_approval;
+        self.sandbox_policy = policy;
+        self.plan_mode = desired_plan;
+        Ok(())
+    }
+
+    async fn apply_developer_instructions_change(
+        &mut self,
+        desired_raw: &str,
+        control: &mut mpsc::Receiver<SessionCommand>,
+    ) -> Result<(), String> {
+        let desired = desired_raw.trim();
+        if desired == self.developer_instructions {
+            return Ok(());
+        }
+        if desired.is_empty() {
+            return Err(crate::external_agents::session::acp::NEEDS_RECONNECT.to_string());
+        }
+        let params = json!({
+            "threadId": self.thread_id,
+            "excludeTurns": true,
+            "config": self.mcp_config,
+            "developerInstructions": desired,
+        });
+        let resumed = self
+            .request_before_turn(
+                "thread/resume",
+                params,
+                CODEX_THREAD_RESUME_TIMEOUT,
+                control,
+            )
+            .await?;
+        if let Some(model) = resumed
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|m| !m.is_empty())
+        {
+            self.thread_model = Some(model.to_string());
+        }
+        self.developer_instructions = desired.to_string();
+        Ok(())
     }
 
     /// Run one turn over the live thread. Emits events into `events`; polls `control` so an
     /// incoming `Cancel` sends `turn/interrupt` (without killing the process). Does NOT close stdin.
+    async fn goal_request(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        timeout(CODEX_GOAL_RPC_TIMEOUT, self.request(method, params))
+            .await
+            .map_err(|_| format!("{method} 超时"))?
+            .map_err(|error| {
+                format!("无法使用 Codex 原生目标，请确认本机 CLI 支持目标功能。{error}")
+            })
+    }
+
+    async fn prepare_goal(
+        &mut self,
+        command: GoalCommand<'_>,
+        delivery: &TurnDelivery,
+    ) -> Result<PreparedGoal, String> {
+        if let GoalCommand::Set(objective) = command {
+            if objective.chars().count() > MAX_OBJECTIVE_CHARS {
+                return Ok(PreparedGoal::Reply(format!(
+                    "目标最多 {MAX_OBJECTIVE_CHARS} 个字符。"
+                )));
+            }
+        }
+        let result = self
+            .goal_request("thread/goal/get", json!({"threadId": self.thread_id}))
+            .await?;
+        let goal = decode_goal(&result)?;
+        if command == GoalCommand::Clear || matches!(command, GoalCommand::Set(_)) {
+            if goal.is_some() {
+                delivery.mark_possibly_sent();
+                let cleared = self
+                    .goal_request(
+                        "thread/goal/clear",
+                        json!({"threadId": self.thread_id, "origin": "user"}),
+                    )
+                    .await?;
+                if cleared.get("cleared").and_then(Value::as_bool).is_none() {
+                    return Err("Codex 未确认清除目标".into());
+                }
+            }
+        }
+        match command {
+            GoalCommand::Set(objective) => {
+                delivery.mark_possibly_sent();
+                let result = self
+                    .goal_request(
+                        "thread/goal/set",
+                        json!({
+                            "threadId": self.thread_id, "objective": objective,
+                            "status": "paused", "origin": "user",
+                        }),
+                    )
+                    .await?;
+                decode_goal(&result)?.ok_or("Codex 未保存目标")?;
+                let text = format!(
+                    "This thread's goal is already set. Do not call create_goal. Start working on it now: {objective}"
+                );
+                Ok(PreparedGoal::Start(vec![
+                    json!({"type": "text", "text": text}),
+                ]))
+            }
+            GoalCommand::Clear if goal.is_some() => {
+                Ok(PreparedGoal::Reply("已清除当前目标。".into()))
+            }
+            _ => {
+                let Some(goal) = goal else {
+                    return Ok(PreparedGoal::Reply(
+                        "当前会话暂无目标。用 `/goal 目标内容` 设置。".into(),
+                    ));
+                };
+                match command {
+                    GoalCommand::Pause if goal.is_active() => {
+                        delivery.mark_possibly_sent();
+                        let result = self
+                            .goal_request(
+                                "thread/goal/set",
+                                json!({"threadId": self.thread_id, "status": "paused", "origin": "user"}),
+                            )
+                            .await?;
+                        let goal = decode_goal(&result)?.ok_or("Codex 未返回当前目标")?;
+                        Ok(PreparedGoal::Reply(goal.summary()))
+                    }
+                    GoalCommand::Resume if !goal.is_active() && !goal.is_complete() => {
+                        Ok(PreparedGoal::Start(Vec::new()))
+                    }
+                    _ => Ok(PreparedGoal::Reply(goal.summary())),
+                }
+            }
+        }
+    }
+
     pub async fn run_turn(
         &mut self,
         delivery: &TurnDelivery,
@@ -2493,11 +2791,38 @@ impl CodexAppServerSession {
         turn_cancelled: Option<&tokio_util::sync::CancellationToken>,
     ) -> Result<(), String> {
         self.active_turn_id = None;
+        if let Some(command) = codex_terminal_command(prompt) {
+            let prefix = crate::external_agents::errors::CODEX_TERMINAL_COMMAND_PREFIX;
+            return Err(format!("{prefix}{command}"));
+        }
+        if let Some(tier) = self.pending_service_tier.take() {
+            self.service_tier = tier;
+        }
+        if let Some(desired) = self.pending_developer_instructions.take() {
+            self.apply_developer_instructions_change(&desired, control)
+                .await?;
+        }
+        if let Some(sandbox) = self.pending_sandbox.take() {
+            self.apply_turn_sandbox_change(sandbox.as_deref(), control)
+                .await?;
+        }
         let chosen_model = model.filter(|m| !m.is_empty() && *m != "default");
         let chosen_effort = normalize_codex_effort(reasoning);
         // 本轮计费基线：由本轮第一条 tokenUsage 定下，轮次之间不复用。
         let mut turn_state = CodexTurnState::default();
-        let mut input = if codex_skill_command(prompt).is_some() {
+        let mut goal = GoalRun::default();
+        let mut input = if let Some(command) = GoalCommand::parse(prompt) {
+            match self.prepare_goal(command, delivery).await? {
+                PreparedGoal::Reply(delta) => {
+                    let _ = events.send(UnifiedAgentEvent::TextDelta { delta }).await;
+                    return Ok(());
+                }
+                PreparedGoal::Start(input) => {
+                    goal.activate_on_start = true;
+                    input
+                }
+            }
+        } else if codex_skill_command(prompt).is_some() {
             // Resolve against this live session's working directory. The picker cache
             // is presentation data; only the runtime can authorize the skill path.
             let params = json!({"cwds":[self.cwd], "forceReload":true});
@@ -2516,7 +2841,10 @@ impl CodexAppServerSession {
                         Some(SessionCommand::Close) | None => return Err("closed".into()),
                         Some(SessionCommand::Steer { accepted, .. }) => { let _ = accepted.send(false); }
                         Some(SessionCommand::RunTurn { done, .. }) => { let _ = done.send(Err("session busy".into())); }
-                        Some(SessionCommand::StopTask { .. }) => {}
+                        Some(
+                            SessionCommand::StopTask { .. }
+                            | SessionCommand::StageCodexTurnOptions { .. },
+                        ) => {}
                     }
                 }
             };
@@ -2524,6 +2852,12 @@ impl CodexAppServerSession {
         } else {
             vec![json!({"type":"text", "text":prompt})]
         };
+        let staged_mentions = std::mem::take(&mut self.pending_mentions);
+        if !goal.activate_on_start && !is_compact_slash(prompt) {
+            for (name, path) in staged_mentions {
+                input.push(json!({"type": "mention", "name": name, "path": path}));
+            }
+        }
         if turn_cancelled.is_some_and(|token| token.is_cancelled()) {
             return Err("cancelled".into());
         }
@@ -2579,34 +2913,25 @@ impl CodexAppServerSession {
         let mut cancel_deadline: Option<tokio::time::Instant> = None;
         let mut interrupt_rpc_id: Option<u64> = None;
         let mut interrupt_acked = false;
-        let mut turn_settled = false;
+        let mut terminal_result = None;
         let mut turn_rpc_settled = false;
         loop {
             match control.try_recv() {
                 Ok(SessionCommand::Cancel) => {
-                    for (_, (_, _, accepted)) in pending_steers.drain() {
-                        let _ = accepted.send(false);
-                    }
-                    for (interaction_id, request) in pending_requests.drain() {
-                        if answer_pending_codex_request(&mut self.stdin, &request, None)
-                            .await
-                            .is_err()
-                        {
-                            return Err(
-                                crate::external_agents::session::live::CANCELLED_SESSION_LOST
-                                    .to_string(),
-                            );
-                        }
-                        let _ = events
-                            .send(UnifiedAgentEvent::InteractionResolved { interaction_id })
-                            .await;
-                    }
-                    if cancel_deadline.is_none() {
-                        cancel_deadline =
-                            Some(tokio::time::Instant::now() + CODEX_CANCEL_DRAIN_TIMEOUT);
-                    }
+                    goal.stop_result = Some(Err("cancelled".into()));
+                    cancel_deadline.get_or_insert_with(|| {
+                        tokio::time::Instant::now() + CODEX_CANCEL_DRAIN_TIMEOUT
+                    });
                 }
-                Ok(SessionCommand::Close) => return Err("closed".to_string()),
+                Ok(SessionCommand::Close) => {
+                    if !goal.owns_work() {
+                        return Err("closed".into());
+                    }
+                    goal.stop_result = Some(Err("closed".into()));
+                    cancel_deadline.get_or_insert_with(|| {
+                        tokio::time::Instant::now() + CODEX_CANCEL_DRAIN_TIMEOUT
+                    });
+                }
                 Ok(SessionCommand::Steer {
                     id,
                     text,
@@ -2614,6 +2939,18 @@ impl CodexAppServerSession {
                     kind: crate::external_agents::session::live::MessageInjectionKind::Steer,
                     accepted,
                 }) => {
+                    if let Some(command) =
+                        GoalCommand::parse(&text).filter(|_| steer_images.is_empty())
+                    {
+                        let _ = accepted.send(false);
+                        if command.interrupts_turn(goal.owns_work()) {
+                            goal.stop_result.get_or_insert(Err("cancelled".into()));
+                            cancel_deadline.get_or_insert_with(|| {
+                                tokio::time::Instant::now() + CODEX_CANCEL_DRAIN_TIMEOUT
+                            });
+                        }
+                        continue;
+                    }
                     // `turn/steer` 往**在飞的**这一轮追加用户输入（不新起一轮、不发
                     // turn/started）。`expectedTurnId` 是前置条件，必须等于服务端当前活跃的
                     // turn id —— 那是服务端给的字符串，不是我们的 JSON-RPC 请求 id，所以只能
@@ -2660,9 +2997,37 @@ impl CodexAppServerSession {
                         let _ = write_rpc(&mut self.stdin, iid, "turn/interrupt", params).await;
                     }
                 }
+                Ok(SessionCommand::StageCodexTurnOptions {
+                    developer_instructions,
+                    service_tier,
+                    mentions,
+                }) => {
+                    if let Some(instructions) = developer_instructions {
+                        self.pending_developer_instructions = Some(instructions);
+                    }
+                    self.pending_service_tier = Some(service_tier);
+                    self.pending_mentions = mentions;
+                }
                 Err(mpsc::error::TryRecvError::Empty) => {}
                 Err(mpsc::error::TryRecvError::Disconnected) => {
                     return Err("control channel closed".to_string())
+                }
+            }
+
+            if cancel_deadline.is_some() {
+                for (_, (_, _, accepted)) in pending_steers.drain() {
+                    let _ = accepted.send(false);
+                }
+                for (interaction_id, request) in pending_requests.drain() {
+                    answer_pending_codex_request(&mut self.stdin, &request, None)
+                        .await
+                        .map_err(|_| {
+                            crate::external_agents::session::live::CANCELLED_SESSION_LOST
+                                .to_string()
+                        })?;
+                    let _ = events
+                        .send(UnifiedAgentEvent::InteractionResolved { interaction_id })
+                        .await;
                 }
             }
 
@@ -2716,13 +3081,41 @@ impl CodexAppServerSession {
                 }
             }
 
+            let now = tokio::time::Instant::now();
+            if goal.activation.is_some_and(|(_, deadline)| now >= deadline) {
+                return Err(crate::external_agents::session::live::CANCELLED_SESSION_LOST.into());
+            }
+            if goal.hold_until.is_some_and(|deadline| now >= deadline) {
+                goal.hold_until = None;
+                goal.stop_result.get_or_insert(Ok(()));
+                cancel_deadline.get_or_insert(now + CODEX_CANCEL_DRAIN_TIMEOUT);
+            }
             if let Some(deadline) = cancel_deadline {
-                if tokio::time::Instant::now() >= deadline {
+                if now >= deadline {
                     return Err(
                         crate::external_agents::session::live::CANCELLED_SESSION_LOST.to_string(),
                     );
                 }
-                if interrupt_rpc_id.is_none() && !turn_settled {
+                goal.activate_on_start = false;
+                if goal.active && goal.activation.is_none() && goal.pause_rpc_id.is_none() {
+                    let id = self.next_id;
+                    self.next_id += 1;
+                    write_rpc(
+                        &mut self.stdin,
+                        id,
+                        "thread/goal/set",
+                        json!({
+                            "threadId": self.thread_id, "status": "paused",
+                            "origin": "automatic",
+                        }),
+                    )
+                    .await
+                    .map_err(|_| {
+                        crate::external_agents::session::live::CANCELLED_SESSION_LOST.to_string()
+                    })?;
+                    goal.pause_rpc_id = Some(id);
+                }
+                if !goal.owns_work() && interrupt_rpc_id.is_none() {
                     if let Some(active_turn) = self.active_turn_id.clone() {
                         let iid = self.next_id;
                         self.next_id += 1;
@@ -2742,6 +3135,15 @@ impl CodexAppServerSession {
                         }
                         interrupt_rpc_id = Some(iid);
                     }
+                }
+            }
+
+            if terminal_result.is_some() && !goal.owns_work() {
+                if cancel_deadline.is_none() {
+                    return terminal_result.take().unwrap();
+                }
+                if turn_rpc_settled && interrupt_rpc_id.is_none_or(|_| interrupt_acked) {
+                    return goal.stop_result.unwrap_or_else(|| Err("cancelled".into()));
                 }
             }
 
@@ -2863,6 +3265,21 @@ impl CodexAppServerSession {
                     }
                     continue;
                 }
+                match method {
+                    "thread/goal/updated" => {
+                        goal.active = decode_goal(&params)?.is_some_and(|goal| goal.is_active());
+                        if !goal.active {
+                            goal.hold_until = None;
+                        }
+                        continue;
+                    }
+                    "thread/goal/cleared" => {
+                        goal.active = false;
+                        goal.hold_until = None;
+                        continue;
+                    }
+                    _ => {}
+                }
                 if method == "turn/completed"
                     && (params
                         .pointer("/turn/id")
@@ -2885,6 +3302,16 @@ impl CodexAppServerSession {
                         .ok_or("Codex turn/started is missing turn identity")?;
                     if !self.seen_turn_ids.insert(turn.to_string()) {
                         continue;
+                    }
+                    if terminal_result.is_some() {
+                        terminal_result = None;
+                        goal.hold_until = None;
+                        interrupt_rpc_id = None;
+                        interrupt_acked = false;
+                        turn_state = CodexTurnState {
+                            billing_base: turn_state.billing_base.take(),
+                            ..CodexTurnState::default()
+                        };
                     }
                     self.active_turn_id = Some(turn.to_string());
                 }
@@ -2914,27 +3341,23 @@ impl CodexAppServerSession {
                     CodexMapResult::Continue => {}
                     CodexMapResult::TurnEnded => {
                         self.active_turn_id = None;
-                        if cancel_deadline.is_some() {
-                            turn_settled = true;
-                            if turn_rpc_settled && interrupt_rpc_id.is_none_or(|_| interrupt_acked)
-                            {
-                                return Err("cancelled".to_string());
-                            }
-                        } else {
-                            return Ok(());
+                        terminal_result = Some(Ok(()));
+                        if cancel_deadline.is_none() && goal.active {
+                            goal.hold_until =
+                                Some(tokio::time::Instant::now() + CODEX_GOAL_CONTINUATION_WAIT);
                         }
                     }
                     CodexMapResult::TurnFailed(message) => {
-                        self.active_turn_id = None;
-                        if cancel_deadline.is_some() {
-                            turn_settled = true;
-                            if turn_rpc_settled && interrupt_rpc_id.is_none_or(|_| interrupt_acked)
-                            {
-                                return Err("cancelled".to_string());
-                            }
-                        } else {
-                            return Err(message);
+                        if cancel_deadline.is_none() && goal.owns_work() {
+                            goal.stop_result = Some(Err(message.clone()));
+                            cancel_deadline =
+                                Some(tokio::time::Instant::now() + CODEX_CANCEL_DRAIN_TIMEOUT);
                         }
+                        if cancel_deadline.is_some() && method != "turn/completed" {
+                            continue;
+                        }
+                        self.active_turn_id = None;
+                        terminal_result = Some(Err(message));
                     }
                 }
                 continue;
@@ -2943,11 +3366,47 @@ impl CodexAppServerSession {
                 unreachable!()
             };
             if let Some(rpc_id) = id.as_u64() {
+                if goal.activation.is_some_and(|(id, _)| id == rpc_id) {
+                    goal.activation = None;
+                    match outcome.map_err(codex_error_message).and_then(decode_goal) {
+                        Ok(Some(native)) => {
+                            goal.active = native.is_active();
+                            if goal.active && terminal_result.is_some() && cancel_deadline.is_none()
+                            {
+                                goal.hold_until = Some(
+                                    tokio::time::Instant::now() + CODEX_GOAL_CONTINUATION_WAIT,
+                                );
+                            }
+                        }
+                        Ok(None) => {
+                            goal.stop_result = Some(Err("Codex 未激活目标".into()));
+                            cancel_deadline.get_or_insert(
+                                tokio::time::Instant::now() + CODEX_CANCEL_DRAIN_TIMEOUT,
+                            );
+                        }
+                        Err(error) => {
+                            goal.stop_result = Some(Err(format!("Codex 目标激活失败：{error}")));
+                            cancel_deadline.get_or_insert(
+                                tokio::time::Instant::now() + CODEX_CANCEL_DRAIN_TIMEOUT,
+                            );
+                        }
+                    }
+                    continue;
+                }
+                if goal.pause_rpc_id == Some(rpc_id) {
+                    goal.pause_rpc_id = None;
+                    if !matches!(outcome.ok().and_then(|result| decode_goal(result).ok()), Some(Some(native)) if !native.is_active())
+                    {
+                        return Err(
+                            crate::external_agents::session::live::CANCELLED_SESSION_LOST
+                                .to_string(),
+                        );
+                    }
+                    goal.active = false;
+                    continue;
+                }
                 if interrupt_rpc_id == Some(rpc_id) {
                     interrupt_acked = true;
-                    if turn_settled && turn_rpc_settled {
-                        return Err("cancelled".to_string());
-                    }
                     continue;
                 }
                 if let Some((steer_id, steer_text, accepted)) = pending_steers.remove(&rpc_id) {
@@ -2975,19 +3434,14 @@ impl CodexAppServerSession {
                         .and_then(Value::as_str)
                         .filter(|id| !id.is_empty())
                     {
-                        if self.active_turn_id.is_none() {
-                            self.seen_turn_ids.insert(turn.to_string());
+                        if self.active_turn_id.is_none()
+                            && self.seen_turn_ids.insert(turn.to_string())
+                        {
                             self.active_turn_id = Some(turn.to_string());
                         }
                     }
-                    if turn_settled && interrupt_rpc_id.is_none_or(|_| interrupt_acked) {
-                        return Err("cancelled".to_string());
-                    }
                 } else {
-                    turn_settled = true;
-                    if interrupt_rpc_id.is_none_or(|_| interrupt_acked) {
-                        return Err("cancelled".to_string());
-                    }
+                    terminal_result = Some(Err("cancelled".into()));
                 }
                 continue;
             }
@@ -3002,6 +3456,7 @@ impl CodexAppServerSession {
                         return Err("Codex turn/start returned a different active turn".into())
                     }
                     Some(_) => {}
+                    None if terminal_result.is_some() && self.seen_turn_ids.contains(turn) => {}
                     None => {
                         if !self.seen_turn_ids.insert(turn.to_string()) {
                             return Err("Codex turn/start reused an earlier turn id".into());
@@ -3011,6 +3466,19 @@ impl CodexAppServerSession {
                 }
             } else if !is_compact_slash(prompt) || !result.is_object() {
                 return Err("Codex turn/start response is missing turn identity".into());
+            }
+            if goal.activate_on_start {
+                goal.activate_on_start = false;
+                let id = self.next_id;
+                self.next_id += 1;
+                write_rpc(
+                    &mut self.stdin,
+                    id,
+                    "thread/goal/set",
+                    json!({"threadId": self.thread_id, "status": "active", "origin": "user"}),
+                )
+                .await?;
+                goal.activation = Some((id, tokio::time::Instant::now() + CODEX_GOAL_RPC_TIMEOUT));
             }
             // Response to turn/start (or a stale id): the turn is now running — keep reading.
         }
@@ -3031,6 +3499,32 @@ impl CodexAppServerSession {
 }
 
 const CODEX_CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_millis(1_200);
+const CODEX_GOAL_CONTINUATION_WAIT: Duration = Duration::from_secs(5);
+const CODEX_GOAL_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+
+enum PreparedGoal {
+    Reply(String),
+    Start(Vec<Value>),
+}
+
+#[derive(Default)]
+struct GoalRun {
+    activate_on_start: bool,
+    activation: Option<(u64, tokio::time::Instant)>,
+    active: bool,
+    hold_until: Option<tokio::time::Instant>,
+    pause_rpc_id: Option<u64>,
+    stop_result: Option<Result<(), String>>,
+}
+
+impl GoalRun {
+    fn owns_work(&self) -> bool {
+        self.activate_on_start
+            || self.activation.is_some()
+            || self.active
+            || self.pause_rpc_id.is_some()
+    }
+}
 
 struct CodexPendingRequest {
     id: Value,
@@ -3302,6 +3796,66 @@ async fn read_until_response(
     }
 }
 
+async fn pause_goal_before_resume(
+    reader: &mut Lines<BufReader<AgentStdout>>,
+    stdin: &mut AgentStdin,
+    next_id: &mut u64,
+    thread_id: &str,
+) -> Result<(), String> {
+    // Native goal RPCs require a persisted UUID. Non-native IDs are handled by
+    // the existing thread/resume recovery path.
+    if uuid::Uuid::parse_str(thread_id).is_err() {
+        return Ok(());
+    }
+    let get_id = *next_id;
+    *next_id += 1;
+    write_rpc(
+        stdin,
+        get_id,
+        "thread/goal/get",
+        json!({"threadId": thread_id}),
+    )
+    .await?;
+    let response = match read_until_response(reader, stdin, get_id, CODEX_GOAL_RPC_TIMEOUT).await {
+        Ok(response) => response,
+        Err(error) => {
+            let lower = error.to_ascii_lowercase();
+            // Older binaries and missing threads use the normal resume path.
+            if lower.contains("unknown variant `thread/goal/get`")
+                || lower.contains("method not found")
+                || lower.contains("unknown method")
+                || lower.contains("goals feature is disabled")
+                || lower.contains("thread not found:")
+                || lower.contains("ephemeral thread does not support goals")
+                || crate::external_agents::errors::is_archived_codex_thread_error(&error)
+            {
+                return Ok(());
+            }
+            return Err(format!("Codex 恢复前读取目标失败：{error}"));
+        }
+    };
+    if decode_goal(&response)?.is_none_or(|goal| !goal.is_active()) {
+        return Ok(());
+    }
+    // An active persisted goal can start a turn during thread/resume, before a
+    // Kivio run exists to apply the selected settings or own its output.
+    let pause_id = *next_id;
+    *next_id += 1;
+    write_rpc(
+        stdin,
+        pause_id,
+        "thread/goal/set",
+        json!({"threadId": thread_id, "status": "paused", "origin": "automatic"}),
+    )
+    .await?;
+    let result = read_until_response(reader, stdin, pause_id, CODEX_GOAL_RPC_TIMEOUT).await?;
+    if decode_goal(&result)?.is_some_and(|goal| !goal.is_active()) {
+        Ok(())
+    } else {
+        Err("Codex 恢复前未确认暂停目标".into())
+    }
+}
+
 async fn reject_unattended_request(
     stdin: &mut AgentStdin,
     method: &str,
@@ -3400,34 +3954,52 @@ async fn ensure_windows_sandbox_inner(
     }
 }
 
-/// Curated codex built-in slash commands (not exposed via any list RPC). Merged with the
-/// dynamic `skills/list` results for the slash popover.
-const CODEX_BUILTIN_COMMANDS: &[(&str, &str)] = &[
-    ("compact", "压缩对话历史"),
-    ("diff", "查看改动 diff"),
-    ("init", "生成 AGENTS.md"),
-    ("model", "切换模型"),
-    ("approvals", "审批策略"),
-    ("review", "审查改动"),
-    ("status", "会话状态"),
-    ("mcp", "MCP server 状态"),
-    ("new", "新会话"),
-    ("undo", "撤销上一步"),
+// The terminal dispatches these commands itself; turn/start cannot execute them.
+// Keep them out of the picker and don't send their text to the model by accident.
+const CODEX_TERMINAL_COMMANDS: &[&str] = &[
+    "approvals",
+    "diff",
+    "init",
+    "mcp",
+    "model",
+    "new",
+    "review",
+    "status",
+    "undo",
 ];
 
-pub(crate) fn codex_skill_command(prompt: &str) -> Option<&str> {
+fn codex_command_name(prompt: &str) -> Option<&str> {
     let prompt = prompt.trim_start();
     let range = crate::chat::slash_commands::command_ranges(prompt)
         .into_iter()
         .next()?;
-    if range.start != 0 {
-        return None;
-    }
-    let name = &prompt[1..range.end];
-    (!CODEX_BUILTIN_COMMANDS
+    (range.start == 0).then(|| &prompt[1..range.end])
+}
+
+fn is_codex_terminal_command(name: &str) -> bool {
+    CODEX_TERMINAL_COMMANDS
         .iter()
-        .any(|(builtin, _)| name.eq_ignore_ascii_case(builtin)))
-    .then_some(name)
+        .any(|command| name.eq_ignore_ascii_case(command))
+}
+
+fn codex_terminal_command(prompt: &str) -> Option<&str> {
+    codex_command_name(prompt).filter(|name| is_codex_terminal_command(name))
+}
+
+pub(crate) fn codex_skill_command(prompt: &str) -> Option<&str> {
+    codex_command_name(prompt).filter(|name| {
+        !name.eq_ignore_ascii_case("compact")
+            && !name.eq_ignore_ascii_case("goal")
+            && !is_codex_terminal_command(name)
+    })
+}
+
+pub(crate) fn is_codex_goal_command(prompt: &str) -> bool {
+    GoalCommand::parse(prompt).is_some()
+}
+
+pub(crate) fn is_codex_goal_control(prompt: &str) -> bool {
+    GoalCommand::parse(prompt).is_some_and(|command| command.interrupts_turn(true))
 }
 
 fn available_codex_skills(catalog: &Value) -> impl Iterator<Item = (&str, &str, &Value)> {
@@ -3976,16 +4548,22 @@ pub async fn detect_codex_commands(
     cwd: &Path,
     timeout_secs: u64,
 ) -> Option<Vec<ExternalCliSlashCommand>> {
-    let mut out: Vec<ExternalCliSlashCommand> = CODEX_BUILTIN_COMMANDS
-        .iter()
-        .map(|(name, desc)| ExternalCliSlashCommand {
+    let mut out = vec![
+        ExternalCliSlashCommand {
             is_skill: false,
-            slash: format!("/{name}"),
-            name: (*name).to_string(),
-            description: Some((*desc).to_string()),
+            slash: "/compact".into(),
+            name: "compact".into(),
+            description: Some("压缩对话历史".into()),
             argument_hint: None,
-        })
-        .collect();
+        },
+        ExternalCliSlashCommand {
+            is_skill: false,
+            slash: "/goal".into(),
+            name: "goal".into(),
+            description: Some("查看或设置 Codex 持续执行的目标".into()),
+            argument_hint: Some("目标内容 | pause | resume | clear".into()),
+        },
+    ];
 
     // Best-effort: pull skills via the app-server. Failure leaves just the built-ins.
     if let Ok(mut child) = crate::external_agents::spawn::AgentChild::spawn(
@@ -4027,7 +4605,9 @@ pub async fn detect_codex_commands(
                 if let Ok(result) = read_until_response(&mut reader, &mut stdin, 2, overall).await {
                     let mut seen: HashSet<String> = out.iter().map(|c| c.name.clone()).collect();
                     for (name, _, skill) in available_codex_skills(&result) {
-                        if seen.insert(name.to_string()) {
+                        if !is_codex_terminal_command(name)
+                            && seen.insert(name.to_ascii_lowercase())
+                        {
                             out.push(ExternalCliSlashCommand {
                                 is_skill: true,
                                 slash: format!("/{name}"),
@@ -4050,6 +4630,381 @@ pub async fn detect_codex_commands(
 
     out.sort_by(|a, b| a.name.cmp(&b.name));
     Some(out)
+}
+
+/// Probe Codex `app-server` for installed plugins, connectors/apps, and MCP server statuses.
+pub(crate) async fn detect_codex_composer_plugins(
+    resolved_bin: &Path,
+    cwd: &Path,
+    timeout_secs: u64,
+) -> Option<Vec<crate::external_agents::composer_plugins::ComposerPluginItem>> {
+    use crate::external_agents::composer_plugins::{
+        resolve_icon_candidate, resolve_plugin_dir_icons, ComposerPluginItem,
+    };
+
+    let codex_home = std::env::var_os("CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| directories::BaseDirs::new().map(|b| b.home_dir().join(".codex")));
+
+    let safe_cwd = if cwd.is_dir() {
+        cwd.to_path_buf()
+    } else {
+        directories::BaseDirs::new()
+            .map(|b| b.home_dir().to_path_buf())
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(std::env::temp_dir)
+    };
+
+    let mut child = crate::external_agents::spawn::AgentChild::spawn(
+        codex_cli_command(resolved_bin)
+            .arg("app-server")
+            .current_dir(&safe_cwd)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .no_console_window()
+            .kill_on_drop(true),
+    )
+    .ok()?;
+
+    let mut out = Vec::new();
+    let mut ok_probed = false;
+    if let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) {
+        let mut reader = BufReader::new(stdout).lines();
+        let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
+        let remaining = || deadline.saturating_duration_since(std::time::Instant::now());
+        let cli_cwd = crate::external_agents::wsl::path_for_cli(resolved_bin, &safe_cwd);
+        let init_ok = write_rpc(
+            &mut stdin,
+            1,
+            "initialize",
+            json!({
+                "clientInfo": { "name": "kivio", "title": "kivio", "version": "0" },
+                "capabilities": { "experimentalApi": true }
+            }),
+        )
+        .await
+        .is_ok()
+            && read_until_response(&mut reader, &mut stdin, 1, remaining())
+                .await
+                .is_ok()
+            && write_rpc_notification(&mut stdin, "initialized", json!({}))
+                .await
+                .is_ok();
+
+        if init_ok {
+            // Read each RPC sequentially: `read_until_response` discards intermediate frames
+            // whose id != target_id, and `config/read` avoids spawning heavy stdio MCP servers
+            // (unlike `mcpServerStatus/list`, which blocks booting `node_repl`).
+            let plugins_res = if write_rpc(
+                &mut stdin,
+                2,
+                "plugin/installed",
+                json!({ "cwds": [cli_cwd] }),
+            )
+            .await
+            .is_ok()
+            {
+                read_until_response(&mut reader, &mut stdin, 2, remaining())
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            let apps_res = if write_rpc(&mut stdin, 3, "app/installed", json!({}))
+                .await
+                .is_ok()
+            {
+                read_until_response(&mut reader, &mut stdin, 3, remaining())
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            let cfg_res = if write_rpc(&mut stdin, 4, "config/read", json!({}))
+                .await
+                .is_ok()
+            {
+                read_until_response(&mut reader, &mut stdin, 4, remaining())
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+
+            if plugins_res.is_some() || apps_res.is_some() || cfg_res.is_some() {
+                ok_probed = true;
+            }
+
+            let mut installed_apps: HashMap<String, (String, String, bool, bool)> = HashMap::new();
+            if let Some(apps_val) = apps_res {
+                if let Some(apps) = apps_val.get("apps").and_then(Value::as_array) {
+                    for app in apps {
+                        let Some(app_id) = app.get("id").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let name = app
+                            .get("runtimeName")
+                            .and_then(Value::as_str)
+                            .unwrap_or(app_id)
+                            .trim();
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let enabled = app.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                        let callable = app.get("callable").and_then(Value::as_bool).unwrap_or(true);
+                        installed_apps.insert(
+                            name.to_lowercase(),
+                            (app_id.to_string(), name.to_string(), enabled, callable),
+                        );
+                        installed_apps.insert(
+                            app_id.to_lowercase(),
+                            (app_id.to_string(), name.to_string(), enabled, callable),
+                        );
+                    }
+                }
+            }
+
+            let mut seen_names = HashSet::new();
+            let mut matched_app_ids = HashSet::new();
+
+            if let Some(plugins_val) = plugins_res {
+                if let Some(markets) = plugins_val.get("marketplaces").and_then(Value::as_array) {
+                    for market in markets {
+                        let Some(plugins) = market.get("plugins").and_then(Value::as_array) else {
+                            continue;
+                        };
+                        for plugin in plugins {
+                            if plugin.get("installed").and_then(Value::as_bool) == Some(false) {
+                                continue;
+                            }
+                            let Some(plugin_id) = plugin.get("id").and_then(Value::as_str) else {
+                                continue;
+                            };
+                            let raw_name = plugin
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or(plugin_id)
+                                .trim();
+                            let iface = plugin.get("interface").filter(|v| !v.is_null());
+                            // Skip internal headless plumbing bundles without display metadata
+                            if iface.is_none()
+                                && matches!(raw_name, "codex-app-tools" | "unified-computer-use")
+                            {
+                                continue;
+                            }
+                            let display_name = iface
+                                .and_then(|i| i.get("displayName"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(raw_name);
+                            if !seen_names.insert(display_name.to_lowercase()) {
+                                continue;
+                            }
+
+                            let enabled = plugin
+                                .get("enabled")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(true);
+                            let app_match = installed_apps
+                                .get(&display_name.to_lowercase())
+                                .or_else(|| {
+                                    raw_name.strip_prefix("app-").and_then(|hex| {
+                                        installed_apps.get(&format!("asdk_app_{hex}"))
+                                    })
+                                })
+                                .or_else(|| {
+                                    (raw_name == "openai-developers")
+                                        .then(|| installed_apps.get("openai platform"))
+                                        .flatten()
+                                });
+                            if let Some((aid, _, _, _)) = app_match {
+                                matched_app_ids.insert(aid.clone());
+                            }
+                            let status = if !enabled || app_match.is_some_and(|(_, _, en, _)| !*en)
+                            {
+                                "disabled"
+                            } else if app_match.is_some_and(|(_, _, _, callable)| !*callable)
+                                || (raw_name.starts_with("app-") && app_match.is_none())
+                            {
+                                "needs_auth"
+                            } else {
+                                "connected"
+                            };
+
+                            let local_pkg_dir = plugin
+                                .get("source")
+                                .and_then(|s| s.get("path"))
+                                .and_then(Value::as_str)
+                                .map(PathBuf::from)
+                                .or_else(|| {
+                                    let ver = plugin.get("localVersion").and_then(Value::as_str)?;
+                                    let (pkg_name, mkt_name) = plugin_id.split_once('@')?;
+                                    Some(
+                                        codex_home
+                                            .as_ref()?
+                                            .join("plugins")
+                                            .join("cache")
+                                            .join(mkt_name)
+                                            .join(pkg_name)
+                                            .join(ver),
+                                    )
+                                });
+                            let (cached_light, cached_dark) = local_pkg_dir
+                                .as_deref()
+                                .map(resolve_plugin_dir_icons)
+                                .unwrap_or((None, None));
+
+                            let icon_url = iface
+                                .and_then(|i| {
+                                    resolve_icon_candidate(
+                                        i.get("composerIcon").and_then(Value::as_str),
+                                    )
+                                    .or_else(|| {
+                                        resolve_icon_candidate(
+                                            i.get("logo").and_then(Value::as_str),
+                                        )
+                                    })
+                                })
+                                .or(cached_light)
+                                .or_else(|| {
+                                    iface.and_then(|i| {
+                                        resolve_icon_candidate(
+                                            i.get("composerIconUrl").and_then(Value::as_str),
+                                        )
+                                        .or_else(|| {
+                                            resolve_icon_candidate(
+                                                i.get("logoUrl").and_then(Value::as_str),
+                                            )
+                                        })
+                                    })
+                                });
+                            let icon_dark_url = iface
+                                .and_then(|i| {
+                                    resolve_icon_candidate(
+                                        i.get("logoDark").and_then(Value::as_str),
+                                    )
+                                })
+                                .or(cached_dark)
+                                .or_else(|| {
+                                    iface.and_then(|i| {
+                                        resolve_icon_candidate(
+                                            i.get("logoUrlDark").and_then(Value::as_str),
+                                        )
+                                    })
+                                });
+                            let desc = iface
+                                .and_then(|i| {
+                                    i.get("shortDescription")
+                                        .or_else(|| i.get("longDescription"))
+                                })
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string);
+                            let slug = (!raw_name.starts_with("app-")
+                                && !raw_name.eq_ignore_ascii_case(display_name))
+                            .then(|| raw_name.to_string());
+
+                            out.push(ComposerPluginItem {
+                                id: format!("codex-plugin:{plugin_id}"),
+                                name: display_name.to_string(),
+                                slug,
+                                kind: "plugin".into(),
+                                status: status.into(),
+                                description: desc,
+                                icon_url,
+                                icon_dark_url,
+                                mention_uri: Some(format!("plugin://{plugin_id}")),
+                                settings_target: "cli".into(),
+                                settings_plugin_id: None,
+                                runtime_ref_id: Some(plugin_id.to_string()),
+                            });
+                        }
+                    }
+                }
+            }
+
+            // Include user-facing standalone connectors/apps not already represented by a plugin
+            for (key, (app_id, orig_name, enabled, callable)) in &installed_apps {
+                if key == &app_id.to_lowercase()
+                    || app_id.starts_with("connector_openai_")
+                    || matched_app_ids.contains(app_id)
+                {
+                    continue;
+                }
+                if !seen_names.insert(key.clone()) {
+                    continue;
+                }
+                matched_app_ids.insert(app_id.clone());
+                let status = if !*enabled {
+                    "disabled"
+                } else if !*callable {
+                    "needs_auth"
+                } else {
+                    "connected"
+                };
+                out.push(ComposerPluginItem {
+                    id: format!("codex-app:{app_id}"),
+                    name: orig_name.clone(),
+                    slug: None,
+                    kind: "plugin".into(),
+                    status: status.into(),
+                    description: None,
+                    icon_url: None,
+                    icon_dark_url: None,
+                    mention_uri: Some(format!("app://{app_id}")),
+                    settings_target: "cli".into(),
+                    settings_plugin_id: None,
+                    runtime_ref_id: Some(app_id.clone()),
+                });
+            }
+
+            if let Some(cfg_val) = cfg_res {
+                if let Some(servers) = cfg_val
+                    .get("config")
+                    .and_then(|c| c.get("mcp_servers"))
+                    .and_then(Value::as_object)
+                {
+                    for (raw_name, srv) in servers {
+                        let name = raw_name.trim();
+                        if name.is_empty()
+                            || name.eq_ignore_ascii_case(crate::app_mcp::SERVER_NAME)
+                            || matches!(name, "codex_app" | "codex_apps" | "cua_repl" | "node_repl")
+                            || !seen_names.insert(name.to_lowercase())
+                        {
+                            continue;
+                        }
+                        let enabled = srv.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                        let desc = srv
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .or_else(|| srv.get("command").and_then(Value::as_str))
+                            .map(str::to_string);
+                        out.push(ComposerPluginItem {
+                            id: format!("codex-mcp:{name}"),
+                            name: name.to_string(),
+                            slug: None,
+                            kind: "mcp".into(),
+                            status: if enabled { "connected" } else { "disabled" }.into(),
+                            description: desc,
+                            icon_url: None,
+                            icon_dark_url: None,
+                            mention_uri: None,
+                            settings_target: "cli".into(),
+                            settings_plugin_id: None,
+                            runtime_ref_id: Some(name.to_string()),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+    ok_probed.then_some(out)
 }
 
 /// Spawn the actor task that owns a connected session and serves `SessionCommand`s.
@@ -4083,7 +5038,7 @@ pub fn spawn_codex_session_actor(
                         let _ = done.send(Err("cancelled".into()));
                         continue;
                     }
-                    session.apply_turn_sandbox(sandbox.as_deref());
+                    session.pending_sandbox = Some(sandbox);
                     // Invariant (A4): `run_turn` sends every `event` before returning, and mpsc
                     // preserves order, so the caller's post-`done` drain sees them all. `done.send`
                     // stays LAST.
@@ -4120,6 +5075,17 @@ pub fn spawn_codex_session_actor(
                 SessionCommand::Cancel => {} // no active turn between turns
                 // codex 无后台任务协议，忽略。
                 SessionCommand::StopTask { .. } => {}
+                SessionCommand::StageCodexTurnOptions {
+                    developer_instructions,
+                    service_tier,
+                    mentions,
+                } => {
+                    if let Some(instructions) = developer_instructions {
+                        session.pending_developer_instructions = Some(instructions);
+                    }
+                    session.pending_service_tier = Some(service_tier);
+                    session.pending_mentions = mentions;
+                }
                 SessionCommand::Close => {
                     session.close().await;
                     return;
@@ -4429,6 +5395,9 @@ mod tests {
                 seen_turn_ids: HashSet::new(), child_threads: CodexChildThreads::default(), approval_policy: "never",
                 sandbox_policy: json!({"type":"dangerFullAccess"}), plan_mode: false,
                 thread_model: None, service_tier: None,
+                workspace_write_policy: None, pending_sandbox: None, pending_service_tier: None,
+                mcp_config: json!({}), developer_instructions: String::new(), pending_developer_instructions: None,
+                pending_mentions: Vec::new(),
             };
             session.request("initialize", json!({"SECRET-key":"SECRET-handshake"})).await.unwrap();
             spawn_codex_session_actor(session)
@@ -4532,6 +5501,13 @@ mod tests {
                 plan_mode: false,
                 thread_model: None,
                 service_tier: None,
+                workspace_write_policy: None,
+                pending_sandbox: None,
+                pending_service_tier: None,
+                mcp_config: json!({}),
+                developer_instructions: String::new(),
+                pending_developer_instructions: None,
+                pending_mentions: Vec::new(),
             };
             session.request("initialize", json!({})).await.unwrap();
             let (events, mut output) = mpsc::channel(32);
@@ -4709,6 +5685,13 @@ mod tests {
                 plan_mode: false,
                 thread_model: None,
                 service_tier: None,
+                workspace_write_policy: None,
+                pending_sandbox: None,
+                pending_service_tier: None,
+                mcp_config: json!({}),
+                developer_instructions: String::new(),
+                pending_developer_instructions: None,
+                pending_mentions: Vec::new(),
             };
             let (events, mut event_rx) = mpsc::channel(32);
             let (_control_tx, mut control) = mpsc::channel(8);
@@ -5035,6 +6018,13 @@ mod tests {
                 plan_mode: false,
                 thread_model: None,
                 service_tier: None,
+                workspace_write_policy: None,
+                pending_sandbox: None,
+                pending_service_tier: None,
+                mcp_config: json!({}),
+                developer_instructions: String::new(),
+                pending_developer_instructions: None,
+                pending_mentions: Vec::new(),
             };
             let (events, mut event_rx) = mpsc::channel(32);
             let (_control_tx, mut control) = mpsc::channel(8);
@@ -5634,8 +6624,8 @@ mod tests {
         for c in cmds.iter().take(12) {
             eprintln!("  {}", c.slash);
         }
-        // At least the curated built-ins must be present.
         assert!(cmds.iter().any(|c| c.name == "compact"));
+        assert!(cmds.iter().all(|c| !is_codex_terminal_command(&c.name)));
     }
 
     #[test]
@@ -6525,10 +7515,28 @@ mod tests {
     }
 
     #[test]
+    fn codex_terminal_commands_are_not_treated_as_skills() {
+        for prompt in ["/MODEL", "/diff", "/new"] {
+            assert!(codex_terminal_command(prompt).is_some(), "{prompt}");
+            assert_eq!(codex_skill_command(prompt), None, "{prompt}");
+        }
+        for prompt in [
+            "/compact",
+            "/goal finish",
+            "/wizard",
+            "`/goal`",
+            "/goal/file",
+        ] {
+            assert_eq!(codex_terminal_command(prompt), None, "{prompt}");
+        }
+    }
+
+    #[test]
     fn codex_skill_slash_keeps_ordinary_prompts_and_builtins_as_text() {
         for prompt in [
             "normal task",
             "/compact",
+            "/goal objective",
             "`/wizard`",
             "/wizard/file",
             "https://host/wizard",
@@ -7723,11 +8731,74 @@ mod tests {
         );
         std::io::stdout().flush().unwrap();
 
-        // Turn 2 on the same live session: verifies no leftover frames corrupt the next turn,
-        // and verifies collaborationMode switches from plan -> default when sandbox changes.
+        // Turn 2 on the same live session: verifies in-session `thread/resume` refreshes
+        // `developerInstructions` without restarting `app-server`, no leftover frames corrupt
+        // the next turn, and collaborationMode switches from plan -> default.
+        let resume2: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        assert_eq!(resume2["method"], "thread/resume");
+        assert_eq!(resume2["params"]["threadId"], "thr_live");
+        assert_eq!(
+            resume2["params"]["developerInstructions"],
+            "v2 instructions"
+        );
+        println!(
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": resume2["id"],
+                "result": { "thread": { "id": "thr_live" }, "model": "gpt-5.5" }
+            })
+        );
+        std::io::stdout().flush().unwrap();
+
+        let cfg2: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        assert_eq!(cfg2["method"], "config/read");
+        println!(
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": cfg2["id"],
+                "result": {
+                    "config": {
+                        "sandbox_workspace_write": {
+                            "writable_roots": ["/extra/root"],
+                            "network_access": true,
+                            "exclude_tmpdir_env_var": false,
+                            "exclude_slash_tmp": false
+                        }
+                    }
+                }
+            })
+        );
+        std::io::stdout().flush().unwrap();
+
+        let reqs2: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        assert_eq!(reqs2["method"], "configRequirements/read");
+        println!(
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": reqs2["id"],
+                "result": { "requirements": null }
+            })
+        );
+        std::io::stdout().flush().unwrap();
+
         let start2: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
         assert_eq!(start2["method"], "turn/start");
         assert_eq!(start2["params"]["collaborationMode"]["mode"], "default");
+        assert_eq!(start2["params"]["approvalPolicy"], "on-request");
+        assert_eq!(start2["params"]["serviceTier"], "fast");
+        assert_eq!(
+            start2["params"]["sandboxPolicy"],
+            json!({
+                "type": "workspaceWrite",
+                "writableRoots": ["/extra/root"],
+                "networkAccess": true,
+                "excludeTmpdirEnvVar": false,
+                "excludeSlashTmp": false
+            })
+        );
         println!(
             "{}",
             json!({
@@ -7765,6 +8836,12 @@ mod tests {
         // Turn 3: cancel followed by EOF without turn/completed -> CANCELLED_SESSION_LOST.
         let start3: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
         assert_eq!(start3["method"], "turn/start");
+        assert_eq!(start3["params"]["approvalPolicy"], "never");
+        assert_eq!(
+            start3["params"]["sandboxPolicy"],
+            json!({"type": "dangerFullAccess"})
+        );
+        assert!(start3["params"].get("serviceTier").is_none());
         std::process::exit(0);
     }
 
@@ -7810,6 +8887,13 @@ mod tests {
             plan_mode: true,
             thread_model: Some("gpt-5.5".into()),
             service_tier: None,
+            workspace_write_policy: None,
+            pending_sandbox: None,
+            pending_service_tier: None,
+            mcp_config: json!({"tools.update_plan.enabled": true}),
+            developer_instructions: "v1 instructions".into(),
+            pending_developer_instructions: None,
+            pending_mentions: Vec::new(),
         };
 
         let (commands, mut control) = mpsc::channel(8);
@@ -7835,52 +8919,66 @@ mod tests {
             .await;
         assert_eq!(res1, Err("cancelled".to_string()));
 
-        // Turn 2: switch from plan -> read-only in-session and reuse the exact same session.
-        session.apply_turn_sandbox(Some("read-only"));
-        assert!(!session.plan_mode);
-        let res2 = session
-            .run_turn(
-                &TurnDelivery::default(),
-                "continue",
-                None,
-                None,
-                &[],
-                &[],
-                &events,
-                &mut control,
-                None,
-                None,
-            )
-            .await;
-        assert_eq!(res2, Ok(()));
-        let mut text = String::new();
-        while let Ok(ev) = output.try_recv() {
-            if let UnifiedAgentEvent::TextItemDelta { delta, .. } = ev {
-                text.push_str(&delta);
+        // Turn 2: switch from plan -> workspace-write (resolved via config/read +
+        // configRequirements/read), set serviceTier = "fast", AND update developerInstructions
+        // in-session on the exact same `CodexAppServerSession` process.
+        #[cfg(not(windows))]
+        {
+            session.pending_sandbox = Some(Some("workspace-write".into()));
+            session.pending_service_tier = Some(Some("fast".into()));
+            session.pending_developer_instructions = Some("v2 instructions".into());
+            let res2 = session
+                .run_turn(
+                    &TurnDelivery::default(),
+                    "continue",
+                    None,
+                    None,
+                    &[],
+                    &[],
+                    &events,
+                    &mut control,
+                    None,
+                    None,
+                )
+                .await;
+            assert_eq!(res2, Ok(()));
+            assert!(!session.plan_mode);
+            assert_eq!(session.developer_instructions, "v2 instructions");
+            assert_eq!(session.service_tier.as_deref(), Some("fast"));
+            let mut text = String::new();
+            while let Ok(ev) = output.try_recv() {
+                if let UnifiedAgentEvent::TextItemDelta { delta, .. } = ev {
+                    text.push_str(&delta);
+                }
             }
-        }
-        assert_eq!(text, "reused ok");
+            assert_eq!(text, "reused ok");
 
-        // Turn 3: cancel when peer exits before turn/completed -> CANCELLED_SESSION_LOST.
-        commands.send(SessionCommand::Cancel).await.unwrap();
-        let res3 = session
-            .run_turn(
-                &TurnDelivery::default(),
-                "broken cancel",
-                None,
-                None,
-                &[],
-                &[],
-                &events,
-                &mut control,
-                None,
-                None,
-            )
-            .await;
-        assert_eq!(
-            res3,
-            Err(crate::external_agents::session::live::CANCELLED_SESSION_LOST.to_string())
-        );
+            // Turn 3: switch workspace-write -> danger-full-access, clear serviceTier -> None,
+            // verify matching `developer_instructions` sends zero extra `thread/resume` RPCs,
+            // and cancel when peer exits before turn/completed -> CANCELLED_SESSION_LOST.
+            session.pending_sandbox = Some(Some("danger-full-access".into()));
+            session.pending_service_tier = Some(None);
+            session.pending_developer_instructions = Some("v2 instructions".into());
+            commands.send(SessionCommand::Cancel).await.unwrap();
+            let res3 = session
+                .run_turn(
+                    &TurnDelivery::default(),
+                    "broken cancel",
+                    None,
+                    None,
+                    &[],
+                    &[],
+                    &events,
+                    &mut control,
+                    None,
+                    None,
+                )
+                .await;
+            assert_eq!(
+                res3,
+                Err(crate::external_agents::session::live::CANCELLED_SESSION_LOST.to_string())
+            );
+        }
         session.close().await;
     }
 }

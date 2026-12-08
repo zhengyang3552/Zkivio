@@ -1,13 +1,12 @@
 import { FolderIcon as Folder } from '../components/FileIcon'
 import { SidebarNavItem as NavRow } from '../components/SidebarNavItem'
 import { notifyError } from '../components/appNoticeStore'
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { save } from '@tauri-apps/plugin-dialog'
-import { ChevronRight, ChevronsDownUp, ChevronsUpDown, CircleArrowUp, FolderPlus, Layers, MoreHorizontal, Plus, Search, Settings, SquarePen } from 'lucide-react'
+import { ChevronRight, ChevronsDownUp, ChevronsUpDown, CircleArrowUp, FolderPlus, Layers, MoreHorizontal, Plus, Settings, SquarePen } from 'lucide-react'
 import type { ChatAssistant, ChatProject, ChatSet, ConversationListItem, ConversationSearchHit } from './types'
-import { HighlightText } from './searchHighlight'
-import { AgentIcon, ComposeIcon, ExtensionsIcon, KnowledgeIcon, MediaIcon, NotesIcon, PluginIcon, TasksIcon, SearchNavIcon } from '../settings/public/icons'
+import { AgentIcon, ComposeIcon, ExtensionsIcon, KnowledgeIcon, MediaIcon, NotesIcon, TasksIcon, SearchNavIcon } from '../settings/public/icons'
 import { ConversationList, type SidebarWaitKind } from './ConversationList'
 import { watchPendingDelegationParents } from './delegation'
 import { useTauriEvent } from './hooks/useTauriEvent'
@@ -25,8 +24,8 @@ import { SidebarAccountMenu } from './SidebarAccountMenu'
 import { VoiceTrigger } from './voice/VoiceTrigger'
 import { getSettingsCached, peekSettingsSnapshot } from '../api/settingsCache'
 import { IconButton } from '../components/Button'
-import { api } from '../api/tauri'
 import { Select } from '../settings/public/controls'
+import { getSharedAppUpdateStore } from '../settings/public/updates'
 import { chatApi, type SidebarConversations } from './api'
 import { applyIdOrder, moveIdToIndex } from '../utils/pointerReorder'
 import { useInsertionReorder } from '../utils/insertionReorder'
@@ -41,12 +40,11 @@ import { UserAvatar } from './UserAvatar'
 import { i18n, useT, type I18n, type Lang } from '../components/i18n'
 import { conversationMarkdownFilename } from './conversationExport'
 import { displayConversationTitle, isPlaceholderTitle, isProvisionalTitle } from './conversationTitle'
-import { SwapTitle } from './SwapTitle'
 import { ProjectIcon } from './ProjectIcon'
 import { confirmDialog } from '../components/dialogQueue'
 import { SidebarBotsSection } from './bots/SidebarBotsSection'
 import { useBotsSnapshot } from './bots/botsStore'
-import type { BotSummary } from '../api/botContracts'
+import { ConversationSearchDialog } from './ConversationSearchDialog'
 
 function resolveChatUserProfile(
   chat?: { userDisplayName?: string; userAvatar?: string } | null,
@@ -135,24 +133,6 @@ function partitionPinnedFirst(
   return pinned.length === 0 ? conversations : [...pinned, ...rest]
 }
 
-function conversationMatchesSearch(conversation: ConversationListItem, query: string): boolean {
-  if (!query) return true
-  return (
-    displayConversationTitle(conversation.title, conversation.preview).toLowerCase().includes(query) ||
-    // 列表只显示标题第一行，搜索仍覆盖完整标题（占位「新对话」除外）。
-    (!isPlaceholderTitle(conversation.title) && (conversation.title ?? '').toLowerCase().includes(query)) ||
-    conversation.preview.toLowerCase().includes(query)
-  )
-}
-
-function projectMatchesSearch(project: ChatProject, query: string): boolean {
-  if (!query) return true
-  return (
-    project.name.toLowerCase().includes(query) ||
-    (project.root_path ?? project.rootPath ?? '').toLowerCase().includes(query)
-  )
-}
-
 function findConversationProject(
   conversation: ConversationListItem,
   projects: ChatProject[],
@@ -160,13 +140,6 @@ function findConversationProject(
   const projectId = conversationProjectId(conversation)
   if (projectId) return projects.find((project) => project.id === projectId)
   return projects.find((project) => conversation.folder === project.name)
-}
-
-function conversationProjectLabel(
-  conversation: ConversationListItem,
-  projects: ChatProject[],
-): string {
-  return findConversationProject(conversation, projects)?.name ?? conversation.folder ?? ''
 }
 
 /**
@@ -180,6 +153,9 @@ function overlayOptimisticConversation(
   if (!real) return optimistic
   const nextPinned = Boolean(real.pinned)
   const pinChanged = nextPinned !== Boolean(optimistic.pinned)
+  const realBotId = conversationBotId(real)
+  const optBotId = conversationBotId(optimistic)
+  const botChanged = Boolean(realBotId && realBotId !== optBotId)
   const optimisticStillAuto =
     isPlaceholderTitle(optimistic.title)
     || isProvisionalTitle(optimistic.title, optimistic.preview)
@@ -188,11 +164,12 @@ function overlayOptimisticConversation(
     && !isPlaceholderTitle(real.title)
     && !isProvisionalTitle(real.title, real.preview)
   const titleChanged = optimisticStillAuto && realHasGeneratedTitle && real.title !== optimistic.title
-  if (!pinChanged && !titleChanged) return optimistic
+  if (!pinChanged && !titleChanged && !botChanged) return optimistic
   return {
     ...optimistic,
     pinned: nextPinned,
     ...(titleChanged ? { title: real.title } : {}),
+    ...(botChanged ? { bot_id: realBotId, botId: realBotId } : {}),
   }
 }
 
@@ -235,7 +212,7 @@ export interface SidebarProps {
   onForceDropConversation?: (id: string) => void
   /** 真实会话列表 refetch 落地后回调（父组件据此剪枝乐观条目，见 visibleConversations 注释）。 */
   onConversationsLoaded?: () => void
-  onOpenSettings: (tab?: 'about') => void
+  onOpenSettings: (tab?: 'about' | 'sessions') => void
   onOpenExtensionsItem: (item: ExtensionsNavItem) => void
   onSelectLang: (lang: Lang) => void
   onOpenUsage: () => void
@@ -272,32 +249,31 @@ function SidebarUserFooter({
   const rowRef = useRef<HTMLDivElement>(null)
   const t = i18n[lang]
 
-  const [updateAvailable, setUpdateAvailable] = useState(false)
+  const updateStore = getSharedAppUpdateStore()
+  const updateSnapshot = useSyncExternalStore(
+    updateStore.subscribe,
+    updateStore.getSnapshot,
+    updateStore.getSnapshot,
+  )
+  const updateAvailable =
+    (updateSnapshot.status === 'available' && Boolean(updateSnapshot.info?.available) && !updateSnapshot.info?.checkFailed)
+    || updateSnapshot.downloadState === 'downloading'
+    || updateSnapshot.downloadState === 'downloaded'
+    || updateSnapshot.downloadState === 'installing'
 
   useEffect(() => {
     let cancelled = false
-    let unlisten: (() => void) | undefined
-    let receivedEvent = false
     void (async () => {
       try {
-        const dispose = await api.onUpdateAvailable((info) => {
-          if (cancelled) return
-          receivedEvent = true
-          setUpdateAvailable(info.available && !info.checkFailed)
-        })
-        if (cancelled) { dispose(); return }
-        unlisten = dispose
         const settings = await getSettingsCached()
-        if (cancelled || settings.autoCheckUpdate === false) return
-        // The sidebar may mount after the startup notification has already fired.
-        const info = await api.checkUpdate()
-        if (!cancelled && !receivedEvent) setUpdateAvailable(info.available && !info.checkFailed)
+        if (cancelled) return
+        updateStore.syncAutoCheck(settings.autoCheckUpdate !== false)
       } catch {
         // An unavailable check must not advertise a new version.
       }
     })()
-    return () => { cancelled = true; unlisten?.() }
-  }, [])
+    return () => { cancelled = true }
+  }, [updateStore])
 
   const toggleMenu = () => {
     if (menuRect) {
@@ -343,6 +319,10 @@ function SidebarUserFooter({
             label={lang === 'zh' ? '发现新版本' : 'Update available'}
             onClick={() => {
               setMenuRect(null)
+              if (!settingsActive && (updateSnapshot.cardCollapsed || updateSnapshot.cardDismissedForSession)) {
+                updateStore.revealCard()
+                return
+              }
               onOpenSettings('about')
             }}
           >
@@ -473,192 +453,6 @@ function ExtensionsNav({
         </div>
       )}
     </div>
-  )
-}
-
-function SearchDialog({
-  query,
-  results,
-  currentConversationId,
-  generatingConversationIds = new Set(),
-  projects,
-  sets,
-  bots,
-  onQueryChange,
-  onSelectConversation,
-  onClose,
-}: {
-  query: string
-  results: ConversationSearchHit[]
-  currentConversationId?: string
-  generatingConversationIds?: ReadonlySet<string>
-  projects: ChatProject[]
-  sets: ChatSet[]
-  bots: readonly BotSummary[]
-  onQueryChange: (query: string) => void
-  onSelectConversation: (conversation: ConversationSearchHit) => void
-  onClose: () => void
-}) {
-  const t = useT()
-  const dialogRef = useRef<HTMLDivElement>(null)
-  const inputRef = useRef<HTMLInputElement>(null)
-
-  useEffect(() => {
-    inputRef.current?.focus()
-  }, [])
-
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose()
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [onClose])
-
-  const normalizedQuery = query.trim()
-
-  return createPortal(
-    <div
-      className="fixed inset-0 z-[260] flex items-start justify-center bg-black/45 px-5 pt-[16vh] dark:bg-black/60"
-      role="presentation"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose()
-      }}
-    >
-      <div
-        ref={dialogRef}
-        className="chat-motion-popover flex max-h-[62vh] w-full max-w-[560px] flex-col overflow-hidden rounded-xl border border-neutral-200 bg-neutral-50 shadow-2xl shadow-black/25"
-        role="dialog"
-        aria-modal="true"
-        aria-label={t.chatSearchConversations}
-      >
-        <div className="flex items-center gap-2 border-b border-neutral-200/80 px-3 py-2">
-          <Search size={15} strokeWidth={1.75} className="shrink-0 text-neutral-400" />
-          <input
-            ref={inputRef}
-            type="text"
-            value={query}
-            autoCapitalize="off"
-            autoCorrect="off"
-            autoComplete="off"
-            spellCheck={false}
-            onChange={(event) => onQueryChange(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter' && results[0]) {
-                if (event.nativeEvent.isComposing || event.keyCode === 229) return
-                event.preventDefault()
-                onSelectConversation(results[0])
-              }
-            }}
-            placeholder={t.chatSearchConversations}
-            className="min-w-0 flex-1 bg-transparent text-[14px] font-medium text-neutral-900 outline-none placeholder:text-neutral-400 dark:placeholder:text-neutral-500"
-          />
-        </div>
-
-        <div className="px-3 pb-1 pt-2 text-[11px] font-semibold uppercase tracking-wide text-neutral-400 dark:text-neutral-500">
-          {normalizedQuery ? t.chatSearchResults : t.chatRecentConversations}
-        </div>
-
-        <div className="custom-scrollbar min-h-0 overflow-y-auto px-1.5 pb-1.5">
-          {results.length > 0 ? (
-            results.map((conversation, index) => {
-              const active = conversation.id === currentConversationId
-              const listedTitle =
-                displayConversationTitle(conversation.title, conversation.preview)
-                || t.chatLibUntitled
-              const projectLabel = conversationProjectLabel(conversation, projects)
-              const setId = conversation.set_id ?? conversation.setId ?? null
-              const setLabel = setId ? sets.find((s) => s.id === setId)?.name ?? '' : ''
-              const botId = conversationBotId(conversation)
-              const botLabel = botId ? bots.find((b) => b.id === botId)?.name ?? '' : ''
-              const snippet = (conversation.match_snippet ?? conversation.matchSnippet ?? '').trim()
-              const showSnippet = Boolean(
-                normalizedQuery
-                && snippet
-                && snippet !== listedTitle
-                && !isPlaceholderTitle(snippet),
-              )
-              return (
-                <button
-                  key={conversation.id}
-                  type="button"
-                  onClick={() => onSelectConversation(conversation)}
-                  style={{
-                    ['--chat-motion-delay' as string]: `${Math.min(index, 12) * 18}ms`,
-                  }}
-                  className={`chat-motion-row group/search-result flex w-full min-w-0 items-start gap-2 rounded-md px-2.5 py-1.5 text-left transition-colors ${
-                    active
-                      ? 'bg-neutral-900/[0.07]'
-                      : 'hover:bg-neutral-900/[0.04]'
-                  }`}
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex min-w-0 items-center gap-2">
-                      {normalizedQuery ? (
-                        <HighlightText
-                          text={listedTitle}
-                          query={normalizedQuery}
-                          className={`min-w-0 flex-1 truncate text-[13px] font-medium ${
-                            active
-                              ? 'text-neutral-950'
-                              : 'text-neutral-800'
-                          }${
-                            generatingConversationIds.has(conversation.id)
-                            && isProvisionalTitle(listedTitle, conversation.preview)
-                              ? ' kv-title-provisional'
-                              : ''
-                          }`}
-                        />
-                      ) : (
-                        <SwapTitle
-                          text={listedTitle}
-                          title={listedTitle}
-                          className={`min-w-0 flex-1 truncate text-[13px] font-medium ${
-                            active
-                              ? 'text-neutral-950'
-                              : 'text-neutral-800'
-                          }${
-                            generatingConversationIds.has(conversation.id)
-                            && isProvisionalTitle(listedTitle, conversation.preview)
-                              ? ' kv-title-provisional'
-                              : ''
-                          }`}
-                        />
-                      )}
-                      {botLabel && (
-                        <span className="max-w-[100px] shrink-0 truncate text-[12px] text-neutral-400 dark:text-neutral-500">
-                          Bot · {botLabel}
-                        </span>
-                      )}
-                      {!botLabel && setLabel && (
-                        <span className="max-w-[100px] shrink-0 truncate text-[12px] text-neutral-400 dark:text-neutral-500">
-                          {t.chatSetPrefix} · {setLabel}
-                        </span>
-                      )}
-                      {!botLabel && !setLabel && projectLabel && (
-                        <span className="max-w-[100px] shrink-0 truncate text-[12px] text-neutral-400 dark:text-neutral-500">
-                          {projectLabel}
-                        </span>
-                      )}
-                    </div>
-                    {showSnippet && (
-                      <p className="mt-0.5 line-clamp-2 text-[12px] leading-snug text-neutral-500">
-                        <HighlightText text={snippet} query={normalizedQuery} />
-                      </p>
-                    )}
-                  </div>
-                </button>
-              )
-            })
-          ) : (
-            <div className="px-3 py-6 text-center text-[13px] text-neutral-400 dark:text-neutral-500">
-              {t.chatNoMatchingConversations}
-            </div>
-          )}
-        </div>
-      </div>
-    </div>,
-    document.body,
   )
 }
 
@@ -796,6 +590,15 @@ export const Sidebar = memo(function Sidebar({
   }, [pendingParents, delegatedParents, generatingConversationIds, interactionWaits])
   const { tasks: scheduledTasks } = useScheduledTasks()
   const { bots } = useBotsSnapshot()
+  const botHomeIds = useMemo(
+    () => new Set(bots.map((b) => b.homeConversationId).filter((id): id is string => Boolean(id))),
+    [bots],
+  )
+  const isBotConversation = useCallback(
+    (conv: ConversationListItem): boolean =>
+      Boolean(conversationBotId(conv) || botHomeIds.has(conv.id)),
+    [botHomeIds],
+  )
   const scheduledTaskNamesByConversation = useMemo(() => {
     const names = new Map<string, string[]>()
     for (const task of scheduledTasks ?? []) {
@@ -819,9 +622,6 @@ export const Sidebar = memo(function Sidebar({
   )
   const [titleGeneratingIds, setTitleGeneratingIds] = useState<Set<string>>(() => new Set())
   const [assistants, setAssistants] = useState<ChatAssistant[]>([])
-  const [searchQuery, setSearchQuery] = useState('')
-  // 后端全量索引搜索结果（覆盖所有对话，不止已加载的前 80）；空查询/非 Tauri 时为空，回退客户端过滤。
-  const [fullSearchResults, setFullSearchResults] = useState<ConversationSearchHit[]>([])
   // 侧栏三块改为横排标签页：同一时刻只显示一块（对话/集/项目）。
   const [activeTab, setActiveTab] = useState(getRememberedSidebarTab)
   const [sidebarView, setSidebarView] = useState(getRememberedSidebarView)
@@ -1321,8 +1121,8 @@ export const Sidebar = memo(function Sidebar({
 
   const handleClearAllConversations = async () => {
     const targetConversations = flatView ? flatConversations : selectedProject
-      ? conversations.filter((conv) => conversationBelongsToProject(conv, selectedProject))
-      : conversations.filter((conv) => !conversationBotId(conv))
+      ? conversations.filter((conv) => !isBotConversation(conv) && conversationBelongsToProject(conv, selectedProject))
+      : conversations.filter((conv) => !isBotConversation(conv))
     if (targetConversations.length === 0) return
     const confirmText = flatView
       ? t.chatSidebarClearConfirm
@@ -1391,13 +1191,11 @@ export const Sidebar = memo(function Sidebar({
     ], pinOverrides)
   }, [conversations, delegatedParents, generatingConversationIds, sidebarOpenConversation, optimisticConversations, pinOverrides, suppressedConversationIds])
 
-  const normalizedSearchQuery = searchQuery.trim().toLowerCase()
-
   const projectConversationMap = useMemo(() => {
     const map = new Map<string, ConversationListItem[]>()
     projects.forEach((project) => {
-      const inProject = visibleConversations.filter((conversation) =>
-        conversationBelongsToProject(conversation, project),
+      const inProject = visibleConversations.filter(
+        (conversation) => !isBotConversation(conversation) && conversationBelongsToProject(conversation, project),
       )
       // 手动拖拽顺序之上，置顶会话始终压在分组顶部。
       map.set(
@@ -1408,7 +1206,7 @@ export const Sidebar = memo(function Sidebar({
       )
     })
     return map
-  }, [conversationPins, projects, visibleConversations])
+  }, [conversationPins, isBotConversation, projects, visibleConversations])
 
   const visibleProjects = projects
 
@@ -1440,6 +1238,8 @@ export const Sidebar = memo(function Sidebar({
   const conversationDrag = useInsertionReorder({
     listRef: groupScrollRef,
     rowSelector: '.kv-conv-row',
+    // 会话标题主要用来点击切换，给触控板按下时的轻微滑动留出余量。
+    verticalDragThreshold: 12,
     onDrop: (id, toIndex, groupId) => {
       if (!groupId) return
       const nextPins = withPinAt(conversationPins[groupId] ?? [], id, toIndex)
@@ -1501,7 +1301,8 @@ export const Sidebar = memo(function Sidebar({
         partitionPinnedFirst(
           applyConversationPins(
             visibleConversations.filter(
-              (conversation) => (conversation.set_id ?? conversation.setId) === set.id,
+              (conversation) =>
+                !isBotConversation(conversation) && (conversation.set_id ?? conversation.setId) === set.id,
             ),
             conversationPins[set.id] ?? [],
           ),
@@ -1509,17 +1310,17 @@ export const Sidebar = memo(function Sidebar({
       )
     })
     return map
-  }, [conversationPins, sets, visibleConversations])
+  }, [conversationPins, isBotConversation, sets, visibleConversations])
 
   // 「最近」标签：跨集/项目的全部普通对话（严格排除 Bot 对话），置顶在前、再按更新时间倒序。
   const recentConversations = useMemo(
     () =>
       partitionPinnedFirst(
         visibleConversations
-          .filter((c) => !conversationBotId(c))
+          .filter((c) => !isBotConversation(c))
           .sort((a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0)),
       ),
-    [visibleConversations],
+    [isBotConversation, visibleConversations],
   )
 
   const flatScopeOptions = [
@@ -1567,55 +1368,9 @@ export const Sidebar = memo(function Sidebar({
     onNewConversation()
   }
 
-  // 查询变化时去后端全量索引搜（debounce 180ms）。覆盖掉出"最近 80"的老对话。
-  useEffect(() => {
-    if (!searchOpen || !normalizedSearchQuery) {
-      setFullSearchResults([])
-      return
-    }
-    let cancelled = false
-    let started = false
-    const handle = setTimeout(() => {
-      started = true
-      void chatApi
-        .searchConversations(searchQuery, 30)
-        .then((items) => {
-          if (!cancelled) setFullSearchResults(items)
-        })
-        .catch(() => {
-          if (!cancelled) setFullSearchResults([])
-        })
-    }, 180)
-    return () => {
-      cancelled = true
-      clearTimeout(handle)
-      if (started) void chatApi.searchConversations('', 0).catch(() => {})
-    }
-  }, [searchOpen, normalizedSearchQuery, searchQuery])
-
-  const searchResults = useMemo(() => {
-    if (!normalizedSearchQuery) {
-      return visibleConversations.slice(0, 9)
-    }
-    // Tauri：后端全量结果优先；为空/mock 时回退到已加载列表的客户端过滤（也覆盖后端结果到达前的瞬间）。
-    if (fullSearchResults.length > 0) {
-      return fullSearchResults
-    }
-    return visibleConversations
-      .filter((conversation) => {
-        const project = findConversationProject(conversation, projects)
-        return (
-          conversationMatchesSearch(conversation, normalizedSearchQuery) ||
-          (project ? projectMatchesSearch(project, normalizedSearchQuery) : false) ||
-          (conversation.folder ?? '').toLowerCase().includes(normalizedSearchQuery)
-        )
-      })
-      .slice(0, 9)
-  }, [normalizedSearchQuery, projects, visibleConversations, fullSearchResults])
-
   const clearableConversationCount = flatView ? flatConversations.length : selectedProject
-    ? conversations.filter((conv) => conversationBelongsToProject(conv, selectedProject)).length
-    : conversations.filter((conv) => !conversationBotId(conv)).length
+    ? conversations.filter((conv) => !isBotConversation(conv) && conversationBelongsToProject(conv, selectedProject)).length
+    : conversations.filter((conv) => !isBotConversation(conv)).length
 
   const allVisibleProjectsCollapsed = visibleProjects.length > 0 &&
     visibleProjects.every((project) => collapsedProjectIds.has(project.id))
@@ -1627,17 +1382,12 @@ export const Sidebar = memo(function Sidebar({
 
   const closeSearch = useCallback(() => {
     onSearchOpenChange(false)
-    setSearchQuery('')
   }, [onSearchOpenChange])
 
-  const handleSelectSearchConversation = useCallback((conversation: ConversationSearchHit) => {
-    const project = findConversationProject(conversation, projects)
-    onSelectConversation(conversation.id, conversation, {
-      project: project ?? null,
-      set: null,
-    })
-    closeSearch()
-  }, [closeSearch, onSelectConversation, projects])
+  const openSessionLibraryFromSearch = useCallback(() => {
+    onSearchOpenChange(false)
+    onOpenSettings('sessions')
+  }, [onOpenSettings, onSearchOpenChange])
 
   const menuProject = projectMenuState
     ? projects.find((project) => project.id === projectMenuState.projectId)
@@ -1711,12 +1461,6 @@ export const Sidebar = memo(function Sidebar({
           </IconButton>
         </div>
         <NavRow
-          icon={<PluginIcon size={18} strokeWidth={1.75} />}
-          label={t.chatNavPlugins}
-          onClick={() => onOpenExtensionsItem('plugins')}
-          active={extensionsActive === 'plugins'}
-        />
-        <NavRow
           icon={<TasksIcon size={18} strokeWidth={1.75} />}
           label={t.chatNavTasks}
           onClick={() => onOpenExtensionsItem('tasks')}
@@ -1724,12 +1468,12 @@ export const Sidebar = memo(function Sidebar({
         />
         <ExtensionsNav
           entries={extensionEntries}
-          activeItem={extensionsActive === 'plugins' || extensionsActive === 'tasks' ? null : extensionsActive}
+          activeItem={extensionsActive === 'tasks' ? null : extensionsActive}
           onSelectItem={onOpenExtensionsItem}
         />
       </nav>
 
-      <div className="mx-2 border-t border-neutral-200/90" />
+      <div className="mx-2 border-t border-[color-mix(in_srgb,var(--text)_8%,transparent)]" />
 
       <SidebarBotsSection
         lang={lang}
@@ -1771,7 +1515,7 @@ export const Sidebar = memo(function Sidebar({
           </div>
         ) : (
           <>
-            <div className={flatView ? 'flex items-center justify-between px-2 py-1' : 'flex flex-wrap items-center justify-between gap-y-1 px-2 pb-1 pt-3'}>
+            <div className={flatView ? 'flex items-center justify-between px-2 py-1' : 'flex flex-wrap items-center justify-between gap-y-1 px-2 pt-1.5'}>
               {flatView ? (
                 <Select
                   className="min-w-0 flex-1"
@@ -2373,16 +2117,22 @@ export const Sidebar = memo(function Sidebar({
     </aside>
 
     {searchOpen && (
-      <SearchDialog
-        query={searchQuery}
-        results={searchResults}
+      <ConversationSearchDialog
+        conversations={visibleConversations}
         currentConversationId={currentConversationId}
         generatingConversationIds={generatingConversationIds}
+        waitingConversations={waitingConversations}
+        conversationRunMarks={conversationRunMarks}
+        scheduledTaskNamesByConversation={scheduledTaskNamesByConversation}
+        selectedProject={selectedProject}
+        selectedSet={selectedSet}
         projects={projects}
         sets={sets}
         bots={bots}
-        onQueryChange={setSearchQuery}
-        onSelectConversation={handleSelectSearchConversation}
+        onSelectConversation={onSelectConversation}
+        onOpenInPopout={onOpenInPopout}
+        onOpenSessionLibrary={openSessionLibraryFromSearch}
+        onSidebarMutated={() => void loadSidebarData({ silent: true })}
         onClose={closeSearch}
       />
     )}

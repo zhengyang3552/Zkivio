@@ -12,10 +12,14 @@ export function AppInfoGroup({
   t,
   lang,
   appVersion,
+  onOpenReleaseHighlights,
+  releaseHighlightsLabel,
 }: {
   t: I18n
   lang: Lang
   appVersion: string
+  onOpenReleaseHighlights?: () => void
+  releaseHighlightsLabel?: string
 }) {
   return (
     <SettingsGroup title={lang === 'zh' ? '应用' : 'Application'}>
@@ -30,9 +34,20 @@ export function AppInfoGroup({
           </div>
         </div>
       </div>
-      <SettingRow label={t.currentVersion}>
-        <span className="kv-tag">v{appVersion}</span>
-      </SettingRow>
+      {onOpenReleaseHighlights && releaseHighlightsLabel && (
+        <SettingRow
+          label={lang === 'zh' ? '版本导览' : 'Release spotlight'}
+          description={lang === 'zh' ? '查看重要版本的专题功能介绍。' : 'View curated highlights for major releases.'}
+        >
+          <Button
+            size="sm"
+            onClick={onOpenReleaseHighlights}
+            data-tauri-drag-region="false"
+          >
+            {releaseHighlightsLabel}
+          </Button>
+        </SettingRow>
+      )}
       <SettingRow label={lang === 'zh' ? '开发者' : 'Developer'}>
         <span className="kv-row-desc">{lang === 'zh' ? 'ZM · 正阳' : 'ZM · Zhengyang'}</span>
       </SettingRow>
@@ -146,7 +161,7 @@ export function UpdateGroup({
             </div>
           )}
 
-          {downloadState === 'failed' && downloadError && (
+          {downloadError && (
             <div className="kv-inline-error mb-3">
               {t.downloadFailed}: {downloadError}
             </div>
@@ -186,6 +201,12 @@ export function UpdateGroup({
               >
                 <Download size={12} />
                 {t.installAndRestart}
+              </Button>
+            )}
+            {downloadState === 'installing' && (
+              <Button disabled>
+                <RefreshCw size={12} className="animate-spin" />
+                {t.installingUpdate}
               </Button>
             )}
             {downloadState === 'failed' && (

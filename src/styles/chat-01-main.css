@@ -189,6 +189,13 @@
   mask-image: linear-gradient(to bottom, #000 calc(100% - 1.75rem), transparent);
 }
 
+.chat-bot-system-body.is-collapsed {
+  max-height: 6.75rem;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 1.75rem), transparent);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 1.75rem), transparent);
+}
+
 
 /* 聊天正文的段距统一由渲染根管理，标题前留出额外间距。 */
 .chat-message-list .chat-markdown-flow {
@@ -579,12 +586,73 @@
   margin-right: -100%;
   user-select: none;
 }
-.chat-composer-command {
-  border-radius: 4px;
-  color: var(--accent);
+.chat-composer-command,
+.chat-bot-mention,
+.chat-plugin-mention,
+.chat-file-mention,
+.chat-inline-entity {
+  border-radius: 5px;
   font: inherit;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.chat-composer-command,
+.chat-plugin-mention,
+.chat-inline-entity[data-entity-kind="plugin"],
+.chat-inline-entity[data-entity-kind="skill"],
+.chat-inline-entity[data-entity-kind="command"] {
+  color: var(--accent);
+}
+.chat-bot-mention,
+.chat-inline-entity[data-entity-kind="bot"] {
+  color: var(--bot-mention-color, var(--accent));
+}
+.chat-file-mention,
+.chat-inline-entity[data-entity-kind="file"] {
+  color: var(--accent);
+}
+.chat-composer-command > :first-child,
+.chat-bot-mention > :first-child,
+.chat-plugin-mention > :first-child,
+.chat-file-mention > :first-child,
+.chat-inline-entity > :first-child {
+  vertical-align: -0.18em;
+  margin-right: 0.24em;
+}
+.chat-bot-mention > :first-child,
+.chat-inline-entity[data-entity-kind="bot"] > :first-child {
+  vertical-align: -0.2em;
+  margin-right: 0.26em;
+}
+button.chat-inline-entity {
+  display: inline;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+  vertical-align: baseline;
+}
+button.chat-inline-entity:hover {
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
+button.chat-inline-entity:focus-visible {
+  outline: 2px solid var(--ring, var(--accent));
+  outline-offset: 2px;
 }
 .chat-composer-command.ProseMirror-selectednode {
+  background: color-mix(in srgb, var(--entity-command-color, var(--accent)) 14%, transparent);
+  outline: none;
+}
+.chat-bot-mention.ProseMirror-selectednode {
+  background: color-mix(in srgb, var(--bot-mention-color, var(--accent)) 14%, transparent);
+  outline: none;
+}
+.chat-file-mention.ProseMirror-selectednode,
+.chat-plugin-mention.ProseMirror-selectednode {
   background: color-mix(in srgb, var(--accent) 14%, transparent);
   outline: none;
 }
@@ -3141,3 +3209,7 @@ html[data-focus-source="keyboard"] .kv-context-trigger:focus-visible {
 /* HTML 预览全屏：沿用 kv-modal 外观，只放大尺寸。 */
 .kv-modal.kv-html-preview-full { display: none; flex-direction: column; gap: 6px; width: 92vw; max-width: 92vw; height: 90vh; max-height: 90vh; padding: 8px 12px 12px; }
 .kv-modal.kv-html-preview-full[open] { display: flex; }
+
+/* 全局对话搜索：沿用 kv-modal 纸面与阴影，放宽为命令面板比例并锚定在视口上三分之一。 */
+.kv-modal-backdrop.kv-search-backdrop { align-items: flex-start; padding: min(11vh, 84px) 20px 20px; }
+.kv-modal.kv-search-dialog { display: flex; flex-direction: column; width: min(680px, calc(100vw - 32px)); max-width: min(680px, calc(100vw - 32px)); max-height: min(74vh, 620px); padding: 0; border-radius: 14px; overflow: hidden; }

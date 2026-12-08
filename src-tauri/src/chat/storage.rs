@@ -23,6 +23,7 @@ use search::{
 };
 pub use search::{
     query_conversations, search_conversations, ConversationLibraryPage, ConversationLibraryQuery,
+    ConversationSearchScope,
 };
 
 mod assistants;
@@ -443,15 +444,17 @@ mod conversation_workspace_tests {
         }))
         .expect("conversation");
 
-        let (field, message_id, snippet) =
+        let (field, role, message_id, snippet) =
             first_message_match(&conv, "知识库").expect("content hit");
         assert_eq!(field, "content");
+        assert_eq!(role, "assistant");
         assert_eq!(message_id, "m2");
         assert!(snippet.contains("知识库"), "snippet={snippet}");
 
-        let (field, message_id, snippet) =
+        let (field, role, message_id, snippet) =
             first_message_match(&conv, "wasm 加载").expect("reasoning hit");
         assert_eq!(field, "reasoning");
+        assert_eq!(role, "assistant");
         assert_eq!(message_id, "m2");
         assert!(
             snippet.contains("WASM") || snippet.to_lowercase().contains("wasm"),
@@ -471,7 +474,7 @@ mod conversation_workspace_tests {
             }]
         }))
         .expect("conversation");
-        let (field, message_id, _) = first_message_match(&both, "sandbox").expect("both hit");
+        let (field, _, message_id, _) = first_message_match(&both, "sandbox").expect("both hit");
         assert_eq!(field, "content");
         assert_eq!(message_id, "m9");
     }
@@ -487,7 +490,8 @@ mod conversation_workspace_tests {
             ]
         }))
         .expect("conversation");
-        let (_, message_id, _) = first_message_match(&conv, "cdn77").expect("hit");
+        let (_, role, message_id, _) = first_message_match(&conv, "cdn77").expect("hit");
+        assert_eq!(role, "user");
         assert_eq!(
             message_id, "m1",
             "global search jump must land on the first hit"

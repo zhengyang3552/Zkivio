@@ -88,6 +88,18 @@ Release steps:
    - 产物文件名里的空格会被 GitHub 换成点(`Kivio.Desktop_X.Y.Z_x64-setup.exe`)。
    - Release 说明由你在网页里写,工作流只挂资产,不覆盖说明。
 
+## Major Release Spotlight Modal
+
+Kivio supports an optional, curated two-column spotlight modal (`src/chat/releaseHighlights/ReleaseHighlightsModal.tsx`) shown **once** on first launch after an existing user upgrades to a matching version:
+
+- **Authoring entry point:** `src/chat/releaseHighlights/catalog.ts` (`RELEASE_HIGHLIGHTS`).
+- **Not every version has one:** Only add an entry when the user explicitly confirms that the upcoming release ships a flagship feature or major update worth highlighting.
+- **Version matching & persistence:**
+  - `id`: globally unique string (e.g. `'release-4.1-bots'`), recorded into `settings.seenReleaseHighlights` once closed or acted upon so it never repeats.
+  - `version`: exact version (`'4.1.0'`) or series prefix (`'4.1.'` / `'4.1.x'` so hotfix patch releases like `4.1.1` still show the `4.1` spotlight once to users upgrading from `4.0.x`).
+  - Fresh installs going through first-run onboarding (`onboardingStatus === 'pending'`) automatically mark the current version's highlight as seen upon exiting onboarding, avoiding back-to-back modals.
+- **Preview before tagging:** Open `设置 → 关于 → 版本导览` in `npm run dev` (or capture Playwright screenshots) and get user confirmation on copy and visuals before pushing the `vX.Y.Z` tag.
+
 ## Resources That Must Be Packaged
 
 `src-tauri/tauri.conf.json` controls app resources.

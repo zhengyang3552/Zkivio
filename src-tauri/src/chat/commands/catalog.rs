@@ -73,9 +73,10 @@ pub(crate) async fn chat_get_conversations(
     project_id: Option<String>,
     set_id: Option<String>,
     sidebar: Option<bool>,
+    bot_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let sidebar = sidebar.unwrap_or(false);
-    let (read_offset, read_limit) = if sidebar {
+    let (read_offset, read_limit) = if sidebar || bot_id.is_some() {
         (0, usize::MAX)
     } else {
         (offset, limit)
@@ -84,6 +85,12 @@ pub(crate) async fn chat_get_conversations(
         .list(&app, read_offset, read_limit, folder, project_id, set_id)
         .await
         .map_err(crate::chat::repository::repository_error)?;
+    if let Some(bot_id) = &bot_id {
+        conversations.retain(|item| item.bot_id.as_ref() == Some(bot_id));
+        if !sidebar {
+            conversations = conversations.into_iter().skip(offset).take(limit).collect();
+        }
+    }
     let queue = app.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>();
     let delegated_parents = if sidebar {
         let owners = queue
@@ -249,9 +256,16 @@ pub(crate) async fn chat_search_conversations(
     window: tauri::WebviewWindow,
     query: String,
     limit: usize,
+    scope: Option<crate::chat::storage::ConversationSearchScope>,
 ) -> Result<serde_json::Value, String> {
     let conversations = crate::chat::repository::repository(&app)
-        .search(&app, window.label(), &query, limit)
+        .search(
+            &app,
+            window.label(),
+            &query,
+            limit,
+            scope.unwrap_or_default(),
+        )
         .await
         .map_err(crate::chat::repository::repository_error)?;
     Ok(serde_json::json!({
@@ -450,9 +464,12 @@ pub(crate) async fn chat_get_conversation_window(
     conversation_id: String,
     anchor_message_id: Option<String>,
     defer_tool_results: Option<bool>,
+    mark_viewed: Option<bool>,
 ) -> Result<HistoryWindowResponse, String> {
     let started = std::time::Instant::now();
-    crate::chat::repository::repository(&app)
+    let app_for_view = app.clone();
+    let id_for_view = conversation_id.clone();
+    let response = crate::chat::repository::repository(&app)
         .with_existing_conversation_storage(&app, &conversation_id, move |app, id| {
             crate::chat::history_projection::read(app, id, |view| {
                 let mut conversation = view.metadata(app)?;
@@ -483,7 +500,23 @@ pub(crate) async fn chat_get_conversation_window(
                 })
             })
         })
-        .await
+        .await?;
+    if mark_viewed == Some(true) {
+        if let Some(queue) =
+            app_for_view.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
+        {
+            match queue.mark_viewed(&id_for_view) {
+                Ok(true) => {
+                    let _ = app_for_view.emit("chat-conversations-changed", ());
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    eprintln!("mark conversation viewed ({id_for_view}): {error}");
+                }
+            }
+        }
+    }
+    Ok(response)
 }
 
 #[tauri::command]
@@ -1089,6 +1122,8 @@ pub(crate) async fn chat_import_external_conversation(
             turn_model: None,
             turn_diff: None,
             delegation_task_id: None,
+            bot_direct_reply_to: None,
+            bot_direct_message: None,
             irc_message: None,
             id: format!("msg_{}", Uuid::new_v4()),
             role: role.to_string(),

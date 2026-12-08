@@ -3,7 +3,9 @@ import { cloneElement, isValidElement, memo, useCallback, useEffect, useLayoutEf
 import { open } from '@tauri-apps/plugin-dialog'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { ArrowUp, Check, ChevronDown, Layers, Square, TextQuote, WandSparkles, X } from 'lucide-react'
+import { ArrowUp, Check, ChevronDown, Layers, Square, Terminal, TextQuote, WandSparkles, X } from 'lucide-react'
+import { FileIcon } from '../components/FileIcon'
+import { SkillIcon } from '../settings/public/icons'
 import { ChatAttachments } from './ChatAttachments'
 import { textWithImageReferences } from './attachmentPresentation'
 import { PastedTextEditorModal } from './PastedTextEditorModal'
@@ -11,14 +13,14 @@ import { ComposerAddMenu } from './ComposerAddMenu'
 import { useComposerContextMenu, type ComposerPasteTarget } from './useComposerContextMenu'
 import { SourcesButton } from './SourcesButton'
 import { onComposerInsert, onComposerTextInsert } from './composerInsert'
-import { beginComposerAttachmentOperation, beginComposerDraftOperation, invalidateComposerAttachmentPath, draftKey, getComposerDraft, registerComposerDraftScope, setComposerDraft, subscribeComposerDraft, updateComposerDraft, type ComposerAttachment } from './composerDraft'
+import { beginComposerAttachmentOperation, beginComposerDraftOperation, invalidateComposerAttachmentPath, draftKey, getComposerDraft, registerComposerDraftScope, setComposerDraft, subscribeComposerDraft, updateComposerDraft, type BotDirectReplyQuote, type ComposerAttachment } from './composerDraft'
 import { ComposerEditor, type AttachmentInsertion, type ComposerEditorHandle } from './ComposerEditor'
 import { canOptimizeComposerText } from './promptOptimize'
 import { AssistantPicker } from './AssistantPicker'
 import { MultiModelSelector } from './MultiModelSelector'
 import { AgentTodoIndicator } from './AgentTodoIndicator'
 import { Button, IconButton } from '../components/Button'
-import { useT } from '../components/i18n'
+import { useLang, useT } from '../components/i18n'
 import { api, type ChatToolDefinition, type ChatMcpServer } from '../api/tauri'
 import { chatApi } from './api'
 import type { AdditionalDirectory, AgentPlanMode, AgentPlanState, AgentTodoState, ChatAssistant, ChatSet, ModelRef, PendingAttachment, WebSearchMode } from './types'
@@ -33,11 +35,20 @@ import {
   type SlashSkill,
 } from './slashCommands'
 import { useComposerFiles } from './useComposerFiles'
-import { mapExternalCliSlashCommands } from './externalCliSlashCommands'
+import { isCodexGoalDraft, mapExternalCliSlashCommands } from './externalCliSlashCommands'
 import type { ModeOption, ModeTone } from './permissionModes'
 import { isTauriRuntime } from './utils'
 import { isVideoFile } from './attachmentType'
 import { usePopoverMenu } from './usePopoverMenu'
+import { BotAvatar } from './bots/BotAvatar'
+import { useBotsSnapshot } from './bots/botsStore'
+import { chatSettingsHash } from './chatSettingsRoute'
+import {
+  formatComposerPluginMention,
+  useComposerPlugins,
+  type ComposerPluginItem,
+} from './composerPluginsStore'
+import { PluginEntityIcon } from './PluginEntityIcon'
 
 const IMAGE_EXTENSIONS = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'tiff', 'tif', 'heic', 'heif']
 type AttachmentOperationScope = ReturnType<typeof beginComposerAttachmentOperation>
@@ -259,7 +270,7 @@ export interface InputBarProps {
   onSend: (
     content: string,
     attachments: PendingAttachment[],
-    options?: { onAccepted?: () => void },
+    options?: { onAccepted?: () => void; botDirectReplyTo?: string },
   ) => boolean | void | Promise<boolean | void>
   disabled?: boolean
   /** Keep local drafting available while the selected conversation catches up. */
@@ -270,7 +281,7 @@ export interface InputBarProps {
    * 传了它还会放开附件相关的门（选择 / 粘贴 / 拖入）——那些是纯本地状态，运行中做没有风险；
    * 斜杠命令 / 模式 / 知识库仍按 `disabled` 锁住（它们要打后端）。
    */
-  onSendWhileRunning?: (content: string, attachments: PendingAttachment[]) => void
+  onSendWhileRunning?: (content: string, attachments: PendingAttachment[], botDirectReply?: BotDirectReplyQuote) => void
   onCancel?: () => void
   onStopBackgroundWait?: () => void
   cancelVisible?: boolean
@@ -307,10 +318,11 @@ export interface InputBarProps {
   appearance?: 'default' | 'embedded'
   /** 外部 CLI 模式：斜杠命令直通 Agent，不展示 Kivio 弹层 */
   usesExternalRuntime?: boolean
-  /** Kivio Chat：不提供 /plan / 技能斜杠（那些是 Agent 能力） */
+  /** Kivio Chat 不提供 Agent 的 /plan、/goal 和技能命令。 */
   usesChatRuntime?: boolean
   externalAgentName?: string | null
   conversationId?: string | null
+  botId?: string | null
   /** 当前会话的用户消息，按发送时间从旧到新排列。 */
   inputHistory?: readonly string[]
   /** Load older prompts only when the reader starts browsing input history. */
@@ -389,6 +401,7 @@ export const InputBar = memo(function InputBar({
   usesChatRuntime = false,
   externalAgentName = null,
   conversationId = null,
+  botId = null,
   inputHistory = [],
   onLoadInputHistory,
   knowledgeBaseIds = [],
@@ -432,6 +445,7 @@ export const InputBar = memo(function InputBar({
     historyCaretRef.current = null
   }, [input])
   const [quotes, setQuotes] = useState<string[]>(() => getComposerDraft(draftKeyValue)?.quotes ?? [])
+  const [botDirectReply, setBotDirectReply] = useState(() => getComposerDraft(draftKeyValue)?.botDirectReply)
   const [attachments, setAttachments] = useState<ComposerAttachment[]>(() => getComposerDraft(draftKeyValue)?.attachments ?? [])
   const [imageThumbnails, setImageThumbnails] = useState<ReadonlyMap<string, string>>(() => new Map())
   const onImageThumbnail = useCallback((id: string, src: string | null) => {
@@ -454,10 +468,16 @@ export const InputBar = memo(function InputBar({
   const [activeToken, setActiveToken] = useState<ComposerToken | null>(null)
   const [commandError, setCommandError] = useState('')
   const [commandStatus, setCommandStatus] = useState('')
-  const [externalCliSlashCommands, setExternalCliSlashCommands] = useState<SlashCommandDefinition[]>([])
-  const [externalCliSlashHint, setExternalCliSlashHint] = useState<string | null>(null)
-  const [externalCliSlashLoading, setExternalCliSlashLoading] = useState(false)
-  const [slashPanelLeft, setSlashPanelLeft] = useState(0)
+  const slashScope = usesExternalRuntime && externalAgentName
+    ? JSON.stringify([externalAgentName, conversationId ?? null, projectId ?? null]) : null
+  const [externalSlashCatalog, setExternalSlashCatalog] = useState<{
+    scope: string; commands: SlashCommandDefinition[]; hint: string | null
+  } | null>(null)
+  const [suggestionPanel, setSuggestionPanel] = useState<{
+    left: number; direction: 'up' | 'down'; maxHeight: number
+  } | null>(null)
+  const suggestionListRef = useRef<HTMLDivElement>(null)
+  const keyboardSuggestionRef = useRef(false)
   const [optimizing, setOptimizing] = useState(false)
   const [optimizeMotion, setOptimizeMotion] = useState<'idle' | 'out' | 'in'>('idle')
   const [optimizeError, setOptimizeError] = useState('')
@@ -476,6 +496,12 @@ export const InputBar = memo(function InputBar({
       if (scope.key !== key) return
       setInput(draft.input)
       setQuotes(draft.quotes)
+      setBotDirectReply(prev => {
+        if (draft.botDirectReply && draft.botDirectReply.messageId !== prev?.messageId && !document.querySelector('dialog[open]')) {
+          requestAnimationFrame(() => editorRef.current?.focus({ preventScroll: true }))
+        }
+        return draft.botDirectReply
+      })
       setAttachments(draft.attachments)
       setAttachmentError(draft.attachmentError ?? '')
     })
@@ -501,6 +527,7 @@ export const InputBar = memo(function InputBar({
     const d = getComposerDraft(draftKeyValue)
     setInput(d?.input ?? '')
     setQuotes(d?.quotes ?? [])
+    setBotDirectReply(d?.botDirectReply)
     setAttachments(d?.attachments ?? [])
     setAttachmentError(d?.attachmentError ?? '')
     setOptimizeSnapshot(null)
@@ -511,8 +538,8 @@ export const InputBar = memo(function InputBar({
     optimizeRequestRef.current += 1
   }, [draftKeyValue])
   useEffect(() => {
-    setComposerDraft(draftScopeRef.current.key, { input, quotes, attachments, attachmentError })
-  }, [input, quotes, attachments, attachmentError])
+    setComposerDraft(draftScopeRef.current.key, { input, quotes, attachments, attachmentError, botDirectReply })
+  }, [input, quotes, attachments, attachmentError, botDirectReply])
   useEffect(() => {
     if (optimizeMotion !== 'out') return
     const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches
@@ -635,96 +662,152 @@ export const InputBar = memo(function InputBar({
     }
   }, [usesChatRuntime])
 
+  const scopedCatalog = slashScope && externalSlashCatalog?.scope === slashScope ? externalSlashCatalog : null
+  const externalCliSlashLoading = !!slashScope && !scopedCatalog
   const allSlashCommands = useMemo(
     () => {
       if (usesExternalRuntime) {
-        // Keep native commands authoritative. CLIs without a native /reload can
-        // refresh Kivio-attached skills locally, without prompting the model.
-        if (externalCliSlashLoading || externalCliSlashCommands.some(command => command.slash === '/reload')) return externalCliSlashCommands
+        const slash = '/kivio:reload' as const
         const reload = LOCAL_SLASH_COMMANDS.filter(command => command.id === 'reload')
-          .map(command => ({ ...command, description: t.chatSkillReloadDescription }))
-        return [...buildSlashCommands(reload, []), ...externalCliSlashCommands]
+          .map(command => ({ ...command, slash, title: slash, description: t.chatSkillReloadDescription }))
+        return [...reload, ...(scopedCatalog?.commands ?? []).filter(command => command.slash.toLowerCase() !== slash)]
       }
       const local = usesChatRuntime
-        ? LOCAL_SLASH_COMMANDS.filter((command) => command.id !== 'plan')
+        ? LOCAL_SLASH_COMMANDS.filter(command => command.id !== 'plan' && command.id !== 'goal')
         : LOCAL_SLASH_COMMANDS
       return buildSlashCommands(local.map(command => command.id === 'reload'
         ? { ...command, description: t.chatSkillReloadDescription } : command), usesChatRuntime ? [] : enabledSkills)
     },
-    [enabledSkills, externalCliSlashCommands, externalCliSlashLoading, usesChatRuntime, usesExternalRuntime, t.chatSkillReloadDescription],
+    [enabledSkills, scopedCatalog, usesChatRuntime, usesExternalRuntime, t.chatSkillReloadDescription],
   )
 
+  const trigger = activeToken?.trigger
+  const cliPickerOpen = suggestionsOpen && (trigger === '/' || trigger === '$')
   useEffect(() => {
-    if (!usesExternalRuntime || !externalAgentName) {
-      setExternalCliSlashCommands([])
-      setExternalCliSlashHint(null)
-      setExternalCliSlashLoading(false)
-      return
-    }
-
+    if (!cliPickerOpen || !slashScope || !externalAgentName) return
     let cancelled = false
-    setExternalCliSlashLoading(true)
-    void chatApi.listExternalCliSlashCommands(externalAgentName, conversationId)
+    void chatApi.listExternalCliSlashCommands(externalAgentName, conversationId, projectId)
       .then((result) => {
         if (cancelled) return
-        setExternalCliSlashCommands(mapExternalCliSlashCommands(externalAgentName, result.commands))
-        setExternalCliSlashHint(result.message ?? null)
+        setExternalSlashCatalog({
+          scope: slashScope,
+          commands: mapExternalCliSlashCommands(externalAgentName, result.commands),
+          hint: result.message ?? null,
+        })
       })
       .catch((err) => {
         if (cancelled) return
-        setExternalCliSlashCommands([])
-        setExternalCliSlashHint(
-          typeof err === 'string' ? err : err instanceof Error ? err.message : t.chatCliCommandsLoadFailed,
-        )
+        setExternalSlashCatalog({
+          scope: slashScope, commands: [],
+          hint: typeof err === 'string' ? err : err instanceof Error ? err.message : t.chatCliCommandsLoadFailed,
+        })
       })
-      .finally(() => {
-        if (!cancelled) setExternalCliSlashLoading(false)
-      })
-
-    return () => {
-      cancelled = true
-    }
-  }, [conversationId, externalAgentName, usesExternalRuntime, t])
-
-  const trigger = activeToken?.trigger
-  useEffect(() => {
-    if (!suggestionsOpen || trigger === '@' || !usesExternalRuntime || !externalAgentName) return
-    let cancelled = false
-    void chatApi.listExternalCliSlashCommands(externalAgentName, conversationId)
-      .then((result) => {
-        if (cancelled) return
-        setExternalCliSlashCommands(mapExternalCliSlashCommands(externalAgentName, result.commands))
-        setExternalCliSlashHint(result.message ?? null)
-      })
-      .catch(() => {})
-    return () => {
-      cancelled = true
-    }
-  }, [suggestionsOpen, trigger, conversationId, externalAgentName, usesExternalRuntime])
+    return () => { cancelled = true }
+  }, [cliPickerOpen, conversationId, externalAgentName, projectId, slashScope, t.chatCliCommandsLoadFailed])
+  const { bots: allBots } = useBotsSnapshot()
+  const zh = useLang() === 'zh'
+  const mentionableBots = useMemo(
+    () => allBots.filter((b) => b.id !== botId),
+    [allBots, botId],
+  )
+  const composerPlugins = useComposerPlugins({
+    enabled: !usesChatRuntime,
+    usesExternalRuntime,
+    externalAgentName,
+    conversationId,
+    projectId,
+    mcpServers,
+    eager: suggestionsOpen && trigger === '@',
+  })
   const fileQuery = suggestionsOpen && activeToken?.trigger === '@' ? activeToken.query : null
   const fileResult = useComposerFiles(fileQuery, conversationId, projectId)
+  const leadingSlash = trigger === '/' && !input.slice(0, activeToken?.start).trim()
   const suggestions = useMemo(() => {
     if (!suggestionsOpen) return []
     if (trigger === '@') {
-      return (fileResult?.paths ?? []).map(path => ({
-        id: path, label: path, insert: formatComposerFileMention(path), description: '', argumentHint: '',
+      const q = (activeToken?.query ?? '').trim().toLowerCase()
+      const botItems = mentionableBots
+        .filter((b) => !q || b.name.toLowerCase().includes(q) || b.slug.toLowerCase().includes(q))
+        .slice(0, 8)
+        .map((b) => ({
+          id: `bot:${b.id}`,
+          label: b.name,
+          insert: `@${b.name}`,
+          isSkill: false,
+          description: b.soulSummary ?? '',
+          argumentHint: '',
+          bot: b,
+          plugin: undefined as ComposerPluginItem | undefined,
+        }))
+      const pluginItems = (usesChatRuntime ? [] : composerPlugins)
+        .filter((p) => !q || p.name.toLowerCase().includes(q) || (p.slug ?? '').toLowerCase().includes(q))
+        .slice(0, 80)
+        .map((p) => ({
+          id: `plugin:${p.id}`,
+          label: p.name,
+          insert: formatComposerPluginMention(p.name),
+          isSkill: false,
+          description: p.description ?? '',
+          argumentHint: '',
+          bot: undefined,
+          plugin: p,
+        }))
+      const fileItems = (fileResult?.paths ?? []).map(path => ({
+        id: path,
+        label: path,
+        insert: formatComposerFileMention(path),
+        isSkill: false,
+        description: '',
+        argumentHint: '',
+        bot: undefined,
+        plugin: undefined as ComposerPluginItem | undefined,
       }))
+      if (!q) return [...botItems, ...pluginItems, ...fileItems]
+      const rankEntity = (label: string, slug?: string | null) => {
+        const l = label.toLowerCase()
+        const s = (slug ?? '').toLowerCase()
+        if (l === q || s === q) return 0
+        if (l.startsWith(q) || (s && s.startsWith(q))) return 1
+        return 2
+      }
+      const entities = [...botItems, ...pluginItems].sort((a, b) => {
+        const ra = rankEntity(a.label, a.bot?.slug ?? a.plugin?.slug)
+        const rb = rankEntity(b.label, b.bot?.slug ?? b.plugin?.slug)
+        return ra - rb
+      })
+      return [...entities, ...fileItems]
     }
     const query = activeToken?.query ?? ''
+    const normalizedQuery = query.toLowerCase()
     const reservedActions = trigger === '$'
       ? new Set(allSlashCommands.filter(command => command.kind === 'action').map(command => command.slash))
       : null
+    const rank = (command: SlashCommandDefinition) => {
+      const name = command.slash.slice(1).toLowerCase()
+      if (name === normalizedQuery) return 0
+      if (!usesExternalRuntime) return 1
+      if (name.startsWith(normalizedQuery)) return 1
+      return name.includes(normalizedQuery) ? 2 : 3
+    }
     return allSlashCommands.filter(command => {
+      if (trigger === '/' && command.slash.startsWith('$')) return false
+      if (command.agentId === 'codex' && command.slash === '/goal' && !leadingSlash) return false
       if (reservedActions && (command.kind !== 'skill' || reservedActions.has(command.slash))) return false
+      // A fuzzy match must not turn a typed native /reload into a host action.
+      if (usesExternalRuntime && command.kind === 'action') return command.slash.slice(1).startsWith(normalizedQuery)
       return commandMatches(command, query)
-    }).map(command => ({
+    }).sort((a, b) => rank(a) - rank(b))
+      .map(command => ({
       id: command.id,
-      label: trigger === '$' ? `$${command.slash.slice(1)}` : command.slash,
+      label: command.slash.slice(1),
       insert: command.slash,
+      isSkill: trigger === '$' || command.slash.startsWith('$') || command.kind === 'skill',
       description: command.description,
       argumentHint: command.argumentHint,
+      bot: undefined,
+      plugin: undefined as ComposerPluginItem | undefined,
     }))
-  }, [suggestionsOpen, trigger, fileResult, activeToken?.query, allSlashCommands])
+  }, [suggestionsOpen, trigger, mentionableBots, composerPlugins, usesChatRuntime, fileResult, activeToken?.query, allSlashCommands, usesExternalRuntime, leadingSlash])
   const completeSuggestion = useCallback((insert: string) => {
     const token = activeToken
     const editor = editorRef.current
@@ -734,6 +817,33 @@ export const InputBar = memo(function InputBar({
     setActiveToken(null)
     setSuggestionsOpen(false)
   }, [activeToken])
+  const selectSuggestion = useCallback((item: (typeof suggestions)[number]) => {
+    if (item.plugin && item.plugin.status !== 'connected') {
+      const token = activeToken
+      const editor = editorRef.current
+      if (token && editor) {
+        editor.replaceText(token.start, token.end, '')
+      }
+      setActiveToken(null)
+      setSuggestionsOpen(false)
+      if (window.location.hash.startsWith('#chat/popout') && onOpenSettings) {
+        onOpenSettings()
+        return
+      }
+      if (item.plugin.settingsTarget === 'plugins') {
+        window.location.hash = chatSettingsHash({
+          tab: 'plugins',
+          pluginId: item.plugin.settingsPluginId ?? null,
+        })
+      } else if (item.plugin.settingsTarget === 'mcp') {
+        window.location.hash = chatSettingsHash({ tab: 'plugins', section: 'mcp' })
+      } else {
+        window.location.hash = chatSettingsHash({ tab: 'externalAgents' })
+      }
+      return
+    }
+    completeSuggestion(item.insert)
+  }, [activeToken, completeSuggestion, onOpenSettings])
 
   const selectedSuggestion = suggestions[suggestionIndex]
     ?? suggestions[0]
@@ -949,6 +1059,7 @@ export const InputBar = memo(function InputBar({
     historyReadRef.current = null
     setInput('')
     setQuotes([])
+    setBotDirectReply(undefined)
     setAttachments([])
     setAttachmentError('')
     setOptimizeSnapshot(null)
@@ -1012,7 +1123,10 @@ export const InputBar = memo(function InputBar({
   const handleSend = async () => {
     const trimmed = input.trim()
     if (sendPending || (!trimmed && quotes.length === 0 && attachments.length === 0)) return
-    const action = findComposerCommands(input, allSlashCommands).find(item => item.command.kind === 'action' && item.command.id !== 'goal')
+    const codexGoal = usesExternalRuntime && externalAgentName === 'codex' && isCodexGoalDraft(trimmed)
+    const action = codexGoal
+      ? undefined
+      : findComposerCommands(input, allSlashCommands).find(item => item.command.kind === 'action' && item.command.id !== 'goal')
     if (sendDisabledReason && action?.command.id !== 'reload') return
     if (action) {
       if (disabled) return
@@ -1059,7 +1173,8 @@ export const InputBar = memo(function InputBar({
       return file
     })
     if (disabled && onSendWhileRunning) {
-      onSendWhileRunning(content, files)
+      if (botDirectReply) onSendWhileRunning(content, files, botDirectReply)
+      else onSendWhileRunning(content, files)
       clearSentDraft(draftScopeRef.current.key)
     } else {
       const sendingScope = beginComposerDraftOperation(draftScopeRef.current.key)
@@ -1068,6 +1183,7 @@ export const InputBar = memo(function InputBar({
         input,
         quotes: [...quotes],
         attachments: [...attachments],
+        botDirectReply,
       }
       let acceptedNotified = false
       let clearedDraftKey: string | null = null
@@ -1084,14 +1200,18 @@ export const InputBar = memo(function InputBar({
         if (!acceptedNotified || !clearedDraftKey) return
         const editor = editorRef.current
         const typedAfterAccept = Boolean(editor?.value.trim() || editor?.attachments?.length)
-        if (draftScopeRef.current.key !== clearedDraftKey || typedAfterAccept) return
+        if (draftScopeRef.current.key !== clearedDraftKey || typedAfterAccept || getComposerDraft(clearedDraftKey)?.botDirectReply) return
         setComposerDraft(clearedDraftKey, sentSnapshot)
         setInput(sentSnapshot.input)
         setQuotes(sentSnapshot.quotes)
+        setBotDirectReply(sentSnapshot.botDirectReply)
         setAttachments(sentSnapshot.attachments)
       }
       try {
-        const accepted = await onSend(content, files, { onAccepted: notifyAccepted })
+        const accepted = await onSend(content, files, {
+          onAccepted: notifyAccepted,
+          ...(botDirectReply && { botDirectReplyTo: botDirectReply.messageId }),
+        })
         if (accepted === false) {
           restoreRejectedDraft()
           return
@@ -1119,33 +1239,28 @@ export const InputBar = memo(function InputBar({
     }
 
     if (suggestionsOpen) {
-      if (e.key === 'ArrowDown') {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault()
         if (suggestions.length > 0) {
-          setSuggestionIndex((index) => (index + 1) % suggestions.length)
-        }
-        return
-      }
-      if (e.key === 'ArrowUp') {
-        e.preventDefault()
-        if (suggestions.length > 0) {
-          setSuggestionIndex((index) => (
-            index - 1 + suggestions.length
-          ) % suggestions.length)
+          const step = e.key === 'ArrowDown' ? 1 : -1
+          const index = (suggestionIndex + step + suggestions.length) % suggestions.length
+          keyboardSuggestionRef.current = true
+          setSuggestionIndex(index)
         }
         return
       }
       if (e.key === 'Tab' && (selectedSuggestion || trigger === '/')) {
         e.preventDefault()
         if (selectedSuggestion) {
-          completeSuggestion(selectedSuggestion.insert)
+          selectSuggestion(selectedSuggestion)
         }
         return
       }
-      if (e.key === 'Enter' && !e.shiftKey && (selectedSuggestion || trigger === '/' || (trigger === '@' && !fileResult))) {
+      const keepSlashMenuOpen = trigger === '/' && (!usesExternalRuntime || externalCliSlashLoading || !activeToken?.query)
+      if (e.key === 'Enter' && !e.shiftKey && (selectedSuggestion || keepSlashMenuOpen || (trigger === '@' && !fileResult))) {
         e.preventDefault()
         if (selectedSuggestion) {
-          completeSuggestion(selectedSuggestion.insert)
+          selectSuggestion(selectedSuggestion)
         }
         return
       }
@@ -1522,34 +1637,59 @@ export const InputBar = memo(function InputBar({
   }, [suggestionsOpen])
 
   useLayoutEffect(() => {
-    if (!suggestionsOpen) return
+    const inner = innerRef.current
+    const editor = editorRef.current?.dom
+    if (!suggestionsOpen || !inner || !editor) return
 
-    const updateSlashPanelLeft = () => {
-      const inner = innerRef.current
-      const textarea = editorRef.current
-      if (!inner || !textarea) return
+    const boundary = inner.closest('.chat-empty-hero, .chat-main-pane')
+    const updateSuggestionPanel = () => {
+      const anchor = inner.getBoundingClientRect()
+      const bounds = boundary?.getBoundingClientRect()
+      // Leave a 4px gap by the composer and an 8px inset inside the visible pane.
+      const above = anchor.top - Math.max(0, bounds?.top ?? 0) - 12
+      const below = Math.min(window.innerHeight, bounds?.bottom ?? window.innerHeight) - anchor.bottom - 12
+      // Keep the welcome menu below the composer if there is room for a few rows.
+      const direction = layout === 'inline' && (below >= 112 || below >= above) ? 'down' : 'up'
+      const maxHeight = Math.max(0, Math.floor(direction === 'down' ? below : above))
+      const left = Math.max(0, Math.round(editor.getBoundingClientRect().left - anchor.left))
 
-      const innerRect = inner.getBoundingClientRect()
-      const textareaRect = textarea.dom.getBoundingClientRect()
-      setSlashPanelLeft(Math.max(0, Math.round(textareaRect.left - innerRect.left)))
+      setSuggestionPanel(previous => previous?.left === left && previous.direction === direction
+        && previous.maxHeight === maxHeight ? previous : { left, direction, maxHeight })
     }
 
-    updateSlashPanelLeft()
-    window.addEventListener('resize', updateSlashPanelLeft)
+    updateSuggestionPanel()
+    window.addEventListener('resize', updateSuggestionPanel)
+    boundary?.addEventListener('scroll', updateSuggestionPanel, { passive: true })
 
     const resizeObserver = typeof ResizeObserver === 'undefined'
       ? null
-      : new ResizeObserver(updateSlashPanelLeft)
+      : new ResizeObserver(updateSuggestionPanel)
     if (resizeObserver) {
-      if (innerRef.current) resizeObserver.observe(innerRef.current)
-      if (editorRef.current) resizeObserver.observe(editorRef.current.dom)
+      resizeObserver.observe(inner)
+      resizeObserver.observe(editor)
+      if (boundary) resizeObserver.observe(boundary)
+      const heroStack = inner.closest('.chat-empty-hero-stack')
+      if (heroStack) resizeObserver.observe(heroStack)
     }
 
     return () => {
-      window.removeEventListener('resize', updateSlashPanelLeft)
+      window.removeEventListener('resize', updateSuggestionPanel)
+      boundary?.removeEventListener('scroll', updateSuggestionPanel)
       resizeObserver?.disconnect()
     }
-  }, [suggestionsOpen])
+  }, [layout, suggestionsOpen])
+
+  useLayoutEffect(() => {
+    if (!suggestionsOpen || !keyboardSuggestionRef.current) return
+    const list = suggestionListRef.current
+    const option = list?.children[suggestionIndex]
+    if (!list || !option) return
+
+    const viewport = list.getBoundingClientRect()
+    const row = option.getBoundingClientRect()
+    // Scroll only the list so keyboard navigation keeps the welcome page in place.
+    list.scrollTop += Math.min(0, row.top - viewport.top) + Math.max(0, row.bottom - viewport.bottom)
+  }, [suggestionIndex, suggestionPanel, suggestions.length, suggestionsOpen])
 
   useEffect(() => {
     if (!disabled) return
@@ -1558,8 +1698,9 @@ export const InputBar = memo(function InputBar({
   }, [disabled])
 
   useEffect(() => {
+    keyboardSuggestionRef.current = false
     setSuggestionIndex(0)
-  }, [trigger, activeToken?.query])
+  }, [trigger, activeToken?.query, suggestionsOpen])
 
   useEffect(() => {
     if (suggestionIndex < suggestions.length) return
@@ -1625,10 +1766,13 @@ export const InputBar = memo(function InputBar({
       : 'chat-composer-footer shrink-0 px-6 pb-4 pt-2'
 
   const innerClass = layout === 'inline' ? 'w-full' : 'mx-auto w-full max-w-4xl'
-  const slashPanelPlacementClass = layout === 'inline'
-    ? 'top-full mt-1'
-    : 'bottom-full mb-1'
-  const slashPanelOrigin = layout === 'inline' ? 'top left' : 'bottom left'
+  const suggestionPanelDown = suggestionPanel ? suggestionPanel.direction === 'down' : layout === 'inline'
+  const suggestionPanelLeft = suggestionPanel?.left ?? 0
+  const hoverSuggestion = (index: number) => {
+    keyboardSuggestionRef.current = false
+    setSuggestionIndex(index)
+  }
+  const menuOrigin = layout === 'inline' ? 'top left' : 'bottom left'
   const menuPlacementClass = layout === 'inline'
     ? 'top-full mt-1.5'
     : 'bottom-full mb-1.5'
@@ -1648,7 +1792,7 @@ export const InputBar = memo(function InputBar({
             <div
               ref={toolPanelRef}
               className={`chat-motion-popover absolute inset-x-0 z-40 overflow-hidden kv-menu ${menuPlacementClass}`}
-              style={{ ['--chat-popover-origin' as string]: slashPanelOrigin }}
+              style={{ ['--chat-popover-origin' as string]: menuOrigin }}
               data-tauri-drag-region="false"
             >
               <div className="space-y-1.5 px-3 py-2">
@@ -1698,35 +1842,115 @@ export const InputBar = memo(function InputBar({
         )}
         {suggestionsOpen && (
           <div
-            className={`chat-motion-popover absolute z-40 overflow-hidden kv-menu font-sans ${slashPanelPlacementClass}`}
+            className={`chat-motion-popover absolute z-40 flex flex-col overflow-hidden kv-menu font-sans ${suggestionPanelDown ? 'top-full mt-1' : 'bottom-full mb-1'}`}
             style={{
-              ['--chat-popover-origin' as string]: slashPanelOrigin,
+              ['--chat-popover-origin' as string]: suggestionPanelDown ? 'top left' : 'bottom left',
               ['--chat-popover-start-y' as string]: '0px',
-              left: slashPanelLeft,
-              width: `calc(100% - ${slashPanelLeft}px)`,
+              left: suggestionPanelLeft,
+              maxHeight: suggestionPanel?.maxHeight,
+              width: trigger === '@'
+                ? `min(324px, calc(100% - ${suggestionPanelLeft}px))`
+                : `calc(100% - ${suggestionPanelLeft}px)`,
             }}
             data-chat-slash-panel="true"
             data-tauri-drag-region="false"
           >
-            <div role="listbox" className="chat-popover-scroll max-h-[min(184px,34vh)] overflow-x-hidden overflow-y-auto">
-              {suggestions.length > 0 ? (
+            <div
+              ref={suggestionListRef}
+              role="listbox"
+              className={`chat-popover-scroll min-h-0 ${trigger === '@' ? 'max-h-[min(308px,46vh)] p-1' : 'max-h-[min(184px,34vh)]'} overflow-x-hidden overflow-y-auto overscroll-contain`}
+            >
+              {suggestions.length > 0 && (
                 suggestions.map((item, index) => {
                   const selected = index === suggestionIndex
+                  if (trigger === '@') {
+                    const isFolder = !item.bot && !item.plugin && /[\\/]$/.test(item.label)
+                    const tooltip = item.bot || item.plugin
+                      ? (item.description ? `${item.label} — ${item.description}` : item.label)
+                      : item.label
+                    const pluginStatusLabel = item.plugin
+                      ? item.plugin.status === 'connected'
+                        ? (zh ? '已连接' : 'Connected')
+                        : item.plugin.status === 'needs_auth'
+                          ? (zh ? '需要授权' : 'Needs auth')
+                          : (zh ? '未启用' : 'Disabled')
+                      : null
+                    const kindLabel = item.bot
+                      ? (item.bot.paused ? (zh ? '已暂停' : 'Paused') : 'Bot')
+                      : item.plugin
+                        ? (item.plugin.kind === 'mcp' ? 'MCP' : (zh ? '插件' : 'Plugin'))
+                        : isFolder
+                          ? (zh ? '文件夹' : 'Folder')
+                          : (zh ? '文件' : 'File')
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        role="option"
+                        aria-selected={selected}
+                        title={tooltip}
+                        onMouseMove={() => hoverSuggestion(index)}
+                        onMouseDown={(event) => event.preventDefault()}
+                        onClick={() => selectSuggestion(item)}
+                        className={`flex h-[32px] w-full min-w-0 items-center gap-2 rounded-lg px-2.5 text-left transition-colors ${
+                          selected
+                            ? 'bg-neutral-100 text-neutral-900 dark:bg-white/10 dark:text-neutral-100'
+                            : 'text-neutral-800 hover:bg-neutral-50 dark:text-neutral-200 dark:hover:bg-white/5'
+                        }`}
+                      >
+                        {item.bot ? (
+                          <BotAvatar
+                            avatar={item.bot.avatar}
+                            color={item.bot.color}
+                            paused={item.bot.paused}
+                            size={18}
+                            roundedFull
+                          />
+                        ) : item.plugin ? (
+                          <PluginEntityIcon plugin={item.plugin} size={18} />
+                        ) : (
+                          <FileIcon name={item.label} folder={isFolder} size={16} />
+                        )}
+                        <span className="flex min-w-0 flex-1 items-baseline gap-2 overflow-hidden">
+                          <span className={`truncate text-[13px] ${item.bot || item.plugin ? 'font-medium' : 'font-normal'}`}>
+                            {item.label}
+                          </span>
+                          {pluginStatusLabel && (
+                            <span
+                              aria-hidden="true"
+                              data-plugin-status={item.plugin?.status}
+                              className="shrink-0 text-[12px] font-normal text-neutral-400 dark:text-neutral-500"
+                            >
+                              {pluginStatusLabel}
+                            </span>
+                          )}
+                        </span>
+                        <span aria-hidden="true" className="shrink-0 text-[11.5px] text-neutral-400 dark:text-neutral-500">
+                          {kindLabel}
+                        </span>
+                      </button>
+                    )
+                  }
                   return (
                     <button
                       key={item.id}
                       type="button"
                       role="option"
                       aria-selected={selected}
-                      onMouseEnter={() => setSuggestionIndex(index)}
+                      onMouseMove={() => hoverSuggestion(index)}
                       onMouseDown={(event) => event.preventDefault()}
-                      onClick={() => completeSuggestion(item.insert)}
-                      className={`flex h-[26px] w-full min-w-0 items-center gap-1.5 rounded-md px-2 text-left transition-colors ${
+                      onClick={() => selectSuggestion(item)}
+                      className={`flex h-[28px] w-full min-w-0 items-center gap-1.5 rounded-md px-2 text-left transition-colors ${
                         selected
-                          ? 'bg-neutral-100 text-neutral-900'
-                          : 'text-neutral-700 hover:bg-neutral-50'
+                          ? 'bg-neutral-100 text-neutral-900 dark:bg-white/10 dark:text-neutral-100'
+                          : 'text-neutral-700 hover:bg-neutral-50 dark:text-neutral-200 dark:hover:bg-white/5'
                       }`}
                     >
+                      {item.isSkill ? (
+                        <SkillIcon size={14} strokeWidth={1.85} className="shrink-0 text-[var(--text-muted)]" />
+                      ) : (
+                        <Terminal size={14} strokeWidth={1.85} className="shrink-0 text-[var(--text-muted)]" aria-hidden="true" />
+                      )}
                       <span className="min-w-0 flex-1 truncate text-[12px] leading-[18px]">
                         <span className="font-medium">{item.label}</span>
                         {item.argumentHint && (
@@ -1741,14 +1965,15 @@ export const InputBar = memo(function InputBar({
                     </button>
                   )
                 })
-              ) : (
+              )}
+              {(suggestions.length === 0 || (cliPickerOpen && externalCliSlashLoading)) && (
                 <div className="flex min-h-[26px] items-center px-2 py-1 text-[11px] font-medium text-neutral-400 [overflow-wrap:anywhere] dark:text-neutral-500">
                   {trigger === '@' ? (fileResult ? fileResult.error || t.dockSearchEmpty : t.dockLoading)
                     : trigger === '$' && !externalCliSlashLoading ? t.chatNoMatchingSkill
                     : usesExternalRuntime
                     ? (externalCliSlashLoading
                       ? t.chatLoadingCliCommands
-                      : externalCliSlashHint ?? t.chatNoMatchingCliCommand)
+                      : scopedCatalog?.hint ?? t.chatNoMatchingCliCommand)
                     : t.chatNoMatchingCommand}
                 </div>
               )}
@@ -1824,8 +2049,15 @@ export const InputBar = memo(function InputBar({
           {commandError && (
             <ErrorNotice message={commandError} />
           )}
-          {quotes.length > 0 && (
+          {(botDirectReply || quotes.length > 0) && (
             <div className="chat-motion-fade-up mb-2 flex flex-col gap-1.5">
+              {botDirectReply && <div className="kv-quote-chip">
+                <TextQuote size={14} className="kv-quote-chip-icon" aria-hidden="true" />
+                <span className="kv-quote-chip-text" title={botDirectReply.label}>{botDirectReply.label}</span>
+                <IconButton size="xs" variant="ghost" label={t.chatRemoveQuote} onClick={() => setBotDirectReply(undefined)}>
+                  <X size={13} aria-hidden="true" />
+                </IconButton>
+              </div>}
               {quotes.map((q, i) => (
                 <div key={i} className="kv-quote-chip">
                   <TextQuote size={14} className="kv-quote-chip-icon" />
@@ -1855,6 +2087,8 @@ export const InputBar = memo(function InputBar({
                 value={input}
                 scopeKey={draftKeyValue}
                 commands={allSlashCommands}
+                bots={mentionableBots}
+                plugins={usesChatRuntime ? undefined : composerPlugins}
                 attachments={attachments}
                 imageThumbnails={imageThumbnails}
                 readOnly={sendPending || optimizeBusy}
