@@ -227,7 +227,10 @@ fn apply_windows_dark_mode(window: &WebviewWindow, dark: bool) {
     }
 }
 
-/// 给 chat 窗口上系统材质，返回「材质是否真的生效」。
+/// 给 chat 窗口上系统材质，返回**实际生效的材质**：`"acrylic"` / `"mica"` / 空串(没上)。
+///
+/// 返回材质种类而不是 bool：Mica 在窗口失活时会退回**实色**，Acrylic 不会。前端要靠这个
+/// 区别决定失焦时能不能继续保留透明外壳(见 chatWindowEffects.ts)。
 ///
 /// 这里选 Acrylic 而不是 Mica：Mica 是**不透明**的壁纸取色（深色壁纸下和主题深灰几乎同色），
 /// 根本做不到「侧边栏透出桌面」；Acrylic 才是窗口背后的实时模糊。Win11 走
@@ -238,7 +241,7 @@ fn apply_windows_dark_mode(window: &WebviewWindow, dark: bool) {
 /// `apply_*` 的 Result，`set_effects` 又是 `let _ =`，于是 Win10 上前端也会收到 resolve，
 /// 误判「材质已生效」把外壳设成 transparent —— 透明窗口 + 没有材质 = 直接透出桌面。
 #[tauri::command]
-pub fn chat_window_apply_material(window: WebviewWindow, dark: bool) -> bool {
+pub fn chat_window_apply_material(window: WebviewWindow, dark: bool) -> String {
     #[cfg(target_os = "windows")]
     {
         // 只有 Win10 的 legacy accent acrylic 吃这个 tint；Win11 由 DWM 自己取主题色。
@@ -248,31 +251,31 @@ pub fn chat_window_apply_material(window: WebviewWindow, dark: bool) -> bool {
         } else {
             (245u8, 245u8, 245u8, 96u8)
         };
-        match window_vibrancy::apply_acrylic(&window, Some(tint)) {
+                match window_vibrancy::apply_acrylic(&window, Some(tint)) {
             Ok(()) => {
                 apply_windows_dark_mode(&window, dark);
                 log_window_effect(&format!(
-                    "acrylic ok (dark={dark})；若仍看不到效果，检查 设置→个性化→颜色→透明效果 是否开启"
+                    "acrylic ok (dark={dark})；若仍看不到效果,检查 设置→个性化→颜色→透明效果 是否开启"
                 ));
-                return true;
+                return "acrylic".to_string();
             }
             Err(error) => log_window_effect(&format!("acrylic failed: {error}")),
         }
         match window_vibrancy::apply_mica(&window, Some(dark)) {
             Ok(()) => {
                 log_window_effect("mica ok (acrylic fallback)");
-                true
+                "mica".to_string()
             }
             Err(error) => {
                 log_window_effect(&format!("mica failed: {error}"));
-                false
+                String::new()
             }
         }
     }
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (window, dark);
-        false
+        String::new()
     }
 }
 

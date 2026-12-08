@@ -1946,6 +1946,10 @@ export const peerSettingsApi = {
     decide: (linkId: string, taskId: string, approve: boolean) => invoke('kivio_peer_settings', { action: { action: 'decide', link_id: linkId, task_id: taskId, approve } }),
 }
 
+/** 后端实际生效的系统材质：Windows Acrylic（失活后仍保留模糊）、Mica（失活后退回实色），
+ *  空串 = DWM 两种都拒绝、没上材质。 */
+export type ChatWindowMaterial = 'acrylic' | 'mica' | ''
+
 export const api = {
   onPeerReview: (listener: (kind: 'link' | 'task') => void) => on('kivio-peer-review', listener),
   voiceLiveStart: (args: { offerSdp: string; providerId?: string | null; model?: string | null }) =>
@@ -2199,9 +2203,10 @@ export const api = {
 
   // 窗口控制
   /** 给当前（chat）窗口上系统材质（Win11 Acrylic / Win10 legacy acrylic / Mica 兜底），
-   *  返回材质是否真的生效。走后端而不是 window.setEffects()，因为 tauri 把 apply_* 的
-   *  失败静默吞掉了；结果同时写进 app data 下的 window-effect.log。 */
-  chatWindowApplyMaterial: (dark: boolean): Promise<boolean> =>
+   *  返回**实际生效的材质**（分别对待失焦后的行为，见 ChatWindowMaterial）。走后端而不是
+   *  window.setEffects()，因为 tauri 把 apply_* 的失败静默吞掉了；结果同时写进 app data 下的
+   *  window-effect.log。 */
+  chatWindowApplyMaterial: (dark: boolean): Promise<ChatWindowMaterial> =>
     invoke('chat_window_apply_material', { dark }),
   /** 只同步 macOS 毛玻璃视图，不改变应用或 WebView 的系统主题来源。 */
   chatWindowSetMaterialAppearance: (dark: boolean): Promise<boolean> =>

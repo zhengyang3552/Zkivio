@@ -337,11 +337,14 @@ export function ChatWindowHost({ children, translucentSidebar, background }: Cha
   // 原生材质和自定义背景共用同一套「透明外壳 + scrim」：只要有一个生效，
   // shell 就让位给后面的材质 / 背景图。
   const transparentShellClass = (nativeEffectActive || hasBackground) ? ' chat-window-host--transparent-shell' : ''
+  // 有背景图时额外标记：主阅读面 / 输入区 / 设置主区要改成半透明底色，背景才铺满整窗
+  // 而不是只在侧栏露一条（见 styles/chat-01-main.css 的 .chat-window-host--custom-bg）。
+  const customBackgroundClass = hasBackground ? ' chat-window-host--custom-bg' : ''
 
   if (usesNativeTitlebar) {
     return (
       <div
-        className={`chat-window-host chat-window-host--mac-titlebar h-full w-full${macFullscreen ? ' chat-window-host--mac-fullscreen' : ''}${transparentShellClass}`}
+        className={`chat-window-host chat-window-host--mac-titlebar h-full w-full${macFullscreen ? ' chat-window-host--mac-fullscreen' : ''}${transparentShellClass}${customBackgroundClass}`}
       >
         {backgroundLayer}
         {children}
@@ -354,6 +357,7 @@ export function ChatWindowHost({ children, translucentSidebar, background }: Cha
     isWindows ? 'chat-window-host--win' : '',
     maximized ? 'chat-window-host--maximized' : '',
     (nativeEffectActive || hasBackground) ? 'chat-window-host--transparent-shell' : '',
+    hasBackground ? 'chat-window-host--custom-bg' : '',
   ].filter(Boolean).join(' ')
 
   return (

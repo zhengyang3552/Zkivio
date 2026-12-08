@@ -11,7 +11,7 @@ const hoisted = vi.hoisted(() => ({
   resizeHandlers: [] as ResizeHandler[],
   focusHandlers: [] as FocusHandler[],
   isFocusedQueue: [] as Array<Promise<boolean>>,
-  applyMaterial: vi.fn(async () => true),
+  applyMaterial: vi.fn(async (): Promise<'acrylic' | 'mica' | ''> => 'acrylic'),
 }))
 
 vi.mock('./platform', () => ({ isMac: false, isWindows: true, usesNativeTitlebar: false }))
@@ -45,6 +45,7 @@ vi.mock('@tauri-apps/api/window', () => ({
 }))
 
 const { ChatWindowHost } = await import('./ChatWindowHost')
+const { resetChatWindowMaterialCache } = await import('./chatWindowEffects')
 
 /** 假计时器下没有宏任务可等，靠多轮微任务把 IPC promise 链推到底。 */
 async function flush() {
@@ -70,6 +71,8 @@ beforeEach(() => {
   hoisted.focusHandlers.length = 0
   hoisted.isFocusedQueue = []
   hoisted.applyMaterial.mockClear()
+  hoisted.applyMaterial.mockResolvedValue('acrylic')
+  resetChatWindowMaterialCache()
 })
 
 afterEach(() => {
@@ -117,15 +120,30 @@ describe('ChatWindowHost 的 Mica 透明外壳', () => {
     expect(isTranslucent(host)).toBe(true)
   })
 
-  it('失焦当帧立刻撤掉透明外壳', async () => {
-    const host = renderHost()
+  // Acrylic 失焦后仍由 DWM 保持背后的实时模糊，所以侧栏的半透明与 blur 必须留着；
+  // 只有 Mica（失活退回实色）才需要让外壳恢复不透明。
+  it('失焦后 Acrylic 仍保留透明外壳，Mica 才撤掉', async () => {
+    const acrylicHost = renderHost()
     await flush()
-    expect(isTranslucent(host)).toBe(true)
+    expect(isTranslucent(acrylicHost)).toBe(true)
 
     act(() => {
       hoisted.focusHandlers.forEach(cb => cb({ payload: false }))
     })
-    expect(isTranslucent(host)).toBe(false)
+    await flush()
+    expect(isTranslucent(acrylicHost)).toBe(true)
+
+    hoisted.applyMaterial.mockResolvedValue('mica')
+    resetChatWindowMaterialCache()
+    const micaHost = renderHost()
+    await flush()
+    expect(isTranslucent(micaHost)).toBe(true)
+
+    act(() => {
+      hoisted.focusHandlers.forEach(cb => cb({ payload: false }))
+    })
+    await flush()
+    expect(isTranslucent(micaHost)).toBe(false)
   })
 
   it('把用户背景铺在最底层，并让外壳走透明 scrim', () => {
@@ -139,6 +157,8 @@ describe('ChatWindowHost 的 Mica 透明外壳', () => {
     )
     const host = container.querySelector('.chat-window-host') as HTMLElement
     expect(host.classList.contains('chat-window-host--transparent-shell')).toBe(true)
+    // 背景图要铺满整窗：主区/输入区靠这个 class 改成半透明底色（CSS 见 chat-01-main.css）
+    expect(host.classList.contains('chat-window-host--custom-bg')).toBe(true)
     const layer = container.querySelector('.chat-window-background') as HTMLElement
     expect(layer).toBeTruthy()
     expect(layer.style.backgroundImage).toContain('data:image/jpeg;base64,abc')
