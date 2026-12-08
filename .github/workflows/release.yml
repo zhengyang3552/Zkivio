@@ -81,8 +81,10 @@ jobs:
         run: |
           set -euo pipefail
           # 列表接口能看到 draft,按 tag 过滤(gh release view 对 draft 不友好)
-          REL_ID="$(gh api "repos/$REPO/releases?per_page=100" --paginate \
-            --jq ".[] | select(.tag_name == \"${{ steps.t.outputs.tag }}\") | .id" | head -n1)"
+          # 不用 `| head`：pipefail 下 head 提前退出会让 gh 收到 SIGPIPE 判失败
+          MATCHED="$(gh api "repos/$REPO/releases?per_page=100" --paginate \
+            --jq ".[] | select(.tag_name == \"${{ steps.t.outputs.tag }}\") | .id")"
+          REL_ID="${MATCHED%%$'\n'*}"
           if [ -z "$REL_ID" ]; then
             echo "::error::找不到 Release ${{ steps.t.outputs.tag }}"
             exit 1
@@ -136,7 +138,9 @@ jobs:
           set -euo pipefail
           check() {
             local run="$1" name="$2"
-            if ! gh api "repos/$REPO/actions/runs/$run/artifacts" --jq '.artifacts[].name' | grep -qx "$name"; then
+            local names
+            names="$(gh api "repos/$REPO/actions/runs/$run/artifacts" --jq '.artifacts[].name')"
+            if ! grep -qx "$name" <<<"$names"; then
               echo "::error::运行 $run 里没有 $name —— 最近成功的包不是 v$VER。等这次提交的打包跑完再发布,或手动重跑本工作流。"
               exit 1
             fi
@@ -182,8 +186,9 @@ jobs:
           for f in files/*; do
             name="$(basename "$f")"
             # clobber:先删同名旧资产(部分触发身份删/传接口会 404,失败即跳过)
-            OLD_ID="$(gh api "repos/$REPO/releases/$REL_ID/assets?per_page=100" --paginate \
-              --jq ".[] | select(.name == \"$name\") | .id" | head -n1)"
+            OLD_ALL="$(gh api "repos/$REPO/releases/$REL_ID/assets?per_page=100" --paginate \
+              --jq ".[] | select(.name == \"$name\") | .id")"
+            OLD_ID="${OLD_ALL%%$'\n'*}"
             if [ -n "$OLD_ID" ]; then
               gh api -X DELETE "repos/$REPO/releases/$REL_ID/assets/$OLD_ID" >/dev/null || true
             fi

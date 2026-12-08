@@ -263,7 +263,8 @@ jobs:
           set -euo pipefail
           git archive --format=tar.gz --prefix="kivio-desktop-${V}/" \
             -o "kivio-desktop-${V}.tar.gz" HEAD
-          tar tzf "kivio-desktop-${V}.tar.gz" | head
+          # 用 wc 读完整个清单:管道接 head 会因 SIGPIPE 让 pipefail 判失败
+          echo "entries: $(tar tzf "kivio-desktop-${V}.tar.gz" | wc -l)"
           ls -lh "kivio-desktop-${V}.tar.gz"
 
       # ── 6) NixOS 二进制包 kivio-desktop-bin ─────────────────────────────
