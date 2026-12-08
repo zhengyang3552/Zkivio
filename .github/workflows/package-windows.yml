@@ -69,9 +69,24 @@ jobs:
       - name: Build OCR sidecar
         run: npm run build:swift
 
+      # 旧 dist 可能残留在工作区（解压的安装包、手工拷贝），而 Swatinem/rust-cache 会还原
+      # target/：只要 cargo 判定 app crate 仍是 Fresh，编译期由 generate_context! 嵌入的
+      # dist 就不会重新生成，旧前端会被原样打进安装包。所以先删干净 dist，
+      # 再强制 kivio 这个 crate 重编（连同 build.rs 的 rerun-if-changed 指纹一起重建）。
+      - name: Reset stale frontend dist and app crate
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          ( cd src-tauri && cargo clean -p kivio ) || echo "::warning::cargo clean -p kivio 无可清理产物"
+
       # beforeBuildCommand 会自己构建前端(build:word + vite build)并嵌入二进制
       - name: Build NSIS installer
         run: npx tauri build --bundles nsis
+
+      # 反证：dist 必须比前端源码新，否则说明装进去的是旧前端
+      - name: Verify embedded frontend is fresh
+        run: npm run check:frontend-build
 
       - name: Resolve version
         id: ver
@@ -85,10 +100,32 @@ jobs:
           echo "version=$V" >> "$GITHUB_OUTPUT"
           echo "Package version: $V"
 
+      # 让安装包自带可追溯的构建出处：拿到 exe 也能对上 commit / run / dist 规模
+      - name: Write BUILD-INFO-windows.txt
+        shell: bash
+        env:
+          V: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          DIST_FILES="$(find dist -type f | wc -l | tr -d ' ')"
+          {
+            echo "commit: ${GITHUB_SHA}"
+            echo "ref: ${GITHUB_REF}"
+            echo "run-id: ${GITHUB_RUN_ID}"
+            echo "workflow: ${GITHUB_WORKFLOW}"
+            echo "platform: windows-x64-nsis"
+            echo "version: ${V}"
+            echo "dist-files: ${DIST_FILES}"
+            echo "generated-utc: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } > BUILD-INFO-windows.txt
+          cat BUILD-INFO-windows.txt
+
       - name: Upload installer
         uses: actions/upload-artifact@v4
         with:
           name: Kivio_${{ steps.ver.outputs.version }}_windows_x64_nsis
-          path: src-tauri/target/release/bundle/nsis/*.exe
+          path: |
+            src-tauri/target/release/bundle/nsis/*.exe
+            BUILD-INFO-windows.txt
           if-no-files-found: error
           retention-days: 30

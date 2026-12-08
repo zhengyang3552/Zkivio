@@ -46,6 +46,21 @@ Zkivio 的 CI 只保留四个工作流,打包与发布彻底分开:
 前三个只做「编译 + 打包 + 上传 artifact」,不跑 lint / typecheck / 单测,也不碰 Release;
 产物在 Actions artifact 里保留 30 天。第四个不重新编译,只搬运已经下载测过的包。
 
+### 防止「改了没生效」:包里的前端必须是当前源码构建的
+
+前端资源由 `tauri::generate_context!()` 在编译期用 `include_bytes!` 嵌进二进制。本仓库的
+`tauri-build` 没开 `codegen` 特性,所以 `dist/` 默认只能靠 cargo 的 mtime 判定刷新:
+缓存归还的 `target/`、解压安装包带出的旧 `dist`、时钟倒挂都会让 cargo 认为 app crate 仍是
+Fresh,于是一份旧前端被原样焊进安装包。三道防护:
+
+1. `src-tauri/build.rs` 显式 `cargo:rerun-if-changed=../dist`;
+2. 三个打包工作流在编译前 `rm -rf dist` + `cargo clean -p kivio`,逼 app crate 重编;
+3. 编译后 `npm run check:frontend-build` 反证:`dist/index.html` 引用的产物必须齐全,
+   且 `dist/` 不能比 `src/`、`public/`、`index.html`、`vite.config.ts`、`package.json` 旧。
+
+每个产物集里还会带一份 `BUILD-INFO-<platform>.txt`(commit / ref / run-id / version /
+dist 文件数 / 生成时间)。拿到旧包时先看它,就能确认这个包到底含哪个提交。
+
 Release steps:
 
 1. Bump versions in `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, and `src-tauri/tauri.conf.json`.

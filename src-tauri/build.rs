@@ -80,6 +80,14 @@ fn main() {
     // Without this, incremental builds can keep the old icon inside the EXE.
     println!("cargo:rerun-if-changed=icons");
 
+    // 前端资源(dist/)由 `tauri::generate_context!()` 在编译期用 include_bytes! 嵌进二进制。
+    // tauri-build 自带的 dist 监听只在开启 codegen 特性时才生效，而本仓库是
+    // `tauri-build = { version = "2", features = [] }`（没开），所以前端改动默认只能靠
+    // dep-info 的 mtime 判定：缓存复用或 mtime 倒挂（还原 target/、解压安装包、时钟漂移）
+    // 会让 cargo 认为本 crate 仍是 Fresh，于是一份旧前端被焊死在二进制里 ——
+    // 代码明明改了，打出来的安装包却看不到。显式 watch 这个目录，让 dist 变化强制重编。
+    println!("cargo:rerun-if-changed=../dist");
+
     // Tauri 构建脚本：在编译时生成 Tauri 应用所需的上下文和资源配置
     let attributes = tauri_build::Attributes::new();
     let attributes = if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
