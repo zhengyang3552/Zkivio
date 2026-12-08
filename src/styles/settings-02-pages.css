@@ -4352,6 +4352,19 @@ dialog.kv-modal::backdrop {
 
 /* Theme page: layout and theme-library content only; controls keep their shared styles. */
 .theme-page { display: flex; flex-direction: column; gap: 24px; min-width: 0; container: theme-page / inline-size; }
+
+/* 侧栏模板选「自定义」时展开的面板：把浓度和模糊两条滑块圈成一组，
+   否则它们和上面的模板选择看起来只是并列的散行。颜色走共享变量，深浅色都自洽。 */
+.sidebar-custom-panel {
+  margin: 2px 0 6px;
+  padding: 4px 14px;
+  border: 1px solid var(--theme-surface-border);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--theme-surface-soft) 55%, transparent);
+}
+.sidebar-custom-panel > .kv-row-stack + .kv-row-stack {
+  border-top: 1px solid var(--divider);
+}
 .theme-section-heading, .theme-workspace-header { display: flex; align-items: flex-end; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
 .theme-page h3 { margin: 0; font-size: 13px; font-weight: 600; line-height: 1.4; }
 .theme-json-dialog h3 { margin: 0; font-size: 14px; font-weight: 600; line-height: 1.5; }

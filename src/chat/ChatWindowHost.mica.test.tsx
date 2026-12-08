@@ -54,7 +54,7 @@ async function flush() {
   })
 }
 
-const SIDEBAR = { mode: 'acrylic' as const, opacity: 60, blur: 18, showBackground: true }
+const SIDEBAR = { transparent: true, preset: 'acrylic' as const, opacity: 60, blur: 18 }
 
 function renderHost() {
   const { container } = render(
@@ -151,7 +151,7 @@ describe('ChatWindowHost 的 Mica 透明外壳', () => {
   // 纯 CSS 透明模式不该去申请系统材质：材质在 Linux 不存在，Windows 上也只会盖成 Mica 的实色回退。
   it('blur 模式不申请原生材质，但外壳仍是透明的', async () => {
     const { container } = render(
-      <ChatWindowHost sidebar={{ mode: 'blur', opacity: 60, blur: 18, showBackground: true }}>
+      <ChatWindowHost sidebar={{ transparent: true, preset: 'blur', opacity: 60, blur: 18 }}>
         <div>chat</div>
       </ChatWindowHost>,
     )

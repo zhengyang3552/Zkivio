@@ -22,7 +22,7 @@ afterEach(() => { cleanup(); vi.useRealTimers(); document.documentElement.style.
 it('以页面按钮中心校准原生红绿灯，不把原生位置写回页面布局', async () => {
   vi.useFakeTimers()
   native.measure.mockResolvedValue(17)
-  const view = render(<ChatWindowHost sidebar={{ mode: 'off', opacity: 60, blur: 18, showBackground: true }}>
+  const view = render(<ChatWindowHost sidebar={{ transparent: false, preset: 'acrylic', opacity: 60, blur: 18 }}>
     <div className="chat-titlebar-row"><button>model</button></div>
   </ChatWindowHost>)
   const button = document.querySelector('button')!
@@ -48,10 +48,10 @@ it('标题栏在启动重试结束后出现或从设置返回时，仍会校准�
   vi.useFakeTimers()
   native.measure.mockClear()
   native.measure.mockImplementation(async (center: number) => center)
-  const view = render(<ChatWindowHost sidebar={{ mode: 'off', opacity: 60, blur: 18, showBackground: true }}><div>settings</div></ChatWindowHost>)
+  const view = render(<ChatWindowHost sidebar={{ transparent: false, preset: 'acrylic', opacity: 60, blur: 18 }}><div>settings</div></ChatWindowHost>)
   await act(async () => { await vi.advanceTimersByTimeAsync(1500) })
   expect(native.measure).not.toHaveBeenCalled()
-  view.rerender(<ChatWindowHost sidebar={{ mode: 'off', opacity: 60, blur: 18, showBackground: true }}>
+  view.rerender(<ChatWindowHost sidebar={{ transparent: false, preset: 'acrylic', opacity: 60, blur: 18 }}>
     <div className="chat-titlebar-row"><button>model</button></div>
   </ChatWindowHost>)
   vi.spyOn(document.querySelector('button')!, 'getBoundingClientRect').mockReturnValue({ top: 10, height: 32, width: 32, right: 100 } as DOMRect)

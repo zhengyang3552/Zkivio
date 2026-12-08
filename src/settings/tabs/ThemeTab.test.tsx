@@ -8,9 +8,10 @@ import { makeSettings } from './testFixtures'
 import { BUILTIN_THEMES } from '../../theme/theme'
 import type { ThemeDefinition } from '../../theme/types'
 import type { Settings } from '../../api/tauri'
+import { isMac, isWindows } from '../../chat/platform'
 
-function Harness({ failFirst = false }: { failFirst?: boolean }) {
-  const [settings, setSettings] = useState(makeSettings())
+function Harness({ failFirst = false, settings: initial }: { failFirst?: boolean; settings?: Partial<Settings> }) {
+  const [settings, setSettings] = useState(() => makeSettings(initial))
   const [draft, setDraft] = useState<ThemeDefinition | null>(null)
   const [failed, setFailed] = useState(false)
   return <ThemeTab settings={settings} lang="zh" draft={draft} onDraftChange={setDraft}
@@ -89,22 +90,67 @@ describe('ThemeTab', () => {
     expect(screen.getByRole('textbox', { name: 'dark.surface' })).toHaveValue('#bad')
   })
 
-  it('switches the sidebar material and only offers the slider that mode uses', async () => {
+  it('侧边栏透明开关打开后才出模板，模板决定露出哪个滑块', async () => {
     const user = userEvent.setup()
-    render(<Harness />)
-    // fixture 是 acrylic：浓度和模糊滑块都不该出现。
+    render(<Harness settings={{ backgroundImage: 'bg-data-url', sidebarMode: 'translucent' }} />)
+    // 开关默认关：模板与滑块都不该出现，侧栏是实色。
+    expect(screen.queryByRole('button', { name: '侧栏模板' })).not.toBeInTheDocument()
     expect(screen.queryByText('侧边栏不透明度')).not.toBeInTheDocument()
+
+    await user.click(screen.getByRole('switch', { name: '侧边栏透明' }))
+    expect(await screen.findByRole('button', { name: '侧栏模板' })).toBeInTheDocument()
+    expect(screen.getByText('侧边栏不透明度')).toBeInTheDocument()
     expect(screen.queryByText('模糊程度')).not.toBeInTheDocument()
 
-    await user.click(screen.getByRole('button', { name: '侧边栏材质' }))
-    await user.click(screen.getByRole('option', { name: '半透明' }))
-    expect(await screen.findByText('侧边栏不透明度')).toBeInTheDocument()
-    expect(screen.queryByText('模糊程度')).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '侧边栏材质' })).toHaveTextContent('半透明')
-
-    await user.click(screen.getByRole('button', { name: '侧边栏材质' }))
+    await user.click(screen.getByRole('button', { name: '侧栏模板' }))
     await user.click(screen.getByRole('option', { name: '模糊' }))
     expect(await screen.findByText('模糊程度')).toBeInTheDocument()
     expect(screen.queryByText('侧边栏不透明度')).not.toBeInTheDocument()
+  })
+
+  it('自定义模板把浓度和模糊放进同一个面板', async () => {
+    const user = userEvent.setup()
+    render(<Harness settings={{ backgroundImage: 'bg-data-url', sidebarTransparent: true, sidebarMode: 'custom' }} />)
+    expect(screen.getByText('自定义 · 不透明度')).toBeInTheDocument()
+    expect(screen.getByText('自定义 · 模糊程度')).toBeInTheDocument()
+    expect(screen.queryByText('侧边栏不透明度')).not.toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: '侧栏模板' }))
+    await user.click(screen.getByRole('option', { name: '透明' }))
+    expect(screen.queryByText('自定义 · 不透明度')).not.toBeInTheDocument()
+    expect(screen.queryByText('自定义 · 模糊程度')).not.toBeInTheDocument()
+  })
+
+  it('有背景图时亚克力按半透明落地，模板里也不再列亚克力', async () => {
+    const user = userEvent.setup()
+    render(<Harness settings={{ backgroundImage: 'data:image/jpeg;base64,AA', sidebarTransparent: true, sidebarMode: 'acrylic' }} />)
+    // 存的是 acrylic，但图铺在窗口里，磨砂透不到桌面：显示成半透明，滑块跟着出现。
+    expect(screen.getByRole('button', { name: '侧栏模板' })).toHaveTextContent('半透明')
+    expect(screen.getByText('侧边栏不透明度')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: '侧栏模板' }))
+    expect(screen.queryByRole('option', { name: '亚克力' })).not.toBeInTheDocument()
+    expect(screen.getByRole('option', { name: '透明' })).toBeInTheDocument()
+  })
+
+  it('Linux 上没背景图时开关直接禁用（窗口不透明，透不出东西）', () => {
+    render(<Harness settings={{ sidebarTransparent: false, sidebarMode: 'translucent' }} />)
+    const toggle = screen.getByRole('switch', { name: '侧边栏透明' })
+    if (isMac || isWindows) {
+      expect(toggle).toBeEnabled()
+    } else {
+      expect(toggle).toBeDisabled()
+      expect(screen.getByText(/先设一张背景图/)).toBeInTheDocument()
+    }
+  })
+
+  it('透明开关本身就是「侧栏显示背景」：关掉后模板整体收起', async () => {
+    const user = userEvent.setup()
+    render(<Harness settings={{ backgroundImage: 'data:image/jpeg;base64,AA', sidebarTransparent: true, sidebarMode: 'blur' }} />)
+    expect(screen.getByText('模糊程度')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('switch', { name: '侧边栏透明' }))
+    expect(screen.queryByText('模糊程度')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '侧栏模板' })).not.toBeInTheDocument()
   })
 })

@@ -618,7 +618,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
       // selection as active. Do not roll back edits made while the save was pending.
       editorController.edit(current => {
         let restored = current
-        for (const field of ['theme', 'themeColor', 'customThemes', 'sidebarMode', 'sidebarShowBackground'] as const) {
+        for (const field of ['theme', 'themeColor', 'customThemes', 'sidebarMode', 'sidebarTransparent', 'sidebarOpacity', 'sidebarBlur'] as const) {
           if (JSON.stringify(current[field]) === JSON.stringify(submitted[field])) {
             restored = { ...restored, [field]: before[field] }
           }

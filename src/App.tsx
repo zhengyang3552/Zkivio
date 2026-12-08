@@ -10,7 +10,7 @@ import { i18n, type Lang } from './components/i18n'
 import { useWindowInteractionFocus } from './api/windowFocus'
 import { ChatWindowHost } from './chat/ChatWindowHost'
 import type { ChatWindowBackground, ChatWindowSidebar } from './chat/ChatWindowHost'
-import { DEFAULT_SIDEBAR_BLUR, DEFAULT_SIDEBAR_OPACITY, DEFAULT_SURFACE_OPACITY, normalizeSidebarMode } from './chat/sidebarAppearance'
+import { DEFAULT_SIDEBAR_BLUR, DEFAULT_SIDEBAR_OPACITY, DEFAULT_SIDEBAR_PRESET, DEFAULT_SURFACE_OPACITY, normalizeSidebarPreset } from './chat/sidebarAppearance'
 import {
   getRememberedChatRoute,
   hashPath,
@@ -282,10 +282,10 @@ function App() {
 
   const [mode, setMode] = useState(getMode)
   const [sidebar, setSidebar] = useState<ChatWindowSidebar>({
-    mode: 'off',
+    transparent: false,
+    preset: DEFAULT_SIDEBAR_PRESET,
     opacity: DEFAULT_SIDEBAR_OPACITY,
     blur: DEFAULT_SIDEBAR_BLUR,
-    showBackground: true,
   })
   const [background, setBackground] = useState<ChatWindowBackground>({
     image: '',
@@ -341,10 +341,10 @@ function App() {
     if (generation !== applyGeneration.current) return
     applyThemeSettings(settings)
     setSidebar({
-      mode: normalizeSidebarMode(settings.sidebarMode),
+      transparent: settings.sidebarTransparent === true,
+      preset: normalizeSidebarPreset(settings.sidebarMode),
       opacity: settings.sidebarOpacity ?? DEFAULT_SIDEBAR_OPACITY,
       blur: settings.sidebarBlur ?? DEFAULT_SIDEBAR_BLUR,
-      showBackground: settings.sidebarShowBackground !== false,
     })
     setBackground({
       image: settings.backgroundImage ?? '',

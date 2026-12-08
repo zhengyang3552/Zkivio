@@ -1271,8 +1271,8 @@ export type NetworkProxySettings = {
 
 export type NetworkProxyTestResult = { latencyMs: number; status: number }
 
-/** 侧栏 / 标题栏 / Dock 的透明材质：不透明 / 亚克力（系统材质）/ 纯透 / 半透（浓度可调）/ 模糊（半径可调）。 */
-export type SidebarMode = 'off' | 'acrylic' | 'transparent' | 'translucent' | 'blur'
+/** 侧栏模板：亚克力（系统材质）/ 纯透明 / 半透明 / 模糊 / 自定义（浓度 + 模糊自己调）。 */
+export type SidebarPreset = 'acrylic' | 'transparent' | 'translucent' | 'blur' | 'custom'
 
 export type Settings = {
   hotkey: string
@@ -1284,14 +1284,14 @@ export type Settings = {
   themeColor: string
   /** 自定义主题。旧快照可省略；后端 canonical 响应总是返回完整数组。 */
   customThemes?: ThemeDefinition[]
-  /** 侧栏 / 标题栏 / Dock 的透明材质；缺省（旧设置）= off。 */
-  sidebarMode?: SidebarMode
-  /** 半透明模式的不透明度 0–100（0 = 全透，100 = 实色）。 */
+  /** 侧栏模板：亚克力 / 透明 / 半透明 / 模糊 / 自定义（自定义面板里有浓度与模糊两个滑块）。 */
+  sidebarMode?: SidebarPreset
+  /** 侧栏透明总开关；关掉时侧栏是实色面板，背景图只在主区透出。 */
+  sidebarTransparent?: boolean
+  /** 半透明 / 自定义模板的不透明度 0–100（0 = 全透，100 = 实色）。 */
   sidebarOpacity?: number
-  /** 模糊模式的模糊半径 0–40（px）。 */
+  /** 模糊 / 自定义模板的模糊半径 0–40（px）。 */
   sidebarBlur?: number
-  /** 侧栏是否透出自定义背景图；false = 侧栏保持实色。 */
-  sidebarShowBackground?: boolean
   /** 自定义窗口背景（data URL）；空 = 不启用。 */
   backgroundImage?: string
   /** 背景不透明度 0–100。 */

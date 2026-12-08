@@ -1156,6 +1156,7 @@ button.chat-composer-status-item:hover {
      transparent  纯透：一层都不留，字直接压在壁纸 / 背景图上
      translucent  半透明：浓度由 --kv-sidebar-opacity（设置页滑块）给
      blur         模糊：半透底色 + backdrop-filter blur(--kv-sidebar-blur)
+     custom       自定义：浓度与模糊两个滑块同时生效（对应设置页的「自定义」面板）
    模式互斥，四个元素的默认底色都在别的文件里，所以每条都要整组重写一遍。 */
 .chat-window-host--sb-off .settings-embedded-nav,
 .chat-window-host--sb-off .chat-sidebar-shell,
@@ -1211,6 +1212,16 @@ button.chat-composer-status-item:hover {
   -webkit-backdrop-filter: blur(var(--kv-sidebar-blur, 18px));
 }
 
+/* 自定义面板：浓度和模糊半径都听设置页的滑块（blur(0px) 等于纯半透明，不额外开销）。 */
+.chat-window-host--sb-custom .settings-embedded-nav,
+.chat-window-host--sb-custom .chat-sidebar-shell,
+.chat-window-host--sb-custom .chat-titlebar-panel-bg,
+.chat-window-host--sb-custom .chat-dock-shell {
+  background: color-mix(in srgb, var(--theme-surface-soft) var(--kv-sidebar-opacity, 60%), transparent);
+  backdrop-filter: blur(var(--kv-sidebar-blur, 0px));
+  -webkit-backdrop-filter: blur(var(--kv-sidebar-blur, 0px));
+}
+
 /* 设置页导航和聊天侧栏一样透出材质：去掉路由常驻层的实色底，改由设置主区自己铺不透明阅读底。
    必须禁掉 .theme-transitions-ready 给 .chat-themed-surface 加的 220ms background-color 过渡 ——
    否则进设置时全宽白底会垫在半透明设置左栏后面慢速淡出，造成左边栏闪白。 */
@@ -1238,6 +1249,13 @@ button.chat-composer-status-item:hover {
 .chat-window-host--custom-bg .chat-composer-shell,
 .chat-window-host--custom-bg .kv-content.settings-embedded-main {
   background: color-mix(in srgb, var(--theme-surface) var(--kv-surface-scrim, 82%), transparent);
+}
+
+/* 设置页的滚动区自己铺了一层 --bg（当初是为了和顶栏同色），会把这层 scrim 整个盖住 ——
+   结果背景图只在页头那一条露出来，滑块调到 0% 也只在标题上看得见。custom-bg 下让它透明，
+   由外面的 .kv-content 统一铺一层 scrim，整页浓度才一致。 */
+.chat-window-host--custom-bg .settings-embedded-scroll {
+  background: transparent;
 }
 
 /* 原生控件的暗色方案只挂在不透明阅读面上，绝不挂 html：

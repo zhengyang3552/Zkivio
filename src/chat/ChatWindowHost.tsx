@@ -6,7 +6,7 @@ import { isTauriRuntime } from './utils'
 import { WindowMaximizedContext } from './windowMaximizedContext'
 import { syncChatWindowEffect, type ChatEffectPlatform } from './chatWindowEffects'
 import { modeUsesCssTransparency, resolveSidebarMode, sidebarHostModifiers } from './sidebarAppearance'
-import type { SidebarMode } from '../api/tauri'
+import type { SidebarPreset } from '../api/tauri'
 import { observeNotificationView } from './notificationView'
 
 export type ChatWindowBackground = {
@@ -21,13 +21,14 @@ export type ChatWindowBackground = {
 }
 
 export type ChatWindowSidebar = {
-  mode: SidebarMode
-  /** 半透明模式的浓度 0–100。 */
+  /** 侧栏透明总开关。 */
+  transparent: boolean
+  /** 模板：亚克力 / 透明 / 半透明 / 模糊 / 自定义。 */
+  preset: SidebarPreset
+  /** 半透明 / 自定义模板的浓度 0–100。 */
   opacity: number
-  /** 模糊模式的半径 0–40px。 */
+  /** 模糊 / 自定义模板的半径 0–40px。 */
   blur: number
-  /** 是否让背景图透到侧栏。 */
-  showBackground: boolean
 }
 
 type ChatWindowHostProps = {
@@ -60,8 +61,8 @@ export function ChatWindowHost({ children, sidebar, background }: ChatWindowHost
   const backgroundImage = background?.image?.trim() ?? ''
   const hasBackground = backgroundImage.length > 0
   const sidebarMode = resolveSidebarMode({
-    mode: sidebar.mode,
-    showBackground: sidebar.showBackground,
+    transparent: sidebar.transparent,
+    preset: sidebar.preset,
     hasBackground,
     // 只有 Windows / macOS 建窗时开 transparent(true)；Linux 窗口不透明。
     windowTransparent: isMac || isWindows,
