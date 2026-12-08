@@ -1491,7 +1491,7 @@ function getToolTarget(t: I18n, lang: Lang, toolCall: ToolCallRecord): string {
           : Array.isArray(args?.taskIds) ? args.taskIds
           : Array.isArray(args?.agents) ? args.agents
           : null
-        const label = ids?.length ? `${ids.length} tasks` : firstString(args?.task_id, args?.taskId, args?.agent)
+        const label = ids?.length ? fill(t.toolCardTaskCount, 'n', ids.length) : firstString(args?.task_id, args?.taskId, args?.agent)
         return compactText([label, durationArgLabel(lang, args)].filter(Boolean).join(' · '), 120)
       }
       case 'task_get':

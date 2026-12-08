@@ -34,6 +34,9 @@ export function AppInfoGroup({
           </div>
         </div>
       </div>
+      <SettingRow label={t.currentVersion}>
+        <span className="kv-tag">v{appVersion}</span>
+      </SettingRow>
       {onOpenReleaseHighlights && releaseHighlightsLabel && (
         <SettingRow
           label={lang === 'zh' ? '版本导览' : 'Release spotlight'}
@@ -124,7 +127,7 @@ export function UpdateGroup({
 
       {status === 'check-failed' && (
         <div className="kv-panel mt-2">
-          <div className="kv-panel-body mb-2 text-amber-700 dark:text-amber-400">
+          <div className="kv-panel-body mb-2 text-warning">
             {t.updateCheckFailed}
           </div>
           <Button

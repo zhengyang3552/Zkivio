@@ -1801,7 +1801,6 @@ function MessageBubbleComponent({
     ? t.chatMsgConnecting.replace('{agent}', cliConnectingAgent.replace(/ CLI$/, ''))
     : undefined
   const isUser = message.role === 'user'
-  const lang = useLang()
   const zh = lang === 'zh'
   const { children: delegations } = useContext(DelegationProjectionContext)
   const openDelegatedConversation = useContext(OpenDelegatedConversation)

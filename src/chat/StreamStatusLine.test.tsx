@@ -149,13 +149,13 @@ describe('StreamStatusLine', () => {
     patchSnapshot({ startedAt: Date.now(), toolCalls: [timer] })
     render(<StreamStatusLine active lang="zh" />)
     // 中文界面必须用中文词条（之前 zh 误 spread 了英文 labels）。
-    expect(screen.getByText('0s · 等待定时唤醒')).toBeVisible()
+    expect(screen.getByText('0 秒 · 等待定时唤醒')).toBeVisible()
     expect(screen.getByTestId('blob')).toHaveAttribute('data-mood', 'wait')
 
     patchSnapshot({ toolCalls: [{ ...timer, status: 'success' }, tool('run_command', 'running')] })
     act(() => { vi.advanceTimersByTime(250) })
     expect(screen.queryByText(/等待定时唤醒/)).not.toBeInTheDocument()
-    expect(screen.getByText(/1 running/)).toBeVisible()
+    expect(screen.getByText(/1 个进行中/)).toBeVisible()
   })
 
   it('uses English scheduled-wake labels under lang="en"', () => {
