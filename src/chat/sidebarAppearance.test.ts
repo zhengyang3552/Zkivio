@@ -36,6 +36,16 @@ describe('resolveSidebarMode', () => {
     // 旧设置没有这个键 = 允许显示。
     expect(resolveSidebarMode({ mode: 'blur', hasBackground: true })).toBe('blur')
   })
+
+  it('没有背景图且窗口不能透明（Linux）时退回实色，避免透出窗口白底', () => {
+    for (const mode of ['transparent', 'translucent', 'blur'] as const) {
+      expect(resolveSidebarMode({ mode, hasBackground: false, windowTransparent: false })).toBe('off')
+    }
+    // 有背景图时窗口不透明也照样能透图。
+    expect(resolveSidebarMode({ mode: 'blur', hasBackground: true, windowTransparent: false })).toBe('blur')
+    // Windows / macOS 窗口本身透明，没图就透桌面。
+    expect(resolveSidebarMode({ mode: 'transparent', hasBackground: false, windowTransparent: true })).toBe('transparent')
+  })
 })
 
 describe('sidebarHostModifiers', () => {

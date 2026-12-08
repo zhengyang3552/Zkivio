@@ -30,9 +30,15 @@ export function resolveSidebarMode(input: {
   mode: unknown
   showBackground?: boolean
   hasBackground: boolean
+  /** 窗口本身能否透明：Windows / macOS 建窗时 transparent(true)，Linux 是 opaque 白底。 */
+  windowTransparent?: boolean
 }): SidebarMode {
   const mode = normalizeSidebarMode(input.mode)
-  if (mode === 'off' || !input.hasBackground || input.showBackground !== false) return mode
+  if (mode === 'off') return mode
+  // 没有背景图、窗口又不透明（Linux）：背后什么都没有，纯透 / 半透 / 模糊只会把窗口的
+  // 白色底透进来，暗色下是一条白带。此时退回实色面板，和设置页那句说明一致。
+  if (!input.hasBackground && input.windowTransparent === false) return 'off'
+  if (!input.hasBackground || input.showBackground !== false) return mode
   return 'off'
 }
 

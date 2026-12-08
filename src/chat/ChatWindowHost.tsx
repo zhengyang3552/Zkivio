@@ -63,6 +63,8 @@ export function ChatWindowHost({ children, sidebar, background }: ChatWindowHost
     mode: sidebar.mode,
     showBackground: sidebar.showBackground,
     hasBackground,
+    // 只有 Windows / macOS 建窗时开 transparent(true)；Linux 窗口不透明。
+    windowTransparent: isMac || isWindows,
   })
   const sidebarCssTransparent = modeUsesCssTransparency(sidebarMode)
   const sidebarModifiers = sidebarHostModifiers({
