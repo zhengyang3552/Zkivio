@@ -1287,8 +1287,12 @@ export type NetworkProxySettings = {
 
 export type NetworkProxyTestResult = { latencyMs: number; status: number }
 
-/** 侧栏模板：亚克力（系统材质）/ 纯透明 / 半透明 / 模糊 / 自定义（浓度 + 模糊自己调）。 */
-export type SidebarPreset = 'acrylic' | 'transparent' | 'translucent' | 'blur' | 'custom'
+/**
+ * 效果模板：一套配置同时作用于背景底色与侧栏。
+ * `off` 不透明 / `acrylic` 系统材质 / `transparent` 透明 / `translucent` 半透明 /
+ * `blur` 模糊 / `custom` 自定义（背景、侧栏各一个面板）。
+ */
+export type SurfacePreset = 'off' | 'acrylic' | 'transparent' | 'translucent' | 'blur' | 'custom'
 
 export type Settings = {
   hotkey: string
@@ -1300,13 +1304,13 @@ export type Settings = {
   themeColor: string
   /** 自定义主题。旧快照可省略；后端 canonical 响应总是返回完整数组。 */
   customThemes?: ThemeDefinition[]
-  /** 侧栏模板：亚克力 / 透明 / 半透明 / 模糊 / 自定义（自定义面板里有浓度与模糊两个滑块）。 */
-  sidebarMode?: SidebarPreset
-  /** 侧栏透明总开关；关掉时侧栏是实色面板，背景图只在主区透出。 */
+  /** 效果模板：一套配置同时作用于背景底色与侧栏。 */
+  sidebarMode?: SurfacePreset
+  /** 侧栏是否跟背景用同一套模板透出；关掉时侧栏是实色面板。 */
   sidebarTransparent?: boolean
-  /** 半透明 / 自定义模板的不透明度 0–100（0 = 全透，100 = 实色）。 */
+  /** 侧栏那层的浓度 0–100（半透明模板 = 底色浓度，自定义模板 = 侧栏面板）。 */
   sidebarOpacity?: number
-  /** 模糊 / 自定义模板的模糊半径 0–40（px）。 */
+  /** 侧栏背后内容的模糊半径 0–40（半透明/模糊模板与背景共用，自定义模板可单独调）。 */
   sidebarBlur?: number
   /** 自定义窗口背景（data URL）；空 = 不启用。 */
   backgroundImage?: string

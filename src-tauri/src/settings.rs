@@ -3473,12 +3473,12 @@ pub fn sanitize_settings(mut settings: Settings) -> Settings {
         }
     }
 
-    // 侧栏：`sidebar_mode` 是模板（acrylic / transparent / translucent / blur / custom），
-    // `sidebar_transparent` 是总开关。旧版把两件事塞在 `sidebar_mode` 里（`off` = 实色），统一迁移一次：
-    // 认不出来的模板值记成 translucent（settings.json 可手改），透不透明交给开关。
+    // `sidebar_mode` 是效果模板（off / acrylic / transparent / translucent / blur / custom），
+    // 一套配置同时作用于背景底色与侧栏；`sidebar_transparent` 决定侧栏是否跟着透。
+    // 旧版还存过空串（更早的布尔开关），这里统一迁移一次；认不出来的值记成 translucent。
     let legacy_mode = settings.sidebar_mode.trim().to_ascii_lowercase();
     let legacy_preset = match legacy_mode.as_str() {
-        "acrylic" | "transparent" | "translucent" | "blur" | "custom" => legacy_mode.clone(),
+        "off" | "acrylic" | "transparent" | "translucent" | "blur" | "custom" => legacy_mode.clone(),
         _ if settings.legacy_translucent_sidebar => "acrylic".to_string(),
         _ => "translucent".to_string(),
     };
@@ -4874,12 +4874,12 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_mode_migrates_off_and_unknown_values_to_a_preset() {
-        // 旧版的 `off` = 实色：模板记成半透明，开关关着。
+    fn sidebar_mode_keeps_off_and_migrates_unknown_values_to_a_preset() {
+        // `off`（不透明）是合法模板：原样保留，旧文件里它同时表示侧栏不透。
         let off = sanitize_settings(
             serde_json::from_str::<Settings>(r#"{"sidebarMode": "off"}"#).expect("settings parse"),
         );
-        assert_eq!(off.sidebar_mode, "translucent");
+        assert_eq!(off.sidebar_mode, "off");
         assert_eq!(off.sidebar_transparent, Some(false));
 
         // 旧版有模板在生效 = 透明开着。

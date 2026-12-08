@@ -1306,17 +1306,34 @@ button.chat-composer-status-item:hover {
 }
 
 /* ===== 自定义背景：铺满整窗，不只侧栏 =====
-   有背景图时，阅读面 / 输入区 / 设置主区不再是实色，而是一层主题底色：
-   图能透上来（否则背景只为侧栏服务），浓度由设置页的「默认底色不透明度」给（--kv-surface-scrim，
-   默认 82%）。深浅色不再各写一套——那个滑块就是给用户自己找对比度平衡的。
+   有背景图时，阅读面 / 输入区 / 设置主区不再是实色，而按「效果模板」（--sf-*）铺一层主题底色：
+     off          不透明：底色盖满，图片被完全遮住
+     acrylic      系统材质等同 72% 底色（图在窗口里，磨砂只能靠这层压住）
+     transparent  一层不留，正文直接压在图上
+     translucent  浓度由 --kv-surface-scrim（设置页的「底色不透明度」）给
+     blur         薄底 45%，背景图自己按同一个半径糊掉
+     custom       浓度 / 模糊都由「自定义 · 背景」面板给
    必须排在 --transparent-shell 的规则之后：settings-embedded-main 两处同为两class，
    靠顺序决定胜负；.kv-content 那条用三 class 提权，不依赖文件加载顺序。 */
-.chat-window-host--custom-bg .chat-main-pane,
-.chat-window-host--custom-bg .chat-center-page,
-.chat-window-host--custom-bg .chat-themed-surface:not(.is-settings-route),
-.chat-window-host--custom-bg .chat-composer-shell,
-.chat-window-host--custom-bg .kv-content.settings-embedded-main {
+.chat-window-host--custom-bg.chat-window-host--sf-off :is(.chat-main-pane, .chat-center-page, .chat-themed-surface:not(.is-settings-route), .chat-composer-shell, .kv-content.settings-embedded-main) {
+  background: var(--theme-surface);
+}
+
+.chat-window-host--custom-bg.chat-window-host--sf-acrylic :is(.chat-main-pane, .chat-center-page, .chat-themed-surface:not(.is-settings-route), .chat-composer-shell, .kv-content.settings-embedded-main) {
+  background: color-mix(in srgb, var(--theme-surface) 72%, transparent);
+}
+
+.chat-window-host--custom-bg.chat-window-host--sf-transparent :is(.chat-main-pane, .chat-center-page, .chat-themed-surface:not(.is-settings-route), .chat-composer-shell, .kv-content.settings-embedded-main) {
+  background: transparent;
+}
+
+.chat-window-host--custom-bg.chat-window-host--sf-translucent :is(.chat-main-pane, .chat-center-page, .chat-themed-surface:not(.is-settings-route), .chat-composer-shell, .kv-content.settings-embedded-main),
+.chat-window-host--custom-bg.chat-window-host--sf-custom :is(.chat-main-pane, .chat-center-page, .chat-themed-surface:not(.is-settings-route), .chat-composer-shell, .kv-content.settings-embedded-main) {
   background: color-mix(in srgb, var(--theme-surface) var(--kv-surface-scrim, 82%), transparent);
+}
+
+.chat-window-host--custom-bg.chat-window-host--sf-blur :is(.chat-main-pane, .chat-center-page, .chat-themed-surface:not(.is-settings-route), .chat-composer-shell, .kv-content.settings-embedded-main) {
+  background: color-mix(in srgb, var(--theme-surface) 45%, transparent);
 }
 
 /* 设置页的滚动区自己铺了一层 --bg（当初是为了和顶栏同色），会把这层 scrim 整个盖住 ——
