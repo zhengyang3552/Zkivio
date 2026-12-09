@@ -492,6 +492,8 @@ fn effective_conversation_launch_for_bot(
             cwd: Some(home_dir.to_string_lossy().into_owned()),
             worktree: None,
             bot_id: Some(bot.id.clone()),
+            // 数字员工主页会话不选搜索源，跟设置默认走。
+            web_search_providers: None,
         },
     ))
 }
