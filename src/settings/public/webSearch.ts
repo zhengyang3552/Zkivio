@@ -1,1 +1,1 @@
-export { isWebSearchConfigured, webSearchKeyField } from '../webSearch'
+export { isProviderConfigured, isWebSearchConfigured, providerSupportsFetch, webSearchKeyField } from '../webSearch'

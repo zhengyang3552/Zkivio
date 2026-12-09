@@ -4425,11 +4425,11 @@ dialog.kv-modal::backdrop {
 .theme-card {
   display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 12px; text-align: left;
   border: 1px solid var(--theme-surface-border); border-radius: 10px;
-  background: var(--theme-surface); color: var(--text); cursor: pointer;
+  background: var(--theme-surface-soft); color: var(--text); cursor: pointer;
   transition: border-color var(--kv-dur-fast) var(--kv-ease-out), background-color var(--kv-dur-fast) var(--kv-ease-out);
 }
-.theme-card:hover:not(:disabled) { border-color: var(--theme-surface-border-strong); background: var(--theme-surface-soft); }
-.theme-card.is-selected { border-color: var(--kv-focus-border); background: var(--theme-surface-soft); }
+.theme-card:hover:not(:disabled) { border-color: var(--theme-surface-border-strong); background: var(--theme-surface-hover); }
+.theme-card.is-selected { border-color: var(--kv-focus-border); background: var(--theme-surface-muted); }
 .theme-card:focus-visible { outline: 2px solid var(--kv-focus-ring); outline-offset: 3px; }
 .theme-card:disabled { opacity: 0.55; cursor: not-allowed; }
 .theme-card-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
@@ -4445,7 +4445,9 @@ dialog.kv-modal::backdrop {
 .theme-card-name > svg { flex-shrink: 0; color: var(--accent); }
 .theme-card-meta { color: var(--text-muted); font-size: 11px; }
 .theme-workspace { min-width: 0; border-top: 1px solid var(--theme-surface-border); scroll-margin-top: 12px; }
-.theme-workspace-header { position: sticky; top: 0; z-index: 2; padding: 20px 2px 12px; background: var(--theme-surface); }
+/* 工作区标题条不钉住：它是一整块不透明底，滚动时会把下面的「浅色预览 / 深色预览」标题
+   和预览卡切出一条硬边（看起来像被裁掉）。让它跟着内容滚走。 */
+.theme-workspace-header { position: relative; z-index: 1; padding: 20px 2px 12px; }
 .theme-workspace-header > .min-w-0 { flex: 1 1 170px; }
 .theme-workspace-actions, .theme-share-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .theme-share-actions { justify-content: space-between; margin-top: 12px; }

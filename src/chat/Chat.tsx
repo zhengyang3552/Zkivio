@@ -125,6 +125,8 @@ import {
   builtinWebSearchSupported,
   resolveProviderWebSearchMode,
   type ChatHookPayload,
+  type Settings,
+  type WebSearchConfig,
 } from '../api/tauri'
 import { getSettingsCached, subscribeSettings, updateSettingsCached } from '../api/settingsCache'
 import { knownChatConversationRevision, recordChatConversationRevision, setExclusiveConversationIds } from '../api/chatProtocol'
@@ -457,6 +459,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
       additionalDirectories: draftAdditionalDirectories,
       thinkingLevel: draftThinkingLevel,
       webSearchMode: draftWebSearchMode,
+      webSearchProviders: draftWebSearchProviders,
       replyModels: draftReplyModels,
       agentRuntime: draftAgentRuntime,
       worktree: draftWorktree,
@@ -473,6 +476,8 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
   })
   const [skills, setSkills] = useState<SkillMeta[]>([])
   const [uiLang, setUiLang] = useState<Lang>('zh')
+  // 输入栏搜索源选择器的全局默认（settings.lens.webSearch）：设置页改完立刻跟上。
+  const [webSearchConfig, setWebSearchConfig] = useState<WebSearchConfig | undefined>(undefined)
   // 给只建一次的 controller 回调读当前语言用，免得把 uiLang 塞进它们的依赖而重建。
   const uiLangRef = useRef(uiLang)
   uiLangRef.current = uiLang
@@ -865,6 +870,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     changeModel: handleModelChange,
     changeThinkingLevel: handleThinkingLevelChange,
     setWebSearchMode: handleSetWebSearchMode,
+    setWebSearchProviders: handleSetWebSearchProviders,
     changeReplyModels: handleChangeReplyModels,
     changeKnowledgeBaseIds: handleChangeKnowledgeBaseIds,
     changeAdditionalDirectories: handleChangeAdditionalDirectories,
@@ -1241,9 +1247,20 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
   }, [loadDefaultModel])
 
   useEffect(() => {
-    return subscribeSettings((next) => {
+    let active = true
+    const apply = (next: Settings) => {
       setUiLang((next.settingsLanguage as Lang) || 'zh')
-    })
+      setWebSearchConfig(next.lens?.webSearch)
+    }
+    const unsubscribe = subscribeSettings(apply)
+    // 首屏主动读一次：缓存命中时不发通知，只靠订阅会一直停在 undefined。
+    void getSettingsCached()
+      .then((next) => { if (active) apply(next) })
+      .catch((error) => console.error('Failed to load web search settings:', error))
+    return () => {
+      active = false
+      unsubscribe()
+    }
   }, [])
 
   // Only warm the timeline at chat startup. Center pages load when their routes are opened.
@@ -1792,6 +1809,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     navigation,
     identity: assistantIdentity,
     welcomeKnowledgeBaseIds: draftKnowledgeBaseIds,
+    welcomeWebSearchProviders: draftWebSearchProviders,
     refreshSidebar,
     refreshContextStats,
     applyConversationIfCurrent,
@@ -1811,6 +1829,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
       selectedProject?.id ?? null,
       undefined,
       selectedSet?.id ?? null,
+      draftWebSearchProviders,
     )
     if (!agentRuntimesEqual(normalizeAgentRuntime(conversation), draftAgentRuntime)) {
       conversation = await chatApi.setAgentRuntime(conversation.id, draftAgentRuntime)
@@ -1818,7 +1837,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     refreshSidebar()
     navigation.commitCreatedConversation(creation, conversation)
     return conversation
-  }, [activeModel, activeProviderId, currentConversation, draftAgentRuntime, navigation, refreshSidebar, selectedProject?.id, selectedProject?.name, selectedSet?.id])
+  }, [activeModel, activeProviderId, currentConversation, draftAgentRuntime, draftWebSearchProviders, navigation, refreshSidebar, selectedProject?.id, selectedProject?.name, selectedSet?.id])
 
   const handleAgentPlanModeChange = useCallback(async (mode: AgentPlanMode) => {
     const creation = currentConversation ? null : navigation.beginConversationCreation()
@@ -2021,6 +2040,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
           additionalDirectories: options.embedded ? [] : draftAdditionalDirectories,
           thinkingLevel: draftThinkingLevel,
           webSearchMode: draftWebSearchMode,
+          webSearchProviders: options.embedded || target ? null : draftWebSearchProviders,
           rememberedWebSearchMode: loadLastWebSearchMode(),
           replyModels: options.embedded ? [] : draftReplyModels,
           worktree: options.embedded ? false : draftWorktree,
@@ -2038,7 +2058,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
   }, [
     activeModel, activeProviderId, currentConversation, draftAgentRuntime,
     draftKnowledgeBaseIds, draftForceKnowledgeSearch, draftAdditionalDirectories,
-    draftThinkingLevel, draftReplyModels, draftWebSearchMode, draftWorktree, providerOAuthTypes,
+    draftThinkingLevel, draftReplyModels, draftWebSearchMode, draftWebSearchProviders, draftWorktree, providerOAuthTypes,
     effectiveSkillId, enabledSkills, usesChatRuntime, selectedProject?.id,
     selectedProject?.name, selectedSet?.id, sendDisabledReason, sendController,
   ])
@@ -2878,6 +2898,11 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     onToggleMcpServer: handleToggleMcpServer,
     webSearchMode: activeWebSearchMode,
     onSetWebSearchMode: handleSetWebSearchMode,
+    webSearch: webSearchConfig,
+    webSearchProviders: currentConversation
+      ? currentConversation.webSearchProviders ?? currentConversation.web_search_providers ?? null
+      : draftWebSearchProviders,
+    onSetWebSearchProviders: handleSetWebSearchProviders,
     builtinWebSearchSupported: activeBuiltinWebSearchSupported,
     replyModels: activeBotId ? [] : activeReplyModels,
     onChangeReplyModels: activeBotId ? undefined : handleChangeReplyModels,
@@ -2908,6 +2933,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     conversationProject,
     currentConversation,
     currentConversationIsBlank,
+    draftWebSearchProviders,
     enabledTools,
     handleAgentPlanModeChange,
     handleReloadSkills,
@@ -2924,6 +2950,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     handleSelectAssistant,
     handleSendMessage,
     handleSetWebSearchMode,
+    handleSetWebSearchProviders,
     handleSidebarSelectSet,
     handleToggleForceKnowledgeSearch,
     handleToggleMcpServer,
@@ -2943,6 +2970,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     uiLang,
     usesChatRuntime,
     usesExternalRuntime,
+    webSearchConfig,
   ])
 
   const messageListProps = useMemo<MessageListProps>(() => {

@@ -1313,26 +1313,27 @@ button.chat-composer-status-item:hover {
      translucent  浓度由 --kv-surface-scrim（设置页的「底色不透明度」）给
      blur         薄底 45%，背景图自己按同一个半径糊掉
      custom       浓度 / 模糊都由「自定义 · 背景」面板给
-   必须排在 --transparent-shell 的规则之后：settings-embedded-main 两处同为两class，
-   靠顺序决定胜负；.kv-content 那条用三 class 提权，不依赖文件加载顺序。 */
-.chat-window-host--custom-bg.chat-window-host--sf-off :is(.chat-main-pane, .chat-center-page, .chat-themed-surface:not(.is-settings-route), .chat-composer-shell, .kv-content.settings-embedded-main) {
+   设置主区（.kv-content.settings-embedded-main）刻意不在名单里：设置是阅读面，模板把底色
+   压到 45% 甚至全透时，后面的窗口/桌面内容会透过表单与正文，读不下去。它固定走
+   `.settings-embedded-main { background: var(--theme-surface) }`；左栏材质仍按侧栏模板走。 */
+.chat-window-host--custom-bg.chat-window-host--sf-off :is(.chat-main-pane, .chat-center-page, .chat-themed-surface:not(.is-settings-route), .chat-composer-shell) {
   background: var(--theme-surface);
 }
 
-.chat-window-host--custom-bg.chat-window-host--sf-acrylic :is(.chat-main-pane, .chat-center-page, .chat-themed-surface:not(.is-settings-route), .chat-composer-shell, .kv-content.settings-embedded-main) {
+.chat-window-host--custom-bg.chat-window-host--sf-acrylic :is(.chat-main-pane, .chat-center-page, .chat-themed-surface:not(.is-settings-route), .chat-composer-shell) {
   background: color-mix(in srgb, var(--theme-surface) 72%, transparent);
 }
 
-.chat-window-host--custom-bg.chat-window-host--sf-transparent :is(.chat-main-pane, .chat-center-page, .chat-themed-surface:not(.is-settings-route), .chat-composer-shell, .kv-content.settings-embedded-main) {
+.chat-window-host--custom-bg.chat-window-host--sf-transparent :is(.chat-main-pane, .chat-center-page, .chat-themed-surface:not(.is-settings-route), .chat-composer-shell) {
   background: transparent;
 }
 
-.chat-window-host--custom-bg.chat-window-host--sf-translucent :is(.chat-main-pane, .chat-center-page, .chat-themed-surface:not(.is-settings-route), .chat-composer-shell, .kv-content.settings-embedded-main),
-.chat-window-host--custom-bg.chat-window-host--sf-custom :is(.chat-main-pane, .chat-center-page, .chat-themed-surface:not(.is-settings-route), .chat-composer-shell, .kv-content.settings-embedded-main) {
+.chat-window-host--custom-bg.chat-window-host--sf-translucent :is(.chat-main-pane, .chat-center-page, .chat-themed-surface:not(.is-settings-route), .chat-composer-shell),
+.chat-window-host--custom-bg.chat-window-host--sf-custom :is(.chat-main-pane, .chat-center-page, .chat-themed-surface:not(.is-settings-route), .chat-composer-shell) {
   background: color-mix(in srgb, var(--theme-surface) var(--kv-surface-scrim, 82%), transparent);
 }
 
-.chat-window-host--custom-bg.chat-window-host--sf-blur :is(.chat-main-pane, .chat-center-page, .chat-themed-surface:not(.is-settings-route), .chat-composer-shell, .kv-content.settings-embedded-main) {
+.chat-window-host--custom-bg.chat-window-host--sf-blur :is(.chat-main-pane, .chat-center-page, .chat-themed-surface:not(.is-settings-route), .chat-composer-shell) {
   background: color-mix(in srgb, var(--theme-surface) 45%, transparent);
 }
 
