@@ -1315,11 +1315,9 @@ button.chat-composer-status-item:hover {
      blur         薄底 + 背景图按 --kv-surface-blur 糊掉
      custom       浓度 / 模糊都由「自定义 · 背景」面板给
 
-   浓度只合成一次：`--kv-surface-fill` 定义在宿主上，真正铺底的只有正文列 / 中心页；
+   浓度只合成一次：`--kv-surface-fill` 定义在宿主上，真正铺底的只有正文列 / 中心页 / 设置主区；
    路由外壳、输入卡、空态一律透明。以前这四层各刷一遍同样的 scrim，同一浓度被叠 2~3 次
-   （45% 叠两层 = 70%，叠三层 = 83%），滑块拖到底也还是看不见背景图。
-   设置主区（.kv-content.settings-embedded-main）刻意不在名单里：设置是阅读面，固定用自己的
-   主题底色；左栏材质仍按侧栏模板走。 */
+   （45% 叠两层 = 70%，叠三层 = 83%），滑块拖到底也还是看不见背景图。 */
 .chat-window-host--custom-bg.chat-window-host--sf-off { --kv-surface-fill: var(--theme-surface); }
 .chat-window-host--custom-bg.chat-window-host--sf-acrylic {
   --kv-surface-fill: color-mix(in srgb, var(--theme-surface) var(--kv-surface-scrim, 72%), transparent);
@@ -1343,16 +1341,40 @@ button.chat-composer-status-item:hover {
   background: transparent;
 }
 
+/* 中心页（任务 / 扩展 / 数字员工 / 对话库 / 媒体 …）和设置页的页根各自还铺了一层实色 --bg，
+   把已经铺好的 --kv-surface-fill 整个盖住 —— 背景图只在大门页露，进任何一页就变回实色。
+   页根改成透明；设置主区（.kv-content.settings-embedded-main）自己铺那一层 fill，浓度和聊天页同源。
+   只点名设置主区：媒体站的根也是 .kv-content，它已经在 .chat-center-page 里铺过一次，
+   再铺一次就是同一浓度叠两层。 */
+.chat-window-host--custom-bg .kv {
+  background: transparent;
+}
+
+.chat-window-host--custom-bg .settings-embedded-main {
+  background: var(--kv-surface-fill);
+}
+
 /* 标题栏的内容段跟正文列同色，否则窗口顶上是横贯一条实色带（侧栏 / Dock 段本来就透明）。
    设置页的带是透明浮层（.chat-titlebar-strip--settings），不参与。 */
 .chat-window-host--custom-bg .chat-titlebar-strip:not(.chat-titlebar-strip--settings) .chat-titlebar-strip-content {
   background: var(--kv-surface-fill);
 }
 
-/* 消息列表上下的渐变遮罩：有背景图时它盖在半透底上，同一浓度再加一层会压出可见的横带
-   （32px 边带 + 硬边）。这里只留很薄的一点柔化，去掉那条边。 */
+/* 消息列表上下的渐变遮罩本来是为了把滚到边上的正文「化进」不透明阅读面。有背景图时它下面
+   没有同色的面可以化，那层颜色就停在输入区上沿变成一条硬边横线（32px 边带 + 1px 分界）。
+   这里直接不给颜色：渐变退化成透明，横线消失；正文到边界就是干净截断。 */
 .chat-window-host--custom-bg {
-  --kv-scroll-fade: color-mix(in srgb, var(--theme-surface) 16%, transparent);
+  --kv-scroll-fade: transparent;
+}
+
+/* 栏与栏之间的 1px 分隔线（侧栏右缘 / Dock 左缘 / 标题栏两段 / 设置左栏）是为实色面板挑的。
+   有背景图时面板本来就透，这条线会孤零零压在壁纸上，读成「一条分割线」。 */
+.chat-window-host--custom-bg .chat-sidebar-shell,
+.chat-window-host--custom-bg .chat-dock-shell,
+.chat-window-host--custom-bg .settings-embedded-nav,
+.chat-window-host--custom-bg .chat-titlebar-panel-bg--sidebar,
+.chat-window-host--custom-bg .chat-titlebar-panel-bg--dock {
+  border-color: transparent;
 }
 
 /* 设置页的滚动区自己铺了一层 --bg（当初是为了和顶栏同色），会把这层 scrim 整个盖住 ——
