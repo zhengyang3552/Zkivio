@@ -3388,9 +3388,9 @@ function MessageListBase({
           作用域里定义，在聊天区是未定义值，整条 linear-gradient 会静默失效。
           不走 mask-image：那会让整个滚动容器每帧走遮罩合成，长列表上白给。 */}
       <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 z-[1] h-6"
-        style={{ backgroundImage: 'linear-gradient(to bottom, var(--kv-surface-fill, var(--theme-surface)), transparent)' }} />
+        style={{ backgroundImage: 'linear-gradient(to bottom, var(--kv-scroll-fade, var(--kv-surface-fill, var(--theme-surface))), transparent)' }} />
       <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 bottom-0 z-[1] h-8"
-        style={{ backgroundImage: 'linear-gradient(to top, var(--kv-surface-fill, var(--theme-surface)), transparent)' }} />
+        style={{ backgroundImage: 'linear-gradient(to top, var(--kv-scroll-fade, var(--kv-surface-fill, var(--theme-surface))), transparent)' }} />
       {jumpButton.present && (
         <button
           type="button"

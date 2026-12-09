@@ -1343,6 +1343,18 @@ button.chat-composer-status-item:hover {
   background: transparent;
 }
 
+/* 标题栏的内容段跟正文列同色，否则窗口顶上是横贯一条实色带（侧栏 / Dock 段本来就透明）。
+   设置页的带是透明浮层（.chat-titlebar-strip--settings），不参与。 */
+.chat-window-host--custom-bg .chat-titlebar-strip:not(.chat-titlebar-strip--settings) .chat-titlebar-strip-content {
+  background: var(--kv-surface-fill);
+}
+
+/* 消息列表上下的渐变遮罩：有背景图时它盖在半透底上，同一浓度再加一层会压出可见的横带
+   （32px 边带 + 硬边）。这里只留很薄的一点柔化，去掉那条边。 */
+.chat-window-host--custom-bg {
+  --kv-scroll-fade: color-mix(in srgb, var(--theme-surface) 16%, transparent);
+}
+
 /* 设置页的滚动区自己铺了一层 --bg（当初是为了和顶栏同色），会把这层 scrim 整个盖住 ——
    结果背景图只在页头那一条露出来，滑块调到 0% 也只在标题上看得见。custom-bg 下让它透明，
    由外面的 .kv-content 统一铺一层 scrim，整页浓度才一致。 */
