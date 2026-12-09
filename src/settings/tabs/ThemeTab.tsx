@@ -276,18 +276,25 @@ export function ThemeTab({ settings, lang, draft, onDraftChange, onCommit }: {
         </SettingRow>
         <SettingRow label={zh ? '效果模板' : 'Template'}
           description={preset === 'acrylic'
-            ? (zh ? '亚克力用系统材质（Windows / macOS）；背景这边按 72% 底色压住图片。' : 'Acrylic uses the system material (Windows / macOS); the background side sits on a 72% surface.')
+            ? (zh ? '亚克力用系统材质（Windows / macOS）；背景这边只铺一层薄底，浓度见下面的「底色不透明度」。' : 'Acrylic uses the system material (Windows / macOS); the background side gets a light surface — density is the slider below.')
             : (zh ? '一套模板同时作用于背景底色和侧栏（侧栏要在上面那个开关打开时才跟着走）；「自定义」会展开背景 / 侧栏两个面板。' : 'One template applies to both the background surface and the sidebar (the sidebar follows only when the switch above is on); Custom opens one panel for each.')}>
           <Select value={preset} disabled={Boolean(busy)} className="kv-ctl" ariaLabel={zh ? '效果模板' : 'Template'}
             options={presetOptions}
             onChange={value => { const next = normalizeSurfacePreset(value); setPreset(next); commitSettings({ sidebarMode: next }) }} />
         </SettingRow>
-        {preset === 'translucent' && (
+        {(preset === 'acrylic' || preset === 'translucent' || preset === 'blur') && (
           <SliderField label={zh ? '底色不透明度' : 'Surface opacity'} min={0} max={100} suffix="%"
-            hint={zh ? '背景底色与侧栏共用这一层浓度：0% 时正文直接压在图上，会看不清。' : 'One density for the background surface and the sidebar. 0% leaves text on the image and unreadable.'}
+            hint={preset === 'translucent'
+              ? (zh ? '背景底色与侧栏共用这一层浓度：0% 时正文直接压在图上，会看不清。' : 'One density for the background surface and the sidebar. 0% leaves text on the image and unreadable.')
+              : (zh ? '正文与输入区那层主题底色的浓度：调到 0% 直接看背景图，调高更好读。' : 'Density of the theme surface over the reading pane and composer. 0% shows the image plainly; higher reads better.')}
             value={surfaceOpacity} onChange={value => {
-              setSurfaceOpacity(value); setSidebarOpacity(value)
-              commitSettings({ backgroundSurfaceOpacity: value, sidebarOpacity: value }, 250)
+              setSurfaceOpacity(value)
+              if (preset === 'translucent') {
+                setSidebarOpacity(value)
+                commitSettings({ backgroundSurfaceOpacity: value, sidebarOpacity: value }, 250)
+              } else {
+                commitSettings({ backgroundSurfaceOpacity: value }, 250)
+              }
             }} />
         )}
         {preset === 'blur' && (

@@ -100,10 +100,18 @@ describe('ThemeTab', () => {
 
     await user.click(screen.getByRole('button', { name: '效果模板' }))
     await user.click(screen.getByRole('option', { name: '模糊' }))
-    // 模糊只有一个滑块：背景图与侧栏共用一个半径。
+    // 模糊：浓度仍是同一个滑块，另加一个背景图半径。
     expect(await screen.findByText('模糊程度')).toBeInTheDocument()
     expect(screen.getAllByText('模糊程度')).toHaveLength(1)
-    expect(screen.queryByText('底色不透明度')).not.toBeInTheDocument()
+    expect(screen.getByText('底色不透明度')).toBeInTheDocument()
+
+    // 亚克力只铺薄底，浓度同样听滑块（不再写死 72%）——只在 Windows / macOS 的选项表里出现。
+    if (isMac || isWindows) {
+      await user.click(screen.getByRole('button', { name: '效果模板' }))
+      await user.click(screen.getByRole('option', { name: '亚克力' }))
+      expect(screen.getByText('底色不透明度')).toBeInTheDocument()
+      expect(screen.queryByText('模糊程度')).not.toBeInTheDocument()
+    }
   })
 
   it('自定义模板才展开背景 / 侧栏两个面板', async () => {
