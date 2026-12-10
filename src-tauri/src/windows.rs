@@ -249,7 +249,7 @@ mod accent_acrylic {
                 module,
                 PCSTR(b"SetWindowCompositionAttribute\0".as_ptr()),
             )?;
-            let proc = proc?;
+            // GetProcAddress 返回的 FARPROC 本身就是函数指针（失败才是 None）。
             Some(std::mem::transmute::<
                 unsafe extern "system" fn() -> isize,
                 SetWindowCompositionAttributeFn,

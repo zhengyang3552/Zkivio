@@ -305,6 +305,13 @@ export function ThemeTab({ settings, lang, draft, onDraftChange, onCommit }: {
               commitSettings({ backgroundBlur: value, sidebarBlur: value }, 250)
             }} />
         )}
+        {/* 亚克力在有背景图时被图盖住，看到的是「图 + 系统材质」，图的糊度由这个半径决定 ——
+            不给这个滑块的话，有图时想糊一点只能去改模板。 */}
+        {preset === 'acrylic' && settings.backgroundImage && (
+          <SliderField label={zh ? '背景模糊程度' : 'Image blur'} min={0} max={40} suffix="px"
+            hint={zh ? '背景图自己糊掉的半径：有图时亚克力材质被图盖住，糊的是这张图。0px 是原图。' : 'Blur applied to the background image itself — with an image the acrylic material sits behind it. 0px keeps it sharp.'}
+            value={bgBlur} onChange={value => { setBgBlur(value); commitSettings({ backgroundBlur: value }, 250) }} />
+        )}
         {preset === 'custom' && <>
           <div className="sidebar-custom-panel">
             <div className="sidebar-custom-title">{zh ? '背景' : 'Background'}</div>
