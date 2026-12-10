@@ -255,7 +255,7 @@ export const TurnChangesCard = memo(function TurnChangesCard({
     <section
       aria-label={summaryTitle}
       data-turn-changes-card
-      className="not-prose mt-3 overflow-hidden rounded-xl border border-neutral-200/70 bg-[var(--theme-surface-soft)]"
+      className="not-prose mt-3 overflow-hidden rounded-xl border border-neutral-200/70 kv-raised-surface"
     >
       <div className="flex items-center justify-between gap-2 px-3 py-1.5">
         <button

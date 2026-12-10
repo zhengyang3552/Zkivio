@@ -270,7 +270,7 @@ export function BotAvatarEditor({
               left: `${popoverPos.left}px`,
               top: `${popoverPos.top}px`,
             }}
-            className="kv-bot-popover-in z-[220] w-[292px] rounded-2xl border border-[var(--theme-surface-border)] bg-[var(--theme-surface)] p-3 shadow-xl"
+            className="kv-bot-popover-in z-[220] w-[292px] rounded-2xl border border-[var(--theme-surface-border)] kv-raised-surface p-3 shadow-xl"
           >
             <div className="mb-2 flex items-center justify-between gap-2">
               <div

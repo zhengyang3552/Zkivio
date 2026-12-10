@@ -252,12 +252,12 @@ export function ChatImageViewer({
   )
 
   const inlineHeaderClass = usesNativeTitlebar
-    ? `chat-titlebar-row flex shrink-0 items-center border-b border-[var(--theme-surface-border)]/70 bg-[var(--theme-surface)] ${
+    ? `kv-raised-surface chat-titlebar-row flex shrink-0 items-center border-b border-[var(--theme-surface-border)]/70 ${
       sidebarCollapsed
         ? `${titlebarMacInsetClass} chat-titlebar-row--collapsed-mac pr-3`
         : 'pl-4 pr-3'
     }`
-    : 'flex h-12 shrink-0 items-center border-b border-[var(--theme-surface-border)]/70 bg-[var(--theme-surface)] px-3'
+    : 'kv-raised-surface flex h-12 shrink-0 items-center border-b border-[var(--theme-surface-border)]/70 px-3'
 
   return (
     <section

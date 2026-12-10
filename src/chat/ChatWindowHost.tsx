@@ -77,6 +77,22 @@ export function ChatWindowHost({ children, sidebar, background }: ChatWindowHost
     sidebarOpacity: sidebar.opacity,
     sidebarBlur: sidebar.blur,
   })
+  // 浮层（右键菜单 / 模型选择器 / kv-modal / 提示条）走 createPortal 挂到 body 上，落在宿主子树之外，
+  // 拿不到宿主上的 --kv-surface-*。把浓度镜像到 body，浮层才能和内容块用同一个「底色之上抬一档」。
+  const surfaceScrim = String(
+    (surfaceModifiers.style as Record<string, string | number | undefined>)['--kv-surface-scrim'] ?? '',
+  )
+  useEffect(() => {
+    if (!hasBackground) return
+    const root = document.body
+    root.classList.add('chat-root-custom-bg')
+    root.style.setProperty('--kv-surface-scrim', surfaceScrim)
+    return () => {
+      root.classList.remove('chat-root-custom-bg')
+      root.style.removeProperty('--kv-surface-scrim')
+    }
+  }, [hasBackground, surfaceScrim])
+
   const backgroundLayer = hasBackground ? (
     <div
       aria-hidden="true"

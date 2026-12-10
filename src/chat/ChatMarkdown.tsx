@@ -475,7 +475,7 @@ function CodeBlock({ code, language, actions }: { code: string; language: string
   // + lucide svg + svg 内的 rect/path + pre + code = 9 个节点，现在 6 个。
   // 每块省 3 个节点，231 块省约 700 个。
   return (
-    <figure className="not-prose relative my-3 overflow-hidden rounded-lg border border-[var(--border-input)] bg-[var(--bg-input)] text-neutral-950 shadow-sm">
+    <figure className="kv-raised-surface not-prose relative my-3 overflow-hidden rounded-lg border border-[var(--border-input)] text-neutral-950 shadow-sm">
       <div
         className="kv-code-toolbar absolute right-1.5 top-1.5 z-10 flex items-center gap-1 rounded-md bg-[var(--bg-input)] pl-2"
         data-code-lang={codeLanguageLabel(language)}
@@ -515,7 +515,7 @@ function DeferredCodeBlock({ code, language }: { code: string; language: string 
       delayMs={180}
       eager={conversationOpening || streaming}
       fallback={(
-        <figure className="not-prose relative my-3 overflow-hidden rounded-lg border border-[var(--border-input)] bg-[var(--bg-input)] text-neutral-950 shadow-sm">
+        <figure className="kv-raised-surface not-prose relative my-3 overflow-hidden rounded-lg border border-[var(--border-input)] text-neutral-950 shadow-sm">
           <pre className="custom-scrollbar m-0 max-w-full overflow-x-auto bg-transparent px-4 pb-4 pt-10 text-[13px] leading-6 text-neutral-900">
             <code className="font-mono">{normalizeCodeBlockText(code)}</code>
           </pre>
@@ -1175,7 +1175,8 @@ const markdownComponents = {
       </table>
     </div>
   ),
-  thead: markdownTag('thead', 'bg-muted/80', 'table-header'),
+  // 表头底色只给到 th：thead 再铺一层，同一个浓度会在表头行叠两遍。
+  thead: markdownTag('thead', '', 'table-header'),
   tbody: markdownTag('tbody', 'divide-y divide-border', 'table-body'),
   tr: markdownTag('tr', 'border-border', 'table-row'),
   // `style` **必须透传**：markdown 的列对齐（`:---:` / `---:`）由 remark-gfm 转成单元格上的
@@ -1184,7 +1185,7 @@ const markdownComponents = {
   th: ({ children, style }) => (
     <th
       style={style}
-      className="rounded-md bg-[var(--bg-hover)] px-3 py-2 text-left font-semibold text-neutral-800"
+      className="kv-raised-surface rounded-md px-3 py-2 text-left font-semibold text-neutral-800"
     >
       {children}
     </th>

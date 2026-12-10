@@ -372,7 +372,7 @@ html[data-focus-source="pointer"] :focus-visible:not(
   padding: 12px;
   border: 1px solid var(--theme-surface-border);
   border-radius: var(--radius-menu, 10px);
-  background: var(--theme-surface);
+  background: var(--kv-surface-raised, var(--theme-surface));
   color: var(--text);
   box-shadow: 0 6px 20px rgb(0 0 0 / 12%);
   pointer-events: auto;
@@ -402,7 +402,7 @@ html[data-focus-source="pointer"] :focus-visible:not(
   padding: 16px 18px;
   border: 1px solid var(--theme-surface-border);
   border-radius: 14px;
-  background: var(--theme-surface);
+  background: var(--kv-surface-raised, var(--theme-surface));
   color: var(--text);
   box-shadow: 0 10px 30px rgb(0 0 0 / 10%), 0 2px 8px rgb(0 0 0 / 5%);
   -webkit-app-region: no-drag;

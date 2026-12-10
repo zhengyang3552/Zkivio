@@ -65,7 +65,19 @@ export async function syncChatWindowEffect(
   // material at all) forces the caller to hide the transparent CSS shell; keeping the
   // shell transparent on Acrylic is what preserves the translucent blurred sidebar
   // after the window loses focus.
-  if (platform === 'windows' && !focused) return lastWindowsMaterial === 'acrylic'
+  //
+  // Win11（build >= 22621）的 "acrylic" 走的是 DWMWA_SYSTEMBACKDROP_TYPE =
+  // DWMSBT_TRANSIENTWINDOW，而不是旧的 accent policy：这个系统背景在窗口失活时会被
+  // DWM 整个换成实色，表现就是「切到别的窗口，整窗的透明就没了」。所以失焦时主动把材质
+  // 撤掉：窗口本身是 transparent(true)，撤掉后仍然透出桌面（只是不糊），重新聚焦时下面
+  // 会再上一次。返回 true 而不是 false——false 会让外壳退回实色，把透明彻底关掉。
+  // 没上过材质时保持原来的 fail-closed（返回 false），否则透明窗口会直接透出桌面。
+  if (platform === 'windows' && !focused) {
+    if (!lastWindowsMaterial) return false
+    lastWindowsMaterial = ''
+    await window.clearEffects().catch(() => {})
+    return true
+  }
 
   // 变体跟应用主题走（→ DWMWA_USE_IMMERSIVE_DARK_MODE）：裸材质跟**系统**主题，
   // 亮色系统下暗色应用会从卡片缝隙里透出一片白。

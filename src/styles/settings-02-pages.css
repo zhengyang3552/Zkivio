@@ -3738,7 +3738,7 @@ dialog.kv-modal::backdrop {
 
 /* Portaled to document.body — outside .kv tree; theme tokens need explicit fallbacks */
 .kv-modal-backdrop--portal > .kv-modal {
-  background: var(--bg, var(--theme-surface));
+  background: var(--kv-surface-raised, var(--bg, var(--theme-surface)));
   border-color: var(--border, var(--theme-surface-border));
   color: var(--text, var(--text));
   box-shadow: var(--shadow-md, 0 6px 18px rgba(15, 15, 20, 0.08), 0 1px 1px rgba(15, 15, 20, 0.04));
@@ -3765,7 +3765,7 @@ dialog.kv-modal::backdrop {
   max-width: 340px;
   border-radius: 10px;
   border: 1px solid var(--border, var(--color-border));
-  background: var(--bg, var(--color-background));
+  background: var(--kv-surface-raised, var(--bg, var(--color-background)));
   color: var(--text);
   box-shadow: var(--shadow-md, var(--shadow-sm));
   padding: 16px;

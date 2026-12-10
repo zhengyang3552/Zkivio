@@ -48,7 +48,7 @@ export function ApprovalCard({ title, subtitle, detail, actions, error }: Approv
   }
 
   return (
-    <div role="group" aria-labelledby={titleId} onKeyDown={handleKeyDown} className="not-prose mx-auto mb-2 w-full rounded-md border border-neutral-200/70 bg-[var(--theme-surface)]/90 px-3 py-2.5 text-[12px] leading-5 text-neutral-700 [overflow-wrap:anywhere] shadow-[0_10px_28px_-26px_rgba(0,0,0,0.45),0_1px_2px_rgba(0,0,0,0.035)]">
+    <div role="group" aria-labelledby={titleId} onKeyDown={handleKeyDown} className="not-prose mx-auto mb-2 w-full rounded-md border border-neutral-200/70 kv-raised-surface px-3 py-2.5 text-[12px] leading-5 text-neutral-700 [overflow-wrap:anywhere] shadow-[0_10px_28px_-26px_rgba(0,0,0,0.45),0_1px_2px_rgba(0,0,0,0.035)]">
       <div className="flex items-start gap-2">
         <ShieldQuestion size={16} className="mt-0.5 shrink-0 text-accent" />
         <div className="min-w-0 flex-1">

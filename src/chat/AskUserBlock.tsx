@@ -552,7 +552,7 @@ export function AskUserBlock({ toolCall, interactionId, variant = 'inline', onRe
   }
 
   return (
-    <div aria-busy={submitting} className={`not-prose w-full overflow-hidden rounded-2xl border border-neutral-200/70 bg-[var(--theme-surface)]/95 text-[12px] leading-5 text-neutral-700 ${
+    <div aria-busy={submitting} className={`not-prose w-full overflow-hidden rounded-2xl border border-neutral-200/70 kv-raised-surface text-[12px] leading-5 text-neutral-700 ${
       // 只有吊在输入框上方那张才有投影（它是浮在对话之上的层）。消息流里的那块是**内容**，
       // 带投影会在浅灰底上糊出一条脏影子 —— 与旁边其它工具卡（无投影）也不是一套。
       docked

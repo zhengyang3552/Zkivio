@@ -71,14 +71,13 @@ describe('chat window native effects', () => {
     expect(applyMaterial).toHaveBeenCalledWith(false)
   })
 
-  it('uses the opaque CSS fallback while a Windows window is inactive', async () => {
+  it('uses the opaque CSS fallback while a Windows window is inactive and nothing was applied yet', async () => {
     const window = effectWindow()
     const applyMaterial = material('acrylic')
 
     expect(await syncChatWindowEffect(window, 'windows', true, false, { width: 1280, height: 800 }, true, applyMaterial)).toBe(false)
     expect(applyMaterial).not.toHaveBeenCalled()
-    // Keep the backdrop installed underneath the opaque shell. Clearing and rebuilding it
-    // during every focus animation causes extra DWM work and leaves more race windows.
+    // 没上过材质就没有系统背景可以撤；这时必须 fail-closed 回实色外壳，否则透明窗口直接透出桌面。
     expect(window.clearEffects).not.toHaveBeenCalled()
   })
 
@@ -95,21 +94,20 @@ describe('chat window native effects', () => {
     expect(linuxWindow.clearEffects).not.toHaveBeenCalled()
   })
 
-  // 失焦后的行为由材质决定：Acrylic 仍由 DWM 保持模糊，侧栏的半透明不该丢；
-  // Mica 会退回实色，必须让外壳不透明，否则浅色 fallback 从缝里漏出来。
-  it('keeps the acrylic shell while inactive and drops it for Mica', async () => {
+  // Win11 的系统材质（DWMWA_SYSTEMBACKDROP_TYPE）在窗口失活时会被 DWM 换成实色 ——
+  // 用户看到的就是「切到别的窗口，整窗的透明没了」。失焦时主动撤掉材质，窗口本身是
+  // transparent(true)，撤掉后仍然透出桌面；回到前台再上一次。
+  it.each(['acrylic', 'mica'] as const)('drops the %s backdrop while inactive so the window stays see-through', async applied => {
     const window = effectWindow()
-    const acrylic = material('acrylic')
-    expect(await syncChatWindowEffect(window, 'windows', true, true, { width: 1280, height: 800 }, true, acrylic)).toBe(true)
-    expect(await syncChatWindowEffect(window, 'windows', true, false, { width: 1280, height: 800 }, true, acrylic)).toBe(true)
-    // 失焦不该重新调 DWM（切窗动画中途改材质会闪），也不该 clear
-    expect(acrylic).toHaveBeenCalledTimes(1)
-    expect(window.clearEffects).not.toHaveBeenCalled()
+    const applyMaterial = material(applied)
+    expect(await syncChatWindowEffect(window, 'windows', true, true, { width: 1280, height: 800 }, true, applyMaterial)).toBe(true)
+    expect(await syncChatWindowEffect(window, 'windows', true, false, { width: 1280, height: 800 }, true, applyMaterial)).toBe(true)
+    expect(applyMaterial).toHaveBeenCalledTimes(1)
+    expect(window.clearEffects).toHaveBeenCalledTimes(1)
 
-    resetChatWindowMaterialCache()
-    const mica = material('mica')
-    expect(await syncChatWindowEffect(window, 'windows', true, true, { width: 1280, height: 800 }, true, mica)).toBe(true)
-    expect(await syncChatWindowEffect(window, 'windows', true, false, { width: 1280, height: 800 }, true, mica)).toBe(false)
+    // 回到前台重新上材质（缓存已在失焦时清掉，这里必须再调一次后端）。
+    expect(await syncChatWindowEffect(window, 'windows', true, true, { width: 1280, height: 800 }, true, applyMaterial)).toBe(true)
+    expect(applyMaterial).toHaveBeenCalledTimes(2)
   })
 
   // 材质被 DWM 拒绝 → 后端返回空串 → 外壳必须回到不透明，否则透明窗口透出桌面。

@@ -179,7 +179,8 @@
    亮色只差 1.6% 且冷暖相反，暗色 #262626 vs #262629 几乎同色 —— 气泡直接读不出来。
    跟卡片-外壳那 ~2% 的「同一张纸」原则不同：气泡是小面积前景块，要的是能一眼框出边界。 */
 .chat-user-bubble {
-  background: var(--theme-surface-hover);
+  /* 有背景图时跟内容块同一个底色（--kv-surface-raised），否则仍是主题的抬起色。 */
+  background: var(--kv-surface-raised, var(--theme-surface-hover));
 }
 
 .chat-user-message-text.is-collapsed {
@@ -1185,8 +1186,7 @@ button.chat-composer-status-item:hover {
 
 
 /* ===== 自定义背景（用户上传的图片） =====
-   图层铺在窗口最底层，shell / 侧栏 / Dock 走和原生材质同一套透明 + scrim：
-   背景图不会盖住正文阅读面（.chat-main-pane 仍是实色）。 */
+   图层铺在窗口最底层；底色（--kv-surface-fill）铺在它上面、内容下面，整窗只有这一层。 */
 .chat-window-host {
   position: relative;
 }
@@ -1305,8 +1305,8 @@ button.chat-composer-status-item:hover {
   background: var(--theme-surface);
 }
 
-/* ===== 自定义背景：铺满整窗，不只侧栏 =====
-   有背景图时，主区按「效果模板」（--sf-*）铺一层主题底色，浓度由设置页的「底色不透明度」给。
+/* ===== 自定义背景：整窗一层底色 =====
+   有背景图时，窗口按「效果模板」（--sf-*）铺一层主题底色，浓度由设置页的「底色不透明度」给。
    模板只决定质感与默认浓度：
      off          不透明：底色盖满，图片被完全遮住
      acrylic      系统材质 + 薄底（图在窗口里时材质看不见，只靠这层压对比度）
@@ -1315,9 +1315,11 @@ button.chat-composer-status-item:hover {
      blur         薄底 + 背景图按 --kv-surface-blur 糊掉
      custom       浓度 / 模糊都由「自定义 · 背景」面板给
 
-   浓度只合成一次：`--kv-surface-fill` 定义在宿主上，真正铺底的只有正文列 / 中心页 / 设置主区；
-   路由外壳、输入卡、空态一律透明。以前这四层各刷一遍同样的 scrim，同一浓度被叠 2~3 次
-   （45% 叠两层 = 70%，叠三层 = 83%），滑块拖到底也还是看不见背景图。 */
+   底色是**全局**的：`--kv-surface-fill` 只铺一次，在窗口外壳（.chat-window-shell）上，
+   壁纸 / 桌面之上、所有内容之下。正文列、中心页、设置主区、标题栏、输入卡全部透明，
+   所以同一个滑块对整个窗口生效，而不是只有聊天正文那一列。
+   内容块（卡片 / 代码框 / 表头 / 气泡 / 浮层）走 `--kv-surface-raised`：同一个浓度往上抬一档，
+   压在壁纸上还能读；两层叠出来的效果是「底 + 块」，不是把同一个浓度刷两遍。 */
 .chat-window-host--custom-bg.chat-window-host--sf-off { --kv-surface-fill: var(--theme-surface); }
 .chat-window-host--custom-bg.chat-window-host--sf-acrylic {
   --kv-surface-fill: color-mix(in srgb, var(--theme-surface) var(--kv-surface-scrim, 72%), transparent);
@@ -1331,33 +1333,51 @@ button.chat-composer-status-item:hover {
   --kv-surface-fill: color-mix(in srgb, var(--theme-surface) var(--kv-surface-scrim, 45%), transparent);
 }
 
-.chat-window-host--custom-bg :is(.chat-main-pane, .chat-center-page) {
+.chat-window-host--custom-bg {
+  /* 内容块：浓度跟着滑块走（0% → 40%，45% → 67%，100% → 100%）。 */
+  --kv-surface-raised: color-mix(in srgb, var(--theme-surface) calc(var(--kv-surface-scrim, 72%) * 0.6 + 40%), transparent);
+}
+
+/* 浮层（右键菜单 / 模型选择器 / kv-modal / 提示条）走 createPortal 挂到 body 上，
+   落在宿主子树之外，拿不到宿主上的 --kv-surface-*。ChatWindowHost 会把浓度镜像到 body，
+   并加上这个类，浮层才能和内容块用同一个抬起档。 */
+body.chat-root-custom-bg {
+  --kv-surface-raised: color-mix(in srgb, var(--theme-surface) calc(var(--kv-surface-scrim, 72%) * 0.6 + 40%), transparent);
+}
+
+/* 内容块底色：有背景图时是「底色之上再抬一档」，没有时就是主题底色 —— 组件不用判断有没有背景图。 */
+.kv-raised-surface {
+  background: var(--kv-surface-raised, var(--theme-surface));
+}
+
+/* 整窗唯一的一层底色。选择器要和上面 .dark .chat-window-host--transparent-shell .chat-window-shell
+   同权重（它把外壳刷成 transparent），否则暗色主题下这层底色会被它盖掉。 */
+.chat-window-host--custom-bg .chat-window-shell,
+.dark .chat-window-host--custom-bg .chat-window-shell,
+.chat-window-host--custom-bg.chat-window-host--transparent-shell .chat-window-shell,
+.dark .chat-window-host--custom-bg.chat-window-host--transparent-shell .chat-window-shell {
   background: var(--kv-surface-fill);
 }
 
-.chat-window-host--custom-bg .chat-themed-surface:not(.is-settings-route),
-.chat-window-host--custom-bg .chat-composer-shell,
-.chat-window-host--custom-bg .chat-empty-hero {
+/* 里面所有「面」都让位，底色只在最外层合成一次。 */
+.chat-window-host--custom-bg :is(
+  .chat-main-pane,
+  .chat-center-page,
+  .chat-themed-surface,
+  .settings-embedded-main,
+  .chat-composer-shell,
+  .chat-empty-hero,
+  .chat-titlebar-strip-content,
+  .chat-titlebar-strip-nav,
+  .chat-titlebar-strip-end
+) {
   background: transparent;
 }
 
 /* 中心页（任务 / 扩展 / 数字员工 / 对话库 / 媒体 …）和设置页的页根各自还铺了一层实色 --bg，
-   把已经铺好的 --kv-surface-fill 整个盖住 —— 背景图只在大门页露，进任何一页就变回实色。
-   页根改成透明；设置主区（.kv-content.settings-embedded-main）自己铺那一层 fill，浓度和聊天页同源。
-   只点名设置主区：媒体站的根也是 .kv-content，它已经在 .chat-center-page 里铺过一次，
-   再铺一次就是同一浓度叠两层。 */
+   把窗口那层底色整个盖住 —— 背景图只在大门页露，进任何一页就变回实色。 */
 .chat-window-host--custom-bg .kv {
   background: transparent;
-}
-
-.chat-window-host--custom-bg .settings-embedded-main {
-  background: var(--kv-surface-fill);
-}
-
-/* 标题栏的内容段跟正文列同色，否则窗口顶上是横贯一条实色带（侧栏 / Dock 段本来就透明）。
-   设置页的带是透明浮层（.chat-titlebar-strip--settings），不参与。 */
-.chat-window-host--custom-bg .chat-titlebar-strip:not(.chat-titlebar-strip--settings) .chat-titlebar-strip-content {
-  background: var(--kv-surface-fill);
 }
 
 /* 消息列表上下的渐变遮罩本来是为了把滚到边上的正文「化进」不透明阅读面。有背景图时它下面
@@ -2068,7 +2088,8 @@ button.chat-composer-status-item:hover {
   padding: 4px;
   border-radius: 10px;
   border: 1px solid var(--theme-surface-border);
-  background: var(--theme-surface);
+  /* 浮层是「内容块」：有背景图时跟卡片同一个抬起档，不再是压在壁纸上的实色矩形。 */
+  background: var(--kv-surface-raised, var(--theme-surface));
   color: var(--text);
   box-shadow:
     0 0 0 0.5px rgba(24, 24, 27, 0.04),
