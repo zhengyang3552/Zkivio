@@ -216,6 +216,10 @@ fn log_window_effect(message: &str) {
 #[cfg(target_os = "windows")]
 mod accent_acrylic {
     use std::ffi::c_void;
+    use std::sync::OnceLock;
+
+    use windows::core::PCSTR;
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 
     #[repr(C)]
     struct AccentPolicy {
@@ -232,12 +236,25 @@ mod accent_acrylic {
         cb_data: usize,
     }
 
-    #[link(name = "user32")]
-    extern "system" {
-        fn SetWindowCompositionAttribute(
-            hwnd: isize,
-            data: *mut WindowCompositionAttribData,
-        ) -> i32;
+    type SetWindowCompositionAttributeFn =
+        unsafe extern "system" fn(isize, *mut WindowCompositionAttribData) -> i32;
+
+    /// `SetWindowCompositionAttribute` 没有导出符号（链接期 `__imp_...` 解析不到，user32.lib
+    /// 里没有它），只能运行时从 user32 里取。结果缓存，避免每次焦点变化都查一遍。
+    fn api() -> Option<SetWindowCompositionAttributeFn> {
+        static FN: OnceLock<Option<SetWindowCompositionAttributeFn>> = OnceLock::new();
+        *FN.get_or_init(|| unsafe {
+            let module = GetModuleHandleA(PCSTR(b"user32.dll\0".as_ptr())).ok()?;
+            let proc = GetProcAddress(
+                module,
+                PCSTR(b"SetWindowCompositionAttribute\0".as_ptr()),
+            )?;
+            let proc = proc?;
+            Some(std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                SetWindowCompositionAttributeFn,
+            >(proc))
+        })
     }
 
     const WCA_ACCENT_POLICY: u32 = 19;
@@ -272,12 +289,13 @@ mod accent_acrylic {
     }
 
     fn set(hwnd: isize, mut policy: AccentPolicy) -> bool {
+        let Some(api) = api() else { return false };
         let mut data = WindowCompositionAttribData {
             attrib: WCA_ACCENT_POLICY,
             pv_data: &mut policy as *mut _ as *mut c_void,
             cb_data: std::mem::size_of::<AccentPolicy>(),
         };
-        unsafe { SetWindowCompositionAttribute(hwnd, &mut data) != 0 }
+        unsafe { api(hwnd, &mut data) != 0 }
     }
 }
 
