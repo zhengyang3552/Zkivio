@@ -207,6 +207,80 @@ fn log_window_effect(message: &str) {
     }
 }
 
+/// 旧版 accent acrylic（`SetWindowCompositionAttribute` + `WCA_ACCENT_POLICY`）。
+///
+/// 为什么不用 `window_vibrancy::apply_acrylic`：Win11 22H2 之后它走的是
+/// `DWMWA_SYSTEMBACKDROP_TYPE = DWMSBT_TRANSIENTWINDOW`，这个系统背景在窗口**失活时会被
+/// DWM 整个换成实色** —— 表现就是「切到别的窗口，整窗的透明和模糊一起没了」。
+/// accent policy 是窗口自己的合成属性，实测（Win11 build 26300）失焦后模糊保持不变。
+#[cfg(target_os = "windows")]
+mod accent_acrylic {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct AccentPolicy {
+        accent_state: u32,
+        accent_flags: u32,
+        gradient_color: u32,
+        animation_id: u32,
+    }
+
+    #[repr(C)]
+    struct WindowCompositionAttribData {
+        attrib: u32,
+        pv_data: *mut c_void,
+        cb_data: usize,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetWindowCompositionAttribute(
+            hwnd: isize,
+            data: *mut WindowCompositionAttribData,
+        ) -> i32;
+    }
+
+    const WCA_ACCENT_POLICY: u32 = 19;
+    const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
+    /// 让圆角之外的整窗都吃到材质。
+    const ACCENT_FLAG_DRAW_ALL_BORDERS: u32 = 2;
+
+    const ACCENT_DISABLED: u32 = 0;
+
+    /// 撤掉 accent policy。tauri 的 `clear_effects` 只清 DWM 的系统背景，清不掉这一层 ——
+    /// 不主动撤的话，从「亚克力」切到「纯透 / 不透明」后窗口仍然带着模糊。
+    pub fn clear(hwnd: isize) -> bool {
+        set(hwnd, AccentPolicy {
+            accent_state: ACCENT_DISABLED,
+            accent_flags: 0,
+            gradient_color: 0,
+            animation_id: 0,
+        })
+    }
+
+    /// `(r, g, b, a)`：DWM 把颜色按 ABGR 打包，alpha 是这层 tint 的浓度。
+    pub fn apply(hwnd: isize, (r, g, b, a): (u8, u8, u8, u8)) -> bool {
+        set(hwnd, AccentPolicy {
+            accent_state: ACCENT_ENABLE_ACRYLICBLURBEHIND,
+            accent_flags: ACCENT_FLAG_DRAW_ALL_BORDERS,
+            gradient_color: ((a as u32) << 24)
+                | ((b as u32) << 16)
+                | ((g as u32) << 8)
+                | (r as u32),
+            animation_id: 0,
+        })
+    }
+
+    fn set(hwnd: isize, mut policy: AccentPolicy) -> bool {
+        let mut data = WindowCompositionAttribData {
+            attrib: WCA_ACCENT_POLICY,
+            pv_data: &mut policy as *mut _ as *mut c_void,
+            cb_data: std::mem::size_of::<AccentPolicy>(),
+        };
+        unsafe { SetWindowCompositionAttribute(hwnd, &mut data) != 0 }
+    }
+}
+
 /// Acrylic 不负责明暗，单独把 DWM 的深色模式设上，标题栏 / 边框才跟应用主题。
 #[cfg(target_os = "windows")]
 fn apply_windows_dark_mode(window: &WebviewWindow, dark: bool) {
@@ -227,7 +301,32 @@ fn apply_windows_dark_mode(window: &WebviewWindow, dark: bool) {
     }
 }
 
-/// 给 chat 窗口上系统材质，返回**实际生效的材质**：`"acrylic"` / `"mica"` / 空串(没上)。
+/// 撤掉窗口材质（accent policy + DWM 系统背景）。
+///
+/// 前端切换效果模板时调它：tauri 的 `clear_effects` 只管 DWM 那一层。
+#[tauri::command]
+pub fn chat_window_clear_material(window: WebviewWindow) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let mut cleared = false;
+        if let Ok(hwnd) = window.hwnd() {
+            cleared = accent_acrylic::clear(hwnd.0 as isize);
+        }
+        let _ = window_vibrancy::clear_acrylic(&window);
+        let _ = window_vibrancy::clear_mica(&window);
+        let _ = window_vibrancy::clear_blur(&window);
+        cleared
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window;
+        false
+    }
+}
+
+/// 给 chat 窗口上系统材质，返回**实际生效的材质**：
+/// `"accent"`（旧版 accent acrylic，失焦仍保留模糊）/ `"acrylic"`（DWM 系统背景）/
+/// `"mica"`（acrylic 被拒时的退路）/ 空串(没上)。
 ///
 /// 返回材质种类而不是 bool：Mica 在窗口失活时会退回**实色**，Acrylic 不会。前端要靠这个
 /// 区别决定失焦时能不能继续保留透明外壳(见 chatWindowEffects.ts)。
@@ -244,14 +343,23 @@ fn apply_windows_dark_mode(window: &WebviewWindow, dark: bool) {
 pub fn chat_window_apply_material(window: WebviewWindow, dark: bool) -> String {
     #[cfg(target_os = "windows")]
     {
-        // 只有 Win10 的 legacy accent acrylic 吃这个 tint；Win11 由 DWM 自己取主题色。
-        // alpha 压到 96：scrim 之上还有一层 CSS 底色，别把模糊压成实色。
+        // tint 只压一点点：真正的「底色」由 CSS 的 --kv-surface-fill 按设置页滑块给，
+        // 这里再压厚就会把模糊压成实色。alpha 取 24。
         let tint = if dark {
-            (18u8, 18u8, 18u8, 96u8)
+            (18u8, 18u8, 18u8, 24u8)
         } else {
-            (245u8, 245u8, 245u8, 96u8)
+            (245u8, 245u8, 245u8, 24u8)
         };
-                match window_vibrancy::apply_acrylic(&window, Some(tint)) {
+        // 先走 accent acrylic：它失焦后仍保留模糊（见 accent_acrylic 的注释）。
+        if let Ok(hwnd) = window.hwnd() {
+            if accent_acrylic::apply(hwnd.0 as isize, tint) {
+                apply_windows_dark_mode(&window, dark);
+                log_window_effect(&format!("accent acrylic ok (dark={dark})"));
+                return "accent".to_string();
+            }
+        }
+        log_window_effect("accent acrylic failed, falling back to DWM backdrop");
+        match window_vibrancy::apply_acrylic(&window, Some(tint)) {
             Ok(()) => {
                 apply_windows_dark_mode(&window, dark);
                 log_window_effect(&format!(

@@ -77,21 +77,7 @@ export function ChatWindowHost({ children, sidebar, background }: ChatWindowHost
     sidebarOpacity: sidebar.opacity,
     sidebarBlur: sidebar.blur,
   })
-  // 浮层（右键菜单 / 模型选择器 / kv-modal / 提示条）走 createPortal 挂到 body 上，落在宿主子树之外，
-  // 拿不到宿主上的 --kv-surface-*。把浓度镜像到 body，浮层才能和内容块用同一个「底色之上抬一档」。
-  const surfaceScrim = String(
-    (surfaceModifiers.style as Record<string, string | number | undefined>)['--kv-surface-scrim'] ?? '',
-  )
-  useEffect(() => {
-    if (!hasBackground) return
-    const root = document.body
-    root.classList.add('chat-root-custom-bg')
-    root.style.setProperty('--kv-surface-scrim', surfaceScrim)
-    return () => {
-      root.classList.remove('chat-root-custom-bg')
-      root.style.removeProperty('--kv-surface-scrim')
-    }
-  }, [hasBackground, surfaceScrim])
+
 
   const backgroundLayer = hasBackground ? (
     <div
@@ -110,6 +96,27 @@ export function ChatWindowHost({ children, sidebar, background }: ChatWindowHost
   }, [])
   const [maximized, setMaximized] = useState(false)
   const [nativeEffectActive, setNativeEffectActive] = useState(false)
+
+  // 原生材质 / CSS 透明模板 / 背景图共用同一套「透明外壳 + 底色」：只要有一个生效，
+  // shell 就让位给后面的材质 / 背景图，并由 --kv-surface-fill 铺那层浓度（没有背景图也照样生效）。
+  // acrylic 以材质是否真的上了为准（Mica 失活退回实色，外壳必须跟上）。
+  const shellTransparent = nativeEffectActive || cssTransparent || hasBackground
+
+  // 浮层（右键菜单 / 模型选择器 / kv-modal / 提示条）走 createPortal 挂到 body 上，落在宿主子树之外，
+  // 拿不到宿主上的 --kv-surface-*。把浓度镜像到 body，浮层才能和内容块用同一个「底色之上抬一档」。
+  const surfaceScrim = String(
+    (surfaceModifiers.style as Record<string, string | number | undefined>)['--kv-surface-scrim'] ?? '',
+  )
+  useEffect(() => {
+    if (!shellTransparent) return
+    const root = document.body
+    root.classList.add('chat-root-glass')
+    root.style.setProperty('--kv-surface-scrim', surfaceScrim)
+    return () => {
+      root.classList.remove('chat-root-glass')
+      root.style.removeProperty('--kv-surface-scrim')
+    }
+  }, [shellTransparent, surfaceScrim])
   const [effectInput, setEffectInput] = useState<{
     focused: boolean
     size: PhysicalSize
@@ -385,14 +392,9 @@ export function ChatWindowHost({ children, sidebar, background }: ChatWindowHost
     }
   }, [preset, cssTransparent, hasBackground, effectInput, dark])
 
-  // 原生材质和自定义背景共用同一套「透明外壳 + scrim」：只要有一个生效，
-  // shell 就让位给后面的材质 / 背景图。CSS 透明模式（纯透/半透/模糊）同样要求外壳透明，
-  // 否则 .chat-window-shell 自己那层 --theme-surface 会把桌面 / 背景图完全盖住。
-  // acrylic 不在这里：它是否透明以材质是否真的上了为准（Mica 失活退回实色，外壳必须跟上）。
-  const shellTransparent = nativeEffectActive || cssTransparent || hasBackground
   const transparentShellClass = shellTransparent ? ' chat-window-host--transparent-shell' : ''
-  // 有背景图时额外标记：主阅读面 / 输入区 / 设置主区要改成半透明底色，背景才铺满整窗
-  // 而不是只在侧栏露一条（见 styles/chat-01-main.css 的 .chat-window-host--custom-bg）。
+  // 有背景图时额外标记（仅用于区分「有没有壁纸」；铺底色的规则已经改挂 --transparent-shell，
+  // 没有背景图但开着系统材质 / CSS 透明模板时同样生效）。
   const customBackgroundClass = hasBackground ? ' chat-window-host--custom-bg' : ''
 
   if (usesNativeTitlebar) {

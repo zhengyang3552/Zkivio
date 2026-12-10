@@ -40,8 +40,17 @@ export function resetChatWindowMaterialCache(): void {
   lastWindowsMaterial = ''
 }
 
+/**
+ * 撤掉窗口材质。tauri 的 `clearEffects` 只清 DWM 系统背景，清不掉 accent policy ——
+ * 不主动撤的话，从「亚克力」切到「纯透 / 不透明」后窗口仍然带着模糊。
+ */
+async function clearMaterial(window: EffectWindow): Promise<void> {
+  await api.chatWindowClearMaterial().catch(() => {})
+  await window.clearEffects().catch(() => {})
+}
+
 function normalizeMaterial(applied: unknown): ChatWindowMaterial {
-  return applied === 'acrylic' || applied === 'mica' ? applied : ''
+  return applied === 'accent' || applied === 'acrylic' || applied === 'mica' ? applied : ''
 }
 
 export async function syncChatWindowEffect(
@@ -56,26 +65,25 @@ export async function syncChatWindowEffect(
   if (platform === 'linux') return false
   if (!chatWindowEffectEligible(platform, enabled, size)) {
     lastWindowsMaterial = ''
-    await window.clearEffects().catch(() => {})
+    await clearMaterial(window)
     return false
   }
 
-  // Microsoft documents that desktop Mica switches to a solid fallback when the
-  // window deactivates. Acrylic keeps blurring while inactive, so only Mica (or no
-  // material at all) forces the caller to hide the transparent CSS shell; keeping the
-  // shell transparent on Acrylic is what preserves the translucent blurred sidebar
-  // after the window loses focus.
+  // 失焦后的行为取决于用的是哪条材质：
   //
-  // Win11（build >= 22621）的 "acrylic" 走的是 DWMWA_SYSTEMBACKDROP_TYPE =
-  // DWMSBT_TRANSIENTWINDOW，而不是旧的 accent policy：这个系统背景在窗口失活时会被
-  // DWM 整个换成实色，表现就是「切到别的窗口，整窗的透明就没了」。所以失焦时主动把材质
-  // 撤掉：窗口本身是 transparent(true)，撤掉后仍然透出桌面（只是不糊），重新聚焦时下面
-  // 会再上一次。返回 true 而不是 false——false 会让外壳退回实色，把透明彻底关掉。
-  // 没上过材质时保持原来的 fail-closed（返回 false），否则透明窗口会直接透出桌面。
+  // - `accent`（旧版 accent acrylic）是 DWM 的窗口合成属性，失焦**仍然保持模糊**，
+  //   什么都不用做，直接让外壳继续透明。
+  // - `acrylic` 是 Win11 的 DWMWA_SYSTEMBACKDROP_TYPE = DWMSBT_TRANSIENTWINDOW，
+  //   `mica` 同理：系统背景在窗口失活时会被 DWM 整个换成实色，表现就是「切到别的窗口，
+  //   整窗的透明和模糊一起没了」。这时主动撤掉材质：窗口本身是 transparent(true)，
+  //   撤掉后仍然透出桌面（只是不糊），重新聚焦时下面会再上一次。
+  //   返回 true 而不是 false——false 会让外壳退回实色，把透明彻底关掉。
+  // - 没上过材质时保持原来的 fail-closed（返回 false），否则透明窗口会直接透出桌面。
   if (platform === 'windows' && !focused) {
+    if (lastWindowsMaterial === 'accent') return true
     if (!lastWindowsMaterial) return false
     lastWindowsMaterial = ''
-    await window.clearEffects().catch(() => {})
+    await clearMaterial(window)
     return true
   }
 
@@ -84,7 +92,7 @@ export async function syncChatWindowEffect(
   if (platform === 'windows') {
     const applied = normalizeMaterial(await applyMaterial(dark).catch(() => ''))
     lastWindowsMaterial = applied
-    if (!applied) await window.clearEffects().catch(() => {})
+    if (!applied) await clearMaterial(window)
     return applied !== ''
   }
 
@@ -95,10 +103,10 @@ export async function syncChatWindowEffect(
     await window.setEffects({ effects: [Effect.Menu], state: EffectState.FollowsWindowActiveState })
     // 只改材质视图的外观；setTheme 会修改整个 NSApplication，干扰跟随系统主题。
     if (await api.chatWindowSetMaterialAppearance(dark)) return true
-    await window.clearEffects().catch(() => {})
+    await clearMaterial(window)
     return false
   } catch {
-    await window.clearEffects().catch(() => {})
+    await clearMaterial(window)
     return false
   }
 }

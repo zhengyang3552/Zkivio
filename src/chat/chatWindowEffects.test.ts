@@ -2,8 +2,16 @@ import { Effect, EffectState } from '@tauri-apps/api/window'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { api } from '../api/tauri'
 
-vi.mock('../api/tauri', () => ({ api: { chatWindowSetMaterialAppearance: vi.fn() } }))
-beforeEach(() => vi.mocked(api.chatWindowSetMaterialAppearance).mockReset().mockResolvedValue(true))
+vi.mock('../api/tauri', () => ({
+  api: {
+    chatWindowSetMaterialAppearance: vi.fn(),
+    chatWindowClearMaterial: vi.fn(),
+  },
+}))
+beforeEach(() => {
+  vi.mocked(api.chatWindowSetMaterialAppearance).mockReset().mockResolvedValue(true)
+  vi.mocked(api.chatWindowClearMaterial).mockReset().mockResolvedValue(true)
+})
 
 import { chatWindowEffectEligible, resetChatWindowMaterialCache, syncChatWindowEffect } from './chatWindowEffects'
 
@@ -17,7 +25,7 @@ function effectWindow() {
 }
 
 /** 后端 chat_window_apply_material 的替身：返回实际生效的材质，DWM 全拒绝时是空串。 */
-const material = (applied: 'acrylic' | 'mica' | '') => vi.fn().mockResolvedValue(applied)
+const material = (applied: 'accent' | 'acrylic' | 'mica' | '') => vi.fn().mockResolvedValue(applied)
 
 describe('chat window native effects', () => {
   it('uses the physical resize payload with an inclusive two-axis 4K cutoff', () => {
@@ -92,6 +100,17 @@ describe('chat window native effects', () => {
     expect(await syncChatWindowEffect(linuxWindow, 'linux', true, true, { width: 1280, height: 800 }, true)).toBe(false)
     expect(linuxWindow.setEffects).not.toHaveBeenCalled()
     expect(linuxWindow.clearEffects).not.toHaveBeenCalled()
+  })
+
+  // accent acrylic 是窗口自己的合成属性：失焦后模糊不变，什么都不用做，更不能 clear。
+  it('keeps the accent acrylic backdrop while inactive', async () => {
+    const window = effectWindow()
+    const applyMaterial = material('accent')
+    expect(await syncChatWindowEffect(window, 'windows', true, true, { width: 1280, height: 800 }, true, applyMaterial)).toBe(true)
+    expect(await syncChatWindowEffect(window, 'windows', true, false, { width: 1280, height: 800 }, true, applyMaterial)).toBe(true)
+    expect(applyMaterial).toHaveBeenCalledTimes(1)
+    expect(window.clearEffects).not.toHaveBeenCalled()
+    expect(api.chatWindowClearMaterial).not.toHaveBeenCalled()
   })
 
   // Win11 的系统材质（DWMWA_SYSTEMBACKDROP_TYPE）在窗口失活时会被 DWM 换成实色 ——

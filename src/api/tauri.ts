@@ -1982,7 +1982,9 @@ export const peerSettingsApi = {
 
 /** 后端实际生效的系统材质：Windows Acrylic（失活后仍保留模糊）、Mica（失活后退回实色），
  *  空串 = DWM 两种都拒绝、没上材质。 */
-export type ChatWindowMaterial = 'acrylic' | 'mica' | ''
+/** 实际生效的窗口材质：`accent` 是旧版 accent acrylic（失焦仍保留模糊），
+ *  `acrylic` 是 Win11 的 DWM 系统背景（失焦会被换成实色），`mica` 是它的退路。 */
+export type ChatWindowMaterial = 'accent' | 'acrylic' | 'mica' | ''
 export interface McpAppOrigin {
   conversationId: string
   serverId: string
@@ -2254,6 +2256,8 @@ export const api = {
    *  window-effect.log。 */
   chatWindowApplyMaterial: (dark: boolean): Promise<ChatWindowMaterial> =>
     invoke('chat_window_apply_material', { dark }),
+  /** 撤掉窗口材质（accent policy + DWM 系统背景）。切效果模板时用，见 chatWindowEffects。 */
+  chatWindowClearMaterial: (): Promise<boolean> => invoke<boolean>('chat_window_clear_material'),
   /** 只同步 macOS 毛玻璃视图，不改变应用或 WebView 的系统主题来源。 */
   chatWindowSetMaterialAppearance: (dark: boolean): Promise<boolean> =>
     invoke('chat_window_set_material_appearance', { dark }),

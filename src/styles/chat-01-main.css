@@ -1217,7 +1217,7 @@ button.chat-composer-status-item:hover {
 }
 
 /* ===== 侧栏外壳材质（设置 → 主题 → 侧边栏材质） =====
-   只管侧栏 / 标题栏面板 / Dock / 设置左栏这一组外壳；正文阅读面走下面的 --custom-bg 规则。
+   只管侧栏 / 标题栏面板 / Dock / 设置左栏这一组外壳；正文阅读面走下面的 --transparent-shell 规则。
      off          实色 --theme-surface-soft（默认）
      acrylic      系统材质（Windows Acrylic / macOS Menu）之上压一层 scrim：材质本身不保证可读性。
                   模糊由系统合成器负责，这里绝不加 backdrop-filter。
@@ -1305,35 +1305,37 @@ button.chat-composer-status-item:hover {
   background: var(--theme-surface);
 }
 
-/* ===== 自定义背景：整窗一层底色 =====
-   有背景图时，窗口按「效果模板」（--sf-*）铺一层主题底色，浓度由设置页的「底色不透明度」给。
+/* ===== 透明窗口：整窗一层底色 =====
+   只要窗口是「透」的 —— 系统材质（acrylic）、CSS 透明模板、或者设了背景图 —— 就按「效果模板」
+   （--sf-*）铺一层主题底色，浓度由设置页的「底色不透明度」给。**不要求有背景图**：没图时这层
+   压在桌面 / 系统材质上，滑块照样生效（以前没图就整窗退回实色，滑块拖到 0% 也没用）。
    模板只决定质感与默认浓度：
-     off          不透明：底色盖满，图片被完全遮住
-     acrylic      系统材质 + 薄底（图在窗口里时材质看不见，只靠这层压对比度）
-     transparent  一层不留，正文直接压在图上
+     off          不透明：底色盖满，背后被完全遮住
+     acrylic      系统材质 + 薄底（材质自己糊，这层只压对比度）
+     transparent  一层不留，正文直接压在桌面 / 图上
      translucent  半透明
      blur         薄底 + 背景图按 --kv-surface-blur 糊掉
      custom       浓度 / 模糊都由「自定义 · 背景」面板给
 
    底色是**全局**的：`--kv-surface-fill` 只铺一次，在窗口外壳（.chat-window-shell）上，
-   壁纸 / 桌面之上、所有内容之下。正文列、中心页、设置主区、标题栏、输入卡全部透明，
+   桌面 / 壁纸之上、所有内容之下。正文列、中心页、设置主区、标题栏、输入卡全部透明，
    所以同一个滑块对整个窗口生效，而不是只有聊天正文那一列。
    内容块（卡片 / 代码框 / 表头 / 气泡 / 浮层）走 `--kv-surface-raised`：同一个浓度往上抬一档，
-   压在壁纸上还能读；两层叠出来的效果是「底 + 块」，不是把同一个浓度刷两遍。 */
-.chat-window-host--custom-bg.chat-window-host--sf-off { --kv-surface-fill: var(--theme-surface); }
-.chat-window-host--custom-bg.chat-window-host--sf-acrylic {
+   压在背景上还能读；两层叠出来的效果是「底 + 块」，不是把同一个浓度刷两遍。 */
+.chat-window-host--transparent-shell.chat-window-host--sf-off { --kv-surface-fill: var(--theme-surface); }
+.chat-window-host--transparent-shell.chat-window-host--sf-acrylic {
   --kv-surface-fill: color-mix(in srgb, var(--theme-surface) var(--kv-surface-scrim, 72%), transparent);
 }
-.chat-window-host--custom-bg.chat-window-host--sf-transparent { --kv-surface-fill: transparent; }
-.chat-window-host--custom-bg.chat-window-host--sf-translucent,
-.chat-window-host--custom-bg.chat-window-host--sf-custom {
+.chat-window-host--transparent-shell.chat-window-host--sf-transparent { --kv-surface-fill: transparent; }
+.chat-window-host--transparent-shell.chat-window-host--sf-translucent,
+.chat-window-host--transparent-shell.chat-window-host--sf-custom {
   --kv-surface-fill: color-mix(in srgb, var(--theme-surface) var(--kv-surface-scrim, 82%), transparent);
 }
-.chat-window-host--custom-bg.chat-window-host--sf-blur {
+.chat-window-host--transparent-shell.chat-window-host--sf-blur {
   --kv-surface-fill: color-mix(in srgb, var(--theme-surface) var(--kv-surface-scrim, 45%), transparent);
 }
 
-.chat-window-host--custom-bg {
+.chat-window-host--transparent-shell {
   /* 内容块：浓度跟着滑块走（0% → 40%，45% → 67%，100% → 100%）。 */
   --kv-surface-raised: color-mix(in srgb, var(--theme-surface) calc(var(--kv-surface-scrim, 72%) * 0.6 + 40%), transparent);
 }
@@ -1341,26 +1343,25 @@ button.chat-composer-status-item:hover {
 /* 浮层（右键菜单 / 模型选择器 / kv-modal / 提示条）走 createPortal 挂到 body 上，
    落在宿主子树之外，拿不到宿主上的 --kv-surface-*。ChatWindowHost 会把浓度镜像到 body，
    并加上这个类，浮层才能和内容块用同一个抬起档。 */
-body.chat-root-custom-bg {
+body.chat-root-glass {
   --kv-surface-raised: color-mix(in srgb, var(--theme-surface) calc(var(--kv-surface-scrim, 72%) * 0.6 + 40%), transparent);
 }
 
-/* 内容块底色：有背景图时是「底色之上再抬一档」，没有时就是主题底色 —— 组件不用判断有没有背景图。 */
+/* 内容块底色：窗口是透的时候是「底色之上再抬一档」，不是的时候就是主题底色 ——
+   组件不用判断窗口透不透。 */
 .kv-raised-surface {
   background: var(--kv-surface-raised, var(--theme-surface));
 }
 
 /* 整窗唯一的一层底色。选择器要和上面 .dark .chat-window-host--transparent-shell .chat-window-shell
    同权重（它把外壳刷成 transparent），否则暗色主题下这层底色会被它盖掉。 */
-.chat-window-host--custom-bg .chat-window-shell,
-.dark .chat-window-host--custom-bg .chat-window-shell,
-.chat-window-host--custom-bg.chat-window-host--transparent-shell .chat-window-shell,
-.dark .chat-window-host--custom-bg.chat-window-host--transparent-shell .chat-window-shell {
+.chat-window-host--transparent-shell .chat-window-shell,
+.dark .chat-window-host--transparent-shell .chat-window-shell {
   background: var(--kv-surface-fill);
 }
 
 /* 里面所有「面」都让位，底色只在最外层合成一次。 */
-.chat-window-host--custom-bg :is(
+.chat-window-host--transparent-shell :is(
   .chat-main-pane,
   .chat-center-page,
   .chat-themed-surface,
@@ -1375,32 +1376,32 @@ body.chat-root-custom-bg {
 }
 
 /* 中心页（任务 / 扩展 / 数字员工 / 对话库 / 媒体 …）和设置页的页根各自还铺了一层实色 --bg，
-   把窗口那层底色整个盖住 —— 背景图只在大门页露，进任何一页就变回实色。 */
-.chat-window-host--custom-bg .kv {
+   把窗口那层底色整个盖住 —— 背景只在大门页露，进任何一页就变回实色。 */
+.chat-window-host--transparent-shell .kv {
   background: transparent;
 }
 
-/* 消息列表上下的渐变遮罩本来是为了把滚到边上的正文「化进」不透明阅读面。有背景图时它下面
+/* 消息列表上下的渐变遮罩本来是为了把滚到边上的正文「化进」不透明阅读面。窗口透了以后它下面
    没有同色的面可以化，那层颜色就停在输入区上沿变成一条硬边横线（32px 边带 + 1px 分界）。
    这里直接不给颜色：渐变退化成透明，横线消失；正文到边界就是干净截断。 */
-.chat-window-host--custom-bg {
+.chat-window-host--transparent-shell {
   --kv-scroll-fade: transparent;
 }
 
 /* 栏与栏之间的 1px 分隔线（侧栏右缘 / Dock 左缘 / 标题栏两段 / 设置左栏）是为实色面板挑的。
-   有背景图时面板本来就透，这条线会孤零零压在壁纸上，读成「一条分割线」。 */
-.chat-window-host--custom-bg .chat-sidebar-shell,
-.chat-window-host--custom-bg .chat-dock-shell,
-.chat-window-host--custom-bg .settings-embedded-nav,
-.chat-window-host--custom-bg .chat-titlebar-panel-bg--sidebar,
-.chat-window-host--custom-bg .chat-titlebar-panel-bg--dock {
+   窗口透了以后面板本来就透，这条线会孤零零压在背景上，读成「一条分割线」。 */
+.chat-window-host--transparent-shell .chat-sidebar-shell,
+.chat-window-host--transparent-shell .chat-dock-shell,
+.chat-window-host--transparent-shell .settings-embedded-nav,
+.chat-window-host--transparent-shell .chat-titlebar-panel-bg--sidebar,
+.chat-window-host--transparent-shell .chat-titlebar-panel-bg--dock {
   border-color: transparent;
 }
 
-/* 设置页的滚动区自己铺了一层 --bg（当初是为了和顶栏同色），会把这层 scrim 整个盖住 ——
-   结果背景图只在页头那一条露出来，滑块调到 0% 也只在标题上看得见。custom-bg 下让它透明，
-   由外面的 .kv-content 统一铺一层 scrim，整页浓度才一致。 */
-.chat-window-host--custom-bg .settings-embedded-scroll {
+/* 设置页的滚动区自己铺了一层 --bg（当初是为了和顶栏同色），会把这层底色整个盖住 ——
+   结果背景只在页头那一条露出来，滑块调到 0% 也只在标题上看得见。这里让它透明，
+   由外面的 .kv-content 统一铺一层，整页浓度才一致。 */
+.chat-window-host--transparent-shell .settings-embedded-scroll {
   background: transparent;
 }
 

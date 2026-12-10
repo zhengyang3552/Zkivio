@@ -11,7 +11,7 @@ const hoisted = vi.hoisted(() => ({
   resizeHandlers: [] as ResizeHandler[],
   focusHandlers: [] as FocusHandler[],
   isFocusedQueue: [] as Array<Promise<boolean>>,
-  applyMaterial: vi.fn(async (): Promise<'acrylic' | 'mica' | ''> => 'acrylic'),
+  applyMaterial: vi.fn(async (): Promise<'accent' | 'acrylic' | 'mica' | ''> => 'acrylic'),
 }))
 
 vi.mock('./platform', () => ({ isMac: false, isWindows: true, usesNativeTitlebar: false }))
@@ -20,6 +20,7 @@ vi.mock('../api/tauri', () => ({
   api: {
     chatReportNotificationView: vi.fn(async () => {}),
     chatWindowApplyMaterial: () => hoisted.applyMaterial(),
+    chatWindowClearMaterial: vi.fn(async () => true),
     chatWindowSetOpaque: vi.fn(),
     chatTrafficLightCenterY: vi.fn(),
   },
@@ -122,30 +123,36 @@ describe('ChatWindowHost 的 Mica 透明外壳', () => {
     expect(isTranslucent(host)).toBe(true)
   })
 
-  // Acrylic 失焦后仍由 DWM 保持背后的实时模糊，所以侧栏的半透明与 blur 必须留着；
-  // 只有 Mica（失活退回实色）才需要让外壳恢复不透明。
-  it('失焦后 Acrylic 仍保留透明外壳，Mica 才撤掉', async () => {
-    const acrylicHost = renderHost()
-    await flush()
-    expect(isTranslucent(acrylicHost)).toBe(true)
-
-    act(() => {
-      hoisted.focusHandlers.forEach(cb => cb({ payload: false }))
-    })
-    await flush()
-    expect(isTranslucent(acrylicHost)).toBe(true)
-
-    hoisted.applyMaterial.mockResolvedValue('mica')
+  // accent acrylic 失焦后模糊不变，什么都不用做。
+  it('失焦后 accent 材质原样保留，外壳继续透明', async () => {
     resetChatWindowMaterialCache()
-    const micaHost = renderHost()
+    hoisted.applyMaterial.mockResolvedValue('accent')
+    const host = renderHost()
     await flush()
-    expect(isTranslucent(micaHost)).toBe(true)
+    expect(isTranslucent(host)).toBe(true)
 
     act(() => {
       hoisted.focusHandlers.forEach(cb => cb({ payload: false }))
     })
     await flush()
-    expect(isTranslucent(micaHost)).toBe(false)
+    expect(isTranslucent(host)).toBe(true)
+  })
+
+  // DWM 系统背景（acrylic / mica）失焦会被换成实色，所以撤掉材质 —— 但**外壳必须继续透明**：
+  // 用户要的是「透明别没了」，不是退回实色。
+  it('失焦后撤掉 DWM 材质，外壳仍然透明', async () => {
+    resetChatWindowMaterialCache()
+    hoisted.applyMaterial.mockResolvedValue('mica')
+    const host = renderHost()
+    await flush()
+    expect(isTranslucent(host)).toBe(true)
+
+    act(() => {
+      hoisted.focusHandlers.forEach(cb => cb({ payload: false }))
+    })
+    await flush()
+    await flush()
+    expect(isTranslucent(host)).toBe(true)
   })
 
   // 纯 CSS 透明模式不该去申请系统材质：材质在 Linux 不存在，Windows 上也只会盖成 Mica 的实色回退。

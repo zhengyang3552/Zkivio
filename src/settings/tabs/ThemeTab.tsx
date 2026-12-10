@@ -286,7 +286,7 @@ export function ThemeTab({ settings, lang, draft, onDraftChange, onCommit }: {
           <SliderField label={zh ? '底色不透明度' : 'Surface opacity'} min={0} max={100} suffix="%"
             hint={preset === 'translucent'
               ? (zh ? '背景底色与侧栏共用这一层浓度：0% 时正文直接压在图上，会看不清。' : 'One density for the background surface and the sidebar. 0% leaves text on the image and unreadable.')
-              : (zh ? '整个窗口那层主题底色的浓度：正文、侧栏、设置页、卡片与浮层都按这一档走。0% 直接看背景图，调高更好读。' : 'Density of the theme surface for the whole window — reading pane, sidebar, settings, cards and popovers all follow it. 0% shows the image plainly; higher reads better.')}
+              : (zh ? '整个窗口那层主题底色的浓度：正文、侧栏、设置页、卡片与浮层都按这一档走。0% 直接看背景图 / 桌面，调高更好读。' : 'Density of the theme surface for the whole window — reading pane, sidebar, settings, cards and popovers all follow it. 0% shows the image plainly; higher reads better.')}
             value={surfaceOpacity} onChange={value => {
               setSurfaceOpacity(value)
               if (preset === 'translucent') {
