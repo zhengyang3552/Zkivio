@@ -88,4 +88,17 @@ describe('surfaceHostModifiers', () => {
       '--kv-surface-blur': `${DEFAULT_BLUR}px`,
     })
   })
+
+  // 侧栏写死 48%（暗）/ 72%（浅），正文区如果另听滑块，拖到 0% 就是一边磨砂、一边生糊。
+  // 现在正文区直接取侧栏那一档，不看滑块。
+  it('亚克力的薄底取侧栏那一档，不跟滑块走', () => {
+    const dark = surfaceHostModifiers({ preset: 'acrylic', sidebarPreset: 'acrylic', surfaceOpacity: 0, dark: true })
+    expect(dark.style).toMatchObject({ '--kv-surface-scrim': '48%' })
+
+    const light = surfaceHostModifiers({ preset: 'acrylic', sidebarPreset: 'acrylic', surfaceOpacity: 0, dark: false })
+    expect(light.style).toMatchObject({ '--kv-surface-scrim': '72%' })
+
+    const ignored = surfaceHostModifiers({ preset: 'acrylic', sidebarPreset: 'acrylic', surfaceOpacity: 90, dark: true })
+    expect(ignored.style).toMatchObject({ '--kv-surface-scrim': '48%' })
+  })
 })

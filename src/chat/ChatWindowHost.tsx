@@ -69,6 +69,8 @@ export function ChatWindowHost({ children, sidebar, background }: ChatWindowHost
     windowTransparent: isMac || isWindows,
   })
   const cssTransparent = presetUsesCssTransparency(preset)
+  // 亚克力的薄底浓度跟明暗走（跟侧栏同一档），所以要先拿到当前明暗。
+  const dark = useDocumentDark()
   const surfaceModifiers = surfaceHostModifiers({
     preset,
     sidebarPreset,
@@ -76,6 +78,7 @@ export function ChatWindowHost({ children, sidebar, background }: ChatWindowHost
     surfaceBlur: background?.blur,
     sidebarOpacity: sidebar.opacity,
     sidebarBlur: sidebar.blur,
+    dark,
   })
 
 
@@ -133,7 +136,6 @@ export function ChatWindowHost({ children, sidebar, background }: ChatWindowHost
   // 退出动画中段 isFullscreen 仍可能 true，但尺寸已离开全屏、灯已画回，同样必须立刻恢复缩进。
   // IPC 用 generation 丢弃过期响应，避免先发出的 true 在后发出的 false 之后才回来把状态打脏。
   const [macFullscreen, setMacFullscreen] = useState(false)
-  const dark = useDocumentDark()
 
   useEffect(() => {
     if (!usesNativeTitlebar) return

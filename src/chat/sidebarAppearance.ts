@@ -16,6 +16,16 @@ export const DEFAULT_SIDEBAR_BLUR = 18
 
 const MAX_BLUR = 40
 
+/**
+ * 亚克力模板的薄底浓度（浅色 / 暗色）。
+ *
+ * 材质自己负责糊，这层只压对比度。它跟侧栏是**同一档**（CSS 里 .chat-window-host--sb-acrylic
+ * 写的就是这两个数）：侧栏一直是这一档、看着正常，正文区如果另听「底色不透明度」滑块，
+ * 拖到 0% 就会一边是磨砂玻璃、一边是生糊的桌面。所以正文区直接取同一个值，不再单独调。
+ * 暗色更薄：深底材质本身偏暗，压厚了会读成「没开亚克力」。
+ */
+export const ACRYLIC_SURFACE_OPACITY = { light: 72, dark: 48 } as const
+
 /** settings.json 可手改、旧快照也可能没有该键：只认白名单里的值。 */
 export function normalizeSurfacePreset(value: unknown): SurfacePreset {
   return typeof value === 'string' && (SURFACE_PRESETS as readonly string[]).includes(value)
@@ -66,6 +76,8 @@ export type SurfaceAppearanceInput = {
   /** 自定义模板下侧栏面板的浓度 / 半径。 */
   sidebarOpacity?: number
   sidebarBlur?: number
+  /** 当前明暗：亚克力的薄底按它取（见 ACRYLIC_SURFACE_OPACITY）。 */
+  dark?: boolean
 }
 
 export type SurfaceHostModifiers = {
@@ -76,10 +88,15 @@ export type SurfaceHostModifiers = {
 }
 
 export function surfaceHostModifiers(input: SurfaceAppearanceInput): SurfaceHostModifiers {
+  // 亚克力的薄底跟侧栏同一档，不看滑块（滑块在设置页也不再出现）；
+  // 其余模板听滑块。
+  const scrim = input.preset === 'acrylic'
+    ? (input.dark ? ACRYLIC_SURFACE_OPACITY.dark : ACRYLIC_SURFACE_OPACITY.light)
+    : clamp(input.surfaceOpacity, 0, 100, DEFAULT_SURFACE_OPACITY)
   return {
     className: ` chat-window-host--sf-${input.preset} chat-window-host--sb-${input.sidebarPreset}`,
     style: {
-      '--kv-surface-scrim': `${clamp(input.surfaceOpacity, 0, 100, DEFAULT_SURFACE_OPACITY)}%`,
+      '--kv-surface-scrim': `${scrim}%`,
       '--kv-surface-blur': `${clamp(input.surfaceBlur, 0, MAX_BLUR, DEFAULT_BLUR)}px`,
       '--kv-sidebar-opacity': `${clamp(input.sidebarOpacity, 0, 100, DEFAULT_SIDEBAR_OPACITY)}%`,
       '--kv-sidebar-blur': `${clamp(input.sidebarBlur, 0, MAX_BLUR, DEFAULT_SIDEBAR_BLUR)}px`,

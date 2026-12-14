@@ -105,11 +105,11 @@ describe('ThemeTab', () => {
     expect(screen.getAllByText('模糊程度')).toHaveLength(1)
     expect(screen.getByText('底色不透明度')).toBeInTheDocument()
 
-    // 亚克力只铺薄底，浓度同样听滑块（不再写死 72%）——只在 Windows / macOS 的选项表里出现。
+    // 亚克力的薄底跟侧栏同一档，不再露浓度滑块（滑块只属于半透明 / 模糊）。
     if (isMac || isWindows) {
       await user.click(screen.getByRole('button', { name: '效果模板' }))
       await user.click(screen.getByRole('option', { name: '亚克力' }))
-      expect(screen.getByText('底色不透明度')).toBeInTheDocument()
+      expect(screen.queryByText('底色不透明度')).not.toBeInTheDocument()
       expect(screen.queryByText('模糊程度')).not.toBeInTheDocument()
     }
   })
