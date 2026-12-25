@@ -1,16 +1,16 @@
-Date: Fri, 25 Dec 2026 05:20:05 +0000
+Date: Fri, 25 Dec 2026 05:50:36 +0000
 Description: Zkivio (Kivio fork) Linux packages
 Label: kivio-desktop
 Origin: kivio-desktop
 MD5Sum:
- ec98197c004c483ec6818bb7ec4db456            25794 Packages
- 092a3373953bb7be9ddaeab868cf66e1             2559 Packages.gz
+ 79ef85f1f019e9698f3d64584f25117d            26601 Packages
+ 13a4354bd01428dfba21e23a940b219a             2621 Packages.gz
 SHA1:
- 62bcf79f3dd049b16d7077e08ac6036919ae1998            25794 Packages
- d04dea0749253a26e18297f1fcb9a2b58a7bc8d8             2559 Packages.gz
+ 53ee8a44c81fad830acaff927f2ab8e505803aef            26601 Packages
+ bfb8a8b1a6ee055c693edabe05b6f6efac9691e8             2621 Packages.gz
 SHA256:
- 7299589862c8b8e77b054eb50665c64339d33a750739d4e985480350ca52ef4e            25794 Packages
- ca504de7809b3a4e8ba42f450ab1256eba36e1bec3529ad1784e089487b57cb9             2559 Packages.gz
+ b2633edac965e78fcd8a7e72c98298703d97ab9c962b730e56dd973fb15fcc20            26601 Packages
+ 363d6e79539d74e95ba9c19d5e22d5c5dafbc9c158f4563c588e4798b2db90cb             2621 Packages.gz
 SHA512:
- 0fe8a886378aea44a4e44ee7eb418f287148a53a1a423474ee6feef7fa6236649f4c9e542460971fb4a5250d1c045edec55c41f7bdbc1d91e7b19705f60675bb            25794 Packages
- 2d71a8c137ad1d260c2a7beae7627a3503ba6c66441756065426527a5d825090dea2e9a6ed629f9a4dced5ec6d590ffb48eb7f7cb47d23d1479934d7ab4034de             2559 Packages.gz
+ f0231d99cd2b24d4b0926a98aaa05740a15e1bf39c2696aeef1ed48b039d7d031812fa7fa55eab255ed89cc90606f7f39bc762d041a78329397227bc1f20f28c            26601 Packages
+ 93b8dbe015a0654714787828f0b9fa2a62d6d61e7262558097e077113f5215dbb846b9f910b3197bcb72538d41ec9888060d3c94499bd4b9604bd33e053ad40b             2621 Packages.gz
