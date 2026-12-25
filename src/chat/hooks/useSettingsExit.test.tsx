@@ -9,7 +9,7 @@ type View = Parameters<typeof useSettingsExit>[0]['chatView']
 
 function setup(initialView: View = 'settings') {
   const currentConversationIdRef = { current: 'c1' as string | null }
-  const settingsRef = { current: { requestClose: vi.fn() } }
+  const settingsRef = { current: { requestClose: vi.fn(async () => true) } }
   const syncConversationRoute = vi.fn()
   const onReturnedToConversation = vi.fn()
   const rendered = renderHook(() => {
@@ -68,12 +68,12 @@ describe('useSettingsExit', () => {
     expect(action).toHaveBeenCalledOnce()
   })
 
-  it('refreshes when returning from assistants/knowledge/settings, but not notes', () => {
-    const { result, onReturnedToConversation } = setup('assistants')
+  it('refreshes when returning from plugins/skill/mcp/knowledge/settings, but not notes', () => {
+    const { result, onReturnedToConversation } = setup('knowledge')
     act(() => { result.current.setChatView('conversation') })
     expect(onReturnedToConversation).toHaveBeenCalledTimes(1)
 
-    for (const view of ['knowledge', 'settings'] as const) {
+    for (const view of ['plugins', 'skill', 'mcp', 'knowledge', 'settings'] as const) {
       act(() => { result.current.setChatView(view) })
       onReturnedToConversation.mockClear()
       act(() => { result.current.setChatView('conversation') })
@@ -164,6 +164,7 @@ describe('useSettingsExit', () => {
     let closing: Promise<void> | undefined
     settingsRef.current.requestClose.mockImplementation(() => {
       closing = controller.requestClose(result.current.exit.closeSettings)
+      return closing.then(() => !controller.snapshot.hasUnsavedChanges)
     })
     const action = vi.fn()
     try {
@@ -192,5 +193,45 @@ describe('useSettingsExit', () => {
     } finally {
       controller.dispose()
     }
+  })
+
+  it('clears the queued action when requestClose resolves false so a later plain Back does not run it', async () => {
+    const { result, settingsRef, syncConversationRoute } = setup()
+    settingsRef.current.requestClose.mockResolvedValueOnce(false)
+    const cancelledAction = vi.fn(() => syncConversationRoute('other'))
+
+    await act(async () => {
+      result.current.exit.runAfterLeavingSettings(cancelledAction, { restoreCurrentRoute: false })
+      await Promise.resolve()
+    })
+    expect(result.current.chatView).toBe('settings')
+    expect(cancelledAction).not.toHaveBeenCalled()
+
+    act(() => { result.current.exit.closeSettings() })
+    expect(result.current.chatView).toBe('conversation')
+    expect(cancelledAction).not.toHaveBeenCalled()
+    expect(syncConversationRoute.mock.calls).toEqual([['c1']])
+  })
+
+  it('does not clear a newer queued action when an older requestClose later resolves false', async () => {
+    const { result, settingsRef } = setup()
+    let finishFirst!: (closed: boolean) => void
+    settingsRef.current.requestClose
+      .mockImplementationOnce(() => new Promise<boolean>((resolve) => { finishFirst = resolve }))
+      .mockResolvedValueOnce(true)
+    const first = vi.fn()
+    const second = vi.fn()
+
+    act(() => {
+      result.current.exit.runAfterLeavingSettings(first)
+      result.current.exit.runAfterLeavingSettings(second)
+    })
+    await act(async () => {
+      finishFirst(false)
+      await Promise.resolve()
+    })
+    act(() => { result.current.exit.closeSettings() })
+    expect(first).not.toHaveBeenCalled()
+    expect(second).toHaveBeenCalledOnce()
   })
 })

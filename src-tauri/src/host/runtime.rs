@@ -15,6 +15,8 @@ use tokio::sync::watch;
 use tauri::{Emitter as _, Listener as _, Manager as _};
 #[cfg(feature = "desktop")]
 pub use tauri::{Runtime, Wry as DefaultRuntime};
+#[cfg(feature = "desktop")]
+use tauri_plugin_shell::ShellExt as _;
 #[cfg(not(feature = "desktop"))]
 pub trait Runtime: Send + Sync + 'static {}
 #[cfg(not(feature = "desktop"))]
@@ -30,10 +32,140 @@ enum Inner<R: Runtime> {
     Desktop(tauri::AppHandle<R>),
 }
 
+#[cfg(test)]
+fn install_hosts_for_test() {
+    crate::host_wiring::install_all_hosts();
+}
+
 #[cfg(feature = "desktop")]
 impl<R: Runtime> From<tauri::AppHandle<R>> for AppHandle<R> {
     fn from(value: tauri::AppHandle<R>) -> Self {
+        #[cfg(test)]
+        install_hosts_for_test();
         Self(Inner::Desktop(value))
+    }
+}
+
+pub struct HostAsset {
+    pub bytes: Vec<u8>,
+    pub mime_type: String,
+}
+
+pub fn is_dev() -> bool {
+    #[cfg(feature = "desktop")]
+    {
+        tauri::is_dev()
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        cfg!(debug_assertions)
+    }
+}
+
+pub fn embedded_frontend_asset(relative: &str) -> Result<Option<Vec<u8>>, String> {
+    #[cfg(feature = "desktop")]
+    {
+        // The desktop binary already contains the frontend. Reuse the generated
+        // asset provider without creating a Tauri application or an event loop.
+        static ASSETS: std::sync::OnceLock<Box<dyn tauri::Assets<tauri::Wry>>> =
+            std::sync::OnceLock::new();
+        let assets = ASSETS.get_or_init(|| crate::app_context().assets);
+        Ok(assets.get(&relative.into()).map(|data| data.into_owned()))
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        static INDEX: &[(&str, std::ops::Range<usize>, usize)] =
+            include!(concat!(env!("OUT_DIR"), "/remote_web_assets.rs"));
+        static PACK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/remote_web_assets.bin"));
+        let Ok(index) = INDEX.binary_search_by_key(&relative, |(name, ..)| *name) else {
+            return Ok(None);
+        };
+        let (_, range, size) = &INDEX[index];
+        let bytes = zstd::bulk::decompress(&PACK[range.clone()], *size)
+            .map_err(|err| format!("decompress embedded asset {relative}: {err}"))?;
+        Ok(Some(bytes))
+    }
+}
+
+pub fn write_clipboard_text(text: String) -> Result<(), String> {
+    #[cfg(feature = "desktop")]
+    {
+        let mut clipboard =
+            arboard::Clipboard::new().map_err(|err| format!("Failed to open clipboard: {err}"))?;
+        clipboard
+            .set_text(text)
+            .map_err(|err| format!("Failed to write clipboard: {err}"))
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        let _ = text;
+        Err("Clipboard is unavailable on headless host".into())
+    }
+}
+
+impl<R: Runtime> AppHandle<R> {
+    pub fn is_desktop(&self) -> bool {
+        match &self.0 {
+            Inner::Server(..) => false,
+            #[cfg(feature = "desktop")]
+            Inner::Desktop(_) => true,
+        }
+    }
+
+    pub fn package_version(&self) -> String {
+        match &self.0 {
+            Inner::Server(..) => env!("CARGO_PKG_VERSION").to_owned(),
+            #[cfg(feature = "desktop")]
+            Inner::Desktop(app) => app.package_info().version.to_string(),
+        }
+    }
+
+    pub fn desktop_asset(&self, relative: &str) -> Option<HostAsset> {
+        match &self.0 {
+            Inner::Server(..) => {
+                let _ = relative;
+                None
+            }
+            #[cfg(feature = "desktop")]
+            Inner::Desktop(app) => {
+                app.asset_resolver()
+                    .get(relative.into())
+                    .map(|asset| HostAsset {
+                        bytes: asset.bytes,
+                        mime_type: asset.mime_type,
+                    })
+            }
+        }
+    }
+
+    #[allow(deprecated)]
+    pub fn open_local_path(&self, path: &std::path::Path) -> Result<(), String> {
+        match &self.0 {
+            Inner::Server(..) => {
+                let _ = path;
+                Err("This operation requires Kivio Desktop".into())
+            }
+            #[cfg(feature = "desktop")]
+            Inner::Desktop(app) => app
+                .shell()
+                .open(path.display().to_string(), None)
+                .map_err(|err| err.to_string()),
+        }
+    }
+
+    #[allow(deprecated)]
+    pub fn open_external_url(&self, url: &str) -> Result<(), String> {
+        if !url.starts_with("https://") && !url.starts_with("http://") {
+            return Err("Invalid URL".to_string());
+        }
+        match &self.0 {
+            Inner::Server(..) => Err("Opening a browser requires a desktop session".into()),
+            #[cfg(feature = "desktop")]
+            Inner::Desktop(app) => app
+                .shell()
+                .open(url.to_string(), None)
+                .map_err(|err| err.to_string()),
+        }
     }
 }
 
@@ -86,6 +218,8 @@ impl<R: Runtime> Clone for AppHandle<R> {
 
 impl AppHandle {
     pub(crate) fn new(root: PathBuf) -> Self {
+        #[cfg(test)]
+        install_hosts_for_test();
         Self(Inner::Server(
             Arc::new(Host {
                 paths: root,
@@ -160,16 +294,25 @@ impl<R: Runtime> Paths<'_, R> {
         if let Ok(app) = self.app.desktop() {
             return app.path().resource_dir().map_err(io::Error::other);
         }
-        let exe = std::env::current_exe()?;
-        let dir = exe
-            .parent()
-            .ok_or_else(|| io::Error::other("No executable directory"))?;
-        #[cfg(target_os = "macos")]
-        if dir.ends_with("Contents/MacOS") {
-            return Ok(dir.parent().unwrap().join("Resources"));
-        }
-        Ok(dir.to_owned())
+        resolve_exe_resource_dir()
     }
+}
+
+pub(crate) fn resolve_exe_resource_dir() -> io::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    resource_dir_for_exe_path(&exe)
+}
+
+fn resource_dir_for_exe_path(exe: &std::path::Path) -> io::Result<PathBuf> {
+    let resolved = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    let dir = resolved
+        .parent()
+        .ok_or_else(|| io::Error::other("No executable directory"))?;
+    #[cfg(target_os = "macos")]
+    if dir.ends_with("Contents/MacOS") {
+        return Ok(dir.parent().unwrap().join("Resources"));
+    }
+    Ok(dir.to_owned())
 }
 
 // Append-only slots keep borrowed services valid without a lock during calls,
@@ -331,6 +474,21 @@ impl<R: Runtime> Emitter for AppHandle<R> {
     }
 }
 
+pub fn ensure_async_runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
+        let stack = cfg!(debug_assertions)
+            .then(|| std::env::var("KIVIO_WORKER_STACK_BYTES").ok()?.parse().ok())
+            .flatten()
+            .unwrap_or(8 * 1024 * 1024);
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_stack_size(stack)
+            .build()
+            .expect("failed to build the async runtime")
+    });
+    &RUNTIME
+}
+
 pub mod async_runtime {
     use std::future::Future;
     pub use tokio::task::JoinHandle;
@@ -338,15 +496,15 @@ pub mod async_runtime {
     where
         F::Output: Send + 'static,
     {
-        crate::host::lifecycle::ensure_async_runtime().spawn(task)
+        super::ensure_async_runtime().spawn(task)
     }
     pub fn spawn_blocking<T: Send + 'static>(
         task: impl FnOnce() -> T + Send + 'static,
     ) -> JoinHandle<T> {
-        crate::host::lifecycle::ensure_async_runtime().spawn_blocking(task)
+        super::ensure_async_runtime().spawn_blocking(task)
     }
     pub fn block_on<F: Future>(task: F) -> F::Output {
-        crate::host::lifecycle::ensure_async_runtime().block_on(task)
+        super::ensure_async_runtime().block_on(task)
     }
 }
 
@@ -409,5 +567,66 @@ mod tests {
         );
         host.unlisten(listener);
         assert_eq!(host.state::<AtomicU32>().load(Ordering::SeqCst), 7);
+    }
+}
+
+#[cfg(test)]
+mod resource_dir_tests {
+    use super::resource_dir_for_exe_path;
+
+    #[test]
+    fn resource_dir_resolves_symlinked_executable_to_target_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let install_dir = dir.path().join("opt-kivio");
+        let bin_dir = dir.path().join("usr-local-bin");
+        std::fs::create_dir_all(install_dir.join("skills")).unwrap();
+        std::fs::create_dir_all(install_dir.join("plugins")).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let real_bin = install_dir.join("kivio");
+        std::fs::write(&real_bin, b"bin").unwrap();
+
+        let expected = std::fs::canonicalize(&install_dir).unwrap();
+        assert_eq!(resource_dir_for_exe_path(&real_bin).unwrap(), expected);
+
+        let link_bin = bin_dir.join("kivio-link");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&real_bin, &link_bin);
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&real_bin, &link_bin);
+
+        match linked {
+            Ok(()) => {
+                let resolved = resource_dir_for_exe_path(&link_bin).unwrap();
+                assert_eq!(resolved, expected);
+                assert!(resolved.join("skills").is_dir());
+                assert!(resolved.join("plugins").is_dir());
+            }
+            #[cfg(windows)]
+            Err(err)
+                if err.kind() == std::io::ErrorKind::PermissionDenied
+                    || err.raw_os_error() == Some(1314) =>
+            {
+                // Non-elevated Windows without Developer Mode lacks SeCreateSymbolicLinkPrivilege
+                // (ERROR_PRIVILEGE_NOT_HELD = 1314). Exercise an NTFS directory junction instead,
+                // which requires no elevation and still tests canonicalization of reparse points.
+                let junction_dir = bin_dir.join("kivio-junction");
+                let status = std::process::Command::new("cmd")
+                    .args([
+                        "/C",
+                        "mklink",
+                        "/J",
+                        &junction_dir.to_string_lossy(),
+                        &install_dir.to_string_lossy(),
+                    ])
+                    .status()
+                    .expect("create NTFS directory junction");
+                assert!(status.success(), "mklink /J failed");
+                let resolved = resource_dir_for_exe_path(&junction_dir.join("kivio")).unwrap();
+                assert_eq!(resolved, expected);
+                assert!(resolved.join("skills").is_dir());
+                assert!(resolved.join("plugins").is_dir());
+            }
+            Err(err) => panic!("create symlink for test: {err}"),
+        }
     }
 }

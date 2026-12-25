@@ -3,6 +3,7 @@
 //! 架构思路参考 LiveAgent 的 Right Dock，按 kivio 惯例精简重写（命令返回
 //! `Result<T, String>`，响应结构体 serde camelCase）。
 
+mod cache;
 pub mod fs;
 pub mod git;
 pub mod pull_requests;
@@ -35,7 +36,7 @@ pub async fn dock_resolve_cwd(
                         .map_err(|e| format!("create dock workspace: {e}"))?;
                     return Ok(path.to_string_lossy().to_string());
                 }
-                let settings = crate::settings::load_settings(&app);
+                let settings = crate::state::load_settings(&app);
                 let path = crate::chat::storage::resolve_conversation_working_directory(
                     &app,
                     &conversation,
@@ -65,7 +66,7 @@ pub async fn dock_resolve_cwd(
         }
 
         // 无项目草稿直接展示默认工作目录，不再创建会话子目录。
-        let settings = crate::settings::load_settings(&app);
+        let settings = crate::state::load_settings(&app);
         let path = crate::native_tools::default_working_directory(
             &settings.chat_tools.native_tools.working_directory,
         )?;

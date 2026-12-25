@@ -22,9 +22,9 @@ interface HotkeysTabProps {
 }
 
 const ALL_SCOPES: HotkeyScopeKey[] = [
-  'main',
   'chat',
   'closeChat',
+  'main',
   'screenshotTranslation',
   'screenshotTranslationText',
   'screenshotTranslationReplace',
@@ -167,21 +167,6 @@ export function HotkeysTab({
         </div>
       )}
 
-      <SettingRow label={t.tabTranslate}>
-        <HotkeyInput
-          inline
-          value={settings.hotkey}
-          placeholder={t.hotkeyPlaceholder}
-          recording={recordingTarget === 'main'}
-          onToggleRecording={() => onToggleRecording('main')}
-          recordLabel={t.hotkeyRecord}
-          recordingLabel={t.hotkeyRecording}
-          recordingPlaceholder={t.hotkeyRecordingPlaceholder}
-          onClear={() => onUpdateSettings({ hotkey: '' })}
-          clearLabel={t.hotkeyClear}
-          error={conflictMessageFor('main')}
-        />
-      </SettingRow>
       <SettingRow label={t.chatHotkeyLabel}>
         <HotkeyInput
           inline
@@ -210,6 +195,21 @@ export function HotkeysTab({
           onClear={() => onUpdateSettings({ closeChatHotkey: '' })}
           clearLabel={t.hotkeyClear}
           error={conflictMessageFor('closeChat')}
+        />
+      </SettingRow>
+      <SettingRow label={t.tabTranslate}>
+        <HotkeyInput
+          inline
+          value={settings.hotkey}
+          placeholder={t.hotkeyPlaceholder}
+          recording={recordingTarget === 'main'}
+          onToggleRecording={() => onToggleRecording('main')}
+          recordLabel={t.hotkeyRecord}
+          recordingLabel={t.hotkeyRecording}
+          recordingPlaceholder={t.hotkeyRecordingPlaceholder}
+          onClear={() => onUpdateSettings({ hotkey: '' })}
+          clearLabel={t.hotkeyClear}
+          error={conflictMessageFor('main')}
         />
       </SettingRow>
       <SettingRow label={t.screenshotHotkey}>

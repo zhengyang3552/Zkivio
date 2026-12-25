@@ -1,8 +1,9 @@
 use crate::host::AppHandle;
 
 use crate::mcp::{self, ChatToolDefinition};
-use crate::settings::{skill_globally_available, SessionModel, Settings};
+use crate::settings::{SessionModel, Settings};
 use crate::skills;
+use crate::skills::skill_globally_available;
 use crate::state::AppState;
 
 /// Determine which MCP servers can survive this conversation's tool filters
@@ -148,7 +149,9 @@ pub(crate) async fn list_tools_for_chat(
     if !(settings.chat_tools.enabled
         || crate::settings::chat_native_tools_enabled(&settings.chat_tools)
         || crate::settings::chat_memory_tools_enabled(settings)
-        || crate::settings::chat_image_generation_enabled_for_session(settings, session)
+        || crate::chat::model_metadata::chat_image_generation_enabled_for_session(
+            settings, session,
+        )
         || settings.advisor_model().is_some())
     {
         return ChatToolList::default();
@@ -347,70 +350,6 @@ pub(super) fn apply_web_search_mode_tool_filter(
     }
 }
 
-pub(super) fn apply_inline_code_request_tool_filter(
-    tools: &mut Vec<ChatToolDefinition>,
-    last_user_api_content: Option<&str>,
-) {
-    if !should_answer_inline_without_file_write(last_user_api_content) {
-        return;
-    }
-    tools.retain(|tool| !(tool.source == "native" && tool.name == "write"));
-}
-
-pub(super) fn should_answer_inline_without_file_write(last_user_api_content: Option<&str>) -> bool {
-    let Some(content) = last_user_api_content else {
-        return false;
-    };
-    let user_text = content
-        .split("[已添加附件]")
-        .next()
-        .unwrap_or(content)
-        .trim();
-    if user_text.is_empty() {
-        return false;
-    }
-    let normalized = user_text.to_ascii_lowercase();
-    if has_explicit_file_write_intent(user_text, &normalized) {
-        return false;
-    }
-    has_inline_code_request_intent(user_text, &normalized)
-}
-
-fn has_explicit_file_write_intent(text: &str, normalized: &str) -> bool {
-    const ZH_MARKERS: &[&str] = &[
-        "保存",
-        "写入",
-        "写到",
-        "写进",
-        "输出到",
-        "导出",
-        "创建文件",
-        "生成文件",
-        "另存为",
-        "存成",
-        "落盘",
-    ];
-    const EN_MARKERS: &[&str] = &[
-        "save",
-        "create file",
-        "output file",
-        "output to",
-        "export",
-        "save as",
-        "write to",
-        "file named",
-    ];
-    ZH_MARKERS.iter().any(|marker| text.contains(marker))
-        || EN_MARKERS.iter().any(|marker| normalized.contains(marker))
-}
-
-fn has_inline_code_request_intent(text: &str, normalized: &str) -> bool {
-    const ZH_MARKERS: &[&str] = &["```", "代码块", "代码框", "围栏代码"];
-    const EN_MARKERS: &[&str] = &["```", "code block", "fenced code"];
-    ZH_MARKERS.iter().any(|marker| text.contains(marker))
-        || EN_MARKERS.iter().any(|marker| normalized.contains(marker))
-}
-
 #[cfg(test)]
 mod discovery_tests {
     use super::*;
@@ -421,6 +360,7 @@ mod discovery_tests {
 
     #[test]
     fn knowledge_search_needs_an_attached_base() {
+        crate::host_wiring::install_all_hosts();
         let tool = crate::mcp::types::native_knowledge_search_tool();
         let mut tools = vec![tool.clone(), crate::mcp::types::native_automation_tool()];
         apply_knowledge_base_tool_filter(&mut tools, &["kb".into()]);
@@ -537,6 +477,7 @@ mod web_search_filter_tests {
 
     #[test]
     fn off_and_builtin_remove_search_web() {
+        crate::host_wiring::install_all_hosts();
         let settings = crate::settings::Settings::default();
         for mode in [WebSearchMode::Off, WebSearchMode::Builtin] {
             let mut tools = vec![
@@ -557,6 +498,7 @@ mod web_search_filter_tests {
 
     #[test]
     fn third_party_keeps_existing_search_web() {
+        crate::host_wiring::install_all_hosts();
         let settings = crate::settings::Settings::default();
         let mut tools = vec![crate::mcp::types::native_web_search_tool()];
         apply_web_search_mode_tool_filter(&mut tools, WebSearchMode::ThirdParty, &settings, &[]);

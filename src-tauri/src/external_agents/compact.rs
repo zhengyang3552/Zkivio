@@ -4,13 +4,10 @@ use crate::chat::commands::external_reply::run_external_cli_slash_command;
 use crate::chat::types::{Conversation, ConversationContextState};
 use crate::external_agents::context::compute_external_context_state_with_probe;
 use crate::external_agents::registry::get_agent_def;
-use crate::external_agents::types::{RuntimeAgentDef, SlashStrategy};
 use crate::external_agents::workspace::resolve_effective_cwd;
 use crate::state::AppState;
 
-pub(super) fn requires_advertised_compact(def: &RuntimeAgentDef) -> bool {
-    def.slash_strategy == SlashStrategy::Acp && def.compact_prompt.is_none()
-}
+pub(super) use kivio_external_agents::protocol_helpers::requires_advertised_compact;
 
 pub async fn request_external_compaction(
     app: &AppHandle,

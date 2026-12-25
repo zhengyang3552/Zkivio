@@ -11,6 +11,14 @@ import { copyToClipboard } from '../../utils/clipboard'
 import { ChatMarkdown } from '../ChatMarkdown'
 import { environmentView } from '../../api/environmentView'
 import { dockApi } from './api'
+import {
+  detailCacheKey,
+  hydratePullRequestCache,
+  readDetailCache,
+  readFreshDetailCache,
+  writeDetailCache,
+  writeFreshDetailCache,
+} from './pullRequestCache'
 import { relativeTime } from './gitReviewModel'
 import { formatCount } from './pullRequestModel'
 import { Avatar, ChecksIcon, Collapse, DiffBlocks, Highlighted, StateIcon } from './PullRequestParts'
@@ -19,7 +27,6 @@ import { insertTextIntoComposer } from '../composerInsert'
 import { CiBotAssignment } from './CiBotAssignment'
 import { PullWatchContext } from './pullWatchContext'
 
-const detailCache = new Map<string, PullRequestDetail>()
 const CHECKS_PREVIEW = 5
 const FILES_PREVIEW = 6
 
@@ -54,8 +61,10 @@ export function PullRequestDetailView({ item, workdir, onBranch, t, onCheckedOut
   const repositoryItem = linked ? null : item
   const linkedId = linked?.conversationId
   const revision = linked?.revision
-  const cacheKey = JSON.stringify([environmentView().environmentId, workdir, linkedId, item.url, repositoryItem?.updatedAt, repositoryItem?.checks, repositoryItem?.reviewDecision])
+  const freshKey = JSON.stringify([environmentView().environmentId, workdir, linkedId, item.url, repositoryItem?.updatedAt, repositoryItem?.checks, repositoryItem?.reviewDecision])
+  const persistedKey = linkedId ? detailCacheKey(workdir, item.number, linkedId) : detailCacheKey(workdir, item.number)
   const [loaded, setLoaded] = useState<{ key: string; detail: PullRequestDetail } | null>(null)
+  const [hydrated, setHydrated] = useState<{ key: string; detail: PullRequestDetail } | null>(null)
   const [failedKey, setFailedKey] = useState<string | null>(null)
   const [attempt, setAttempt] = useState(0)
   const [checkingOut, setCheckingOut] = useState(false)
@@ -64,28 +73,44 @@ export function PullRequestDetailView({ item, workdir, onBranch, t, onCheckedOut
   const [bodyClipped, setBodyClipped] = useState(false)
   const [allChecks, setAllChecks] = useState(false)
   const bodyRef = useRef<HTMLDivElement>(null)
-  const detail = loaded?.key === cacheKey ? loaded.detail : detailCache.get(cacheKey) ?? null
-  const failed = failedKey === cacheKey
+  const liveDetail = loaded?.key === freshKey ? loaded.detail : (!linkedId ? readFreshDetailCache(freshKey) ?? null : null)
+  const cachedDetail = readDetailCache(persistedKey)?.data ?? (hydrated?.key === freshKey ? hydrated.detail : null)
+  const detail = liveDetail ?? cachedDetail
+  const failed = failedKey === freshKey
 
   useEffect(() => {
-    if (!linkedId && detailCache.has(cacheKey)) return
+    if (!linkedId && readFreshDetailCache(freshKey)) return
     let cancelled = false
+    let liveArrived = false
+
+    if (!readDetailCache(persistedKey)) {
+      void hydratePullRequestCache().then(() => {
+        if (cancelled || liveArrived) return
+        const cached = readDetailCache(persistedKey)?.data
+        if (cached) {
+          setHydrated({ key: freshKey, detail: cached })
+        }
+      })
+    }
+
     const request = linkedId ? dockApi.pullRequestDetail(workdir, item.number, linkedId) : dockApi.pullRequestDetail(workdir, item.number)
     void request
       .then((next) => {
-        if (!linkedId) detailCache.set(cacheKey, next)
+        liveArrived = true
+        if (!linkedId) writeFreshDetailCache(freshKey, next)
+        writeDetailCache(persistedKey, next)
         if (!cancelled) {
           setFailedKey(null)
-          setLoaded({ key: cacheKey, detail: next })
+          setLoaded({ key: freshKey, detail: next })
         }
       })
       .catch((err) => {
         if (cancelled) return
-        setFailedKey(cacheKey)
+        setFailedKey(freshKey)
         notifyError(String(err))
       })
     return () => { cancelled = true }
-  }, [cacheKey, workdir, item.number, linkedId, revision, attempt])
+  }, [freshKey, persistedKey, workdir, item.number, linkedId, revision, attempt])
 
   useEffect(() => {
     if (!copied) return

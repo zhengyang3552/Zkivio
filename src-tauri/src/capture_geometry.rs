@@ -14,6 +14,7 @@ pub(crate) struct CaptureDisplay {
     pub(crate) height: f64,
 }
 
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct MappedSourceRect {
     pub(crate) display_index: usize,
@@ -39,6 +40,7 @@ pub(crate) struct CaptureRegionPx {
     pub(crate) height: u32,
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn source_rect_for_region(
     region: CaptureRect,
     displays: &[CaptureDisplay],

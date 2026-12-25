@@ -2,9 +2,11 @@ import { describe, expect, it } from 'vitest'
 import {
   buildModelPairOptions,
   formatHotkey,
+  formatHotkeyError,
   modelPairValue,
   parseModelPairValue,
 } from './utils'
+import { i18n } from '../components/i18n'
 import type { ModelProvider } from '../api/tauri'
 
 describe('formatHotkey', () => {
@@ -63,5 +65,22 @@ describe('buildModelPairOptions', () => {
   it('keeps only models passing the filter predicate', () => {
     const opts = buildModelPairOptions([provider], (_p, model) => model.includes('image'))
     expect(opts.map(o => o.value)).toEqual(['["p1","image-model"]'])
+  })
+})
+
+describe('formatHotkeyError', () => {
+  it('formats automation scope errors in Chinese and English without falling back to raw JSON', () => {
+    const payload = JSON.stringify([
+      { kind: 'duplicate', scope: 'automation', hotkey: 'CommandOrControl+Shift+K' },
+      { kind: 'conflict', scope: 'automation', hotkey: 'CommandOrControl+Shift+G' },
+    ])
+    expect(formatHotkeyError(payload, 'zh')).toBe([
+      i18n.zh.hotkeyErrorDuplicate.replace('{scope}', i18n.zh.hotkeyScopeAutomation).replace('{hotkey}', 'CommandOrControl+Shift+K'),
+      i18n.zh.hotkeyErrorConflict.replace('{scope}', i18n.zh.hotkeyScopeAutomation).replace('{hotkey}', 'CommandOrControl+Shift+G'),
+    ].join(' / '))
+    expect(formatHotkeyError(payload, 'en')).toBe([
+      i18n.en.hotkeyErrorDuplicate.replace('{scope}', i18n.en.hotkeyScopeAutomation).replace('{hotkey}', 'CommandOrControl+Shift+K'),
+      i18n.en.hotkeyErrorConflict.replace('{scope}', i18n.en.hotkeyScopeAutomation).replace('{hotkey}', 'CommandOrControl+Shift+G'),
+    ].join(' / '))
   })
 })

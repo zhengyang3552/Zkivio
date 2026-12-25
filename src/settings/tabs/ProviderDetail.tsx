@@ -142,7 +142,20 @@ export function ProviderDetail({
           {provider.enabledModels.map(model => {
             const caps = resolveModelInfo(model, provider.modelOverrides, provider).capabilities
             return (
-              <li key={model} className="kv-enabled-model-row" onClick={() => onOpenModelDrawer({ providerId: provider.id, model })}>
+              <li
+                key={model}
+                className="kv-enabled-model-row"
+                role="button"
+                tabIndex={0}
+                onClick={() => onOpenModelDrawer({ providerId: provider.id, model })}
+                onKeyDown={(e) => {
+                  if (e.target !== e.currentTarget) return
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault()
+                    onOpenModelDrawer({ providerId: provider.id, model })
+                  }
+                }}
+              >
                 <ModelIcon model={model} size={16} />
                 <span className="kv-enabled-model-name" title={model}>{providerModelLabel(model, provider)}</span>
                 <span className="kv-enabled-model-badges">

@@ -6,7 +6,7 @@ import { api, type BackgroundTaskInfo } from '../../api/tauri'
 import { subagentsApi } from '../../api/subagents'
 import { useRightDock } from '../hooks/useRightDock'
 import { requestDockDiffPreview, requestDockMarkdownPreview, requestDockPreview, requestDockSideAsk, requestDockSubagent } from './dockPreview'
-import { SubagentLifecycleEvent } from '../SubagentTimelineEvents'
+import { SubagentLifecycleEvent } from '../subagents/SubagentTimelineEvents'
 import { ChatMarkdown } from '../ChatMarkdown'
 import { RightDock } from './RightDock'
 
@@ -56,9 +56,11 @@ vi.mock('./TerminalPanel', () => {
 vi.mock('./api', () => ({ dockApi: { resolveCwd: vi.fn(async () => '/tmp/project') } }))
 vi.mock('../../api/settingsCache', () => ({
   peekSettings: () => null,
+  peekSettingsSnapshot: () => null,
   getSettingsCached: vi.fn(async () => ({ providers: [], favoriteModels: [] })),
   setFavoriteModelsCached: vi.fn(async () => {}),
   subscribeSettings: () => () => {},
+  subscribeSettingsSnapshot: () => () => {},
 }))
 vi.mock('../../api/tauri', () => ({ isTauriRuntime: () => false, api: {
   openLocalFile: vi.fn(async () => {}),
@@ -203,7 +205,7 @@ describe('RightDock tabs', () => {
     expect(snapshot).not.toHaveBeenCalled()
     fireEvent.click(screen.getByText('任务'))
     expect(await screen.findByRole('region', { name: '子代理任务' })).toHaveTextContent('Review tests')
-    expect(screen.getByRole('button', { name: /Review tests/ })).not.toHaveAttribute('aria-haspopup')
+    expect(screen.getByRole('button', { name: /^Review tests/ })).not.toHaveAttribute('aria-haspopup')
     expect(snapshot).toHaveBeenCalledWith('conv-1')
   })
 
@@ -680,5 +682,37 @@ describe('RightDock external requests', () => {
     const tabsBar = document.querySelector('[data-dock-tabs]') as HTMLElement
     fireEvent.click(within(tabsBar).getByRole('button', { name: '关闭面板' }))
     expect(onClose).toHaveBeenCalledTimes(1)
+  })
+
+  it('unmounts TerminalPanel and SideAskPanel when their tabs are explicitly closed via ×', async () => {
+    render(<DockHarness />)
+    await act(async () => {})
+    fireEvent.click(screen.getByText('Toggle dock'))
+
+    // Open terminal tab -> TerminalPanel mounts
+    fireEvent.click(screen.getByRole('button', { name: '终端 t' }))
+    const firstTerminal = await screen.findByTestId('terminal-panel')
+    expect(firstTerminal).toHaveAttribute('data-active', 'true')
+
+    // Also open Side Ask so closing terminal leaves another open tab
+    act(() => requestDockSideAsk({ quote: '测试关闭卸载', sourceMessageId: 'm-close' }))
+    expect(await screen.findByRole('region', { name: '旁路提问' })).toBeVisible()
+    expect(screen.getByTestId('terminal-panel')).toBe(firstTerminal)
+
+    // Close terminal tab via its × button -> TerminalPanel must immediately unmount
+    const tabsBar = document.querySelector('[data-dock-tabs]') as HTMLElement
+    const terminalChip = within(tabsBar).getByRole('button', { name: '终端' }).parentElement!
+    fireEvent.click(within(terminalChip).getByRole('button', { name: '关闭面板' }))
+    expect(screen.queryByTestId('terminal-panel')).toBeNull()
+
+    // Close Side Ask tab via its × button -> SideAskPanel must immediately unmount
+    const sideAskChip = within(tabsBar).getByRole('button', { name: '旁路提问' }).parentElement!
+    fireEvent.click(within(sideAskChip).getByRole('button', { name: '关闭面板' }))
+    expect(screen.queryByRole('region', { name: '旁路提问' })).toBeNull()
+
+    // Reopening terminal mounts a brand-new TerminalPanel instance
+    fireEvent.click(screen.getByRole('button', { name: '终端 t' }))
+    const secondTerminal = await screen.findByTestId('terminal-panel')
+    expect(secondTerminal).not.toBe(firstTerminal)
   })
 })

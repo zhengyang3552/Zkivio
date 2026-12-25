@@ -4,18 +4,18 @@
 
 # Kivio Desktop
 
-**Local Multi-CLI Orchestration Workbench · Pure Rust Agent Engine · Screen-Level AI Assistant**
+**Local Multi-CLI Orchestration Workbench · Pure Rust Agent Engine · Resident Bots & Automations**
 
 [![Release](https://img.shields.io/github/v/release/ZMGID/kivio?style=flat-square&color=4f46e5&label=release)](https://github.com/ZMGID/kivio/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-64748b?style=flat-square)](https://github.com/ZMGID/kivio/releases/latest)
 [![Engine](https://img.shields.io/badge/engine-Tauri%202%20%2B%20Rust-ea580c?style=flat-square)](https://tauri.app/)
 [![Installer](https://img.shields.io/badge/installer-~33%20MiB-0d9488?style=flat-square)](https://github.com/ZMGID/kivio/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/ZMGID/kivio/total?style=flat-square&color=0ea5e9)](https://github.com/ZMGID/kivio/releases/latest)
-[![License](https://img.shields.io/badge/license-GPL--3.0-2563eb?style=flat-square)](LICENSE)
+[![License](https://img.shields.io/badge/license-MIT-2563eb?style=flat-square)](LICENSE)
 
-[简体中文](README.md) · **English** · [Release Notes](docs/releases/v4.0.9.md) · [Changelog](https://github.com/ZMGID/kivio/releases)
+[简体中文](README.md) · **English** · [Release Notes](docs/releases/v4.1.0.md) · [Changelog](https://github.com/ZMGID/kivio/releases)
 
-[Download](#download--installation) · [CLI Orchestration](#1-local-multi-cli-control-plane--orchestration) · [Rust Benchmarks](#2-pure-rust-built-in-agent--resource-discipline) · [Translate & Lens](#3-screen-level-ai-translation-ocr--lens) · [Hotkeys](#default-hotkeys) · [Development](#development) · QQ **1104450740**
+[Download](#download--installation) · [CLI Orchestration](#1-local-multi-cli-control-plane--orchestration) · [Rust Benchmarks](#2-pure-rust-built-in-agent--resource-discipline) · [Bots & Automations](#3-resident-bots-im-channels--automations) · [Screen Tools](#4-optional-desktop-auxiliary-tools-translation-ocr--lens) · [Hotkeys](#default-hotkeys) · [Development](#development) · QQ **1104450740**
 
 <br>
 
@@ -23,7 +23,7 @@
 
 </div>
 
-Keep using Claude Code, Codex, or Antigravity already installed on your machine — Kivio packs **10+ local coding CLI orchestration**, a **pure Rust built-in Agent engine**, and always-on **translation, screenshot OCR, and Lens visual Q&A** into a single **~33 MiB** native desktop app for macOS and Windows. No Kivio account required; bring your own subscriptions or API keys with all chats and notes stored locally.
+Keep using Claude Code, Codex, or Antigravity already installed on your machine — Kivio packs **10+ local coding CLI orchestration**, a **pure Rust built-in Agent engine**, **resident Bots with 13 IM channels**, and **scheduled tasks & visual automations** into a single **~33 MiB** native desktop app (plus headless `kivio up` server mode), alongside optional **translation, screenshot OCR, and Lens visual Q&A** auxiliary desktop tools. No Kivio account required; bring your own subscriptions or API keys with all chats and notes stored locally.
 
 ## ❤️ Sponsor
 
@@ -64,7 +64,7 @@ Use any supported coding CLI installed on your computer inside one unified works
 
 - **10 Local External CLI Agents** — Auto-detects `Claude Code`, `Codex CLI`, `Antigravity`, `Gemini CLI`, `OpenCode`, `Grok CLI`, `Kimi CLI`, `Pi`, `Hermes`, and `DeepSeek Harness`; import existing native sessions and continue them in their original working directory.
 - **Non-Invasive Relay & Env Overrides** — Import profiles from `cc-switch` or attach per-CLI custom providers and environment variables that **apply only to Kivio-spawned processes**, leaving your global `~/.claude` and `~/.codex` files untouched.
-- **Cross-CLI Delegation & Voice Dispatch** — Through the built-in `Kivio-server` local MCP bus, ask Codex to delegate an independent diff review to Antigravity (grouping child threads beneath the parent); dispatch tasks across projects via real-time voice orchestration or paired devices.
+- **Cross-CLI & Multi-Device Delegation** — Through the built-in `Kivio-server` local MCP bus, ask Codex to delegate an independent diff review to Antigravity (grouping child threads beneath the parent), or coordinate paired devices through Remote Web and the Multi-Device Workbench.
 - **Git Worktree Isolation & Right Review Dock** — Isolate parallel agent work in separate Git worktrees; post-turn file-change cards open directly into the right Dock's file tree, inline Git diff, commit/branch controls, and integrated terminal.
 
 ---
@@ -84,9 +84,22 @@ Alongside orchestrating external CLI agents, Kivio ships its own standalone Rust
 
 ---
 
-## 3. Screen-Level AI: Translation, OCR & Lens
+## 3. Resident Bots, IM Channels & Automations
 
-Always ready in the system tray — translate or inspect anything on screen via global hotkeys without switching apps:
+<p align="center">
+  <img src="docs/screenshots/automation-canvas.png" width="920" alt="Node-Based Visual Automation Canvas">
+</p>
+
+- **Resident Bots & Multi-Platform IM Channels** — Create persistent digital coworkers with isolated home directories, long-term memory, and deliverable items, then mount **13 zero-public-IP IM platforms** under **Settings → IM Channels** (Feishu / Lark, WeCom, WeChat, QQ Official & OneBot v11, Telegram, DingTalk, Discord, Slack Socket Mode, KOOK, Mattermost, Matrix, and macOS iMessage) with QR onboarding, smart DM/group routing, real-time segmented bubbles, local Markdown-to-Image cards, voice STT, group context memory, and remote tool approvals (see [IM Channels](docs/im-channels.md)).
+- **Automations & Scheduled Tasks** — Under **Tasks**, build n8n-style node **Automations** (connecting triggers, Bot / Agent nodes, HTTP, shell commands, and `IF / Switch` branches) or bind recurring **Scheduled Tasks** (calendar, Cron, file-watch, and local webhooks) to any conversation.
+- **Remote Web & Multi-Device Workbench** — Optionally enable the built-in Remote Web gateway or headless `kivio up` server to access projects, conversations, Bots, and pending items across computers and mobile devices over LAN, Tailscale, SSH tunnel, or Kivio Link.
+- **Built-in Productivity Suite** — Local knowledge bases, Milkdown rich-text notes, image/video media studio, Skills & MCP plugin center, and 12 dual-mode themes.
+
+---
+
+## 4. Optional Desktop Auxiliary Tools: Translation, OCR & Lens
+
+On desktop, bind global hotkeys on demand under **Settings → Hotkeys** to translate or inspect anything on screen without switching apps:
 
 <table>
 <tr>
@@ -102,26 +115,6 @@ Always ready in the system tray — translate or inspect anything on screen via 
 - **Four Translation Modes** — Floating bilingual **Quick Translate**, cross-app **Selection Translate**, **Screenshot OCR Translate**, and **In-Place Replace Translate** (painting translated text directly back over the original layout).
 - **Lens Capture & Handoff** — Freeze the screen, select a region or window, annotate with arrows, rectangles, or mosaic blur, ask multi-turn visual questions, and hand the capture + thread straight back to the main chat window.
 - **Native & Offline OCR** — Uses native OS engines (Apple Vision / Windows OCR) out of the box, with optional one-click installation for an offline RapidOCR pack.
-
----
-
-## 4. Visual Automations & Research Extensions
-
-<table>
-<tr>
-<th width="50%" align="center">Node-Based Visual Automation Canvas</th>
-<th width="50%" align="center">Kivio Study Literature & Bilingual PDFs</th>
-</tr>
-<tr>
-<td width="50%" align="center"><img src="docs/screenshots/automation-canvas.png" width="100%" alt="Automation Canvas"></td>
-<td width="50%" align="center"><img src="docs/screenshots/kivio-study.png" width="100%" alt="Kivio Study"></td>
-</tr>
-</table>
-
-- **Resident Bots & Multi-Platform IM Channels** — Create persistent digital coworkers with isolated home directories, long-term memory, and deliverable items, then mount **13 zero-public-IP IM platforms** under **Settings → IM Channels** (Feishu / Lark, WeCom, WeChat, QQ Official & OneBot v11, Telegram, DingTalk, Discord, Slack Socket Mode, KOOK, Mattermost, Matrix, and macOS iMessage) with QR onboarding, smart DM/group routing, real-time segmented bubbles, local Markdown-to-Image cards, voice STT, group context memory, and remote tool approvals (see [IM Channels](docs/im-channels.md)).
-- **Automations & Scheduled Tasks** — Under **Tasks**, build n8n-style node **Automations** (connecting triggers, modular Agent slots, HTTP, shell commands, and `IF / Switch` branches) or bind recurring **Scheduled Tasks** to any conversation.
-- **Kivio Study Academic Workbench** — Opt-in built-in extension with nested paper collections, DOI lookup, isolated **PDF2zh** formula-preserving bilingual PDF translation, page-grounded Q&A, and Pandoc export.
-- **Built-in Productivity Suite** — Local knowledge bases, Milkdown rich-text notes, image/video media studio, Skills & MCP plugin center, 12 dual-mode themes, and a native in-process Momo desktop pet.
 
 ---
 
@@ -146,20 +139,18 @@ Download the latest release from [**GitHub Releases**](https://github.com/ZMGID/
 
 1. **Pick a Local CLI or Provider**: Complete onboarding. Installed CLIs appear immediately in the titlebar picker; configure API keys, [Provider OAuth](docs/provider-oauth.md), or local endpoints under **Settings → Providers**.
 2. **Link a Project**: Press `⌘⇧K` / `Ctrl+Shift+K` and add a folder under **Projects** to enable Git worktrees and the right review Dock.
-3. **Capture Screen Context**: Press `⌘⇧G` / `Ctrl+Shift+G` for Lens visual Q&A or `⌘⇧A` / `Ctrl+Shift+A` for screenshot translation anywhere.
+3. **Optional Screen Tool Hotkeys**: Bind shortcuts under **Settings → Hotkeys** whenever you want quick translation, screenshot OCR, or Lens visual Q&A.
 
 ---
 
 ## Default Hotkeys
 
-All shortcuts are remappable with conflict detection under **Settings → Hotkeys**:
+Only the main chat window open/close hotkeys are bound by default. Screen auxiliary tools (Quick Translate, Selection Translate, Screenshot Translate, Replace Translate, Lens, and Screenshot Annotate) start unbound and can be configured with conflict detection under **Settings → Hotkeys**:
 
-| Action | macOS | Windows | Action | macOS | Windows |
-| :--- | :---: | :---: | :--- | :---: | :---: |
-| **Open Chat** | `⌘ ⇧ K` | `Ctrl + Shift + K` | **Selection Translate** | `⌘ ⇧ T` | `Ctrl + Shift + T` |
-| **Close Chat Window** | `⌘ ⇧ W` | `Ctrl + Shift + W` | **Screenshot Translate** | `⌘ ⇧ A` | `Ctrl + Shift + A` |
-| **Quick Translate** | `⌘ ⌥ T` | `Ctrl + Alt + T` | **Replace Translate** | `⌘ ⇧ R` | `Ctrl + Shift + R` |
-| **Lens Visual Q&A** | `⌘ ⇧ G` | `Ctrl + Shift + G` | **Screenshot Annotate** | `⌘ ⇧ S` | `Ctrl + Shift + S` |
+| Action | macOS | Windows |
+| :--- | :---: | :---: |
+| **Open Chat** | `⌘ ⇧ K` | `Ctrl + Shift + K` |
+| **Close Chat Window** | `⌘ ⇧ W` | `Ctrl + Shift + W` |
 
 ---
 
@@ -216,4 +207,4 @@ Issues and PRs are welcome (for larger features, please open an issue first; see
 
 ## License
 
-[GPL-3.0-or-later](LICENSE) © ZM
+[MIT](LICENSE) © ZM

@@ -2,8 +2,9 @@ use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
 use ed25519_dalek::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand::rngs::OsRng;
+use rand::RngCore;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -149,7 +150,9 @@ impl fmt::Debug for Ed25519KeyPair {
 
 impl Ed25519KeyPair {
     pub fn generate() -> Result<Self, JwtVerifyError> {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let mut seed = [0u8; 32];
+        OsRng.fill_bytes(&mut seed);
+        let signing_key = SigningKey::from_bytes(&seed);
         Self::from_signing_key(signing_key)
     }
 
@@ -325,7 +328,7 @@ pub fn verify_ed25519_jwt<T: DeserializeOwned>(
     // Verify cryptographic signature BEFORE checking time window so clock skew is accurately identified.
     let signing_input = format!("{h_b64}.{p_b64}");
     verifying_key
-        .verify(signing_input.as_bytes(), &signature)
+        .verify_strict(signing_input.as_bytes(), &signature)
         .map_err(|_| JwtVerifyError::InvalidSignature)?;
 
     let payload_bytes = URL_SAFE_NO_PAD
@@ -345,7 +348,9 @@ pub fn verify_ed25519_jwt<T: DeserializeOwned>(
         return Err(JwtVerifyError::ClaimMismatch("jti must be non-empty"));
     }
     if registered.exp <= registered.iat {
-        return Err(JwtVerifyError::ClaimMismatch("exp must be greater than iat"));
+        return Err(JwtVerifyError::ClaimMismatch(
+            "exp must be greater than iat",
+        ));
     }
 
     let now = options.now_epoch_seconds;

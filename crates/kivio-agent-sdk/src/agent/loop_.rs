@@ -370,7 +370,14 @@ impl Answer {
 
     fn absorb(self, state: &mut RunState) {
         let message = match self {
-            Self::Planning(output) => RuntimeMessage::model(output.replay_message()),
+            Self::Planning(output) => {
+                if let Some(reasoning) = output.reasoning.as_deref() {
+                    if !reasoning.trim().is_empty() {
+                        state.planning_reasoning_parts.push(reasoning.to_owned());
+                    }
+                }
+                RuntimeMessage::model(output.replay_message())
+            }
             Self::Synthesis(completed) => {
                 let Some(message) = completed
                     .generated_message
@@ -941,8 +948,35 @@ async fn run_agent_loop_inner(
                         continue;
                     }
                     PlanningStepOutcome::NothingToAdd => {
-                        // The answer already in history and segments stays the final reply.
+                        drop(turn);
+                        if !host.control.active() {
+                            return Ok(cancelled_run_result_from_state(&mut state));
+                        }
+                        host.checkpoint_runtime(
+                            &config.conversation_id,
+                            &config.run_id,
+                            &state.history,
+                            true,
+                        )
+                        .await
+                        .map_err(AgentFailure::host("checkpoint_runtime"))?;
+                        // The answer already absorbed in history and segments stays the final reply.
+                        let absorbed = state
+                            .history
+                            .context()
+                            .iter()
+                            .rev()
+                            .find_map(|msg| {
+                                let model = msg.model_message()?;
+                                (model.role == crate::model::ModelRole::Assistant)
+                                    .then(|| (msg.text_content(), model.clone()))
+                            });
                         let mut result = cancelled_run_result_from_state(&mut state);
+                        if let Some((raw_text, model_msg)) = absorbed {
+                            result.content =
+                                super::stop::sanitize_assistant_text_response(&raw_text);
+                            result.final_message = Some(model_msg);
+                        }
                         result.status = super::types::AgentRunStatus::Completed;
                         return Ok(result);
                     }

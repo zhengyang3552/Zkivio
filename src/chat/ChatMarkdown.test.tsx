@@ -2,10 +2,10 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { ChatMarkdown } from './ChatMarkdown'
 import { setBotsSnapshotLocal } from './bots/botsStore'
-import { clearComposerPluginsLocal, setComposerPluginsLocal } from './composerPluginsStore'
-import { OpenDelegatedConversation } from './delegation'
+import { clearComposerPluginsLocal, setComposerPluginsLocal } from './composer/composerPluginsStore'
+import { OpenDelegatedConversation } from './subagents/delegation'
 import { onDockPreviewRequest } from './dock/dockPreview'
-import { clearSettledMarkdownCache, settledMarkdownCacheSize } from './settledMarkdownCache'
+import { clearSettledMarkdownCache, settledMarkdownCacheSize } from './markdown/settledMarkdownCache'
 
 describe('ChatMarkdown settled cache', () => {
   it('reuses a bounded settled normalization entry across remounts', () => {
@@ -258,6 +258,17 @@ describe('ChatMarkdown 行内统一对象（Bot、本地文件、命令与技能
 
       expect(container.querySelector('[data-entity-kind="skill"]')).toHaveTextContent('caveman')
       expect(container.querySelector('[data-entity-kind="command"]')).toHaveTextContent('plan')
+
+      const convView = render(
+        <OpenDelegatedConversation.Provider value={openConversation}>
+          <ChatMarkdown content="可参考 @[架构评审方案](chat:conv_arch) 的结论" conversationId="conv_main" />
+        </OpenDelegatedConversation.Provider>,
+      )
+      const convBtn = convView.container.querySelector('button[data-conversation-mention="conv_arch"]')!
+      expect(convBtn).toHaveTextContent('架构评审方案')
+      expect(convBtn).not.toHaveTextContent('chat:conv_arch')
+      fireEvent.click(convBtn)
+      expect(openConversation).toHaveBeenCalledWith('conv_arch')
 
       const inlineCodes = [...container.querySelectorAll('code[data-streamdown="inline-code"]')].map((el) => el.textContent)
       expect(inlineCodes).toEqual(['console.log', 'process.env', '$HOME'])

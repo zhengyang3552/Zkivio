@@ -18,7 +18,7 @@ use super::{
 
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub fn bots_get_snapshot(app: AppHandle) -> Result<BotsSnapshot, String> {
-    service(&app).store.snapshot()
+    service(&app).snapshot()
 }
 
 pub use super::remote::workbench::HostTransferInput;
@@ -240,14 +240,14 @@ pub(crate) async fn bot_dm_retry(
     message_id: String,
 ) -> Result<(), String> {
     let bots = service(&app);
-    let _lock = bots.peer_send_lock.lock().await;
+    let _lock = bots.lock_peer_send().await;
     let m = participant_message(&app, &bot_id, &message_id)?;
     if m.delivery == DirectDelivery::Failed {
         app.state::<crate::chat::orchestration_queue::OrchestrationQueue>()
             .release_finished_direct_attempt(&message_id)?;
         bots.store.direct_retry(&message_id, m.binding_version)?;
         super::direct::changed(&app, &message_id);
-        bots.peer_mail_changed.notify_one();
+        bots.notify_peer_mail_changed();
     } else if m.delivery == DirectDelivery::Delivered && !m.has_reply {
         super::direct::retry_delivered(&app, &m).await?;
     }
@@ -263,7 +263,7 @@ pub(crate) async fn bot_dm_rebind(
     binding_version: i64,
 ) -> Result<(), String> {
     let bots = service(&app);
-    let _lock = bots.peer_send_lock.lock().await;
+    let _lock = bots.lock_peer_send().await;
     let m = participant_message(&app, &bot_id, &message_id)?;
     if m.target_conversation_id == conversation_id && m.binding_version > binding_version {
         return Ok(());
@@ -304,7 +304,7 @@ pub(crate) async fn bot_dm_rebind(
         return Err("接收话题已变更，请刷新往来后重试".into());
     }
     super::direct::changed(&app, &message_id);
-    bots.peer_mail_changed.notify_one();
+    bots.notify_peer_mail_changed();
     Ok(())
 }
 
@@ -360,7 +360,7 @@ pub async fn bots_update(
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub fn bots_reorder(app: AppHandle, ordered_ids: Vec<String>) -> Result<BotsSnapshot, String> {
     service(&app).store.reorder_bots(&ordered_ids)?;
-    let snapshot = service(&app).store.snapshot()?;
+    let snapshot = service(&app).snapshot()?;
     emit_changed(&app);
     Ok(snapshot)
 }
@@ -607,4 +607,108 @@ pub fn bots_undo_memory_change(
 pub async fn bots_run_tidy_up_now(app: AppHandle, bot_id: String) -> Result<TidyUpOutcome, String> {
     // tidy-up rebases active turn baselines itself after applying its ops.
     tidy_up::run_tidy_up_now(&app, &bot_id).await
+}
+
+// ===== Bot Group Rooms =====
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub fn bot_group_rooms_list(app: AppHandle) -> Result<Vec<super::groups::BotGroupRoom>, String> {
+    service(&app).store.list_group_rooms()
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub fn bot_group_room_page(
+    app: AppHandle,
+    group_id: String,
+    thread_id: Option<String>,
+    before_sequence: Option<i64>,
+    limit: Option<usize>,
+) -> Result<super::groups::BotGroupTranscriptPage, String> {
+    service(&app).store.read_group_room_page(
+        &group_id,
+        thread_id.as_deref(),
+        before_sequence,
+        limit,
+    )
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn bot_group_room_create(
+    app: AppHandle,
+    input: super::groups::BotGroupCreateInput,
+) -> Result<super::groups::BotGroupRoom, String> {
+    super::groups::create_room(&app, input).await
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn bot_group_room_update(
+    app: AppHandle,
+    input: super::groups::BotGroupUpdateInput,
+) -> Result<super::groups::BotGroupRoom, String> {
+    super::groups::update_room(&app, input).await
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub fn bot_group_rooms_reorder(app: AppHandle, ordered_ids: Vec<String>) -> Result<(), String> {
+    super::groups::reorder_rooms(&app, ordered_ids)
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn bot_group_room_delete(app: AppHandle, group_id: String) -> Result<(), String> {
+    super::groups::delete_room(&app, &group_id).await
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn bot_group_room_send(
+    app: AppHandle,
+    input: super::groups::BotGroupSendInput,
+) -> Result<super::groups::BotGroupMessage, String> {
+    super::groups::send_owner_post(&app, input).await
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub fn bot_group_room_stop(
+    app: AppHandle,
+    group_id: String,
+    thread_id: Option<String>,
+    bot_id: Option<String>,
+) -> Result<super::groups::BotGroupRoom, String> {
+    super::groups::stop_room(&app, &group_id, thread_id.as_deref(), bot_id.as_deref())
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn bot_group_room_continue(
+    app: AppHandle,
+    group_id: String,
+    message_id: String,
+) -> Result<(), String> {
+    super::groups::continue_paused_handoff(&app, &group_id, &message_id).await
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn bot_group_thread_create(
+    app: AppHandle,
+    group_id: String,
+    title: Option<String>,
+) -> Result<super::groups::BotGroupThreadCreated, String> {
+    super::groups::create_thread(&app, &group_id, title).await
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub fn bot_group_thread_rename(
+    app: AppHandle,
+    group_id: String,
+    thread_id: String,
+    title: String,
+) -> Result<super::groups::BotGroupRoom, String> {
+    super::groups::rename_thread(&app, &group_id, &thread_id, &title)
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn bot_group_thread_delete(
+    app: AppHandle,
+    group_id: String,
+    thread_id: String,
+) -> Result<super::groups::BotGroupRoom, String> {
+    super::groups::delete_thread(&app, &group_id, &thread_id).await
 }

@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { environmentReadScope } from '../../api/environmentView'
 import { api, type ChatMcpServer, type ChatToolDefinition } from '../../api/tauri'
 import { notifyError } from '../../components/appNoticeStore'
-import { getSettingsCached, subscribeSettings, updateSettingsCached } from '../../api/settingsCache'
+import { getSettingsCached, peekSettings, subscribeSettings, updateSettingsCached } from '../../api/settingsCache'
 import { isPluginManagedServer, preservePluginManagedServers } from '../../settings/public/connectors'
 import { isTauriRuntime } from '../utils'
 import { scheduleIdleTask } from '../idleTask'
@@ -9,6 +10,28 @@ import { readChatToolAvailability } from '../toolAvailability'
 import { useTauriEvent } from './useTauriEvent'
 import { updateProjectApproval } from '../projectApproval'
 import { APPROVAL_POLICY_OPTIONS, DEFAULT_APPROVAL_POLICY } from '../approvalPolicies'
+
+type ChatToolAvailability = Awaited<ReturnType<typeof readChatToolAvailability>>
+
+const MAX_SESSION_TOOL_AVAILABILITY = 8
+const sessionToolAvailability = new Map<number, ChatToolAvailability>()
+
+function rememberSessionToolAvailability(session: number, value: ChatToolAvailability) {
+  if (session <= 0 || value.toolDiscoveryPending) return
+  sessionToolAvailability.delete(session)
+  sessionToolAvailability.set(session, value)
+  if (sessionToolAvailability.size > MAX_SESSION_TOOL_AVAILABILITY) {
+    sessionToolAvailability.delete(sessionToolAvailability.keys().next().value!)
+  }
+}
+
+function safePeekSettings() {
+  try {
+    return typeof peekSettings === 'function' ? peekSettings() : null
+  } catch {
+    return null
+  }
+}
 
 export interface UseChatToolIndicatorOptions {
   projectId?: string | null
@@ -26,20 +49,39 @@ export interface UseChatToolIndicatorOptions {
  * 拿缓存快照整体保存会把新 token 覆盖回旧值。
  */
 export function useChatToolIndicator({ onSettingsChange, projectId }: UseChatToolIndicatorOptions) {
-  const [enabledTools, setEnabledTools] = useState<ChatToolDefinition[]>([])
-  const [mcpServers, setMcpServers] = useState<ChatMcpServer[]>([])
-  const [webSearchEnabled, setWebSearchEnabled] = useState(true)
-  const [providerApiFormats, setProviderApiFormats] = useState<Record<string, string>>({})
-  const [providerOAuthTypes, setProviderOAuthTypes] = useState<Record<string, string>>({})
-  const [providerBaseUrls, setProviderBaseUrls] = useState<Record<string, string>>({})
-  const [enabledToolCount, setEnabledToolCount] = useState<number | null>(null)
-  const [toolDiscoveryPending, setToolDiscoveryPending] = useState(true)
-  const [toolsDisabledReason, setToolsDisabledReason] = useState('')
-  const [toolsRequested, setToolsRequested] = useState(false)
-  const [approvalPolicy, setApprovalPolicyState] = useState(DEFAULT_APPROVAL_POLICY)
-  const [projectPolicies, setProjectPolicies] = useState<Record<string, string>>({})
+  const initialSession = environmentReadScope()
+  const initialSettings = safePeekSettings()
+  const initialAvailability = initialSession > 0 ? sessionToolAvailability.get(initialSession) ?? null : null
+  const [enabledTools, setEnabledTools] = useState<ChatToolDefinition[]>(() => initialAvailability?.enabledTools ?? [])
+  const [mcpServers, setMcpServers] = useState<ChatMcpServer[]>(() => initialSettings?.chatTools?.servers ?? [])
+  const [webSearchEnabled, setWebSearchEnabled] = useState(() => initialSettings?.chatTools?.nativeTools?.webSearch !== false)
+  const [providerApiFormats, setProviderApiFormats] = useState<Record<string, string>>(() =>
+    Object.fromEntries((initialSettings?.providers ?? []).map((p) => [p.id, p.apiFormat ?? ''])),
+  )
+  const [providerOAuthTypes, setProviderOAuthTypes] = useState<Record<string, string>>(() =>
+    Object.fromEntries((initialSettings?.providers ?? []).map((p) => [p.id, p.request?.oauth?.provider ?? ''])),
+  )
+  const [providerBaseUrls, setProviderBaseUrls] = useState<Record<string, string>>(() =>
+    Object.fromEntries((initialSettings?.providers ?? []).map((p) => [p.id, p.baseUrl ?? ''])),
+  )
+  const [enabledToolCount, setEnabledToolCount] = useState<number | null>(() => initialAvailability?.enabledToolCount ?? null)
+  const [toolDiscoveryPending, setToolDiscoveryPending] = useState(() => initialAvailability ? initialAvailability.toolDiscoveryPending : true)
+  const [toolsDisabledReason, setToolsDisabledReason] = useState(() => initialAvailability?.toolsDisabledReason ?? '')
+  const [toolsRequested, setToolsRequested] = useState(() => initialAvailability?.toolsRequested ?? false)
+  const [approvalPolicy, setApprovalPolicyState] = useState(() => initialSettings?.chatTools?.approvalPolicy || DEFAULT_APPROVAL_POLICY)
+  const [projectPolicies, setProjectPolicies] = useState<Record<string, string>>(() => initialSettings?.chatTools?.projectApprovalPolicies ?? {})
   const projectPolicy = projectId ? projectPolicies[projectId] : undefined
-  const [disabledSkillIds, setDisabledSkillIds] = useState<string[]>([])
+  const [disabledSkillIds, setDisabledSkillIds] = useState<string[]>(() => initialSettings?.chatTools?.disabledSkillIds ?? [])
+  const refreshEpochRef = useRef(0)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      refreshEpochRef.current += 1
+    }
+  }, [])
 
   const resetToolCatalog = useCallback((reason = '') => {
     setToolDiscoveryPending(false)
@@ -50,8 +92,15 @@ export function useChatToolIndicator({ onSettingsChange, projectId }: UseChatToo
   }, [])
 
   const refresh = useCallback(async () => {
-    setToolDiscoveryPending(true)
-    setEnabledToolCount(null)
+    if (!mountedRef.current) return
+    const epoch = ++refreshEpochRef.current
+    const session = environmentReadScope()
+    const isCurrent = () => mountedRef.current && refreshEpochRef.current === epoch && session === environmentReadScope()
+    const hasWarmAvailability = session > 0 && sessionToolAvailability.has(session)
+    if (!hasWarmAvailability) {
+      setToolDiscoveryPending(true)
+      setEnabledToolCount(null)
+    }
     setToolsDisabledReason('')
     if (!isTauriRuntime()) {
       resetToolCatalog()
@@ -61,6 +110,7 @@ export function useChatToolIndicator({ onSettingsChange, projectId }: UseChatToo
     }
     try {
       const settings = await getSettingsCached()
+      if (!isCurrent()) return
       const chatTools = settings.chatTools
       setMcpServers(chatTools?.servers ?? [])
       setWebSearchEnabled(chatTools?.nativeTools?.webSearch !== false)
@@ -83,17 +133,21 @@ export function useChatToolIndicator({ onSettingsChange, projectId }: UseChatToo
           : nextDisabledSkillIds,
       )
       if (!chatTools) {
+        if (session > 0) sessionToolAvailability.delete(session)
         resetToolCatalog()
         setApprovalPolicyState(DEFAULT_APPROVAL_POLICY)
         return
       }
       const availability = await readChatToolAvailability(chatTools)
+      if (!isCurrent()) return
+      rememberSessionToolAvailability(session, availability)
       setToolsRequested(availability.toolsRequested)
       setEnabledTools(availability.enabledTools)
       setToolDiscoveryPending(availability.toolDiscoveryPending)
       setEnabledToolCount(availability.enabledToolCount)
       setToolsDisabledReason(availability.toolsDisabledReason)
     } catch (err) {
+      if (!isCurrent()) return
       resetToolCatalog(err instanceof Error ? err.message : String(err))
       // A transient read error cannot turn a known restricted policy into a
       // full-access badge. Unknown legacy values retain the default fallback.
@@ -108,7 +162,7 @@ export function useChatToolIndicator({ onSettingsChange, projectId }: UseChatToo
     if (projectId) {
       try {
         const saved = await updateSettingsCached(settings => updateProjectApproval(settings, projectId, nextApprovalPolicy))
-        setProjectPolicies(saved.chatTools.projectApprovalPolicies ?? {})
+        if (mountedRef.current) setProjectPolicies(saved.chatTools.projectApprovalPolicies ?? {})
         onSettingsChange()
       } catch (err) {
         notifyError(err instanceof Error ? err.message : String(err))
@@ -128,7 +182,7 @@ export function useChatToolIndicator({ onSettingsChange, projectId }: UseChatToo
     } catch (err) {
       console.error('Failed to update approval policy:', err)
       notifyError(err instanceof Error ? err.message : String(err))
-      void refresh()
+      if (mountedRef.current) void refresh()
     }
   }, [onSettingsChange, refresh, projectId])
 
@@ -159,11 +213,11 @@ export function useChatToolIndicator({ onSettingsChange, projectId }: UseChatToo
         return { ...fresh, chatTools: { ...fresh.chatTools, servers: nextServers } }
       })
       onSettingsChange()
-      await refresh()
+      if (mountedRef.current) await refresh()
     } catch (err) {
       console.error('Failed to toggle MCP server:', err)
       notifyError(err instanceof Error ? err.message : String(err))
-      void refresh()
+      if (mountedRef.current) void refresh()
     }
   }, [mcpServers, onSettingsChange, refresh])
 
@@ -177,8 +231,27 @@ export function useChatToolIndicator({ onSettingsChange, projectId }: UseChatToo
   // 其他窗口 / 设置页改了 server 列表，MCP 开关列表立即跟上（工具目录仍等 server 状态事件）。
   useEffect(() => subscribeSettings((next) => {
     setMcpServers(next.chatTools?.servers ?? [])
+    setWebSearchEnabled(next.chatTools?.nativeTools?.webSearch !== false)
     setProjectPolicies(next.chatTools?.projectApprovalPolicies ?? {})
     setApprovalPolicyState(next.chatTools?.approvalPolicy || DEFAULT_APPROVAL_POLICY)
+    const nextDisabledSkillIds = next.chatTools?.disabledSkillIds ?? []
+    setDisabledSkillIds((prev) =>
+      prev.length === nextDisabledSkillIds.length
+      && prev.every((id, index) => id === nextDisabledSkillIds[index])
+        ? prev
+        : nextDisabledSkillIds,
+    )
+    if (Array.isArray(next.providers)) {
+      setProviderOAuthTypes(
+        Object.fromEntries(next.providers.map((p) => [p.id, p.request?.oauth?.provider ?? ''])),
+      )
+      setProviderApiFormats(
+        Object.fromEntries(next.providers.map((p) => [p.id, p.apiFormat ?? ''])),
+      )
+      setProviderBaseUrls(
+        Object.fromEntries(next.providers.map((p) => [p.id, p.baseUrl ?? ''])),
+      )
+    }
   }), [])
 
   return {

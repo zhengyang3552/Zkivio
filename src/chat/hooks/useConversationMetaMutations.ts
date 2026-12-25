@@ -1,6 +1,7 @@
 import { environmentView } from '../../api/environmentView'
 import { useCallback, useRef, type MutableRefObject } from 'react'
-import { persistLastChatModelToSettings, saveLastThinkingLevel, saveLastWebSearchMode } from '../composerPreferences'
+import { notifyError } from '../../components/appNoticeStore'
+import { persistLastChatModelToSettings, saveLastThinkingLevel, saveLastWebSearchMode } from '../composer/composerPreferences'
 import { saveLastModel, type ChatModelBinding } from '../../data/chatModelPreference'
 import { api } from '../../api/tauri'
 import { chatApi } from '../api'
@@ -69,9 +70,9 @@ export function useConversationMetaMutations({
       applyConversationMeta(updated)
     } catch (err) {
       console.error(`Failed to ${logLabel}:`, err)
-      if (errorFallback) setStreamErrorForConversation(conversationId, errorMessage(err, errorFallback))
+      if (errorFallback) notifyError(errorMessage(err, errorFallback))
     }
-  }, [applyConversationMeta, currentConversationRef, setStreamErrorForConversation])
+  }, [applyConversationMeta, currentConversationRef])
 
   const latestPick = useRef(0)
   const changeSelection = useCallback(async (
@@ -132,9 +133,9 @@ export function useConversationMetaMutations({
     try {
       await save(id, apply)
     } catch (err) {
-      setStreamErrorForConversation(id, errorMessage(err, binding ? '模型切换失败' : 'Agent 切换失败'))
+      notifyError(errorMessage(err, binding ? '模型切换失败' : 'Agent 切换失败'))
     }
-  }, [applyConversationMeta, currentConversationRef, draft, save, setStreamErrorForConversation])
+  }, [applyConversationMeta, currentConversationRef, draft, save])
 
   const changeModel = useCallback((providerId: string, model: string) =>
     changeSelection(activeAgentRuntime, { providerId, model }), [activeAgentRuntime, changeSelection])

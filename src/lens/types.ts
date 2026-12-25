@@ -20,6 +20,8 @@ export type Arrow = Annotation
 
 export type HistoryItem = {
   id: string
+  /** Persisted backend history image ID (from `lensCommitImageToHistory`) for high-res restore. */
+  imageId?: string
   imagePreview: string
   appLabel: string
   messages: ExplainMessage[]

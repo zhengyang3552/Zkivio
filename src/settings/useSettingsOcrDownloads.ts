@@ -38,6 +38,7 @@ let rapidRefreshSequence = 0
 let replaceRefreshSequence = 0
 let observedReplaceTier: RapidOcrTier = 'standard'
 let replaceRefreshEnabled = false
+let replaceObservers = 0
 let progressConsumers = 0
 let replaceFlightActive = false
 let progressUnlisten: (() => void) | null = null
@@ -237,6 +238,7 @@ export function resetSettingsOcrDownloadsForTests() {
   replaceRefreshSequence += 1
   observedReplaceTier = 'standard'
   replaceRefreshEnabled = false
+  replaceObservers = 0
   progressConsumers = 0
   replaceFlightActive = false
   dropProgressSubscription()
@@ -253,10 +255,6 @@ export function useSettingsOcrDownloads(
   options?: { observeReplacePack?: boolean },
 ) {
   const observeReplacePack = options?.observeReplacePack !== false
-  if (observeReplacePack) {
-    observedReplaceTier = tier
-    replaceRefreshEnabled = enabled
-  }
   const [snapshot] = useWindowStore(ocrDownloadsStore)
 
   const refreshRapid = useCallback(() => pullRapidStatus(port, enabled), [enabled, port])
@@ -273,6 +271,19 @@ export function useSettingsOcrDownloads(
     [enabled, port],
   )
 
+  useEffect(() => {
+    if (!observeReplacePack) return undefined
+    replaceObservers += 1
+    observedReplaceTier = tier
+    replaceRefreshEnabled = enabled
+    return () => {
+      replaceObservers = Math.max(0, replaceObservers - 1)
+      if (replaceObservers === 0) {
+        observedReplaceTier = 'standard'
+        replaceRefreshEnabled = false
+      }
+    }
+  }, [observeReplacePack, tier, enabled])
   useEffect(() => { void refreshRapid() }, [refreshRapid])
   useEffect(() => {
     if (!observeReplacePack) return

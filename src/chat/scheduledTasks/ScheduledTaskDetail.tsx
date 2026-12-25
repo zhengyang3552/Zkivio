@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
   AlertTriangle,
@@ -37,6 +37,7 @@ import {
   formatGraceMinutes,
   formatPrecheckTimeout,
   formatRelativeScheduleTime,
+  formatScheduledErrorForDisplay,
   formatScheduleTime,
   formatTokensCompact,
   friendlyScheduleTime,
@@ -108,6 +109,17 @@ export function ScheduledTaskDetail({
   const [webhookBusy, setWebhookBusy] = useState(false)
   const [copiedUrl, setCopiedUrl] = useState(false)
 
+  const mountedRef = useRef(true)
+  const taskIdRef = useRef(task.id)
+  taskIdRef.current = task.id
+  const runsSeqRef = useRef(0)
+  const webhookSeqRef = useRef(0)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
+
   useEffect(() => {
     setSelectedRunId(initialRunId)
   }, [initialRunId, task.id])
@@ -117,45 +129,45 @@ export function ScheduledTaskDetail({
   }, [task.id, task.revision])
 
   const loadRuns = useCallback(async () => {
+    const reqTaskId = task.id
+    const seq = ++runsSeqRef.current
     try {
-      const items = await api.scheduledTaskRuns(task.id)
+      const items = await api.scheduledTaskRuns(reqTaskId)
+      if (!mountedRef.current || seq !== runsSeqRef.current || taskIdRef.current !== reqTaskId) return
       setRuns(items)
       setRunsError('')
     } catch (err) {
+      if (!mountedRef.current || seq !== runsSeqRef.current || taskIdRef.current !== reqTaskId) return
       setRunsError(String(err))
     }
   }, [task.id])
 
   useEffect(() => {
     let disposed = false
-    const reload = async () => {
-      try {
-        const items = await api.scheduledTaskRuns(task.id)
-        if (!disposed) {
-          setRuns(items)
-          setRunsError('')
-        }
-      } catch (err) {
-        if (!disposed) setRunsError(String(err))
-      }
-    }
-    void reload()
-    const listener = api.onScheduledTasksChanged(event => {
-      if (event.taskId === task.id) void reload()
-    })
+    let unlisten: (() => void) | undefined
+    void loadRuns()
+    void api.onScheduledTasksChanged(event => {
+      if (!disposed && event.taskId === task.id) void loadRuns()
+    }).then(fn => {
+      if (disposed) fn()
+      else unlisten = fn
+    }).catch(() => {})
     return () => {
       disposed = true
-      void listener.then(unlisten => unlisten())
+      unlisten?.()
     }
-  }, [task.id])
+  }, [loadRuns, task.id])
 
   const refreshWebhookStatus = useCallback(async () => {
     if (typeof api.scheduledTaskWebhookStatus !== 'function') return
+    const reqTaskId = task.id
+    const seq = ++webhookSeqRef.current
     try {
-      const status = await api.scheduledTaskWebhookStatus(task.id)
+      const status = await api.scheduledTaskWebhookStatus(reqTaskId)
+      if (!mountedRef.current || seq !== webhookSeqRef.current || taskIdRef.current !== reqTaskId) return
       setWebhookStatus(status)
       if (!status.active) {
-        clearRememberedWebhookUrl(task.id)
+        clearRememberedWebhookUrl(reqTaskId)
         setWebhookUrl(null)
       }
     } catch {
@@ -383,7 +395,7 @@ export function ScheduledTaskDetail({
           </header>
 
           {selectedRun.error && (
-            <p className="kv-task-history-error" role="alert">{selectedRun.error}</p>
+            <p className="kv-task-history-error" role="alert">{formatScheduledErrorForDisplay(selectedRun.error, lang)}</p>
           )}
 
           {selectedRun.precheckResult && (
@@ -562,7 +574,7 @@ export function ScheduledTaskDetail({
         {task.lastError && (
           <div className="kv-task-history-error flex items-start gap-2" role="alert">
             <AlertCircle size={15} strokeWidth={1.8} className="mt-0.5 shrink-0" aria-hidden="true" />
-            <span>{task.lastError}</span>
+            <span>{formatScheduledErrorForDisplay(task.lastError, lang)}</span>
           </div>
         )}
 

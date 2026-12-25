@@ -1,7 +1,7 @@
 import type { ChatToolArtifact, ToolCallRecord } from './types'
 import { normalizeToolCallStatus } from './toolStatus'
 import { artifactReferenceId, referencedArtifactIds } from './artifactReferences'
-import { kivioMcpInvocation, kivioMcpResult, kivioMcpResultText } from './kivioMcpTool'
+import { kivioMcpInvocation, kivioMcpResult, kivioMcpResultText } from './centers/kivioMcpTool'
 
 export interface ArtifactPresentation {
   artifactIds: string[]

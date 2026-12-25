@@ -1,7 +1,14 @@
 import { createContext } from 'react'
-import type { BotDirectMessageQuery } from '../../api/botContracts'
+import type { BotAvatar, BotDirectMessage, BotDirectMessageQuery } from '../../api/botContracts'
 
-export type BotDirectHistoryTarget = Pick<BotDirectMessageQuery, 'botId' | 'peerBotId' | 'messageId'> & { peerName?: string }
+export type BotDirectHistoryTarget = Pick<BotDirectMessageQuery, 'botId' | 'peerBotId' | 'messageId'> & {
+  peerName?: string
+  peerAvatar?: BotAvatar
+  peerColor?: string
+  environmentId?: string
+  environmentLabel?: string
+  seedMessages?: BotDirectMessage[]
+}
 
 export const BotDirectHistoryContext = createContext<{
   conversationId: string | null

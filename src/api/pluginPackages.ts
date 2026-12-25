@@ -1,4 +1,4 @@
-import { invoke } from './environmentIpc'
+import { invokeEntity as invoke } from './environmentIpc'
 
 export type PluginPackage = {
   id: string

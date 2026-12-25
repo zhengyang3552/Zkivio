@@ -20,23 +20,24 @@ import { getRememberedEditor, getWorkspaceItemOverrides, getWorkspacePanelOpen, 
 import { chatApi } from '../api'
 import { ChatRouteActiveContext } from '../chatRouteActiveContext'
 import { ConversationHistoryBranches, type HistoryBranchActions } from '../ConversationHistoryBranches'
-import { SharedSubagentGroup } from '../SharedSubagentGroup'
-import { useExternalSubagentMembers } from '../useExternalSubagentMembers'
+import { SharedSubagentGroup } from '../subagents/SharedSubagentGroup'
+import { useExternalSubagentMembers } from '../subagents/useExternalSubagentMembers'
 import type { ChatMessage, ConversationContextState } from '../types'
 import { dockApi } from './api'
+import { loadCachedVcsRefs, readCachedVcsRefs } from './vcsRefsCache'
 import { PANEL_ICON, PANEL_SCOPE_ATTR, PanelRow, PanelSection, PanelSkeletonRows, SplitRow } from './WorkspacePanelParts'
 import { motionClass, usePresence } from './workspacePanelMotion'
 import { requestDockSubagent } from './dockPreview'
-import { AgentAvatar } from '../AgentAvatar'
+import { AgentAvatar } from '../subagents/AgentAvatar'
 import { BackgroundTaskIcon } from './BackgroundTaskIcon'
-import { AgentStatus } from '../AgentProgress'
-import { DelegationTaskListRow } from '../AgentHub'
-import { isDelegationPending, useDelegationProjection, type DelegationChild } from '../delegation'
-import { useSubagentRoster } from '../useSubagentRoster'
+import { AgentStatus } from '../subagents/AgentProgress'
+import { DelegationTaskListRow } from '../subagents/AgentHub'
+import { isDelegationPending, useDelegationProjection, type DelegationChild } from '../subagents/delegation'
+import { useSubagentRoster } from '../subagents/useSubagentRoster'
 import { subagentsApi, type SubagentView } from '../../api/subagents'
 import { useGitBadge } from './useGitBadge'
-import { stopBackgroundTask, useBackgroundTasks } from '../useBackgroundTasks'
-import { formatTaskElapsed, partitionTasks } from '../backgroundTasks'
+import { stopBackgroundTask, useBackgroundTasks } from '../subagents/useBackgroundTasks'
+import { formatTaskElapsed, partitionTasks } from '../subagents/backgroundTasks'
 import { defaultCommitMessage, resolveGitMenu, resolveGitQuickAction, type GitAction, type GitHint } from './workspaceGitAction'
 import { WorkspaceBranchPicker, type BranchPick } from './WorkspaceBranchPicker'
 import { WorkspaceItemsMenu } from './WorkspaceItemsMenu'
@@ -246,7 +247,9 @@ function WorkspaceActionsPanel({
   }, [done])
   const [editors, setEditors] = useState<string[] | null>(null)
   const [selectedOpenTarget, setSelectedOpenTarget] = useState(getRememberedEditor)
-  const [branchData, setBranchData] = useState<GitBranchesResult | null>(null)
+  const [branchData, setBranchData] = useState<GitBranchesResult | null>(() =>
+    workdir ? readCachedVcsRefs(workdir) : null,
+  )
   const [itemOverrides, setItemOverrides] = useState<Record<string, boolean>>(() => getWorkspaceItemOverrides())
   const show = resolveWorkspaceItems(itemOverrides)
   const allHidden = WORKSPACE_ITEMS.every((id) => !show[id])
@@ -330,13 +333,26 @@ function WorkspaceActionsPanel({
 
   const isRepo = state?.status === 'ready'
   const head = isRepo ? state.head : ''
-  // 当前分支变化（含本面板切换、外部 checkout）时重新读取分支与远程，避免列表停在旧数据。
+  // 当前分支变化（含本面板切换、外部 checkout）时先用缓存占位，再从宿主读取最新分支与远程。
   const loadBranches = useCallback(() => {
     let cancelled = false
+    let liveArrived = false
+    const syncCached = readCachedVcsRefs(workdir)
+    if (syncCached) {
+      setBranchData((prev) => prev ?? syncCached)
+    } else {
+      void loadCachedVcsRefs(workdir).then((cached) => {
+        if (!cancelled && !liveArrived && cached) {
+          setBranchData((prev) => prev ?? cached)
+        }
+      })
+    }
     dockApi.gitBranches(workdir).then((result) => {
+      liveArrived = true
       if (!cancelled) setBranchData(result)
     }).catch(() => {
-      if (!cancelled) setBranchData({ branches: [], remotes: [], remoteBranches: [], defaultBranch: '' })
+      liveArrived = true
+      if (!cancelled) setBranchData((prev) => prev ?? { branches: [], remotes: [], remoteBranches: [], defaultBranch: '' })
     })
     return () => { cancelled = true }
   }, [workdir])

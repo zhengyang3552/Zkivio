@@ -41,6 +41,9 @@ function setup(withWindow = false, newDraftTarget?: () => { projectId: string })
   const errors: string[] = []
   const changed = vi.fn()
   const occupyPopout = vi.fn()
+  const releasePoppedOut = vi.fn()
+  const syncReturnedPopout = vi.fn(() => Promise.resolve())
+  const inFlightIds = new Set<string>()
   const prepareNewConversation = vi.fn()
   const clearEmptyChat = vi.fn()
   const requestClearChat = vi.fn((): 'busy' | 'cancelled' | 'confirmed' => 'confirmed')
@@ -78,7 +81,7 @@ function setup(withWindow = false, newDraftTarget?: () => { projectId: string })
       windowStarted.resolve(id)
       return pending.promise
     } : undefined,
-    isConversationInFlight: () => inFlight,
+    isConversationInFlight: (id) => inFlight || inFlightIds.has(id),
     prepareNewConversation,
     clearEmptyChat,
     requestClearChat,
@@ -88,6 +91,8 @@ function setup(withWindow = false, newDraftTarget?: () => { projectId: string })
     reportClearError,
     focusPopout: vi.fn(),
     occupyPopout,
+    releasePoppedOut,
+    syncReturnedPopout,
     prepareSelection,
     showHistoryTarget,
     reportHistoryError,
@@ -101,6 +106,7 @@ function setup(withWindow = false, newDraftTarget?: () => { projectId: string })
   })
   return {
     controller, ownership, reads, readStarted, windowReads, windowStarted, shown, errors, changed, occupyPopout,
+    releasePoppedOut, syncReturnedPopout, inFlightIds,
     prepareNewConversation, clearEmptyChat, requestClearChat, deleteConversation,
     listPopouts, prepareSelection,
     cancelDeletedRun, finalizeDeletedChat, reportClearError,
@@ -543,6 +549,20 @@ describe('chat navigation controller', () => {
     expect(reads.size).toBe(0)
   })
 
+  it.each(['#chat/schedules', '#chat/settings?tab=chat', '#chat/notes'])(
+    'reconciling popout entry while on %s does not mutate the active non-conversation hash',
+    async (nonConversationHash) => {
+      window.location.hash = nonConversationHash
+      const { controller, reads, occupyPopout, setCurrent } = setup()
+      setCurrent(conversation('a'))
+      await controller.reconcilePopouts(new Set(), new Set(['a']))
+
+      expect(occupyPopout).toHaveBeenCalledWith('a')
+      expect(reads.size).toBe(0)
+      expect(window.location.hash).toBe(nonConversationHash)
+    },
+  )
+
   it('opens a different conversation by route and does not start a duplicate read', async () => {
     const { controller, reads } = setup()
     window.location.hash = '#chat/a'
@@ -715,34 +735,32 @@ describe('chat navigation controller', () => {
     expect(warning).toHaveBeenCalledOnce()
     warning.mockRestore()
   })
-})
 
-describe('embedded reading conversations', () => {
-  it('loads real history while retaining the reading route and rejects a late old document', async () => {
-    window.location.hash = '#chat/reading'
+  it('releases background and current popout entries and syncs returned current or in-flight conversations', async () => {
     const state = setup()
+    state.setCurrent(conversation('cur'))
+    state.inFlightIds.add('bg-running')
+
+    // Popping out a background conversation still releases its main-window display/cache/interaction state.
+    await state.controller.reconcilePopouts(new Set(), new Set(['bg-running', 'bg-idle']))
+    expect(state.releasePoppedOut).toHaveBeenCalledWith('bg-running')
+    expect(state.releasePoppedOut).toHaveBeenCalledWith('bg-idle')
+    expect(state.occupyPopout).not.toHaveBeenCalled()
+
+    // Returning popouts syncs both the currently viewed conversation and any in-flight background conversation,
+    // while skipping idle background conversations.
+    state.releasePoppedOut.mockClear()
+    const reconciling = state.controller.reconcilePopouts(
+      new Set(['cur', 'bg-running', 'bg-idle']),
+      new Set(),
+    )
     state.ownership.resolve(new Set())
-    const first = state.controller.loadEmbeddedConversation('paper-a')
     await state.readStarted.promise
-    const second = state.controller.loadEmbeddedConversation('paper-b')
-    await Promise.resolve(); await Promise.resolve(); await Promise.resolve()
-    state.reads.get('paper-a')!.resolve(conversation('paper-a'))
-    await first
-    state.reads.get('paper-b')!.resolve(conversation('paper-b'))
-    await second
-    expect(state.shown).toEqual(['paper-b'])
-    expect(window.location.hash).toBe('#chat/reading')
-  })
-  it('surfaces missing reading history without navigating away or discarding it silently', async () => {
-    window.location.hash = '#chat/reading'
-    const state = setup()
-    state.ownership.resolve(new Set())
-    const load = state.controller.loadEmbeddedConversation('missing')
-    const rejection = expect(load).rejects.toThrow('missing history')
-    await state.readStarted.promise
-    state.reads.get('missing')!.reject(new Error('missing history'))
-    await rejection
-    expect(window.location.hash).toBe('#chat/reading')
-    expect(state.errors).toEqual([])
+    state.reads.get('cur')!.resolve(conversation('cur'))
+    await reconciling
+
+    expect(state.syncReturnedPopout).toHaveBeenCalledWith('cur')
+    expect(state.syncReturnedPopout).toHaveBeenCalledWith('bg-running')
+    expect(state.syncReturnedPopout).not.toHaveBeenCalledWith('bg-idle')
   })
 })

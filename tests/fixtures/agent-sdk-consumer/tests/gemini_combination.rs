@@ -131,10 +131,7 @@ fn combination_config_uses_effective_tools_and_disable_wins() {
         call.options.tool_choice = ToolChoice::None;
         let disabled = request_body(&call, &GeminiOptions::default());
         assert!(disabled.get("tools").is_none());
-        assert_eq!(
-            disabled["toolConfig"],
-            json!({"functionCallingConfig":{"mode":"NONE"}})
-        );
+        assert!(disabled.get("toolConfig").is_none());
     }
     let mut functions_only = request();
     functions_only.options.builtin_web_search = false;

@@ -9,34 +9,95 @@ pub struct ParsedDsmlCall {
     pub arguments: Map<String, Value>,
 }
 
+const OPEN_PREFIXES: &[&str] = &["<|dsml|", "<||dsml||", "<｜dsml｜", "<｜｜dsml｜｜"];
+const CLOSE_PREFIXES: &[&str] = &["</|dsml|", "</||dsml||", "</｜dsml｜", "</｜｜dsml｜｜"];
+
+fn find_dsml_tag(
+    content: &str,
+    from: usize,
+    prefixes: &[&str],
+    tag: &str,
+) -> Option<(usize, usize)> {
+    let tail = content.get(from..)?;
+    let mut best: Option<(usize, usize)> = None;
+    for prefix in prefixes {
+        let mut offset = 0usize;
+        while offset < tail.len() {
+            let Some(lt_rel) = tail[offset..].find('<') else {
+                break;
+            };
+            let candidate_rel = offset + lt_rel;
+            let candidate = &tail[candidate_rel..];
+            if candidate.len() >= prefix.len() + tag.len()
+                && candidate
+                    .get(..prefix.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+                && candidate
+                    .get(prefix.len()..prefix.len() + tag.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(tag))
+            {
+                let after = candidate.as_bytes().get(prefix.len() + tag.len()).copied();
+                if matches!(after, None | Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')) {
+                    let hit = (from + candidate_rel, prefix.len() + tag.len());
+                    if best.is_none_or(|current| hit.0 < current.0) {
+                        best = Some(hit);
+                    }
+                    break;
+                }
+            }
+            offset = candidate_rel + 1;
+        }
+    }
+    best
+}
+
+fn first_dsml_wrapper_or_invoke(
+    content: &str,
+    from: usize,
+) -> Option<(usize, &'static str, usize)> {
+    ["tool_calls", "function_calls", "calls", "invoke"]
+        .into_iter()
+        .filter_map(|tag| {
+            find_dsml_tag(content, from, OPEN_PREFIXES, tag)
+                .map(|(start, head_len)| (start, tag, head_len))
+        })
+        .min_by_key(|(start, _, _)| *start)
+}
+
 pub fn contains_dsml_tool_markup(content: &str) -> bool {
-    let lower = content.to_ascii_lowercase();
-    lower.contains("dsml") && (lower.contains("invoke") || lower.contains("tool_calls"))
+    find_dsml_tag(content, 0, OPEN_PREFIXES, "invoke").is_some()
+        || find_dsml_tag(content, 0, OPEN_PREFIXES, "tool_calls").is_some()
+        || find_dsml_tag(content, 0, OPEN_PREFIXES, "function_calls").is_some()
 }
 
 pub fn strip_dsml_tool_markup(content: &str) -> String {
     if !contains_dsml_tool_markup(content) {
         return content.to_string();
     }
-    let lower = content.to_ascii_lowercase();
-    let Some(dsml_idx) = lower.find("dsml") else {
-        return content.to_string();
-    };
-    let start = content[..dsml_idx].rfind('<').unwrap_or(0);
-    let end = lower[dsml_idx..]
-        .rfind('>')
-        .map(|rel| dsml_idx + rel + 1)
-        .unwrap_or(content.len());
     let mut out = String::new();
-    let head = content[..start].trim();
-    let tail = content[end.min(content.len())..].trim();
-    if !head.is_empty() {
-        out.push_str(head);
+    let mut cursor = 0usize;
+    while let Some((start, tag, head_len)) = first_dsml_wrapper_or_invoke(content, cursor) {
+        let piece = content[cursor..start].trim();
+        if !piece.is_empty() {
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str(piece);
+        }
+        let close = find_dsml_tag(content, start + head_len, CLOSE_PREFIXES, tag)
+            .and_then(|(close_start, close_head)| {
+                content[close_start + close_head..]
+                    .find('>')
+                    .map(|gt| close_start + close_head + gt + 1)
+            })
+            .unwrap_or(content.len());
+        cursor = close;
     }
-    if !head.is_empty() && !tail.is_empty() {
-        out.push_str("\n\n");
-    }
+    let tail = content[cursor.min(content.len())..].trim();
     if !tail.is_empty() {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
         out.push_str(tail);
     }
     out.trim().to_string()
@@ -46,57 +107,41 @@ pub fn extract_dsml_tool_calls(content: &str) -> Vec<ParsedDsmlCall> {
     if !contains_dsml_tool_markup(content) {
         return Vec::new();
     }
-    let lower = content.to_ascii_lowercase();
     let mut calls = Vec::new();
     let mut search_from = 0usize;
-    while let Some(rel) = lower[search_from..].find("invoke") {
-        let invoke_start = search_from + rel;
-        if invoke_start > 0 && content.as_bytes().get(invoke_start - 1) == Some(&b'/') {
-            search_from = invoke_start + 6;
-            continue;
-        }
-        let slice = &content[invoke_start..];
-        let after_invoke = slice.get(6..).unwrap_or("");
-        let Some(tool_name) = parse_quoted_attr(after_invoke, "name") else {
-            search_from = invoke_start + 6;
+    while let Some((invoke_start, head_len)) =
+        find_dsml_tag(content, search_from, OPEN_PREFIXES, "invoke")
+    {
+        let after_head = &content[invoke_start + head_len..];
+        let Some(open_gt) = after_head.find('>') else {
+            break;
+        };
+        let open_attrs = &after_head[..open_gt];
+        let body_start = invoke_start + head_len + open_gt + 1;
+        let Some(tool_name) = parse_quoted_attr(open_attrs, "name").filter(|name| !name.is_empty())
+        else {
+            search_from = body_start;
             continue;
         };
-        let block_end = find_invoke_block_end(&content[invoke_start..], &lower[invoke_start..])
-            .map(|len| invoke_start + len)
-            .unwrap_or(content.len());
-        let block = &content[invoke_start..block_end];
-        let arguments = parse_parameters(block);
+        let (body_end, next_from) = if let Some((close_start, close_head)) =
+            find_dsml_tag(content, body_start, CLOSE_PREFIXES, "invoke")
+        {
+            let next = content[close_start + close_head..]
+                .find('>')
+                .map(|gt| close_start + close_head + gt + 1)
+                .unwrap_or(content.len());
+            (close_start, next)
+        } else {
+            (content.len(), content.len())
+        };
+        let arguments = parse_parameters(&content[body_start..body_end]);
         calls.push(ParsedDsmlCall {
             name: tool_name,
             arguments,
         });
-        search_from = block_end;
+        search_from = next_from;
     }
     calls
-}
-
-fn find_invoke_block_end(content: &str, lower: &str) -> Option<usize> {
-    let mut search = 0usize;
-    while let Some(rel) = lower[search..].find("</") {
-        let close_start = search + rel;
-        let tail = &lower[close_start..];
-        let close_tag_end = tail.find('>').unwrap_or(tail.len());
-        let close_tag = &tail[..close_tag_end];
-        if close_tag.contains("invoke") {
-            if let Some(gt) = content[close_start..].find('>') {
-                return Some(close_start + gt + 1);
-            }
-        }
-        search = close_start + 2;
-    }
-    Some(content.len())
-}
-
-fn is_closing_parameter_tag(content: &str, param_start: usize) -> bool {
-    let Some(lt) = content[..param_start].rfind('<') else {
-        return false;
-    };
-    content.as_bytes().get(lt + 1) == Some(&b'/')
 }
 
 fn parse_quoted_attr(slice: &str, attr: &str) -> Option<String> {
@@ -108,58 +153,63 @@ fn parse_quoted_attr(slice: &str, attr: &str) -> Option<String> {
     Some(rest[..end].trim().to_string())
 }
 
-fn find_next_open_parameter(block: &str, lower: &str, from: usize) -> Option<usize> {
-    let mut search = from;
-    while let Some(rel) = lower[search..].find("parameter") {
-        let idx = search + rel;
-        if !is_closing_parameter_tag(block, idx) {
-            return Some(idx);
-        }
-        search = idx + 1;
-    }
-    None
-}
-
 fn parse_parameters(block: &str) -> Map<String, Value> {
-    let lower = block.to_ascii_lowercase();
     let mut args = Map::new();
     let mut from = 0usize;
-    while let Some(param_start) = find_next_open_parameter(block, &lower, from) {
-        let slice = &block[param_start..];
-        let after_kw = slice.get("parameter".len()..).unwrap_or("");
-        let Some(param_name) = parse_quoted_attr(after_kw, "name") else {
-            from = param_start + 1;
+    while let Some((param_start, head_len)) = find_dsml_tag(block, from, OPEN_PREFIXES, "parameter")
+    {
+        let after_head = &block[param_start + head_len..];
+        let Some(open_gt) = after_head.find('>') else {
+            break;
+        };
+        let open_attrs = &after_head[..open_gt];
+        let val_start = param_start + head_len + open_gt + 1;
+        let Some(param_name) =
+            parse_quoted_attr(open_attrs, "name").filter(|name| !name.is_empty())
+        else {
+            from = val_start;
             continue;
         };
-        let value = parse_parameter_value(slice);
-        if param_name == "args" {
-            if let Ok(parsed) = serde_json::from_str::<Value>(&value) {
-                args.insert(param_name, parsed);
-            } else {
-                args.insert(param_name, Value::String(value));
-            }
-        } else if param_name.ends_with("_json") || value.starts_with('{') || value.starts_with('[')
+        let is_non_string = parse_quoted_attr(open_attrs, "string")
+            .is_some_and(|flag| flag.eq_ignore_ascii_case("false"));
+        let (val_end, next_from) = if let Some((close_start, close_head)) =
+            find_dsml_tag(block, val_start, CLOSE_PREFIXES, "parameter")
         {
-            if let Ok(parsed) = serde_json::from_str::<Value>(&value) {
-                args.insert(param_name.trim_end_matches("_json").to_string(), parsed);
+            let next = block[close_start + close_head..]
+                .find('>')
+                .map(|gt| close_start + close_head + gt + 1)
+                .unwrap_or(block.len());
+            (close_start, next)
+        } else {
+            (block.len(), block.len())
+        };
+        let raw_val = &block[val_start..val_end];
+        let trimmed = raw_val.trim();
+        let parsed_value = if is_non_string {
+            serde_json::from_str::<Value>(trimmed)
+                .unwrap_or_else(|_| Value::String(trimmed.to_string()))
+        } else if param_name == "args" {
+            serde_json::from_str::<Value>(trimmed)
+                .unwrap_or_else(|_| Value::String(trimmed.to_string()))
+        } else if param_name.ends_with("_json")
+            || trimmed.starts_with('{')
+            || trimmed.starts_with('[')
+        {
+            if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                let key = param_name.trim_end_matches("_json").to_string();
+                args.insert(key, parsed);
+                from = next_from;
+                continue;
             } else {
-                args.insert(param_name, Value::String(value));
+                Value::String(trimmed.to_string())
             }
         } else {
-            args.insert(param_name, Value::String(value));
-        }
-        from = param_start + "parameter".len();
+            Value::String(trimmed.to_string())
+        };
+        args.insert(param_name, parsed_value);
+        from = next_from;
     }
     args
-}
-
-fn parse_parameter_value(slice: &str) -> String {
-    let Some(gt) = slice.find('>') else {
-        return String::new();
-    };
-    let rest = &slice[gt + 1..];
-    let end = rest.find("</").unwrap_or(rest.len());
-    rest[..end].trim().to_string()
 }
 
 #[cfg(test)]
@@ -184,18 +234,16 @@ mod tests {
             calls[0].arguments.get("command").and_then(|v| v.as_str()),
             Some("echo 1")
         );
-        assert!(calls[0]
-            .arguments
-            .get("cwd")
-            .and_then(|v| v.as_str())
-            .is_some());
+        assert_eq!(
+            calls[0].arguments.get("cwd").and_then(|v| v.as_str()),
+            Some("/tmp")
+        );
     }
 
     #[test]
     fn strip_removes_dsml_markup() {
         let stripped = strip_dsml_tool_markup(&format!("hello {SAMPLE}"));
-        assert!(stripped.starts_with("hello"));
-        assert!(!stripped.contains("DSML"));
+        assert_eq!(stripped, "hello");
     }
 
     #[test]
@@ -208,5 +256,35 @@ mod tests {
         let calls = extract_dsml_tool_calls(FULLWIDTH);
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "skill");
+    }
+
+    #[test]
+    fn plain_prose_mentioning_dsml_and_invoke_never_forges_tools_or_strips_html() {
+        let prose =
+            "DeepSeek uses DSML to invoke tools; for example <input name=\"bash\" value=\"1\">.";
+        assert!(!contains_dsml_tool_markup(prose));
+        assert!(extract_dsml_tool_calls(prose).is_empty());
+        assert_eq!(strip_dsml_tool_markup(prose), prose);
+    }
+
+    #[test]
+    fn html_inside_parameter_value_and_typed_non_string_values_stay_intact() {
+        let raw = concat!(
+            "<｜DSML｜function_calls><｜DSML｜invoke name=\"html_render\">",
+            "<｜DSML｜parameter name=\"html\" string=\"true\"><div>hello</div><span>world</span></｜DSML｜parameter>",
+            "<｜DSML｜parameter name=\"height\" string=\"false\">420</｜DSML｜parameter>",
+            "</｜DSML｜invoke></｜DSML｜function_calls>",
+        );
+        let calls = extract_dsml_tool_calls(raw);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "html_render");
+        assert_eq!(
+            calls[0].arguments.get("html").and_then(|v| v.as_str()),
+            Some("<div>hello</div><span>world</span>")
+        );
+        assert_eq!(
+            calls[0].arguments.get("height").and_then(|v| v.as_u64()),
+            Some(420)
+        );
     }
 }

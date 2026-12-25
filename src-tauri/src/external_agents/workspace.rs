@@ -71,7 +71,7 @@ fn configured_working_directory(app: &AppHandle) -> String {
             .working_directory
             .clone();
     }
-    crate::settings::load_settings(app)
+    crate::state::load_settings(app)
         .chat_tools
         .native_tools
         .working_directory

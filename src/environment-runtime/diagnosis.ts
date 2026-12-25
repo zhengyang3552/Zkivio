@@ -206,8 +206,8 @@ function buildSteps(
   zh: boolean,
 ): string[] {
   const checkHostHint = zh
-    ? `在 ${host} 上打开「设置 → 远程访问与多设备」或运行 \`kivio status\` 检查服务状态。`
-    : `On ${host}, open Settings > Remote & Environments or run \`kivio status\`.`
+    ? `在 ${host} 上打开「设置 → 远程访问」或运行 \`kivio status\` 检查服务状态。`
+    : `On ${host}, open Settings → Remote Access or run \`kivio status\`.`
 
   switch (located.cause) {
     case 'offline':
@@ -228,8 +228,8 @@ function buildSteps(
       return [
         code
           ? zh
-            ? `在已连接 ${host} 的设备上打开「设置 → 远程访问与多设备」，核对短码 ${code} 并点击「批准设备」。`
-            : `On a device already connected to ${host}, open Settings > Remote & Environments and approve the device showing ${code}.`
+            ? `在已连接 ${host} 的设备上打开「设置 → 远程访问」，核对短码 ${code} 并点击「批准设备」。`
+            : `On a device already connected to ${host}, open Settings → Remote Access and approve the device showing ${code}.`
           : zh
             ? `在 ${host} 上批准本设备的接入申请。`
             : `Approve this device on ${host}.`,

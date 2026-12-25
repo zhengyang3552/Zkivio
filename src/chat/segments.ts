@@ -6,8 +6,8 @@ import { unified } from 'unified'
 import { foldToolName } from './askUserTools'
 import { normalizeToolCallStatus } from './toolStatus'
 import { isImageArtifact } from './artifacts'
-import { kivioMcpInvocation, kivioMcpResult } from './kivioMcpTool'
-import { parseMcpToolCall } from './mcpToolDisplay'
+import { kivioMcpInvocation, kivioMcpResult } from './centers/kivioMcpTool'
+import { parseMcpToolCall } from './centers/mcpToolDisplay'
 
 export function segmentToolCallId(segment: ChatMessageSegment): string {
   return segment.tool_call_id ?? segment.toolCallId ?? ''
@@ -507,11 +507,42 @@ function joinedStringList(value: unknown): string {
     .join(' · ')
 }
 
+function parseJsonRecord(value: unknown): Record<string, unknown> | null {
+  if (typeof value === 'string') {
+    try {
+      return recordObject(JSON.parse(value))
+    } catch {
+      return null
+    }
+  }
+  return recordObject(value)
+}
+
+function unwrapAntigravityMcpArguments(
+  toolCall: ToolCallRecord,
+  frame: Record<string, unknown> | null,
+  input: Record<string, unknown> | null,
+): Record<string, unknown> | undefined {
+  if (toolCall.source !== 'external_cli' || !input || 'CommandLine' in input) return undefined
+  const rawName = toolRecordRawName(toolCall)
+  const isCallMcp =
+    frame?.name === 'call_mcp_tool'
+    || frame?.toolName === 'call_mcp_tool'
+    || /^MCP Tool\s+/i.test(rawName)
+  if (!isCallMcp) return undefined
+  if (!recordString(input.ServerName).trim() || !recordString(input.ToolName).trim()) return undefined
+  const kivio = kivioMcpInvocation(toolCall)
+  if (kivio) return kivio.args
+  return parseJsonRecord(input.Arguments) ?? {}
+}
+
 export function toolDisplayArguments(toolCall: ToolCallRecord): Record<string, unknown> | null {
   const parsed = parsedToolArguments(toolCall)
   if (toolCall.sensitive) return parsed
   const frame = acpToolFrame(toolCall, parsed)
   if (!frame) {
+    const unwrappedMcp = unwrapAntigravityMcpArguments(toolCall, null, parsed)
+    if (unwrappedMcp !== undefined) return unwrappedMcp
     if (toolCall.source === 'external_cli') {
       const codexAction = codexSingleCommandAction(parsed)
       if (codexAction && parsed) {
@@ -526,7 +557,15 @@ export function toolDisplayArguments(toolCall: ToolCallRecord): Record<string, u
   // Imported ACP history stores the provider arguments directly. Live calls and saved
   // Kivio turns carry them inside the event, including its file locations.
   const standaloneArgs = parsed?.sessionUpdate === 'tool_call' || parsed?.sessionUpdate === 'tool_call_update' ? null : parsed
-  const input = recordObject(frame.rawInput) ?? recordObject(frame.args) ?? standaloneArgs
+  const rawInput = recordObject(frame.rawInput)
+  const frameArgs = recordObject(frame.args)
+  const input = (rawInput && Object.keys(rawInput).length ? rawInput : null)
+    ?? (frameArgs && Object.keys(frameArgs).length ? frameArgs : null)
+    ?? rawInput
+    ?? frameArgs
+    ?? standaloneArgs
+  const unwrappedMcp = unwrapAntigravityMcpArguments(toolCall, frame, input)
+  if (unwrappedMcp !== undefined) return unwrappedMcp
   const location = Array.isArray(frame.locations)
     ? frame.locations.map(recordObject).find(item => recordString(item?.path).trim())
     : undefined

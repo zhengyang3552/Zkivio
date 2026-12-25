@@ -32,16 +32,10 @@ export function validateProviderStep(settings: Settings): { ok: boolean; reason?
     return { ok: false, reason: 'no_provider' }
   }
 
-  const quickProviderId = settings.screenshotTranslation?.providerId?.trim() ?? ''
-  const quickModel = settings.screenshotTranslation?.model?.trim() ?? ''
-  if (!isProviderModelBindingUsable(settings, quickProviderId, quickModel)) {
-    return { ok: false, reason: 'missing_quick_translate_model' }
-  }
-
-  const lensProviderId = settings.lens?.providerId?.trim() ?? ''
-  const lensModel = settings.lens?.model?.trim() ?? ''
-  if (!isProviderModelBindingUsable(settings, lensProviderId, lensModel)) {
-    return { ok: false, reason: 'missing_lens_model' }
+  const chatProviderId = (settings.defaultModels?.chat?.providerId || settings.chatProviderId || '').trim()
+  const chatModel = (settings.defaultModels?.chat?.model || settings.chatModel || '').trim()
+  if (!isProviderModelBindingUsable(settings, chatProviderId, chatModel)) {
+    return { ok: false, reason: 'missing_chat_model' }
   }
 
   return { ok: true }

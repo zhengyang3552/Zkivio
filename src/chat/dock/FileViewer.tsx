@@ -61,8 +61,33 @@ type FileViewerProps = {
 
 // Keep unsaved text in this window only. Never put source files in localStorage.
 type FileDraft = { base: string; text: string }
+const MAX_DRAFTS = 32
 const drafts = new Map<string, FileDraft>()
 const savingFiles = new Map<string, Promise<unknown>>()
+
+function readDraft(key: string): FileDraft | undefined {
+  const entry = drafts.get(key)
+  if (!entry) return undefined
+  drafts.delete(key)
+  drafts.set(key, entry)
+  return entry
+}
+
+function writeDraft(key: string, entry: FileDraft): void {
+  if (drafts.has(key)) drafts.delete(key)
+  drafts.set(key, entry)
+  while (drafts.size > MAX_DRAFTS) {
+    const oldest = drafts.keys().next().value
+    if (oldest === undefined) break
+    drafts.delete(oldest)
+  }
+}
+
+/** @internal Clear module-level file drafts in unit tests. */
+// eslint-disable-next-line react-refresh/only-export-components -- test-only helper
+export function clearFileViewerDraftsForTest(): void {
+  drafts.clear()
+}
 
 export function FileViewer(props: FileViewerProps) {
   const owner = useSyncExternalStore(subscribeEnvironmentView, environmentView, environmentView)
@@ -94,7 +119,7 @@ function OwnedFileViewer({ workdir, path, line, requestNonce, readOnly, lang, on
         const result = await dockApi.fsRead(workdir, path)
         if (cancelled || environmentView() !== owner) return
         setContent(result.content)
-        const unsaved = drafts.get(fileKey)
+        const unsaved = readDraft(fileKey)
         if (readOnly || !unsaved) return
         if (unsaved.text === result.content) {
           drafts.delete(fileKey)
@@ -128,7 +153,7 @@ function OwnedFileViewer({ workdir, path, line, requestNonce, readOnly, lang, on
       const request = dockApi.fsWrite(workdir, path, draft)
       savingFiles.set(fileKey, request)
       await request
-      if (drafts.get(fileKey)?.text === draft) drafts.delete(fileKey)
+      if (readDraft(fileKey)?.text === draft) drafts.delete(fileKey)
       setContent(draft)
       setMode('view')
     } catch (err) {
@@ -199,7 +224,7 @@ function OwnedFileViewer({ workdir, path, line, requestNonce, readOnly, lang, on
             onChange={(e) => {
               const text = e.target.value
               if (text === content) drafts.delete(fileKey)
-              else drafts.set(fileKey, { base: content, text })
+              else writeDraft(fileKey, { base: content, text })
               setDraft(text)
             }}
             spellCheck={false}

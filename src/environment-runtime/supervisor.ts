@@ -214,6 +214,10 @@ export class EnvironmentSupervisor {
     return net === 'offline' && this.currentEntry.target.kind === 'PrimaryLocal' ? 'unknown' : net
   }
 
+  private isApprovalPendingFailure(failure: ConnectionAttemptError | null): boolean {
+    return failure?._tag === 'ConnectionTransientError' && failure.reason === 'approval-pending'
+  }
+
   private isQuietOfflineCandidate(): boolean {
     const alwaysOn =
       this.currentEntry.alwaysOn ?? this.currentPrepared?.descriptor?.alwaysOn
@@ -687,7 +691,9 @@ export class EnvironmentSupervisor {
       retryAt: null,
       activeRouteId: null,
       refusedRouteIds: this.refusedRouteIds,
-      quietOffline: this.isQuietOfflineCandidate(),
+      quietOffline:
+        !this.isApprovalPendingFailure(this.currentState.lastFailure) &&
+        this.isQuietOfflineCandidate(),
     })
 
     try {
@@ -715,7 +721,9 @@ export class EnvironmentSupervisor {
             activeRouteId:
               'prepared' in progress ? connectionRouteId(progress.prepared.target) : null,
             refusedRouteIds: this.refusedRouteIds,
-            quietOffline: this.isQuietOfflineCandidate(),
+            quietOffline:
+              !this.isApprovalPendingFailure(this.currentState.lastFailure) &&
+              this.isQuietOfflineCandidate(),
           })
         },
         abort.signal,
@@ -781,7 +789,7 @@ export class EnvironmentSupervisor {
       retryAt,
       activeRouteId: null,
       refusedRouteIds: this.refusedRouteIds,
-      quietOffline: this.isQuietOfflineCandidate(),
+      quietOffline: error.reason !== 'approval-pending' && this.isQuietOfflineCandidate(),
     })
   }
 

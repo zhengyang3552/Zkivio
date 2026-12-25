@@ -4,6 +4,7 @@ import { RemoteWebGate } from '../../RemoteWebGate'
 import {
   DEFAULT_KIVIO_LINK_PUBLIC_URL,
   kivioLinkCloudApi,
+  KivioLinkHttpError,
   type KivioLinkDeviceTokenPollResult,
 } from '../../api/environmentContracts'
 import {
@@ -175,5 +176,57 @@ describe('Kivio Link sign-in in the browser', () => {
     expect(kivioLinkCloudApi.status).not.toHaveBeenCalled()
     expect(kivioLinkCloudApi.startDeviceAuth).not.toHaveBeenCalled()
     expect(screen.queryByLabelText('Password')).toBeNull()
+  })
+
+  it('survives transient network errors and HTTP 429 during device polling, and localizes password auth errors', async () => {
+    vi.mocked(kivioLinkCloudApi.pollDeviceToken)
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockRejectedValueOnce(
+        new KivioLinkHttpError({
+          status: 429,
+          code: 'auth_rate_limited',
+          retryAfterSeconds: 0.01,
+          message: 'Too many requests',
+        }),
+      )
+      .mockResolvedValueOnce(approval)
+
+    const signedIn = showForm()
+    fireEvent.click(button(/Continue with GitHub/))
+    await waitFor(() => expect(signedIn).toHaveBeenCalledOnce())
+    expect(kivioLinkCloudApi.pollDeviceToken).toHaveBeenCalledTimes(3)
+
+    // Localized password auth errors: reason checked BEFORE generic code (auth_invalid + invalid_credentials, email_already_registered)
+    cleanup()
+    vi.mocked(kivioLinkCloudApi.status).mockResolvedValue({
+      ok: true,
+      passwordAuthEnabled: true,
+      oauthProviders: [],
+    })
+    const registry = getSharedEnvironmentRegistry()
+    vi.spyOn(registry, 'signInKivioLink')
+      .mockRejectedValueOnce(
+        new KivioLinkHttpError({
+          status: 401,
+          code: 'auth_invalid',
+          reason: 'invalid_credentials',
+          message: 'bad',
+        }),
+      )
+      .mockRejectedValueOnce(
+        new KivioLinkHttpError({
+          status: 409,
+          code: 'email_already_registered',
+          message: 'dup',
+        }),
+      )
+    render(<KivioLinkSignIn zh={true} initialRelayUrl={DEFAULT_KIVIO_LINK_PUBLIC_URL} onSignedIn={vi.fn()} />)
+    fireEvent.change(await screen.findByLabelText('邮箱'), { target: { value: 'a@b.c' } })
+    fireEvent.change(screen.getByLabelText('密码'), { target: { value: 'wrong' } })
+    fireEvent.click(screen.getByRole('button', { name: '使用密码登录' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('邮箱或密码错误')
+
+    fireEvent.click(screen.getByRole('button', { name: '使用密码登录' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('该邮箱已注册')
   })
 })

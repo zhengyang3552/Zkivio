@@ -74,7 +74,6 @@ export function ChatGPTPlanAccount({ provider, settings, lang, busy, accountList
     ...Object.values(settings.defaultModels), settings.lens, settings.screenshotTranslation,
     { providerId: settings.chatProviderId, model: settings.chatModel },
     { providerId: settings.translatorProviderId, model: settings.translatorModel },
-    { providerId: settings.voice?.orchestratorProviderId, model: settings.voice?.orchestratorModel },
   ]
   const configured = new Set([...provider.enabledModels, ...bindings.filter(binding => binding?.providerId === provider.id).map(binding => binding.model)])
   const unavailable = catalogChecked ? [...configured].filter(model => model && !provider.availableModels.includes(model)) : []

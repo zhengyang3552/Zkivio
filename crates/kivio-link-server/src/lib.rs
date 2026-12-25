@@ -3,6 +3,7 @@ pub mod config;
 pub mod console;
 pub mod crypto;
 pub mod db;
+pub mod directory_events;
 pub mod error;
 pub mod routes;
 pub mod signer;
@@ -17,6 +18,7 @@ use tokio::task::JoinHandle;
 
 pub use config::{PublicUrlConfig, ServerConfig};
 pub use db::LinkDatabase;
+pub use directory_events::DirectoryEventHub;
 pub use routes::{build_router, AppState};
 pub use signer::CloudMintSigner;
 pub use tunnel_hub::TunnelHub;

@@ -1,232 +1,163 @@
 //! Host-side development operations. Full control requires a verified device
 //! key (or local admin). A browser cookie never conveys shell access.
+use std::path::Component;
+
 use super::*;
 use crate::dock::{fs, git, pull_requests, terminal};
-use crate::kivio_link::auth::AuthSessionMethod;
-use serde::Deserialize;
+use kivio_remote::remote_web::policy::{
+    development_owner as owner, DevelopmentCommand as Command, SessionTier,
+};
 
-pub(in crate::remote_web) fn owner(session: &AuthenticatedEnvironmentSession) -> Option<&str> {
-    if session.is_local_admin() && session.method == AuthSessionMethod::LocalAdminBearer {
-        return Some("admin");
+pub(super) async fn dispatch(
+    command: Command,
+    app: AppHandle,
+    session: &AuthenticatedEnvironmentSession,
+    cmd: &str,
+    args: Value,
+) -> ApiResult<RpcBody> {
+    use Command::*;
+    let tier = SessionTier::from_session(session);
+    let owner = if tier.is_full_device_or_admin() {
+        owner(session)
+    } else {
+        None
     }
-    if session.method != AuthSessionMethod::Dpop
-        || !session
-            .scopes
-            .iter()
-            .any(|scope| scope == "environment:full")
-    {
-        return None;
-    }
-    session
-        .proof_key_thumbprint
-        .as_deref()
-        .filter(|key| !key.is_empty())
-}
-
-// This enum is both the extra allowlist and the dispatcher. New commands
-// cannot be routed by matching a prefix alone.
-#[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(in crate::remote_web) enum Command {
-    DockFsCreate,
-    DockFsWrite,
-    DockFsMove,
-    DockFsRename,
-    DockFsDelete,
-    DockGitInit,
-    DockGitStage,
-    DockGitStageAll,
-    DockGitUnstage,
-    DockGitUnstageAll,
-    DockGitDiscard,
-    DockGitDiscardAll,
-    DockGitCommit,
-    DockGitPush,
-    DockGitPull,
-    DockGitPublishReadiness,
-    DockGitPublish,
-    DockGitSwitchBranch,
-    DockGitCreateBranch,
-    DockGitAddToGitignore,
-    DockPrCheckout,
-    DockPrCreate,
-    DockPrWatch,
-    DockProjectPreview,
-    ChatCreateConversationWorktree,
-    ChatGenerateCommitMessage,
-    DockTerminalCreate,
-    DockTerminalRead,
-    DockTerminalWrite,
-    DockTerminalResize,
-    DockTerminalClose,
-}
-
-impl Command {
-    pub(in crate::remote_web) fn parse(cmd: &str) -> Option<Self> {
-        if !cmd.starts_with("dock_")
-            && !matches!(
-                cmd,
-                "chat_create_conversation_worktree" | "chat_generate_commit_message"
-            )
-        {
-            return None;
+    .ok_or_else(|| {
+        ApiError::requires_full_device(format!(
+            "Command `{cmd}` requires a verified full-device session"
+        ))
+    })?;
+    let check = app.clone();
+    let name = cmd.to_owned();
+    let (wd, args) = run_blocking(move || {
+        let workdir = checked_workdir(&check, &name, &args, true)?;
+        Ok((workdir, args))
+    })
+    .await?;
+    let path = || req_arg::<String>(&args, "path", "path");
+    match command {
+        DockFsWrite => {
+            ok_result(fs::dock_fs_write(wd, path()?, req_arg(&args, "content", "content")?).await)
         }
-        Self::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(cmd))
-            .ok()
-    }
-
-    pub(in crate::remote_web) fn requires_receipt(self) -> bool {
-        !matches!(
-            self,
-            Self::DockTerminalRead
-                | Self::DockTerminalWrite
-                | Self::DockTerminalResize
-                | Self::DockGitPublishReadiness
-                | Self::DockProjectPreview
-        )
-    }
-
-    pub(super) async fn dispatch(
-        self,
-        app: AppHandle,
-        session: &AuthenticatedEnvironmentSession,
-        cmd: &str,
-        args: Value,
-    ) -> ApiResult<RpcBody> {
-        use Command::*;
-        let owner = owner(session).ok_or_else(ApiError::forbidden)?;
-        let check = app.clone();
-        let name = cmd.to_owned();
-        let (wd, args) = run_blocking(move || {
-            let workdir = checked_workdir(&check, &name, &args, true)?;
-            Ok((workdir, args))
-        })
-        .await?;
-        let path = || req_arg::<String>(&args, "path", "path");
-        match self {
-            DockFsWrite => ok_result(
-                fs::dock_fs_write(wd, path()?, req_arg(&args, "content", "content")?).await,
-            ),
-            DockFsCreate => {
-                ok_result(fs::dock_fs_create(wd, path()?, req_arg(&args, "kind", "kind")?).await)
-            }
-            DockFsMove => ok_result(
-                fs::dock_fs_move(
-                    wd,
-                    req_arg(&args, "fromPath", "from_path")?,
-                    req_arg(&args, "toDir", "to_dir")?,
-                )
-                .await,
-            ),
-            DockFsRename => ok_result(
-                fs::dock_fs_rename(
-                    wd,
-                    req_arg(&args, "fromPath", "from_path")?,
-                    req_arg(&args, "toPath", "to_path")?,
-                )
-                .await,
-            ),
-            DockFsDelete => ok_result(fs::dock_fs_delete(wd, path()?).await),
-            DockGitInit => {
-                ok_result(git::dock_git_init(wd, opt_arg(&args, "branch", "branch")?).await)
-            }
-            DockGitStage => ok_result(git::dock_git_stage(wd, path()?).await),
-            DockGitStageAll => ok_result(git::dock_git_stage_all(wd).await),
-            DockGitUnstage => ok_result(git::dock_git_unstage(wd, path()?).await),
-            DockGitUnstageAll => ok_result(git::dock_git_unstage_all(wd).await),
-            DockGitDiscard => ok_result(
-                git::dock_git_discard(wd, path()?, opt_arg(&args, "oldPath", "old_path")?).await,
-            ),
-            DockGitDiscardAll => ok_result(git::dock_git_discard_all(wd).await),
-            DockGitCommit => {
-                ok_result(git::dock_git_commit(wd, req_arg(&args, "message", "message")?).await)
-            }
-            DockGitPush => ok_result(git::dock_git_push(wd).await),
-            DockGitPull => ok_result(git::dock_git_pull(wd).await),
-            DockGitPublishReadiness => ok_result(git::dock_git_publish_readiness(wd).await),
-            DockGitPublish => ok_result(
-                git::dock_git_publish(
-                    wd,
-                    req_arg(&args, "repository", "repository")?,
-                    req_arg(&args, "private", "private")?,
-                )
-                .await,
-            ),
-            DockGitSwitchBranch => ok_result(
-                git::dock_git_switch_branch(wd, req_arg(&args, "branch", "branch")?).await,
-            ),
-            DockGitCreateBranch => ok_result(
-                git::dock_git_create_branch(
-                    wd,
-                    req_arg(&args, "branch", "branch")?,
-                    opt_arg(&args, "startPoint", "start_point")?,
-                )
-                .await,
-            ),
-            DockGitAddToGitignore => ok_result(git::dock_git_add_to_gitignore(wd, path()?).await),
-            DockPrCheckout => ok_result(
-                pull_requests::dock_pr_checkout(wd, req_arg(&args, "number", "number")?).await,
-            ),
-            DockPrCreate => ok_result(
-                pull_requests::dock_pr_create(
-                    wd,
-                    req_arg(&args, "title", "title")?,
-                    req_arg(&args, "body", "body")?,
-                    req_arg(&args, "base", "base")?,
-                    req_arg(&args, "draft", "draft")?,
-                )
-                .await,
-            ),
-            DockPrWatch => ok_result(
-                crate::app_mcp::dock_pr_watch(
-                    app,
-                    wd,
-                    req_arg(&args, "conversationId", "conversation_id")?,
-                    req_arg(&args, "number", "number")?,
-                    req_arg(&args, "watching", "watching")?,
-                    req_arg(&args, "repository", "repository")?,
-                    opt_arg(&args, "ciBotId", "ci_bot_id")?,
-                )
-                .await,
-            ),
-            DockProjectPreview => ok_result(
-                crate::html_render::live::dock_project_preview(
-                    app,
-                    wd,
-                    req_arg(&args, "conversationId", "conversation_id")?,
-                    req_arg(&args, "action", "action")?,
-                )
-                .await,
-            ),
-            ChatCreateConversationWorktree => ok_result(
-                crate::chat::commands::worktree::chat_create_conversation_worktree(
-                    app,
-                    req_arg(&args, "conversationId", "conversation_id")?,
-                    opt_arg(&args, "baseBranch", "base_branch")?,
-                    opt_arg(&args, "repository", "repository")?,
-                )
-                .await,
-            ),
-            ChatGenerateCommitMessage => ok_result(
-                crate::chat::commands::worktree::chat_generate_commit_message(
-                    app.clone(),
-                    app.state::<crate::state::AppState>(),
-                    wd,
-                    opt_arg(&args, "conversationId", "conversation_id")?,
-                )
-                .await,
-            ),
-            DockTerminalCreate | DockTerminalRead | DockTerminalWrite | DockTerminalResize
-            | DockTerminalClose => {
-                let service = app
-                    .try_state::<Arc<terminal::TerminalService>>()
-                    .ok_or_else(ApiError::forbidden)?
-                    .inner()
-                    .clone();
-                let mut args = args;
-                args["workdir"] = Value::String(wd);
-                ok_result(terminal::remote_rpc(service, owner.to_owned(), cmd, &args).await)
-            }
+        DockFsCreate => {
+            ok_result(fs::dock_fs_create(wd, path()?, req_arg(&args, "kind", "kind")?).await)
+        }
+        DockFsMove => ok_result(
+            fs::dock_fs_move(
+                wd,
+                req_arg(&args, "fromPath", "from_path")?,
+                req_arg(&args, "toDir", "to_dir")?,
+            )
+            .await,
+        ),
+        DockFsRename => ok_result(
+            fs::dock_fs_rename(
+                wd,
+                req_arg(&args, "fromPath", "from_path")?,
+                req_arg(&args, "toPath", "to_path")?,
+            )
+            .await,
+        ),
+        DockFsDelete => ok_result(fs::dock_fs_delete(wd, path()?).await),
+        DockGitInit => ok_result(git::dock_git_init(wd, opt_arg(&args, "branch", "branch")?).await),
+        DockGitStage => ok_result(git::dock_git_stage(wd, path()?).await),
+        DockGitStageAll => ok_result(git::dock_git_stage_all(wd).await),
+        DockGitUnstage => ok_result(git::dock_git_unstage(wd, path()?).await),
+        DockGitUnstageAll => ok_result(git::dock_git_unstage_all(wd).await),
+        DockGitDiscard => ok_result(
+            git::dock_git_discard(wd, path()?, opt_arg(&args, "oldPath", "old_path")?).await,
+        ),
+        DockGitDiscardAll => ok_result(git::dock_git_discard_all(wd).await),
+        DockGitCommit => {
+            ok_result(git::dock_git_commit(wd, req_arg(&args, "message", "message")?).await)
+        }
+        DockGitPush => ok_result(git::dock_git_push(wd).await),
+        DockGitPull => ok_result(git::dock_git_pull(wd).await),
+        DockGitPublishReadiness => ok_result(git::dock_git_publish_readiness(wd).await),
+        DockGitPublish => ok_result(
+            git::dock_git_publish(
+                wd,
+                req_arg(&args, "repository", "repository")?,
+                req_arg(&args, "private", "private")?,
+            )
+            .await,
+        ),
+        DockGitSwitchBranch => {
+            ok_result(git::dock_git_switch_branch(wd, req_arg(&args, "branch", "branch")?).await)
+        }
+        DockGitCreateBranch => ok_result(
+            git::dock_git_create_branch(
+                wd,
+                req_arg(&args, "branch", "branch")?,
+                opt_arg(&args, "startPoint", "start_point")?,
+            )
+            .await,
+        ),
+        DockGitAddToGitignore => ok_result(git::dock_git_add_to_gitignore(wd, path()?).await),
+        DockPrCheckout => ok_result(
+            pull_requests::dock_pr_checkout(wd, req_arg(&args, "number", "number")?).await,
+        ),
+        DockPrCreate => ok_result(
+            pull_requests::dock_pr_create(
+                wd,
+                req_arg(&args, "title", "title")?,
+                req_arg(&args, "body", "body")?,
+                req_arg(&args, "base", "base")?,
+                req_arg(&args, "draft", "draft")?,
+            )
+            .await,
+        ),
+        DockPrWatch => ok_result(
+            crate::app_mcp::dock_pr_watch(
+                app,
+                wd,
+                req_arg(&args, "conversationId", "conversation_id")?,
+                req_arg(&args, "number", "number")?,
+                req_arg(&args, "watching", "watching")?,
+                req_arg(&args, "repository", "repository")?,
+                opt_arg(&args, "ciBotId", "ci_bot_id")?,
+            )
+            .await,
+        ),
+        DockProjectPreview => ok_result(
+            crate::html_render::live::dock_project_preview(
+                app,
+                wd,
+                req_arg(&args, "conversationId", "conversation_id")?,
+                req_arg(&args, "action", "action")?,
+            )
+            .await,
+        ),
+        ChatCreateConversationWorktree => ok_result(
+            crate::chat::commands::worktree::chat_create_conversation_worktree(
+                app,
+                req_arg(&args, "conversationId", "conversation_id")?,
+                opt_arg(&args, "baseBranch", "base_branch")?,
+                opt_arg(&args, "repository", "repository")?,
+            )
+            .await,
+        ),
+        ChatGenerateCommitMessage => ok_result(
+            crate::chat::commands::worktree::chat_generate_commit_message(
+                app.clone(),
+                app.state::<crate::state::AppState>(),
+                wd,
+                opt_arg(&args, "conversationId", "conversation_id")?,
+            )
+            .await,
+        ),
+        DockTerminalCreate | DockTerminalRead | DockTerminalWrite | DockTerminalResize
+        | DockTerminalClose => {
+            let service = app
+                .try_state::<Arc<terminal::TerminalService>>()
+                .ok_or_else(|| {
+                    ApiError::policy_denied("Terminal service is unavailable on this host")
+                })?
+                .inner()
+                .clone();
+            let mut args = args;
+            args["workdir"] = Value::String(wd);
+            ok_result(terminal::remote_rpc(service, owner.to_owned(), cmd, &args).await)
         }
     }
 }
@@ -237,11 +168,12 @@ pub(super) async fn capabilities(
     args: Value,
 ) -> ApiResult<RpcBody> {
     let terminal = app.try_state::<Arc<terminal::TerminalService>>().is_some();
-    let granted = owner(session).is_some()
+    let granted = SessionTier::from_session(session).is_full_device_or_admin()
+        && owner(session).is_some()
         && run_blocking(
             move || match checked_workdir(&app, "dock_capabilities", &args, true) {
                 Ok(_) => Ok(true),
-                Err(ApiError(StatusCode::FORBIDDEN, _)) => Ok(false),
+                Err(err) if err.status == StatusCode::FORBIDDEN => Ok(false),
                 Err(err) => Err(err),
             },
         )
@@ -294,25 +226,33 @@ pub(in crate::remote_web) fn checked_workdir(
     // Never substitute a client-supplied workdir.
     let raw: String = if cmd == "chat_create_conversation_worktree" {
         let id: String = req_arg(args, "conversationId", "conversation_id")?;
-        let conversation =
-            storage::load_conversation(app, &id).map_err(|_| ApiError::forbidden())?;
+        let conversation = storage::load_conversation(app, &id).map_err(|_| {
+            ApiError::policy_denied("Conversation not found for worktree operation")
+        })?;
         let root = storage::resolve_conversation_project(app, &conversation)
-            .map_err(|_| ApiError::forbidden())?
+            .map_err(|_| ApiError::policy_denied("Failed to resolve conversation project"))?
             .and_then(|project| project.root_path)
-            .ok_or_else(ApiError::forbidden)?;
+            .ok_or_else(|| {
+                ApiError::policy_denied("Conversation is not bound to a registered project root")
+            })?;
         let repository: Option<String> = opt_arg(args, "repository", "repository")?;
-        git::worktree_repository(&root, repository.as_deref()).map_err(|_| ApiError::forbidden())?
+        git::worktree_repository(&root, repository.as_deref())
+            .map_err(|_| ApiError::policy_denied("Worktree repository is outside project root"))?
     } else {
         req_arg(args, "workdir", "workdir")?
     };
     let workdir = Path::new(raw.trim());
     if !workdir.is_absolute() {
-        return Err(ApiError::forbidden());
+        return Err(ApiError::policy_denied("Workdir must be an absolute path"));
     }
-    let workdir = workdir.canonicalize().map_err(|_| ApiError::forbidden())?;
+    let workdir = workdir
+        .canonicalize()
+        .map_err(|_| ApiError::policy_denied("Workdir does not exist or cannot be resolved"))?;
     let data = data_root(app)?;
     if !workdir.is_dir() || workdir.starts_with(&data) || data.starts_with(&workdir) {
-        return Err(ApiError::forbidden());
+        return Err(ApiError::policy_denied(
+            "Workdir cannot reside inside or enclose Kivio's application data directory",
+        ));
     }
     let roots: Vec<_> = storage::load_project_index(app)
         .map_err(|_| ApiError::internal())?
@@ -330,20 +270,28 @@ pub(in crate::remote_web) fn checked_workdir(
                 .then(|| linked_checkout(&workdir, &roots))
                 .flatten()
         })
-        .ok_or_else(ApiError::forbidden)?;
-    let wd = workdir.to_str().ok_or_else(ApiError::forbidden)?;
+        .ok_or_else(|| {
+            ApiError::policy_denied("Workdir is outside registered project directories")
+        })?;
+    let wd = workdir
+        .to_str()
+        .ok_or_else(|| ApiError::policy_denied("Workdir path is not valid UTF-8"))?;
     let git_operation =
         cmd.starts_with("dock_git_") || cmd.starts_with("dock_pr_") || cmd.starts_with("chat_");
     // Git searches parent directories. A registered subfolder cannot confer
     // access to its enclosing repository (notably stage/discard-all).
     let mut path_base = workdir.clone();
     if git_operation && Command::parse(cmd).is_some() {
-        if let Some(repo) = git::discover_repo(wd).map_err(|_| ApiError::forbidden())? {
-            path_base = Path::new(&repo)
-                .canonicalize()
-                .map_err(|_| ApiError::forbidden())?;
+        if let Some(repo) = git::discover_repo(wd)
+            .map_err(|_| ApiError::policy_denied("Failed to inspect Git repository boundary"))?
+        {
+            path_base = Path::new(&repo).canonicalize().map_err(|_| {
+                ApiError::policy_denied("Git repository root could not be resolved")
+            })?;
             if !path_base.starts_with(&allowed) || data.starts_with(&path_base) {
-                return Err(ApiError::forbidden());
+                return Err(ApiError::policy_denied(
+                    "Git repository root escapes registered project directory",
+                ));
             }
         }
     }
@@ -365,7 +313,9 @@ pub(in crate::remote_web) fn checked_workdir(
                 .components()
                 .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
             {
-                return Err(ApiError::forbidden());
+                return Err(ApiError::policy_denied(
+                    "Path escapes registered workspace directory",
+                ));
             }
             let target = path_base.join(relative);
             // For a new entry check its nearest existing parent as well.
@@ -377,7 +327,9 @@ pub(in crate::remote_web) fn checked_workdir(
                     .canonicalize()
                     .is_ok_and(|path| path.starts_with(&path_base))
                 {
-                    return Err(ApiError::forbidden());
+                    return Err(ApiError::policy_denied(
+                        "Path symlink escapes registered workspace directory",
+                    ));
                 }
             }
         }
@@ -495,7 +447,8 @@ mod tests {
     async fn signed_developer_commands_use_real_host_and_replay_never_writes_twice() {
         let dir = tempfile::tempdir().unwrap();
         let app = AppHandle::new(dir.path().join("data"));
-        let gateway = Arc::new(RemoteWebGateway::load(dir.path().join("data/remote_web")).unwrap());
+        let gateway =
+            Arc::new(RemoteWebGateway::load_isolated(dir.path().join("data/remote_web")).unwrap());
         let repo = dir.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
         git(&repo, &["init", "-q"]);
@@ -509,8 +462,7 @@ mod tests {
         let task = tokio::spawn(serve(
             listener,
             gateway.clone(),
-            HostBackend(app),
-            None,
+            Arc::new(HostBackend(app)),
             None,
             shutdown.clone(),
         ));

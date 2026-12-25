@@ -8,7 +8,7 @@ This reference describes the SDK v2 working API (not yet published). [The README
 
 Rustdoc lists the exported items. Other public modules contain lower-level stream, protocol, and loop helpers. Their visibility does not provide a stable compatibility guarantee during this alpha. Private and `pub(crate)` modules are implementation details. Consumers use the crate dependency and public imports, rather than compiling SDK source files directly.
 
-The application owns desktop IPC, settings, OAuth, credential lookup and rotation, billing, Skill source selection and activation policy, Todo, OMP sub-agents, session storage, and UI approval. Those capabilities do not appear automatically in another host. SDK Skill discovery and MCP tool clients are explicit Cargo features.
+The application owns desktop IPC, settings, OAuth, credential lookup and rotation, billing, Skill source selection and activation policy, Todo, OMP sub-agents, session storage, and UI approval. Those capabilities do not appear automatically in another host. SDK Skill discovery (`skills`), workspace coding tools (`coding`), and MCP tool clients (`mcp`) are explicit Cargo features.
 
 The existing hosts keep their admission and persistence owners while sharing the core:
 
@@ -138,7 +138,7 @@ Continuation rebuilds model context from saved messages and completed tool resul
 
 Use `summarize_history_with_budget` with `Some(HistoryBudget::new(...))` when the main request and the summary call have different limits. Pass the main request budget, compaction threshold, tool schema cost and a message estimator that includes images. The budget subtracts the schema cost once and reserves space for the retained system prompt. The summary model's window bounds each generation batch. Check the final projected request again before sending it.
 
-`SummaryResult` returns `Ok(Some((plan, text)))` for complete coverage, `Ok(None)` when there is no eligible cut or space for an automatic summary, and `Err(ModelErrorKind)` for failure or cancellation. The summary request carries a dedicated system instruction and text transcript. Live tools, reasoning blocks and media stay out of the request. Tool calls and results stay paired. A pending image that follows a large tool result remains available to the main model.
+`SummaryResult` returns `Ok(Some((plan, text)))` for complete coverage, `Ok(None)` when there is no eligible cut or space for an automatic summary, and `Err(ModelError)` for failure or cancellation. The summary request carries a dedicated system instruction and text transcript. Live tools, reasoning blocks and media stay out of the request. Tool calls and results stay paired. A pending image that follows a large tool result remains available to the main model.
 
 An explicit context overflow and a recoverable length stop share one compact-and-retry attempt per model step. A rejected stream contributes reported usage without adding partial text to history. A retry needs a changed request, such as shorter history or removal of tool definitions during synthesis.
 
@@ -146,7 +146,7 @@ Repeated rapid refills can pause proactive summaries. The early threshold alone 
 
 Compaction records retain original entries, the replaced origins and the first retained origin. Repeated compaction can cover an earlier summary, but cannot split its replacement or a tool call/result round. `ContextUpdate::SendView` records an explicit context reset. `transform_context` is temporary request shaping and creates no history entry. Run-specific system prompt changes affect the projection without rewriting its source entry.
 
-The core checkpoints the original history, then passes the compacted candidate to `SessionPolicy::checkpoint_compaction` before installing it and reporting completion. A failed checkpoint leaves the prior context in place. Admitted checkpoint inputs retain their append/persisted distinction. The budget policy checks the resulting context again after those inputs arrive. Summary reminders precede the unchanged retained tail, so retained message identity stays intact. Skill instructions removed by compaction must be loaded again through the authorized Skill tool.
+The core checkpoints the original history, then passes the compacted candidate to `SessionPolicy::checkpoint_compaction` before installing it and reporting completion. A failed checkpoint leaves the prior context in place. Summary reminders precede the unchanged retained tail, so retained message identity stays intact. Skill instructions removed by compaction must be loaded again through the authorized Skill tool.
 
 The desktop journals the compacted branch and its summary metadata for the active run. If the process exits before the reply is saved, recovery can use that checkpoint to continue from the same compacted history.
 
@@ -176,7 +176,11 @@ The same frozen schema validates arguments before host authorization and before 
 
 `McpCallFailure::replay_safe` distinguishes a rejected local send from an unknown response-phase outcome. The SDK has no general replay loop. The pinned Streamable HTTP transport retains its existing single session-expiration recovery for an MCP session rejected with HTTP 404. Other HTTP errors, dropped responses, timeouts and cancellation do not authorize automatic replay. A remote tool error that mentions OAuth is not evidence that the tool did not execute.
 
-`AgentSession::set_tools` is admitted only when idle. A run captures both definitions and executors together before it starts, so a refreshed server catalog cannot change its tool set mid-run. This is also the publication mechanism for a reloaded Skill catalog.
+`AgentSession::set_tools` is admitted only when idle. A run captures both definitions and executors together before it starts, so a refreshed server catalog cannot change its tool set mid-run. The same `AgentSession::set_tools` mechanism updates a live idle session after Skill or MCP refreshes.
+
+## Coding tools
+
+The `coding` feature adds `coding::CodingToolConfig` and `coding::register_coding_tools` (`read`, `write`, `edit`, `glob`, `grep`, `bash`) behind explicit host workspace configuration and `ToolAuthorization`. Default-feature consumers do not pull its filesystem traversal, diff, or Unicode normalization dependencies (`ignore`, `similar`, `unicode-normalization`). Path resolution stays bounded to the configured workspace roots and rejects credential or symlink escapes; hosts still own interactive approval and sandbox policy.
 
 | MCP surface | SDK support |
 |---|---|
@@ -227,7 +231,7 @@ Events can contain model context, tool arguments, and output. Provider diagnosti
 
 Static registration uses a 60-second execution timeout, no output truncation and ordinary cancellation. Dynamic preparation owns those settings when different behavior is needed. All typed follow-up messages follow all tool results in a round, including across parallel batches. Tool errors and artifacts remain in typed history. Cancellation observed after preparation prevents execution, including managed tools that have not started.
 
-`AgentRunConfig.options` carries the complete `GenerateOptions`. Planning and plain requests retain the caller's tool choice. Final synthesis and recovery prohibit tools. Provider defaults are applied before call options and explicit `provider_options`; an effective `ToolChoice::None` is enforced last and removes native tools too. Host-resolved `ModelCapabilities` distinguish unknown (`None`) from explicitly unsupported (`Some(false)`). No model-name catalogue is embedded in the SDK. Vendor extensions not recognized by capability checks remain the host's responsibility.
+`AgentRunConfig.options` carries the complete `GenerateOptions`. Planning and plain requests retain the caller's tool choice. Final synthesis and recovery prohibit tools. Provider defaults are applied before call options and explicit `provider_options`; an effective `ToolChoice::None` is enforced last and strips tool declarations, `tool_choice` / `toolConfig`, and tool-only options from the wire payload. Host-resolved `ModelCapabilities` distinguish unknown (`None`) from explicitly unsupported (`Some(false)`). No model-name catalogue is embedded in the SDK. Vendor extensions not recognized by capability checks remain the host's responsibility.
 
 An absent thinking level retains the existing automatic/default behavior, including models without a reasoning parameter. An explicit unsupported reasoning level is rejected. Context-window and additional modality configuration remain with the existing context policy until their extraction uses them; T1 does not add unused capability fields.
 

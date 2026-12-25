@@ -55,7 +55,11 @@ function publish(registry: EnvironmentRegistry, id: string) {
 
 export function openEnvironmentRoute(registry: EnvironmentRegistry, id: string, hash: string) {
   if (!available(registry, id)) throw new Error('Device is unavailable')
-  if (editorOwner(registry) === id && new URL(location.href).searchParams.get('env') === id) {
+  if (editorOwner(registry) === id) {
+    route(registry).owner = id
+    if (new URL(location.href).searchParams.get('env') !== id) {
+      writeRoute(id, location.hash, false)
+    }
     if (location.hash !== hash) location.hash = hash
     return
   }

@@ -306,12 +306,24 @@ fn attachment_reference_name<'a>(attachment_dir: &Path, reference: &'a str) -> O
     Some(name)
 }
 
-pub(super) fn html_render_attachment_name(tool_call: &super::ToolCallRecord) -> Option<String> {
+pub(crate) fn html_render_attachment_name(tool_call: &super::ToolCallRecord) -> Option<String> {
     let content = tool_call.structured_content.as_ref()?;
-    if content.get("type")?.as_str()? != crate::html_render::HTML_RENDER_TOOL {
+    if content.get("type").and_then(|v| v.as_str()) == Some(crate::html_render::HTML_RENDER_TOOL) {
+        let id = content.get("attachmentId")?.as_str()?;
+        return crate::html_render::is_valid_render_attachment_id(id).then(|| format!("{id}.html"));
+    }
+    if tool_call.status != super::ToolCallStatus::Success {
         return None;
     }
-    let id = content.get("attachmentId")?.as_str()?;
+    let Some((crate::html_render::HTML_RENDER_TOOL, _)) =
+        crate::external_agents::run::antigravity_kivio_mcp_call(&tool_call.name, content)
+    else {
+        return None;
+    };
+    let id = tool_call
+        .result_preview
+        .as_deref()
+        .and_then(crate::external_agents::run::render_attachment_id)?;
     crate::html_render::is_valid_render_attachment_id(id).then(|| format!("{id}.html"))
 }
 

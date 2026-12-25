@@ -1,5 +1,6 @@
-import { fireEvent, render, screen } from '@testing-library/react'
+import { act, fireEvent, render, screen } from '@testing-library/react'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+import { externalCliSettingsApi } from '../api/externalCliSettings'
 import { CliProviderModal } from './CliProviderModal'
 import { applyModelDatabaseSnapshot, getModelDatabaseSnapshot } from '../data/modelMatching'
 
@@ -327,5 +328,37 @@ describe('CliProviderModal native providers', () => {
       xhigh: 'xhigh',
     })
     expect(config.models[0].reasoningEfforts.max).toBeUndefined()
+  })
+
+  it('renders native dialog and discards stale fetchModels results when baseUrl changes mid-flight', async () => {
+    let resolveFetch!: (models: string[]) => void
+    vi.mocked(externalCliSettingsApi.externalCliFetchRelayModels).mockImplementationOnce(
+      () => new Promise<string[]>((resolve) => { resolveFetch = resolve }),
+    )
+    render(
+      <CliProviderModal
+        lang="en"
+        agentId="claude"
+        agentName="Claude Code"
+        onSave={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    )
+
+    const dialog = screen.getByRole('dialog')
+    expect(dialog.tagName).toBe('DIALOG')
+
+    const urlInput = screen.getByPlaceholderText('https://example.com/anthropic')
+    fireEvent.change(urlInput, { target: { value: 'https://first.example' } })
+    fireEvent.click(screen.getByRole('button', { name: /Fetch models/i }))
+
+    // Change baseUrl while request #1 is in flight
+    fireEvent.change(urlInput, { target: { value: 'https://second.example' } })
+    expect(screen.getByRole('button', { name: /Fetch models/i })).toBeEnabled()
+
+    await act(async () => {
+      resolveFetch(['stale-model-1'])
+    })
+    expect(screen.queryByText(/1 models/i)).toBeNull()
   })
 })

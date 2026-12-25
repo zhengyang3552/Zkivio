@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react'
-import { environmentView, requireCurrentView, subscribeEnvironmentView } from '../../api/environmentView'
+import { environmentReadScope, environmentView, requireCurrentView, subscribeEnvironmentView } from '../../api/environmentView'
+import { onRemoteBridgeTeardown } from '../../api/remoteBridge'
 import { api } from '../../api/tauri'
 import { confirmDialog } from '../../components/dialogQueue'
 import type { BotRuntimeSelection, BotsSnapshot, BotSummary } from '../../api/botContracts'
@@ -152,8 +153,20 @@ export function botErrorMessage(err: unknown): string {
 }
 
 // An accepted empty list and a host that has not answered yet are distinct.
-const pendingSnapshot: BotsSnapshot = { bots: [] }
+const pendingSnapshot: BotsSnapshot = { bots: [], groupRooms: [] }
 let currentSnapshot = pendingSnapshot
+const MAX_SESSION_BOTS_CACHE = 8
+const sessionBotsSnapshots = new Map<number, BotsSnapshot>()
+
+function rememberSessionBotsSnapshot(session: number, snapshot: BotsSnapshot) {
+  if (session <= 0) return
+  sessionBotsSnapshots.delete(session)
+  sessionBotsSnapshots.set(session, snapshot)
+  if (sessionBotsSnapshots.size > MAX_SESSION_BOTS_CACHE) {
+    sessionBotsSnapshots.delete(sessionBotsSnapshots.keys().next().value!)
+  }
+}
+
 // 事件订阅只注册一次
 let initialized = false
 let snapshotEpoch = 0
@@ -169,7 +182,13 @@ function emit() {
 
 export function setBotsSnapshotLocal(next: BotsSnapshot) {
   snapshotEpoch += 1
-  currentSnapshot = { bots: distinctBotLooks(Array.isArray(next?.bots) ? next.bots : []) }
+  currentSnapshot = {
+    bots: distinctBotLooks(Array.isArray(next?.bots) ? next.bots : []),
+    groupRooms: Array.isArray(next?.groupRooms)
+      ? next.groupRooms
+      : (currentSnapshot.groupRooms ?? []),
+  }
+  rememberSessionBotsSnapshot(environmentReadScope(), currentSnapshot)
   emit()
 }
 
@@ -275,13 +294,30 @@ function getSnapshot(): BotsSnapshot {
 
 const pendingRuntimeWrites = new Map<string, { runtime: BotRuntimeSelection; saved: Promise<void> }>()
 
+onRemoteBridgeTeardown(() => {
+  // The remote bridge clears its own listener table on stop/replacement; reset so
+  // `ensureInitialized()` re-subscribes `bots-changed` cleanly on the replacement bridge.
+  initialized = false
+  queueMicrotask(() => {
+    if (listeners.size > 0 && isTauriRuntime()) {
+      ensureInitialized()
+    }
+  })
+})
+
 subscribeEnvironmentView(() => {
   pendingRuntimeWrites.clear()
   loadingPromise = null
   refreshQueued = false
   snapshotEpoch += 1
-  currentSnapshot = pendingSnapshot
+  const nextSession = environmentReadScope()
+  const remembered = nextSession > 0 ? sessionBotsSnapshots.get(nextSession) : undefined
+  currentSnapshot = remembered ?? pendingSnapshot
   emit()
+  if (listeners.size > 0) {
+    ensureInitialized()
+    void refreshBotsSnapshot().catch(() => {})
+  }
 })
 
 export function usePendingBotRuntime(botId: string): BotRuntimeSelection | undefined {
@@ -333,6 +369,24 @@ export async function confirmAndDeleteBot(
       ? `永久删除数字员工「${bot.name}」？家目录及其文件、事项和双方私聊窗口中的记录将永久删除。它的工作对话将归档，已写入工作对话的消息会随聊天保留。`
       : `Permanently delete "${bot.name}"? Its home folder and files, items, and history in both private chat views will be permanently deleted. Its work conversations will be archived. Messages already saved in work conversations will remain there.`,
     confirmLabel: zh ? '永久删除' : 'Delete permanently',
+    danger: true,
+  })
+  if (environmentView() !== view) return false
+  if (confirmed) await remove()
+  return confirmed
+}
+
+export async function confirmAndDeleteBotGroup(
+  group: { id: string; name: string },
+  zh: boolean,
+  remove = () => api.botGroupRoomDelete(group.id) as Promise<unknown>,
+): Promise<boolean> {
+  const view = environmentView()
+  const confirmed = await confirmDialog({
+    message: zh
+      ? `删除群聊「${group.name}」？群房间对话与子话题记录将被移除，群内各数字员工自身的灵魂、长期记忆与主对话不受影响。`
+      : `Delete group chat "${group.name}"? The group room and thread transcripts will be removed. Each member bot's soul, memory, and Home Chat remain intact.`,
+    confirmLabel: zh ? '删除群聊' : 'Delete group',
     danger: true,
   })
   if (environmentView() !== view) return false

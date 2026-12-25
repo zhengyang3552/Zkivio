@@ -416,7 +416,11 @@ pub(crate) mod tests {
         let root = tempfile::tempdir().unwrap();
         let file = root.path().join("test.rs");
         let script = root.path().join("server.cjs");
-        std::fs::write(&script, include_str!("../native_tools/lsp/fake-server.cjs")).unwrap();
+        std::fs::write(
+            &script,
+            include_str!("../../../crates/kivio-tools/src/native_tools/lsp/fake-server.cjs"),
+        )
+        .unwrap();
         let config = crate::native_tools::lsp::LspServerConfig {
             command: "node".into(),
             args: vec![

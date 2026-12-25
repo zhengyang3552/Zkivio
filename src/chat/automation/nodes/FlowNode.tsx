@@ -3,8 +3,7 @@ import { Handle, Position, type Node, type NodeProps } from '@xyflow/react'
 import { Check, Loader2, Minus, Play, Plus, Power, Trash2, X } from 'lucide-react'
 import { IconButton } from '../../../components/Button'
 import { useT } from '../../../components/i18n'
-import { BotAvatar } from '../../bots/BotAvatar'
-import { resolveBotByRef, useBotsSnapshot } from '../../bots/botsStore'
+import { BotAvatar, resolveBotByRef, useBotsSnapshot } from '../../public/bots'
 import { catalogEntry, nodeSummary, nodeVisualTone } from '../nodeCatalog'
 import {
   AGENT_SLOTS,

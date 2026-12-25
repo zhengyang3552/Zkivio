@@ -8,6 +8,7 @@ beforeEach(() => {
 })
 
 const openExternal = vi.fn(() => Promise.resolve())
+const onAutomationRun = vi.fn(() => Promise.resolve(() => {}))
 vi.mock('../api/tauri', () => ({
   api: {
     get openExternal() {
@@ -16,7 +17,9 @@ vi.mock('../api/tauri', () => ({
     get openLocalFile() {
       return vi.fn(() => Promise.resolve())
     },
-    onAutomationRun: () => Promise.resolve(() => {}),
+    get onAutomationRun() {
+      return onAutomationRun
+    },
   },
   isTauriRuntime: () => true,
 }))
@@ -813,6 +816,47 @@ describe('ToolCallBlock', () => {
     expect(screen.getByText('打开工作流')).toBeInTheDocument()
     await user.click(screen.getByText('打开工作流'))
     expect(window.location.hash).toBe('#chat/automations/auto-1')
+  })
+
+  it('only subscribes onAutomationRun for running or pending automation blocks, never settled history cards', () => {
+    onAutomationRun.mockClear()
+    const { rerender } = render(
+      <ToolCallBlock
+        toolCall={buildToolCall({
+          toolName: 'automation_run',
+          source: 'native',
+          status: 'success',
+          arguments: { id: 'auto-1' },
+          structured_content: {
+            type: 'automation_run',
+            automationId: 'auto-1',
+            runId: 'run-history-1',
+            name: '历史工作流',
+            nodes: [{ nodeId: 'a1', nodeType: 'action.agent', status: 'success' }],
+          },
+        })}
+      />,
+    )
+    expect(onAutomationRun).not.toHaveBeenCalled()
+
+    rerender(
+      <ToolCallBlock
+        toolCall={buildToolCall({
+          toolName: 'automation_run',
+          source: 'native',
+          status: 'running',
+          arguments: { id: 'auto-1' },
+          structured_content: {
+            type: 'automation_run',
+            automationId: 'auto-1',
+            runId: 'run-live-1',
+            name: '运行中工作流',
+            nodes: [{ nodeId: 'a1', nodeType: 'action.agent', status: 'running' }],
+          },
+        })}
+      />,
+    )
+    expect(onAutomationRun).toHaveBeenCalledTimes(1)
   })
 
   it.each([
@@ -2563,6 +2607,192 @@ describe('ToolCallBlock', () => {
       )
       expect(screen.getAllByText('+3')[0]).toBeVisible()
       expect(screen.getAllByText('-2')[0]).toBeVisible()
+    })
+
+    it('renders Antigravity 1.6.1 call_mcp_tool records for Kivio-server, service tools, and third-party MCP servers', () => {
+      // 1. Kivio-server tool_search via call_mcp_tool (with empty tool.arguments)
+      const searchCall = buildToolCall({
+        id: 'call_10842413509739234823',
+        name: 'MCP Tool tool_search',
+        toolName: 'MCP Tool tool_search',
+        source: 'external_cli',
+        status: 'completed',
+        arguments: undefined,
+        result_preview: undefined,
+        structured_content: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call_10842413509739234823',
+          title: 'MCP Tool tool_search',
+          kind: 'execute',
+          name: 'call_mcp_tool',
+          args: {
+            ServerName: 'Kivio-server',
+            ToolName: 'tool_search',
+            Arguments: { query: 'html_render html_preview' },
+          },
+          rawInput: {
+            ServerName: 'Kivio-server',
+            ToolName: 'tool_search',
+            Arguments: { query: 'html_render html_preview' },
+          },
+          status: 'completed',
+          interrupted: false,
+        },
+      })
+      const searchView = render(<ToolCallBlock toolCall={searchCall} defaultOpen />)
+      expect(searchView.container.querySelector('img')).toHaveAttribute('src', '/kivio-server.png')
+      expect(screen.getByText('Find Kivio tools', { exact: true })).toBeVisible()
+      expect(screen.getByText('html_render html_preview', { exact: true })).toBeVisible()
+      expect(searchView.container).not.toHaveTextContent('ServerName')
+      expect(searchView.container).not.toHaveTextContent('MCP Tool tool_search')
+      searchView.unmount()
+
+      // 2. Kivio-server tool_call wrapping html_preview
+      const previewCall = buildToolCall({
+        id: 'call_html_preview',
+        name: 'MCP Tool tool_call',
+        toolName: 'MCP Tool tool_call',
+        source: 'external_cli',
+        status: 'completed',
+        arguments: undefined,
+        result_preview: undefined,
+        structured_content: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call_html_preview',
+          title: 'MCP Tool tool_call',
+          kind: 'execute',
+          name: 'call_mcp_tool',
+          args: {
+            ServerName: 'Kivio-server',
+            ToolName: 'tool_call',
+            Arguments: {
+              name: 'html_preview',
+              arguments: { path: 'C:\\Work\\pi-plugin-architecture.html', width: 1280 },
+            },
+          },
+          rawInput: {
+            ServerName: 'Kivio-server',
+            ToolName: 'tool_call',
+            Arguments: {
+              name: 'html_preview',
+              arguments: { path: 'C:\\Work\\pi-plugin-architecture.html', width: 1280 },
+            },
+          },
+          status: 'completed',
+          interrupted: false,
+        },
+      })
+      const previewView = render(<ToolCallBlock toolCall={previewCall} defaultOpen />)
+      expect(previewView.container.querySelector('img')).toHaveAttribute('src', '/kivio-server.png')
+      expect(screen.getByText('Preview HTML', { exact: true })).toBeVisible()
+      expect(previewView.container).toHaveTextContent('pi-plugin-architecture.html')
+      expect(previewView.container).toHaveTextContent('1280')
+      expect(previewView.container).not.toHaveTextContent('ServerName')
+      expect(previewView.container).not.toHaveTextContent('ToolName')
+      previewView.unmount()
+
+      // 3. Kivio-server tool_call wrapping kivio_knowledge_search & kivio_web_search keeps specialized glyphs + unwrapped query
+      const kbCall = buildToolCall({
+        id: 'call_kb',
+        name: 'MCP Tool tool_call',
+        toolName: 'MCP Tool tool_call',
+        source: 'external_cli',
+        status: 'completed',
+        arguments: undefined,
+        structured_content: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call_kb',
+          title: 'MCP Tool tool_call',
+          kind: 'execute',
+          name: 'call_mcp_tool',
+          rawInput: {
+            ServerName: 'Kivio-server',
+            ToolName: 'tool_call',
+            Arguments: {
+              name: 'kivio_knowledge_search',
+              arguments: { query: 'plugin architecture' },
+            },
+          },
+          status: 'completed',
+          interrupted: false,
+        },
+      })
+      const kbView = render(<ToolCallBlock toolCall={kbCall} />)
+      expect(kbView.container.querySelector('img')).toBeNull()
+      expect(kbView.container.querySelector('svg[data-tool-icon="knowledge"]')).toBeInTheDocument()
+      expect(screen.getByText('Knowledge search', { exact: true })).toBeVisible()
+      expect(screen.getByText('plugin architecture', { exact: true })).toBeVisible()
+      kbView.unmount()
+
+      const webCall = buildToolCall({
+        id: 'call_web',
+        name: 'MCP Tool tool_call',
+        toolName: 'MCP Tool tool_call',
+        source: 'external_cli',
+        status: 'completed',
+        arguments: undefined,
+        structured_content: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call_web',
+          title: 'MCP Tool tool_call',
+          kind: 'execute',
+          name: 'call_mcp_tool',
+          rawInput: {
+            ServerName: 'Kivio-server',
+            ToolName: 'tool_call',
+            Arguments: {
+              name: 'kivio_web_search',
+              arguments: { query: 'antigravity acp protocol' },
+            },
+          },
+          status: 'completed',
+          interrupted: false,
+        },
+      })
+      const webView = render(<ToolCallBlock toolCall={webCall} />)
+      expect(webView.container.querySelector('img')).toBeNull()
+      expect(webView.container.querySelector('svg[data-tool-icon="web-search"]')).toBeInTheDocument()
+      expect(screen.getByText('Web search', { exact: true })).toBeVisible()
+      expect(screen.getByText('antigravity acp protocol', { exact: true })).toBeVisible()
+      webView.unmount()
+
+      // 4. Third-party MCP tool via call_mcp_tool renders GitHub display + unwrapped arguments
+      const githubCall = buildToolCall({
+        id: 'call_gh',
+        name: 'MCP Tool search_issues',
+        toolName: 'MCP Tool search_issues',
+        source: 'external_cli',
+        status: 'completed',
+        arguments: undefined,
+        result_preview: undefined,
+        structured_content: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call_gh',
+          title: 'MCP Tool search_issues',
+          kind: 'execute',
+          name: 'call_mcp_tool',
+          args: {
+            ServerName: 'github',
+            ToolName: 'search_issues',
+            Arguments: { query: 'bug' },
+          },
+          rawInput: {
+            ServerName: 'github',
+            ToolName: 'search_issues',
+            Arguments: { query: 'bug' },
+          },
+          status: 'completed',
+          interrupted: false,
+        },
+      })
+      const githubView = render(<ToolCallBlock toolCall={githubCall} defaultOpen />)
+      expect(githubView.container.querySelector('[data-tool-icon="github-brand"]')).toBeInTheDocument()
+      expect(screen.getByText('GitHub · search_issues', { exact: true })).toBeVisible()
+      expect(screen.getByText('MCP · GitHub · search_issues', { exact: true })).toBeVisible()
+      expect(screen.getAllByText('bug').length).toBeGreaterThanOrEqual(2)
+      expect(githubView.container).not.toHaveTextContent('ServerName')
+      expect(githubView.container).not.toHaveTextContent('ToolName')
+      githubView.unmount()
     })
   })
 })

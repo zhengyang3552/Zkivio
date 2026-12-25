@@ -5,6 +5,14 @@ const MAX_SCAN_DEPTH: usize = 6;
 const SKIP_DIR_NAMES: &[&str] = &[".git", "node_modules", ".svn", ".hg"];
 
 fn read_raw(path: &Path, _source: &str) -> Result<String, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|error| format!("Inspect skill {} failed: {error}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "Read skill {} failed: target must be a regular non-symlink file",
+            path.display()
+        ));
+    }
     fs::read_to_string(path)
         .map_err(|error| format!("Read skill {} failed: {error}", path.display()))
 }

@@ -18,7 +18,7 @@ spec.loader.exec_module(checker)
 class SdkBoundaryTests(unittest.TestCase):
     def metadata(self):
         return {"packages": [
-            {"name": "kivio-agent-sdk", "source": None, "manifest_path": str(checker.SDK), "license": "GPL-3.0-or-later"},
+            {"name": "kivio-agent-sdk", "source": None, "manifest_path": str(checker.SDK), "license": "MIT"},
             {"name": "kivio-agent-sdk-consumer", "source": None, "manifest_path": str(checker.CONSUMER)},
             {"name": "reqwest", "source": "registry+https://github.com/rust-lang/crates.io-index"},
         ]}
@@ -48,6 +48,20 @@ class SdkBoundaryTests(unittest.TestCase):
         metadata["resolve"]["nodes"].pop()
         checker.check_metadata(metadata)
 
+    def test_coding_is_allowed_only_when_explicitly_enabled(self):
+        metadata = self.metadata()
+        metadata["packages"][0]["id"] = "sdk"
+        metadata["packages"].append({"id": "ignore", "name": "ignore", "source": "registry+example"})
+        metadata["resolve"] = {"nodes": [{"id": "sdk", "features": ["coding"]}, {"id": "ignore", "features": []}]}
+        with self.assertRaisesRegex(ValueError, "must not enable coding"):
+            checker.check_metadata(metadata)
+        checker.check_metadata(metadata, allow_coding=True)
+        metadata["resolve"]["nodes"][0]["features"] = []
+        with self.assertRaisesRegex(ValueError, "requires the SDK coding feature"):
+            checker.check_metadata(metadata, allow_coding=True)
+        metadata["resolve"]["nodes"].pop()
+        checker.check_metadata(metadata)
+
     def test_mcp_does_not_allow_desktop_dependencies(self):
         metadata = self.metadata()
         metadata["packages"].append({"name": "tauri", "source": "registry+example"})
@@ -62,8 +76,8 @@ class SdkBoundaryTests(unittest.TestCase):
 
     def test_changed_sdk_license_is_rejected(self):
         metadata = self.metadata()
-        metadata["packages"][0]["license"] = "MIT"
-        with self.assertRaisesRegex(ValueError, "retain its GPL"):
+        metadata["packages"][0]["license"] = "GPL-3.0-or-later"
+        with self.assertRaisesRegex(ValueError, "retain its MIT"):
             checker.check_metadata(metadata)
 
     def test_package_requires_original_license_and_readme(self):

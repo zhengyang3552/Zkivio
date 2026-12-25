@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { open } from '@tauri-apps/plugin-dialog'
 import { invoke } from '@tauri-apps/api/core'
@@ -68,5 +68,28 @@ describe('DeepSeek search settings', () => {
     fireEvent.click(nav.getByRole('button', { name: 'Brave' }))
     expect(screen.getByText(i18n.zh.webSearchFetchUnsupported)).toBeTruthy()
     expect(screen.getAllByRole('button', { name: i18n.zh.webSearchSetDefault })).toHaveLength(1)
+  })
+
+  it('discards stale in-flight test search results when credentials change', async () => {
+    let resolveTest!: (value: unknown) => void
+    vi.mocked(invoke).mockImplementationOnce(() => new Promise((resolve) => { resolveTest = resolve }))
+    const base = {
+      enabled: true,
+      provider: 'exa' as const,
+      tavilyApiKey: '',
+      exaApiKey: 'old-key',
+      maxResults: 5,
+      searchDepth: 'basic' as const,
+    }
+    const { rerender } = render(<WebSearchPanel t={i18n.zh} onChange={vi.fn()} webSearch={base} />)
+    fireEvent.change(screen.getByPlaceholderText(i18n.zh.webSearchTestPlaceholder), { target: { value: 'hello' } })
+    fireEvent.click(screen.getByRole('button', { name: i18n.zh.webSearchTestRun }))
+
+    // Credentials change while test request is still in-flight
+    rerender(<WebSearchPanel t={i18n.zh} onChange={vi.fn()} webSearch={{ ...base, exaApiKey: 'new-key' }} />)
+    await act(async () => {
+      resolveTest({ success: true, results: [{ title: 'Stale Result', url: 'https://stale.example' }] })
+    })
+    expect(screen.queryByText('Stale Result')).toBeNull()
   })
 })

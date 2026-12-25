@@ -14,12 +14,8 @@ const MAX_QUERY_LENGTH: usize = 256;
 const MAX_SEARCH_RESULTS: usize = 5;
 const MAX_SEARCH_ENTRY_BYTES: usize = 12 * 1024;
 
-pub(super) fn discovery_definitions(scope: ToolScope, schedules: bool) -> [Value; 2] {
-    let services = if matches!(scope, ToolScope::Voice) {
-        " Search by name or purpose: threads and tasks (kivio_thread_*, delegate_task, task_status, task_cancel) and Bots creation/collaboration (bot_send)."
-    } else {
-        " Search by name or purpose: threads and tasks (kivio_thread_*, create_threads, task_cancel), Bots creation/items/memory/messaging (bot_send, bot_items, bot_memory_forget), canvas automations (automation), projects, Git worktrees and workflows (kivio_project_*, kivio_worktree_*, kivio_background_*, kivio_workflow), HTML and live browser preview (html_preview, html_render, kivio_preview), GitHub PRs, issues, review guides and CI (pull_request_*, link_pull_request, watch_pull_request, ci_*, *_issue*), mobile devices and simulators (device_*), secrets (request_secret), user messages and attachments (send_to_user, kivio_attachment_*), structured output (kivio_submit_output), linked environments (kivio_environment_links), Kivio settings/theme (kivio_environment, kivio_theme), and configured services (kivio_web_search, kivio_web_fetch, kivio_knowledge_search, kivio_generate_image)."
-    };
+pub(super) fn discovery_definitions(_scope: ToolScope, schedules: bool) -> [Value; 2] {
+    let services = " Search by name or purpose: threads and tasks (kivio_thread_*, create_threads, task_cancel), Bots creation/items/memory/messaging (bot_send, bot_items, bot_memory_forget), canvas automations (automation), projects, Git worktrees and workflows (kivio_project_*, kivio_worktree_*, kivio_background_*, kivio_workflow), HTML and live browser preview (html_preview, html_render, kivio_preview), GitHub PRs, issues, review guides and CI (pull_request_*, link_pull_request, watch_pull_request, ci_*, *_issue*), secrets (request_secret), user messages and attachments (send_to_user, kivio_attachment_*), structured output (kivio_submit_output), linked environments (kivio_environment_links), Kivio settings/theme (kivio_environment, kivio_theme), and configured services (kivio_web_search, kivio_web_fetch, kivio_knowledge_search, kivio_generate_image).";
     let schedule_hint = if schedules {
         " Search for schedule to manage this chat's scheduled tasks and reminders."
     } else {
@@ -101,7 +97,6 @@ impl ToolCatalog {
                     }
                 }
             }
-            ToolScope::Voice => {}
         }
         catalog.searchable.extend(searchable);
         catalog
@@ -124,12 +119,11 @@ impl ToolCatalog {
             .any(|tool| tool["name"] == Tool::Schedule.name())
     }
 
-    pub(super) fn listed(&self, scope: ToolScope) -> Vec<&Value> {
+    pub(super) fn listed(&self, _scope: ToolScope) -> Vec<&Value> {
         let orchestration = self.searchable.iter().filter(|tool| {
-            !matches!(scope, ToolScope::Voice)
-                && tool["name"]
-                    .as_str()
-                    .is_some_and(|name| CHAT_ORCHESTRATION_TOOLS.contains(&name))
+            tool["name"]
+                .as_str()
+                .is_some_and(|name| CHAT_ORCHESTRATION_TOOLS.contains(&name))
         });
         self.direct_only.iter().chain(orchestration).collect()
     }
@@ -224,11 +218,6 @@ impl ToolCatalog {
                                         | "task_status"
                                         | "task_cancel"
                                 ) =>
-                            {
-                                6
-                            }
-                            "simulator" | "emulator" | "android" | "ios"
-                                if name.starts_with("device_") =>
                             {
                                 6
                             }
@@ -684,7 +673,7 @@ mod tests {
         assert!(top_names("pr")[0].contains("pull_request"));
         assert_eq!(top_names("password")[0], "request_secret");
         assert!(top_names("subagent").contains(&"delegate_task".to_string()));
-        assert!(top_names("emulator")[0].starts_with("device_"));
+        assert_eq!(top_names("reminder")[0], "schedule");
         assert!(top_names("browser").contains(&html_render::live::NAME.to_string()));
         assert!(top_names("ci")[0].starts_with("ci_"));
 

@@ -1,7 +1,8 @@
 import { act, renderHook } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { dismissNotice, getNotices } from '../../components/appNoticeStore'
 import { chatApi } from '../api'
-import { persistLastChatModelToSettings, saveLastThinkingLevel, saveLastWebSearchMode } from '../composerPreferences'
+import { persistLastChatModelToSettings, saveLastThinkingLevel, saveLastWebSearchMode } from '../composer/composerPreferences'
 import { saveLastModel } from '../../data/chatModelPreference'
 import { saveLastAgentRuntime } from '../lastAgentRuntime'
 import type { AgentRuntimeConfig, Conversation } from '../types'
@@ -18,7 +19,7 @@ vi.mock('../api', () => ({
     continueGoal: vi.fn(),
   },
 }))
-vi.mock('../composerPreferences', () => ({
+vi.mock('../composer/composerPreferences', () => ({
   persistLastChatModelToSettings: vi.fn(async () => {}),
   saveLastThinkingLevel: vi.fn(),
   saveLastWebSearchMode: vi.fn(),
@@ -69,6 +70,7 @@ function setup(current: Conversation | null = conversation(), activeAgentRuntime
 
 beforeEach(() => {
   vi.clearAllMocks()
+  for (const notice of getNotices()) dismissNotice(notice.id)
   vi.spyOn(console, 'error').mockImplementation(() => {})
 })
 
@@ -104,9 +106,11 @@ describe('useConversationMetaMutations: metadata fields', () => {
     mockUpdate.mockRejectedValue(new Error('nope'))
     const { result, setStreamErrorForConversation } = setup()
     await act(async () => { await result.current.changeAdditionalDirectories([]) })
-    expect(setStreamErrorForConversation).toHaveBeenCalledWith('c1', 'nope')
-    setStreamErrorForConversation.mockClear()
+    expect(getNotices()).toContainEqual(expect.objectContaining({ tone: 'error', message: 'nope' }))
+    expect(setStreamErrorForConversation).not.toHaveBeenCalled()
+    for (const notice of getNotices()) dismissNotice(notice.id)
     await act(async () => { await result.current.changeKnowledgeBaseIds(['kb']) })
+    expect(getNotices()).toHaveLength(0)
     expect(setStreamErrorForConversation).not.toHaveBeenCalled()
   })
 
@@ -138,7 +142,8 @@ describe('useConversationMetaMutations: runtime', () => {
       conversation({ goal_state: { status: 'active' } } as Partial<Conversation>),
     )
     await act(async () => { await result.current.changeRuntime(EXTERNAL) })
-    expect(setStreamErrorForConversation).toHaveBeenCalledWith('c1', '会话正在生成')
+    expect(getNotices()).toContainEqual(expect.objectContaining({ tone: 'error', message: '会话正在生成' }))
+    expect(setStreamErrorForConversation).not.toHaveBeenCalled()
     expect(applyConversationMeta).not.toHaveBeenCalled()
     expect(draft.setAgentRuntime).not.toHaveBeenCalled()
     expect(saveLastAgentRuntime).not.toHaveBeenCalled()

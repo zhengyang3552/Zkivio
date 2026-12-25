@@ -1,3 +1,9 @@
+import { withPinnedEnvironmentOwner } from '../api/environmentIpc'
+import {
+  environmentScopeKey,
+  environmentView,
+  subscribeEnvironmentView,
+} from '../api/environmentView'
 import { chatApi } from './api'
 import type { CliImportResult } from './types'
 import { createWindowStore } from '../utils/windowStore'
@@ -19,6 +25,8 @@ type CliImportStoreState = {
   byProject: Record<string, CliImportOperation>
 }
 
+const EMPTY_CLI_IMPORT_STATE: CliImportStoreState = { byProject: {} }
+
 function emptyCliImportOperation(): CliImportOperation {
   return {
     phase: 'idle',
@@ -36,9 +44,37 @@ export function cliImportItemKey(item: CliImportItem): string {
   return `${item.agentId}::${item.sessionId}`
 }
 
-export const cliImportStore = createWindowStore<CliImportStoreState>({ byProject: {} })
+export const cliImportStore = createWindowStore<CliImportStoreState>(EMPTY_CLI_IMPORT_STATE)
 
+const partitions = new Map<string, CliImportStoreState>()
 let flightEpoch = 0
+
+function getScopeState(scopeKey: string): CliImportStoreState {
+  let state = partitions.get(scopeKey)
+  if (!state) {
+    state = EMPTY_CLI_IMPORT_STATE
+    partitions.set(scopeKey, state)
+  }
+  return state
+}
+
+function updateScopeState(
+  scopeKey: string,
+  recipe: (state: CliImportStoreState) => CliImportStoreState,
+) {
+  const prev = getScopeState(scopeKey)
+  const next = recipe(prev)
+  partitions.set(scopeKey, next)
+  if (scopeKey === environmentScopeKey()) {
+    cliImportStore.setState(() => next)
+  }
+}
+
+subscribeEnvironmentView(() => {
+  const nextKey = environmentScopeKey()
+  const active = partitions.get(nextKey) ?? EMPTY_CLI_IMPORT_STATE
+  cliImportStore.setState(() => active)
+})
 
 function dedupeItems(items: CliImportItem[]): CliImportItem[] {
   const seen = new Set<string>()
@@ -67,10 +103,12 @@ function writeProject(
 export function startCliImport(projectId: string, items: CliImportItem[]): Promise<void> {
   const deduped = dedupeItems(items)
   if (!projectId || deduped.length === 0) return Promise.resolve()
+  const owner = environmentView()
+  const scopeKey = environmentScopeKey(owner)
   const epoch = flightEpoch
-  return cliImportStore.run(`import:${epoch}:${projectId}`, async () => {
+  return cliImportStore.run(`import:${epoch}:${scopeKey}:${projectId}`, async () => {
     if (flightEpoch !== epoch) return
-    cliImportStore.setState((state) => {
+    updateScopeState(scopeKey, (state) => {
       const current = state.byProject[projectId] ?? emptyCliImportOperation()
       return writeProject(state, projectId, {
         ...current,
@@ -82,11 +120,13 @@ export function startCliImport(projectId: string, items: CliImportItem[]): Promi
       })
     })
     try {
-      const result = await chatApi.importCliSessions(projectId, deduped)
+      const result = await withPinnedEnvironmentOwner(owner, () =>
+        chatApi.importCliSessions(projectId, deduped),
+      )
       if (flightEpoch !== epoch) return
       const importedIds = (result.imported ?? []).map((item) => item.conversationId)
       const failures = result.failures ?? []
-      cliImportStore.setState((state) => {
+      updateScopeState(scopeKey, (state) => {
         const current = state.byProject[projectId] ?? emptyCliImportOperation()
         return writeProject(state, projectId, {
           ...current,
@@ -100,7 +140,7 @@ export function startCliImport(projectId: string, items: CliImportItem[]): Promi
       })
     } catch (err) {
       if (flightEpoch !== epoch) return
-      cliImportStore.setState((state) => {
+      updateScopeState(scopeKey, (state) => {
         const current = state.byProject[projectId] ?? emptyCliImportOperation()
         return writeProject(state, projectId, {
           ...current,
@@ -117,7 +157,8 @@ export function startCliImport(projectId: string, items: CliImportItem[]): Promi
 }
 
 export function markCliImportNotified(projectId: string, generation: number) {
-  cliImportStore.setState((state) => {
+  const scopeKey = environmentScopeKey()
+  updateScopeState(scopeKey, (state) => {
     const current = state.byProject[projectId]
     if (!current || current.phase === 'running' || current.settledGeneration !== generation) return state
     if (current.notifiedGeneration === generation) return state
@@ -126,7 +167,8 @@ export function markCliImportNotified(projectId: string, generation: number) {
 }
 
 export function markCliImportRefreshed(projectId: string, generation: number) {
-  cliImportStore.setState((state) => {
+  const scopeKey = environmentScopeKey()
+  updateScopeState(scopeKey, (state) => {
     const current = state.byProject[projectId]
     if (!current || current.phase === 'running' || current.settledGeneration !== generation) return state
     if (current.refreshedGeneration === generation) return state
@@ -135,7 +177,8 @@ export function markCliImportRefreshed(projectId: string, generation: number) {
 }
 
 export function finishCliImportSuccess(projectId: string, generation: number) {
-  cliImportStore.setState((state) => {
+  const scopeKey = environmentScopeKey()
+  updateScopeState(scopeKey, (state) => {
     const current = state.byProject[projectId]
     if (!current || current.phase === 'running' || current.settledGeneration !== generation) return state
     const byProject = { ...state.byProject }
@@ -146,5 +189,6 @@ export function finishCliImportSuccess(projectId: string, generation: number) {
 
 export function resetCliImportStoreForTests() {
   flightEpoch += 1
-  cliImportStore.setState({ byProject: {} })
+  partitions.clear()
+  cliImportStore.setState(EMPTY_CLI_IMPORT_STATE)
 }

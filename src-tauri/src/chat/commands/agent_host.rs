@@ -80,6 +80,7 @@ impl ChatAgentHost {
         phase: &str,
         trigger: Option<&str>,
         boundary: Option<&CompactionBoundaryRecord>,
+        error: Option<&str>,
     ) {
         emit_chat_compaction_state(
             &self.app,
@@ -88,6 +89,7 @@ impl ChatAgentHost {
             phase,
             trigger,
             boundary,
+            error,
         );
     }
     fn begin_context_request(
@@ -218,6 +220,7 @@ impl crate::chat::agent::events::AgentEventSink for ChatAgentHost {
                 phase,
                 trigger,
                 boundary,
+                error,
             } => self.emit_compaction_status(
                 id.conversation_id,
                 phase,
@@ -226,6 +229,7 @@ impl crate::chat::agent::events::AgentEventSink for ChatAgentHost {
                     .as_ref()
                     .map(crate::chat::agent_presentation::project_compaction)
                     .as_ref(),
+                *error,
             ),
             AgentEventKind::ContextPrepared {
                 provider_id,
@@ -384,6 +388,25 @@ impl crate::chat::tool_runtime::ApplicationHost for ChatAgentHost {
             .state::<AppState>()
             .chat_runtime()
             .set_auto_compact_failures(conversation_id, failures);
+    }
+
+    fn auto_compact_failures_for_target(&self, conversation_id: &str, target: &str) -> u32 {
+        self.app
+            .state::<AppState>()
+            .chat_runtime()
+            .auto_compact_failures_for_target(conversation_id, target)
+    }
+
+    fn set_auto_compact_failures_for_target(
+        &self,
+        conversation_id: &str,
+        target: &str,
+        failures: u32,
+    ) {
+        self.app
+            .state::<AppState>()
+            .chat_runtime()
+            .set_auto_compact_failures_for_target(conversation_id, target, failures);
     }
 
     fn tool_execution_hooks_active(&self) -> bool {

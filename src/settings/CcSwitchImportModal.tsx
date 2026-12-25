@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from 'react'
-import { createPortal } from 'react-dom'
 import { X } from 'lucide-react'
 import {
   externalCliSettingsApi,
@@ -7,8 +6,8 @@ import {
   type ImportedCcSwitchProvider,
 } from '../api/externalCliSettings'
 import { Button, IconButton } from '../components/Button'
+import { Modal } from '../components/Modal'
 import { Checkbox } from './components'
-import { useModalEscape } from './useModalEscape'
 import { i18n, type Lang } from '../components/i18n'
 
 /**
@@ -35,7 +34,6 @@ export function CcSwitchImportModal({
   const [skipped, setSkipped] = useState(0)
   const [selected, setSelected] = useState<Set<string>>(new Set())
 
-  useModalEscape(onClose)
   const [error, setError] = useState('')
   const [importing, setImporting] = useState(false)
   const request = useRef({ version: 0 })
@@ -89,23 +87,14 @@ export function CcSwitchImportModal({
     }
   }
 
-  return createPortal(
-    <div
-      className="kv-modal-backdrop kv-modal-backdrop--portal"
-      data-own-escape
-      data-tauri-drag-region="false"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose()
-      }}
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      className="max-w-lg space-y-3"
+      ariaLabel={t.externalAgentsProviderImport}
     >
-      <div
-        className="kv kv-modal max-w-lg space-y-3"
-        role="dialog"
-        aria-modal="true"
-        aria-label={t.externalAgentsProviderImport}
-        data-tauri-drag-region="false"
-      >
-        <div className="flex items-center gap-2">
+      <div className="flex items-center gap-2">
           <div className="min-w-0 flex-1">
             <h3 className="text-[14px] font-semibold">{t.externalAgentsProviderImport}</h3>
             <p className="kv-row-desc">{t.externalAgentsProviderImportHint}</p>
@@ -173,8 +162,6 @@ export function CcSwitchImportModal({
             {t.externalAgentsProviderImportConfirm.replace('{count}', String(selected.size))}
           </Button>
         </div>
-      </div>
-    </div>,
-    document.body,
+    </Modal>
   )
 }

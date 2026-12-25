@@ -1,14 +1,19 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Sparkles } from 'lucide-react'
-import { api, isTauriRuntime, type ChatToolDefinition, type ModelProvider } from '../../api/tauri'
-import { getSettingsCached } from '../../api/settingsCache'
+import { api, isTauriRuntime, type ChatToolDefinition } from '../../api/tauri'
 import { FieldBlock, Select, TextArea } from '../../settings/public/controls'
-import { isProviderEnabled, type SelectOption } from '../../settings/public/providers'
 import { useLang, useT } from '../../components/i18n'
-import { chatApi, type DetectedExternalAgent } from '../api'
 import { AgentIcon } from '../../components/AgentIcon'
-import { BotAvatar } from '../bots/BotAvatar'
-import { useBotsSnapshot } from '../bots/botsStore'
+import { BotAvatar, useBotsSnapshot } from '../public/bots'
+import {
+  buildBuiltinCombinedModelOptions,
+  ExternalAgentDiscoveryStatus,
+  ExternalCliRuntimeFields,
+  formatUnavailableAgentLabel,
+  useBuiltinModelCatalog,
+  useRuntimeAgentCatalog,
+} from '../public/runtime'
+import type { AgentRuntimeConfig } from '../public/types'
 import { isSlotEdge, normalizeAgent, toAgentData, withRuntimeKind, type NormalizedAgent } from './agentModel'
 import { isAutomationOptInTool, pruneAlwaysOnToolIds } from './agentTools'
 import type { AgentSlot, Automation, FlowNode } from '../../api/automationContracts'
@@ -45,28 +50,6 @@ function Section({
   )
 }
 
-function modelOptions(providers: ModelProvider[]): SelectOption[] {
-  const options: SelectOption[] = []
-  for (const provider of providers.filter(isProviderEnabled)) {
-    const models = provider.enabledModels.length > 0 ? provider.enabledModels : provider.availableModels
-    for (const model of models) {
-      options.push({
-        value: `${provider.id}:${model}`,
-        label: model,
-        title: `${provider.name} / ${model}`,
-      })
-    }
-  }
-  return options
-}
-
-function withOrphanOption(options: SelectOption[], value: string): SelectOption[] {
-  if (!value || options.some((option) => option.value === value)) return options
-  const orphan = { value, label: value }
-  if (options[0]?.value === '') return [options[0], orphan, ...options.slice(1)]
-  return [orphan, ...options]
-}
-
 export function AgentInspector({
   node,
   graph,
@@ -79,7 +62,8 @@ export function AgentInspector({
   slot: AgentSlot
 }) {
   const t = useT()
-  const zh = useLang() === 'zh'
+  const lang = useLang()
+  const zh = lang === 'zh'
   const botsState = useBotsSnapshot()
   const bots = botsState.bots
   const agent = normalizeAgent(node.data.agent)
@@ -121,24 +105,23 @@ export function AgentInspector({
         agent: toAgentData(next),
       },
     })
-  const [providers, setProviders] = useState<ModelProvider[]>([])
-  const [cliAgents, setCliAgents] = useState<DetectedExternalAgent[]>([])
-  const [cliModels, setCliModels] = useState<Array<{ id: string, label: string }>>([])
-  const [cliCurrentModel, setCliCurrentModel] = useState<string | null>(null)
+  const builtinCatalog = useBuiltinModelCatalog(agent.providerId ?? '')
+  const {
+    agents: allCliAgents,
+    availableAgents: availableCliAgents,
+    entries: cliAgentEntries,
+    status: cliAgentsStatus,
+    retry: retryCliAgents,
+  } = useRuntimeAgentCatalog({
+    enabled: slot === 'runtime' && isTauriRuntime(),
+    selectedExternalId: agent.runtimeKind === 'external' ? agent.externalAgentId : null,
+  })
   const [tools, setTools] = useState<ChatToolDefinition[]>([])
   const [skills, setSkills] = useState<Array<{ id: string, name: string, description?: string }>>([])
 
   useEffect(() => {
     let cancelled = false
-    void getSettingsCached()
-      .then((settings) => {
-        if (!cancelled) setProviders(settings.providers || [])
-      })
-      .catch(() => {})
     if (!isTauriRuntime()) return () => { cancelled = true }
-    void chatApi.detectExternalAgents(false).then((list) => {
-      if (!cancelled) setCliAgents(list.filter((agent) => agent.available && !agent.disabled))
-    }).catch(() => {})
     void api.chatMcpListTools().then((result) => {
       if (!cancelled) setTools(result.tools ?? [])
     }).catch(() => {})
@@ -154,41 +137,22 @@ export function AgentInspector({
     return () => { cancelled = true }
   }, [])
 
-  useEffect(() => {
-    if (agent.runtimeKind !== 'external' || !agent.externalAgentId || !isTauriRuntime()) {
-      setCliModels([])
-      setCliCurrentModel(null)
-      return
-    }
-    let cancelled = false
-    const applyModels = (result: Awaited<ReturnType<typeof chatApi.detectExternalAgentModels>>) => {
-      if (cancelled) return
-      setCliModels(result.models ?? [])
-      setCliCurrentModel(result.currentModel ?? null)
-    }
-    setCliModels([])
-    setCliCurrentModel(null)
-    void chatApi.detectExternalAgentModels(agent.externalAgentId, undefined, false, applyModels).then(applyModels).catch(() => {})
-    return () => { cancelled = true }
-  }, [agent.runtimeKind, agent.externalAgentId])
-
   const kivioModelValue = agent.providerId && agent.model
     ? `${agent.providerId}:${agent.model}`
     : ''
   const kivioModels = useMemo(
-    () => withOrphanOption(
-      [{ value: '', label: t.chatAutomationAgentModelDefault }, ...modelOptions(providers)],
+    () => buildBuiltinCombinedModelOptions(
+      builtinCatalog.providers,
       kivioModelValue,
+      t.chatAutomationAgentModelDefault,
     ),
-    [providers, kivioModelValue, t.chatAutomationAgentModelDefault],
+    [builtinCatalog.providers, kivioModelValue, t.chatAutomationAgentModelDefault],
   )
-  const cliModelOptions = useMemo(
-    () => withOrphanOption(
-      cliModels.map((model) => ({ value: model.id, label: model.label || model.id })),
-      agent.externalModel ?? '',
-    ),
-    [agent.externalModel, cliModels],
-  )
+  const externalRuntimeConfig = useMemo<AgentRuntimeConfig>(() => ({
+    kind: 'external',
+    externalAgentId: agent.externalAgentId ?? undefined,
+    externalModel: agent.externalModel ?? undefined,
+  }), [agent.externalAgentId, agent.externalModel])
 
   const toolIdsKey = agent.toolIds.join('\0')
   useEffect(() => {
@@ -246,25 +210,30 @@ export function AgentInspector({
           >
             {t.chatAutomationKivioChat}
           </button>
-          {cliAgents.map((cli) => (
-            <button
-              key={cli.id}
-              type="button"
-              role="radio"
-              aria-checked={agent.runtimeKind === 'external' && agent.externalAgentId === cli.id}
-              className={`kv-automation-runtime-chip${agent.runtimeKind === 'external' && agent.externalAgentId === cli.id ? ' is-active' : ''}`}
-              onClick={() => patch(
-                withRuntimeKind(agent, 'external', {
-                  externalAgentId: cli.id,
-                  externalModel: null,
-                }),
-                cli.name,
-              )}
-            >
-              <AgentIcon id={cli.id} size={14} />
-              {cli.name}
-            </button>
-          ))}
+          {cliAgentEntries.map((cli) => {
+            const active = agent.runtimeKind === 'external' && agent.externalAgentId === cli.id
+            const displayName = cli.available ? cli.name : formatUnavailableAgentLabel(cli.name, lang)
+            return (
+              <button
+                key={cli.id}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                title={displayName}
+                className={`kv-automation-runtime-chip${active ? ' is-active' : ''}`}
+                onClick={() => patch(
+                  withRuntimeKind(agent, 'external', {
+                    externalAgentId: cli.id,
+                    externalModel: active ? agent.externalModel : null,
+                  }),
+                  cli.name,
+                )}
+              >
+                <AgentIcon id={cli.id} size={14} className={cli.available ? undefined : 'opacity-45'} />
+                {displayName}
+              </button>
+            )
+          })}
           {bots.map((bot) => {
             const active = agent.runtimeKind === 'bot' && agent.botId === bot.id
             return (
@@ -282,6 +251,14 @@ export function AgentInspector({
             )
           })}
         </div>
+        {isTauriRuntime() && (
+          <ExternalAgentDiscoveryStatus
+            status={cliAgentsStatus}
+            availableCount={availableCliAgents.length}
+            retry={retryCliAgents}
+            hintClassName="kv-automation-inspector-note"
+          />
+        )}
         {agent.runtimeKind === 'bot' ? (
           <p className="kv-automation-inspector-note">
             {selectedBot
@@ -313,14 +290,22 @@ export function AgentInspector({
           </FieldBlock>
         ) : (
           <FieldBlock label={t.chatAutomationAgentModel}>
-            <Select
-              value={agent.externalModel || cliCurrentModel || ''}
-              placeholder={t.chatSelectModel}
-              onChange={(value) => patch(withRuntimeKind(
-                { ...agent, externalModel: value || null },
+            <ExternalCliRuntimeFields
+              key={agent.externalAgentId ?? 'external'}
+              runtime={externalRuntimeConfig}
+              agents={allCliAgents}
+              readOnly={!isTauriRuntime()}
+              modelOnly
+              modelLabel={t.chatAutomationAgentModel}
+              onChange={(nextRuntime) => patch(withRuntimeKind(
+                {
+                  ...agent,
+                  externalModel: nextRuntime.externalModel && nextRuntime.externalModel !== 'default'
+                    ? nextRuntime.externalModel
+                    : null,
+                },
                 'external',
               ))}
-              options={cliModelOptions}
             />
           </FieldBlock>
         )}

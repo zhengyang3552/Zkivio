@@ -65,19 +65,34 @@ type AgentScan = { agents: DetectedExternalAgent[]; status: 'loading' | 'ready' 
 const emptyScan: AgentScan = { agents: [], status: 'loading' }
 const readEmptyScan = () => emptyScan
 const noScan = () => () => {}
+const AGENT_SCAN_TTL_MS = 120_000
+const MAX_SESSION_AGENT_SCANS = 16
+const sessionAgentScans = new Map<number, { agents: DetectedExternalAgent[]; checkedAt: number }>()
+
+function rememberSessionAgentScan(session: number, agents: DetectedExternalAgent[], checkedAt: number) {
+  if (session <= 0) return
+  sessionAgentScans.delete(session)
+  sessionAgentScans.set(session, { agents, checkedAt })
+  if (sessionAgentScans.size > MAX_SESSION_AGENT_SCANS) {
+    sessionAgentScans.delete(sessionAgentScans.keys().next().value!)
+  }
+}
 
 function createAgentScan(session: number) {
   const owner = environmentView()
   const listeners = new Set<() => void>()
-  let snapshot = emptyScan
-  let checked = 0
+  const warm = session > 0 ? sessionAgentScans.get(session) : undefined
+  let snapshot: AgentScan = warm ? { agents: warm.agents, status: 'ready' } : emptyScan
+  let checked = warm ? warm.checkedAt : 0
   let requestedAgent: string | null | undefined
   let revision = 0
+  let activeRequest = 0
   let stop: Promise<(() => void) | undefined> | undefined
   const current = () => listeners.size > 0 && session === environmentReadScope() && owner === environmentView()
   function publish(value: AgentScan) {
     snapshot = value
     checked = value.status === 'ready' ? Date.now() : 0
+    if (value.status === 'ready') rememberSessionAgentScan(session, value.agents, checked)
     for (const listener of listeners) listener()
   }
   return {
@@ -90,6 +105,8 @@ function createAgentScan(session: number) {
         const subscription = onExternalAgentsUpdated(agents => {
           if (!current() || stop !== subscription) return
           revision++
+          activeRequest = 0
+          invalidateConfirmedCatalogsForSession(session)
           publish({ agents, status: 'ready' })
         }).catch(() => undefined)
         stop = subscription
@@ -98,8 +115,20 @@ function createAgentScan(session: number) {
         listeners.delete(listener)
         if (listeners.size) return
         revision++
-        snapshot = emptyScan
-        checked = 0
+        activeRequest = 0
+        if (session <= 0) {
+          snapshot = emptyScan
+          checked = 0
+          requestedAgent = undefined
+        } else if (snapshot.status === 'loading') {
+          // A scan was cancelled mid-flight (e.g. StrictMode double-mount or route
+          // change). Never leave a live session stranded in `loading`: restore the
+          // last confirmed snapshot if any, or reset to `emptyScan` so remount retries.
+          const remembered = sessionAgentScans.get(session)
+          snapshot = remembered ? { agents: remembered.agents, status: 'ready' } : emptyScan
+          checked = remembered ? remembered.checkedAt : 0
+          requestedAgent = undefined
+        }
         void stop?.then(unlisten => unlisten?.())
         stop = undefined
       }
@@ -109,14 +138,17 @@ function createAgentScan(session: number) {
       // A draft scan can predate installation of the CLI bound to a saved
       // conversation. Recheck a missing agent once, not on every row switch.
       const missing = expected && expected !== requestedAgent && !snapshot.agents.some(agent => agent.id === expected)
-      if (!force && snapshot !== emptyScan && (snapshot.status === 'loading' ||
-        (!missing && snapshot.status === 'ready' && Date.now() - checked < 15_000))) return
+      if (!force && (activeRequest !== 0 ||
+        (!missing && snapshot.status === 'ready' && Date.now() - checked < AGENT_SCAN_TTL_MS))) return
       requestedAgent = expected
       const request = ++revision
+      activeRequest = request
       publish({ ...snapshot, status: 'loading' })
       void chatApi.detectExternalAgents(force, conversationId).then(agents => {
+        if (activeRequest === request) activeRequest = 0
         if (current() && revision === request) publish({ agents, status: 'ready' })
       }, () => {
+        if (activeRequest === request) activeRequest = 0
         if (current() && revision === request) publish({ agents: [], status: 'failed' })
       })
     },
@@ -193,7 +225,41 @@ export interface ExternalModelCatalog {
 // Never persist CLI configuration. Park confirmed display lists only, and
 // verify them on remount before they can resolve a conversation's defaults.
 const sessionPreviews = new Map<string, { result: ExternalAgentModels; expires: number }>()
+const sessionConfirmedCatalogs = new Map<string, { session: number; result: ExternalAgentModels; confirmedAt: number }>()
+const MAX_PREVIEW_ENTRIES = 32
+const MAX_CONFIRMED_CATALOGS = 32
+const CATALOG_FRESH_MS = 180_000
+const PREVIEW_TTL_MS = 300_000
 const MENU_RECHECK_MS = 30_000
+
+function invalidateConfirmedCatalogsForSession(session: number) {
+  for (const [key, entry] of sessionConfirmedCatalogs) {
+    if (entry.session === session) sessionConfirmedCatalogs.delete(key)
+  }
+}
+
+function setBoundedPreview(
+  store: Map<string, { result: ExternalAgentModels; expires: number }>,
+  key: string,
+  result: ExternalAgentModels,
+) {
+  store.delete(key)
+  store.set(key, { result: { ...result, refreshing: true }, expires: Date.now() + PREVIEW_TTL_MS })
+  if (store.size > MAX_PREVIEW_ENTRIES) store.delete(store.keys().next().value!)
+}
+
+function setConfirmedCatalog(
+  store: Map<string, { session: number; result: ExternalAgentModels; confirmedAt: number }>,
+  key: string,
+  session: number,
+  result: ExternalAgentModels,
+) {
+  store.delete(key)
+  store.set(key, { session, result, confirmedAt: Date.now() })
+  if (store.size > MAX_CONFIRMED_CATALOGS) {
+    store.delete(store.keys().next().value!)
+  }
+}
 
 type CatalogProbe = {
   scope: string
@@ -214,30 +280,59 @@ export function useExternalModelCatalog({
   agentRuntime,
   conversationId,
   projectId,
+  conversationProjectId,
+  worktreePath,
   readOnly = false,
   onModelChange,
 }: {
   agentRuntime: AgentRuntimeConfig
   conversationId?: string | null
   projectId?: string | null
+  /** 已加载/已知对话所属项目（null 表示无项目全局目录，undefined 表示未提供需按对话隔离）。 */
+  conversationProjectId?: string | null
+  /** 独立 worktree 路径；同一项目下不同 worktree 可能有不同配置。 */
+  worktreePath?: string | null
   readOnly?: boolean
   onModelChange: ExternalModelChange
 }): ExternalModelCatalog {
   const t = useT()
   const agentId = agentRuntime.kind === 'external' ? agentRuntime.externalAgentId ?? null : null
   const session = useSyncExternalStore(subscribeReadScope, environmentReadScope)
-  const scope = agentId ? JSON.stringify([session, agentId, conversationId ?? null, projectId ?? null, agentRuntime.externalAgentPreset ?? null]) : null
+  const viewRevision = environmentView().revision
+  const preset = agentRuntime.externalAgentPreset ?? null
+  // 同设备同项目（或同样无项目且无独立 worktree）的不同对话在后端对应同一个 cwd，
+  // 共享一份目录缓存，避免在同一台设备上跨对话切回时反复探测。
+  const cwdScope = !conversationId
+    ? ['project', projectId ?? null]
+    : conversationProjectId !== undefined
+      ? ['cwd', conversationProjectId ?? null, worktreePath ?? null]
+      : ['conversation', conversationId]
+  const scope = agentId ? JSON.stringify([session, viewRevision, agentId, cwdScope, preset]) : null
+  const previewKey = agentId ? JSON.stringify([session, 'scope', agentId, cwdScope, preset]) : null
+  const agentPreviewKey = agentId ? JSON.stringify([session, 'agent', agentId, preset]) : null
   const lastConfirmed = useRef<{ scope: string; at: number }>()
   const previews = useMemo(() => session > 0 ? sessionPreviews : new Map<string, { result: ExternalAgentModels; expires: number }>(), [session])
-  const preview = scope ? previews.get(scope) : undefined
-  const cachedResult = preview && preview.expires > Date.now() ? preview.result : null
+  const confirmedStore = useMemo(
+    () => session > 0 ? sessionConfirmedCatalogs : new Map<string, { session: number; result: ExternalAgentModels; confirmedAt: number }>(),
+    [session],
+  )
+  const now = Date.now()
+  const confirmedEntry = scope ? confirmedStore.get(scope) : undefined
+  const freshConfirmed = confirmedEntry && now - confirmedEntry.confirmedAt < CATALOG_FRESH_MS
+    ? confirmedEntry.result
+    : null
+  const exactPreview = previewKey ? previews.get(previewKey) : undefined
+  const agentPreview = agentPreviewKey ? previews.get(agentPreviewKey) : undefined
+  const cachedResult = freshConfirmed
+    ?? (exactPreview && exactPreview.expires > now ? exactPreview.result : null)
+    ?? (agentPreview && agentPreview.expires > now ? agentPreview.result : null)
   const [probe, setProbe] = useState<CatalogProbe | null>(null)
   const activeProbe = probe?.scope === scope ? probe : null
   const result = activeProbe?.result ?? cachedResult
   const models = result?.models ?? EMPTY_MODELS
   const reasoningOptions = result?.reasoningOptions ?? EMPTY_REASONING_OPTIONS
   const reasoningByModel = result?.reasoningByModel ?? EMPTY_REASONING_BY_MODEL
-  const loading = !!scope && !readOnly && (activeProbe?.loading ?? true)
+  const loading = !!scope && !readOnly && (activeProbe ? activeProbe.loading : !freshConfirmed)
   const probeError = activeProbe?.error ?? result?.probeError ?? null
   const source = activeProbe?.error != null ? 'fallback' : result?.source ?? 'probed'
   const modelsReqIdRef = useRef(0)
@@ -249,62 +344,83 @@ export function useExternalModelCatalog({
     onModelChangeRef.current = onModelChange
   }, [agentRuntime, onModelChange])
 
+  const syncConversationDefaults = useCallback((resolvedResult: ExternalAgentModels, selection: number) => {
+    if (!agentId || resolvedResult.refreshing || resolvedResult.source === 'fallback' || selection !== modelSelectionRef.current) return
+    // 自动同步 CLI 当前配置：仅当用户未显式选择（externalModel 空 / 'default'）时。
+    const rt = runtimeRef.current
+    const explicitModel = !!concreteCliModelId(rt.externalModel)
+    const effectiveModel = explicitModel ? rt.externalModel : resolvedResult.currentModel
+    const effectiveLabel = resolvedResult.models.find((m) => m.id === effectiveModel)?.label
+    if (explicitModel && splitLegacyAntigravityModel(agentId, rt.externalModel, resolvedResult.models, resolvedResult.reasoningByModel)) {
+      return
+    }
+    if (modelIncludesEffort(agentId, effectiveModel, effectiveLabel)) {
+      const nextModel = explicitModel ? rt.externalModel! : resolvedResult.models.some((m) => m.id === effectiveModel)
+        ? effectiveModel! : rt.externalModel ?? 'default'
+      if (nextModel !== (rt.externalModel ?? 'default') || rt.externalReasoning != null) {
+        onModelChangeRef.current(nextModel, null, undefined, 'catalog')
+      }
+      return
+    }
+    if (explicitModel) return
+    const cur = resolvedResult.currentModel
+    // 当前模型是列表里可选的真实 id（grok / codex）才回填 externalModel；claude 的 resolved
+    // model 不在别名目录里，不回填（发送仍走 CLI 默认），仅由显示层展示其名字。
+    const selectable = !!cur && resolvedResult.models.some((m) => m.id === cur)
+    const nextModel = selectable ? (cur as string) : rt.externalModel ?? 'default'
+    const explicitReasoning = !!rt.externalReasoning && rt.externalReasoning !== 'default'
+    // 回填当前档位：只认「确实在该模型档位列表里」的值（真相源是 reasoningByModel / reasoningOptions）。
+    const probedReasoning = resolvedResult.currentReasoning
+    const activeOpts = cur && Object.prototype.hasOwnProperty.call(resolvedResult.reasoningByModel ?? {}, cur)
+      ? resolvedResult.reasoningByModel[cur] ?? EMPTY_REASONING_OPTIONS
+      : resolvedResult.reasoningOptions
+    const saneReasoning = probedReasoning && activeOpts.some((o) => o.id === probedReasoning)
+      ? probedReasoning
+      : null
+    const nextReasoning = !explicitReasoning && saneReasoning ? saneReasoning : rt.externalReasoning ?? null
+    if (nextModel !== (rt.externalModel ?? 'default') || nextReasoning !== (rt.externalReasoning ?? null)) {
+      onModelChangeRef.current(nextModel, nextReasoning, rt.externalServiceTier ?? undefined, 'catalog')
+    }
+  }, [agentId])
+
   const loadModels = useCallback(
-    (force?: boolean) => {
+    (force?: boolean, bypassClientCache = false) => {
       if (!agentId || !scope || readOnly) return
-      const reqId = ++modelsReqIdRef.current
       const selection = modelSelectionRef.current
-      const remembered = previews.get(scope)
-      const saved = remembered && remembered.expires > Date.now() ? remembered.result : null
+      if (!force && !bypassClientCache) {
+        const confirmed = confirmedStore.get(scope)
+        if (confirmed && Date.now() - confirmed.confirmedAt < CATALOG_FRESH_MS) {
+          lastConfirmed.current = { scope, at: confirmed.confirmedAt }
+          setProbe((prev) => (
+            prev?.scope === scope && prev.result === confirmed.result && !prev.loading && prev.error === null
+              ? prev
+              : { scope, result: confirmed.result, loading: false, error: null }
+          ))
+          syncConversationDefaults(confirmed.result, selection)
+          return
+        }
+      }
+      const reqId = ++modelsReqIdRef.current
+      const readTime = Date.now()
+      const rememberedExact = previewKey ? previews.get(previewKey) : undefined
+      const rememberedAgent = agentPreviewKey ? previews.get(agentPreviewKey) : undefined
+      const saved = (rememberedExact && rememberedExact.expires > readTime ? rememberedExact.result : null)
+        ?? (rememberedAgent && rememberedAgent.expires > readTime ? rememberedAgent.result : null)
       setProbe((prev) => ({ scope, result: prev?.scope === scope ? prev.result : saved, loading: true, error: null }))
       const applyResult = (result: ExternalAgentModels) => {
         if (modelsReqIdRef.current !== reqId || environmentReadScope() !== session) return
         if (!result.refreshing) {
-          previews.delete(scope)
+          if (previewKey) previews.delete(previewKey)
           if (result.models.length && result.source === 'probed') {
             lastConfirmed.current = { scope, at: Date.now() }
-            previews.set(scope, { result: { ...result, refreshing: true }, expires: Date.now() + 300_000 })
-            if (previews.size > 16) previews.delete(previews.keys().next().value!)
+            setConfirmedCatalog(confirmedStore, scope, session, result)
+            if (previewKey) setBoundedPreview(previews, previewKey, result)
+            if (agentPreviewKey) setBoundedPreview(previews, agentPreviewKey, result)
           }
         }
         setProbe({ scope, result, loading: !!result.refreshing, error: null })
         // A saved catalog may be displayed, but cannot change the conversation's configuration.
-        if (result.refreshing || result.source === 'fallback' || selection !== modelSelectionRef.current) return
-        // 自动同步 CLI 当前配置：仅当用户未显式选择（externalModel 空 / 'default'）时。
-        const rt = runtimeRef.current
-        const explicitModel = !!concreteCliModelId(rt.externalModel)
-        const effectiveModel = explicitModel ? rt.externalModel : result.currentModel
-        const effectiveLabel = result.models.find((m) => m.id === effectiveModel)?.label
-        if (explicitModel && splitLegacyAntigravityModel(agentId, rt.externalModel, result.models, result.reasoningByModel)) {
-          return
-        }
-        if (modelIncludesEffort(agentId, effectiveModel, effectiveLabel)) {
-          const nextModel = explicitModel ? rt.externalModel! : result.models.some((m) => m.id === effectiveModel)
-            ? effectiveModel! : rt.externalModel ?? 'default'
-          if (nextModel !== (rt.externalModel ?? 'default') || rt.externalReasoning != null) {
-            onModelChangeRef.current(nextModel, null, undefined, 'catalog')
-          }
-          return
-        }
-        if (explicitModel) return
-        const cur = result.currentModel
-        // 当前模型是列表里可选的真实 id（grok / codex）才回填 externalModel；claude 的 resolved
-        // model 不在别名目录里，不回填（发送仍走 CLI 默认），仅由显示层展示其名字。
-        const selectable = !!cur && result.models.some((m) => m.id === cur)
-        const nextModel = selectable ? (cur as string) : rt.externalModel ?? 'default'
-        const explicitReasoning = !!rt.externalReasoning && rt.externalReasoning !== 'default'
-        // 回填当前档位：只认「确实在该模型档位列表里」的值（真相源是 reasoningByModel / reasoningOptions）。
-        const probedReasoning = result.currentReasoning
-        const activeOpts = cur && Object.prototype.hasOwnProperty.call(result.reasoningByModel ?? {}, cur)
-          ? result.reasoningByModel[cur] ?? EMPTY_REASONING_OPTIONS
-          : result.reasoningOptions
-        const saneReasoning = probedReasoning && activeOpts.some((o) => o.id === probedReasoning)
-          ? probedReasoning
-          : null
-        const nextReasoning = !explicitReasoning && saneReasoning ? saneReasoning : rt.externalReasoning ?? null
-        if (nextModel !== (rt.externalModel ?? 'default') || nextReasoning !== (rt.externalReasoning ?? null)) {
-          onModelChangeRef.current(nextModel, nextReasoning, rt.externalServiceTier ?? undefined, 'catalog')
-        }
+        syncConversationDefaults(result, selection)
       }
       return chatApi
         .detectExternalAgentModels(agentId, projectId ? { projectId } : conversationId, force, saved ? undefined : applyResult)
@@ -317,7 +433,7 @@ export function useExternalModelCatalog({
           }))
         })
     },
-    [agentId, conversationId, projectId, readOnly, scope, session, previews],
+    [agentId, agentPreviewKey, confirmedStore, conversationId, previewKey, previews, projectId, readOnly, scope, session, syncConversationDefaults],
   )
 
   useLayoutEffect(() => {
@@ -397,8 +513,12 @@ export function useExternalModelCatalog({
   const refreshOnOpen = useCallback(() => {
     const last = lastConfirmed.current
     if (last && last.scope === scope && Date.now() - last.at < MENU_RECHECK_MS) return
-    if (!loading && source === 'probed') void loadModels()
+    if (!loading && source === 'probed') void loadModels(false, true)
   }, [loadModels, loading, source, scope])
+
+  const reload = useCallback((force?: boolean) => {
+    void loadModels(force, true)
+  }, [loadModels])
 
   const selectModel = useCallback((model: ExternalModel) => {
     // 换模型时 effort 可能变（kimi K3 有 low/high/max，K2.7 无）。旧值不在新列表里 → 清掉或落到 high。
@@ -456,7 +576,7 @@ export function useExternalModelCatalog({
     activeServiceTier,
     fastTier,
     fastOn,
-    reload: loadModels,
+    reload,
     refreshOnOpen,
     selectModel,
     selectReasoning,

@@ -1,4 +1,4 @@
-import { act, renderHook } from '@testing-library/react'
+import { act, cleanup, renderHook } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useLensContentController } from './useLensContentController'
 import type { HistoryItem } from './types'
@@ -8,6 +8,7 @@ const sendToChat = vi.fn()
 const sendHistoryToChat = vi.fn()
 const registerAnnotatedImage = vi.fn()
 const composeAnnotatedImage = vi.fn()
+const readImage = vi.fn()
 
 vi.mock('./annotation', async importOriginal => ({
   ...await importOriginal<typeof import('./annotation')>(),
@@ -15,7 +16,7 @@ vi.mock('./annotation', async importOriginal => ({
 }))
 
 vi.mock('../api/tauri', () => ({ api: {
-  lensReadImage: () => new Promise(() => {}),
+  lensReadImage: (...args: unknown[]) => readImage(...args),
   lensAsk: (...args: unknown[]) => ask(...args),
   lensSendToChat: (...args: unknown[]) => sendToChat(...args),
   lensSendHistoryToChat: (...args: unknown[]) => sendHistoryToChat(...args),
@@ -43,8 +44,9 @@ describe('Lens content transitions', () => {
     sendHistoryToChat.mockReset()
     registerAnnotatedImage.mockReset()
     composeAnnotatedImage.mockReset()
+    readImage.mockReset().mockImplementation(() => new Promise(() => {}))
   })
-  afterEach(() => vi.restoreAllMocks())
+  afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks() })
 
   it('closes only after the handoff send succeeds', async () => {
     const reply = deferred<{ success: boolean }>()
@@ -439,5 +441,29 @@ describe('Lens content transitions', () => {
     await act(async () => { reply.resolve({ success: true }); await flight })
     const assistant = result.current.conversation.view.messages.at(-1)
     expect(assistant?.content).toBe('100\n\nok')
+  })
+
+  it('restores high-resolution persisted history image via imageId even when thumbnail preview is empty', async () => {
+    const imageBytes = deferred<ArrayBuffer>()
+    readImage.mockReturnValueOnce(imageBytes.promise)
+    vi.stubGlobal('URL', { createObjectURL: () => 'blob:high-res-history', revokeObjectURL: vi.fn() })
+
+    const { result } = renderHook(() => useLensContentController({ initialMode: 'chat' }))
+    const historyEntry: HistoryItem = {
+      id: 'hist-1',
+      imageId: 'persisted-img-1',
+      imagePreview: '',
+      appLabel: 'Browser',
+      messages: [{ role: 'assistant', content: 'answer' }],
+      capturedFrame: null,
+      timestamp: 100,
+    }
+
+    await act(async () => { await result.current.restoreHistory(historyEntry) })
+    expect(result.current.currentImageId()).toBe('persisted-img-1')
+    expect(readImage).toHaveBeenCalledWith('persisted-img-1')
+
+    await act(async () => { imageBytes.resolve(new ArrayBuffer(8)) })
+    expect(result.current.imagePreview).toBe('blob:high-res-history')
   })
 })

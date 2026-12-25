@@ -15,14 +15,14 @@ import {
   resetSharedEnvironmentRegistryForTest,
   type ConnectionCatalogEntry,
 } from '../environment-runtime/public/index'
-import { ProjectEnvironmentBadge } from './MultiMachineEnvironmentBadge'
-import { PeerThreadViewerDrawer } from './PeerThreadViewerDrawer'
+import { ProjectEnvironmentBadge } from './devices/MultiMachineEnvironmentBadge'
+import { PeerThreadViewerDrawer } from './devices/PeerThreadViewerDrawer'
 import {
   closePeerThreadViewer,
   openPeerThreadViewer,
   parsePeerDelegatedThreadId,
-} from './peerThreadViewerStore'
-import { ConversationHandoffBanner, ThreadHandoffModal } from './ThreadHandoffModal'
+} from './devices/peerThreadViewerStore'
+import { ConversationHandoffBanner, ThreadHandoffModal } from './devices/ThreadHandoffModal'
 
 describe('Multi-Device Diagnostics, Project Ownership, Peer SSE Drawer & Thread Handoff UI', () => {
   beforeEach(() => {
@@ -311,7 +311,7 @@ describe('Multi-Device Diagnostics, Project Ownership, Peer SSE Drawer & Thread 
 
     await waitFor(() => {
       expect(screen.getByText('Cargo workspace check passed!')).toBeTruthy()
-      expect(screen.getByText('run_command (completed)')).toBeTruthy()
+      expect(screen.getByText('run_command · completed')).toBeTruthy()
       expect(screen.getByText('completed: All checks green')).toBeTruthy()
     })
 

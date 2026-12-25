@@ -1,7 +1,7 @@
 import { act, render, waitFor } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 import { ChatMarkdown } from './ChatMarkdown'
-import { MarkdownStreamingContext } from './markdownStreaming'
+import { MarkdownStreamingContext } from './markdown/markdownStreaming'
 
 const rangeText = '夜间停暖7~8小时后，室内温度从20°C跌至12~14°C。第二天连续满负荷燃烧40~60分钟，约消耗2~3小时的用气量。'
 

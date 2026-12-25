@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { isBotGroupSeatConversationId } from '../../api/botContracts'
 import { environmentView } from '../../api/environmentView'
 import type { ChatRunOutcome } from '../chatRunSettlement'
 import { isChatWindowViewing } from '../notificationView'
@@ -63,6 +64,7 @@ export function useConversationRunMarks(viewedConversationId: string | undefined
   }, [marks, storageKey])
 
   const recordOutcome = useCallback((id: string, outcome: ChatRunOutcome) => {
+    if (isBotGroupSeatConversationId(id)) return
     const mark = outcome === 'error' ? 'failed'
       : outcome === 'done' && !(viewedId.current === id && isChatWindowViewing()) ? 'unread'
         : undefined

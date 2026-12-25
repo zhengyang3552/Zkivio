@@ -1,5 +1,6 @@
 import { useEffect, useState, useSyncExternalStore } from 'react'
 import { subscribeEnvironmentView } from '../../api/environmentView'
+import { onRemoteBridgeTeardown } from '../../api/remoteBridge'
 import { api } from '../../api/tauri'
 import type { ScheduledTask, ScheduledTaskRun, ScheduledTasksChangedEvent } from '../../api/scheduledTaskContracts'
 
@@ -208,6 +209,25 @@ const getSnapshot = () => view
 const noopUnsubscribe = () => {}
 const noopSubscribe = () => noopUnsubscribe
 const pendingHistories = new Map<string, Promise<ScheduledTaskRun[]>>()
+
+onRemoteBridgeTeardown(() => {
+  // The remote bridge clears its own listener table on stop/replacement; do not invoke
+  // the retired bridge's async unlisten() which could race with a replacement bridge's IDs.
+  stopListening = undefined
+  booting = null
+  bootGeneration = -1
+  if (started) {
+    generation += 1
+    loading = false
+    refreshPending = false
+    const nextGeneration = generation
+    queueMicrotask(() => {
+      if (started && nextGeneration === generation && subscribers.size > 0) {
+        void boot(nextGeneration)
+      }
+    })
+  }
+})
 
 subscribeEnvironmentView(() => {
   mutation += 1

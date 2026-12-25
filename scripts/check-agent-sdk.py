@@ -20,18 +20,25 @@ FORBIDDEN = {
 }
 
 
-def check_metadata(metadata, *, allow_mcp=False):
+CODING_PACKAGES = {"ignore", "similar", "unicode-normalization"}
+
+
+def check_metadata(metadata, *, allow_mcp=False, allow_coding=False):
     packages = metadata["packages"]
     sdk = [package for package in packages if package["name"] == "kivio-agent-sdk"]
-    if len(sdk) != 1 or sdk[0]["license"] != "GPL-3.0-or-later":
-        raise ValueError("SDK must retain its GPL-3.0-or-later license")
+    if len(sdk) != 1 or sdk[0]["license"] != "MIT":
+        raise ValueError("SDK must retain its MIT license")
     allowed_local = {SDK.resolve(), CONSUMER.resolve()}
     nodes = metadata.get("resolve", {}).get("nodes", [])
     active_ids = {node["id"] for node in nodes}
     sdk_node = next((node for node in nodes if node["id"] == sdk[0].get("id")), None)
-    mcp_enabled = sdk_node is not None and "mcp" in sdk_node.get("features", [])
+    sdk_features = sdk_node.get("features", []) if sdk_node is not None else []
+    mcp_enabled = "mcp" in sdk_features
     if mcp_enabled and not allow_mcp:
         raise ValueError("Default SDK dependency graph must not enable MCP")
+    coding_enabled = "coding" in sdk_features
+    if coding_enabled and not allow_coding:
+        raise ValueError("Default SDK dependency graph must not enable coding")
     for package in packages:
         name = package["name"]
         if name in FORBIDDEN or name.startswith("tauri"):
@@ -40,6 +47,10 @@ def check_metadata(metadata, *, allow_mcp=False):
             active = not nodes or package.get("id") in active_ids
             if active and not (allow_mcp and mcp_enabled):
                 raise ValueError(f"MCP dependency requires the SDK mcp feature: {name}")
+        if name in CODING_PACKAGES:
+            active = not nodes or package.get("id") in active_ids
+            if active and not (allow_coding and coding_enabled):
+                raise ValueError(f"Coding dependency requires the SDK coding feature: {name}")
         if package["source"] is None:
             manifest = Path(package["manifest_path"]).resolve()
             if manifest not in allowed_local:
@@ -125,16 +136,16 @@ def main(argv=None):
             check_package(args.package)
         print("SDK package files and license passed")
         return
-    for manifest, features, allow_mcp in (
-        (SDK, ["--no-default-features"], False),
-        (SDK, ["--all-features"], True),
-        (CONSUMER, [], True),
+    for manifest, features, allow_mcp, allow_coding in (
+        (SDK, ["--no-default-features"], False, False),
+        (SDK, ["--all-features"], True, True),
+        (CONSUMER, [], True, True),
     ):
         result = subprocess.run(
             ["cargo", "metadata", "--locked", "--format-version", "1", "--manifest-path", str(manifest), *features],
             check=True, stdout=subprocess.PIPE, encoding="utf-8",
         )
-        check_metadata(json.loads(result.stdout), allow_mcp=allow_mcp)
+        check_metadata(json.loads(result.stdout), allow_mcp=allow_mcp, allow_coding=allow_coding)
     print("SDK and independent consumer dependency boundaries passed")
 
 

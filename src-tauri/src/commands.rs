@@ -26,9 +26,9 @@ use crate::prompts::{
 };
 use crate::rapidocr;
 use crate::settings::{
-    commit_settings, default_chat_system_prompt, default_lens_system_prompt,
-    default_question_prompt, sanitize_settings, settings_snapshot, update_settings,
-    ProviderApiFormat, Settings, SettingsError, SettingsSnapshot, SettingsVersion,
+    default_chat_system_prompt, default_lens_system_prompt, default_question_prompt,
+    sanitize_settings, ProviderApiFormat, Settings, SettingsError, SettingsSnapshot,
+    SettingsVersion,
 };
 #[cfg(all(feature = "desktop", target_os = "macos"))]
 use crate::shortcuts::{check_accessibility, check_screen_recording_permission};
@@ -37,7 +37,7 @@ use crate::shortcuts::{
     open_chat_settings_window as open_settings_window_impl, register_hotkeys_for_settings,
     restore_runtime_settings, send_paste_shortcut, setup_tray,
 };
-use crate::state::AppState;
+use crate::state::{commit_settings, settings_snapshot, update_settings, AppState};
 use crate::utils::{language_name, resolve_target_lang};
 #[cfg(feature = "desktop")]
 use crate::windows::get_translator_window;
@@ -90,7 +90,7 @@ pub(crate) fn initialize_launch_at_startup(
     let enabled = app.autolaunch().is_enabled().map_err(|e| e.to_string())?;
     if settings.launch_at_startup != enabled {
         settings.launch_at_startup = enabled;
-        crate::settings::persist_settings(host, settings)?;
+        crate::state::persist_settings(host, settings)?;
     }
     Ok(())
 }
@@ -696,16 +696,8 @@ pub(crate) fn take_lens_selection(state: State<'_, AppState>) -> Result<String, 
 /// 使用系统默认浏览器打开外部链接（仅限 http/https）
 #[cfg(feature = "desktop")]
 #[tauri::command]
-#[allow(deprecated)]
 pub(crate) fn open_external(app: AppHandle, url: String) -> Result<(), String> {
-    if !url.starts_with("https://") && !url.starts_with("http://") {
-        return Err("Invalid URL".to_string());
-    }
-
-    app.desktop()?
-        .shell()
-        .open(url, None)
-        .map_err(|e| e.to_string())
+    app.open_external_url(&url)
 }
 
 #[cfg(not(feature = "desktop"))]

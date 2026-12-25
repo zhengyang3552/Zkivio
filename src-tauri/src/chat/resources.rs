@@ -156,6 +156,7 @@ mod tests {
 
     #[tokio::test]
     async fn plugin_roles_and_hooks_share_reload_and_invalidation() {
+        crate::host_wiring::install_all_hosts();
         use crate::plugins::packages;
         use serde_json::json;
         use std::fs;

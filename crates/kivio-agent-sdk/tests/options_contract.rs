@@ -43,7 +43,7 @@ fn resolved_options_override_provider_defaults_and_tool_prohibition_wins_last() 
     assert_eq!(body["reasoning_effort"], "high");
     assert_eq!(body["vendor"], json!({"cache": "call"}));
     assert!(body.get("tools").is_none());
-    assert_eq!(body["tool_choice"], "none");
+    assert!(body.get("tool_choice").is_none());
 
     request.options.tool_choice = ToolChoice::Auto;
     request.options.max_tokens = 0;

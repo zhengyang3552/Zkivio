@@ -5,7 +5,7 @@ import type { HistoryItem } from './types'
 
 export function useLensHistory() {
   const [items, setItems] = useState<HistoryItem[]>(loadHistoryFromStorage)
-  const previousIds = useRef(new Set(items.map((item) => item.id)))
+  const previousIds = useRef(new Set(items.map((item) => item.imageId ?? item.id)))
   const recordingVersions = useRef(new Map<string, number>())
   const recordingSequence = useRef(0)
   const imageCommits = useRef(new Map<string, Promise<unknown>>())
@@ -40,7 +40,11 @@ export function useLensHistory() {
         item.imagePreview ? makeThumbnail(item.imagePreview, HISTORY_THUMB_SIZE) : '',
       ])
       if (generation !== lifetime.current || recordingVersions.current.get(item.id) !== version) return
-      upsert({ ...item, imagePreview: thumbnail })
+      upsert({
+        ...item,
+        ...(imageId ? { imageId } : {}),
+        imagePreview: thumbnail,
+      })
     } catch (error) {
       console.error('[lens-history] commit failed:', error)
     } finally {
@@ -52,15 +56,15 @@ export function useLensHistory() {
 
   useEffect(() => {
     saveHistoryToStorage(items)
-    const currentIds = new Set(items.map((item) => item.id))
+    const currentImageIds = new Set(items.map((item) => item.imageId ?? item.id))
     for (const id of previousIds.current) {
-      if (!currentIds.has(id)) {
+      if (!currentImageIds.has(id)) {
         void api.lensDeleteHistoryImage(id).catch((error) => {
           console.error('[lens-history] delete failed:', error)
         })
       }
     }
-    previousIds.current = currentIds
+    previousIds.current = currentImageIds
   }, [items])
 
   return { items, upsert, recordCompleted }

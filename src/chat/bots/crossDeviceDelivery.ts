@@ -1,4 +1,4 @@
-import type { DeviceDirectory } from '../DeviceWorkbenchData'
+import type { DeviceDirectory } from '../devices/DeviceWorkbenchData'
 import { invokeOnEnvironment, sha256Base64Url, transferBaseUrl } from '../../environment-runtime/public/index'
 import type { BotSummary } from '../../api/botContracts'
 import type { ChatMessage, Conversation } from '../types'
@@ -49,23 +49,43 @@ const bound = (bot: BotEndpoint) => bot && [bot.environmentId, bot.id, bot.homeC
 // A separate key per delivery avoids overwriting concurrent submissions in another tab.
 export function deliveryHistory(): Delivery[] {
   const entries: Delivery[] = []
-  for (let i = 0; i < localStorage.length; i++) {
-    const key = localStorage.key(i)
-    if (!key?.startsWith(TRANSFER_PREFIX)) continue
-    const raw = localStorage.getItem(key)
+  const corruptKeys: string[] = []
+  let count = 0
+  try {
+    count = localStorage.length
+  } catch {
+    return []
+  }
+  for (let i = 0; i < count; i++) {
+    let key: string | null = null
+    let raw: string | null = null
+    try {
+      key = localStorage.key(i)
+      if (!key?.startsWith(TRANSFER_PREFIX)) continue
+      raw = localStorage.getItem(key)
+    } catch {
+      continue
+    }
     if (!raw) continue
     try {
       const item: Delivery = JSON.parse(raw)
       if (item && key === TRANSFER_PREFIX + item.request && typeof item.response === 'string'
         && bound(item.from) && bound(item.to) && item.from.environmentId !== item.to.environmentId
         && (item.kind === 'question' || item.kind === 'handoff') && Number.isFinite(item.created)) entries.push(item)
-    } catch { /* A damaged receipt cannot authorize a send. */ }
+      else corruptKeys.push(key)
+    } catch {
+      /* A damaged receipt cannot authorize a send. */
+      corruptKeys.push(key)
+    }
+  }
+  for (const key of corruptKeys) {
+    try { localStorage.removeItem(key) } catch { /* ignore storage removal errors */ }
   }
   return entries.sort((a, b) => b.created - a.created)
 }
 
 export function forgetDelivery(item: Delivery) {
-  localStorage.removeItem(TRANSFER_PREFIX + item.request)
+  try { localStorage.removeItem(TRANSFER_PREFIX + item.request) } catch { /* ignore storage removal errors */ }
   if (item.pendingReturn) void plan(item, 'finish').catch(() => {})
   window.dispatchEvent(new Event(RETURN_EVENT))
 }
@@ -305,19 +325,36 @@ function plan(item: Delivery, action: 'prepare' | 'check' | 'finish') {
 // A receipt in localStorage is never authority to write. Only the source host
 // can confirm a pending return and only the destination can supply its text.
 function stillPending(item: Delivery) {
-  const raw = localStorage.getItem(TRANSFER_PREFIX + item.request)
+  const key = TRANSFER_PREFIX + item.request
+  let raw: string | null = null
+  try {
+    raw = localStorage.getItem(key)
+  } catch {
+    return false
+  }
   if (!raw) return false
-  const stored: Delivery = JSON.parse(raw)
-  return stored.autoReturn === true && stored.pendingReturn?.fingerprint === item.pendingReturn?.fingerprint
-    && stored.response === item.response && stored.request === item.request
-    && botKey(stored.from) === botKey(item.from) && botKey(stored.to) === botKey(item.to)
+  try {
+    const stored = JSON.parse(raw) as Delivery | null
+    if (!stored || typeof stored !== 'object' || !bound(stored.from) || !bound(stored.to)) {
+      try { localStorage.removeItem(key) } catch { /* ignore storage removal errors */ }
+      return false
+    }
+    return stored.autoReturn === true && stored.pendingReturn?.fingerprint === item.pendingReturn?.fingerprint
+      && stored.response === item.response && stored.request === item.request
+      && botKey(stored.from) === botKey(item.from) && botKey(stored.to) === botKey(item.to)
+  } catch {
+    try { localStorage.removeItem(key) } catch { /* ignore storage removal errors */ }
+    return false
+  }
 }
 
 async function finish(item: Delivery, stopped?: Stopped) {
   if (!item.pendingReturn || !stillPending(item)) return
   await plan(item, 'finish')
   if (!stillPending(item)) return
-  localStorage.setItem(TRANSFER_PREFIX + item.request, JSON.stringify({ ...item, pendingReturn: undefined, returned: !stopped, stopped }))
+  try {
+    localStorage.setItem(TRANSFER_PREFIX + item.request, JSON.stringify({ ...item, pendingReturn: undefined, returned: !stopped, stopped }))
+  } catch { /* ignore storage quota/private mode errors after host finish succeeded */ }
   window.dispatchEvent(new Event(RETURN_EVENT))
 }
 

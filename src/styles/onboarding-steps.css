@@ -215,7 +215,7 @@
   font-size: 12px;
   animation: ob-pop 420ms var(--kv-ease-spring) both;
 }
-.onboarding-defaults-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.onboarding-defaults-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
 .onboarding-default-cell {
   display: flex;
   flex-direction: column;

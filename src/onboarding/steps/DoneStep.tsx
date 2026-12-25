@@ -1,5 +1,5 @@
 import type { CSSProperties, ReactNode } from 'react'
-import { Crop, MessageSquare, Workflow } from 'lucide-react'
+import { MessageSquare, TerminalSquare, Workflow } from 'lucide-react'
 import type { Settings } from '../../api/tauri'
 import type { I18n, Lang } from '../../components/i18n'
 import { KivioBlob } from '../../chat/public/mascot'
@@ -64,30 +64,24 @@ export function DoneStep({ t, lang, settings }: DoneStepProps) {
   const notSet = t.onboardingDoneNotConfigured
 
   const modelRows = [
-    { label: t.onboardingProviderChatModel, providerId: settings.defaultModels.chat.providerId, model: settings.defaultModels.chat.model },
-    { label: t.onboardingDoneQuickTranslateModel, providerId: settings.screenshotTranslation.providerId, model: settings.screenshotTranslation.model },
-    { label: t.onboardingDoneLensModel, providerId: settings.lens.providerId || '', model: settings.lens.model || '' },
+    {
+      label: t.onboardingProviderChatModel,
+      providerId: settings.defaultModels.chat.providerId || settings.chatProviderId,
+      model: settings.defaultModels.chat.model || settings.chatModel,
+    },
   ]
 
   const hotkeyRows = [
     { label: t.chatHotkeyLabel, value: settings.chatHotkey || '' },
-    { label: t.onboardingDoneHotkeyLens, value: settings.lens.hotkey },
-    { label: t.onboardingDoneHotkeyTranslator, value: settings.hotkey },
-    { label: t.onboardingDoneHotkeyScreenshot, value: settings.screenshotTranslation.hotkey },
-    { label: t.onboardingDoneHotkeySelectedText, value: settings.screenshotTranslation.textHotkey },
-    {
-      label: t.onboardingDoneHotkeyReplace,
-      value: settings.screenshotTranslation.replaceEnabled === false ? '' : settings.screenshotTranslation.replaceHotkey || '',
-    },
+    { label: t.closeChatHotkeyLabel, value: settings.closeChatHotkey || '' },
   ]
 
   const searchReady = webSearchConfigured(settings)
   const chatSearch = searchReady && settings.chatTools.nativeTools?.webSearch !== false
-  const lensSearch = searchReady && Boolean(settings.lens.webSearch?.enabled)
 
   const nextSteps = [
     { icon: MessageSquare, text: t.onboardingDoneNextChat },
-    { icon: Crop, text: t.onboardingDoneNextScreen },
+    { icon: TerminalSquare, text: t.onboardingDoneNextCli },
     { icon: Workflow, text: t.onboardingDoneNextTasks },
   ]
 
@@ -138,11 +132,6 @@ export function DoneStep({ t, lang, settings }: DoneStepProps) {
               label={`${t.webSearchChatSection} · ${t.onboardingDoneWebSearch}`}
               value={chatSearch ? t.enabled : t.onboardingDoneDisabled}
               muted={!chatSearch}
-            />
-            <SummaryRow
-              label={`${t.webSearchLensSection} · ${t.onboardingDoneWebSearch}`}
-              value={lensSearch ? t.enabled : t.onboardingDoneDisabled}
-              muted={!lensSearch}
             />
           </div>
         </OnboardingBlock>

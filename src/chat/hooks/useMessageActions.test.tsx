@@ -261,11 +261,13 @@ describe('useMessageActions', () => {
     expect(api.notesCreate).toHaveBeenCalledTimes(1)
   })
 
-  it('surfaces note failures on the current view only', async () => {
+  it('surfaces note failures via AppNotice without overwriting streamError', async () => {
     vi.mocked(api.notesCreate).mockRejectedValue(new Error('disk full'))
+    setCoarse({ streamError: '模型服务暂时不可用' })
     const { result, setStreamErrorForConversation } = setup()
     await act(async () => { await result.current.saveMessageToNote('m1') })
-    expect(getCoarse().streamError).toBe('disk full')
+    expect(getNotices()).toContainEqual(expect.objectContaining({ tone: 'error', message: 'disk full' }))
+    expect(getCoarse().streamError).toBe('模型服务暂时不可用')
     expect(setStreamErrorForConversation).not.toHaveBeenCalled()
   })
 

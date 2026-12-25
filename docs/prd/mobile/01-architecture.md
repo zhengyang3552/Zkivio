@@ -52,13 +52,13 @@ iOS / Android 手机界面          Desktop / Remote Web 现有界面
 
 | 当前真实入口 | 可复用的部分 | 接入 App 前要补的部分 |
 |---|---|---|
-| [宿主生命周期](../../../src-tauri/src/host/lifecycle.rs)、[独立宿主](../../design/kivio-platform/standalone-host.md) | 桌面宿主与 `kivio up` 提供服务，由持锁实例运行和恢复工作 | 验证关闭窗口、进程退出、系统休眠、宿主重启四种状态，分别显示执行情况和最后连接时间 |
+| [宿主生命周期](../../../src-tauri/src/host_lifecycle.rs)、[独立宿主](../../design/kivio-platform/standalone-host.md) | 桌面宿主与 `kivio up` 提供服务，由持锁实例运行和恢复工作 | 验证关闭窗口、进程退出、系统休眠、宿主重启四种状态，分别显示执行情况和最后连接时间 |
 | [注册表](../../../src/environment-runtime/registry.ts)、[连接管理](../../../src/environment-runtime/supervisor.ts)、[线路](../../../src/environment-runtime/driver.ts) | 每环境管理连接、切换线路、恢复会话 | 注册表直接监听 window、document、storage、navigator。把网络、前后台、凭据变化移到平台适配层，手机没有 embedded primary |
 | [目标命令](../../../src/environment-runtime/targetedCommand.ts)、[桌面桥](../../../src/environment-runtime/activeEnvironmentBridge.ts) | 检查环境身份与会话代次，已有 Bot、工作台的指定目标操作 | 目标命令有明确白名单，未覆盖所有聊天、任务和编程动作。为每个实际用例补齐类型和授权，不能暴露任意字符串调用给页面 |
 | [设备签名](../../../src/environment-runtime/dpop.ts)、[凭据](../../../src/environment-runtime/clientStore.ts)、[授权](../../../src/environment-runtime/authorization.ts) | 复用签名输入、凭据生命周期、授权错误映射 | 当前 WebCrypto、IndexedDB、浏览器锁和桌面 IPC 无法原样用于原生端。引入原生签名和私有文件实现 |
 | [目录流](../../../src/environment-runtime/shellState.ts)、[合并规则](../../../src/environment-runtime/shellReducer.ts)、[对话协议](../../../src/api/chatProtocol.ts) | 增量目录、版本和缺口恢复 | 聊天模块有模块级 runs、syncing、conversationRevisions。按环境与授权代次创建同步实例，防止两台电脑有同 ID 对话时互相覆盖 |
-| [发送标记](../../../src/chat/pendingSends.ts)、[内存发件箱](../../../src/environment-runtime/threadOutbox.ts)、[宿主受理](../../../src-tauri/src/remote_web/server/receipts.rs) | 原命令查证、消息 ID 和服务端去重 | 标记只记录本地状态，内存队列的导出也不能证明有重启恢复。手机需要可崩溃恢复的发送记录和正式调用方 |
-| [宿主收件箱](../../../src-tauri/src/chat/inbox.rs)、[网页推送](../../../src-tauri/src/remote_web/push/delivery.rs)、[Link 路由](../../../crates/kivio-link-server/src/routes.rs) | 事件去重、已读、浏览器投递、Link 活动摘要 | 这些入口没有实现原生 APNs / FCM 投递。新增服务端注册与推送链路，避免沿用浏览器订阅 |
+| [发送标记](../../../src/chat/pendingSends.ts)、[内存发件箱](../../../src/environment-runtime/threadOutbox.ts)、[宿主受理](../../../crates/kivio-remote/src/remote_web/server/receipts.rs) | 原命令查证、消息 ID 和服务端去重 | 标记只记录本地状态，内存队列的导出也不能证明有重启恢复。手机需要可崩溃恢复的发送记录和正式调用方 |
+| [宿主收件箱](../../../src-tauri/src/chat/inbox.rs)、[网页推送](../../../crates/kivio-remote/src/remote_web/push/delivery.rs)、[Link 路由](../../../crates/kivio-link-server/src/routes.rs) | 事件去重、已读、浏览器投递、Link 活动摘要 | 这些入口没有实现原生 APNs / FCM 投递。新增服务端注册与推送链路，避免沿用浏览器订阅 |
 
 ### 技术选型与迁移顺序
 
@@ -80,7 +80,7 @@ iOS / Android 手机界面          Desktop / Remote Web 现有界面
 
 **无账号直连。** 扫描宿主二维码或手填可信 HTTPS 地址及五分钟配对码。先确认来源、协议、目标环境与用户所见相符，再通过宿主 `/oauth/token` 携带 ES256 DPoP 证明交换授权。禁止把一个地址的配对码转发到另一个来源。链接参数、二维码内容、票据不进日志和最近访问。直连走宿主续期，Link 授权按 Link 流程续期。禁止把两种凭据相互替用。
 
-**现实限制。** [当前宿主](../../../src-tauri/src/remote_web/server.rs)默认提供回环 HTTP，开放 LAN 也不会自动获得可信证书。首版优先 Link 和已配置可信 HTTPS 的直连。识别到普通 HTTP 二维码时说明原因并引导 Link 或配置安全入口，不在原生端降级到浏览器 Cookie、全局放开明文或忽略证书错误。若要裸局域网开箱配对，需先增加经过验证的加密握手或可信端点供应，独立评审后交付。此限制不改变现有 Remote Web。
+**现实限制。** [当前宿主](../../../crates/kivio-remote/src/remote_web/server.rs)默认提供回环 HTTP，开放 LAN 也不会自动获得可信证书。首版优先 Link 和已配置可信 HTTPS 的直连。识别到普通 HTTP 二维码时说明原因并引导 Link 或配置安全入口，不在原生端降级到浏览器 Cookie、全局放开明文或忽略证书错误。若要裸局域网开箱配对，需先增加经过验证的加密握手或可信端点供应，独立评审后交付。此限制不改变现有 Remote Web。
 
 ### 3.2 连接与目标约束
 
@@ -90,7 +90,7 @@ iOS / Android 手机界面          Desktop / Remote Web 现有界面
 - 区分暂时断开、删除本地连接、退出 Link、宿主撤销手机。删除或退出先冻结对应写入、撤通知映射、释放订阅，清除该授权的凭据及缓存。撤销未获服务端确认要显示“本机已移除，远端未确认”。丢失手机时需从原宿主或 Link 管理端撤销相应授权。仅退出账号不能替用户解除全部独立配对。离线客户端无法保证即时抹除，重联发现撤权后必须清除。
 - [私有凭据规范](../../engineering-standards.md#严禁使用系统钥匙串存储凭据)同样适用于手机。原生层在应用私有数据目录分区保存独立 JSON，目录 `0700`、文件 `0600`，串行更新、同目录临时文件、fsync、原子替换并检查错误。禁止系统钥匙串、[Expo SecureStore](https://docs.expo.dev/versions/latest/sdk/securestore/)、业务 SQLite、普通偏好、前端快照、崩溃报告或调试网络记录持有密钥与 Token。iOS 每次替换后重新检查[备份排除](https://developer.apple.com/documentation/foundation/urlresourcekey/isexcludedfrombackupkey)，Android 用[不备份目录](https://developer.android.com/identity/data/autobackup)。验证换机、还原及推送 SDK 自存储行为。换机重新授权，不能带走旧身份。
 
-**Link 的信任边界。** [较早的研究](../../research/multi-device-and-kivio-link-2026-12-12.md)中仅由服务发现设备的假设不适用于全部链路。[宿主代码](../../../src-tauri/src/kivio_link/tunnel.rs)与[中继实现](../../../crates/kivio-link-server/src/tunnel_hub.rs)支持多路复用反向隧道。使用 `/t/{environment_id}/…` 时 HTTP 和 WebSocket 数据经过 Link。产品说明应告知用户所用路径，不能承诺中继永不接触内容或已实现端到端加密。运维端禁止记录请求正文、鉴权头、WS 查询票据和签名文件 URL。
+**Link 的信任边界。** [较早的研究](../../research/multi-device-and-kivio-link-2026-12-12.md)中仅由服务发现设备的假设不适用于全部链路。[宿主代码](../../../crates/kivio-remote/src/kivio_link/tunnel.rs)与[中继实现](../../../crates/kivio-link-server/src/tunnel_hub.rs)支持多路复用反向隧道。使用 `/t/{environment_id}/…` 时 HTTP 和 WebSocket 数据经过 Link。产品说明应告知用户所用路径，不能承诺中继永不接触内容或已实现端到端加密。运维端禁止记录请求正文、鉴权头、WS 查询票据和签名文件 URL。
 
 ## 4. 一次会话如何恢复
 
@@ -98,7 +98,7 @@ iOS / Android 手机界面          Desktop / Remote Web 现有界面
 
 | 顺序 | 当前接口 | 客户端约束 |
 |---|---|---|
-| 1 | `GET /api/v1/descriptor`、[能力声明](../../../src-tauri/src/kivio_link/environment.rs) | 核对 environmentId、protocolVersion、serverVersion、capabilities，服务器版本号仅用于诊断 |
+| 1 | `GET /api/v1/descriptor`、[能力声明](../../../crates/kivio-remote/src/kivio_link/environment.rs) | 核对 environmentId、protocolVersion、serverVersion、capabilities，服务器版本号仅用于诊断 |
 | 2 | `POST /api/v1/auth/ws-ticket` → `/ws/v1` → hello | 每次建连取新票据。核对身份和版本，再开始订阅。沿用 [session](../../../src/environment-runtime/session.ts) 的心跳、ACK 窗口、分块和迟到鉴权响应隔离 |
 | 3 | `subscribe_shell` 或 `GET /api/v1/shell?resumeFrom=…` | 每台独立维护已应用的 sequence 与目录快照。缺口请求补齐，无法续传只重建本宿主。ACK 前先应用相应目录变化 |
 | 4 | `POST /api/v1/rpc`，`{cmd,args,commandId?}` | 读写复用一个请求器。校验 JSON 或约定二进制响应。代理返回的 HTML 200 不算成功。拒绝跨来源重定向 |
@@ -122,7 +122,7 @@ iOS / Android 手机界面          Desktop / Remote Web 现有界面
 | 已受理 / 明确拒绝 | 用原消息 ID、创建 ID 或任务 runId 对账。已受理从宿主取最新执行状态。明确拒绝展示原因，修改内容重新提交属于新意图 |
 | 执行结束 | 依宿主运行记录呈现完成、失败、取消或中断。用户读过通知不改变任务状态 |
 
-[宿主回执](../../../src-tauri/src/remote_web/server/receipts.rs)按宿主、证明密钥指纹或会话来源以及命令编号寻址，另校验命令与参数摘要。新配对或凭据轮换改变了来源身份时，不可假定旧编号仍能去重。聊天发送用 `msg_<UUID>` 格式的 `userMessageId`。新建对话与首条消息分两步，只有确认创建 ID 才继续，创建未确认时不重复建。消息入库只能证明保存，不能据此伪造模型回复。回执不会为每个命令保存完整响应，任务立即运行可通过任务和运行编号复核。没有可靠核对方式的写操作只能在线主动提交一次。
+[宿主回执](../../../crates/kivio-remote/src/remote_web/server/receipts.rs)按宿主、证明密钥指纹或会话来源以及命令编号寻址，另校验命令与参数摘要。新配对或凭据轮换改变了来源身份时，不可假定旧编号仍能去重。聊天发送用 `msg_<UUID>` 格式的 `userMessageId`。新建对话与首条消息分两步，只有确认创建 ID 才继续，创建未确认时不重复建。消息入库只能证明保存，不能据此伪造模型回复。回执不会为每个命令保存完整响应，任务立即运行可通过任务和运行编号复核。没有可靠核对方式的写操作只能在线主动提交一次。
 
 M1 起保留进程重启后的未决核对记录。普通消息内容和附件草稿使用应用私有、排除备份的本地存储，与凭据分开。只存查证需要的最少参数，禁止保存回答密码、临时授权或签名 URL 等敏感载荷。含此类输入的交互只在线处理，恢复后查询原交互是否仍未解决。正常完成后删除查证正文，缓存可按空间回收，未决项和草稿不得静默淘汰。清理授权时同步清理对应正文。
 

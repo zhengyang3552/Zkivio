@@ -438,6 +438,20 @@ impl Outgoing {
     }
 }
 
+fn is_read_only_persistent_action(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Ping
+            | Action::Catalog { .. }
+            | Action::Status { .. }
+            | Action::Read { .. }
+            | Action::Bot {
+                request: crate::bots::remote::Request::Directory
+                    | crate::bots::remote::Request::Status { .. }
+            }
+    )
+}
+
 pub(crate) async fn post_persistent_peer_action(
     store: &peer_handoff::PeerLinkStore,
     environment_id: Uuid,
@@ -445,63 +459,107 @@ pub(crate) async fn post_persistent_peer_action(
     mode_limit: Option<PeerAccessLevel>,
     sender_thread: Option<&LinkedSenderThread>,
 ) -> Result<Value, String> {
-    let resolved = store.resolve(environment_id).await.map_err(|e| e.message)?;
-    let client = peer_http_client(&resolved.url);
-    let timeout = if matches!(action, Action::Wait { .. } | Action::Catalog { .. }) {
-        Duration::from_secs(65)
-    } else {
-        probe_timeout_for_url(&resolved.url).max(Duration::from_secs(15))
-    };
+    let read_only = is_read_only_persistent_action(action);
     let self_label_enc =
         percent_encoding::utf8_percent_encode(&store.label(), percent_encoding::NON_ALPHANUMERIC)
             .to_string();
 
-    let mut req = client
-        .post(format!("{}{PATH}", resolved.url))
-        .bearer_auth(&resolved.token)
-        .header(LINK_LABEL_HEADER, self_label_enc)
-        .timeout(timeout);
-    if let Some(limit) = mode_limit {
-        req = req.header(MODE_LIMIT_HEADER, limit.as_str());
-    }
-    if let Some(sender) = sender_thread {
-        req = req.header(SENDER_THREAD_HEADER, sender.encode_header());
-    }
+    for attempt in 0..2 {
+        // Resolve verifies zero-credential `/api/v1/descriptor` before any action is transmitted,
+        // so retrying a transient Unreachable probe once cannot duplicate side effects.
+        let resolved = match store.resolve(environment_id).await {
+            Ok(resolved) => resolved,
+            Err(err)
+                if attempt == 0 && err.reason == peer_handoff::PeerLinkErrorReason::Unreachable =>
+            {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                continue;
+            }
+            Err(err) => return Err(err.message),
+        };
+        let client = peer_http_client(&resolved.url);
+        let timeout = if matches!(action, Action::Wait { .. } | Action::Catalog { .. }) {
+            Duration::from_secs(65)
+        } else {
+            probe_timeout_for_url(&resolved.url).max(Duration::from_secs(15))
+        };
 
-    let mut response = req.json(action).send().await.map_err(|e| {
-        let msg = format!("Could not reach {}: {e}", resolved.link.label);
-        store.record_outgoing_outcome(environment_id, Some(msg.clone()));
-        msg
-    })?;
-
-    if !response.status().is_success() {
-        let code = response.status().as_u16();
-        let err_msg = format!("The linked environment returned HTTP {code}");
-        store.record_outgoing_outcome(environment_id, Some(err_msg.clone()));
-        return Err(err_msg);
-    }
-
-    store.record_outgoing_outcome(environment_id, None);
-    store.record_outgoing_expiry_header(
-        environment_id,
-        response
-            .headers()
-            .get(LINK_EXPIRES_AT_HEADER)
-            .and_then(|v| v.to_str().ok()),
-    );
-
-    let mut body = Vec::new();
-    while let Some(bytes) = response
-        .chunk()
-        .await
-        .map_err(|_| "Incomplete peer response")?
-    {
-        if body.len() + bytes.len() > 512 * 1024 {
-            return Err("Peer response is too large".into());
+        let mut req = client
+            .post(format!("{}{PATH}", resolved.url))
+            .bearer_auth(&resolved.token)
+            .header(LINK_LABEL_HEADER, &self_label_enc)
+            .timeout(timeout);
+        if let Some(limit) = mode_limit {
+            req = req.header(MODE_LIMIT_HEADER, limit.as_str());
         }
-        body.extend_from_slice(&bytes);
+        if let Some(sender) = sender_thread {
+            req = req.header(SENDER_THREAD_HEADER, sender.encode_header());
+        }
+
+        let mut response = match req.json(action).send().await {
+            Ok(resp) => resp,
+            Err(_) if attempt == 0 && read_only => {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                continue;
+            }
+            Err(e) => {
+                let msg = format!("Could not reach {}: {e}", resolved.link.label);
+                store.record_outgoing_outcome(environment_id, Some(msg.clone()));
+                return Err(msg);
+            }
+        };
+
+        if !response.status().is_success() {
+            let code = response.status().as_u16();
+            if attempt == 0 && read_only && matches!(code, 502 | 503 | 504) {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                continue;
+            }
+            let detail = response
+                .bytes()
+                .await
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .and_then(|v| {
+                    v["message"]
+                        .as_str()
+                        .or_else(|| v["error"].as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.chars().take(200).collect::<String>())
+                });
+            let err_msg = match detail {
+                Some(detail) => format!("The linked environment returned HTTP {code}: {detail}"),
+                None => format!("The linked environment returned HTTP {code}"),
+            };
+            store.record_outgoing_outcome(environment_id, Some(err_msg.clone()));
+            return Err(err_msg);
+        }
+
+        store.record_outgoing_outcome(environment_id, None);
+        store.record_outgoing_expiry_header(
+            environment_id,
+            response
+                .headers()
+                .get(LINK_EXPIRES_AT_HEADER)
+                .and_then(|v| v.to_str().ok()),
+        );
+
+        let mut body = Vec::new();
+        while let Some(bytes) = response
+            .chunk()
+            .await
+            .map_err(|_| "Incomplete peer response")?
+        {
+            if body.len() + bytes.len() > 512 * 1024 {
+                return Err("Peer response is too large".into());
+            }
+            body.extend_from_slice(&bytes);
+        }
+        return serde_json::from_slice(&body).map_err(|_| "Invalid peer response".into());
     }
-    serde_json::from_slice(&body).map_err(|_| "Invalid peer response".into())
+
+    Err("Could not reach the linked environment".into())
 }
 
 fn terminal(result: &Value) -> bool {
@@ -867,6 +925,53 @@ async fn dispatch_with_app(
     }
 
     dispatch(outgoing, name, args).await
+}
+
+pub(crate) async fn cancel_peer_task_for_conversation(
+    app: &AppHandle,
+    conversation_id: &str,
+    task_id: &str,
+) -> Result<(), String> {
+    let mut parts = task_id.split(':');
+    let (Some("peer"), Some(env_raw), Some(job_raw), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err("Invalid remote task ID".into());
+    };
+    let environment: Uuid = env_raw.parse().map_err(|_| "Invalid environment ID")?;
+    let id: Uuid = job_raw.parse().map_err(|_| "Invalid remote task ID")?;
+    let source_thread = crate::chat::storage::load_conversation(app, conversation_id)?;
+    let mode_limit = infer_caller_mode_limit(app, &source_thread);
+    let action = Action::Cancel { id };
+    if let Some(svc) = ensure_service(app)
+        .ok()
+        .filter(|s| s.store().get_outgoing(environment).is_some())
+    {
+        let sender = LinkedSenderThread {
+            environment_id: svc.store().environment_id().to_string(),
+            thread_id: source_thread.id.clone(),
+            title: source_thread.title.clone(),
+        };
+        post_persistent_peer_action(
+            svc.store(),
+            environment,
+            &action,
+            Some(mode_limit),
+            Some(&sender),
+        )
+        .await?;
+        return Ok(());
+    }
+    if let Some(owner) = app.try_state::<KivioServer>() {
+        for outgoing in owner.peer_outgoing_links(conversation_id) {
+            if let Ok(link) = outgoing.link(environment) {
+                link.connection.post(&action).await?;
+                outgoing.0.lock().waiting.remove(&(environment, id));
+                return Ok(());
+            }
+        }
+    }
+    Err("Linked environment is no longer connected".into())
 }
 
 pub(crate) fn infer_caller_mode_limit(
@@ -1271,26 +1376,61 @@ pub(crate) async fn kivio_peer_settings(
                 };
                 let mut resolved_urls = urls.unwrap_or_default();
                 if resolved_urls.is_empty() {
+                    let push_valid = |out: &mut Vec<String>, candidate: &str| {
+                        if let Ok(norm) = peer_handoff::store::normalize_peer_base_url(candidate) {
+                            if !out.contains(&norm) {
+                                out.push(norm);
+                            }
+                        }
+                    };
                     if let Some(gw) = app.try_state::<Arc<crate::remote_web::RemoteWebGateway>>() {
-                        if let Some(ep) = gw.kivio_link().connector().snapshot().endpoint {
-                            if !ep.http_base_url.trim().is_empty() {
-                                resolved_urls.push(ep.http_base_url);
+                        let kl = gw.kivio_link().connector().snapshot();
+                        let kl_endpoint_url = (kl.enabled && kl.linked)
+                            .then(|| kl.endpoint.as_ref().map(|ep| ep.http_base_url.clone()))
+                            .flatten();
+                        if kl.tunnel_connected {
+                            if let Some(ref url) = kl_endpoint_url {
+                                push_valid(&mut resolved_urls, url);
+                            }
+                        }
+                        let descriptor = gw
+                            .kivio_link()
+                            .descriptor_service()
+                            .descriptor(gw.bound_addr())
+                            .await;
+                        for ep in &descriptor.direct_endpoints {
+                            if ep.tls_fingerprint.is_some() {
+                                continue;
+                            }
+                            if ep.http_base_url.starts_with("https://") {
+                                push_valid(&mut resolved_urls, &ep.http_base_url);
+                            }
+                        }
+                        if !kl.tunnel_connected {
+                            if let Some(ref url) = kl_endpoint_url {
+                                push_valid(&mut resolved_urls, url);
+                            }
+                        }
+                        for ep in &descriptor.direct_endpoints {
+                            if ep.tls_fingerprint.is_some() {
+                                continue;
+                            }
+                            if !ep.http_base_url.starts_with("https://") {
+                                push_valid(&mut resolved_urls, &ep.http_base_url);
                             }
                         }
                         let snap = gw.snapshot(chrono::Utc::now());
                         if snap.running {
-                            if snap.config.bind_mode
-                                == crate::remote_web::types::RemoteWebBindMode::Lan
+                            if snap.config.enabled
+                                && snap.config.bind_mode
+                                    == crate::remote_web::types::RemoteWebBindMode::Lan
+                                && gw.bound_addr().is_some_and(|a| !a.ip().is_loopback())
                             {
-                                for u in snap.network.lan_urls {
-                                    if !resolved_urls.contains(&u) {
-                                        resolved_urls.push(u);
-                                    }
+                                for u in &snap.network.lan_urls {
+                                    push_valid(&mut resolved_urls, u);
                                 }
                             }
-                            if !resolved_urls.contains(&snap.network.local_url) {
-                                resolved_urls.push(snap.network.local_url);
-                            }
+                            push_valid(&mut resolved_urls, &snap.network.local_url);
                         }
                     }
                 }

@@ -12,9 +12,9 @@
 | --- | --- | --- |
 | 执行目标随页面漂移 | [桌面和 Web 桥接回归](../../../src/environment-runtime/environmentRouting.test.tsx)覆盖 A 重连、A 等待时切 B、主动切 B 后提交和 A → B → A。连接切换不会替待发操作换设备 | 模拟设备验证不能代替 Windows、Mac、手机实机测试 |
 | Chat 与外部 CLI 双向耦合 | [Chat](../../../src-tauri/src/chat/commands/external_reply.rs)负责回复准入、取消、部分输出保存、工具卡和终态。[适配器](../../../src-tauri/src/external_agents/run.rs)管理原生会话、进程和协议 | 适配器仍要访问 Chat 的上下文与交互服务，原生会话恢复需在各 CLI 上分别验证 |
-| 宿主依赖桌面框架 | [宿主核心](../../../crates/kivio-host-core/src/lib.rs)独立编译。桌面和后台共用[恢复顺序](../../../src-tauri/src/host_startup.rs)、[任务执行](../../../src-tauri/src/scheduled_tasks/execution.rs)和[会话仓库](../../../src-tauri/src/chat/repository.rs) | [独立服务](standalone-host.md)通过 Tokio 运行完整的 `kivio up`，由 CI 在 Linux 上验证无显示启动、Bot 执行和崩溃恢复。真实供应商及跨平台安装另行验收 |
-| 网络超时后重复执行 | 创建和发送沿用持久受理记录。手动启动定时任务的[回执](../../../src-tauri/src/remote_web/server/receipts.rs)只记任务与运行编号，查询时取该次实际状态。[迁移接收端](../../../src-tauri/src/peer_handoff/handoff.rs)在克隆和导入前按链接、迁移编号及请求摘要持久占位 | 同编号异参、权限变化、未确认迁移和旧版到达记录会拒绝重复导入。新编号属于新操作。任务回执未落盘或运行历史被清理后仍需在原设备核实 |
-| 增量恢复仍做全量计算 | [会话索引](../../../src-tauri/src/chat/storage/index.rs)随索引发布更新 ID 到位置的映射。[后端](../../../src-tauri/src/remote_web/backend.rs)只读取变更涉及的种类，唤醒时只加载祖先链。[HTTP 与 WebSocket](../../../src-tauri/src/remote_web/server.rs)共用恢复逻辑，读取错误不会被翻译成删除，集合级变更可回到完整快照 | 冷启动仍校验磁盘文件，重建索引需要扫描元数据。项目、集或 Bot 发生变化时仍可能读取该类目录。完整快照仍有全量成本 |
+| 宿主依赖桌面框架 | [宿主核心](../../../crates/kivio-host-core/src/lib.rs)独立编译。桌面和后台共用[恢复顺序](../../../src-tauri/src/host_startup.rs)、[任务执行](../../../crates/kivio-work/src/scheduled_tasks/execution.rs)和[会话仓库](../../../src-tauri/src/chat/repository.rs) | [独立服务](standalone-host.md)通过 Tokio 运行完整的 `kivio up`，由 CI 在 Linux 上验证无显示启动、Bot 执行和崩溃恢复。真实供应商及跨平台安装另行验收 |
+| 网络超时后重复执行 | 创建和发送沿用持久受理记录。手动启动定时任务的[回执](../../../crates/kivio-remote/src/remote_web/server/receipts.rs)只记任务与运行编号，查询时取该次实际状态。[迁移接收端](../../../crates/kivio-work/src/peer_handoff/handoff.rs)在克隆和导入前按链接、迁移编号及请求摘要持久占位 | 同编号异参、权限变化、未确认迁移和旧版到达记录会拒绝重复导入。新编号属于新操作。任务回执未落盘或运行历史被清理后仍需在原设备核实 |
+| 增量恢复仍做全量计算 | [会话索引](../../../crates/kivio-chat-core/src/storage/index.rs)随索引发布更新 ID 到位置的映射。[后端](../../../src-tauri/src/remote_web/backend.rs)只读取变更涉及的种类，唤醒时只加载祖先链。[HTTP 与 WebSocket](../../../crates/kivio-remote/src/remote_web/server.rs)共用恢复逻辑，读取错误不会被翻译成删除，集合级变更可回到完整快照 | 冷启动仍校验磁盘文件，重建索引需要扫描元数据。项目、集或 Bot 发生变化时仍可能读取该类目录。完整快照仍有全量成本 |
 
 ### 第二项与第三项的执行边界
 
@@ -25,9 +25,9 @@
 | 内置代理或 CLI 开始回复 | [轮次状态](../../../crates/kivio-host-core/src/turns.rs)和[回复守卫](../../../src-tauri/src/chat/commands/reply_runtime.rs) | 运行编号与代次同时登记。退出只释放自己的资源，并行回复仍然有效 |
 | CLI 尝试交付后断线 | [外部回复](../../../src-tauri/src/chat/commands/external_reply.rs) | 区分准备失败和可能已发送。中断时收集已产生的输出，落盘后发布终态。不能把已提交但清理失败的写入当成未执行 |
 | CLI 在两轮之间提问或唤醒 | [后台回复](../../../src-tauri/src/chat/commands/background_reply.rs) | 核验原生会话身份。回答只能修改对应消息里的待处理工具卡。断线关闭旧卡，持久化失败上报失败 |
-| 定时任务取消 | [任务执行](../../../src-tauri/src/scheduled_tasks/execution.rs)、[停止入口](../../../src-tauri/src/chat/commands/interaction.rs)和[子任务登记](../../../src-tauri/src/chat/sub_agent/jobs.rs) | 延迟取消必须匹配原预留。转入后台的任务保留归属，嵌套任务继承父任务归属。用户明确停止整个对话仍按原范围处理 |
+| 定时任务取消 | [任务执行](../../../crates/kivio-work/src/scheduled_tasks/execution.rs)、[停止入口](../../../src-tauri/src/chat/commands/interaction.rs)和[子任务登记](../../../src-tauri/src/chat/sub_agent/jobs.rs) | 延迟取消必须匹配原预留。转入后台的任务保留归属，嵌套任务继承父任务归属。用户明确停止整个对话仍按原范围处理 |
 | 宿主失去目录锁 | [目录许可](../../../crates/kivio-host-core/src/ownership.rs)和[命令存储](../../../crates/kivio-host-core/src/shell.rs) | 原宿主不能继续写入命令、事件或回执。替代宿主能查到已受理但尚未确认结果的命令。正常退出会唤醒监视器 |
-| 会话重启恢复 | [仓库宿主接口](../../../src-tauri/src/chat/repository/host.rs) | 临时目录可验证首条创建事件、冲突、重开、索引与旧目标暂停。桌面负责退役原生会话和广播变更 |
+| 会话重启恢复 | [仓库宿主接口](../../../crates/kivio-chat-core/src/repository/host.rs) | 临时目录可验证首条创建事件、冲突、重开、索引与旧目标暂停。桌面负责退役原生会话和广播变更 |
 
 **验证范围**　[独立重启测试](../../../crates/kivio-host-core/tests/host_restart.rs)在同一进程内释放目录锁并重开 SQLite。另有子进程强制退出测试。仓库和调度器测试可在没有 AppHandle 的情况下执行，二者仍由应用 crate 编译。窗口、审批交互、真实 CLI 进程适配、完整备份和部分删除路径仍使用应用服务。
 
@@ -68,7 +68,7 @@ macOS 本地 Rust test profile，每格单独启动一个进程，预热 5 次�
 | 10,000 | 1 | 10,000 → 1 | 3,802.917 → 0.708 | 4,026.292 → 1.750 | 553 | 40.77 → 26.39 |
 | 10,000 | 50 | 10,000 → 50 | 3,915.209 → 25.000 | 4,172.459 → 25.750 | 27,597 | 40.84 → 26.48 |
 
-[基准源码](../../../src-tauri/src/chat/storage/index.rs)只测已加载的索引选取与摘要编码。峰值包含进程、测试数据和索引构建。单次计时不含初次索引校验、索引发布、运行时信息合并、协议封装、传输与界面刷新。项目、集、Bot 的目录大小也没有纳入本次测量。无法据此推算端到端恢复加速倍数。
+[基准源码](../../../crates/kivio-chat-core/src/storage/index.rs)只测已加载的索引选取与摘要编码。峰值包含进程、测试数据和索引构建。单次计时不含初次索引校验、索引发布、运行时信息合并、协议封装、传输与界面刷新。项目、集、Bot 的目录大小也没有纳入本次测量。无法据此推算端到端恢复加速倍数。
 
 在 macOS 用 `cargo test --offline --manifest-path src-tauri/Cargo.toml --lib --locked --no-run` 输出的测试程序路径设置 `TEST_BIN`，逐组复现如下。
 
@@ -88,8 +88,8 @@ done
 | --- | --- | --- |
 | 等待连接、上传附件、创建和发送 | 等候期间切机，后续步骤可能拿到新连接。两个宿主可以有相同的对话 ID | [视图](../../../src/api/environmentView.ts)保存环境 ID 和切换代次。[桌面桥接](../../../src/environment-runtime/activeEnvironmentBridge.ts)与 [Web 桥接](../../../src/api/remoteBridge.ts)校验连接和返回时的视图。同环境换路保留身份，A → B → A 使第一次 A 的待发操作失效 |
 | 已有守护进程时打开桌面 | 加载服务就会恢复在途工作，客户端可能把仍在执行的任务标为中断 | [启动入口](../../../src-tauri/src/lib.rs)先检查[目录所有权](../../../crates/kivio-host-core/src/ownership.rs)。只有持锁后端装载定时任务与编排队列、做恢复和启动工作进程。复用窗口连接原宿主，探测失败则停止启动。失锁后拒绝继续写入任务与队列，触发退出 |
-| 远程写命令丢回执 | 先查回执再执行，可能让两个并发请求都通过。响应消失时无法判断是否生效 | [HTTP 与 WebSocket 共用入口](../../../src-tauri/src/remote_web/server.rs)鉴权，[宿主受理逻辑](../../../src-tauri/src/remote_web/server/receipts.rs)在执行前向 [SQLite](../../../crates/kivio-host-core/src/shell.rs)申请唯一记录。重复请求查询原结果。客户端断开不会直接取消已接管的命令 |
-| 在没有桌面的 Rust 程序里完成修复 | 文件和前台进程实现依赖应用模块，独立入口容易再写一份 | SDK 可选的 [coding](../../../crates/kivio-agent-sdk/src/coding/mod.rs) 提供文件读写、查找、编辑、差异和前台进程执行。[桌面文件适配](../../../src-tauri/src/native_tools/files.rs)与 [Shell 适配](../../../src-tauri/src/native_tools/shell.rs)提供工作区、授权、敏感路径排除、环境及输出策略。后台进程仍归宿主 |
+| 远程写命令丢回执 | 先查回执再执行，可能让两个并发请求都通过。响应消失时无法判断是否生效 | [HTTP 与 WebSocket 共用入口](../../../crates/kivio-remote/src/remote_web/server.rs)鉴权，[宿主受理逻辑](../../../crates/kivio-remote/src/remote_web/server/receipts.rs)在执行前向 [SQLite](../../../crates/kivio-host-core/src/shell.rs)申请唯一记录。重复请求查询原结果。客户端断开不会直接取消已接管的命令 |
+| 在没有桌面的 Rust 程序里完成修复 | 文件和前台进程实现依赖应用模块，独立入口容易再写一份 | SDK 可选的 [coding](../../../crates/kivio-agent-sdk/src/coding/mod.rs) 提供文件读写、查找、编辑、差异和前台进程执行。[桌面文件适配](../../../crates/kivio-tools/src/native_tools/files.rs)与 [Shell 适配](../../../crates/kivio-tools/src/native_tools/shell.rs)提供工作区、授权、敏感路径排除、环境及输出策略。后台进程仍归宿主 |
 
 复用桌面的启动信息不携带长期管理口令。Rust 通过本机 IPC 为指定回环请求生成一次性证明，宿主核对所有者、请求方法、地址和有效期。显式复制远程访问口令时，由本机 Rust 写入系统剪贴板。旧宿主若返回不兼容的凭据形式，桌面要求升级。应用数据目录下的私有凭据文件沿用既有约束。
 

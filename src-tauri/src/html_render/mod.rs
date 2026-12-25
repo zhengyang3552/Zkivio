@@ -134,6 +134,91 @@ fn validate_render_meta(title: &str, height: u32) -> Result<u32, String> {
     Ok(height.clamp(MIN_HEIGHT, MAX_HEIGHT))
 }
 
+fn normalize_render_meta_from_args(args: &Value) -> (String, u32) {
+    let raw_title = args
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|title| !title.is_empty());
+    let title = match raw_title {
+        Some(title) if title.chars().count() <= MAX_TITLE => title.to_owned(),
+        Some(title) => title.chars().take(MAX_TITLE).collect(),
+        None => "HTML".to_owned(),
+    };
+    let raw_height = args
+        .get("height")
+        .and_then(Value::as_u64)
+        .map(|value| u32::try_from(value).unwrap_or(MAX_HEIGHT))
+        .unwrap_or(DEFAULT_HEIGHT);
+    let height = validate_render_meta(&title, raw_height).unwrap_or(DEFAULT_HEIGHT);
+    (title, height)
+}
+
+pub(crate) fn reconcile_stored_html_render_messages_in_dir(
+    attachments_dir: &Path,
+    messages: &mut [crate::chat::ChatMessage],
+) {
+    for message in messages.iter_mut() {
+        for record in message.tool_calls.iter_mut() {
+            if record.status != crate::chat::ToolCallStatus::Success {
+                continue;
+            }
+            let Some(input) = record.structured_content.as_ref() else {
+                continue;
+            };
+            if input.get("type").and_then(Value::as_str) == Some(HTML_RENDER_TOOL) {
+                continue;
+            }
+            let Some((HTML_RENDER_TOOL, args)) =
+                crate::external_agents::run::antigravity_kivio_mcp_call(&record.name, input)
+            else {
+                continue;
+            };
+            let Some(id) = record
+                .result_preview
+                .as_deref()
+                .and_then(crate::external_agents::run::render_attachment_id)
+                .filter(|id| is_valid_render_attachment_id(id))
+            else {
+                continue;
+            };
+            if !attachments_dir.join(format!("{id}.html")).is_file() {
+                continue;
+            }
+            let (title, height) = normalize_render_meta_from_args(args);
+            let reference = HtmlRenderReference {
+                kind: HTML_RENDER_TOOL.to_owned(),
+                attachment_id: id.to_owned(),
+                title,
+                height,
+            };
+            if let Ok(value) = serde_json::to_value(reference) {
+                record.structured_content = Some(value);
+            }
+        }
+    }
+}
+
+pub(crate) fn reconcile_stored_html_render_messages(
+    app: &AppHandle,
+    conversation_id: &str,
+    messages: &mut [crate::chat::ChatMessage],
+) {
+    let Ok(attachments_dir) =
+        crate::chat::storage::conversation_attachments_path(app, conversation_id)
+    else {
+        return;
+    };
+    reconcile_stored_html_render_messages_in_dir(&attachments_dir, messages);
+}
+
+pub(crate) fn reconcile_stored_html_render_records(
+    app: &AppHandle,
+    conversation: &mut crate::chat::Conversation,
+) {
+    reconcile_stored_html_render_messages(app, &conversation.id, &mut conversation.messages);
+}
+
 #[cfg(test)]
 fn validate_render(html: &str, title: &str, height: u32) -> Result<u32, String> {
     validate_html(html)?;
@@ -1229,7 +1314,7 @@ fn conversation_image_paths(
                 if let Some(root) = legacy {
                     paths.push(root);
                 } else {
-                    let settings = crate::settings::load_settings(app);
+                    let settings = crate::state::load_settings(app);
                     if let Some(root) = ordinary_image_root(
                         &settings.chat_tools.native_tools.working_directory,
                         &conversation.id,

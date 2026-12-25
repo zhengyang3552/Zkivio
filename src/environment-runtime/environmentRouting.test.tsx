@@ -1,9 +1,13 @@
 // @vitest-environment jsdom
 import { api } from '../api/tauri'
+import { peerLinksApi } from '../api/peerHandoffContracts'
+import { marketApi, marketplaceApi } from '../api/market'
+import { mediaStationApi } from '../api/mediaStation'
+import { packageApi } from '../api/pluginPackages'
 import { preloadEditor } from './editorPreload'
 import { setListScrolling } from './scrollIdle'
 import { openEnvironmentRoute } from './navigation'
-import { invoke as invokeWindow, invokeEntity as invoke, listen, subscribeChatChannel } from '../api/environmentIpc'
+import { invoke as invokeWindow, invokeEntity as invoke, invokeLocalHost, listen, subscribeChatChannel } from '../api/environmentIpc'
 import { open, save } from '../api/environmentDialog'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { dockApi } from '../chat/dock/api'
@@ -651,5 +655,61 @@ describe('connection replacement within one environment', () => {
     await expect(source.waitForEditorSession(new AbortController().signal)).rejects.toThrow('设备身份')
     expect(await resolveSignedEnvironmentAssetUrl('file', { registry })).toBeNull()
     expect(first.invokeRpc).not.toHaveBeenCalled()
+  })
+
+  it('routes IM, notes, usage, plugins, debug, mediaStation, market, packageApi, and peerLinksApi to the viewed remote host while keeping open_html_preview and invokeLocalHost local', async () => {
+    const { registry, requests, native, connectA } = setup('desktop')
+    connectA()
+    openEnvironmentRoute(registry, 'B', '#chat/shared')
+    requests.length = 0
+    native.mockClear()
+
+    await api.imSnapshot()
+    await api.imStartWechatQr()
+    await api.imPollWechatQr('sess-1')
+    await api.notesList()
+    await api.usageGetStats()
+    await api.pluginsList()
+    await api.testWebSearch(
+      { enabled: true, provider: 'tavily', tavilyApiKey: '', exaApiKey: '', maxResults: 5, searchDepth: 'basic' },
+      'hello',
+    )
+    await api.networkProxyTest({ mode: 'system', url: '', bypass: '' })
+    await api.getRequestDebugRecords()
+    await api.clearRequestDebugRecords()
+    await mediaStationApi.list()
+    await marketApi.snapshot()
+    await marketplaceApi.list()
+    await packageApi.list()
+    await peerLinksApi.list()
+
+    const routedCmds = requests.filter(r => r.host === 'B').map(r => r.cmd)
+    expect(routedCmds).toEqual(expect.arrayContaining([
+      'im_snapshot',
+      'im_start_wechat_qr',
+      'im_poll_wechat_qr',
+      'notes_list',
+      'usage_get_stats',
+      'plugins_list',
+      'test_web_search',
+      'network_proxy_test',
+      'get_request_debug_records',
+      'clear_request_debug_records',
+      'media_station_list',
+      'market_snapshot',
+      'plugin_marketplaces_list',
+      'plugin_packages_list',
+      'kivio_peer_settings',
+    ]))
+    expect(native).not.toHaveBeenCalled()
+
+    // open_html_preview is Desktop physical-local-only, and invokeLocalHost stays local.
+    await api.openHtmlPreview('<p>local</p>')
+    await invokeLocalHost('get_permission_status')
+    expect(native.mock.calls.map(([cmd]) => cmd)).toEqual(
+      expect.arrayContaining(['open_html_preview']),
+    )
+    expect(requests.some(r => r.cmd === 'open_html_preview')).toBe(false)
+    expect(requests.some(r => r.cmd === 'get_permission_status')).toBe(false)
   })
 })

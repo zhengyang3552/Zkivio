@@ -4,8 +4,8 @@ use p256::ecdsa::signature::{Signer, Verifier};
 use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
 use p256::pkcs8::der::pem::LineEnding;
 use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey};
-use p256::EncodedPoint;
 use rand::rngs::OsRng;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -141,8 +141,7 @@ fn verifying_key_from_jwk(jwk: &DpopPublicJwk) -> Option<VerifyingKey> {
     uncompressed[0] = 0x04;
     uncompressed[1..33].copy_from_slice(&x);
     uncompressed[33..65].copy_from_slice(&y);
-    let point = EncodedPoint::from_bytes(uncompressed).ok()?;
-    VerifyingKey::from_encoded_point(&point).ok()
+    VerifyingKey::from_sec1_bytes(&uncompressed).ok()
 }
 
 /// Computes the RFC 7638 JWK SHA-256 thumbprint for an EC P-256 public JWK:
@@ -215,13 +214,19 @@ struct OutboundDpopPayload<'a> {
 
 impl DpopKeyPair {
     pub fn generate() -> Self {
-        let signing_key = SigningKey::random(&mut OsRng);
+        let signing_key = loop {
+            let mut secret = [0u8; 32];
+            OsRng.fill_bytes(&mut secret);
+            if let Ok(key) = SigningKey::from_slice(&secret) {
+                break key;
+            }
+        };
         Self::from_signing_key(signing_key)
     }
 
     pub fn from_signing_key(signing_key: SigningKey) -> Self {
         let verifying_key = signing_key.verifying_key();
-        let point = verifying_key.to_encoded_point(false);
+        let point = verifying_key.to_sec1_point(false);
         let x = URL_SAFE_NO_PAD.encode(point.x().expect("uncompressed P-256 point has x"));
         let y = URL_SAFE_NO_PAD.encode(point.y().expect("uncompressed P-256 point has y"));
         let public_jwk = DpopPublicJwk {
@@ -241,8 +246,8 @@ impl DpopKeyPair {
 
     pub fn from_pkcs8_pem(pem: &str) -> Result<Self, String> {
         let normalized = pem.replace("\\n", "\n").trim().to_string();
-        let signing_key =
-            SigningKey::from_pkcs8_pem(&normalized).map_err(|e| format!("invalid P-256 PEM: {e}"))?;
+        let signing_key = SigningKey::from_pkcs8_pem(&normalized)
+            .map_err(|e| format!("invalid P-256 PEM: {e}"))?;
         Ok(Self::from_signing_key(signing_key))
     }
 
@@ -260,8 +265,8 @@ impl DpopKeyPair {
         }
         let d_bytes = canonical_base64url_decode(&jwk.d)
             .ok_or_else(|| "invalid canonical base64url 'd' parameter".to_string())?;
-        let signing_key = SigningKey::from_slice(&d_bytes)
-            .map_err(|e| format!("invalid P-256 scalar: {e}"))?;
+        let signing_key =
+            SigningKey::from_slice(&d_bytes).map_err(|e| format!("invalid P-256 scalar: {e}"))?;
         let pair = Self::from_signing_key(signing_key);
         if pair.public_jwk.x != jwk.x || pair.public_jwk.y != jwk.y {
             return Err("private JWK scalar does not match public coordinates".to_string());
@@ -335,7 +340,9 @@ struct InboundDpopPayload {
 /// Verifies an ES256 DPoP proof JWT against request method, URL, optional expected JWK thumbprint,
 /// optional bound access token (`ath`), and time window.
 /// Verifies ECDSA P-256 signature BEFORE time-window check so clock skew returns `DpopFailureCode::ClockSkew`.
-pub fn verify_dpop_proof(input: &DpopVerifyInput<'_>) -> Result<VerifiedDpopProof, DpopVerifyError> {
+pub fn verify_dpop_proof(
+    input: &DpopVerifyInput<'_>,
+) -> Result<VerifiedDpopProof, DpopVerifyError> {
     let server_time_ms = input.now_epoch_seconds.saturating_mul(1_000);
     let fail = |code: DpopFailureCode, reason: &str| DpopVerifyError {
         code,

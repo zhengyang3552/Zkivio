@@ -1,7 +1,7 @@
 import { portableBotAvatar, type BotSummary } from '../../api/botContracts'
 import { deviceLabels } from '../../components/deviceLabels'
 import { scopedEntityKey } from '../../environment-runtime/public/index'
-import { otherDeviceThreads, type DeviceThread, type SidebarDirectory } from '../useSidebarDevices'
+import { otherDeviceThreads, type DeviceThread, type SidebarDirectory } from '../devices/useSidebarDevices'
 
 type SidebarBot = Pick<BotSummary, 'id' | 'name' | 'avatar' | 'paused' | 'homeConversationId'
   | 'needsYouCount' | 'workingCount' | 'unseenItemActivity' | 'soulSummary'> & { color?: string }

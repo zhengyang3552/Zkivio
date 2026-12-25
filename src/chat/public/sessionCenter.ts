@@ -1,1 +1,1 @@
-export { SessionCenter, type SessionCenterProps } from '../SessionCenter'
+export { SessionCenter, type SessionCenterProps } from '../centers/SessionCenter'

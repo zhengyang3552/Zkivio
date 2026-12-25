@@ -30,6 +30,7 @@ function applyReplay(window: Conversation, replay: ChatHistoryReplay): Conversat
           break
         case 'turn_model_updated':
         case 'subagent_activity_added':
+        case 'conversation_updated':
           return null
       }
     }

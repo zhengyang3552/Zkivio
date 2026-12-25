@@ -242,4 +242,98 @@ describe('interrupted RPC', () => {
       live.cleanup()
     }
   })
+
+  it('refreshes expired or 401 DPoP tokens single-flight after sleep without blocking the connection', async () => {
+    let wallClock = 10_000
+    let refreshes = 0
+    const seenAuthHeaders: string[] = []
+    const socket: WebSocketLike = {
+      readyState: 1, onopen: null, onmessage: null, onclose: null, onerror: null,
+      send: vi.fn(), close: vi.fn(),
+    }
+    const auth = new EnvironmentAuthorizationService({ vault: createMemoryCredentialVault() })
+    vi.spyOn(auth, 'buildAuthorizedHttpHeaders').mockImplementation(async (_url, _method, httpAuth) => ({
+      Authorization: httpAuth.kind === 'Dpop' ? `DPoP ${httpAuth.accessToken}` : 'none',
+    }))
+    const prepared: PreparedConnection = {
+      ...host,
+      target: relay.target,
+      httpBaseUrl: 'https://relay.test/t/studio',
+      socketUrl: 'wss://relay.test/t/studio/ws/v1',
+      httpAuthorization: { kind: 'Dpop', accessToken: 'dpop-1', expiresAtEpochMs: 15_000 },
+    }
+    const session = openEnvironmentRpcSession({
+      prepared,
+      auth,
+      wallNow: () => wallClock,
+      createWebSocket: () => socket,
+      refreshHttpAuthorization: async (rejected) => {
+        refreshes += 1
+        return {
+          kind: 'Dpop',
+          accessToken: rejected ? 'dpop-3' : 'dpop-2',
+          expiresAtEpochMs: wallClock + 3_600_000,
+        }
+      },
+      fetchImpl: async (_url, init) => {
+        const header = new Headers(init?.headers).get('Authorization') ?? ''
+        seenAuthHeaders.push(header)
+        if (header === 'DPoP dpop-2' && seenAuthHeaders.filter((h) => h === 'DPoP dpop-2').length === 3) {
+          return Response.json({ error: 'clock_skew_401' }, { status: 401 })
+        }
+        return Response.json({ ok: true, token: header })
+      },
+    })
+    socket.onopen?.({})
+    socket.onmessage?.({ data: JSON.stringify({ type: 'hello', ...host }) })
+    try {
+      // Simulate waking after >1h sleep where `dpop-1` is already expired (`wallClock > 15_000`).
+      wallClock = 4_000_000
+      const [first, second] = await Promise.all([
+        session.invokeRpc('get_settings'),
+        session.invokeRpc('chat_get_projects'),
+      ])
+      expect(refreshes).toBe(1)
+      expect(first).toEqual({ ok: true, token: 'DPoP dpop-2' })
+      expect(second).toEqual({ ok: true, token: 'DPoP dpop-2' })
+
+      // Next call triggers a reactive 401 on `dpop-2`, refreshes to `dpop-3`, and succeeds transparently.
+      const third = await session.invokeRpc('get_settings')
+      expect(refreshes).toBe(2)
+      expect(third).toEqual({ ok: true, token: 'DPoP dpop-3' })
+      expect(socket.close).not.toHaveBeenCalled()
+    } finally {
+      session.close()
+    }
+  })
+
+  it('retires with transient transport error instead of blocking when post-wake DPoP refresh fails offline', async () => {
+    const socket: WebSocketLike = {
+      readyState: 1, onopen: null, onmessage: null, onclose: null, onerror: null,
+      send: vi.fn(), close: vi.fn(),
+    }
+    const auth = new EnvironmentAuthorizationService({ vault: createMemoryCredentialVault() })
+    const prepared: PreparedConnection = {
+      ...host,
+      target: relay.target,
+      httpBaseUrl: 'https://relay.test/t/studio',
+      socketUrl: 'wss://relay.test/t/studio/ws/v1',
+      httpAuthorization: { kind: 'Dpop', accessToken: 'dpop-expired', expiresAtEpochMs: 1_000 },
+    }
+    const session = openEnvironmentRpcSession({
+      prepared,
+      auth,
+      wallNow: () => 50_000,
+      createWebSocket: () => socket,
+      refreshHttpAuthorization: async () => {
+        throw new TypeError('Failed to fetch')
+      },
+    })
+    socket.onopen?.({})
+    socket.onmessage?.({ data: JSON.stringify({ type: 'hello', ...host }) })
+    await expect(session.invokeRpc('get_settings')).rejects.toThrow()
+    const closedErr = await session.closed
+    expect(closedErr._tag).toBe('ConnectionTransientError')
+    expect(closedErr).not.toBeInstanceOf(ConnectionBlockedError)
+  })
 })

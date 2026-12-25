@@ -1,8 +1,11 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, screen, waitFor } from '@testing-library/react'
 import { beforeEach, expect, it, vi } from 'vitest'
 import type { Automation } from '../../api/automationContracts'
+import { dismissNotice, getNotices } from '../../components/appNoticeStore'
+import { render } from '../../test/renderWithNotices'
+import { useDraftErrorNotice } from '../draftLifecycle'
 import { AutomationCenter } from './AutomationCenter'
-import { resetAutomationDraftStore, showAutomation } from './automationDraftStore'
+import { automationDraftPresence, resetAutomationDraftStore, showAutomation } from './automationDraftStore'
 import { createBlankAutomation } from './graph'
 
 const mocks = vi.hoisted(() => ({
@@ -27,23 +30,43 @@ vi.mock('./AutomationEditor', () => ({ AutomationEditor: ({ automation, onChange
   automation: Automation
   onChange: (value: Automation) => void
   onBack: () => void
-  saveStatus?: { status: string; error: string; remoteHint: string; onRetry: () => void }
-}) => <div>
-  {saveStatus ? <div role="status">
-    <span>{saveStatus.status === 'saved' ? '已保存'
-      : saveStatus.status === 'saving' ? '正在保存…'
-      : saveStatus.status === 'pending' ? '有未保存的修改'
-      : '保存失败 · 草稿已保留'}</span>
-    {saveStatus.status === 'error' && <button onClick={saveStatus.onRetry}>重试保存</button>}
-  </div> : null}
-  {saveStatus?.error ? <p role="alert">{saveStatus.error}</p> : null}
-  <input aria-label="name" value={automation.name} onChange={(event) => onChange({ ...automation, name: event.target.value })} />
-  <button onClick={onBack}>Back</button>
-</div> }))
+  saveStatus?: {
+    status: string
+    error: string
+    remoteHint: string
+    onRetry: () => void
+    onDiscardAndBack?: () => void
+    onLoadLatest?: () => void
+    onOverwriteDraft?: () => void
+  }
+}) => {
+  useDraftErrorNotice(automationDraftPresence, { message: saveStatus?.error })
+  return <div>
+    {saveStatus ? <div role="status">
+      <span>{saveStatus.status === 'saved' ? '已保存'
+        : saveStatus.status === 'saving' ? '正在保存…'
+        : saveStatus.status === 'pending' ? '有未保存的修改'
+        : saveStatus.status === 'conflict' ? '草稿冲突'
+        : '保存失败 · 草稿已保留'}</span>
+      {saveStatus.status === 'error' && <button onClick={saveStatus.onRetry}>重试保存</button>}
+      {(saveStatus.status === 'error' || saveStatus.status === 'conflict') && saveStatus.onDiscardAndBack && (
+        <button onClick={saveStatus.onDiscardAndBack}>放弃修改并返回</button>
+      )}
+    </div> : null}
+    {saveStatus?.remoteHint ? <div role="note">
+      <span>{saveStatus.remoteHint}</span>
+      {saveStatus.onLoadLatest && <button onClick={saveStatus.onLoadLatest}>加载最新</button>}
+      {saveStatus.onOverwriteDraft && <button onClick={saveStatus.onOverwriteDraft}>以当前草稿覆盖</button>}
+    </div> : null}
+    <input aria-label="name" value={automation.name} onChange={(event) => onChange({ ...automation, name: event.target.value })} />
+    <button onClick={onBack}>Back</button>
+  </div>
+} }))
 
 beforeEach(() => {
   vi.resetAllMocks()
   resetAutomationDraftStore()
+  getNotices().forEach((notice) => dismissNotice(notice.id))
   mocks.changed = null
   window.location.hash = '#chat/automations/auto'
   mocks.get.mockResolvedValue({ ...createBlankAutomation(), id: 'auto', name: 'Original' })
@@ -261,4 +284,107 @@ it('filters automation list, displays last run status, and triggers Run Now dire
   fireEvent.click(screen.getByRole('button', { name: '立即运行' }))
   await waitFor(() => expect(mocks.run).toHaveBeenCalledWith('a1'))
   await waitFor(() => expect(mocks.reload).toHaveBeenCalled())
+})
+
+it('provides a discard escape hatch on persistent save error via button or repeated Back', async () => {
+  const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
+  try {
+    mocks.save.mockRejectedValue(new Error('permission denied'))
+    mount()
+    await screen.findByDisplayValue('Original')
+    fireEvent.change(screen.getByLabelText('name'), { target: { value: 'Broken workflow' } })
+    fireEvent.click(screen.getByText('Back'))
+    await screen.findByText(/permission denied/)
+    expect(screen.queryByTestId('list')).not.toBeInTheDocument()
+
+    // Explicit discard escape hatch returns to the list immediately after confirmation
+    fireEvent.click(screen.getByRole('button', { name: '放弃修改并返回' }))
+    await screen.findByTestId('list')
+    expect(window.location.hash).toBe('#chat/automations')
+    expect(confirm).toHaveBeenCalledTimes(1)
+
+    // Repeated Back while already in save_error also offers the discard escape hatch
+    window.location.hash = '#chat/automations/auto'
+    window.dispatchEvent(new HashChangeEvent('hashchange'))
+    await screen.findByDisplayValue('Original')
+    fireEvent.change(screen.getByLabelText('name'), { target: { value: 'Broken again' } })
+    fireEvent.click(screen.getByText('Back'))
+    await screen.findByText(/permission denied/)
+    fireEvent.click(screen.getByText('Back'))
+    await screen.findByTestId('list')
+    expect(window.location.hash).toBe('#chat/automations')
+    expect(confirm).toHaveBeenCalledTimes(2)
+  } finally {
+    confirm.mockRestore()
+  }
+})
+
+it('notifies via global notice store when an unmounted background flush fails', async () => {
+  let rejectSave!: (error: Error) => void
+  mocks.save.mockImplementationOnce(() => new Promise<Automation>((_resolve, reject) => { rejectSave = reject }))
+  const view = mount()
+  await screen.findByDisplayValue('Original')
+  fireEvent.change(screen.getByLabelText('name'), { target: { value: 'Offline edit' } })
+  view.unmount()
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledOnce())
+  await act(async () => { rejectSave(new Error('background disk full')) })
+  expect(getNotices().some((notice) => notice.tone === 'error' && notice.message.includes('background disk full'))).toBe(true)
+})
+
+it('pauses autosave on external conflict and offers explicit Load latest and Overwrite actions', async () => {
+  const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
+  try {
+    mount()
+    await screen.findByDisplayValue('Original')
+    fireEvent.change(screen.getByLabelText('name'), { target: { value: 'Local draft' } })
+    mocks.get.mockResolvedValue({
+      ...createBlankAutomation(), id: 'auto', name: 'MCP updated', updatedAt: '2026-10-04T02:00:00Z',
+    })
+    await act(async () => {
+      mocks.changed?.({ kind: 'updated', id: 'auto', updatedAt: '2026-10-04T02:00:00Z' })
+    })
+    expect(await screen.findByRole('button', { name: '加载最新' })).toBeInTheDocument()
+    // Autosave timer was cancelled so the remote update is never silently overwritten
+    await new Promise((resolve) => setTimeout(resolve, 460))
+    expect(mocks.save).not.toHaveBeenCalled()
+
+    // Load latest replaces the dirty draft with the remote revision
+    fireEvent.click(screen.getByRole('button', { name: '加载最新' }))
+    await screen.findByDisplayValue('MCP updated')
+
+    // Second conflict: choose Overwrite with draft to force-save local edits
+    fireEvent.change(screen.getByLabelText('name'), { target: { value: 'My override' } })
+    await act(async () => {
+      mocks.changed?.({ kind: 'updated', id: 'auto', updatedAt: '2026-10-04T03:00:00Z' })
+    })
+    fireEvent.click(await screen.findByRole('button', { name: '以当前草稿覆盖' }))
+    await waitFor(() => expect(mocks.save).toHaveBeenCalledTimes(1))
+    expect(mocks.save.mock.calls[0][0].name).toBe('My override')
+  } finally {
+    confirm.mockRestore()
+  }
+})
+
+it('emits only a single error notice when list Run Now fails (no duplicate firing)', async () => {
+  window.location.hash = '#chat/automations'
+  mocks.run.mockRejectedValueOnce(new Error('runner offline'))
+  render(
+    <AutomationCenter
+      items={[{
+        id: 'a1',
+        name: 'Daily Digest',
+        enabled: true,
+        triggerType: 'trigger.manual',
+        updatedAt: '2026-10-04T01:00:00Z',
+      }]}
+      loading={false}
+      listError=""
+      onReload={mocks.reload}
+      onCreateByChat={() => {}}
+      renderList={(body) => <div data-testid="list">{body}</div>}
+    />,
+  )
+  fireEvent.click(screen.getByRole('button', { name: '立即运行' }))
+  await waitFor(() => expect(getNotices().some((notice) => notice.message === 'runner offline')).toBe(true))
+  expect(getNotices().filter((notice) => notice.message === 'runner offline')).toHaveLength(1)
 })

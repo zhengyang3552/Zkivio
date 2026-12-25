@@ -14,7 +14,7 @@ import { notifyError } from '../../components/appNoticeStore'
 import type { Lang } from '../../components/i18n'
 import { copyToClipboard } from '../../utils/clipboard'
 import { APPROVAL_POLICY_OPTIONS, DEFAULT_APPROVAL_POLICY } from '../approvalPolicies'
-import { kbListLibraries, onKbIndex, type KnowledgeLibrary } from '../knowledgeBase'
+import { kbListLibraries, onKbIndex, type KnowledgeLibrary } from '../knowledge/public/api'
 import { BotAvatarEditor } from './BotAvatar'
 import { BotImSection } from '../../settings/public/im'
 import { BotRuntimeFields } from './BotRuntimeFields'
@@ -50,6 +50,9 @@ export function BotSettingsPanel({
   const [copiedPath, setCopiedPath] = useState(false)
   const [runningTidyNow, setRunningTidyNow] = useState(false)
   const [libraries, setLibraries] = useState<KnowledgeLibrary[]>([])
+  const [librariesStatus, setLibrariesStatus] = useState<'loading' | 'ready' | 'error'>('loading')
+  const [librariesReloadNonce, setLibrariesReloadNonce] = useState(0)
+  const librariesReqSeq = useRef(0)
   const [settingsSnapshot, setSettingsSnapshot] = useState<Settings | null>(() => peekSettings())
   const [globalApprovalPolicy, setGlobalApprovalPolicy] = useState<string>(
     () => peekSettings()?.chatTools?.approvalPolicy || DEFAULT_APPROVAL_POLICY,
@@ -80,11 +83,19 @@ export function BotSettingsPanel({
     void refreshBotsSnapshot()
     let cancelled = false
     const load = () => {
+      const seq = ++librariesReqSeq.current
+      setLibrariesStatus((prev) => (prev === 'ready' ? prev : 'loading'))
       void kbListLibraries()
         .then((items) => {
-          if (!cancelled) setLibraries(items)
+          if (cancelled || seq !== librariesReqSeq.current) return
+          setLibraries(items)
+          setLibrariesStatus('ready')
         })
-        .catch(() => {})
+        .catch((err) => {
+          if (cancelled || seq !== librariesReqSeq.current) return
+          setLibrariesStatus('error')
+          notifyError(botErrorMessage(err))
+        })
     }
     load()
     let unlisten: (() => void) | undefined
@@ -96,11 +107,13 @@ export function BotSettingsPanel({
       cancelled = true
       unlisten?.()
     }
-  }, [active, botId])
+  }, [active, botId, librariesReloadNonce])
 
   // 只有用户没在编辑名称时才跟随服务端同步草稿：快照刷新会重建 bot 对象，
   // 若无条件覆盖会把正在输入的名称重置掉。
   const nameDraftDirty = useRef(false)
+  const nameDraftRef = useRef(nameDraft)
+  nameDraftRef.current = nameDraft
   useEffect(() => {
     nameDraftDirty.current = false
   }, [botId])
@@ -134,6 +147,10 @@ export function BotSettingsPanel({
     setSavingName(true)
     try {
       await api.botsUpdate(bot.id, { name: trimmed })
+      if (nameDraftRef.current.trim() === trimmed) {
+        nameDraftDirty.current = false
+        setNameDraft(trimmed)
+      }
       await refreshBotsSnapshot()
       onBotUpdated?.(bot.id)
     } catch (err) {
@@ -216,9 +233,10 @@ export function BotSettingsPanel({
     })
   }
 
-  const mountedKbCount = (bot.knowledgeBaseIds ?? []).filter((id) =>
-    libraries.some((item) => item.id === id),
-  ).length
+  const effectiveKnowledgeBaseIds = librariesStatus === 'ready'
+    ? (bot.knowledgeBaseIds ?? []).filter((id) => libraries.some((item) => item.id === id))
+    : (bot.knowledgeBaseIds ?? [])
+  const mountedKbCount = effectiveKnowledgeBaseIds.length
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -490,7 +508,22 @@ export function BotSettingsPanel({
             </Button>
           </div>
           <div className="kv-bot-panel-card">
-            {libraries.length === 0 ? (
+            {libraries.length === 0 && librariesStatus === 'loading' ? (
+              <p className="px-3 py-3 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
+                {zh ? '正在读取知识库列表…' : 'Loading knowledge bases…'}
+              </p>
+            ) : libraries.length === 0 && librariesStatus === 'error' ? (
+              <div className="flex items-center justify-between gap-2 px-3 py-3 text-[11.5px] text-[var(--text-muted)]">
+                <span>
+                  {zh
+                    ? '读取知识库列表失败，现有挂载配置已保留。'
+                    : 'Failed to load knowledge bases. Existing mounts are preserved.'}
+                </span>
+                <Button size="sm" variant="ghost" onClick={() => setLibrariesReloadNonce((n) => n + 1)}>
+                  {zh ? '重试' : 'Retry'}
+                </Button>
+              </div>
+            ) : libraries.length === 0 ? (
               <p className="px-3 py-3 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
                 {zh
                   ? '暂无知识库。创建并挂载后，将自动开放知识库检索能力。'
@@ -499,9 +532,7 @@ export function BotSettingsPanel({
             ) : (
               <div className="custom-scrollbar kv-bot-panel-divide max-h-52 overflow-y-auto">
                 {libraries.map((lib) => {
-                  const currentIds = (bot.knowledgeBaseIds ?? []).filter((id) =>
-                    libraries.some((item) => item.id === id),
-                  )
+                  const currentIds = effectiveKnowledgeBaseIds
                   const checked = currentIds.includes(lib.id)
                   return (
                     <div key={lib.id} className="kv-bot-panel-row">
@@ -523,7 +554,7 @@ export function BotSettingsPanel({
                         checked={checked}
                         onChange={(nextChecked) => {
                           const nextIds = nextChecked
-                            ? [...currentIds, lib.id]
+                            ? Array.from(new Set([...currentIds, lib.id]))
                             : currentIds.filter((id) => id !== lib.id)
                           void savePatch({ knowledgeBaseIds: nextIds })
                         }}

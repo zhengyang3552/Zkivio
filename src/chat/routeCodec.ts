@@ -13,6 +13,7 @@ export type ChatRouteKind =
   | 'mcp'
   | 'knowledge'
   | 'notes'
+  | 'groups'
   | 'reading'
   | 'extensions'
   | 'artifacts'
@@ -22,7 +23,7 @@ export type ChatRouteKind =
   | 'other'
 
 type ChatCenterRouteKind = Exclude<ChatRouteKind, 'root' | 'conversation' | 'other'>
-export type ChatView = Exclude<ChatRouteKind, 'root' | 'sessions' | 'plugins' | 'skill' | 'mcp' | 'artifacts' | 'popout' | 'other'>
+export type ChatView = Exclude<ChatRouteKind, 'root' | 'sessions' | 'assistants' | 'reading' | 'extensions' | 'artifacts' | 'popout' | 'other'>
 export type TasksTab = Extract<ChatView, 'schedules' | 'automations'>
 
 /**

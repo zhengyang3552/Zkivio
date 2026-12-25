@@ -129,6 +129,7 @@ impl ChatInteractionState {
             .map(|pending| pending.run_id)
     }
 
+    #[cfg(test)]
     pub(crate) fn begin_tool_approval(
         &self,
         interaction_id: &str,

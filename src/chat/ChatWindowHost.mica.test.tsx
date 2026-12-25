@@ -74,9 +74,23 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers()
+  delete (window as Window & { __KIVIO_WIN_SELF_BORDER__?: boolean }).__KIVIO_WIN_SELF_BORDER__
 })
 
 describe('ChatWindowHost 的 Mica 透明外壳', () => {
+  it('仅在 Rust 注入 Win10 自绘边框标记时挂上 chat-window-host--win-self-border', async () => {
+    const win11Host = renderHost()
+    await flush()
+    expect(win11Host.classList.contains('chat-window-host--win')).toBe(true)
+    expect(win11Host.classList.contains('chat-window-host--win-self-border')).toBe(false)
+
+    ;(window as Window & { __KIVIO_WIN_SELF_BORDER__?: boolean }).__KIVIO_WIN_SELF_BORDER__ = true
+    const win10Host = renderHost()
+    await flush()
+    expect(win10Host.classList.contains('chat-window-host--win')).toBe(true)
+    expect(win10Host.classList.contains('chat-window-host--win-self-border')).toBe(true)
+  })
+
   it('缩放窗口触发的材质重跑，中途不会撤掉透明外壳', async () => {
     const host = renderHost()
     await flush()

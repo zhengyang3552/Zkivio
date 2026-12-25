@@ -5,7 +5,7 @@ import { unified } from 'unified'
 const openExternal = vi.fn(() => Promise.resolve())
 const openLocalFile = vi.fn(() => Promise.resolve())
 const kbOpenSource = vi.hoisted(() => vi.fn(() => Promise.resolve()))
-vi.mock('./knowledgeBase', () => ({ kbOpenSource }))
+vi.mock('./knowledge/knowledgeBase', () => ({ kbOpenSource }))
 vi.mock('../api/tauri', () => ({
   api: {
     get openExternal() {
@@ -93,8 +93,35 @@ describe('ChatMarkdown 链接点击', () => {
     expect(openExternal).not.toHaveBeenCalled()
   })
 
-  it('拦截 javascript:/data:/未知协议，不写入危险 href 也不回落给 openLocalFile', () => {
-    for (const bad of ['javascript:alert(1)', 'data:text/plain,hello', 'smb://host/share/file.txt']) {
+  it('本地文件链接不写入原生 href，保留 link 角色与键盘 Enter/Space 触发', () => {
+    const { container } = render(<ChatMarkdown content="[看板](/tmp/board/index.html)" artifacts={[]} />)
+    const link = container.querySelector('a')!
+    expect(link.getAttribute('href')).toBeNull()
+    expect(link.getAttribute('role')).toBe('link')
+    expect(link.getAttribute('tabindex')).toBe('0')
+
+    fireEvent.keyDown(link, { key: 'Enter' })
+    expect(openLocalFile).toHaveBeenCalledWith('/tmp/board/index.html', null)
+
+    openLocalFile.mockClear()
+    fireEvent.keyDown(link, { key: ' ' })
+    expect(openLocalFile).toHaveBeenCalledWith('/tmp/board/index.html', null)
+  })
+
+  it('拦截 javascript:/data:/未知协议及控制字符/编码绕过，不写入危险 href 也不回落给 openLocalFile', () => {
+    for (const bad of [
+      'javascript:alert(1)',
+      'javascript:123',
+      '<java\tscript:alert(1)>',
+      '\u0001javascript:alert(1)',
+      'java%09script:alert(1)',
+      '%01javascript:alert(1)',
+      'file%3A//evil.example/share/a.pdf',
+      'file%3A%2F%2Fevil.example%2Fshare%2Fa.pdf',
+      '%5C%5Cevil.example%5Cshare%5Ca.pdf',
+      'data:text/plain,hello',
+      'smb://host/share/file.txt',
+    ]) {
       openLocalFile.mockClear()
       openExternal.mockClear()
       const { container, unmount } = render(<ChatMarkdown content={`[bad](${bad})`} />)
@@ -106,6 +133,28 @@ describe('ChatMarkdown 链接点击', () => {
       expect(openLocalFile).not.toHaveBeenCalled()
       expect(openExternal).not.toHaveBeenCalled()
       unmount()
+    }
+  })
+
+  it('根目录相对文件带行号（如 README.md:42 / App.tsx:10:5）保持可点击并在侧栏定位', () => {
+    const dockPreview = vi.fn(() => true)
+    const unsubscribe = onDockPreviewRequest(dockPreview)
+    try {
+      const { container, unmount } = render(<ChatMarkdown content="[README.md](README.md:42)" artifacts={[]} />)
+      const link = container.querySelector('a')!
+      expect(link).not.toBeNull()
+      expect(link.getAttribute('href')).toBeNull()
+      fireEvent.click(link)
+      expect(dockPreview).toHaveBeenCalledWith('README.md', { line: 42, conversationId: null })
+      expect(openLocalFile).not.toHaveBeenCalled()
+      unmount()
+
+      dockPreview.mockClear()
+      clickLink('[App.tsx](App.tsx:10:5)')
+      expect(dockPreview).toHaveBeenCalledWith('App.tsx', { line: 10, conversationId: null })
+      expect(openLocalFile).not.toHaveBeenCalled()
+    } finally {
+      unsubscribe()
     }
   })
 

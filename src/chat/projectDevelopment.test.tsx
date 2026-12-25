@@ -118,4 +118,26 @@ describe('project development preferences', () => {
     rerender({ path: '/another', thread: 'other' })
     expect(result.current.selected).toBe('/another')
   })
+
+  it('reuses cached repository discovery on the same live device session across remounts', async () => {
+    const winSession = {}
+    selectEnvironmentView('win', false, winSession)
+    vi.mocked(dockApi.projectRepositories).mockReset().mockResolvedValue(['/repo/packages/app'])
+    try {
+      const first = renderHook(() => useProjectRepositories('/repo', true, 'conv-1'))
+      await waitFor(() => expect(first.result.current.repositories).toContain('/repo/packages/app'))
+      expect(dockApi.projectRepositories).toHaveBeenCalledTimes(1)
+      first.unmount()
+
+      selectEnvironmentView('mac', true, {})
+      selectEnvironmentView('win', false, winSession)
+      const back = renderHook(() => useProjectRepositories('/repo', true, 'conv-2'))
+      expect(back.result.current.repositories).toContain('/repo/packages/app')
+      await act(async () => {})
+      expect(dockApi.projectRepositories).toHaveBeenCalledTimes(1)
+      back.unmount()
+    } finally {
+      selectEnvironmentView('', true)
+    }
+  })
 })

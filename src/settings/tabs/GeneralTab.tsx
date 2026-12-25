@@ -1,14 +1,22 @@
 import { useEffect, useState } from 'react'
-import { RefreshCw } from 'lucide-react'
-import { Toggle, Select, Input, SettingRow, SettingsGroup, PermissionItem } from '../components'
-import { Button } from '../../components/Button'
+import { ArrowDown, ArrowUp, RefreshCw } from 'lucide-react'
+import { Checkbox, Toggle, Select, Input, SettingRow, SettingsGroup, PermissionItem } from '../components'
+import { Button, IconButton } from '../../components/Button'
 import { notifyError } from '../../components/appNoticeStore'
 import { UI_FONT_PX_MIN, UI_FONT_PX_MAX } from '../uiFont'
 import type { I18n, Lang } from '../../components/i18n'
 import { api } from '../../api/tauri'
 import { needsHomeScreen, pushPermissionChanged, supportsBrowserPush } from '../../api/browserPush'
 import { isRemoteWebSession } from '../../api/remoteBridge'
-import type { Settings as SettingsData, PermissionStatus, NetworkProxySettings } from '../../api/tauri'
+import type { Settings as SettingsData, PermissionStatus, NetworkProxySettings, RunningSubmitMode, SidebarExtensionShortcutId } from '../../api/tauri'
+import { getPlatform } from '../utils'
+import {
+  areSidebarExtensionShortcutsDefault,
+  DEFAULT_SIDEBAR_EXTENSION_SHORTCUTS,
+  getSidebarExtensionShortcutMeta,
+  resolveSidebarExtensionShortcuts,
+  SIDEBAR_EXTENSION_SHORTCUT_CATALOG,
+} from '../public/sidebarExtensions'
 
 /**
  * 可搜索字体选择器：聚焦展开、输入过滤，每项以自身字体预览。界面字体/代码字体共用。
@@ -160,15 +168,26 @@ export function BehaviorGroup({
   t,
   lang,
   onUpdateSettings,
+  onUpdateChat,
   hideStartupWindow = false,
 }: {
   settings: SettingsData
   t: I18n
   lang: Lang
   onUpdateSettings: (updates: Partial<SettingsData>) => void
+  onUpdateChat?: (updates: Partial<NonNullable<SettingsData['chat']>>) => void
   hideStartupWindow?: boolean
 }) {
   const zh = lang === 'zh'
+  const modKey = getPlatform() === 'macos' ? '⌘' : 'Ctrl'
+  const runningSubmitMode: RunningSubmitMode = settings.chat?.runningSubmitMode === 'steer' ? 'steer' : 'queue'
+  const updateRunningSubmitMode = (mode: RunningSubmitMode) => {
+    if (onUpdateChat) {
+      onUpdateChat({ runningSubmitMode: mode })
+      return
+    }
+    onUpdateSettings({ chat: { ...settings.chat, runningSubmitMode: mode } })
+  }
   const [permission, setPermission] = useState<ReturnType<typeof browserPermission> | 'failed'>(browserPermission)
   const [requesting, setRequesting] = useState(false)
   useEffect(() => {
@@ -237,6 +256,21 @@ export function BehaviorGroup({
     )}
 
     <SettingsGroup title={lang === 'zh' ? '对话' : 'Conversations'}>
+      <SettingRow
+        label={t.chatRunningSubmitMode}
+        description={t.chatRunningSubmitModeDesc.replaceAll('{mod}', modKey)}
+      >
+        <Select
+          className="kv-ctl"
+          menuMinWidth={240}
+          value={runningSubmitMode}
+          onChange={(v) => updateRunningSubmitMode(v === 'steer' ? 'steer' : 'queue')}
+          options={[
+            { value: 'queue', label: t.chatRunningSubmitModeQueue.replaceAll('{mod}', modKey) },
+            { value: 'steer', label: t.chatRunningSubmitModeSteer.replaceAll('{mod}', modKey) },
+          ]}
+        />
+      </SettingRow>
       <SettingRow label={t.chatCompletionNotifications} description={description}>
         {settings.chatCompletionNotifications && (permission === 'default' || permission === 'failed') &&
           <Button size="sm" variant="ghost" disabled={requesting} onClick={() => void allowBrowser()}>
@@ -447,5 +481,143 @@ export function NetworkProxyGroup({
         </SettingRow>
       )}
     </SettingsGroup>
+  )
+}
+
+/** 侧边栏「扩展」快捷入口自定义（显示项与排序），放在基础设置「其他」分组中。 */
+export function SidebarExtensionShortcutsRow({
+  settings,
+  t,
+  lang,
+  onUpdateSettings,
+}: {
+  settings: SettingsData
+  t: I18n
+  lang: Lang
+  onUpdateSettings: (updates: Partial<SettingsData>) => void
+}) {
+  const zh = lang === 'zh'
+  const enabledIds = resolveSidebarExtensionShortcuts(settings.sidebarExtensionShortcuts)
+  const enabledSet = new Set(enabledIds)
+  const isDefault = areSidebarExtensionShortcutsDefault(enabledIds)
+
+  const orderedItems = [
+    ...enabledIds
+      .map((id) => getSidebarExtensionShortcutMeta(id))
+      .filter((item): item is NonNullable<typeof item> => Boolean(item)),
+    ...SIDEBAR_EXTENSION_SHORTCUT_CATALOG.filter((item) => !enabledSet.has(item.id)),
+  ]
+
+  const commit = (next: SidebarExtensionShortcutId[]) => {
+    onUpdateSettings({ sidebarExtensionShortcuts: next })
+  }
+
+  const toggleItem = (id: SidebarExtensionShortcutId, checked: boolean) => {
+    if (checked) {
+      if (enabledSet.has(id)) return
+      commit([...enabledIds, id])
+    } else {
+      commit(enabledIds.filter((item) => item !== id))
+    }
+  }
+
+  const moveItem = (id: SidebarExtensionShortcutId, direction: -1 | 1) => {
+    const index = enabledIds.indexOf(id)
+    const target = index + direction
+    if (index < 0 || target < 0 || target >= enabledIds.length) return
+    const next = [...enabledIds]
+    ;[next[index], next[target]] = [next[target], next[index]]
+    commit(next)
+  }
+
+  return (
+    <SettingRow
+      stack
+      label={
+        <div className="flex items-center justify-between gap-3">
+          <span>{zh ? '侧边栏「扩展」快捷入口' : 'Sidebar “Extensions” shortcuts'}</span>
+          {!isDefault && (
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => commit([...DEFAULT_SIDEBAR_EXTENSION_SHORTCUTS])}
+              data-tauri-drag-region="false"
+            >
+              {zh ? '恢复默认' : 'Reset'}
+            </Button>
+          )}
+        </div>
+      }
+      description={zh
+        ? '自定义左侧边栏「扩展」分组内显示的快捷入口与顺序。助手已移至「设置 → Agent → 助手」，也可在此重新固定到侧边栏。'
+        : 'Choose which shortcuts appear under “Extensions” in the sidebar and reorder them. Assistants now lives in Settings → Agent → Assistants and can be pinned back here.'}
+    >
+      <div className="mt-2 space-y-1.5" role="group" aria-label={zh ? '侧边栏扩展快捷入口' : 'Sidebar extension shortcuts'}>
+        {orderedItems.map((item) => {
+          const enabled = enabledSet.has(item.id)
+          const enabledIndex = enabled ? enabledIds.indexOf(item.id) : -1
+          const Icon = item.icon
+          const label = item.label(t)
+          return (
+            <div
+              key={item.id}
+              className="flex items-center justify-between gap-2 rounded-lg border border-[var(--divider)] px-2.5 py-1.5"
+            >
+              <Checkbox
+                className="min-w-0 flex-1"
+                checked={enabled}
+                onChange={(checked) => toggleItem(item.id, checked)}
+                ariaLabel={label}
+              >
+                <span className="flex min-w-0 flex-1 items-center gap-2.5">
+                  <span className={`flex h-4 w-4 shrink-0 items-center justify-center ${enabled ? 'text-[var(--text-muted)]' : 'text-[var(--text-faint)]'}`}>
+                    <Icon size={15} strokeWidth={1.75} />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className={`block truncate text-[13px] ${enabled ? 'font-medium text-[var(--text)]' : 'text-[var(--text-muted)]'}`}>
+                      {label}
+                    </span>
+                    <span className="block truncate text-[11.5px] text-[var(--text-faint)]">
+                      {item.description(lang)}
+                    </span>
+                  </span>
+                </span>
+              </Checkbox>
+              {enabled && enabledIds.length > 1 && (
+                <div className="flex shrink-0 items-center gap-0.5">
+                  <IconButton
+                    size="sm"
+                    variant="ghost"
+                    disabled={enabledIndex <= 0}
+                    onClick={() => moveItem(item.id, -1)}
+                    label={zh ? `上移 ${label}` : `Move ${label} up`}
+                    title={zh ? '上移' : 'Move up'}
+                  >
+                    <ArrowUp size={13} strokeWidth={2} />
+                  </IconButton>
+                  <IconButton
+                    size="sm"
+                    variant="ghost"
+                    disabled={enabledIndex < 0 || enabledIndex >= enabledIds.length - 1}
+                    onClick={() => moveItem(item.id, 1)}
+                    label={zh ? `下移 ${label}` : `Move ${label} down`}
+                    title={zh ? '下移' : 'Move down'}
+                  >
+                    <ArrowDown size={13} strokeWidth={2} />
+                  </IconButton>
+                </div>
+              )}
+            </div>
+          )
+        })}
+        {enabledIds.length === 0 && (
+          <p className="pt-0.5 text-[12px] text-[var(--text-faint)]" role="status">
+            {zh
+              ? '已隐藏侧边栏「扩展」分组，勾选任意一项即可重新显示。'
+              : 'The sidebar “Extensions” group is hidden. Enable any shortcut to show it again.'}
+          </p>
+        )}
+      </div>
+    </SettingRow>
   )
 }

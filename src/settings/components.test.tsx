@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
-import { Checkbox, FieldBlock, SearchInput, Select, TextArea, Toggle } from './components'
+import { Checkbox, FieldBlock, SearchInput, Select, SettingRow, TextArea, Toggle } from './components'
 
 describe('Toggle', () => {
   it('reflects checked state and toggles on click', async () => {
@@ -331,5 +331,37 @@ describe('Checkbox', () => {
     render(<Checkbox checked onChange={onChange} disabled ariaLabel="Locked" />)
     await user.click(screen.getByRole('checkbox', { name: 'Locked' }))
     expect(onChange).not.toHaveBeenCalled()
+  })
+})
+
+describe('SettingRow aria-labelledby context', () => {
+  it('wires SettingRow label id to child Toggle and Select automatically while honoring explicit ariaLabel', () => {
+    render(
+      <>
+        <SettingRow label="Auto check updates">
+          <Toggle checked={false} onChange={() => undefined} />
+        </SettingRow>
+        <SettingRow label="Response language">
+          <Select
+            value="en"
+            onChange={() => undefined}
+            options={[{ value: 'en', label: 'English' }, { value: 'zh', label: '中文' }]}
+          />
+        </SettingRow>
+        <SettingRow label="Row with override">
+          <Toggle checked onChange={() => undefined} ariaLabel="Custom switch name" />
+        </SettingRow>
+      </>,
+    )
+
+    const toggle = screen.getByRole('switch', { name: 'Auto check updates' })
+    expect(toggle).toHaveAttribute('aria-labelledby')
+
+    const select = screen.getByRole('button', { name: 'Response language' })
+    expect(select).toHaveAttribute('aria-labelledby')
+
+    const override = screen.getByRole('switch', { name: 'Custom switch name' })
+    expect(override).toHaveAttribute('aria-label', 'Custom switch name')
+    expect(override).not.toHaveAttribute('aria-labelledby')
   })
 })

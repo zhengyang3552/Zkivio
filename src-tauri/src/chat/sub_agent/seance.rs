@@ -13,6 +13,7 @@ pub(crate) struct SeanceSource {
     pub file: PathBuf,
     pub id: String,
     pub model_selector: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub entries: Vec<Value>,
     pub history: Vec<Value>,
     nested_directory: PathBuf,
@@ -84,8 +85,14 @@ pub(crate) fn resolve_source(
 }
 
 pub(crate) fn read_source(file: &Path) -> Result<SeanceSource, String> {
+    if crate::native_tools::credential_path(file) {
+        return Err("Private application credentials are unavailable to file tools".into());
+    }
     let file =
         fs::canonicalize(file).map_err(|e| format!("Cannot resolve historical session: {e}"))?;
+    if crate::native_tools::credential_path(&file) {
+        return Err("Private application credentials are unavailable to file tools".into());
+    }
     if !file.is_file() {
         return Err("Historical source is not a regular file.".into());
     }
@@ -185,6 +192,14 @@ fn conversation_sources(selector: &str, artifacts: &Path) -> Result<Vec<PathBuf>
         return Ok(Vec::new());
     };
     let directory = appdata.join("conversations");
+    let root_scope = artifacts
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|root_id| {
+            let root_path =
+                crate::chat::storage::conversation_path_in_dir(&directory, root_id).ok()?;
+            crate::chat::storage::read_conversation_file(&root_path, root_id).ok()
+        });
     let mut matches = Vec::new();
     for id in crate::chat::storage::conversation_file_ids_in_dir(&directory)? {
         if !id.to_lowercase().starts_with(&selector.to_lowercase()) {
@@ -195,6 +210,13 @@ fn conversation_sources(selector: &str, artifacts: &Path) -> Result<Vec<PathBuf>
         crate::chat::storage::validate_conversation_id(&candidate.id)?;
         if path.file_stem().and_then(|stem| stem.to_str()) != Some(candidate.id.as_str()) {
             return Err("Historical conversation identity does not match its filename.".into());
+        }
+        if let Some(root) = root_scope.as_ref() {
+            if candidate.id != root.id
+                && (candidate.bot_id != root.bot_id || candidate.project_id != root.project_id)
+            {
+                continue;
+            }
         }
         matches.push(path);
     }

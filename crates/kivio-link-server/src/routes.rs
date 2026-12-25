@@ -28,11 +28,14 @@ use crate::db::{
     AuthenticatedUserSession, DevicePollOutcome, HostRequestCreateOutcome, LinkDatabase,
     StoredEnvironmentLink, VerifiedEnvironmentCredential,
 };
+use crate::directory_events::{
+    DirectoryConnectedEvent, DirectoryEventHub, DirectorySubscription, SSE_KEEP_ALIVE_SECS,
+};
 use crate::error::ApiError;
 use crate::signer::CloudMintSigner;
 use crate::tunnel_hub::{
-    bridge_client_websocket_over_tunnel, forward_streaming_http_over_tunnel,
-    is_hop_by_hop_header, InboundStreamEvent, TunnelDispatchError, TunnelHub,
+    bridge_client_websocket_over_tunnel, forward_streaming_http_over_tunnel, is_hop_by_hop_header,
+    InboundStreamEvent, TunnelDispatchError, TunnelHub, TunnelSession,
 };
 
 mod mobile_push;
@@ -47,6 +50,7 @@ pub struct AppState {
     pub signer: CloudMintSigner,
     pub db: LinkDatabase,
     pub tunnel_hub: TunnelHub,
+    pub directory_events: Arc<DirectoryEventHub>,
     pub http_client: reqwest::Client,
     started_at: String,
     started_instant: Instant,
@@ -87,6 +91,7 @@ impl AppState {
             signer,
             db,
             tunnel_hub: TunnelHub::new(),
+            directory_events: Arc::new(DirectoryEventHub::new()),
             http_client: build_oauth_http_client(),
             started_at: now_iso(),
             started_instant: Instant::now(),
@@ -196,7 +201,7 @@ fn admin_routes(state: Arc<AppState>) -> Router {
 }
 
 fn extract_client_ip_key(headers: &HeaderMap, peer_addr: Option<SocketAddr>) -> String {
-    let trust_forwarded = peer_addr.map_or(true, |addr| addr.ip().is_loopback());
+    let trust_forwarded = peer_addr.is_none_or(|addr| addr.ip().is_loopback());
     if trust_forwarded {
         if let Some(ip) = headers
             .get("x-real-ip")
@@ -316,6 +321,10 @@ fn core_routes(state: Arc<AppState>) -> Router {
             post(handle_link_challenge),
         )
         .route("/api/v1/environments/link", post(handle_environment_link))
+        .route(
+            "/api/v1/environments/events",
+            get(handle_environment_events),
+        )
         .route("/api/v1/environments", get(handle_list_environments))
         .route(
             "/api/v1/environments/{environment_id}",
@@ -440,7 +449,10 @@ fn authenticate_user(
         is_dpop_scheme || session.dpop_thumbprint.is_some() || dpop_header.is_some();
 
     let verified_dpop = if must_verify_dpop {
-        let expected_htu = state.config.public_url.expected_dpop_htu(canonical_route_path);
+        let expected_htu = state
+            .config
+            .public_url
+            .expected_dpop_htu(canonical_route_path);
         let mut input = DpopVerifyInput::new(dpop_header, method, &expected_htu, now);
         if let Some(bound_jkt) = session.dpop_thumbprint.as_deref() {
             input.expected_thumbprint = Some(bound_jkt);
@@ -465,7 +477,12 @@ fn authenticate_user(
         let replay_exp = verified.iat + DPOP_MAX_CLOCK_SKEW_SECONDS + 1;
         let fresh = state
             .db
-            .consume_proof_jti(&verified.thumbprint, &verified.jti, verified.iat, replay_exp)
+            .consume_proof_jti(
+                &verified.thumbprint,
+                &verified.jti,
+                verified.iat,
+                replay_exp,
+            )
             .map_err(ApiError::internal)?;
         if !fresh {
             return Err(ApiError::dpop_replay());
@@ -491,14 +508,22 @@ fn verify_optional_dpop_on_token_endpoint(
         return Ok(None);
     }
     let now = now_epoch_secs();
-    let expected_htu = state.config.public_url.expected_dpop_htu(canonical_route_path);
+    let expected_htu = state
+        .config
+        .public_url
+        .expected_dpop_htu(canonical_route_path);
     let mut input = DpopVerifyInput::new(Some(raw_dpop), "POST", &expected_htu, now);
     input.expected_access_token = expected_access_token;
     let verified = verify_dpop_proof(&input).map_err(ApiError::dpop_error)?;
     let replay_exp = verified.iat + DPOP_MAX_CLOCK_SKEW_SECONDS + 1;
     let fresh = state
         .db
-        .consume_proof_jti(&verified.thumbprint, &verified.jti, verified.iat, replay_exp)
+        .consume_proof_jti(
+            &verified.thumbprint,
+            &verified.jti,
+            verified.iat,
+            replay_exp,
+        )
         .map_err(ApiError::internal)?;
     if !fresh {
         return Err(ApiError::dpop_replay());
@@ -547,9 +572,7 @@ fn decode_json_or_form<T: serde::de::DeserializeOwned>(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     if content_type.contains("application/x-www-form-urlencoded") {
-        let pairs: Vec<(String, String)> = url::form_urlencoded::parse(body)
-            .into_owned()
-            .collect();
+        let pairs: Vec<(String, String)> = url::form_urlencoded::parse(body).into_owned().collect();
         let mut map = serde_json::Map::new();
         for (k, v) in pairs {
             map.insert(k, serde_json::Value::String(v));
@@ -606,6 +629,8 @@ const DEFAULT_CONSOLE_SESSION_TTL_SECS: i64 = 7 * 24 * 3600;
 struct OAuthStartQuery {
     #[serde(default)]
     user_code: Option<String>,
+    #[serde(default)]
+    prompt: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -753,15 +778,24 @@ async fn handle_google_oauth_start(
 
     let mut auth_url = Url::parse(&state.config.google_auth_url)
         .map_err(|e| ApiError::internal(format!("invalid google_auth_url: {e}")))?;
-    auth_url
-        .query_pairs_mut()
-        .append_pair("response_type", "code")
-        .append_pair("client_id", client_id)
-        .append_pair("redirect_uri", &redirect_uri)
-        .append_pair("scope", "openid email profile")
-        .append_pair("state", &created.state)
-        .append_pair("code_challenge", &created.code_challenge)
-        .append_pair("code_challenge_method", "S256");
+    {
+        let mut pairs = auth_url.query_pairs_mut();
+        pairs
+            .append_pair("response_type", "code")
+            .append_pair("client_id", client_id)
+            .append_pair("redirect_uri", &redirect_uri)
+            .append_pair("scope", "openid email profile")
+            .append_pair("state", &created.state)
+            .append_pair("code_challenge", &created.code_challenge)
+            .append_pair("code_challenge_method", "S256");
+        if let Some(prompt) = query
+            .prompt
+            .as_deref()
+            .filter(|p| matches!(*p, "select_account" | "consent"))
+        {
+            pairs.append_pair("prompt", prompt);
+        }
+    }
 
     redirect_no_store(auth_url.as_str())
 }
@@ -1330,6 +1364,8 @@ async fn handle_oauth_exchange(
         access_token: issued.access_token,
         token_type: "Bearer".to_string(),
         expires_at: issued.expires_at,
+        refresh_token: Some(issued.refresh_token),
+        expires_in: Some(issued.expires_in),
     })
     .into_response();
     resp.headers_mut().insert(
@@ -1400,6 +1436,8 @@ async fn handle_register(
             access_token: issued.access_token,
             token_type: issued.token_type,
             expires_at: issued.expires_at,
+            refresh_token: Some(issued.refresh_token),
+            expires_in: Some(issued.expires_in),
         }),
     ))
 }
@@ -1441,6 +1479,8 @@ async fn handle_login(
         access_token: issued.access_token,
         token_type: issued.token_type,
         expires_at: issued.expires_at,
+        refresh_token: Some(issued.refresh_token),
+        expires_in: Some(issued.expires_in),
     }))
 }
 
@@ -1677,15 +1717,11 @@ async fn handle_oauth_token(
                     "subject_token is required.",
                 ));
             };
-            let dpop = verify_optional_dpop_on_token_endpoint(
-                &state,
-                &headers,
-                "/oauth/token",
-                None,
-            )?
-            .ok_or_else(|| {
-                ApiError::unauthorized("invalid_dpop", "DPoP proof header is required.")
-            })?;
+            let dpop =
+                verify_optional_dpop_on_token_endpoint(&state, &headers, "/oauth/token", None)?
+                    .ok_or_else(|| {
+                        ApiError::unauthorized("invalid_dpop", "DPoP proof header is required.")
+                    })?;
             let subj_session = state
                 .db_job(move |db| db.verify_access_token(&subject_token, now))
                 .await?
@@ -1854,7 +1890,12 @@ fn verify_and_consume_host_link_proof(
     let replay_exp = verified.exp.min(verified.iat + 300) + 61;
     let proof_fresh = state
         .db
-        .consume_proof_jti(&format!("link:{host_tp}"), &verified.jti, verified.iat, replay_exp)
+        .consume_proof_jti(
+            &format!("link:{host_tp}"),
+            &verified.jti,
+            verified.iat,
+            replay_exp,
+        )
         .map_err(ApiError::internal)?;
     if !proof_fresh {
         return Err(ApiError::bad_request(
@@ -1867,8 +1908,8 @@ fn verify_and_consume_host_link_proof(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn complete_environment_link(
-    state: &AppState,
+async fn complete_environment_link(
+    state: &Arc<AppState>,
     user_id: &str,
     verified: &LinkProofClaims,
     explicit_label: Option<&str>,
@@ -1876,6 +1917,7 @@ fn complete_environment_link(
     notifications_enabled: bool,
     hold_webhooks_while_offline: bool,
     device_id: Option<&str>,
+    claim_host_request: Option<(&str, &str, i64)>,
 ) -> Result<EnvironmentLinkResponse, ApiError> {
     let label = explicit_label
         .map(str::trim)
@@ -1888,23 +1930,58 @@ fn complete_environment_link(
         .public_url
         .environment_endpoint(&verified.environment_id);
 
-    let environment_credential = match state
-        .db
-        .upsert_environment_link_and_credential(
-            user_id,
-            &verified.environment_id,
-            &label,
-            &verified.environment_public_key,
-            &endpoint,
-            notifications_enabled,
-            managed_tunnels_enabled,
-            hold_webhooks_while_offline,
-            &verified.descriptor,
-            device_id,
-        )
-        .map_err(ApiError::internal)?
-    {
-        Ok(cred) => cred,
+    let upsert_result =
+        if let Some((request_id, host_key_thumbprint, now_epoch)) = claim_host_request {
+            state
+                .db
+                .claim_host_request_and_upsert_environment_link(
+                    request_id,
+                    host_key_thumbprint,
+                    now_epoch,
+                    user_id,
+                    &verified.environment_id,
+                    &label,
+                    &verified.environment_public_key,
+                    &endpoint,
+                    notifications_enabled,
+                    managed_tunnels_enabled,
+                    hold_webhooks_while_offline,
+                    &verified.descriptor,
+                    device_id,
+                )
+                .map_err(ApiError::internal)?
+        } else {
+            let has_challenge = verified
+                .challenge
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            state
+                .db
+                .upsert_environment_link_and_credential(
+                    user_id,
+                    &verified.environment_id,
+                    &label,
+                    &verified.environment_public_key,
+                    &endpoint,
+                    notifications_enabled,
+                    managed_tunnels_enabled,
+                    hold_webhooks_while_offline,
+                    &verified.descriptor,
+                    device_id,
+                    has_challenge,
+                )
+                .map_err(ApiError::internal)?
+        };
+
+    let (environment_credential, previous_owner_user_id) = match upsert_result {
+        Ok(res) => res,
+        Err("host_request_already_consumed") => {
+            return Err(ApiError::conflict(
+                "host_request_conflict",
+                "linked",
+                "Host request approval was already consumed.",
+            ))
+        }
         Err("account_mismatch") => {
             return Err(ApiError::conflict(
                 "account_mismatch",
@@ -1920,6 +1997,30 @@ fn complete_environment_link(
         }
         Err(other) => return Err(ApiError::bad_request(other, "Failed to link environment.")),
     };
+
+    // Always drop any stale reverse tunnel holding an older credential immediately.
+    state
+        .tunnel_hub
+        .disconnect_environment(&verified.environment_id);
+    if let Some(old_uid) = previous_owner_user_id {
+        state
+            .prune_mobile_environment(old_uid.clone(), verified.environment_id.clone())
+            .await;
+        state.directory_events.notify(
+            &old_uid,
+            "environment_unlinked",
+            Some(&verified.environment_id),
+            None,
+            None,
+        );
+    }
+    state.directory_events.notify(
+        user_id,
+        "environment_linked",
+        Some(&verified.environment_id),
+        None,
+        None,
+    );
 
     Ok(EnvironmentLinkResponse {
         ok: true,
@@ -1951,27 +2052,62 @@ async fn handle_environment_link(
         req.notifications_enabled,
         req.hold_webhooks_while_offline,
         req.device_id.as_deref(),
-    )?;
+        None,
+    )
+    .await?;
     Ok(Json(resp))
 }
 
 const DISCOVERY_BUDGET: Duration = Duration::from_secs(3);
+const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(2500);
 
-async fn probe_live_host_health(state: &AppState, row: &StoredEnvironmentLink) -> Option<()> {
-    let environment_id = row.environment_id.as_str();
-    let session = state.tunnel_hub.get(environment_id)?;
-    if session.user_id != row.user_id || session.generation != row.generation {
-        return None;
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum LiveHostProbe {
+    Healthy {
+        generation: i64,
+    },
+    Busy {
+        generation: i64,
+    },
+    Unreachable {
+        generation: i64,
+        offline_reason: &'static str,
+        endpoint_failure: &'static str,
+    },
+    Offline,
+}
+
+fn evict_dead_tunnel_session(state: &AppState, session: &Arc<TunnelSession>) {
+    if state.tunnel_hub.evict_dead_session(session) {
+        state.directory_events.notify(
+            &session.user_id,
+            "tunnel_offline",
+            Some(&session.environment_id),
+            Some("offline"),
+            Some(session.generation),
+        );
     }
+}
+
+async fn probe_live_host_health(state: &AppState, row: &StoredEnvironmentLink) -> LiveHostProbe {
+    let environment_id = row.environment_id.as_str();
+    let Some(session) = state.tunnel_hub.get(environment_id) else {
+        return LiveHostProbe::Offline;
+    };
+    if session.user_id != row.user_id || session.generation != row.generation {
+        return LiveHostProbe::Offline;
+    }
+    let generation = session.generation;
     // Concurrent desktop and mobile refreshes share a successful signed
     // check on this tunnel. Each caller still reloads its own authorized list.
     let mut last = session.last_health.lock().await;
     if session.is_closed() {
-        return None;
+        return LiveHostProbe::Offline;
     }
     if last.is_some_and(|at| at.elapsed() < Duration::from_secs(5)) {
-        return Some(());
+        return LiveHostProbe::Healthy { generation };
     }
+    let probe_started_ms = now_epoch_ms();
     let now = now_epoch_secs();
     let nonce = Uuid::new_v4().to_string();
     let expected_host_iss = env_issuer(environment_id);
@@ -1986,27 +2122,72 @@ async fn probe_live_host_health(state: &AppState, row: &StoredEnvironmentLink) -
         nonce: nonce.clone(),
         scope: vec!["environment:status".to_string()],
     };
-    let proof = state
-        .signer
-        .keypair()
-        .sign_jwt(HEALTH_REQUEST_TYP, &claims)
-        .ok()?;
-    let payload = serde_json::to_vec(&CloudHealthHttpRequest { proof }).ok()?;
-    let (status, bytes) = state
+    let Ok(proof) = state.signer.keypair().sign_jwt(HEALTH_REQUEST_TYP, &claims) else {
+        return LiveHostProbe::Busy { generation };
+    };
+    let Ok(payload) = serde_json::to_vec(&CloudHealthHttpRequest { proof }) else {
+        return LiveHostProbe::Busy { generation };
+    };
+    let (status, bytes) = match state
         .tunnel_hub
         .post_json_over_tunnel(
             environment_id,
             "/api/v1/cloud/health",
             Vec::new(),
             payload,
-            DISCOVERY_BUDGET,
+            HEALTH_PROBE_TIMEOUT,
         )
         .await
-        .ok()?;
+    {
+        Ok(res) => res,
+        Err(TunnelDispatchError::Busy(_)) | Err(TunnelDispatchError::ResponseBusy) => {
+            return LiveHostProbe::Busy { generation };
+        }
+        Err(TunnelDispatchError::Offline) => {
+            return LiveHostProbe::Offline;
+        }
+        Err(TunnelDispatchError::Timeout) => {
+            // If inbound frames kept arriving during the probe, the socket is
+            // alive under heavy load rather than half-open dead.
+            if !session.is_closed() && session.last_inbound_epoch_ms() > probe_started_ms {
+                return LiveHostProbe::Busy { generation };
+            }
+            drop(last);
+            evict_dead_tunnel_session(state, &session);
+            return LiveHostProbe::Unreachable {
+                generation,
+                offline_reason: "health_timeout",
+                endpoint_failure: "timeout",
+            };
+        }
+        Err(TunnelDispatchError::Protocol(_)) => {
+            drop(last);
+            evict_dead_tunnel_session(state, &session);
+            return LiveHostProbe::Unreachable {
+                generation,
+                offline_reason: "health_failed",
+                endpoint_failure: "tunnel_protocol_error",
+            };
+        }
+    };
     if status != 200 {
-        return None;
+        drop(last);
+        evict_dead_tunnel_session(state, &session);
+        return LiveHostProbe::Unreachable {
+            generation,
+            offline_reason: "health_failed",
+            endpoint_failure: "health_check_rejected",
+        };
     }
-    let decoded: CloudHealthHttpResponse = serde_json::from_slice(&bytes).ok()?;
+    let Ok(decoded) = serde_json::from_slice::<CloudHealthHttpResponse>(&bytes) else {
+        drop(last);
+        evict_dead_tunnel_session(state, &session);
+        return LiveHostProbe::Unreachable {
+            generation,
+            offline_reason: "health_failed",
+            endpoint_failure: "invalid_health_response",
+        };
+    };
     let opts = JwtVerifyOptions::new(
         &row.environment_public_key,
         HEALTH_RESPONSE_TYP,
@@ -2014,21 +2195,141 @@ async fn probe_live_host_health(state: &AppState, row: &StoredEnvironmentLink) -
         &state.config.public_url.relay_issuer,
         now_epoch_secs(),
     );
-    let verified: HealthResponseClaims = verify_ed25519_jwt(&decoded.proof, &opts).ok()?;
-    if verified.environment_id != environment_id
-        || verified.request_nonce != nonce
-        || session.is_closed()
-    {
-        return None;
+    let Ok(verified) = verify_ed25519_jwt::<HealthResponseClaims>(&decoded.proof, &opts) else {
+        drop(last);
+        evict_dead_tunnel_session(state, &session);
+        return LiveHostProbe::Unreachable {
+            generation,
+            offline_reason: "health_invalid_proof",
+            endpoint_failure: "invalid_health_proof",
+        };
+    };
+    if verified.environment_id != environment_id || verified.request_nonce != nonce {
+        drop(last);
+        evict_dead_tunnel_session(state, &session);
+        return LiveHostProbe::Unreachable {
+            generation,
+            offline_reason: "health_invalid_proof",
+            endpoint_failure: "invalid_health_proof",
+        };
     }
-    if row.cached_descriptor.as_ref() != Some(&decoded.descriptor) {
-        state
-            .db
-            .update_cached_descriptor(row, &decoded.descriptor)
-            .ok()?;
+    if session.is_closed() {
+        return LiveHostProbe::Offline;
+    }
+    if row.cached_descriptor.as_ref() != Some(&decoded.descriptor)
+        || decoded
+            .descriptor
+            .get("label")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|l| l != row.label)
+    {
+        let _ = state.db.update_cached_descriptor(row, &decoded.descriptor);
+        state.directory_events.notify(
+            &row.user_id,
+            "descriptor_updated",
+            Some(environment_id),
+            Some("online"),
+            Some(generation),
+        );
     }
     *last = Some(tokio::time::Instant::now());
-    Some(())
+    LiveHostProbe::Healthy { generation }
+}
+
+async fn handle_environment_events(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let (session, _, _) =
+        authenticate_user(&state, &headers, "GET", "/api/v1/environments/events")?;
+    let sub = state.directory_events.subscribe(&session.user.user_id)?;
+    let expires_at_epoch = session.expires_at_epoch;
+    let hub = Arc::clone(&state.directory_events);
+
+    struct SseStreamState {
+        sub: DirectorySubscription,
+        hub: Arc<DirectoryEventHub>,
+        expires_at_epoch: i64,
+        keep_alive: tokio::time::Interval,
+        sent_connected: bool,
+    }
+
+    let keep_alive_period = Duration::from_secs(SSE_KEEP_ALIVE_SECS);
+    let mut keep_alive = tokio::time::interval_at(
+        tokio::time::Instant::now() + keep_alive_period,
+        keep_alive_period,
+    );
+    keep_alive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    let initial = SseStreamState {
+        sub,
+        hub,
+        expires_at_epoch,
+        keep_alive,
+        sent_connected: false,
+    };
+
+    let body_stream = futures::stream::unfold(initial, |mut st| async move {
+        if !st.sent_connected {
+            st.sent_connected = true;
+            let payload = serde_json::to_string(&DirectoryConnectedEvent {
+                r#type: "connected",
+                seq: st.sub.connected_seq,
+                keep_alive_seconds: SSE_KEEP_ALIVE_SECS,
+            })
+            .unwrap_or_else(|_| {
+                format!(
+                    r#"{{"type":"connected","seq":{},"keepAliveSeconds":{}}}"#,
+                    st.sub.connected_seq, SSE_KEEP_ALIVE_SECS
+                )
+            });
+            let frame = format!("event: connected\ndata: {payload}\n\n");
+            return Some((
+                Ok::<Bytes, std::convert::Infallible>(Bytes::from(frame)),
+                st,
+            ));
+        }
+
+        tokio::select! {
+            _ = st.keep_alive.tick() => {
+                if now_epoch_secs() >= st.expires_at_epoch {
+                    return None;
+                }
+                Some((Ok(Bytes::from_static(b": keep-alive\n\n")), st))
+            }
+            recv = st.sub.rx.recv() => {
+                let evt = match recv {
+                    Ok(ev) => ev,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => st.hub.resync_event(),
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                };
+                if now_epoch_secs() >= st.expires_at_epoch {
+                    return None;
+                }
+                let payload = serde_json::to_string(&evt).unwrap_or_else(|_| "{}".to_string());
+                let frame = format!("event: directory_changed\ndata: {payload}\n\n");
+                Some((Ok(Bytes::from(frame)), st))
+            }
+        }
+    });
+
+    let mut resp = Response::new(Body::from_stream(body_stream));
+    let resp_headers = resp.headers_mut();
+    resp_headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
+    resp_headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-cache"),
+    );
+    resp_headers.insert(
+        header::HeaderName::from_static("x-accel-buffering"),
+        header::HeaderValue::from_static("no"),
+    );
+    Ok(resp)
 }
 
 async fn handle_list_environments(
@@ -2052,46 +2353,72 @@ pub(crate) async fn discover_environments(
             .map_err(ApiError::internal)
     };
     let mut rows = list()?;
+    let outcomes: parking_lot::Mutex<std::collections::HashMap<String, LiveHostProbe>> =
+        parking_lot::Mutex::new(std::collections::HashMap::new());
     if rows
         .iter()
         .any(|row| state.tunnel_hub.get(&row.environment_id).is_some())
     {
         // One shared deadline instead of one timeout per computer. Dropping
-        // unfinished probes resets their individual streams, never the tunnel.
+        // unfinished probes resets their individual streams, never the tunnel;
+        // completed failed probes evict silent half-open tunnels immediately.
+        let outcomes_ref = &outcomes;
+        let deadline = tokio::time::sleep(DISCOVERY_BUDGET);
+        tokio::pin!(deadline);
         let probes = futures::stream::iter(rows).for_each_concurrent(4, |row| async move {
-            probe_live_host_health(state, &row).await;
+            let env_id = row.environment_id.clone();
+            let outcome = probe_live_host_health(state, &row).await;
+            outcomes_ref.lock().insert(env_id, outcome);
         });
         tokio::select! {
             biased;
-            _ = tokio::time::sleep(DISCOVERY_BUDGET) => {}
             _ = probes => {}
+            _ = &mut deadline => {}
         }
         // Revocation, handoff or a disconnect might have happened mid-probe.
         rows = list()?;
     }
 
+    let recorded = outcomes.into_inner();
     let mut environments = Vec::with_capacity(rows.len());
     for row in rows {
         let checked_at = now_iso();
-        let live = state
-            .tunnel_hub
-            .get(&row.environment_id)
-            .is_some_and(|session| {
-                session.user_id == row.user_id && session.generation == row.generation
-            });
-        let (status, offline_reason, endpoint_failure) = if live {
-            ("online".to_string(), None, None)
-        } else {
-            let reason = row
-                .tunnel_released_at
-                .as_ref()
-                .map(|_| "tunnel_released".to_string());
-            (
-                "offline".to_string(),
-                reason,
-                Some("tunnel_down".to_string()),
-            )
-        };
+        let active_session = state.tunnel_hub.get(&row.environment_id).filter(|session| {
+            session.user_id == row.user_id && session.generation == row.generation
+        });
+        let (status, offline_reason, endpoint_failure) =
+            match (active_session, recorded.get(&row.environment_id).cloned()) {
+                (Some(_), Some(LiveHostProbe::Healthy { .. } | LiveHostProbe::Busy { .. }))
+                | (Some(_), None) => ("online".to_string(), None, None),
+                (Some(current), Some(LiveHostProbe::Unreachable { generation, .. }))
+                    if current.generation > generation =>
+                {
+                    ("online".to_string(), None, None)
+                }
+                (
+                    _,
+                    Some(LiveHostProbe::Unreachable {
+                        offline_reason,
+                        endpoint_failure,
+                        ..
+                    }),
+                ) => (
+                    "offline".to_string(),
+                    Some((*offline_reason).to_string()),
+                    Some((*endpoint_failure).to_string()),
+                ),
+                _ => {
+                    let reason = row
+                        .tunnel_released_at
+                        .as_ref()
+                        .map(|_| "tunnel_released".to_string());
+                    (
+                        "offline".to_string(),
+                        reason,
+                        Some("tunnel_down".to_string()),
+                    )
+                }
+            };
 
         environments.push(EnvironmentListItemDto {
             environment_id: row.environment_id,
@@ -2105,6 +2432,7 @@ pub(crate) async fn discover_environments(
             endpoint_failure,
             generation: row.generation,
             hold_webhooks_while_offline: row.hold_webhooks_while_offline,
+            notifications_enabled: row.notifications_enabled,
         });
     }
 
@@ -2117,16 +2445,40 @@ async fn handle_unlink_environment(
     headers: HeaderMap,
 ) -> Result<Json<OkResponse>, ApiError> {
     let route = format!("/api/v1/environments/{environment_id}");
-    let (session, _, _) = authenticate_user(&state, &headers, "DELETE", &route)?;
-    let removed = state
-        .db
-        .unlink_environment(&session.user.user_id, &environment_id)
-        .map_err(ApiError::internal)?;
-    if removed {
+    // Accept either the environment's own Bearer credential (host self-unlink)
+    // OR the owning user's Bearer/DPoP token.
+    let unlinked_user_id = if let Ok(env_cred) = authenticate_environment_bearer(&state, &headers) {
+        if env_cred.environment_id != environment_id {
+            return Err(ApiError::forbidden(
+                "not_authorized",
+                "environment_mismatch",
+                "Credential does not match target environmentId.",
+            ));
+        }
+        state
+            .db
+            .unlink_environment_by_host(&environment_id, &env_cred.credential_id)
+            .map_err(ApiError::internal)?
+    } else {
+        let (session, _, _) = authenticate_user(&state, &headers, "DELETE", &route)?;
+        let removed = state
+            .db
+            .unlink_environment(&session.user.user_id, &environment_id)
+            .map_err(ApiError::internal)?;
+        removed.then_some(session.user.user_id)
+    };
+    if let Some(user_id) = unlinked_user_id {
         state.tunnel_hub.disconnect_environment(&environment_id);
         state
-            .prune_mobile_environment(session.user.user_id, environment_id)
+            .prune_mobile_environment(user_id.clone(), environment_id.clone())
             .await;
+        state.directory_events.notify(
+            &user_id,
+            "environment_unlinked",
+            Some(&environment_id),
+            None,
+            None,
+        );
     }
     Ok(Json(OkResponse { ok: true }))
 }
@@ -2170,10 +2522,19 @@ async fn handle_environment_preferences(
             )
         })?;
 
-    if !notifications_enabled {
-        if let Some(account) = user_id_filter {
-            state.prune_mobile_environment(account, environment_id).await;
+    if let Some(ref account) = user_id_filter {
+        if !notifications_enabled {
+            state
+                .prune_mobile_environment(account.clone(), environment_id.clone())
+                .await;
         }
+        state.directory_events.notify(
+            account,
+            "preferences_updated",
+            Some(&environment_id),
+            None,
+            None,
+        );
     }
     Ok(Json(EnvironmentPreferencesResponse {
         ok: true,
@@ -2275,7 +2636,9 @@ async fn handle_environment_connect(
         .await
     {
         Ok(res) => res,
-        Err(err @ (TunnelDispatchError::ResponseBusy | TunnelDispatchError::Busy(_))) => return Err(err.into()),
+        Err(err @ (TunnelDispatchError::ResponseBusy | TunnelDispatchError::Busy(_))) => {
+            return Err(err.into())
+        }
         Err(TunnelDispatchError::Offline) => {
             return Err(ApiError::tunnel_unavailable(
                 "tunnel_down",
@@ -2364,7 +2727,10 @@ async fn handle_environment_connect(
 
     Ok(Json(EnvironmentConnectResponse {
         environment_id: environment_id.clone(),
-        endpoint: state.config.public_url.environment_endpoint(&environment_id),
+        endpoint: state
+            .config
+            .public_url
+            .environment_endpoint(&environment_id),
         credential: mint_res.credential,
         expires_at: mint_res.expires_at,
     }))
@@ -2383,12 +2749,8 @@ fn to_host_view(
     let eff = row.effective_status(now_epoch);
     let challenge = if include_challenge_if_approved && eff == "approved" {
         if let Some(approver_id) = row.approver_user_id.as_deref() {
-            let (jwt, _) = issue_link_challenge_jwt(
-                state,
-                approver_id,
-                row.managed_tunnels_enabled,
-                true,
-            )?;
+            let (jwt, _) =
+                issue_link_challenge_jwt(state, approver_id, row.managed_tunnels_enabled, true)?;
             Some(jwt)
         } else {
             None
@@ -2445,16 +2807,23 @@ async fn handle_post_host_requests(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let payload: HostRequestProofPayload = decode_json_or_form(&headers, &body)?;
-    if payload.proof.as_deref().map(str::trim).unwrap_or("").is_empty()
+    if payload
+        .proof
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty()
         && headers.contains_key(header::AUTHORIZATION)
     {
-        let (session, _, _) =
-            authenticate_user(&state, &headers, "POST", "/api/v1/host-requests")?;
+        let (session, _, _) = authenticate_user(&state, &headers, "POST", "/api/v1/host-requests")?;
         return Ok(list_host_requests_for_session(&state, &session)?.into_response());
     }
 
     let raw_proof = payload.proof.as_deref().ok_or_else(|| {
-        ApiError::bad_request("host_request_invalid", "Host request proof JWT is required.")
+        ApiError::bad_request(
+            "host_request_invalid",
+            "Host request proof JWT is required.",
+        )
     })?;
 
     let (_, unverified) = decode_unverified_jwt::<HostRequestCreateClaims>(raw_proof)
@@ -2636,12 +3005,7 @@ async fn handle_get_host_request(
             "Host request not found.",
         ));
     }
-    Ok(Json(row.to_record_dto(
-        now_epoch_secs(),
-        Some(session.user.email),
-        None,
-    ))
-    .into_response())
+    Ok(Json(row.to_record_dto(now_epoch_secs(), Some(session.user.email), None)).into_response())
 }
 
 async fn handle_poll_host_request(
@@ -2727,7 +3091,10 @@ async fn handle_approve_host_request(
                 format!("Host request is already {st}."),
             ))
         }
-        Err(other) => Err(ApiError::bad_request(other, "Failed to approve host request.")),
+        Err(other) => Err(ApiError::bad_request(
+            other,
+            "Failed to approve host request.",
+        )),
     }
 }
 
@@ -2803,19 +3170,8 @@ async fn handle_claim_host_request(
         ));
     }
 
-    // Atomically spend approval once (`approved -> linked`).
-    let spent = state
-        .db
-        .spend_approved_host_request(&id, &row.environment_id, &row.host_key_thumbprint, now)
-        .map_err(ApiError::internal)?;
-    if spent.is_none() {
-        return Err(ApiError::conflict(
-            "host_request_conflict",
-            "linked",
-            "Host request approval was already consumed.",
-        ));
-    }
-
+    // Atomically spend approval (`approved -> linked`) inside the same transaction
+    // as upserting the link and credential so a failed link never burns the approval.
     let resp = complete_environment_link(
         &state,
         &approver_user_id,
@@ -2825,7 +3181,9 @@ async fn handle_claim_host_request(
         true,
         false,
         None,
-    )?;
+        Some((&id, &row.host_key_thumbprint, now)),
+    )
+    .await?;
     Ok(Json(resp))
 }
 
@@ -2895,14 +3253,30 @@ async fn handle_tunnel_connect(
     let ws = ws.read_buffer_size(8 * 1024);
     Ok(ws.on_upgrade(move |socket| async move {
         let drain_state = Arc::clone(&state);
-        state
+        let closed_session = state
             .tunnel_hub
-            .run_host_tunnel_socket(state.db.clone(), upgrade, socket, move |_ready_session| {
+            .run_host_tunnel_socket(state.db.clone(), upgrade, socket, move |ready_session| {
+                drain_state.directory_events.notify(
+                    &ready_session.user_id,
+                    "tunnel_online",
+                    Some(&ready_session.environment_id),
+                    Some("online"),
+                    Some(ready_session.generation),
+                );
                 tokio::spawn(async move {
                     drain_held_webhooks(&drain_state, &drain_env).await;
                 });
             })
             .await;
+        if let Some(closed) = closed_session {
+            state.directory_events.notify(
+                &closed.user_id,
+                "tunnel_offline",
+                Some(&closed.environment_id),
+                Some("offline"),
+                Some(closed.generation),
+            );
+        }
     }))
 }
 
@@ -3248,7 +3622,17 @@ async fn handle_webhook_root(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let subpath = format!("/hooks/{hook_id}");
-    process_webhook(state, environment_id, hook_id, subpath, method, headers, uri, body).await
+    process_webhook(
+        state,
+        environment_id,
+        hook_id,
+        subpath,
+        method,
+        headers,
+        uri,
+        body,
+    )
+    .await
 }
 
 async fn handle_webhook_subpath(
@@ -3261,7 +3645,17 @@ async fn handle_webhook_subpath(
 ) -> Result<Response, ApiError> {
     let tail = rest.trim_start_matches('/');
     let subpath = format!("/hooks/{hook_id}/{tail}");
-    process_webhook(state, environment_id, hook_id, subpath, method, headers, uri, body).await
+    process_webhook(
+        state,
+        environment_id,
+        hook_id,
+        subpath,
+        method,
+        headers,
+        uri,
+        body,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3334,7 +3728,9 @@ async fn process_webhook(
                 return Ok((st, res_body).into_response());
             }
             // Saturation isn't an offline delivery. Do not queue a future write.
-            Err(err @ (TunnelDispatchError::ResponseBusy | TunnelDispatchError::Busy(_))) => return Err(err.into()),
+            Err(err @ (TunnelDispatchError::ResponseBusy | TunnelDispatchError::Busy(_))) => {
+                return Err(err.into())
+            }
             Err(_) => {}
         }
     }

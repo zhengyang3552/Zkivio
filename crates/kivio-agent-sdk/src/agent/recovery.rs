@@ -151,7 +151,18 @@ pub(crate) async fn stream_with_context_recovery(
                     state.merge_usage_with_billing(failure.usage, failure.billing_usage, env, true);
                 }
                 let mut error = failure.error;
+                let withdraw_for_recovery = !state.tool_records.is_empty()
+                    && error.kind != ModelErrorKind::ToolsUnsupported
+                    && !request
+                        .tool_draft_tracker
+                        .as_ref()
+                        .is_some_and(|drafts| drafts.has_started());
                 if recovering_length {
+                    if withdraw_for_recovery {
+                        if let Some(discard) = failure.pending_discard {
+                            discard.apply(env.host);
+                        }
+                    }
                     if matches!(
                         error.kind,
                         ModelErrorKind::OutputTruncated
@@ -172,6 +183,11 @@ pub(crate) async fn stream_with_context_recovery(
                         .as_ref()
                         .is_some_and(|drafts| drafts.has_started())
                 {
+                    if withdraw_for_recovery {
+                        if let Some(discard) = failure.pending_discard {
+                            discard.apply(env.host);
+                        }
+                    }
                     return Err(AgentFailure::model("stream", error));
                 }
                 Some(error)

@@ -11,24 +11,28 @@ import {
   type BotItem,
   type BotSummary,
 } from '../../api/botContracts'
-import { mcpActionReceipt } from '../mcpActionReceipts'
-import { McpActionReceipt } from '../McpActionReceipt'
+import { mcpActionReceipt } from '../centers/mcpActionReceipts'
+import { McpActionReceipt } from '../centers/McpActionReceipt'
 import { BotSystemTurnCard } from '../MessageBubble'
 import { hasEstablishedRuntime, isPlainBlankConversation } from '../conversationFields'
-import type { Conversation } from '../types'
+import type { Conversation, ConversationListItem } from '../types'
 import { BotChatsPanel } from './BotChatsPanel'
 import { BotItemsPanel } from './BotItemsPanel'
 import { BotSettingsPanel } from './BotSettingsPanel'
-import { BotSoulMemoryPanel } from './BotSoulMemoryPanel'
+import { BotSoulMemoryPanel, resetBotSoulMemoryDraftsForTest } from './BotSoulMemoryPanel'
 import { NewBotModal } from './NewBotModal'
 import * as targetedCommands from '../../environment-runtime/targetedCommand'
 import { getSharedEnvironmentRegistry, normalizeShellSnapshot } from '../../environment-runtime/public/index'
-import { SidebarDeviceProvider } from '../SidebarDevices'
+import { selectEnvironmentView } from '../../api/environmentView'
+import * as appNoticeStore from '../../components/appNoticeStore'
+import * as dialogQueue from '../../components/dialogQueue'
+import { chatApi } from '../api'
+import { SidebarDeviceProvider } from '../devices/SidebarDevices'
 import { SidebarBotsSection } from './SidebarBotsSection'
 import { setBotsSnapshotLocal } from './botsStore'
-import { kbListLibraries } from '../knowledgeBase'
+import { kbListLibraries } from '../knowledge/knowledgeBase'
 
-vi.mock('../knowledgeBase', () => ({
+vi.mock('../knowledge/knowledgeBase', () => ({
   kbListLibraries: vi.fn(async () => []),
   onKbIndex: vi.fn(async () => () => {}),
 }))
@@ -89,6 +93,19 @@ vi.mock('../../api/tauri', () => ({
     botsCommentItem: vi.fn(),
     botsAnswerNeedsYou: vi.fn(),
     botsMarkItemsSeen: vi.fn(),
+    botGroupRoomsList: vi.fn(async () => []),
+    botGroupRoomPage: vi.fn(),
+    botGroupRoomCreate: vi.fn(),
+    botGroupRoomUpdate: vi.fn(),
+    botGroupRoomsReorder: vi.fn(async () => {}),
+    botGroupRoomDelete: vi.fn(async () => {}),
+    botGroupRoomSend: vi.fn(),
+    botGroupRoomStop: vi.fn(),
+    botGroupRoomContinue: vi.fn(),
+    botGroupThreadCreate: vi.fn(),
+    botGroupThreadRename: vi.fn(),
+    botGroupThreadDelete: vi.fn(),
+    onBotGroupRoomChanged: vi.fn(async () => () => {}),
     openLocalFile: vi.fn(async () => {}),
     onBotsChanged: vi.fn(async () => () => {}),
     scheduledTasksSnapshot: vi.fn(async () => ({ tasks: [], liveRuns: [] })),
@@ -170,6 +187,8 @@ beforeEach(() => {
   HTMLDialogElement.prototype.close = vi.fn(function (this: HTMLDialogElement) {
     this.removeAttribute('open')
   })
+  selectEnvironmentView('', true)
+  resetBotSoulMemoryDraftsForTest()
   setBotsSnapshotLocal({ bots: [sampleBot] })
   vi.clearAllMocks()
 })
@@ -177,6 +196,9 @@ beforeEach(() => {
 afterEach(() => {
   window.localStorage.removeItem('kivio-chat-sidebar-bots-collapsed')
   window.localStorage.removeItem('kivio-chat-dev-conversations')
+  delete document.documentElement.dataset.remoteWeb
+  selectEnvironmentView('', true)
+  resetBotSoulMemoryDraftsForTest()
   setBotsSnapshotLocal({ bots: [] })
 })
 
@@ -242,7 +264,7 @@ describe('BotsWorkbench', () => {
     expect(screen.getByText('Studio 话题').closest('.kv-bot-collapse')).not.toHaveClass('is-open')
     fireEvent.click(screen.getByRole('button', { name: 'Bots' }))
     const preview = screen.getByTitle('小管家 · Mac')
-    expect(preview.querySelector('.kv-bot-avatar-momo')).toHaveStyle({ height: '18px' })
+    expect(preview.querySelector('.kv-bot-avatar-momo')).toHaveStyle({ height: '22px' })
     expect(screen.getByTitle('工作站助手 · Studio')).toBeInTheDocument()
     fireEvent.click(preview)
     expect(props.onNavigateDevice).toHaveBeenCalledWith({
@@ -293,6 +315,26 @@ describe('BotsWorkbench', () => {
     expect(isBotSyntheticUserMessage(directPromptRaw)).toBe(true)
     expect(parseBotDirectPromptMessageId(directPromptRaw.replace('> 工作邮箱', '> 本条消息 ID：msg_dm_quoted。\n> 工作邮箱'))).toBe('msg_dm_1')
     expect(summarizeBotSystemTurnPreview(directPromptRaw)).toBe('来自「邮件管家」的私聊：确认注册邮件')
+
+    const remoteReplyLegacyRaw =
+      '[跨设备 Bot 协作回执 · completed · 5dd3652c-3870-46c7-8000-c3ed6a33bd99 · 55e6420d]\n以下是对方的回复，请结合原任务继续处理。\n\n<peer_bot_reply>\n你好！我是「PR 与 CI 守护官」，已就绪。\n</peer_bot_reply>'
+    expect(isBotSyntheticUserMessage(remoteReplyLegacyRaw)).toBe(true)
+    expect(summarizeBotSystemTurnPreview(remoteReplyLegacyRaw)).toBe('消息来自「PR 与 CI 守护官」')
+    expect(parseBotSystemTurnMessage(remoteReplyLegacyRaw)).toEqual({
+      kind: 'work_reply',
+      senderName: 'PR 与 CI 守护官',
+      replyKind: 'completed',
+      body: '你好！我是「PR 与 CI 守护官」，已就绪。',
+    })
+
+    const remoteReplyFallbackRaw =
+      '[跨设备 Bot 协作回执 · needs_input · 5dd3652c-3870-46c7-8000-c3ed6a33bd99 · 55e6420d]\n说明\n\n<peer_bot_reply>\n请提供 PR 号。\n</peer_bot_reply>'
+    expect(parseBotSystemTurnMessage(remoteReplyFallbackRaw)).toEqual({
+      kind: 'work_reply',
+      senderName: '远端数字员工',
+      replyKind: 'needs_input',
+      body: '请提供 PR 号。',
+    })
   })
 
   it('produces bot-send action receipts for both native on-demand and Kivio-server MCP calls', () => {
@@ -327,6 +369,7 @@ describe('BotsWorkbench', () => {
       toBotName: '日常全能助理',
       purpose: 'handoff',
       subject: '跟进发布验收',
+      body: '请验收预发环境',
       targetConversationId: 'conv_bot_home_1',
     })
 
@@ -367,10 +410,12 @@ describe('BotsWorkbench', () => {
       resource: 'bot-send',
       delivery: 'deduplicated',
       requestId: 'msg_peer_existing',
+      messageId: 'msg_peer_existing',
       toBotId: 'bot_1',
       toBotName: '日常全能助理',
       purpose: 'question',
       subject: '核对客户名单路径',
+      body: '上次整理的名单在哪个文件？',
       targetConversationId: 'conv_bot_home_1',
     })
 
@@ -981,7 +1026,7 @@ describe('BotsWorkbench', () => {
     render(<BotItemsPanel botId="bot_1" active lang="zh" />)
     fireEvent.click(await screen.findByText('生成月度汇总报表'))
     expect(await screen.findByText(/你已完成拍板：- 图表主题 -> 亮色清爽卡片/)).toBeInTheDocument()
-    expect(screen.getByText(/小管家创建事项（进行中）/)).toBeInTheDocument()
+    expect(screen.getByText(/小管家创建事项 · 进行中/)).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: '月度图表' }))
     expect(api.openLocalFile).toHaveBeenCalledWith('/tmp/bots/chief/reports/monthly.png')
@@ -1064,7 +1109,7 @@ describe('BotsWorkbench', () => {
     expect(window.location.hash).toBe('#chat/automations/auto_inspect_1')
     render(<BotChatsPanel botId="bot_1" active currentConversationId={null} lang="zh" />)
     expect(await screen.findByRole('button', { name: '专项巡检子话题' })).toBeInTheDocument()
-    expect(screen.getByText('子话题 (1)')).toBeInTheDocument()
+    expect(screen.getByText('子话题 · 1')).toBeInTheDocument()
   })
 
   it('clears unseen blue dot permanently after clicking a Bot and keeps all trailing status slots aligned in .kv-bot-row-meta', async () => {
@@ -1194,6 +1239,86 @@ describe('BotsWorkbench', () => {
     )
   })
 
+  it('renders compact Bots dock when collapsed with tight spacing, single expand/overflow toggle, numeric alert badge, and corner running dot', () => {
+    const alertBot: BotSummary = {
+      ...sampleBot,
+      id: 'bot_alert',
+      name: '豆团',
+      homeConversationId: 'conv_alert',
+      needsYouCount: 2,
+      workingCount: 0,
+      runningCount: 0,
+    }
+    const runningBot: BotSummary = {
+      ...sampleBot,
+      id: 'bot_run',
+      name: '墨墨',
+      homeConversationId: 'conv_run',
+      needsYouCount: 0,
+      workingCount: 1,
+      runningCount: 1,
+    }
+    const idleBots: BotSummary[] = [1, 2, 3, 4, 5, 6].map((idx) => ({
+      ...sampleBot,
+      id: `bot_idle_${idx}`,
+      name: `助手 ${idx}`,
+      homeConversationId: `conv_idle_${idx}`,
+      needsYouCount: 0,
+      workingCount: 0,
+      runningCount: 0,
+    }))
+    setBotsSnapshotLocal({ bots: [idleBots[0], runningBot, alertBot, ...idleBots.slice(1)] })
+
+    const baseProps = {
+      lang: 'zh' as const,
+      conversations: [],
+      conversationPins: {},
+      onSaveConversationPins: vi.fn(),
+      onSelectConversation: vi.fn(),
+      onRenameConversation: vi.fn(async () => {}),
+      onRegenerateConversationTitle: vi.fn(async () => {}),
+      onTogglePinConversation: vi.fn(async () => {}),
+      onArchiveConversation: vi.fn(async () => {}),
+      onExportConversation: vi.fn(async () => {}),
+      onDeleteConversation: vi.fn(async () => {}),
+      onSidebarMutated: vi.fn(),
+    }
+
+    const { container } = render(<SidebarBotsSection {...baseProps} />)
+
+    // Expanded running state uses the bottom-right green running dot on the avatar.
+    const runningRow = screen.getByRole('button', { name: '墨墨' }).closest('.kv-bot-sidebar-row')
+    expect(runningRow?.querySelector('.kv-bot-run-dot')).toBeInTheDocument()
+
+    // Collapse into compact Bots dock: hides redundant "Bots" label and shows 22px avatars + merged overflow/expand button.
+    fireEvent.click(screen.getByRole('button', { name: 'Bots' }))
+    expect(screen.queryByRole('button', { name: 'Bots' })).not.toBeInTheDocument()
+
+    const dockButtons = Array.from(container.querySelectorAll<HTMLButtonElement>('.kv-bot-dock-avatar'))
+    expect(dockButtons).toHaveLength(6)
+
+    const alertDockBtn = dockButtons.find((btn) => btn.getAttribute('aria-label') === '豆团')
+    expect(alertDockBtn).toBeDefined()
+    expect(alertDockBtn?.querySelector('.kv-bot-avatar-momo')).toHaveStyle({ height: '22px' })
+    expect(alertDockBtn?.querySelector('.kv-bot-avatar-badge')).toHaveTextContent('2')
+
+    const runDockBtn = dockButtons.find((btn) => btn.getAttribute('aria-label') === '墨墨')
+    expect(runDockBtn).toBeDefined()
+    expect(runDockBtn?.querySelector('.kv-bot-run-dot')).toBeInTheDocument()
+
+    // 8 bots with default 6-slot fallback merges overflow into the single right-hand expand toggle ("+2").
+    const overflowBtn = screen.getByRole('button', { name: '展开其余 2 位 Bots' })
+    expect(overflowBtn).toHaveTextContent('+2')
+    fireEvent.click(overflowBtn)
+    expect(screen.getByRole('button', { name: 'Bots' })).toHaveAttribute('aria-expanded', 'true')
+
+    // The same right-hand toggle switches in-place to collapse back to the dock.
+    const collapseBtn = screen.getByRole('button', { name: '收起 Bots 列表' })
+    expect(collapseBtn).toHaveAttribute('aria-expanded', 'true')
+    fireEvent.click(collapseBtn)
+    expect(screen.getByRole('button', { name: '展开其余 2 位 Bots' })).toHaveAttribute('aria-expanded', 'false')
+  })
+
   it('mounts and updates knowledge bases in BotSettingsPanel and NewBotModal', async () => {
     vi.mocked(kbListLibraries).mockResolvedValue([
       {
@@ -1282,5 +1407,163 @@ describe('BotsWorkbench', () => {
       }),
     )
     expect(onCreated).toHaveBeenCalledTimes(1)
+  })
+
+  it('persists SOUL.md drafts across unmount, confirms reload on dirty state, and supports explicit overwrite on disk_conflict', async () => {
+    const confirmSpy = vi.spyOn(dialogQueue, 'confirmDialog')
+    try {
+      vi.mocked(api.botsReadHomeDoc)
+        .mockResolvedValueOnce({ content: '# V1\n', signature: 'sig_v1', lineCount: 1 })
+        .mockResolvedValueOnce({ content: '# V1\n', signature: 'sig_v1', lineCount: 1 })
+        .mockResolvedValueOnce({ content: '# V2 from disk\n', signature: 'sig_v2', lineCount: 1 })
+        .mockResolvedValueOnce({ content: '# V2 from disk\n', signature: 'sig_v2', lineCount: 1 })
+      vi.mocked(api.botsWriteHomeDoc)
+        .mockRejectedValueOnce(new Error('disk_conflict: file changed on disk'))
+        .mockResolvedValueOnce({ content: '# My edited draft\n', signature: 'sig_v3', lineCount: 1 })
+
+      const first = render(<BotSoulMemoryPanel botId="bot_1" active lang="zh" />)
+      const editor = await screen.findByDisplayValue(/# V1/)
+      fireEvent.change(editor, { target: { value: '# My edited draft\n' } })
+      first.unmount()
+
+      // Re-mounting after leaving Bot view preserves the unsaved draft keyed by environmentId + botId
+      render(<BotSoulMemoryPanel botId="bot_1" active lang="zh" />)
+      expect(await screen.findByDisplayValue(/# My edited draft/)).toBeInTheDocument()
+
+      // Save triggers disk_conflict -> primary button switches to explicit "覆盖磁盘版本"
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: '保存' }))
+      })
+      expect(await screen.findByRole('button', { name: '覆盖磁盘版本' })).toBeInTheDocument()
+
+      // Clicking "加载最新" while dirty asks confirmDialog; cancelling keeps draft
+      confirmSpy.mockResolvedValueOnce(false)
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: '加载最新' }))
+      })
+      expect(confirmSpy).toHaveBeenCalledWith(expect.objectContaining({ danger: true }))
+      expect(screen.getByDisplayValue(/# My edited draft/)).toBeInTheDocument()
+
+      // Clicking "覆盖磁盘版本" confirms, refreshes latest disk signature (sig_v2), and writes with sig_v2
+      confirmSpy.mockResolvedValueOnce(true)
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: '覆盖磁盘版本' }))
+      })
+      await waitFor(() => {
+        expect(api.botsWriteHomeDoc).toHaveBeenLastCalledWith(
+          'bot_1',
+          'SOUL.md',
+          '# My edited draft\n',
+          'sig_v2',
+        )
+      })
+      expect(screen.queryByRole('button', { name: '覆盖磁盘版本' })).toBeNull()
+    } finally {
+      confirmSpy.mockRestore()
+    }
+  })
+
+  it('resets nameDraftDirty after saving Bot name and preserves knowledgeBaseIds when kbListLibraries fails', async () => {
+    const notifySpy = vi.spyOn(appNoticeStore, 'notifyError')
+    try {
+      const botWithKb: BotSummary = {
+        ...sampleBot,
+        name: '旧名字',
+        knowledgeBaseIds: ['kb_existing_1', 'kb_existing_2'],
+      }
+      setBotsSnapshotLocal({ bots: [botWithKb] })
+      vi.mocked(api.botsGetSnapshot).mockResolvedValue({ bots: [botWithKb] })
+      vi.mocked(api.botsUpdate).mockResolvedValue({ ...botWithKb, name: '新名字' })
+      vi.mocked(kbListLibraries).mockRejectedValueOnce(new Error('kb service offline'))
+
+      render(<BotSettingsPanel botId="bot_1" active lang="zh" />)
+
+      await waitFor(() => expect(notifySpy).toHaveBeenCalledWith('kb service offline'))
+      // Mounted count must reflect existing bot.knowledgeBaseIds (2), NOT 0, and must NOT show "暂无知识库"
+      expect(screen.getByText('已挂载 2')).toBeInTheDocument()
+      expect(screen.queryByText(/暂无知识库/)).toBeNull()
+      expect(screen.getByText(/读取知识库列表失败/)).toBeInTheDocument()
+
+      // Save renamed bot -> nameDraftDirty resets so subsequent external rename updates the input
+      const nameInput = screen.getByPlaceholderText('Bot 名称')
+      fireEvent.change(nameInput, { target: { value: '新名字' } })
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: '保存' }))
+      })
+      expect(api.botsUpdate).toHaveBeenCalledWith('bot_1', { name: '新名字' })
+
+      act(() => {
+        setBotsSnapshotLocal({ bots: [{ ...botWithKb, name: '另一端改的名字' }] })
+      })
+      expect(nameInput).toHaveValue('另一端改的名字')
+    } finally {
+      notifySpy.mockRestore()
+    }
+  })
+
+  it('guards BotItemsPanel loadBotAuxData/loadDetail against stale responses and hides local open actions on Remote Web', async () => {
+    const itemA: BotItem = {
+      uid: 'uid_a',
+      number: 1,
+      ownerBotId: 'bot_1',
+      conversationId: 'conv_home_1',
+      title: '交付文档',
+      description: '',
+      doneMeans: '',
+      status: 'working',
+      version: 1,
+      lastEventId: 1,
+      lastActivityAt: 1700000000,
+      createdAt: 1700000000,
+      updatedAt: 1700000000,
+      links: [{ kind: 'file', ref: 'reports/out.md', label: '结果文档', addedEventId: 1 }],
+    }
+    let resolveStaleDetail!: (value: { item: BotItem; events: [] }) => void
+    vi.mocked(api.botsListItems).mockResolvedValue([itemA])
+    vi.mocked(api.botsGetItemDetail)
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveStaleDetail = resolve }))
+      .mockResolvedValueOnce({
+        item: itemA,
+        events: [{
+          id: 99,
+          itemUid: 'uid_a',
+          actionGroupId: 99,
+          kind: 'commented',
+          actor: { kind: 'bot', name: '小管家' },
+          data: { body: '最新详情事件' },
+          createdAt: 1700000100,
+        }],
+      })
+    let resolveStaleAux!: (value: ConversationListItem[]) => void
+    const getBotConvsSpy = vi.spyOn(chatApi, 'getBotConversations')
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveStaleAux = resolve }))
+      .mockResolvedValueOnce([])
+
+    try {
+      document.documentElement.dataset.remoteWeb = '1'
+      const { rerender } = render(<BotItemsPanel botId="bot_1" active lang="zh" />)
+      expect(await screen.findByText('交付文档')).toBeInTheDocument()
+
+      // Remote Web hides "打开家目录" in More menu and renders file links without clickable openLocalFile button
+      fireEvent.click(screen.getByRole('button', { name: '更多操作' }))
+      expect(screen.queryByRole('menuitem', { name: '打开家目录' })).toBeNull()
+      expect(screen.getByRole('menuitem', { name: '复制家目录路径' })).toBeInTheDocument()
+
+      fireEvent.click(screen.getByText('交付文档'))
+      expect(screen.queryByRole('button', { name: '结果文档' })).toBeNull()
+      expect(screen.getByText('结果文档')).toBeInTheDocument()
+
+      // Switch bots -> stale aux & detail promises resolving late must NOT leak into bot_2
+      const bot2: BotSummary = { ...sampleBot, id: 'bot_2', name: '二号员工', homeConversationId: 'conv_home_2' }
+      act(() => setBotsSnapshotLocal({ bots: [sampleBot, bot2] }))
+      rerender(<BotItemsPanel botId="bot_2" active lang="zh" />)
+      await act(async () => {
+        resolveStaleDetail({ item: itemA, events: [] })
+        resolveStaleAux([{ id: 'stale_topic', bot_id: 'bot_1', title: '旧子话题', preview: '', message_count: 0, revision: 1, provider_id: '', model: '', created_at: 1, updated_at: 1 }])
+      })
+      expect(getBotConvsSpy).toHaveBeenCalledTimes(2)
+    } finally {
+      getBotConvsSpy.mockRestore()
+    }
   })
 })

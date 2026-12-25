@@ -19,6 +19,8 @@ describe('useSettingsBackupController', () => {
       chatBackup: {
         pickImport: async () => 'chat.zip', pickExport: async () => 'chat.zip',
         confirmRestore: async () => accepted,
+        confirmMerge: async () => false,
+        merge: async () => 0,
         export: async () => {},
         restore: async () => { if (++attempts === 1) throw new Error('invalid chat backup') },
       },
@@ -34,6 +36,31 @@ describe('useSettingsBackupController', () => {
     expect(result.current.status?.msg).toContain('Restarting')
     await act(async () => { await result.current.exportChatBackup() })
     expect(result.current.status?.msg).toBe('Full chat backup exported.')
+  })
+  it('uses the merge confirmation and avoids full replacement when importing chat history', async () => {
+    const confirmMerge = vi.fn(async () => false)
+    const merge = vi.fn(async () => 0)
+    const restore = vi.fn(async () => {})
+    const port: SettingsBackupPort = {
+      pickImport: async () => null, pickExport: async () => null,
+      import: async () => {}, export: async () => {},
+      chatBackup: {
+        pickImport: async () => 'other-computer.zip', pickExport: async () => null,
+        confirmMerge, merge, confirmRestore: async () => true, restore, export: async () => {},
+      },
+    }
+    const { result } = renderHook(() => useSettingsBackupController(port, 'en'))
+    await act(async () => { await result.current.mergeChatBackup() })
+    expect(merge).not.toHaveBeenCalled()
+    confirmMerge.mockResolvedValueOnce(true)
+    await act(async () => { await result.current.mergeChatBackup() })
+    expect(merge).toHaveBeenCalledWith('other-computer.zip')
+    expect(restore).not.toHaveBeenCalled()
+    expect(result.current.status?.msg).toBe('The backup contains no new chat history to import.')
+    confirmMerge.mockResolvedValueOnce(true)
+    merge.mockResolvedValueOnce(3)
+    await act(async () => { await result.current.mergeChatBackup() })
+    expect(result.current.status?.msg).toBe('Ready to merge 3 conversation(s). Restarting…')
   })
   it('coalesces repeated imports and never reports success before the import commits', async () => {
     const pending = deferred<void>()
@@ -111,7 +138,7 @@ describe('manual WebDAV backup lifecycle', () => {
     const port = remotePort()
     const confirmRestore = vi.fn(async () => false)
     const restore = vi.fn(async () => { throw new Error('Invalid chat archive') })
-    port.chatBackup = { pickImport: async () => null, pickExport: async () => null, export: async () => {}, confirmRestore, restore }
+    port.chatBackup = { pickImport: async () => null, pickExport: async () => null, export: async () => {}, confirmRestore, restore, confirmMerge: async () => false, merge: async () => 0 }
     const { result } = renderHook(() => useSettingsBackupController(port, 'en'))
     const action = { type: 'restore' as const, backup: { ...backup, kind: 'chat' as const, name: 'kivio-chat-test.zip' }, trusted: true }
     await act(async () => { await result.current.runWebDav(action) })
@@ -125,6 +152,30 @@ describe('manual WebDAV backup lifecycle', () => {
     port.chatBackup.restore = vi.fn(async () => {})
     await act(async () => { await result.current.runWebDav(action) })
     expect(result.current.status?.msg).toContain('Restarting')
+  })
+
+  it('merges cloud chat backups with merge confirmation and cleans temporary downloads', async () => {
+    const port = remotePort()
+    const confirmMerge = vi.fn(async () => false)
+    const merge = vi.fn<(path: string, downloadId?: string) => Promise<number>>(async () => { throw new Error('Corrupt chat backup') })
+    const restore = vi.fn(async () => {})
+    port.chatBackup = { pickImport: async () => null, pickExport: async () => null, export: async () => {}, confirmRestore: async () => true, restore, confirmMerge, merge }
+    const { result } = renderHook(() => useSettingsBackupController(port, 'en'))
+    const action = { type: 'merge' as const, backup: { ...backup, kind: 'chat' as const, name: 'kivio-chat-test.zip' } }
+    await act(async () => { await result.current.runWebDav(action) })
+    expect(port.webdav!.download).not.toHaveBeenCalled()
+    confirmMerge.mockResolvedValue(true)
+    await act(async () => { await result.current.runWebDav(action) })
+    expect(merge).toHaveBeenCalledWith('/private/backup.json', 'download')
+    expect(restore).not.toHaveBeenCalled()
+    expect(port.webdav!.release).toHaveBeenCalledWith('download')
+    expect(result.current.status?.msg).toContain('Corrupt chat backup')
+    merge.mockResolvedValueOnce(0)
+    await act(async () => { await result.current.runWebDav(action) })
+    expect(result.current.status?.msg).toBe('The backup contains no new chat history to import.')
+    merge.mockResolvedValueOnce(2)
+    await act(async () => { await result.current.runWebDav(action) })
+    expect(result.current.status?.msg).toBe('Ready to merge 2 conversation(s). Restarting…')
   })
 
   it('requires confirmation before downloading and cleans temporary data after rejected configuration validation', async () => {

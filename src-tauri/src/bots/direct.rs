@@ -1,13 +1,16 @@
-//! Explicit Bot-to-Bot mail. The chat queue runs each recipient independently.
+//! Thin `src-tauri` host bridge for `kivio_work::bots::direct`.
+
 use crate::host::{AppHandle, Emitter, Manager};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::chat::{
     orchestration::{enqueue_peer_bot_message, BOT_EVENT_OWNER},
     orchestration_queue::{OrchestrationQueue, QueueStatus, QueuedMessage},
     storage::load_conversation,
-    types::{ChatMessage, Conversation},
+    types::Conversation,
 };
+
+pub use kivio_work::bots::direct::*;
 
 use super::{
     routing::{self, SendDestination},
@@ -21,45 +24,30 @@ use super::{
     types::Bot,
 };
 
-pub(crate) use super::store::direct::DIRECT_MESSAGE_PREFIX as PREFIX;
-const CHANGED: &str = "bot-direct-message-changed";
-
-/// Serialize the final chat input commit with pause, deletion, and topic rebinding.
 pub(crate) async fn admission_lock(app: &AppHandle) -> tokio::sync::MutexGuard<'_, ()> {
-    super::service(app).inner().peer_send_lock.lock().await
+    super::service(app).inner().lock_peer_send().await
 }
 
 pub(crate) fn changed(app: &AppHandle, message_id: &str) {
     let _ = app.emit(CHANGED, message_id);
 }
 
-pub(crate) fn reference(m: &DirectMessage) -> Value {
-    json!({
-        "messageId": m.message_id, "threadId": m.thread_id,
-        "senderBotId": m.from_bot_id, "recipientBotId": m.to_bot_id,
-    })
+fn round_result(job: &QueuedMessage) -> Option<Result<(), String>> {
+    let status = match job.status {
+        QueueStatus::Completed => DirectQueueStatus::Completed,
+        QueueStatus::Failed => DirectQueueStatus::Failed,
+        QueueStatus::Interrupted => DirectQueueStatus::Interrupted,
+        QueueStatus::Cancelled => DirectQueueStatus::Cancelled,
+        _ => DirectQueueStatus::Pending,
+    };
+    round_result_for_status(status, job.error.as_deref())
 }
 
-pub(crate) fn receipt(store: &BotStore, m: &DirectMessage) -> Result<Value, String> {
-    Ok(json!({
-        "status": "saved", "messageId": m.message_id, "threadId": m.thread_id,
-        "message_id": m.message_id, "thread_id": m.thread_id, "botDirectMessage": reference(m),
-        "toBotId": m.to_bot_id, "toBotName": store.get_bot(&m.to_bot_id)?.name,
-        "fromBotName": store.get_bot(&m.from_bot_id)?.name,
-        "targetConversationId": m.target_conversation_id, "deliveryState": m.delivery,
-        "error": m.error, "subject":m.subject,
-    }))
-}
-
-pub(crate) fn prompt(sender: &str, subject: &str, body: &str, id: &str) -> Result<String, String> {
-    let quoted = format!("来自「{sender}」 · {subject}\n{body}").replace('\n', "\n> ");
-    let text = format!(
-        "[Bot 私聊]\n> {quoted}\n\n本条消息 ID：{id}。请用 bot_send(action=reply, reply_to=本条消息 ID, kind=follow_up|answer|correction|blocked|progress|acknowledged|completed, body=正文) 显式发信。progress 和 acknowledged 只记录。内置运行时可读取 tool://bot_send，本地 CLI 可用 tool_search 查找 bot_send。每次新发信使用独立 operation_key，重试复用同一键。"
-    );
-    OrchestrationQueue::validate_submission(&text, None)
-        .map_err(|e| format!("私聊提示无法投递，请缩短消息后重试：{e}"))?;
-    crate::chat::commands::send::validate_automation_prompt(&text)?;
-    Ok(text)
+pub(crate) fn settle_round(store: &BotStore, job: &QueuedMessage) -> Result<(), String> {
+    if let Some(result) = round_result(job) {
+        store.direct_settle_round(&job.id, result.err().as_deref())?;
+    }
+    Ok(())
 }
 
 fn source_binding(
@@ -98,7 +86,7 @@ pub(super) async fn write(
     args: &super::tools::BotSendCallArgs,
 ) -> Result<Value, String> {
     let bots = super::service(app);
-    let _lock = bots.peer_send_lock.lock().await;
+    let _lock = bots.lock_peer_send().await;
     let store = &bots.store;
     bots.ensure_available(&caller.id)?;
     let binding = source_binding(app, caller, source, headless)?;
@@ -115,18 +103,13 @@ pub(super) async fn write(
         .ok_or("私聊正文不能为空")?;
     let build = |m: &DirectMessage| prompt(&caller.name, &m.subject, &m.body, &m.message_id);
     let message = if args.action == "reply" {
-        let reply_to = args.reply_to.as_deref().ok_or("请指定 reply_to 消息 ID")?;
-        let kind_name = args.kind.as_deref().ok_or("reply 需要 kind")?;
-        let kind = match kind_name {
-            "follow_up" => DirectKind::FollowUp,
-            "acknowledged" => DirectKind::Acknowledged,
-            "blocked" => DirectKind::Blocked,
-            "answer" => DirectKind::Answer,
-            "completed" => DirectKind::Completed,
-            "correction" => DirectKind::Correction,
-            "progress" => DirectKind::Progress,
-            _ => return Err("不支持的私聊回复类型".into()),
+        let reply_to = match args.resolve_reply_target()? {
+            super::tools::ReplyTarget::Direct(id) => id,
+            super::tools::ReplyTarget::Peer(_) => {
+                return Err("这条消息属于工作会话咨询，不能写入 Bot 私聊".into());
+            }
         };
+        let kind = args.resolve_direct_reply_kind()?;
         let selected_thread = selected
             .map(|id| {
                 store
@@ -201,17 +184,8 @@ pub(super) async fn write(
     if let Some(replied_to) = message.reply_to.as_deref() {
         changed(app, replied_to);
     }
-    bots.peer_mail_changed.notify_one();
+    bots.notify_peer_mail_changed();
     receipt(store, &message)
-}
-
-pub(crate) fn saved_input_id(message: &ChatMessage) -> Option<&str> {
-    let id = message
-        .bot_direct_message
-        .as_ref()?
-        .get("messageId")?
-        .as_str()?;
-    (message.role == "user" && id == message.id).then_some(id)
 }
 
 pub(crate) fn incoming(
@@ -253,30 +227,7 @@ pub(crate) fn input_saved(app: &AppHandle, id: &str) {
         Err(error) => eprintln!("[bots] resolve direct input: {error}"),
     }
     changed(app, id);
-    bots.peer_mail_changed.notify_one();
-}
-
-fn round_result(job: &QueuedMessage) -> Option<Result<(), String>> {
-    match job.status {
-        QueueStatus::Completed => Some(Ok(())),
-        QueueStatus::Failed => Some(Err(job
-            .error
-            .clone()
-            .unwrap_or_else(|| "接收方回合执行失败".into()))),
-        QueueStatus::Interrupted => Some(Err(match job.error.as_deref() {
-            Some(reason) => format!("接收方回合已中断：{reason}"),
-            None => "接收方回合已中断".into(),
-        })),
-        QueueStatus::Cancelled => Some(Err("接收方回合已取消".into())),
-        _ => None,
-    }
-}
-
-pub(crate) fn settle_round(store: &BotStore, job: &QueuedMessage) -> Result<(), String> {
-    if let Some(result) = round_result(job) {
-        store.direct_settle_round(&job.id, result.err().as_deref())?;
-    }
-    Ok(())
+    bots.notify_peer_mail_changed();
 }
 
 pub(crate) fn finish_round(app: &AppHandle, id: &str) {
@@ -286,12 +237,43 @@ pub(crate) fn finish_round(app: &AppHandle, id: &str) {
                 .state::<OrchestrationQueue>()
                 .lookup_request(BOT_EVENT_OWNER, &format!("bot-peer:{id}"))
             {
+                if job.status == QueueStatus::Completed {
+                    let response_text = job
+                        .response
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            bots.store.direct_message(id).ok().flatten().and_then(|m| {
+                                let conv =
+                                    load_conversation(app, &m.target_conversation_id).ok()?;
+                                let pos = conv.messages.iter().position(|msg| msg.id == id)?;
+                                conv.messages[pos + 1..]
+                                    .iter()
+                                    .take_while(|msg| msg.role != "user")
+                                    .filter(|msg| {
+                                        msg.role == "assistant"
+                                            && msg.stream_outcome.as_deref() == Some("completed")
+                                    })
+                                    .last()
+                                    .map(|msg| msg.content.clone())
+                            })
+                        });
+                    if let Some(text) = response_text {
+                        match try_auto_return_direct_question(&bots.store, id, &text) {
+                            Ok(Some(reply)) => changed(app, &reply.message_id),
+                            Ok(None) => {}
+                            Err(e) => eprintln!("[bots] auto-return direct question {id}: {e}"),
+                        }
+                    }
+                }
                 if let Err(e) = settle_round(&bots.store, &job) {
                     eprintln!("[bots] settle direct round: {e}");
                 }
             }
             changed(app, id);
-            bots.peer_mail_changed.notify_one();
+            bots.notify_peer_mail_changed();
         }
     }
 }
@@ -301,6 +283,9 @@ pub(crate) fn enrich_page(app: &AppHandle, page: &mut super::store::direct::Dire
     let state = app.try_state::<crate::state::AppState>();
     let mut loaded_tails = std::collections::HashMap::<String, Option<String>>::new();
     for m in &mut page.messages {
+        if m.remote == Some(true) {
+            continue;
+        }
         if m.delivery == DirectDelivery::Failed {
             m.can_retry = true;
             continue;
@@ -406,7 +391,7 @@ pub(super) async fn retry_delivered(app: &AppHandle, m: &DirectMessage) -> Resul
         return Err(error);
     }
     changed(app, &m.message_id);
-    bots.peer_mail_changed.notify_one();
+    bots.notify_peer_mail_changed();
     Ok(())
 }
 
@@ -417,7 +402,7 @@ pub(crate) async fn advance(
     outbox: DirectOutbox,
 ) -> Result<(), String> {
     let bots = super::service(app);
-    let _lock = bots.peer_send_lock.lock().await;
+    let _lock = bots.lock_peer_send().await;
     let m = &outbox.message;
     // A command can rebind while this batch is waiting for the writer.
     if store.direct_message(&m.message_id)?.is_none_or(|live| {
@@ -511,23 +496,5 @@ pub(crate) async fn advance(
             set(DirectDelivery::WaitingPaused, None, 0)
         }
         Err(error) => set(DirectDelivery::Failed, Some(&error), 0),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn direct_prompt_preserves_chinese_at_the_queue_byte_limit_and_rejects_overflow() {
-        let id = format!("{PREFIX}{}", uuid::Uuid::nil());
-        let envelope = prompt("邮件管家", "工作邮箱", "", &id).unwrap().len();
-        let body_bytes = 16 * 1024 - envelope;
-        let body = "信".repeat(body_bytes / 3) + &"a".repeat(body_bytes % 3);
-        let text = prompt("邮件管家", "工作邮箱", &body, &id).unwrap();
-        assert_eq!(text.len(), 16 * 1024);
-        assert!(text.contains(&body));
-        let error = prompt("邮件管家", "工作邮箱", &(body + "信"), &id).unwrap_err();
-        assert!(error.contains("缩短消息"));
     }
 }

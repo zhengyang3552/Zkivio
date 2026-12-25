@@ -4,12 +4,14 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-use crate::host::{AppHandle, State};
-use base64::{engine::general_purpose::STANDARD, Engine as _};
+pub use kivio_external_agents::composer_plugins::{
+    encode_local_icon_file, resolve_icon_candidate, resolve_plugin_dir_icons, ComposerPluginItem,
+    COMPOSER_PLUGINS_CACHE_TTL, COMPOSER_PLUGINS_EMPTY_TTL,
+};
+
+use crate::host::{AppHandle, Manager, State};
 use rmcp::model::IconTheme;
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::external_agents::detection::detect_availability_single;
@@ -17,191 +19,6 @@ use crate::external_agents::registry::get_agent_def;
 use crate::external_agents::spawn::resolve_binary;
 use crate::settings::{ChatMcpServer, Settings, WebSearchProvider};
 use crate::state::AppState;
-
-pub const COMPOSER_PLUGINS_CACHE_TTL: Duration = Duration::from_secs(120);
-pub const COMPOSER_PLUGINS_EMPTY_TTL: Duration = Duration::from_secs(20);
-const MAX_LOCAL_ICON_BYTES: u64 = 2 * 1024 * 1024;
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct ComposerPluginItem {
-    pub id: String,
-    pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub slug: Option<String>,
-    /// `"plugin"` or `"mcp"`
-    pub kind: String,
-    /// `"connected"`, `"needs_auth"`, or `"disabled"`
-    pub status: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub icon_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub icon_dark_url: Option<String>,
-    /// Optional structured mention URI (e.g. `plugin://<id>` or `app://<id>` for Codex).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mention_uri: Option<String>,
-    /// `"plugins"`, `"mcp"`, or `"cli"`
-    pub settings_target: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub settings_plugin_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub runtime_ref_id: Option<String>,
-}
-
-pub(crate) fn encode_local_icon_file(path: &Path) -> Option<String> {
-    let meta = fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_LOCAL_ICON_BYTES {
-        return None;
-    }
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let mime = match ext.as_str() {
-        "svg" => "image/svg+xml",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "webp" => "image/webp",
-        _ => return None,
-    };
-    let bytes = fs::read(path).ok()?;
-    Some(format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
-}
-
-pub(crate) fn resolve_icon_candidate(raw: Option<&str>) -> Option<String> {
-    let raw = raw?.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    if raw.starts_with("data:image/") || raw.starts_with("https://") {
-        return Some(raw.to_string());
-    }
-    let path = Path::new(raw);
-    if path.is_absolute() {
-        return encode_local_icon_file(path);
-    }
-    None
-}
-
-fn resolve_relative_or_abs_icon(base_dir: &Path, raw: Option<&str>) -> Option<String> {
-    let raw = raw?.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    if raw.starts_with("data:image/") || raw.starts_with("https://") {
-        return Some(raw.to_string());
-    }
-    let rel = raw.strip_prefix("./").unwrap_or(raw);
-    let candidate = Path::new(rel);
-    if candidate.is_absolute() {
-        return encode_local_icon_file(candidate);
-    }
-    encode_local_icon_file(&base_dir.join(candidate))
-}
-
-/// Inspects a local plugin package directory (`plugin.json` manifests + standard `assets/` paths)
-/// and returns `(light_icon_data_url, dark_icon_data_url)` when found.
-pub(crate) fn resolve_plugin_dir_icons(dir: &Path) -> (Option<String>, Option<String>) {
-    if !dir.is_dir() {
-        return (None, None);
-    }
-    for manifest_rel in [
-        ".codex-plugin/plugin.json",
-        ".claude-plugin/plugin.json",
-        ".cursor-plugin/plugin.json",
-        "plugin.json",
-    ] {
-        let manifest_path = dir.join(manifest_rel);
-        if let Ok(raw) = fs::read_to_string(&manifest_path) {
-            if let Ok(json) = serde_json::from_str::<Value>(&raw) {
-                let iface = json.get("interface").unwrap_or(&json);
-                let light = resolve_relative_or_abs_icon(
-                    dir,
-                    iface.get("composerIcon").and_then(Value::as_str),
-                )
-                .or_else(|| {
-                    resolve_relative_or_abs_icon(dir, iface.get("logo").and_then(Value::as_str))
-                })
-                .or_else(|| {
-                    resolve_relative_or_abs_icon(dir, json.get("icon").and_then(Value::as_str))
-                })
-                .or_else(|| {
-                    resolve_relative_or_abs_icon(dir, json.get("logo").and_then(Value::as_str))
-                });
-                let dark = resolve_relative_or_abs_icon(
-                    dir,
-                    iface.get("logoDark").and_then(Value::as_str),
-                )
-                .or_else(|| {
-                    resolve_relative_or_abs_icon(dir, json.get("logoDark").and_then(Value::as_str))
-                });
-                if light.is_some() {
-                    return (light, dark);
-                }
-            }
-        }
-    }
-
-    let light = [
-        "assets/composerIcon.svg",
-        "assets/composer-icon.svg",
-        "assets/composer-icon.png",
-        "assets/icon.svg",
-        "assets/icon.png",
-        "assets/logo.svg",
-        "assets/logo.png",
-        "assets/app-icon.png",
-        "icon.svg",
-        "icon.png",
-        "logo.svg",
-        "logo.png",
-    ]
-    .iter()
-    .find_map(|rel| encode_local_icon_file(&dir.join(rel)))
-    .or_else(|| {
-        // Monorepo plugin layout: `plugins/<subpkg>/assets/...`
-        let sub_root = dir.join("plugins");
-        let entries = fs::read_dir(sub_root).ok()?;
-        for entry in entries.flatten() {
-            let sub = entry.path();
-            if !sub.is_dir() {
-                continue;
-            }
-            for rel in [
-                "assets/composerIcon.svg",
-                "assets/composer-icon.svg",
-                "assets/icon.svg",
-                "assets/icon.png",
-                "assets/logo.svg",
-                "assets/logo.png",
-            ] {
-                if let Some(encoded) = encode_local_icon_file(&sub.join(rel)) {
-                    return Some(encoded);
-                }
-            }
-            if let Ok(files) = fs::read_dir(sub.join("assets")) {
-                for f in files.flatten() {
-                    if let Some(encoded) = encode_local_icon_file(&f.path()) {
-                        return Some(encoded);
-                    }
-                }
-            }
-        }
-        None
-    });
-    let dark = [
-        "assets/logo-dark.svg",
-        "assets/logo-dark.png",
-        "assets/logoDark.svg",
-        "assets/logoDark.png",
-    ]
-    .iter()
-    .find_map(|rel| encode_local_icon_file(&dir.join(rel)));
-    (light, dark)
-}
 
 fn is_mention_boundary_char(ch: char) -> bool {
     ch.is_whitespace()
@@ -1315,13 +1132,31 @@ fn collect_generic_cli_mcp_items(
     items
 }
 
-pub async fn list_external_cli_composer_plugins(
+fn composer_plugins_snapshot_key(agent_id: &str, cwd: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    // Configurations may contain secrets; persist only their digest, never raw config.
+    let cwd_text = cwd.to_string_lossy();
+    let identity = serde_json::json!([
+        "composer-plugins-v1",
+        agent_id,
+        cwd_text,
+        super::overrides::agent_config(agent_id)
+    ]);
+    format!("{:x}", Sha256::digest(identity.to_string().as_bytes()))
+}
+
+fn composer_plugins_memory_key(agent_id: &str, cwd: &Path) -> String {
+    format!("composer-plugins:{agent_id}:{}", cwd.display())
+}
+
+async fn probe_and_cache_external_cli_composer_plugins(
     state: &AppState,
     agent_id: &str,
     cwd: &Path,
+    persist_target: Option<(&Path, &str)>,
 ) -> Result<Vec<ComposerPluginItem>, String> {
     let def = get_agent_def(agent_id).ok_or_else(|| format!("未知外部 Agent: {agent_id}"))?;
-    let cache_key = format!("composer-plugins:{agent_id}:{}", cwd.display());
+    let cache_key = composer_plugins_memory_key(agent_id, cwd);
     let discovery = state.external_discovery();
     if let Some(cached) = discovery.get_cached_composer_plugins(
         &cache_key,
@@ -1369,10 +1204,51 @@ pub async fn list_external_cli_composer_plugins(
 
     sort_plugin_items(&mut items);
     discovery.set_cached_composer_plugins(cache_key, items.clone());
+    if !items.is_empty() {
+        if let Some((snapshot_path, snapshot_key)) = persist_target {
+            discovery.save_composer_plugins_snapshot(
+                snapshot_path,
+                snapshot_key.to_string(),
+                items.clone(),
+            );
+        }
+    }
     Ok(items)
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
+fn spawn_composer_plugins_refresh(
+    app: AppHandle,
+    agent_id: String,
+    cwd: PathBuf,
+    snapshot_path: PathBuf,
+    snapshot_key: String,
+) {
+    crate::host::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        let Some(_refresh_guard) = state
+            .external_discovery()
+            .try_begin_background_refresh(format!("composer-plugins:{snapshot_key}"))
+        else {
+            return;
+        };
+        let _ = probe_and_cache_external_cli_composer_plugins(
+            &state,
+            &agent_id,
+            &cwd,
+            Some((&snapshot_path, &snapshot_key)),
+        )
+        .await;
+    });
+}
+
+pub async fn list_external_cli_composer_plugins(
+    state: &AppState,
+    agent_id: &str,
+    cwd: &Path,
+) -> Result<Vec<ComposerPluginItem>, String> {
+    probe_and_cache_external_cli_composer_plugins(state, agent_id, cwd, None).await
+}
+
 pub async fn chat_list_composer_plugins(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1397,7 +1273,45 @@ pub async fn chat_list_composer_plugins(
                     .filter(|p| p.is_dir())
                     .unwrap_or_else(std::env::temp_dir)
             });
-        return list_external_cli_composer_plugins(&state, agent, &cwd).await;
+
+        let discovery = state.external_discovery();
+        let mem_key = composer_plugins_memory_key(agent, &cwd);
+        if let Some(cached) = discovery.get_cached_composer_plugins(
+            &mem_key,
+            COMPOSER_PLUGINS_CACHE_TTL,
+            COMPOSER_PLUGINS_EMPTY_TTL,
+        ) {
+            return Ok(cached);
+        }
+
+        let snapshot_paths = super::commands::external_cli_snapshot_paths(
+            &app,
+            &state,
+            super::commands::COMPOSER_PLUGINS_SNAPSHOT_FILE,
+        );
+        let snapshot_key = composer_plugins_snapshot_key(agent, &cwd);
+        if let Some(cached) = discovery.load_composer_plugins_snapshot_with_fallback(
+            &snapshot_paths.primary,
+            snapshot_paths.legacy.as_deref(),
+            &snapshot_key,
+        ) {
+            spawn_composer_plugins_refresh(
+                app.clone(),
+                agent.to_string(),
+                cwd,
+                snapshot_paths.primary,
+                snapshot_key,
+            );
+            return Ok(cached);
+        }
+
+        return probe_and_cache_external_cli_composer_plugins(
+            &state,
+            agent,
+            &cwd,
+            Some((&snapshot_paths.primary, &snapshot_key)),
+        )
+        .await;
     }
     Ok(list_builtin_composer_plugins(&app, &state).await)
 }
@@ -1436,5 +1350,19 @@ mod tests {
         );
         let ids: Vec<&str> = matched.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(ids, vec!["figma", "gdrive", "ego"]);
+    }
+
+    #[test]
+    fn composer_plugins_snapshot_key_isolates_agents_and_cwds() {
+        let k1 = composer_plugins_snapshot_key("claude", Path::new("/repo-a"));
+        let k2 = composer_plugins_snapshot_key("claude", Path::new("/repo-b"));
+        let k3 = composer_plugins_snapshot_key("codex", Path::new("/repo-a"));
+        assert_eq!(
+            k1,
+            composer_plugins_snapshot_key("claude", Path::new("/repo-a"))
+        );
+        assert_ne!(k1, k2);
+        assert_ne!(k1, k3);
+        assert_ne!(k2, k3);
     }
 }

@@ -339,4 +339,33 @@ describe('run interaction inbox', () => {
     expect(inbox.getSnapshot().toolConfirm).toBeNull()
     expect(inbox.getSnapshot().pendingToolConversationIds).toEqual([])
   })
+
+  it('hydrates waiting badges from directory pendingInteractions and clears them on consentResolved / toolWithdrawn / userAnswered', () => {
+    const { inbox } = setup()
+    inbox.reconcileDirectoryWaiting([
+      { conversationId: 'conv-approve', runId: 'r-1', interactionId: 'i-1', kind: 'approval' },
+      { conversationId: 'conv-consent', runId: 'r-2', interactionId: 'r-2', kind: 'consent' },
+      { conversationId: 'conv-input', runId: 'r-3', interactionId: 'i-3', kind: 'input' },
+    ])
+
+    expect(inbox.getSnapshot().waitingConversations.get('conv-approve')).toBe('approval')
+    expect(inbox.getSnapshot().waitingConversations.get('conv-consent')).toBe('consent')
+    expect(inbox.getSnapshot().waitingConversations.get('conv-input')).toBe('input')
+    expect(inbox.getSnapshot().pendingToolConversationIds).toContain('conv-approve')
+
+    inbox.observe({ kind: 'toolWithdrawn', conversationId: 'conv-approve', interactionId: 'i-1' })
+    expect(inbox.getSnapshot().waitingConversations.has('conv-approve')).toBe(false)
+    expect(inbox.getSnapshot().pendingToolConversationIds).not.toContain('conv-approve')
+
+    inbox.activate('conv-consent')
+    inbox.observe({ kind: 'consentRequested', payload: consent('conv-consent', 'r-2') })
+    expect(inbox.getSnapshot().sessionConsent?.runId).toBe('r-2')
+    inbox.observe({ kind: 'consentResolved', conversationId: 'conv-consent', runId: 'r-2' })
+    expect(inbox.getSnapshot().sessionConsent).toBeNull()
+    expect(inbox.getSnapshot().waitingConversations.has('conv-consent')).toBe(false)
+    expect(inbox.observe({ kind: 'consentRequested', payload: consent('conv-consent', 'r-2') })).toBe(false)
+
+    inbox.observe({ kind: 'userAnswered', conversationId: 'conv-input', runId: 'r-3', interactionId: 'i-3' })
+    expect(inbox.getSnapshot().waitingConversations.has('conv-input')).toBe(false)
+  })
 })

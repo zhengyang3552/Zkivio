@@ -193,3 +193,35 @@ it('auto-attaches default runtime and context slots when adding action.agent', (
   expect(saved.edges.some((e) => e.targetHandle === 'runtime')).toBe(true)
   expect(saved.edges.some((e) => e.targetHandle === 'context')).toBe(true)
 })
+
+it('does not mark the workflow dirty on pure viewport pan/zoom (onMoveEnd)', () => {
+  render(<Host initial={createBlankAutomation()} />)
+  expect(capture.saved).not.toHaveBeenCalled()
+  act(() => {
+    capture.flow!.onMoveEnd!(null, { x: 180, y: -96, zoom: 1.25 })
+  })
+  expect(capture.saved).not.toHaveBeenCalled()
+})
+
+it('surfaces save errors via global ErrorNotice instead of an inline error banner', async () => {
+  const onRetry = vi.fn()
+  const { container } = render(
+    <AutomationEditor
+      automation={createBlankAutomation()}
+      onChange={() => {}}
+      onBack={() => {}}
+      onFlushSave={async () => {}}
+      saveStatus={{
+        status: 'error',
+        error: 'automation disk full',
+        remoteHint: '',
+        onRetry,
+      }}
+    />,
+  )
+  const alert = await screen.findByRole('alert')
+  expect(alert).toHaveTextContent('automation disk full')
+  expect(container.querySelector('.kv-automation-banner.is-error')).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: '重试保存' }))
+  expect(onRetry).toHaveBeenCalledTimes(1)
+})

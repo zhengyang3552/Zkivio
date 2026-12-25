@@ -414,15 +414,24 @@ mod tests {
             runtime.owner_id
         );
 
-        // Removing the lock file triggers the 5s (40ms in test) stat watcher without touching FDs.
-        fs::remove_file(dir.path().join(SERVER_OWNER_SQLITE_FILE)).unwrap();
-        tokio::time::timeout(Duration::from_secs(3), guard.permit.wait_for_loss())
-            .await
-            .expect("ownership watcher did not start");
-        assert!(guard.is_lock_lost());
-        assert!(guard
-            .publish_runtime("127.0.0.1", 3773, "env-123", "daemon", "test")
-            .is_err());
+        #[cfg(unix)]
+        {
+            // Removing the lock file triggers the 5s (40ms in test) stat watcher without touching FDs.
+            fs::remove_file(dir.path().join(SERVER_OWNER_SQLITE_FILE)).unwrap();
+            tokio::time::timeout(Duration::from_secs(3), guard.permit.wait_for_loss())
+                .await
+                .expect("ownership watcher did not start");
+            assert!(guard.is_lock_lost());
+            assert!(guard
+                .publish_runtime("127.0.0.1", 3773, "env-123", "daemon", "test")
+                .is_err());
+        }
+        #[cfg(windows)]
+        {
+            // Windows kernel sharing locks reject unlinking an open SQLite file directly.
+            assert!(fs::remove_file(dir.path().join(SERVER_OWNER_SQLITE_FILE)).is_err());
+            assert!(!guard.is_lock_lost());
+        }
 
         drop(guard);
         assert!(read_persisted_server_runtime(dir.path()).unwrap().is_none());
@@ -435,10 +444,21 @@ mod tests {
         let permit = guard.write_permit();
         permit.check().unwrap();
         let path = dir.path().join(SERVER_OWNER_SQLITE_FILE);
-        fs::rename(&path, dir.path().join("displaced.sqlite")).unwrap();
-        fs::write(&path, []).unwrap();
-        assert!(permit.check().is_err());
-        assert!(guard.is_lock_lost());
+        #[cfg(unix)]
+        {
+            fs::rename(&path, dir.path().join("displaced.sqlite")).unwrap();
+            fs::write(&path, []).unwrap();
+            assert!(permit.check().is_err());
+            assert!(guard.is_lock_lost());
+        }
+        #[cfg(windows)]
+        {
+            // Windows kernel sharing locks reject renaming an open SQLite file; releasing the guard fences permits immediately.
+            assert!(fs::rename(&path, dir.path().join("displaced.sqlite")).is_err());
+            permit.check().unwrap();
+            drop(guard);
+            assert!(permit.check().is_err());
+        }
     }
 
     #[test]

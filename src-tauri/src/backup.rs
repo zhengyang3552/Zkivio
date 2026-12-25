@@ -19,6 +19,28 @@ pub(crate) async fn restore_chat_backup(
     path: String,
     download_id: Option<String>,
 ) -> Result<(), String> {
+    apply_chat_backup(app, path, download_id, false)
+        .await
+        .map(|_| ())
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
+pub(crate) async fn merge_chat_backup(
+    app: crate::host::AppHandle,
+    path: String,
+    download_id: Option<String>,
+) -> Result<usize, String> {
+    apply_chat_backup(app, path, download_id, true).await
+}
+
+#[cfg(feature = "desktop")]
+async fn apply_chat_backup(
+    app: crate::host::AppHandle,
+    path: String,
+    download_id: Option<String>,
+    merge: bool,
+) -> Result<usize, String> {
     use crate::host::Manager;
     let desktop = app.desktop()?;
     let _barrier = crate::chat::repository::repository(&app)
@@ -29,21 +51,35 @@ pub(crate) async fn restore_chat_backup(
         .chat_runtime()
         .has_running_chats()
     {
-        return Err("请等待聊天完成或停止生成后再恢复 / Stop active chats before restoring".into());
+        return Err(if merge {
+            "请等待聊天完成或停止生成后再导入 / Stop active chats before importing"
+        } else {
+            "请等待聊天完成或停止生成后再恢复 / Stop active chats before restoring"
+        }
+        .into());
     }
-    let _kb_backup = crate::chat::knowledge_base::try_lock_for_restore()?;
+    let _kb_backup = (!merge)
+        .then(crate::chat::knowledge_base::try_lock_for_restore)
+        .transpose()?;
     let root = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let download = download_id
         .map(|id| webdav::take_download(&id))
         .transpose()?;
-    crate::host::async_runtime::spawn_blocking(move || {
+    let (count, restart) = crate::host::async_runtime::spawn_blocking(move || {
         // Keep the source alive through extraction, then remove it before restart.
         let _download = download;
-        chat_archive::prepare(&root, Path::new(&path))
+        if merge {
+            chat_archive::prepare_merge(&root, Path::new(&path)).map(|count| (count, count > 0))
+        } else {
+            chat_archive::prepare(&root, Path::new(&path)).map(|()| (0, true))
+        }
     })
     .await
     .map_err(|e| e.to_string())??;
-    desktop.restart();
+    if restart {
+        desktop.restart();
+    }
+    Ok(count)
 }
 
 use std::io::{Read, Write};
@@ -290,5 +326,72 @@ mod tests {
         recover_at_startup(&root).unwrap();
         assert!(!root.exists());
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn legacy_configuration_backup_ignores_removed_fields_and_preserves_user_hotkeys() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut settings_json = serde_json::to_value(crate::settings::Settings::default()).unwrap();
+        let obj = settings_json.as_object_mut().unwrap();
+        obj.insert("hotkey".into(), serde_json::json!("CommandOrControl+Alt+T"));
+        obj["screenshotTranslation"]["hotkey"] = serde_json::json!("CommandOrControl+Shift+A");
+        obj["lens"]["hotkey"] = serde_json::json!("CommandOrControl+Shift+G");
+        obj.insert(
+            "voice".into(),
+            serde_json::json!({
+                "channel": "codex",
+                "liveProviderId": "p_live",
+                "orchestratorProviderId": "p_orch",
+                "orchestratorModel": "gpt-4o"
+            }),
+        );
+        obj.insert(
+            "desktopPet".into(),
+            serde_json::json!({ "enabled": true, "theme": "pixel" }),
+        );
+        obj.insert(
+            "extensions".into(),
+            serde_json::json!({ "enabled": ["kivio-study"] }),
+        );
+
+        let zip_path = temp.path().join("legacy-config.zip");
+        {
+            let mut archive = zip::ZipWriter::new(fs::File::create(&zip_path).unwrap());
+            let opts = zip::write::SimpleFileOptions::default();
+            archive.start_file("settings.json", opts).unwrap();
+            serde_json::to_writer(
+                &mut archive,
+                &serde_json::json!({ "settings": settings_json }),
+            )
+            .unwrap();
+            archive
+                .start_file("conversations/assistants.json", opts)
+                .unwrap();
+            archive.write_all(br#"{"assistants":[]}"#).unwrap();
+            archive.start_file("conversations/sets.json", opts).unwrap();
+            archive.write_all(br#"{"sets":[]}"#).unwrap();
+            archive.start_file("provider-oauth.json", opts).unwrap();
+            archive.write_all(b"{}").unwrap();
+            // Extra entry from a removed feature must be ignored cleanly.
+            archive.start_file("extensions/study.json", opts).unwrap();
+            archive.write_all(br#"{"legacy":true}"#).unwrap();
+            archive.finish().unwrap();
+        }
+
+        let imported = read_configuration(&zip_path).unwrap();
+        let parsed: crate::settings::Settings =
+            serde_json::from_value(imported["settings"].clone()).unwrap();
+        let sanitized = crate::settings::sanitize_settings(parsed);
+        assert_eq!(sanitized.hotkey, "CommandOrControl+Alt+T");
+        assert_eq!(
+            sanitized.screenshot_translation.hotkey,
+            "CommandOrControl+Shift+A"
+        );
+        assert_eq!(sanitized.lens.hotkey, "CommandOrControl+Shift+G");
+
+        let reserialized = serde_json::to_value(&sanitized).unwrap();
+        assert!(reserialized.get("voice").is_none());
+        assert!(reserialized.get("desktopPet").is_none());
+        assert!(reserialized.get("extensions").is_none());
     }
 }

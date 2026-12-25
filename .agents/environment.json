@@ -1,0 +1,3 @@
+{
+  "install": "npm_config_allow_remote=all npm ci && DEBIAN_FRONTEND=noninteractive npx --no-install playwright install --with-deps chromium && cargo fetch --locked --manifest-path src-tauri/Cargo.toml && cargo fetch --locked --manifest-path crates/kivio-agent-sdk/Cargo.toml && cargo fetch --locked --manifest-path crates/kivio-link-server/Cargo.toml && cargo fetch --locked --manifest-path scripts/native-module-graph/Cargo.toml"
+}

@@ -12,7 +12,7 @@ import { PopoutTitlebar } from './PopoutTitlebar'
 vi.mock('../AgentModelPicker', () => ({
   AgentModelPicker: ({ locked }: { locked: boolean }) => <button data-testid="runtime-picker" disabled={locked} />,
 }))
-vi.mock('../PermissionPicker', () => ({ PermissionPicker: () => <span data-testid="permission-picker" /> }))
+vi.mock('../composer/PermissionPicker', () => ({ PermissionPicker: () => <span data-testid="permission-picker" /> }))
 vi.mock('../ExternalCliAccount', () => ({ ExternalCliAccount: () => <span data-testid="external-cli-account" /> }))
 vi.mock('../dock/WorkspaceActionsMenu', () => ({
   WorkspaceActionsMenu: ({ inlineAllowed }: { inlineAllowed?: boolean }) => (

@@ -282,4 +282,57 @@ describe('chat stream lifecycle owner', () => {
     expect(execution.snapshot('a').inFlight).toBe(false)
     preview.dispose()
   })
+
+  it('requests resync on unknown mid-stream deltas, delivers unprojected terminals, and blocks single-snapshot leaks during group runs', async () => {
+    const execution = createChatExecutionOwner()
+    const preview = createStreamPreviewOwner()
+    const onUnknown = vi.fn()
+    const owner = createChatStreamLifecycleOwner(execution, preview, onUnknown)
+
+    // 1. Mid-stream delta without run_started triggers onUnknownActiveRun callback
+    expect(owner.receive({ ...packet('mid', 'text_delta'), type: 'text_delta', delta: 'hi', segment: null }).kind).toBe('ignored')
+    expect(onUnknown).toHaveBeenCalledWith('a')
+
+    // 2. Non-tool display event during active group must not create a leaked single snapshot
+    execution.begin({
+      conversationId: 'g',
+      kind: 'send',
+      startedAt: 10,
+      group: { groupId: 'grp-1', arms: [{ providerId: 'p1', model: 'm1' }, { providerId: 'p2', model: 'm2' }] },
+    })
+    expect(preview.projectDisplay({
+      kind: 'userPrompt',
+      payload: {
+        conversationId: 'g',
+        runId: 'arm-1',
+        interactionId: 'int-1',
+        toolCallId: 'tc-1',
+        name: 'ask',
+        source: 'builtin',
+        prompt: { questions: [] },
+      },
+    }).accepted).toBe(false)
+    expect(preview.summary('g')).toBeNull()
+
+    // 3. Even if previewOwner rejects an unknown group arm's terminal packet, executionOwner still receives it
+    const unknownGroup = createChatExecutionOwner()
+    const unknownPreview = createStreamPreviewOwner()
+    const unknownLifecycle = createChatStreamLifecycleOwner(unknownGroup, unknownPreview)
+    unknownGroup.observe({ kind: 'runEvent', conversationId: 'x', runId: 'arm-unprojected', started: true })
+    // Force an active group without 'message-arm-unprojected' so preview.receive returns accepted: false
+    unknownGroup.begin({
+      conversationId: 'other',
+      kind: 'send',
+      startedAt: 20,
+      group: { groupId: 'grp-other', arms: [{ providerId: 'p', model: 'm' }] },
+    })
+    const term = unknownLifecycle.receive({ ...packet('arm-unprojected', 'run_completed'), conversationId: 'x' })
+    expect(term.kind).toBe('ready')
+    if (term.kind === 'ready') {
+      expect(await unknownLifecycle.settleExternalTerminal(term.permit, async () => 'ok', () => {})).toBe(true)
+    }
+    expect(unknownGroup.snapshot('x').inFlight).toBe(false)
+    preview.dispose()
+    unknownPreview.dispose()
+  })
 })

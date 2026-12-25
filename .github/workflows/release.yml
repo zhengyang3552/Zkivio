@@ -180,6 +180,11 @@ jobs:
     runs-on: ${{ matrix.platform }}
 
     steps:
+      - name: Exclude workspace and Cargo paths from Windows Defender
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: Add-MpPreference -ExclusionPath "${{ github.workspace }}", "$env:USERPROFILE\.cargo", "$env:RUNNER_TEMP"
+
       - name: Checkout
         uses: actions/checkout@v4
         with:
@@ -199,6 +204,13 @@ jobs:
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust release dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          prefix-key: release-v1
+          cache-workspace-crates: true
 
       - name: Install frontend dependencies
         run: npm ci

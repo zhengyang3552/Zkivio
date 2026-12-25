@@ -7,7 +7,7 @@ import type { ToolCallRecord } from './types'
 import { subagentsApi } from '../api/subagents'
 import { api } from '../api/tauri'
 import { chatApi } from './api'
-import { useBackgroundTaskWait } from './useBackgroundTaskWait'
+import { useBackgroundTaskWait } from './subagents/useBackgroundTaskWait'
 import type { SubagentIrcMessage } from '../generated/chatProtocol'
 import { setBotsSnapshotLocal } from './bots/botsStore'
 import type { BotSummary } from '../api/botContracts'
@@ -205,22 +205,47 @@ describe('StreamStatusLine', () => {
     expect(result.current).toBeUndefined()
   })
 
-  it('shows an English retry countdown and clears it when output resumes', () => {
+  it('shows a concise single-line retry countdown without parentheses and clears it when output resumes', () => {
     patchSnapshot({
       streaming: true,
       startedAt: Date.now(),
       statusNote: 'Server overloaded · retry 2/10',
       retryStatus: { attempt: 2, maxRetries: 10, retryAtMs: Date.now() + 8000, reason: 'Server overloaded' },
     })
-    render(<StreamStatusLine active lang="zh" />)
-    expect(screen.getByText(/Server overloaded · retry 2\/10 · in 8s/)).toBeTruthy()
+    render(<StreamStatusLine active lang="en" />)
+    const status = screen.getByText(/Server overloaded · retry 2\/10 · 8s/)
+    expect(status).toBeTruthy()
+    expect(status).toHaveClass('truncate', 'whitespace-nowrap')
+    expect(status.textContent).not.toMatch(/[()（）]/)
     act(() => { vi.advanceTimersByTime(3000) })
-    expect(screen.getByText(/retry 2\/10 · in 5s/)).toBeTruthy()
+    expect(screen.getByText(/Server overloaded · retry 2\/10 · 5s/)).toBeTruthy()
     act(() => { vi.advanceTimersByTime(5000) })
-    expect(screen.getByText(/retry 2\/10 · Retrying…/)).toBeTruthy()
+    expect(screen.getByText(/Server overloaded · retry 2\/10$/)).toBeTruthy()
     patchSnapshot({ statusNote: null, retryStatus: null, content: 'Recovered' })
     act(() => { vi.advanceTimersByTime(250) })
     expect(screen.queryByText(/retry 2\/10/)).toBeNull()
+  })
+
+  it('drops generic connection-interrupted duplication in retry status and normalizes parenthesized status notes', () => {
+    patchSnapshot({
+      streaming: true,
+      startedAt: Date.now(),
+      statusNote: 'Connection interrupted · retry 3/10',
+      retryStatus: { attempt: 3, maxRetries: 10, retryAtMs: Date.now() + 4000, reason: 'Connection interrupted' },
+    })
+    const { rerender } = render(<StreamStatusLine active lang="en" />)
+    const enStatus = screen.getByText(/Retrying 3\/10 · 4s/)
+    expect(enStatus.textContent).not.toContain('Connection interrupted')
+    expect(enStatus.textContent).not.toMatch(/[()（）]/)
+
+    rerender(<StreamStatusLine active lang="zh" />)
+    const zhStatus = screen.getByText(/重试 3\/10 · 4s/)
+    expect(zhStatus.textContent).not.toContain('Connection interrupted')
+
+    patchSnapshot({ retryStatus: null, statusNote: 'Retrying (4/10)\nnext line' })
+    act(() => { vi.advanceTimersByTime(250) })
+    const noteEl = screen.getByText(/Retrying 4\/10 next line/)
+    expect(noteEl.textContent).not.toMatch(/[()（）]/)
   })
 
   it('shows running Antigravity background command summary and swarm board wait status', () => {

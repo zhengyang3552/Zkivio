@@ -133,11 +133,18 @@ pub fn apply_chat_window_chrome(window: &WebviewWindow) {
         let _ = window.set_decorations(false);
         #[cfg(target_os = "windows")]
         {
-            // Mica 需要透明 WebView 背景（见 ensure_chat_window_with_hash）；不支持 Mica 时
-            // 由前端不透明 shell 完整覆盖回退。所以这里不再设主题清屏色。
-            let _ = window.set_background_color(Some(Color(0, 0, 0, 0)));
-            let _ = window.set_shadow(true);
-            apply_windows_chat_window_frame(window);
+            if windows_uses_native_dwm_frame() {
+                // Win11+：Mica 需要透明 WebView 背景（见 ensure_chat_window_with_hash）；不支持 Mica 时
+                // 由前端不透明 shell 完整覆盖回退。圆角 / 描边 / 阴影交给 DWM。
+                let _ = window.set_background_color(Some(Color(0, 0, 0, 0)));
+                let _ = window.set_shadow(true);
+                apply_windows_chat_window_frame(window);
+            } else {
+                // Win10（build < 22000）：不支持 Mica 与 DWMWA_BORDER_COLOR；开启 shadow(true) 会让
+                // tao 在 WM_NCCALCSIZE 给左/右/下保留原生非客户区，露出三边 1px 系统主题色边框。
+                // 关掉原生阴影后四边非客户区归零（缩放与 Aero Snap 仍由 tao 处理），边框由前端自绘。
+                let _ = window.set_shadow(false);
+            }
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -147,7 +154,88 @@ pub fn apply_chat_window_chrome(window: &WebviewWindow) {
     }
 }
 
-// Windows Chat: let DWM own the outer shadow/corners. The WebView content
+#[cfg(target_os = "windows")]
+const WINDOWS_11_MIN_BUILD: u32 = 22000;
+
+/// 判断当前 Windows build 是否支持 Win11 原生 DWM 无边框（圆角 + `DWMWA_BORDER_COLOR`）。
+#[cfg(target_os = "windows")]
+fn windows_uses_native_dwm_frame_for_build(build: u32) -> bool {
+    build >= WINDOWS_11_MIN_BUILD
+}
+
+#[cfg(target_os = "windows")]
+fn windows_build_number() -> u32 {
+    use std::sync::OnceLock;
+    use windows::core::{s, w};
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+
+    static BUILD: OnceLock<u32> = OnceLock::new();
+    *BUILD.get_or_init(|| {
+        #[repr(C)]
+        struct RtlOsVersionInfoW {
+            dw_os_version_info_size: u32,
+            dw_major_version: u32,
+            dw_minor_version: u32,
+            dw_build_number: u32,
+            dw_platform_id: u32,
+            sz_csd_version: [u16; 128],
+        }
+        type RtlGetVersionFn = unsafe extern "system" fn(*mut RtlOsVersionInfoW) -> i32;
+
+        unsafe {
+            let Ok(ntdll) = GetModuleHandleW(w!("ntdll.dll")) else {
+                return 0;
+            };
+            let Some(proc) = GetProcAddress(ntdll, s!("RtlGetVersion")) else {
+                return 0;
+            };
+            let rtl_get_version: RtlGetVersionFn = std::mem::transmute(proc);
+            let mut info = RtlOsVersionInfoW {
+                dw_os_version_info_size: std::mem::size_of::<RtlOsVersionInfoW>() as u32,
+                dw_major_version: 0,
+                dw_minor_version: 0,
+                dw_build_number: 0,
+                dw_platform_id: 0,
+                sz_csd_version: [0; 128],
+            };
+            if rtl_get_version(&mut info) == 0 {
+                info.dw_build_number
+            } else {
+                0
+            }
+        }
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn windows_uses_native_dwm_frame() -> bool {
+    windows_uses_native_dwm_frame_for_build(windows_build_number())
+}
+
+#[cfg(target_os = "windows")]
+fn configure_windows_chat_window_builder<'a>(
+    builder: WebviewWindowBuilder<'a, tauri::Wry, AppHandle>,
+) -> WebviewWindowBuilder<'a, tauri::Wry, AppHandle> {
+    if windows_uses_native_dwm_frame() {
+        // Win11+：透明无边框窗口让 Mica 穿过 WebView，圆角 / 描边 / 阴影交给 DWM。
+        builder
+            .decorations(false)
+            .transparent(true)
+            .background_color(Color(0, 0, 0, 0))
+            .shadow(true)
+    } else {
+        // Win10（build < 22000）：不透明无边框 + 关闭原生 shadow，避免左/右/下出现三边
+        // 1px 系统主题色 DWM 边框；注入首帧标记让前端绘四边统一的 1px CSS 主题边框。
+        builder
+            .decorations(false)
+            .transparent(false)
+            .background_color(Color(255, 255, 255, 255))
+            .shadow(false)
+            .initialization_script("window.__KIVIO_WIN_SELF_BORDER__ = true;")
+    }
+}
+
+// Windows 11+ Chat: let DWM own the outer shadow/corners. The WebView content
 // fills the window without a second CSS-drawn rounded frame.
 #[cfg(target_os = "windows")]
 fn apply_windows_chat_window_frame(window: &WebviewWindow) {
@@ -344,7 +432,7 @@ const CHAT_LAST_ROUTE_FILE: &str = "chat-last-route.json";
 /// Persisted route semantics come from the shared `src/chat/routeContract.json` declaration.
 /// `windows.rs` deliberately owns no route allowlist of its own.
 fn is_valid_chat_last_route(route: &str) -> bool {
-    crate::chat::route_contract::is_restorable_chat_route(route)
+    kivio_host_core::route_contract::is_restorable_chat_route(route)
 }
 
 fn chat_last_route_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -375,7 +463,11 @@ pub fn chat_remember_last_route(app: AppHandle, route: Option<String>) -> Result
         Some(route) if is_valid_chat_last_route(route) => {
             let content = serde_json::to_string(&json!({ "route": route }))
                 .map_err(|e| format!("serialize last route: {e}"))?;
-            crate::chat::storage::atomic_write(&path, &content, "chat-last-route")
+            kivio_host_core::storage::atomic_write_file(
+                &path,
+                content.as_bytes(),
+                "chat-last-route",
+            )
         }
         _ => match fs::remove_file(&path) {
             Ok(()) => Ok(()),
@@ -464,12 +556,7 @@ pub fn ensure_chat_window_with_hash(app: &AppHandle, hash: &str) -> Result<Webvi
 
     #[cfg(target_os = "windows")]
     {
-        // Windows：透明无边框窗口让 Mica 穿过 WebView，圆角 / 描边 / 阴影交给 DWM。
-        builder = builder
-            .decorations(false)
-            .transparent(true)
-            .background_color(Color(0, 0, 0, 0))
-            .shadow(true);
+        builder = configure_windows_chat_window_builder(builder);
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -535,11 +622,7 @@ pub fn ensure_chat_popout_window(
 
     #[cfg(target_os = "windows")]
     {
-        builder = builder
-            .decorations(false)
-            .transparent(true)
-            .background_color(Color(0, 0, 0, 0))
-            .shadow(true);
+        builder = configure_windows_chat_window_builder(builder);
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -1178,5 +1261,25 @@ mod tests {
         assert!(!is_valid_chat_last_route("chat/"));
         assert!(!is_valid_chat_last_route("chat/a/b"));
         assert!(!is_valid_chat_last_route("chat/%E0%A4%A"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_native_dwm_frame_requires_win11_build() {
+        use super::{
+            windows_build_number, windows_uses_native_dwm_frame_for_build, WINDOWS_11_MIN_BUILD,
+        };
+
+        assert!(!windows_uses_native_dwm_frame_for_build(0));
+        assert!(!windows_uses_native_dwm_frame_for_build(19045));
+        assert!(!windows_uses_native_dwm_frame_for_build(
+            WINDOWS_11_MIN_BUILD - 1
+        ));
+        assert!(windows_uses_native_dwm_frame_for_build(
+            WINDOWS_11_MIN_BUILD
+        ));
+        assert!(windows_uses_native_dwm_frame_for_build(26100));
+        // Real host query via RtlGetVersion should succeed with a non-zero build number.
+        assert!(windows_build_number() > 0);
     }
 }

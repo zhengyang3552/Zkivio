@@ -87,10 +87,8 @@
   animation: ob-pop 900ms var(--kv-ease-standard) both;
   animation-delay: calc(var(--i, 0) * 120ms + 160ms);
 }
-.ob-depth--agent { left: 0; top: 2%; width: 62%; --depth: 1.2; --rot: -1.6deg; z-index: 1; }
-.ob-depth--cli { right: 0; top: 24%; width: 52%; --depth: 2.2; --rot: 2.2deg; z-index: 2; }
-.ob-depth--lens { left: 7%; bottom: 0; width: 48%; --depth: 1.7; --rot: 1.2deg; z-index: 3; }
-.ob-depth--translate { right: 3%; bottom: 10%; width: 42%; --depth: 2.8; --rot: -2.6deg; z-index: 4; }
+.ob-depth--agent { left: 0; top: 10%; width: 72%; --depth: 1.2; --rot: -1.4deg; z-index: 1; }
+.ob-depth--cli { right: 0; top: 50%; width: 66%; --depth: 2.2; --rot: 1.8deg; z-index: 2; }
 
 .ob-vig {
   position: relative;
@@ -105,8 +103,6 @@
   animation: ob-float 8s var(--kv-ease-inout) infinite alternate;
 }
 .ob-depth--cli .ob-vig { animation-duration: 9.5s; animation-delay: -2s; }
-.ob-depth--lens .ob-vig { animation-duration: 7s; animation-delay: -4s; }
-.ob-depth--translate .ob-vig { animation-duration: 10s; animation-delay: -1s; }
 .ob-vig-head {
   display: flex;
   align-items: center;
@@ -175,67 +171,6 @@
 .ob-cli-agent { display: flex; align-items: center; gap: 7px; height: 20px; white-space: nowrap; }
 .ob-cli-note { margin-top: 10px; color: var(--text-muted); font-size: 11px; line-height: 1.45; }
 
-/* Lens：框选 → 回答 */
-.ob-lens-screen { position: relative; height: 104px; overflow: hidden; padding: 12px; border-radius: 10px; background: var(--theme-surface-muted); }
-.ob-lens-bar { display: block; width: 60%; height: 6px; margin-bottom: 6px; border-radius: 3px; background: color-mix(in srgb, var(--text) 12%, transparent); }
-.ob-lens-bar--short { width: 36%; }
-.ob-lens-chart { position: absolute; left: 12px; bottom: 10px; width: calc(100% - 24px); height: 52px; }
-.ob-lens-chart path {
-  fill: none;
-  stroke: var(--text-muted);
-  stroke-width: 1.6;
-  stroke-linecap: round;
-  vector-effect: non-scaling-stroke;
-  stroke-dasharray: 260;
-  animation: ob-lens-draw 8s var(--kv-ease-out) infinite;
-}
-.ob-lens-select {
-  position: absolute;
-  left: 36%;
-  top: 30%;
-  width: 38%;
-  height: 60%;
-  border: 1.5px dashed var(--accent);
-  border-radius: 4px;
-  background: color-mix(in srgb, var(--accent) 10%, transparent);
-  transform-origin: top left;
-  animation: ob-lens-select 8s var(--kv-ease-standard) infinite;
-}
-.ob-lens-select i { position: absolute; width: 6px; height: 6px; border: 1.5px solid var(--accent); border-radius: 1.5px; background: var(--theme-surface); }
-.ob-lens-select i:nth-child(1) { left: -4px; top: -4px; }
-.ob-lens-select i:nth-child(2) { right: -4px; top: -4px; }
-.ob-lens-select i:nth-child(3) { left: -4px; bottom: -4px; }
-.ob-lens-select i:nth-child(4) { right: -4px; bottom: -4px; }
-.ob-lens-answer {
-  display: inline-flex;
-  margin-top: 10px;
-  padding: 6px 10px;
-  border-radius: 10px 10px 10px 3px;
-  background: var(--accent);
-  color: var(--text-onaccent);
-  font-size: 12px;
-  transform-origin: bottom left;
-  animation: ob-lens-answer 8s var(--kv-ease-spring) infinite;
-}
-
-/* 截图翻译：扫描线经过，原文换成译文 */
-.ob-tr-stack { position: relative; display: grid; padding: 2px 0; font-size: 15px; font-weight: 650; letter-spacing: -0.01em; }
-.ob-tr-from, .ob-tr-to { grid-area: 1 / 1; }
-.ob-tr-from { opacity: 0; animation: ob-tr-from 7s var(--kv-ease-standard) infinite; }
-.ob-tr-to { color: var(--accent); animation: ob-tr-to 7s var(--kv-ease-standard) infinite; }
-.ob-tr-sweep {
-  position: absolute;
-  top: -4px;
-  bottom: -4px;
-  left: 0;
-  width: 2px;
-  border-radius: 2px;
-  background: var(--accent);
-  box-shadow: 0 0 14px var(--accent);
-  opacity: 0;
-  animation: ob-tr-sweep 7s var(--kv-ease-inout) infinite;
-}
-
 /* 跑马灯 */
 .ob-ticker {
   grid-column: 1 / -1;
@@ -259,9 +194,8 @@
 }
 
 @container ob-stage (max-width: 560px) {
-  .ob-depth--lens, .ob-depth--translate { display: none; }
-  .ob-depth--agent { width: 86%; }
-  .ob-depth--cli { width: 76%; top: 46%; }
+  .ob-depth--agent { width: 86%; top: 4%; }
+  .ob-depth--cli { width: 78%; top: 48%; }
   .ob-collage { height: 260px; }
 }
 

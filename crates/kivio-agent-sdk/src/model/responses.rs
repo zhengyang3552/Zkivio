@@ -933,8 +933,15 @@ pub fn request_body(
         super::openai::finish_official_request(&mut body, request, options.endpoint.as_ref(), true);
     }
     if request.options.tool_choice == super::ToolChoice::None {
-        body.as_object_mut().unwrap().remove("tools");
-        body["tool_choice"] = Value::String("none".to_string());
+        let fields = body.as_object_mut().unwrap();
+        for key in [
+            "tools",
+            "tool_choice",
+            "parallel_tool_calls",
+            "max_tool_calls",
+        ] {
+            fields.remove(key);
+        }
     }
     if is_xai && body.get("include").is_none() {
         let include = xai_include_values(body.get("tools"));
@@ -2595,7 +2602,7 @@ mod tests {
         request.options.tool_choice = super::super::ToolChoice::None;
         let body = request_body(&request, false, &options);
         assert!(body.get("tools").is_none());
-        assert_eq!(body["tool_choice"], "none");
+        assert!(body.get("tool_choice").is_none());
 
         request.options.provider_options = Value::Null;
         request.options.max_tokens = 0;

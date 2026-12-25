@@ -58,38 +58,6 @@
   100% { transform: translateY(-120px); }
 }
 
-/* Lens 切片：8s */
-@keyframes ob-lens-draw { 0% { stroke-dashoffset: 260; } 25%, 100% { stroke-dashoffset: 0; } }
-@keyframes ob-lens-select {
-  0%, 22% { opacity: 0; transform: scale(0); }
-  24% { opacity: 1; transform: scale(0.04); }
-  40%, 92% { opacity: 1; transform: none; }
-  98%, 100% { opacity: 0; transform: none; }
-}
-@keyframes ob-lens-answer {
-  0%, 42% { opacity: 0; transform: translateY(6px) scale(0.6); }
-  48%, 92% { opacity: 1; transform: none; }
-  98%, 100% { opacity: 0; transform: none; }
-}
-
-/* 翻译切片：7s */
-@keyframes ob-tr-from {
-  0%, 38% { opacity: 1; filter: none; }
-  46%, 94% { opacity: 0; filter: blur(4px); }
-  100% { opacity: 1; filter: none; }
-}
-@keyframes ob-tr-to {
-  0%, 42% { opacity: 0; transform: translateY(6px); }
-  50%, 90% { opacity: 1; transform: none; }
-  96%, 100% { opacity: 0; transform: none; }
-}
-@keyframes ob-tr-sweep {
-  0%, 34% { opacity: 0; left: 0; }
-  36% { opacity: 1; left: 0; }
-  48% { opacity: 1; left: 100%; }
-  52%, 100% { opacity: 0; left: 100%; }
-}
-
 /* 外观、联网、快捷键、就绪 */
 @keyframes ob-bubble {
   0% { opacity: 0; transform: translateY(6px) scale(0.96); }
@@ -147,12 +115,6 @@
   .ob-agent-lines i,
   .ob-cli-track,
   .ob-cli-line::after,
-  .ob-lens-chart path,
-  .ob-lens-select,
-  .ob-lens-answer,
-  .ob-tr-from,
-  .ob-tr-to,
-  .ob-tr-sweep,
   .ob-ticker-track,
   .ob-mini-window,
   .ob-mini-user,

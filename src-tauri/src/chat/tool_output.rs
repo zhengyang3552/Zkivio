@@ -232,6 +232,7 @@ mod tests {
 
     #[test]
     fn mcp_error_keeps_structured_feedback_and_discards_follow_ups() {
+        crate::host_wiring::install_all_hosts();
         let mut tool = crate::mcp::types::native_read_file_tool();
         tool.source = "mcp".into();
         let output = from_mcp(
@@ -322,6 +323,7 @@ mod tests {
 
     #[test]
     fn mcp_app_tool_wraps_frontend_structured_content_without_polluting_model_text() {
+        crate::host_wiring::install_all_hosts();
         let mut tool = crate::mcp::types::native_read_file_tool();
         tool.source = "mcp".into();
         tool.server_id = Some("srv-weather".into());

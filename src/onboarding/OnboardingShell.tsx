@@ -9,9 +9,10 @@ import {
   updateSettingsCached,
 } from '../api/settingsCache'
 import { rebaseSettingsDraft } from '../settings/public/providers'
-import { i18n, type I18n, type Lang } from '../components/i18n'
+import { ensureLocale, isLocaleLoaded, useLocale, type I18n, type Lang } from '../components/i18n'
 import { usesNativeTitlebar } from '../utils/windowPlatform'
 import { Button } from '../components/Button'
+import { Modal } from '../components/Modal'
 import { applyThemeSettings } from '../theme/theme'
 import { ONBOARDING_STEPS, type OnboardingStepId } from './types'
 import { canCompleteOnboarding, validateProviderStep } from './validation'
@@ -45,6 +46,21 @@ function detectSystemLang(): Lang {
   return raw.startsWith('zh') ? 'zh' : 'en'
 }
 
+/** 加载失败回退页语言：优先读本地缓存偏好，否则按系统语言。 */
+function detectFallbackLang(): Lang {
+  try {
+    const raw = localStorage.getItem('kivio.client.appearance.v1')
+    if (raw) {
+      const parsed = JSON.parse(raw) as { preferences?: { settingsLanguage?: unknown } }
+      const saved = parsed?.preferences?.settingsLanguage
+      if (saved === 'zh' || saved === 'en') return saved
+    }
+  } catch {
+    // Storage may be unavailable; fall back to navigator.language.
+  }
+  return detectSystemLang()
+}
+
 function stepLabels(t: I18n): Record<OnboardingStepId, string> {
   return {
     welcome: t.onboardingStepWelcome,
@@ -74,8 +90,8 @@ export function OnboardingShell({ onComplete, onSkip, onSettingsChange, windowCo
   const savedThemeRef = useRef<ThemeSelection | null>(null)
 
   const stepId = ONBOARDING_STEPS[stepIndex] ?? 'welcome'
-  const lang = (settings?.settingsLanguage || 'zh') as Lang
-  const t = i18n[lang]
+  const lang: Lang = settings ? ((settings.settingsLanguage || 'zh') as Lang) : detectFallbackLang()
+  const t = useLocale(lang)
 
   const loadSettings = useCallback(async () => {
     setLoading(true)
@@ -89,9 +105,13 @@ export function OnboardingShell({ onComplete, onSkip, onSettingsChange, windowCo
       savedThemeRef.current = { theme: loaded.theme, themeColor: loaded.themeColor, customThemes: loaded.customThemes }
       // 首次运行按系统语言自动设定界面语言（欢迎页起即本地化）；但若用户此前已选过语言
       // （如重跑引导的老用户），沿用其选择，不要用系统 locale 覆盖。
+      const resolvedLang = (loaded.settingsLanguage || detectSystemLang()) as Lang
+      if (!isLocaleLoaded(resolvedLang)) {
+        await ensureLocale(resolvedLang).catch(() => {})
+      }
       setSettings({
         ...loaded,
-        settingsLanguage: loaded.settingsLanguage || detectSystemLang(),
+        settingsLanguage: resolvedLang,
       })
     } catch (err) {
       console.error('Failed to load settings for onboarding:', err)
@@ -114,18 +134,6 @@ export function OnboardingShell({ onComplete, onSkip, onSettingsChange, windowCo
     baseSettingsRef.current = snapshot.settings
     setSettings((current) => (current ? rebaseSettingsDraft(prevBase, current, snapshot.settings) : current))
   }), [])
-
-  useEffect(() => {
-    if (!skipConfirmOpen) return
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return
-      event.preventDefault()
-      event.stopPropagation()
-      setSkipConfirmOpen(false)
-    }
-    document.addEventListener('keydown', onKeyDown)
-    return () => document.removeEventListener('keydown', onKeyDown)
-  }, [skipConfirmOpen])
 
   // 主题预览：草稿里的明暗与主题色直接画到窗口上（同步于提交，供外观步的揭幕过渡截取新画面）。
   // 保存成功后由宿主按已保存设置重新应用；未保存就卸载时恢复原主题。
@@ -205,20 +213,19 @@ export function OnboardingShell({ onComplete, onSkip, onSettingsChange, windowCo
     }
   }, [onSettingsChange])
 
+  // 跳过引导只基于后端当前规范设置原子写入 onboardingStatus='skipped'，
+  // 不连带提交脏草稿（避免热键冲突等未保存草稿把用户困在引导流程），并恢复原主题预览。
   const handleSkip = useCallback(async () => {
-    const ok = await persistSettings('skipped')
-    if (ok) onSkip()
-  }, [onSkip, persistSettings])
-
-  const handleSkipAfterLoadFailure = useCallback(async () => {
     setSaving(true)
     setSaveError(null)
     try {
       await updateSettingsCached((current) => ({ ...current, onboardingStatus: 'skipped' }))
+      const saved = savedThemeRef.current
+      if (saved) applyThemeSettings(saved)
       onSettingsChange?.()
       onSkip()
     } catch (err) {
-      console.error('Failed to skip onboarding after load error:', err)
+      console.error('Failed to skip onboarding:', err)
       setSaveError(err instanceof Error ? err.message : String(err))
     } finally {
       setSaving(false)
@@ -258,7 +265,6 @@ export function OnboardingShell({ onComplete, onSkip, onSettingsChange, windowCo
   }
 
   if (!settings) {
-    const errorT = i18n.zh
     return (
       <div className="onboarding-shell ob settings-embedded kv" data-step="welcome">
         <OnboardingAtmosphere step="welcome" index={0} />
@@ -266,16 +272,16 @@ export function OnboardingShell({ onComplete, onSkip, onSettingsChange, windowCo
         <div className="ob-error">
           <div className="ob-error-card">
             <span className="ob-eyebrow">Kivio Desktop</span>
-            <h2 className="ob-error-title">{errorT.onboardingLoadErrorTitle}</h2>
-            <p className="ob-sub">{errorT.onboardingLoadErrorDesc}</p>
+            <h2 className="ob-error-title">{t.onboardingLoadErrorTitle}</h2>
+            <p className="ob-sub">{t.onboardingLoadErrorDesc}</p>
             {loadError ? <p className="ob-error-detail">{loadError}</p> : null}
             {saveError ? <p className="ob-error-detail" role="alert">{saveError}</p> : null}
             <div className="ob-error-actions">
-              <Button variant="ghost" onClick={() => void handleSkipAfterLoadFailure()} disabled={saving} data-tauri-drag-region="false">
-                {errorT.onboardingSkip}
+              <Button variant="ghost" onClick={() => void handleSkip()} disabled={saving} data-tauri-drag-region="false">
+                {t.onboardingSkip}
               </Button>
               <Button variant="primary" onClick={() => void loadSettings()} disabled={saving} data-tauri-drag-region="false">
-                {errorT.onboardingRetry}
+                {t.onboardingRetry}
               </Button>
             </div>
           </div>
@@ -343,7 +349,7 @@ export function OnboardingShell({ onComplete, onSkip, onSettingsChange, windowCo
       <main className="ob-stage" data-momo-region>
         <div className="ob-scroll kv-scroll custom-scrollbar" data-tauri-drag-region="false">
           <div key={`${stepId}:${lang}`} className="ob-scene" data-dir={direction}>
-            {stepId === 'welcome' ? <WelcomeStep t={t} lang={lang} /> : null}
+            {stepId === 'welcome' ? <WelcomeStep t={t} /> : null}
             {stepId === 'appearance' ? (
               <AppearanceStep t={t} lang={lang} settings={settings} onChange={updateSettings} />
             ) : null}
@@ -404,44 +410,31 @@ export function OnboardingShell({ onComplete, onSkip, onSettingsChange, windowCo
         </div>
       </footer>
 
-      {skipConfirmOpen ? (
-        <div
-          className="kv-modal-backdrop kv-modal-backdrop--portal"
-          data-own-escape
-          data-tauri-drag-region="false"
-          onMouseDown={(event) => {
-            if (event.target === event.currentTarget) setSkipConfirmOpen(false)
-          }}
-        >
-          <div
-            className="kv-modal"
-            role="alertdialog"
-            aria-modal="true"
-            aria-label={t.onboardingSkipConfirmTitle}
+      <Modal
+        open={skipConfirmOpen}
+        onClose={() => setSkipConfirmOpen(false)}
+        role="alertdialog"
+        ariaLabel={t.onboardingSkipConfirmTitle}
+      >
+        <h3 className="kv-modal-title">{t.onboardingSkipConfirmTitle}</h3>
+        <p className="kv-row-desc">{t.onboardingSkipConfirmDesc}</p>
+        <div className="flex justify-end gap-2 pt-4">
+          <Button variant="ghost" onClick={() => setSkipConfirmOpen(false)} data-tauri-drag-region="false">
+            {t.cancel}
+          </Button>
+          <Button
+            variant="primary"
+            onClick={() => {
+              setSkipConfirmOpen(false)
+              void handleSkip()
+            }}
+            disabled={saving}
             data-tauri-drag-region="false"
-            onMouseDown={(event) => event.stopPropagation()}
           >
-            <h3 className="kv-modal-title">{t.onboardingSkipConfirmTitle}</h3>
-            <p className="kv-row-desc">{t.onboardingSkipConfirmDesc}</p>
-            <div className="flex justify-end gap-2 pt-4">
-              <Button variant="ghost" onClick={() => setSkipConfirmOpen(false)} data-tauri-drag-region="false">
-                {t.cancel}
-              </Button>
-              <Button
-                variant="primary"
-                onClick={() => {
-                  setSkipConfirmOpen(false)
-                  void handleSkip()
-                }}
-                disabled={saving}
-                data-tauri-drag-region="false"
-              >
-                {t.onboardingSkipConfirm}
-              </Button>
-            </div>
-          </div>
+            {t.onboardingSkipConfirm}
+          </Button>
         </div>
-      ) : null}
+      </Modal>
     </div>
   )
 }

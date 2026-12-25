@@ -16,7 +16,7 @@ import { useLang } from '../../components/i18n'
 import { SearchInput, Select, Toggle } from '../../settings/public/controls'
 import { DefaultPluginIcon } from '../../settings/public/icons'
 import { useWindowStore } from '../../utils/windowStore'
-import { AddMenuButton, CenterHeader } from './PluginCenterParts'
+import { AddMenuButton, CenterHeader } from '../public/pluginCenter'
 import { PluginImportDialog } from './PluginImportDialog'
 import { MarketplaceDialog } from './MarketplaceDialog'
 import { claudeMarketplaceIcon, marketDetailHash, marketHash, marketPluginIdFromHash, pluginAction } from './marketModel'
@@ -183,6 +183,7 @@ export function MarketPage({ onUse, onSkillsChanged, heading, selectedId, onSele
   useEffect(() => {
     if (controlledSelection) return
     const onHash = () => { setHashSelected(marketPluginIdFromHash()) }
+    onHash()
     window.addEventListener('hashchange', onHash)
     return () => window.removeEventListener('hashchange', onHash)
   }, [controlledSelection])

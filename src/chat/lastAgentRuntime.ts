@@ -32,23 +32,31 @@ function asNonEmptyString(value: unknown): string | null {
   return typeof value === 'string' && value.trim() ? value : null
 }
 
+function reusableReasoning(agentId: string, reasoning: string | null): string | null {
+  // Codex `persistent` mode runs long-lived loops and should be picked explicitly per conversation.
+  if (agentId === 'codex' && reasoning?.trim().toLowerCase() === 'persistent') {
+    return null
+  }
+  return reasoning
+}
+
 function snapshotFromRuntime(runtime: AgentRuntimeConfig): ExternalRuntimeSnapshot | null {
   if (runtime.kind !== 'external' || !runtime.externalAgentId) return null
   return {
     externalModel: runtime.externalModel ?? 'default',
-    externalReasoning: runtime.externalReasoning ?? null,
+    externalReasoning: reusableReasoning(runtime.externalAgentId, runtime.externalReasoning ?? null),
     ...(runtime.externalServiceTier ? { externalServiceTier: runtime.externalServiceTier } : {}),
     externalSandbox: runtime.externalSandbox ?? null,
     externalAgentPreset: runtime.externalAgentPreset ?? null,
   }
 }
 
-function parseSnapshot(raw: unknown): ExternalRuntimeSnapshot | null {
+function parseSnapshot(raw: unknown, agentId = ''): ExternalRuntimeSnapshot | null {
   if (!raw || typeof raw !== 'object') return null
   const value = raw as Record<string, unknown>
   return {
     externalModel: concreteCliModelId(asNonEmptyString(value.externalModel)) ?? 'default',
-    externalReasoning: asNonEmptyString(value.externalReasoning),
+    externalReasoning: reusableReasoning(agentId, asNonEmptyString(value.externalReasoning)),
     ...(asNonEmptyString(value.externalServiceTier) ? { externalServiceTier: asNonEmptyString(value.externalServiceTier) } : {}),
     externalSandbox: asNonEmptyString(value.externalSandbox),
     externalAgentPreset: asNonEmptyString(value.externalAgentPreset),
@@ -63,7 +71,7 @@ export function parseLastAgentRuntime(raw: unknown): AgentRuntimeConfig | null {
   if (value.kind !== 'external') return null
   const agentId = asNonEmptyString(value.externalAgentId)
   if (!agentId) return null
-  const snap = parseSnapshot(value)
+  const snap = parseSnapshot(value, agentId)
   if (!snap) return null
   return {
     kind: 'external',
@@ -81,7 +89,7 @@ export function lastRuntimeForAgentFromStore(
   const value = raw as Record<string, unknown>
   const byAgent = value.byAgent
   if (byAgent && typeof byAgent === 'object') {
-    const snap = parseSnapshot((byAgent as Record<string, unknown>)[agentId])
+    const snap = parseSnapshot((byAgent as Record<string, unknown>)[agentId], agentId)
     if (snap) return snap
   }
   const last = parseLastAgentRuntime(raw)
@@ -124,7 +132,7 @@ export function desktopComposerDefaults(thinkingLevel: string | null): NonNullab
   try {
     const raw = readStoreRaw() as { byAgent?: Record<string, unknown> } | null
     for (const [id, value] of Object.entries(raw?.byAgent ?? {})) {
-      const parsed = parseSnapshot(value)
+      const parsed = parseSnapshot(value, id)
       if (parsed) byAgent[id] = { kind: 'external', externalAgentId: id, ...parsed }
     }
   } catch { /* Older clients may have no per-agent history. */ }
@@ -199,7 +207,7 @@ export function saveLastAgentRuntime(runtime: AgentRuntimeConfig): void {
         const rawMap = (prev as Record<string, unknown>).byAgent
         if (rawMap && typeof rawMap === 'object') {
           for (const [id, snap] of Object.entries(rawMap as Record<string, unknown>)) {
-            const parsed = parseSnapshot(snap)
+            const parsed = parseSnapshot(snap, id)
             if (id && parsed) byAgent[id] = parsed
           }
         }

@@ -292,7 +292,7 @@ function TerminalScreen({ api, sessionId, lang, owner, workdir, conversationId, 
   }, [api, sessionId, owner, workdir, conversationId, actionName])
 
   return <>
-    {connection !== 'ready' && <div className="px-2 text-xs" role="status">
+    {connection !== 'ready' && <div className="min-w-0 truncate whitespace-nowrap px-2 text-xs" role="status">
       {connection === 'closed' ? i18n[lang].dockTerminalExited : lang === 'zh' ? '正在重新连接终端…' : 'Reconnecting to terminal…'}
     </div>}
     {exit && actionName && <div className="flex items-center gap-2 px-2 py-1 text-xs">

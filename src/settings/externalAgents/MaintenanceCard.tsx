@@ -132,13 +132,15 @@ export function MaintenanceCard({
   // 能自动执行时把将要跑的命令原样摆出来（见下方命令条）；不能执行时说为什么不能。
   // 不需要动手就什么都不说——「无法验证 npm 安装归属」对一个已是最新的 CLI 只是噪音。
   const current = localVersion ? t.externalAgentsCurrentVersion.replace('{version}', localVersion) : null
-  const detail = !needsAction
-    ? state === 'latest-unknown'
-      ? current
-      : null
-    : info?.planId
-      ? current
-      : info?.manualReason ?? null
+  const detail = state === 'check-failed'
+    ? entry.error
+    : !needsAction
+      ? state === 'latest-unknown'
+        ? current
+        : null
+      : info?.planId
+        ? current
+        : info?.manualReason ?? null
   const command = needsAction && info?.planId ? info.command : null
   const checkLabel = checkedAt
     ? `${t.externalAgentsCheckUpdate} · ${t.externalAgentsLastChecked.replace(
@@ -162,23 +164,22 @@ export function MaintenanceCard({
         label={stateHeadline(state, latestVersion, t)}
         desc={detail}
       >
-        {job.running && waitLabel ? (
-          <Button size="sm" onClick={() => void externalCliSettingsApi.cancelExternalCliInstallWait(job.planId)
-            .catch(error => notifyError(String(error)))}>
-            {t.externalAgentsCancelWait}
+        {job.running ? (
+          <Button
+            size="sm"
+            onClick={() => void externalCliSettingsApi.cancelExternalCliInstallWait(job.planId)
+              .catch(error => notifyError(String(error)))}
+          >
+            {waitLabel ? t.externalAgentsCancelWait : t.cancel}
           </Button>
-        ) : (actionable || running) && (
+        ) : actionable && (
           <Button
             size="sm"
             variant="primary"
             onClick={() => void runCliInstall(agent.id, reloadAgents)}
-            disabled={running || checking}
+            disabled={checking}
           >
-            {running
-              ? t.externalAgentsInstalling
-              : agent.available
-                ? t.externalAgentsUpdate
-                : t.externalAgentsInstall}
+            {agent.available ? t.externalAgentsUpdate : t.externalAgentsInstall}
           </Button>
         )}
         {needsAction && !actionable && !running && !checking && info && (

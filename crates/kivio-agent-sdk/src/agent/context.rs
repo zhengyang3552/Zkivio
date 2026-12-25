@@ -125,6 +125,16 @@ impl super::session::PolicyProgress for AgentContext<'_> {
             phase,
             trigger,
             boundary,
+            error: None,
+        });
+    }
+
+    fn compaction_failed(&self, trigger: Option<&str>, error: Option<&str>) {
+        self.events.emit(AgentEventKind::Compaction {
+            phase: "failed",
+            trigger,
+            boundary: None,
+            error,
         });
     }
 

@@ -214,6 +214,10 @@ async fn stop_generation(
     conversation_id: &str,
     target: StopTarget,
 ) -> Result<Option<StopOutcome>, String> {
+    let cascade_delegations = matches!(
+        target,
+        StopTarget::User(UserStopScope::Generation) | StopTarget::Run(_) | StopTarget::Conversation
+    );
     let app_for_stop = app.clone();
     let stopped_id = conversation_id.to_owned();
     let repository = crate::chat::repository::repository(app);
@@ -282,6 +286,10 @@ async fn stop_generation(
     let Some((goal, fence_result)) = stopped else {
         return Ok(None);
     };
+    if cascade_delegations {
+        crate::chat::orchestration::cancel_delegated_children_for_parent(app, conversation_id)
+            .await;
+    }
     let goal_result = match goal {
         Ok(Some(goal)) => pause_stopped_goal(app, conversation_id, &goal).await,
         Ok(None) => Ok(()),
@@ -730,6 +738,7 @@ pub(crate) async fn chat_steer_message(
 // Inspect only the user's draft, before attachments add quoted source material.
 fn defer_command_injection(content: &str) -> bool {
     !crate::chat::slash_commands::command_ranges(content).is_empty()
+        || crate::chat::conversation_mentions::has_conversation_mentions(content)
 }
 
 #[cfg(test)]
@@ -1377,6 +1386,7 @@ pub(crate) fn emit_chat_tool_record(app: &AppHandle, run_id: &str, record: &Tool
 /// phase 改写）。`ChatToolPayload` 不带 segment/order，工具事件自己说不清该插在哪儿，这条
 /// 空 delta 事件就是唯一的位置载体——丢掉它，工具卡在流式期间根本不渲染，内置搜索卡会掉到
 /// 答案末尾。delta 和 segment 都空才是真的没内容，那才一条都不发。
+#[cfg(test)]
 pub(super) fn stream_delta_event_kinds(
     delta: &str,
     reasoning_delta: Option<&str>,
@@ -1486,7 +1496,8 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
             name @ ("bash" | "run_command" | "write_stdin" | "open_url" | "write" | "edit" | "read"
             | "write_file" | "edit_file" | "read_file" | "notebookedit" | "exitplanmode"
             | "enterplanmode" | "shell" | "apply_patch" | "glob" | "grep" | "powershell"
-            | "exec_command" | "commandexecution" | "mcp tool approval"),
+            | "pwsh" | "run_code" | "exec_command" | "commandexecution"
+            | "mcp tool approval"),
             _,
         ) => name,
         (name, _) if name == crate::chat::interaction_state::DELEGATED_RUNTIME_APPROVAL => name,
@@ -1512,8 +1523,8 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
                 lines.push(format!("任务：{}", truncate_chars(&task, 600)));
             }
         }
-        "bash" | "run_command" | "write_stdin" | "shell" | "powershell" | "exec_command"
-        | "commandexecution" => {
+        "bash" | "run_command" | "write_stdin" | "shell" | "powershell" | "pwsh"
+        | "exec_command" | "commandexecution" => {
             if let Some(command) = field(&[
                 "command",
                 "CommandLine",
@@ -1538,7 +1549,25 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
             ]) {
                 lines.push(format!("Working directory: {cwd}"));
             }
-            if let Some(reason) = field(&["reason"]) {
+            if let Some(reason) = field(&["justification", "reason", "approvalReason"]) {
+                lines.push(truncate_chars(&reason, 400));
+            }
+        }
+        "run_code" => {
+            if let Some(description) = field(&["description"]) {
+                target = Some(truncate_chars(
+                    description.lines().next().unwrap_or(&description),
+                    120,
+                ));
+                lines.push(description);
+            }
+            if let Some(code) = field(&["code"]) {
+                if target.is_none() {
+                    target = Some(truncate_chars(code.lines().next().unwrap_or(&code), 120));
+                }
+                lines.push(truncate_chars(&code, 800));
+            }
+            if let Some(reason) = field(&["justification", "reason", "approvalReason"]) {
                 lines.push(truncate_chars(&reason, 400));
             }
         }
@@ -1598,7 +1627,7 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
                     lines.push(truncate_chars(&patch, 800));
                 }
             }
-            if let Some(reason) = field(&["reason"]) {
+            if let Some(reason) = field(&["justification", "reason", "approvalReason"]) {
                 lines.push(truncate_chars(&reason, 400));
             }
             if matches!(normalized_name, "edit" | "edit_file") {

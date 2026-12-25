@@ -1,31 +1,35 @@
-import { environmentView, requireCurrentView, subscribeEnvironmentView } from '../api/environmentView'
+import { environmentReadScope, environmentView, requireCurrentView, subscribeEnvironmentView, subscribeReadScope } from '../api/environmentView'
 import { ErrorNotice } from '../components/AppNotice'
 import { PendingSendNotice } from './PendingSendNotice'
 import { hasTrackedSend } from './pendingSends'
-import { cloneElement, isValidElement, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { cloneElement, isValidElement, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { open } from '../api/environmentDialog'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { ArrowUp, Check, ChevronDown, Layers, Square, Terminal, TextQuote, WandSparkles, X } from 'lucide-react'
+import { ArrowUp, Check, ChevronDown, Layers, MessageSquarePlus, MessageSquareText, Square, Terminal, TextQuote, WandSparkles, X } from 'lucide-react'
 import { FileIcon } from '../components/FileIcon'
 import { SkillIcon } from '../settings/public/icons'
 import { ChatAttachments } from './ChatAttachments'
 import { textWithImageReferences } from './attachmentPresentation'
-import { PastedTextEditorModal } from './PastedTextEditorModal'
-import { ComposerWorkspacePicker, type ComposerWorkspaceSelection } from './ComposerWorkspacePicker'
-import { ComposerAddMenu } from './ComposerAddMenu'
-import { useComposerContextMenu, type ComposerPasteTarget } from './useComposerContextMenu'
+import { PastedTextEditorModal } from './composer/PastedTextEditorModal'
+import { ComposerWorkspacePicker, type ComposerWorkspaceSelection } from './composer/ComposerWorkspacePicker'
+import { ComposerAddMenu } from './composer/ComposerAddMenu'
+import { useComposerContextMenu, type ComposerPasteTarget } from './composer/useComposerContextMenu'
 import { SourcesButton } from './SourcesButton'
 import { onComposerInsert, onComposerTextInsert } from './composerInsert'
-import { beginComposerAttachmentOperation, beginComposerDraftOperation, invalidateComposerAttachmentPath, draftKey, getComposerDraft, registerComposerDraftScope, setComposerDraft, subscribeComposerDraft, updateComposerDraft, type BotDirectReplyQuote, type ComposerAttachment } from './composerDraft'
-import { ComposerEditor, type AttachmentInsertion, type ComposerEditorHandle } from './ComposerEditor'
-import { canOptimizeComposerText } from './promptOptimize'
-import { AssistantPicker } from './AssistantPicker'
+import { chatQuoteSourceHref, formatChatQuote, requestChatQuoteSource, type ChatQuote, type ChatQuoteSource } from './chatQuote'
+import { beginComposerAttachmentOperation, beginComposerDraftOperation, invalidateComposerAttachmentPath, draftKey, getComposerDraft, isEmptyDraft, registerComposerDraftScope, setComposerDraft, subscribeComposerDraft, updateComposerDraft, type BotDirectReplyQuote, type ComposerAttachment } from './composerDraft'
+import { ComposerEditor, type AttachmentInsertion, type ComposerEditorHandle } from './composer/ComposerEditor'
+import { canOptimizeComposerText } from './composer/promptOptimize'
+import { AssistantPicker } from './centers/AssistantPicker'
 import { MultiModelSelector } from './MultiModelSelector'
-import { AgentTodoIndicator } from './AgentTodoIndicator'
+import { AgentTodoIndicator } from './subagents/AgentTodoIndicator'
 import { Button, IconButton } from '../components/Button'
+import { TextArea } from '../settings/public/controls'
+import { notifyError } from '../components/appNoticeStore'
 import { useLang, useT } from '../components/i18n'
-import { api, type ChatToolDefinition, type ChatMcpServer } from '../api/tauri'
+import { api, type ChatToolDefinition, type ChatMcpServer, type RunningSubmitMode } from '../api/tauri'
+import { isMac } from './platform'
 import { chatApi } from './api'
 import type { AdditionalDirectory, AgentPlanMode, AgentPlanState, AgentTodoState, ChatAssistant, ChatSet, ModelRef, PendingAttachment, WebSearchMode } from './types'
 import {
@@ -37,21 +41,28 @@ import {
   type ComposerToken,
   type SlashCommandDefinition,
   type SlashSkill,
-} from './slashCommands'
-import { useComposerFiles } from './useComposerFiles'
-import { isCodexGoalDraft, mapExternalCliSlashCommands } from './externalCliSlashCommands'
-import type { ModeOption, ModeTone } from './permissionModes'
+} from './composer/slashCommands'
+import { useComposerFiles } from './composer/useComposerFiles'
+import { isCodexGoalDraft, mapExternalCliSlashCommands } from './composer/externalCliSlashCommands'
+import type { ModeOption, ModeTone } from './composer/permissionModes'
 import { isTauriRuntime } from './utils'
 import { isVideoFile } from './attachmentType'
 import { usePopoverMenu } from './usePopoverMenu'
 import { BotAvatar } from './bots/BotAvatar'
 import { findBotById, useBotsSnapshot } from './bots/botsStore'
 import { chatSettingsHash } from './chatSettingsRoute'
+import { pluginCenterHash } from './chatRoutes'
 import {
   formatComposerPluginMention,
   useComposerPlugins,
   type ComposerPluginItem,
-} from './composerPluginsStore'
+} from './composer/composerPluginsStore'
+import {
+  formatComposerConversationMention,
+  isConversationCategoryQuery,
+  useComposerConversations,
+  type ComposerConversationItem,
+} from './composer/composerConversationsStore'
 import { PluginEntityIcon } from './PluginEntityIcon'
 
 const IMAGE_EXTENSIONS = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'tiff', 'tif', 'heic', 'heif']
@@ -65,6 +76,22 @@ const OPTIMIZE_OUT_MS = 320
 const OPTIMIZE_IN_MS = 470
 // 粘贴文本超过该字符数时不再写入输入框，转为内存虚拟 txt 附件（默认 3000，可配置阈值）。
 const PASTE_TEXT_ATTACHMENT_THRESHOLD = 3000
+const EXTERNAL_SLASH_TTL_MS = 120_000
+const MAX_EXTERNAL_SLASH_CACHE = 32
+const sessionExternalSlashCache = new Map<string, { commands: SlashCommandDefinition[]; hint: string | null; fetchedAt: number }>()
+
+function rememberExternalSlashCatalog(
+  store: Map<string, { commands: SlashCommandDefinition[]; hint: string | null; fetchedAt: number }>,
+  scope: string,
+  commands: SlashCommandDefinition[],
+  hint: string | null,
+) {
+  store.delete(scope)
+  store.set(scope, { commands, hint, fetchedAt: Date.now() })
+  if (store.size > MAX_EXTERNAL_SLASH_CACHE) {
+    store.delete(store.keys().next().value!)
+  }
+}
 
 function isAttachableClipboardFile(file: File): boolean {
   return Boolean(file.name?.trim()) || file.size > 0
@@ -280,12 +307,21 @@ export interface InputBarProps {
   /** Keep local drafting available while the selected conversation catches up. */
   draftOnly?: boolean
   /**
-   * 生成中（`disabled`）时的发送入口。默认直接注入当前运行，
-   * 不支持注入时由发送负责人保留消息并说明回退行为。
+   * 生成中（`disabled`）时的发送入口。`mode` 由按键映射决定（默认 `queue`，可切换 `steer`），
+   * 不支持引导时由发送负责人平滑回退为排队。
    * 传了它还会放开附件相关的门（选择 / 粘贴 / 拖入）——那些是纯本地状态，运行中做没有风险；
    * 斜杠命令 / 模式 / 知识库仍按 `disabled` 锁住（它们要打后端）。
    */
-  onSendWhileRunning?: (content: string, attachments: PendingAttachment[], botDirectReply?: BotDirectReplyQuote) => void
+  onSendWhileRunning?: (
+    content: string,
+    attachments: PendingAttachment[],
+    botDirectReply?: BotDirectReplyQuote,
+    mode?: RunningSubmitMode,
+  ) => void
+  /** 运行中 Enter 触发的主动作（另一动作由 Ctrl/Cmd+Enter 触发）；默认 queue。 */
+  runningSubmitMode?: RunningSubmitMode
+  /** 当前对话的运行时是否支持运行中立刻引导（steer），用于动态展示按键提示。 */
+  canSteerWhileRunning?: boolean
   onCancel?: () => void
   onStopBackgroundWait?: () => void
   cancelVisible?: boolean
@@ -306,7 +342,7 @@ export interface InputBarProps {
   onAgentPlanModeChange?: (mode: AgentPlanMode) => void | Promise<void>
   enabledSkills?: SlashSkill[]
   onOpenSkillSettings?: () => void
-  projectId?: string
+  projectId?: string | null
   workspacePicker?: ComposerWorkspaceSelection
   /** 导航态选中的集；与项目互斥。空对话时显示 Start in / 状态条。 */
   selectedSet?: ChatSet | null
@@ -373,6 +409,8 @@ export const InputBar = memo(function InputBar({
   disabled,
   draftOnly = false,
   onSendWhileRunning,
+  runningSubmitMode = 'queue',
+  canSteerWhileRunning = false,
   onCancel,
   onStopBackgroundWait,
   cancelVisible,
@@ -452,7 +490,8 @@ export const InputBar = memo(function InputBar({
     editorRef.current?.setSelectionRange(historyCaretRef.current, historyCaretRef.current)
     historyCaretRef.current = null
   }, [input])
-  const [quotes, setQuotes] = useState<string[]>(() => getComposerDraft(draftKeyValue)?.quotes ?? [])
+  const [quotes, setQuotes] = useState<ChatQuote[]>(() => getComposerDraft(draftKeyValue)?.quotes ?? [])
+  const [editingQuote, setEditingQuote] = useState<number | null>(null)
   const [botDirectReply, setBotDirectReply] = useState(() => getComposerDraft(draftKeyValue)?.botDirectReply)
   const [attachments, setAttachments] = useState<ComposerAttachment[]>(() => getComposerDraft(draftKeyValue)?.attachments ?? [])
   const [imageThumbnails, setImageThumbnails] = useState<ReadonlyMap<string, string>>(() => new Map())
@@ -476,8 +515,16 @@ export const InputBar = memo(function InputBar({
   const [activeToken, setActiveToken] = useState<ComposerToken | null>(null)
   const [commandError, setCommandError] = useState('')
   const [commandStatus, setCommandStatus] = useState('')
+  const readScope = useSyncExternalStore(subscribeReadScope, environmentReadScope)
+  const localSlashCacheRef = useRef<Map<string, { commands: SlashCommandDefinition[]; hint: string | null; fetchedAt: number }>>(new Map())
+  const slashCacheStore = readScope > 0 ? sessionExternalSlashCache : localSlashCacheRef.current
   const slashScope = usesExternalRuntime && externalAgentName
-    ? JSON.stringify([externalAgentName, conversationId ?? null, projectId ?? null]) : null
+    ? JSON.stringify([
+      readScope,
+      externalAgentName,
+      projectId !== undefined ? ['project', projectId] : ['conversation', conversationId ?? null],
+    ])
+    : null
   const [externalSlashCatalog, setExternalSlashCatalog] = useState<{
     scope: string; commands: SlashCommandDefinition[]; hint: string | null
   } | null>(null)
@@ -535,6 +582,7 @@ export const InputBar = memo(function InputBar({
     const d = getComposerDraft(draftKeyValue)
     setInput(d?.input ?? '')
     setQuotes(d?.quotes ?? [])
+    setEditingQuote(null)
     setBotDirectReply(d?.botDirectReply)
     setAttachments(d?.attachments ?? [])
     setAttachmentError(d?.attachmentError ?? '')
@@ -630,14 +678,14 @@ export const InputBar = memo(function InputBar({
   }, [attachmentsFromPaths, t])
 
   // 消息区「添加到聊天」：把选中文字作为引用卡片挂到输入框上方（发送时才拼进正文）。
-  const insertQuoteFromSelection = useCallback((text: string) => {
+  const insertQuoteFromSelection = useCallback((text: string, source?: ChatQuoteSource) => {
     const trimmed = text.trim()
     if (!trimmed) return
-    setQuotes((prev) => [...prev, trimmed])
+    setQuotes((prev) => [...prev, source ? { text: trimmed, source } : trimmed])
     requestAnimationFrame(() => editorRef.current?.focus({ preventScroll: true }))
   }, [])
 
-  useEffect(() => onComposerInsert(insertQuoteFromSelection), [insertQuoteFromSelection])
+  useEffect(() => onComposerInsert(insertQuoteFromSelection, conversationId), [conversationId, insertQuoteFromSelection])
 
   // Right Dock「插入 @ 引用」等：文本直接追加到输入框正文（与引用卡片信道并列）。
   const insertTextAtEnd = useCallback((text: string) => {
@@ -671,7 +719,14 @@ export const InputBar = memo(function InputBar({
     }
   }, [usesChatRuntime])
 
-  const scopedCatalog = slashScope && externalSlashCatalog?.scope === slashScope ? externalSlashCatalog : null
+  const cachedSlash = slashScope ? slashCacheStore.get(slashScope) : undefined
+  const scopedCatalog = useMemo(() => (
+    slashScope && externalSlashCatalog?.scope === slashScope
+      ? externalSlashCatalog
+      : cachedSlash && Date.now() - cachedSlash.fetchedAt < EXTERNAL_SLASH_TTL_MS
+        ? { scope: slashScope!, commands: cachedSlash.commands, hint: cachedSlash.hint }
+        : null
+  ), [cachedSlash, externalSlashCatalog, slashScope])
   const externalCliSlashLoading = !!slashScope && !scopedCatalog
   const allSlashCommands = useMemo(
     () => {
@@ -694,25 +749,37 @@ export const InputBar = memo(function InputBar({
   const cliPickerOpen = suggestionsOpen && (trigger === '/' || trigger === '$')
   useEffect(() => {
     if (!cliPickerOpen || !slashScope || !externalAgentName) return
+    const cached = slashCacheStore.get(slashScope)
+    if (cached && Date.now() - cached.fetchedAt < EXTERNAL_SLASH_TTL_MS) {
+      setExternalSlashCatalog((prev) => (
+        prev?.scope === slashScope && prev.commands === cached.commands && prev.hint === cached.hint
+          ? prev
+          : { scope: slashScope, commands: cached.commands, hint: cached.hint }
+      ))
+      return
+    }
     let cancelled = false
     void chatApi.listExternalCliSlashCommands(externalAgentName, conversationId, projectId)
       .then((result) => {
-        if (cancelled) return
+        if (cancelled || environmentReadScope() !== readScope) return
+        const commands = mapExternalCliSlashCommands(externalAgentName, result.commands)
+        const hint = result.message ?? null
+        rememberExternalSlashCatalog(slashCacheStore, slashScope, commands, hint)
         setExternalSlashCatalog({
           scope: slashScope,
-          commands: mapExternalCliSlashCommands(externalAgentName, result.commands),
-          hint: result.message ?? null,
+          commands,
+          hint,
         })
       })
       .catch((err) => {
-        if (cancelled) return
+        if (cancelled || environmentReadScope() !== readScope) return
         setExternalSlashCatalog({
           scope: slashScope, commands: [],
           hint: typeof err === 'string' ? err : err instanceof Error ? err.message : t.chatCliCommandsLoadFailed,
         })
       })
     return () => { cancelled = true }
-  }, [cliPickerOpen, conversationId, externalAgentName, projectId, slashScope, t.chatCliCommandsLoadFailed])
+  }, [cliPickerOpen, conversationId, externalAgentName, projectId, readScope, slashCacheStore, slashScope, t.chatCliCommandsLoadFailed])
   const { bots: allBots } = useBotsSnapshot()
   const zh = useLang() === 'zh'
   const currentBot = useMemo(() => findBotById(allBots, botId), [allBots, botId])
@@ -736,7 +803,8 @@ export const InputBar = memo(function InputBar({
     eager: suggestionsOpen && trigger === '@',
   })
   const fileQuery = suggestionsOpen && activeToken?.trigger === '@' ? activeToken.query : null
-  const fileResult = useComposerFiles(fileQuery, conversationId, projectId)
+  const fileResult = useComposerFiles(fileQuery, conversationId, projectId ?? undefined)
+  const conversationResult = useComposerConversations(fileQuery, conversationId)
   const leadingSlash = trigger === '/' && !input.slice(0, activeToken?.start).trim()
   const suggestions = useMemo(() => {
     if (!suggestionsOpen) return []
@@ -754,7 +822,19 @@ export const InputBar = memo(function InputBar({
           argumentHint: '',
           bot: b,
           plugin: undefined as ComposerPluginItem | undefined,
+          conversation: undefined as ComposerConversationItem | undefined,
         }))
+      const conversationItems = (conversationResult?.items ?? []).map((conv) => ({
+        id: `conv:${conv.id}`,
+        label: conv.title,
+        insert: formatComposerConversationMention(conv.id, conv.title),
+        isSkill: false,
+        description: conv.folder || conv.preview || '',
+        argumentHint: '',
+        bot: undefined,
+        plugin: undefined as ComposerPluginItem | undefined,
+        conversation: conv,
+      }))
       const pluginItems = (usesChatRuntime ? [] : composerPlugins)
         .filter((p) => !q || p.name.toLowerCase().includes(q) || (p.slug ?? '').toLowerCase().includes(q))
         .slice(0, 80)
@@ -767,6 +847,7 @@ export const InputBar = memo(function InputBar({
           argumentHint: '',
           bot: undefined,
           plugin: p,
+          conversation: undefined as ComposerConversationItem | undefined,
         }))
       const fileItems = (fileResult?.paths ?? []).map(path => ({
         id: path,
@@ -777,16 +858,21 @@ export const InputBar = memo(function InputBar({
         argumentHint: '',
         bot: undefined,
         plugin: undefined as ComposerPluginItem | undefined,
+        conversation: undefined as ComposerConversationItem | undefined,
       }))
-      if (!q) return [...botItems, ...pluginItems, ...fileItems]
+      if (!q) return [...botItems, ...conversationItems, ...pluginItems, ...fileItems]
+      if (isConversationCategoryQuery(q)) {
+        return [...conversationItems, ...botItems, ...pluginItems, ...fileItems]
+      }
       const rankEntity = (label: string, slug?: string | null) => {
         const l = label.toLowerCase()
         const s = (slug ?? '').toLowerCase()
         if (l === q || s === q) return 0
         if (l.startsWith(q) || (s && s.startsWith(q))) return 1
-        return 2
+        if (l.includes(q) || (s && s.includes(q))) return 2
+        return 3
       }
-      const entities = [...botItems, ...pluginItems].sort((a, b) => {
+      const entities = [...botItems, ...conversationItems, ...pluginItems].sort((a, b) => {
         const ra = rankEntity(a.label, a.bot?.slug ?? a.plugin?.slug)
         const rb = rankEntity(b.label, b.bot?.slug ?? b.plugin?.slug)
         return ra - rb
@@ -822,8 +908,9 @@ export const InputBar = memo(function InputBar({
       argumentHint: command.argumentHint,
       bot: undefined,
       plugin: undefined as ComposerPluginItem | undefined,
+      conversation: undefined as ComposerConversationItem | undefined,
     }))
-  }, [suggestionsOpen, trigger, mentionableBots, composerPlugins, usesChatRuntime, fileResult, activeToken?.query, allSlashCommands, usesExternalRuntime, leadingSlash])
+  }, [suggestionsOpen, trigger, mentionableBots, conversationResult, composerPlugins, usesChatRuntime, fileResult, activeToken?.query, allSlashCommands, usesExternalRuntime, leadingSlash])
   const completeSuggestion = useCallback((insert: string) => {
     const token = activeToken
     const editor = editorRef.current
@@ -847,12 +934,9 @@ export const InputBar = memo(function InputBar({
         return
       }
       if (item.plugin.settingsTarget === 'plugins') {
-        window.location.hash = chatSettingsHash({
-          tab: 'plugins',
-          pluginId: item.plugin.settingsPluginId ?? null,
-        })
+        window.location.hash = pluginCenterHash(item.plugin.settingsPluginId)
       } else if (item.plugin.settingsTarget === 'mcp') {
-        window.location.hash = chatSettingsHash({ tab: 'plugins', section: 'mcp' })
+        window.location.hash = '#chat/mcp'
       } else {
         window.location.hash = chatSettingsHash({ tab: 'externalAgents' })
       }
@@ -1042,6 +1126,10 @@ export const InputBar = memo(function InputBar({
         await onNewChat?.()
         return
       case 'reload':
+        if (slashScope) {
+          slashCacheStore.delete(slashScope)
+          setExternalSlashCatalog(null)
+        }
         await onReloadSkills?.()
         return
       case 'compact':
@@ -1078,6 +1166,7 @@ export const InputBar = memo(function InputBar({
     historyReadRef.current = null
     setInput('')
     setQuotes([])
+    setEditingQuote(null)
     setBotDirectReply(undefined)
     setAttachments([])
     setAttachmentError('')
@@ -1139,7 +1228,7 @@ export const InputBar = memo(function InputBar({
     }
   }
 
-  const handleSend = async () => {
+  const handleSend = async (runningAction: RunningSubmitMode = runningSubmitMode) => {
     if (draftView !== environmentView()) return
     const trimmed = input.trim()
     if (changingBranch || sendPending || (!trimmed && quotes.length === 0 && attachments.length === 0)) return
@@ -1179,7 +1268,7 @@ export const InputBar = memo(function InputBar({
     // 生成中通过同一个运行时发送入口提交补充消息。
     if (disabled && !onSendWhileRunning) return
     const quotedBlock = quotes
-      .map((q) => q.split('\n').map((line) => `> ${line}`).join('\n'))
+      .map(quote => formatChatQuote(quote, t.chatQuoteOpenSource, t.chatQuoteComment))
       .join('\n\n')
     // Keep native slash commands and their arguments verbatim.
     const body = !quotedBlock && trimmed.startsWith('/')
@@ -1194,8 +1283,8 @@ export const InputBar = memo(function InputBar({
       return file
     })
     if (disabled && onSendWhileRunning) {
-      if (botDirectReply) onSendWhileRunning(content, files, botDirectReply)
-      else onSendWhileRunning(content, files)
+      if (botDirectReply) onSendWhileRunning(content, files, botDirectReply, runningAction)
+      else onSendWhileRunning(content, files, undefined, runningAction)
       clearSentDraft(draftScopeRef.current.key)
     } else {
       const sendingScope = beginComposerDraftOperation(draftScopeRef.current.key)
@@ -1227,18 +1316,19 @@ export const InputBar = memo(function InputBar({
         clearedDraftKey = sendingScope.key
         clearSentDraft(clearedDraftKey)
         // 后端生成仍在继续，但输入框已经可以接收下一条补充消息。
-        setSendPending(false)
+        if (mountedRef.current) setSendPending(false)
       }
       const restoreRejectedDraft = () => {
         if (sendingScope.view !== environmentView() || !acceptedNotified || !clearedDraftKey) return
-        const editor = editorRef.current
-        const typedAfterAccept = Boolean(editor?.value.trim() || editor?.attachments?.length)
-        if (draftScopeRef.current.key !== clearedDraftKey || typedAfterAccept || getComposerDraft(clearedDraftKey)?.botDirectReply) return
+        const existing = getComposerDraft(clearedDraftKey)
+        if (existing && !isEmptyDraft(existing)) return
         setComposerDraft(clearedDraftKey, sentSnapshot)
-        setInput(sentSnapshot.input)
-        setQuotes(sentSnapshot.quotes)
-        setBotDirectReply(sentSnapshot.botDirectReply)
-        setAttachments(sentSnapshot.attachments)
+        if (mountedRef.current && draftScopeRef.current.key === clearedDraftKey) {
+          setInput(sentSnapshot.input)
+          setQuotes(sentSnapshot.quotes)
+          setBotDirectReply(sentSnapshot.botDirectReply)
+          setAttachments(sentSnapshot.attachments)
+        }
       }
       try {
         const accepted = await onSend(content, files, {
@@ -1257,7 +1347,7 @@ export const InputBar = memo(function InputBar({
       } finally {
         unsubscribe()
         sendingScope.release()
-        setSendPending(false)
+        if (mountedRef.current) setSendPending(false)
       }
     }
   }
@@ -1291,7 +1381,8 @@ export const InputBar = memo(function InputBar({
         return
       }
       const keepSlashMenuOpen = trigger === '/' && (!usesExternalRuntime || externalCliSlashLoading || !activeToken?.query)
-      if (e.key === 'Enter' && !e.shiftKey && (selectedSuggestion || keepSlashMenuOpen || (trigger === '@' && !fileResult))) {
+      const atLoading = trigger === '@' && !fileResult && !conversationResult?.ready
+      if (e.key === 'Enter' && !e.shiftKey && (selectedSuggestion || keepSlashMenuOpen || atLoading)) {
         e.preventDefault()
         if (selectedSuggestion) {
           selectSuggestion(selectedSuggestion)
@@ -1382,7 +1473,11 @@ export const InputBar = memo(function InputBar({
 
     if (e.key !== 'Enter' || e.shiftKey) return
     e.preventDefault()
-    void handleSend()
+    const modifierEnter = e.ctrlKey || e.metaKey
+    const runningAction: RunningSubmitMode = modifierEnter
+      ? (runningSubmitMode === 'steer' ? 'queue' : 'steer')
+      : runningSubmitMode
+    void handleSend(runningAction)
   }
 
   const handleInput = (nextValue: string, cursor: number, nextAttachments: ComposerAttachment[]) => {
@@ -1790,7 +1885,7 @@ export const InputBar = memo(function InputBar({
     }
   }, [addAttachments, composerLocked, pendingFromPaths])
 
-  const canSend = (Boolean(input.trim()) || attachments.length > 0)
+  const canSend = (Boolean(input.trim()) || attachments.length > 0 || quotes.length > 0)
     && !suggestionsOpen
     && (!disabled || runningInputMode)
     && !sendDisabledReason
@@ -1799,6 +1894,30 @@ export const InputBar = memo(function InputBar({
   // 发送键 —— 就是原本那个键、原本的样子，按下去直接发送补充消息。这一刻停止走 Esc（见
   // handleKeyDown）或清空输入框让停止键回来；否则用户在生成中打完字会发现没有键可按。
   const stopOwnsSendSlot = Boolean(cancelVisible && onCancel) && !(runningInputMode && canSend)
+  const submitModifierLabel = isMac ? '⌘' : 'Ctrl'
+  const runningSteerHintAvailable = canSteerWhileRunning && !botDirectReply
+  const composerPlaceholder = runningInputMode
+    ? (
+      runningSteerHintAvailable
+        ? (runningSubmitMode === 'steer' ? t.chatRunningPlaceholderSteer : t.chatRunningPlaceholderQueue)
+          .replaceAll('{mod}', submitModifierLabel)
+        : t.chatRunningPlaceholderQueueOnly
+    )
+    : (usesChatRuntime ? t.chatComposerChatPlaceholder : t.chatComposerPlaceholder)
+  const sendButtonTitle = sendDisabledReason || (
+    canSend
+      ? (
+        runningInputMode
+          ? (
+            runningSteerHintAvailable
+              ? (runningSubmitMode === 'steer' ? t.chatSendRunningSteerHint : t.chatSendRunningQueueHint)
+                .replaceAll('{mod}', submitModifierLabel)
+              : t.chatSendRunningQueueOnlyHint
+          )
+          : t.chatSend
+      )
+      : t.chatSendHintEmpty
+  )
 
   const wrapperClass =
     layout === 'inline'
@@ -1904,8 +2023,8 @@ export const InputBar = memo(function InputBar({
                 suggestions.map((item, index) => {
                   const selected = index === suggestionIndex
                   if (trigger === '@') {
-                    const isFolder = !item.bot && !item.plugin && /[\\/]$/.test(item.label)
-                    const tooltip = item.bot || item.plugin
+                    const isFolder = !item.bot && !item.plugin && !item.conversation && /[\\/]$/.test(item.label)
+                    const tooltip = item.bot || item.plugin || item.conversation
                       ? (item.description ? `${item.label} — ${item.description}` : item.label)
                       : item.label
                     const pluginStatusLabel = item.plugin
@@ -1917,11 +2036,13 @@ export const InputBar = memo(function InputBar({
                       : null
                     const kindLabel = item.bot
                       ? (item.bot.paused ? (zh ? '已暂停' : 'Paused') : 'Bot')
-                      : item.plugin
-                        ? (item.plugin.kind === 'mcp' ? 'MCP' : (zh ? '插件' : 'Plugin'))
-                        : isFolder
-                          ? (zh ? '文件夹' : 'Folder')
-                          : (zh ? '文件' : 'File')
+                      : item.conversation
+                        ? (zh ? '对话' : 'Chat')
+                        : item.plugin
+                          ? (item.plugin.kind === 'mcp' ? 'MCP' : (zh ? '插件' : 'Plugin'))
+                          : isFolder
+                            ? (zh ? '文件夹' : 'Folder')
+                            : (zh ? '文件' : 'File')
                     return (
                       <button
                         key={item.id}
@@ -1946,13 +2067,20 @@ export const InputBar = memo(function InputBar({
                             size={18}
                             roundedFull
                           />
+                        ) : item.conversation ? (
+                          <MessageSquareText
+                            size={16}
+                            strokeWidth={1.75}
+                            className="shrink-0 text-[var(--accent)]"
+                            aria-hidden="true"
+                          />
                         ) : item.plugin ? (
                           <PluginEntityIcon plugin={item.plugin} size={18} />
                         ) : (
                           <FileIcon name={item.label} folder={isFolder} size={16} />
                         )}
                         <span className="flex min-w-0 flex-1 items-baseline gap-2 overflow-hidden">
-                          <span className={`truncate text-[13px] ${item.bot || item.plugin ? 'font-medium' : 'font-normal'}`}>
+                          <span className={`truncate text-[13px] ${item.bot || item.plugin || item.conversation ? 'font-medium' : 'font-normal'}`}>
                             {item.label}
                           </span>
                           {pluginStatusLabel && (
@@ -2008,7 +2136,7 @@ export const InputBar = memo(function InputBar({
               )}
               {(suggestions.length === 0 || (cliPickerOpen && externalCliSlashLoading)) && (
                 <div className="flex min-h-[26px] items-center px-2 py-1 text-[11px] font-medium text-neutral-400 [overflow-wrap:anywhere] dark:text-neutral-500">
-                  {trigger === '@' ? (fileResult ? fileResult.error || t.dockSearchEmpty : t.dockLoading)
+                  {trigger === '@' ? ((fileResult || conversationResult?.ready) ? fileResult?.error || t.dockSearchEmpty : t.dockLoading)
                     : trigger === '$' && !externalCliSlashLoading ? t.chatNoMatchingSkill
                     : usesExternalRuntime
                     ? (externalCliSlashLoading
@@ -2099,21 +2227,55 @@ export const InputBar = memo(function InputBar({
                   <X size={13} aria-hidden="true" />
                 </IconButton>
               </div>}
-              {quotes.map((q, i) => (
-                <div key={i} className="kv-quote-chip">
-                  <TextQuote size={14} className="kv-quote-chip-icon" />
-                  <span className="kv-quote-chip-text">{q.replace(/\[([^\]]+)\]\((#[^)]+)\)/g, '$1')}</span>
-                  <button
-                    type="button"
-                    className="kv-quote-chip-remove"
-                    onClick={() => setQuotes((prev) => prev.filter((_, idx) => idx !== i))}
-                    aria-label={t.chatRemoveQuote}
-                    data-tauri-drag-region="false"
-                  >
-                    <X size={13} />
-                  </button>
-                </div>
-              ))}
+              {quotes.map((entry, index) => {
+                const quote = typeof entry === 'string' ? { text: entry } : entry
+                const { source } = quote
+                return (
+                  <div key={index} className="kv-quote-chip">
+                    <TextQuote size={14} className="kv-quote-chip-icon" aria-hidden="true" />
+                    <div className="min-w-0 flex-1">
+                      {source ? (
+                        <a href={chatQuoteSourceHref(source)} className="kv-quote-chip-text kv-quote-chip-link" title={t.chatQuoteOpenSource} onClick={event => {
+                          event.preventDefault()
+                          if (!requestChatQuoteSource(conversationId, source)) notifyError(t.chatQuoteSourceUnavailable)
+                        }}>{quote.text}</a>
+                      ) : <span className="kv-quote-chip-text">{quote.text.replace(/\[([^\]]+)\]\((#[^)]+)\)/g, '$1')}</span>}
+                      {(editingQuote === index || quote.comment) && (
+                        <div className="mt-1.5">
+                          <TextArea
+                            variant="plain"
+                            rows={1}
+                            maxRows={4}
+                            aria-label={t.chatQuoteComment}
+                            placeholder={t.chatQuoteCommentPlaceholder}
+                            value={quote.comment ?? ''}
+                            autoFocus={editingQuote === index}
+                            onFocus={() => setEditingQuote(index)}
+                            onKeyDown={event => {
+                              if (event.key === 'Escape' && !quote.comment) {
+                                event.stopPropagation()
+                                setEditingQuote(null)
+                                editorRef.current?.focus({ preventScroll: true })
+                              }
+                            }}
+                            onChange={comment => setQuotes(current => current.map((item, at) => at === index
+                              ? { ...(typeof item === 'string' ? { text: item } : item), comment } : item))}
+                          />
+                        </div>
+                      )}
+                    </div>
+                    {editingQuote !== index && !quote.comment && (
+                      <IconButton size="xs" variant="ghost" label={t.chatQuoteAddComment} onClick={() => setEditingQuote(index)}>
+                        <MessageSquarePlus size={13} />
+                      </IconButton>
+                    )}
+                    <IconButton size="xs" variant="ghost" label={t.chatRemoveQuote} onClick={() => {
+                      setEditingQuote(prev => (prev === null || prev === index ? null : prev > index ? prev - 1 : prev))
+                      setQuotes(current => current.filter((_, at) => at !== index))
+                    }}><X size={13} /></IconButton>
+                  </div>
+                )
+              })}
             </div>
           )}
           {(sendDisabledReason || toolStatusHint) && !attachmentError && (
@@ -2142,7 +2304,7 @@ export const InputBar = memo(function InputBar({
                 onAnimationEnd={(event) => {
                   if (event.animationName === 'chat-composer-optimize-in') setOptimizeMotion('idle')
                 }}
-                placeholder={usesChatRuntime ? t.chatComposerChatPlaceholder : t.chatComposerPlaceholder}
+                placeholder={composerPlaceholder}
                 className={`${optimizing ? 'is-optimizing' : ''} ${optimizeMotion === 'out' ? 'is-optimize-out' : ''} ${optimizeMotion === 'in' ? 'is-optimize-reveal' : ''}`}
               />
               {composerContextMenu.menu}
@@ -2319,7 +2481,7 @@ export const InputBar = memo(function InputBar({
                 onClick={() => void handleSend()}
                 disabled={!canSend}
                 tabIndex={stopOwnsSendSlot ? -1 : undefined}
-                title={sendDisabledReason || (canSend ? t.chatSend : t.chatSendHintEmpty)}
+                title={sendButtonTitle}
                 aria-label={sendDisabledReason || t.chatSend}
                 aria-hidden={stopOwnsSendSlot}
                 className={`chat-composer-send absolute inset-0 flex items-center justify-center rounded-full transition-[opacity,transform,background-color,color] ease-kv-standard ${

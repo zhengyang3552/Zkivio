@@ -15,8 +15,15 @@ import { draftKey, updateComposerDraft } from '../composerDraft'
 import { displayConversationTitle } from '../conversationTitle'
 import { BotAvatar } from './BotAvatar'
 import { BotDirectHistoryContext, type BotDirectHistoryTarget } from './botDirectHistoryContext'
-import { botErrorMessage, findBotById, resolveBotByRef, useBotsSnapshot } from './botsStore'
-import '../AgentHub.css'
+import { botErrorMessage, findBotById, resolveBotByRef } from './botsStore'
+import {
+  isRemoteBotConversationId,
+  isRemotePeerBotId,
+  resolvePeerBotVisual,
+  stripRemotePeerLabelPrefix,
+  usePeerBotSources,
+} from './peerBotResolution'
+import '../subagents/AgentHub.css'
 import './botDirectHistory.css'
 
 const HISTORY_LIMIT = 25
@@ -118,7 +125,7 @@ export function BotDirectReceipt({
 }) {
   const zh = useLang() === 'zh'
   const history = useContext(BotDirectHistoryContext)
-  const { bots } = useBotsSnapshot()
+  const { bots, catalog } = usePeerBotSources()
   const { open, conversationId, botId: currentBotId } = history ?? {}
   const botId = reference
     ? (incoming ? reference.recipientBotId : reference.senderBotId)
@@ -126,16 +133,25 @@ export function BotDirectReceipt({
   const rawPeerBotId = reference
     ? (incoming ? reference.senderBotId : reference.recipientBotId)
     : undefined
-  const peer = resolveBotByRef(bots, {
+  const isRemotePeer = isRemotePeerBotId(rawPeerBotId)
+  const localPeer = !isRemotePeer ? resolveBotByRef(bots, {
     id: rawPeerBotId,
     name: peerName,
     homeConversationId: !incoming ? targetConversationId : undefined,
+  }) : undefined
+  const peerVisual = resolvePeerBotVisual(bots, catalog, {
+    id: rawPeerBotId,
+    name: peerName,
+    homeConversationId: !incoming ? targetConversationId : undefined,
+    remoteHint: isRemotePeer,
   })
-  const peerBotId = peer?.id ?? rawPeerBotId
+  const peerBotId = localPeer?.id ?? rawPeerBotId
   const messageId = reference?.messageId ?? fallbackMessageId
-  const name = peer?.name || peerName || (zh ? '数字员工' : 'Bot')
-  const avatar = peer?.avatar ?? embeddedAvatar
-  const avatarColor = peer?.color ?? embeddedColor
+  const name = peerVisual?.name
+    || (isRemotePeer && peerName ? stripRemotePeerLabelPrefix(peerName).botName : peerName)
+    || (zh ? '数字员工' : 'Bot')
+  const avatar = peerVisual?.avatar ?? embeddedAvatar
+  const avatarColor = peerVisual?.color ?? embeddedColor
   const [snapshot, setSnapshot] = useState<BotDirectMessage>()
   const message = messageId && snapshot?.messageId === messageId ? snapshot : undefined
   const actionText = incoming
@@ -144,7 +160,17 @@ export function BotDirectReceipt({
   const title = `${actionText} ${name}`
   const canOpenHistory = Boolean(open && botId && peerBotId && currentBotId === botId)
   const showHistory = (event: MouseEvent<HTMLButtonElement>) => {
-    if (botId && peerBotId) open?.({ botId, peerBotId, messageId, peerName: name }, event.currentTarget)
+    if (botId && peerBotId) {
+      open?.({
+        botId,
+        peerBotId,
+        messageId,
+        peerName: name,
+        ...(avatar ? { peerAvatar: avatar } : {}),
+        ...(avatarColor ? { peerColor: avatarColor } : {}),
+        ...(peerVisual?.environmentId ? { environmentId: peerVisual.environmentId } : {}),
+      }, event.currentTarget)
+    }
   }
   const canQuote = Boolean(messageId && currentBotId && currentBotId === botId && conversationId)
   const quoteSubject = message?.subject || subject
@@ -250,11 +276,22 @@ export function BotDirectReceipt({
 
 function useDirectParticipants(target: BotDirectHistoryTarget) {
   const zh = useLang() === 'zh'
-  const { bots } = useBotsSnapshot()
+  const { bots, catalog } = usePeerBotSources()
   const owner = findBotById(bots, target.botId)
-  const peer = resolveBotByRef(bots, { id: target.peerBotId, name: target.peerName })
+  const isRemote = Boolean(target.environmentId || isRemotePeerBotId(target.peerBotId))
+  const peerVisual = resolvePeerBotVisual(bots, catalog, {
+    id: target.peerBotId,
+    name: target.peerName,
+    environmentId: target.environmentId,
+    remoteHint: isRemote,
+  })
+  const peerAvatar = peerVisual?.avatar ?? target.peerAvatar
+  const peerColor = peerVisual?.color ?? target.peerColor
+  const peer = peerAvatar ? { avatar: peerAvatar, color: peerColor } : undefined
   const ownerName = owner?.name || (zh ? '当前数字员工' : 'Current Bot')
-  const peerName = peer?.name || target.peerName || (zh ? '数字员工' : 'Bot')
+  const peerName = peerVisual?.name
+    || (target.peerName ? stripRemotePeerLabelPrefix(target.peerName).botName : '')
+    || (zh ? '数字员工' : 'Bot')
   return { owner, peer, ownerName, peerName, title: `${ownerName} ⇄ ${peerName}` }
 }
 
@@ -308,14 +345,14 @@ function BotDirectChat({ target, onClose }: { target: BotDirectHistoryTarget; on
 function BotDirectTranscript({ target, owner, peer, ownerName, peerName }: {
   target: BotDirectHistoryTarget
   owner?: BotSummary
-  peer?: BotSummary
+  peer?: { avatar: BotAvatarType; color?: string }
   ownerName: string
   peerName: string
 }) {
   const lang = useLang()
   const zh = lang === 'zh'
   const history = useContext(BotDirectHistoryContext)
-  const { botId, peerBotId, messageId } = target
+  const { botId, peerBotId, messageId, seedMessages } = target
   const [messages, setMessages] = useState<BotDirectMessage[]>()
   const [error, setError] = useState('')
   const viewportRef = useRef<HTMLDivElement>(null)
@@ -325,6 +362,11 @@ function BotDirectTranscript({ target, owner, peer, ownerName, peerName }: {
 
   const load = useCallback(async () => {
     const revision = ++request.current
+    if (!isTauriRuntime() && seedMessages?.length) {
+      setMessages(seedMessages)
+      setError('')
+      return
+    }
     const query = { botId, peerBotId, limit: HISTORY_LIMIT }
     try {
       let page = await api.botDirectPage(query)
@@ -334,13 +376,24 @@ function BotDirectTranscript({ target, owner, peer, ownerName, peerName }: {
         page = await api.botDirectPage({ ...query, messageId })
       }
       if (revision === request.current) {
-        setMessages(page.messages)
+        if (page.messages.length === 0 && seedMessages?.length) {
+          setMessages(seedMessages)
+        } else {
+          setMessages(page.messages)
+        }
         setError('')
       }
     } catch (reason) {
-      if (revision === request.current) setError(botErrorMessage(reason))
+      if (revision === request.current) {
+        if (seedMessages?.length) {
+          setMessages(seedMessages)
+          setError('')
+        } else {
+          setError(botErrorMessage(reason))
+        }
+      }
     }
-  }, [botId, peerBotId, messageId])
+  }, [botId, peerBotId, messageId, seedMessages])
 
   useEffect(() => {
     let disposed = false
@@ -380,13 +433,22 @@ function BotDirectTranscript({ target, owner, peer, ownerName, peerName }: {
     {messages?.map(message => {
       const sent = message.senderBotId === botId
       const sender = sent ? ownerName : peerName
-      const author = sent ? owner : peer
+      const authorAvatar = sent ? owner?.avatar : (peer?.avatar ?? message.peerAvatar)
+      const authorColor = sent ? owner?.color : (peer?.color ?? message.peerColor)
       const recipient = sent ? peerName : ownerName
       const focused = message.messageId === messageId
       const date = new Date(message.createdAt * 1000)
+      const isRemoteMessage = Boolean(
+        message.remote
+        || isRemotePeerBotId(peerBotId)
+        || isRemotePeerBotId(message.senderBotId)
+        || isRemotePeerBotId(message.recipientBotId)
+        || isRemoteBotConversationId(message.targetConversationId),
+      )
       const turnFailed = message.deliveryState === 'delivered' && !message.hasReply && Boolean(message.error)
       const failed = message.deliveryState === 'needs_topic' || message.deliveryState === 'failed' || turnFailed
-      const recoverable = message.deliveryState === 'needs_topic' || message.deliveryState === 'failed' || Boolean(message.canRetry)
+      const recoverable = !isRemoteMessage
+        && (message.deliveryState === 'needs_topic' || message.deliveryState === 'failed' || Boolean(message.canRetry))
       const kindLabel = kindBadgeLabel(message.kind, zh)
       const showReplyTopic = Boolean(message.replyTo) && Boolean(message.subject)
       return <article
@@ -402,7 +464,7 @@ function BotDirectTranscript({ target, owner, peer, ownerName, peerName }: {
         data-recovering={(sent && recoverable) || undefined}
       >
         <span className="kv-bot-direct-avatar" aria-hidden="true">
-          {author ? <BotAvatar avatar={author.avatar} color={author.color} size={26} /> : <Bot size={18} />}
+          {authorAvatar ? <BotAvatar avatar={authorAvatar} color={authorColor} size={26} /> : <Bot size={18} />}
         </span>
         <div className="kv-bot-direct-message-content">
           <div className="kv-bot-direct-meta">
@@ -421,8 +483,8 @@ function BotDirectTranscript({ target, owner, peer, ownerName, peerName }: {
             {(sent || message.deliveryState === 'silent') && <p className={failed ? 'mt-2 [overflow-wrap:anywhere] text-xs text-[var(--danger)]' : 'mt-2 text-xs text-[var(--text-muted)]'}>
               {deliveryLabel(message, recipient, zh)}{failed && message.error && ` · ${message.error}`}
             </p>}
-            {focused && message.deliveryState === 'delivered' && history?.openTopic
-              && history.conversationId !== message.targetConversationId && (
+            {!isRemoteMessage && focused && message.deliveryState === 'delivered' && history?.openTopic
+              && message.targetConversationId && history.conversationId !== message.targetConversationId && (
               <Button size="sm" variant="ghost" className="mt-1" onClick={() => history.openTopic?.(message.targetConversationId, message.messageId)}>
                 <ArrowUpRight size={13} aria-hidden="true" />
                 {zh ? '打开接收话题' : 'Open receiving topic'}
@@ -492,7 +554,7 @@ function BotDirectRecovery({ botId, message, onChanged }: {
     finally { setBusy(false) }
   }
   const options = (topics ?? []).map(topic => {
-    const title = displayConversationTitle(topic.title, lang) || (zh ? '新对话' : 'New chat')
+    const title = displayConversationTitle(topic.title) || (zh ? '新对话' : 'New chat')
     return {
       value: topic.id,
       label: topic.isHome ? `${zh ? '主对话' : 'Home Chat'} · ${title}` : title,

@@ -55,7 +55,7 @@ mod tests {
         let stage = dir.path().join("app.chat-restore");
         fs::create_dir_all(stage.join("data/conversations")).unwrap();
         fs::write(stage.join("data/conversations/marker"), "restored").unwrap();
-        fs::write(stage.join("ready"), "").unwrap();
+        fs::write(stage.join("ready"), crate::backup::chat_archive::FORMAT).unwrap();
         fs::create_dir_all(&legacy).unwrap();
         fs::write(
             legacy.join("settings.json"),

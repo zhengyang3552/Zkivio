@@ -1,6 +1,7 @@
 pub(crate) mod agent_handoff;
 pub(crate) mod agent_presentation;
 pub(crate) mod context_notes;
+pub(crate) mod conversation_mentions;
 pub(crate) mod runtime_injections;
 // Chat 模块：AI 客户端核心功能
 pub mod agent;
@@ -29,7 +30,6 @@ pub mod memory;
 pub mod model;
 pub(crate) mod model_database;
 pub mod model_metadata;
-#[cfg(feature = "desktop")]
 pub(crate) mod notification_viewing;
 pub(crate) mod orchestration;
 pub(crate) mod orchestration_queue;
@@ -45,7 +45,6 @@ pub(crate) mod provider_runtime;
 pub mod repository;
 pub mod request_debug;
 pub(crate) mod resources;
-pub(crate) mod route_contract;
 pub(crate) use kivio_host_core::turns as runtime_state;
 pub(crate) mod slash_commands;
 pub mod storage;
@@ -60,7 +59,6 @@ pub(crate) mod video;
 mod video_analysis;
 pub(crate) mod video_generation;
 mod vision;
-pub(crate) mod voice_orchestrator;
 pub mod workflow_hooks;
 pub mod workspace_board;
 

@@ -389,6 +389,117 @@ describe('chat execution owner', () => {
     expect(report).toHaveBeenCalled()
     report.mockRestore()
   })
+
+  it('cleans up dropped conversation turn epoch and retired run IDs without reusing prior epochs', () => {
+    const groups = { begin: vi.fn(), end: vi.fn() }
+    const owner = createChatExecutionOwner(groups)
+    owner.observe({ kind: 'runEvent', conversationId: 'a', runId: 'ext-1', started: true, groupId: 'g1', groupSize: 2 })
+    const epochBeforeDrop = owner.turnEpoch('a')
+    expect(epochBeforeDrop).toBeGreaterThan(0)
+
+    owner.observe({ kind: 'drop', conversationId: 'a' })
+    // Dropping releases the stored epoch (invalidating pre-drop epoch checks) and ends any external group.
+    expect(owner.turnEpoch('a')).toBe(0)
+    expect(groups.end).toHaveBeenCalledWith('a')
+
+    // Reusing the same conversation ID still allocates a strictly newer monotonic epoch
+    // and no longer holds stale retired external run IDs from before the drop.
+    owner.begin({ conversationId: 'a', kind: 'send', startedAt: 2 })
+    expect(owner.turnEpoch('a')).toBeGreaterThan(epochBeforeDrop)
+    expect(owner.observe({ kind: 'runEvent', conversationId: 'a', runId: 'ext-1', started: true })).toBe(true)
+  })
+
+  it('caches overlayMessages reference for unchanged stored messages across streaming revisions', () => {
+    const owner = createChatExecutionOwner()
+    const stored = [{ id: 'older', role: 'user' as const, content: 'first', timestamp: 1 }]
+    owner.begin({
+      conversationId: 'a',
+      kind: 'send',
+      startedAt: 100,
+      optimistic: { content: 'second', attachments: [] },
+    })
+
+    const firstOverlay = owner.overlayMessages('a', stored)
+    expect(firstOverlay).toHaveLength(2)
+
+    // Unrelated execution revision bumps (e.g. run_started) must keep the same array reference.
+    owner.observe({ kind: 'runEvent', conversationId: 'a', runId: 'run-1', started: true })
+    expect(owner.overlayMessages('a', stored)).toBe(firstOverlay)
+
+    // Updating turn model invalidates the cached overlay reference.
+    const nextTurnModel = {
+      current: { provider: 'p1', provider_name: 'Provider 1', model: 'm1', effort: null },
+    }
+    owner.updateTurnModel('a', firstOverlay[1].id, nextTurnModel)
+    const updatedOverlay = owner.overlayMessages('a', stored)
+    expect(updatedOverlay).not.toBe(firstOverlay)
+    expect(updatedOverlay[1].turn_model).toEqual(nextTurnModel)
+  })
+
+  it('hands off an in-flight run on UnconfirmedCommandError without blacklisting its runId', async () => {
+    const error = Object.assign(new Error('relay timeout'), { name: 'UnconfirmedCommandError' })
+    const holder: { owner?: ReturnType<typeof createChatExecutionOwner> } = {}
+    const sendMessage = vi.fn(async () => {
+      holder.owner?.observe({ kind: 'runEvent', conversationId: 'a', runId: 'run-long', started: true })
+      throw error
+    })
+    const getConversationWindow = vi.fn(async (id: string, anchor?: string) => ({
+      ...conversation(id),
+      messages: [{ id: anchor!, role: 'user' as const, content: 'long task', timestamp: 1 }],
+    }))
+    const syncConversation = vi.fn(async () => undefined)
+    const owner = createChatExecutionOwner(undefined, { sendMessage, getConversationWindow, syncConversation })
+    holder.owner = owner
+
+    const lease = owner.begin({
+      conversationId: 'a',
+      kind: 'send',
+      startedAt: 100,
+      optimistic: { content: 'long task', attachments: [] },
+    })!
+    const effects = { ...ports(), onOutcome: vi.fn() }
+    const result = await owner.submitPreparedRun(
+      { lease, content: 'long task', attachments: [], attachmentSkillId: null },
+      effects,
+    )
+
+    expect(result.kind).toBe('persisted')
+    expect(syncConversation).toHaveBeenCalledWith('a')
+    expect(effects.completeWithConversation).not.toHaveBeenCalled()
+    expect(effects.abandonPreview).not.toHaveBeenCalled()
+    expect(owner.snapshot('a').inFlight).toBe(true)
+    expect(owner.observe({ kind: 'runEvent', conversationId: 'a', runId: 'run-long' })).toBe(true)
+
+    const disposition = owner.observeTerminal({ conversationId: 'a', runId: 'run-long', reason: 'done' }, 'single')
+    expect(disposition.kind).toBe('ready')
+    if (disposition.kind === 'ready') {
+      expect(owner.completeExternalTerminal(disposition.permit)).toBe(true)
+    }
+    expect(owner.snapshot('a').inFlight).toBe(false)
+  })
+
+  it('reconciles directory runningConversationIds and retires evicted missingRunIds', () => {
+    const owner = createChatExecutionOwner()
+    expect(owner.reconcileRunningConversations(['remote-1', 'remote-2'])).toEqual([])
+    expect(owner.snapshot('remote-1').inFlight).toBe(true)
+    expect(owner.snapshot('remote-2').inFlight).toBe(true)
+
+    // Register observed protocol run on remote-2 only
+    owner.observe({ kind: 'runEvent', conversationId: 'remote-2', runId: 'run-r2', started: true })
+
+    // Next catalog snapshot shows neither running:
+    // - remote-1 (no observed runIds) clears immediately
+    // - remote-2 (observed externalRuns) is returned in toSync for terminal/missingRunIds replay
+    const toSync = owner.reconcileRunningConversations([])
+    expect(owner.snapshot('remote-1').inFlight).toBe(false)
+    expect(owner.snapshot('remote-2').inFlight).toBe(true)
+    expect(toSync).toEqual(['remote-2'])
+
+    // Host reports run-r2 was evicted in missingRunIds -> remote-2 retires cleanly to idle
+    expect(owner.retireMissingRuns('remote-2', ['run-r2'])).toBe(true)
+    expect(owner.snapshot('remote-2').inFlight).toBe(false)
+    expect(owner.observe({ kind: 'runEvent', conversationId: 'remote-2', runId: 'run-r2' })).toBe(false)
+  })
 })
 
 function portsWithOutcome() {

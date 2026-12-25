@@ -1,8 +1,10 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, screen, waitFor } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { BotSummary } from '../../api/botContracts'
 import type { ScheduledTask, ScheduledTaskRun, ScheduledTasksChangedEvent } from '../../api/scheduledTaskContracts'
 import { api } from '../../api/tauri'
+import { dismissNotice, getNotices } from '../../components/appNoticeStore'
+import { render } from '../../test/renderWithNotices'
 import { chatApi } from '../api'
 import { automationApi } from '../automation/api'
 import { setBotsSnapshotLocal } from '../bots/botsStore'
@@ -11,6 +13,7 @@ import { TasksCenter } from './TasksCenter'
 
 afterEach(() => {
   setBotsSnapshotLocal({ bots: [] })
+  getNotices().forEach((notice) => dismissNotice(notice.id))
   vi.restoreAllMocks()
   window.history.replaceState(null, '', window.location.pathname + window.location.search)
 })
@@ -45,7 +48,7 @@ it('shows a task created in chat and opens its bound conversation directly', asy
   expect(prompt).toBeVisible()
   expect(rule).toBeVisible()
   expect(screen.getByText(/后 · /)).toBeVisible()
-  expect(screen.getByText('codex')).toBeVisible()
+  expect(screen.getByText('Codex')).toBeVisible()
   // Key schedule/target/agent facts sit above the prompt preview
   expect(rule.compareDocumentPosition(prompt) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   expect(link).toHaveAttribute('href', '#chat/news-thread')
@@ -106,7 +109,7 @@ it('highlights trigger rule, countdown, bot avatar/name, and agent above the pro
   expect(botLink).toHaveTextContent('日常全能助理')
   expect(screen.getByText('每天 08:50')).toBeVisible()
   expect(screen.getByText(/2 小时 1[45] 分后 · /)).toBeVisible()
-  expect(screen.getByText('codex · gpt-6.2-sol')).toBeVisible()
+  expect(screen.getByText('Codex · GPT-6.2 Sol')).toBeVisible()
 
   const prompt = screen.getByText(task.prompt)
   expect(botLink.compareDocumentPosition(prompt) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
@@ -244,4 +247,91 @@ it('switches to global runs dashboard and issues a webhook URL in detail view', 
   fireEvent.click(issueButtons[0])
   await waitFor(() => expect(issueSpy).toHaveBeenCalledWith('hook'))
   await screen.findByText('http://127.0.0.1:41234/hooks/schedule/secret-tok')
+})
+
+it('remounts ScheduledTaskDetail on task switch and ignores stale runs and webhook responses', async () => {
+  window.history.replaceState(null, '', '#chat/schedules')
+  const taskA: ScheduledTask = {
+    id: 'task-a', conversationId: 'conv-a', name: '任务甲', prompt: 'Alpha prompt',
+    schedule: { kind: 'webhook' }, enabled: true, status: 'active', nextRunAt: null,
+    lastRunAt: null, lastError: null, runCount: 1, source: 'user', createdAt: 1, updatedAt: 1,
+  }
+  const taskB: ScheduledTask = {
+    id: 'task-b', conversationId: 'conv-b', name: '任务乙', prompt: 'Beta prompt',
+    schedule: { kind: 'webhook' }, enabled: true, status: 'active', nextRunAt: null,
+    lastRunAt: null, lastError: null, runCount: 1, source: 'user', createdAt: 2, updatedAt: 2,
+  }
+  let resolveRunsA!: (runs: ScheduledTaskRun[]) => void
+  let resolveWebhookA!: (status: { active: boolean; url: string | null; method: 'POST' }) => void
+
+  vi.spyOn(api, 'onScheduledTasksChanged').mockResolvedValue(() => {})
+  vi.spyOn(api, 'scheduledTasksSnapshot').mockResolvedValue({ tasks: [taskA, taskB], liveRuns: [] })
+  vi.spyOn(api, 'scheduledTaskRuns').mockImplementation((id: string) => {
+    if (id === 'task-a') {
+      return new Promise<ScheduledTaskRun[]>((resolve) => { resolveRunsA = resolve })
+    }
+    return Promise.resolve([{
+      id: 'run-b', taskId: 'task-b', trigger: 'webhook', status: 'succeeded',
+      scheduledAt: 10, startedAt: 10, finishedAt: 12, conversationId: 'conv-b',
+      error: null, outputSnapshot: 'Beta run output', createdAt: 10,
+    }])
+  })
+  vi.spyOn(api, 'scheduledTaskWebhookStatus').mockImplementation((id: string) => {
+    if (id === 'task-a') {
+      return new Promise<{ active: boolean; url: string | null; method: 'POST' }>((resolve) => {
+        resolveWebhookA = resolve
+      })
+    }
+    return Promise.resolve({ active: true, url: 'http://127.0.0.1/hooks/beta-url', method: 'POST' as const })
+  })
+  vi.spyOn(chatApi, 'getProjects').mockResolvedValue([])
+  vi.spyOn(chatApi, 'getConversationSummaries').mockResolvedValue([])
+
+  render(<ScheduledTasksCenter onOpenConversation={vi.fn()} onCreateByChat={vi.fn()} renderList={body => body} />)
+  fireEvent.click(await screen.findByRole('button', { name: /查看详情 · 任务甲/ }))
+  expect(window.location.hash).toBe('#chat/schedules/task-a')
+  await waitFor(() => {
+    expect(typeof resolveRunsA).toBe('function')
+    expect(typeof resolveWebhookA).toBe('function')
+  })
+
+  // Navigate directly to Task B while Task A's runs & webhook requests are still pending
+  act(() => {
+    window.location.hash = '#chat/schedules/task-b'
+    window.dispatchEvent(new HashChangeEvent('hashchange'))
+  })
+  await screen.findByRole('heading', { name: '任务乙' })
+  await screen.findByRole('button', { name: '重新生成' })
+
+  // Resolve stale Task A requests; Task B detail must NOT be overwritten
+  await act(async () => {
+    resolveRunsA([{
+      id: 'run-a-stale', taskId: 'task-a', trigger: 'webhook', status: 'failed',
+      scheduledAt: 5, startedAt: 5, finishedAt: 6, conversationId: 'conv-a',
+      error: 'Stale Alpha failure', createdAt: 5,
+    }])
+    resolveWebhookA({ active: false, url: null, method: 'POST' })
+  })
+  expect(screen.getByRole('button', { name: '重新生成' })).toBeInTheDocument()
+  expect(screen.queryByText('Stale Alpha failure')).toBeNull()
+})
+
+it('emits only a single error notice when a task toggle mutation fails', async () => {
+  window.history.replaceState(null, '', '#chat/schedules')
+  const task: ScheduledTask = {
+    id: 't1', conversationId: 'c1', name: '健康检查', prompt: 'check',
+    schedule: { kind: 'daily', hour: 9, minute: 0 }, enabled: true, status: 'active', nextRunAt: 2000000000,
+    lastRunAt: null, lastError: null, runCount: 0, source: 'user', createdAt: 1, updatedAt: 1,
+  }
+  vi.spyOn(api, 'onScheduledTasksChanged').mockResolvedValue(() => {})
+  vi.spyOn(api, 'scheduledTasksSnapshot').mockResolvedValue({ tasks: [task], liveRuns: [] })
+  vi.spyOn(api, 'scheduledTaskSetEnabled').mockRejectedValueOnce(new Error('scheduler busy'))
+  vi.spyOn(chatApi, 'getProjects').mockResolvedValue([])
+  vi.spyOn(chatApi, 'getConversationSummaries').mockResolvedValue([])
+
+  render(<ScheduledTasksCenter onOpenConversation={vi.fn()} onCreateByChat={vi.fn()} renderList={body => body} />)
+  const toggle = await screen.findByRole('switch')
+  fireEvent.click(toggle)
+  await waitFor(() => expect(getNotices().some((notice) => notice.message === 'scheduler busy')).toBe(true))
+  expect(getNotices().filter((notice) => notice.message === 'scheduler busy')).toHaveLength(1)
 })

@@ -68,7 +68,12 @@ export interface ShellThreadRow {
   readonly title: string
   readonly preview?: string
   readonly status?: 'idle' | 'running' | 'preparing' | 'settled' | 'completed' | 'failed' | string
+  readonly waitKind?: 'approval' | 'consent' | 'input' | null
+  readonly runtimeKind?: 'builtin' | 'chat' | 'external'
   readonly externalAgentId?: string
+  readonly externalModel?: string
+  readonly externalReasoning?: string
+  readonly externalServiceTier?: string
   readonly providerId?: string
   readonly model?: string
   readonly pinned?: boolean
@@ -346,10 +351,11 @@ export function applyShellStreamEventsWithStatus(
         const id = event.thread.id
         if (event.location === 'active') {
           threads.set(event.thread)
+          archivedThreads.remove(id)
         } else {
           threads.remove(id)
+          archivedThreads.set(event.thread.archived ? event.thread : { ...event.thread, archived: true })
         }
-        archivedThreads.remove(id)
         break
       }
       case 'thread.patched': {
@@ -357,15 +363,31 @@ export function applyShellStreamEventsWithStatus(
         if (event.location === 'active') {
           const prev = threads.get(id)
           if (!prev) {
+            const archivedPrev = archivedThreads.get(id)
+            if (archivedPrev) {
+              const patched = applyShellThreadPatch(archivedPrev, event.patch)
+              if (event.patch.archived === false) {
+                archivedThreads.remove(id)
+                threads.set(patched)
+              } else {
+                archivedThreads.set(patched)
+              }
+              break
+            }
             missingPatchTarget = true
             break
           }
           const patched = applyShellThreadPatch(prev, event.patch)
           if (patched !== prev) threads.set(patched)
+          archivedThreads.remove(id)
         } else {
+          const prev = archivedThreads.get(id) ?? threads.get(id)
           threads.remove(id)
+          if (prev) {
+            const patched = applyShellThreadPatch(prev, event.patch)
+            archivedThreads.set(patched.archived ? patched : { ...patched, archived: true })
+          }
         }
-        archivedThreads.remove(id)
         break
       }
       case 'thread.removed':
@@ -394,9 +416,12 @@ export function applyShellStreamEventsWithStatus(
               else bots.set(change.row)
               break
             case 'thread':
-              if (change.row === null || change.location === 'archived') {
+              if (change.row === null) {
                 threads.remove(change.id)
                 archivedThreads.remove(change.id)
+              } else if (change.location === 'archived') {
+                threads.remove(change.id)
+                archivedThreads.set(change.row.archived ? change.row : { ...change.row, archived: true })
               } else {
                 threads.set(change.row)
                 archivedThreads.remove(change.id)
@@ -542,22 +567,50 @@ export function normalizeShellThreadRow(raw: unknown): ShellThreadRow {
         : ''
   // Full shell rows carry the list item in extra. Embedded summaries expose just the CLI hint.
   const source = isPlainRecord(rec.extra) ? rec.extra : rec
-  const runtime = source.agent_runtime ?? source.agentRuntime
-  const agentId = isPlainRecord(runtime) && runtime.kind === 'external'
+  const rawRuntime = source.agent_runtime ?? source.agentRuntime
+  const runtime = isPlainRecord(rawRuntime) ? rawRuntime : null
+  const runtimeKind = runtime
+    && (runtime.kind === 'builtin' || runtime.kind === 'chat' || runtime.kind === 'external')
+    ? runtime.kind
+    : undefined
+  const agentId = runtime && runtimeKind === 'external'
     ? runtime.externalAgentId ?? runtime.external_agent_id : undefined
+  const externalModel = runtime && runtimeKind === 'external'
+    ? runtime.externalModel ?? runtime.external_model : undefined
+  const externalReasoning = runtime && runtimeKind === 'external'
+    ? runtime.externalReasoning ?? runtime.external_reasoning : undefined
+  const externalServiceTier = runtime && runtimeKind === 'external'
+    ? runtime.externalServiceTier ?? runtime.external_service_tier : undefined
   // Rust also sets isPinned to keep manually positioned rows in a
   // trimmed snapshot. Only the underlying list item knows actual pinning.
   const pinned = typeof source.pinned === 'boolean' ? source.pinned
     : typeof rec.pinned === 'boolean' ? rec.pinned
       : typeof rec.isPinned === 'boolean' ? rec.isPinned : undefined
+  const isRunning =
+    typeof rec.isRunning === 'boolean'
+      ? rec.isRunning
+      : typeof rec.is_running === 'boolean'
+        ? rec.is_running
+        : undefined
   const status =
     typeof rec.status === 'string'
       ? rec.status
-      : typeof rec.isRunning === 'boolean'
-        ? rec.isRunning
+      : isRunning !== undefined
+        ? isRunning
           ? 'running'
           : 'idle'
         : undefined
+  const rawWaitKind = rec.waitKind ?? rec.wait_kind
+  const waitKind =
+    rawWaitKind === 'approval' || rawWaitKind === 'consent' || rawWaitKind === 'input'
+      ? rawWaitKind
+      : rawWaitKind === null || status === 'idle'
+        ? null
+        : status === 'waiting_for_approval'
+          ? 'approval'
+          : status === 'waiting_for_input'
+            ? 'input'
+            : undefined
   const parentId =
     typeof rec.parentConversationId === 'string'
       ? rec.parentConversationId
@@ -593,11 +646,22 @@ export function normalizeShellThreadRow(raw: unknown): ShellThreadRow {
     title: typeof rec.title === 'string' ? rec.title : '',
     createdAt,
     updatedAt,
+    ...(runtimeKind ? { runtimeKind } : {}),
     ...(typeof agentId === 'string' && agentId ? { externalAgentId: agentId } : {}),
+    ...(typeof externalModel === 'string' && externalModel ? { externalModel } : {}),
+    ...(typeof externalReasoning === 'string' && externalReasoning ? { externalReasoning } : {}),
+    ...(typeof externalServiceTier === 'string' && externalServiceTier ? { externalServiceTier } : {}),
     ...(pinned !== undefined ? { pinned } : {}),
     ...(status !== undefined ? { status } : {}),
+    ...(waitKind !== undefined ? { waitKind } : {}),
     ...(lineage !== undefined ? { lineage } : {}),
   }
+}
+
+export const BOT_GROUP_SEAT_CONV_PREFIX = 'conv_bgs_'
+
+export function isBotGroupSeatThreadId(id: string): boolean {
+  return id.trim().startsWith(BOT_GROUP_SEAT_CONV_PREFIX)
 }
 
 export function normalizeShellSnapshot(raw: unknown): ShellSnapshot {
@@ -628,8 +692,12 @@ export function normalizeShellSnapshot(raw: unknown): ShellSnapshot {
     projects: rawProjects.map(normalizeShellProjectRow),
     sets: rawSets as ShellSetRow[],
     bots: rawBots as ShellBotRow[],
-    threads: rawThreads.map(normalizeShellThreadRow),
-    archivedThreads: rawArchived.map(normalizeShellThreadRow),
+    threads: rawThreads
+      .map(normalizeShellThreadRow)
+      .filter((row) => !isBotGroupSeatThreadId(row.id)),
+    archivedThreads: rawArchived
+      .map(normalizeShellThreadRow)
+      .filter((row) => !isBotGroupSeatThreadId(row.id)),
     ...(olderSettled !== undefined ? { olderSettled } : {}),
   }
 }
@@ -643,12 +711,17 @@ export function normalizeShellResolvedChangeRow(raw: unknown): ShellDirtyAggrega
       raw.entity === 'thread') &&
     typeof raw.id === 'string'
   ) {
-    if (raw.entity === 'thread' && isPlainRecord(raw.row)) {
-      return {
-        entity: 'thread',
-        id: raw.id,
-        location: raw.location === 'archived' ? 'archived' : 'active',
-        row: normalizeShellThreadRow(raw.row),
+    if (raw.entity === 'thread') {
+      if (isBotGroupSeatThreadId(raw.id)) {
+        return { entity: 'thread', id: raw.id, location: 'active', row: null }
+      }
+      if (isPlainRecord(raw.row)) {
+        return {
+          entity: 'thread',
+          id: raw.id,
+          location: raw.location === 'archived' ? 'archived' : 'active',
+          row: normalizeShellThreadRow(raw.row),
+        }
       }
     }
     if (raw.entity === 'project' && isPlainRecord(raw.row)) {
@@ -668,6 +741,9 @@ export function normalizeShellResolvedChangeRow(raw: unknown): ShellDirtyAggrega
   switch (kind) {
     case 'conversation':
     case 'thread': {
+      if (isBotGroupSeatThreadId(id)) {
+        return { entity: 'thread', id, location: 'active', row: null }
+      }
       const normalizedRow = rowRec ? normalizeShellThreadRow({ id, ...rowRec }) : null
       return {
         entity: 'thread',
@@ -726,11 +802,15 @@ export function normalizeShellStoredEvent(raw: unknown): ShellStreamDeltaEvent |
   switch (aggregateKind) {
     case 'conversation':
     case 'thread': {
-      if (!aggregateId) return { kind: 'cursor', sequence }
+      if (!aggregateId || isBotGroupSeatThreadId(aggregateId)) return { kind: 'cursor', sequence }
       if (isDeleted) {
         return { kind: 'thread.removed', sequence, threadId: aggregateId }
       }
-      const isUpsert = eventType === 'upserted' || eventType.endsWith('.upserted')
+      const isUpsert =
+        eventType === 'upserted' ||
+        eventType.endsWith('.upserted') ||
+        eventType === 'updated' ||
+        eventType.endsWith('.updated')
       const isFullThreadRow =
         rowRec !== null &&
         !eventType.includes('patch') &&
@@ -743,15 +823,41 @@ export function normalizeShellStoredEvent(raw: unknown): ShellStreamDeltaEvent |
           ...(rowRec.status !== undefined || rowRec.isRunning !== undefined || rowRec.is_running !== undefined
             ? { status: patchSource.status }
             : {}),
+          ...(rowRec.waitKind !== undefined || rowRec.wait_kind !== undefined || patchSource.status === 'idle'
+            ? { waitKind: patchSource.waitKind ?? null }
+            : {}),
           ...(rowRec.pinned !== undefined || rowRec.isPinned !== undefined || rowRec.is_pinned !== undefined
             ? { pinned: patchSource.pinned }
             : {}),
           ...(rowRec.unread !== undefined ? { unread: Boolean(rowRec.unread) } : {}),
+          ...(typeof rowRec.archived === 'boolean' ? { archived: rowRec.archived } : {}),
           ...(rowRec.updatedAt !== undefined || rowRec.updated_at !== undefined
             ? { updatedAt: patchSource.updatedAt }
             : {}),
           ...(rowRec.preview !== undefined && typeof rowRec.preview === 'string'
             ? { preview: rowRec.preview }
+            : {}),
+          ...(typeof patchSource.model === 'string' && (rowRec.model !== undefined || rowRec.extra !== undefined)
+            ? { model: patchSource.model }
+            : {}),
+          ...(typeof patchSource.providerId === 'string' &&
+          (rowRec.providerId !== undefined || rowRec.extra !== undefined)
+            ? { providerId: patchSource.providerId }
+            : {}),
+          ...(typeof patchSource.externalAgentId === 'string'
+            ? { externalAgentId: patchSource.externalAgentId }
+            : {}),
+          ...(patchSource.runtimeKind !== undefined && rowRec.extra !== undefined
+            ? { runtimeKind: patchSource.runtimeKind }
+            : {}),
+          ...(typeof patchSource.externalModel === 'string' && rowRec.extra !== undefined
+            ? { externalModel: patchSource.externalModel }
+            : {}),
+          ...(typeof patchSource.externalReasoning === 'string' && rowRec.extra !== undefined
+            ? { externalReasoning: patchSource.externalReasoning }
+            : {}),
+          ...(typeof patchSource.externalServiceTier === 'string' && rowRec.extra !== undefined
+            ? { externalServiceTier: patchSource.externalServiceTier }
             : {}),
         }
         if (Object.keys(patch).length === 0) {

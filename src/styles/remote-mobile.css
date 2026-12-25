@@ -572,14 +572,20 @@
     padding: calc(12px + env(safe-area-inset-top)) 12px calc(12px + env(safe-area-inset-bottom)) !important;
   }
 
-  .kv-modal-backdrop > .kv-modal,
-  .kv-modal {
+  .kv-modal-backdrop > .kv-modal:not(.kv-app-dialog):not([role="alertdialog"]),
+  .kv-modal:not(.kv-app-dialog):not([role="alertdialog"]) {
     width: calc(100vw - 24px) !important;
     max-width: calc(100vw - 24px) !important;
     max-height: calc(var(--kv-vvh, 100dvh) - 28px - env(safe-area-inset-top) - env(safe-area-inset-bottom)) !important;
   }
 
-  /* 11. 中心页（Tasks / Assistants / Knowledge / Notes / Media / Extensions）移动端顶栏避让与排版收敛 */
+  .kv-modal.kv-app-dialog,
+  .kv-modal[role="alertdialog"] {
+    max-width: calc(100vw - 24px);
+    max-height: calc(var(--kv-vvh, 100dvh) - 28px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+  }
+
+  /* 11. 中心页（Tasks / Assistants / Knowledge / Notes / Media）移动端顶栏避让与排版收敛 */
   .chat-center-page.pt-12 {
     padding-top: calc(48px + env(safe-area-inset-top)) !important;
   }

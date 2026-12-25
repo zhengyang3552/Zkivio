@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { ClipboardPaste, Copy, Redo2, Scissors, TextSelect, Undo2 } from 'lucide-react'
+import { markEscapeConsumed, pushEscapeHandler } from '../components/escapeStack'
 import { useT } from '../components/i18n'
 
 export type TextEditAnchor = {
@@ -53,24 +54,23 @@ export function TextEditContextMenu({
     el.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({ preventScroll: true })
   }, [anchor.left, anchor.top])
 
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
+
   useEffect(() => {
     const onPointerDown = (e: MouseEvent) => {
       if (menuRef.current?.contains(e.target as Node)) return
-      onClose()
-    }
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault()
-        onClose()
-      }
+      onCloseRef.current()
     }
     window.addEventListener('mousedown', onPointerDown)
-    window.addEventListener('keydown', onKeyDown)
+    const popEscape = pushEscapeHandler(() => {
+      onCloseRef.current()
+    })
     return () => {
       window.removeEventListener('mousedown', onPointerDown)
-      window.removeEventListener('keydown', onKeyDown)
+      popEscape()
     }
-  }, [onClose])
+  }, [])
 
   const run = (action: () => void) => {
     onClose()
@@ -83,12 +83,14 @@ export function TextEditContextMenu({
       className="kv-menu chat-motion-popover fixed z-[1000] min-w-[168px]"
       style={{ left: pos.left, top: pos.top }}
       role="menu"
+      data-own-escape=""
       data-tauri-drag-region="false"
       onContextMenu={(event) => { event.preventDefault(); event.stopPropagation() }}
       onKeyDown={(event) => {
         if (event.key === 'Escape') {
           event.preventDefault()
           event.stopPropagation()
+          markEscapeConsumed()
           onClose()
           return
         }

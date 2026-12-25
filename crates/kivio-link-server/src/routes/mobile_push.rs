@@ -425,7 +425,7 @@ pub(super) async fn publish(
         || event.exp <= now
         || !matches!(
             event.kind.as_str(),
-            "completed" | "interrupted" | "failed" | "approval" | "question"
+            "completed" | "interrupted" | "failed" | "approval" | "question" | "dismiss"
         )
         || event.ciphertext.len() > 5500
     {
@@ -462,14 +462,20 @@ pub(super) async fn publish(
                 return Err(invalid());
             }
             let base = configured();
-            let key = (event.route.clone(), event.notice.clone());
+            let delivery_id = if event.kind == "dismiss" {
+                format!("dismiss:{}", event.notice)
+            } else {
+                event.notice.clone()
+            };
+            let key = (event.route.clone(), delivery_id);
+            let dedupe_id = key.1.clone();
             let option = registry.read(state, |file| {
                 let device = file
                     .routes
                     .iter()
                     .find(|r| r.id == event.route && r.matches(&link, &event.device))
                     .ok_or_else(disabled)?;
-                if device.delivered.iter().any(|(id, _)| id == &event.notice) {
+                if device.delivered.iter().any(|(id, _)| id == &dedupe_id) {
                     return Ok(None);
                 }
                 let sender = match device.channel.as_str() {

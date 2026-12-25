@@ -657,6 +657,12 @@ async fn empty_reply_to_a_delivered_notice_keeps_the_answer_without_error() {
         .filter_map(|s| s.text.as_deref())
         .collect();
     assert_eq!(texts, ["final answer"]);
+    assert_eq!(result.content, "final answer");
+    assert!(result
+        .history
+        .context()
+        .iter()
+        .any(|m| m.text_content() == "final answer"));
 }
 
 #[tokio::test]

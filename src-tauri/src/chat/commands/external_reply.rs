@@ -67,11 +67,11 @@ pub(crate) async fn persist_visible_history_transition(
 pub(crate) struct ExternalRun<'a> {
     reply: ChatReplyGuard<'a>,
     delivering: AtomicBool,
+    protocol: parking_lot::Mutex<Option<(String, RegisteredRunGuard)>>,
 }
 
 pub(crate) struct ExternalReplyStream {
     pub(crate) message_id: String,
-    guard: RegisteredRunGuard,
     baseline: Option<
         crate::host::async_runtime::JoinHandle<Option<crate::chat::turn_diff::TurnDiffBaseline>>,
     >,
@@ -82,6 +82,7 @@ impl<'a> ExternalRun<'a> {
         Self {
             reply,
             delivering: AtomicBool::new(false),
+            protocol: parking_lot::Mutex::new(None),
         }
     }
 
@@ -93,14 +94,46 @@ impl<'a> ExternalRun<'a> {
         self.reply.run_id()
     }
 
+    fn stage_protocol(
+        &self,
+        app: &AppHandle,
+        conversation: &Conversation,
+    ) -> Result<String, String> {
+        let mut slot = self.protocol.lock();
+        if let Some((message_id, _)) = slot.as_ref() {
+            return Ok(message_id.clone());
+        }
+        let message_id = format!("msg_{}", Uuid::new_v4());
+        let guard = self.reply.register_single(app, conversation, &message_id)?;
+        *slot = Some((message_id.clone(), guard));
+        Ok(message_id)
+    }
+
+    fn take_protocol_guard(&self) -> Option<(String, RegisteredRunGuard)> {
+        self.protocol.lock().take()
+    }
+
+    fn settle_uncommitted(
+        &self,
+        app: &AppHandle,
+        conversation_id: &str,
+        revision: u64,
+        reason: &str,
+    ) {
+        if let Some((message_id, mut guard)) = self.take_protocol_guard() {
+            guard.defer_terminal();
+            crate::chat::protocol::close_committed_run_journal(app, conversation_id, &message_id);
+            crate::chat::protocol::finish_run(app, self.run_id(), reason, "", revision);
+        }
+    }
+
     pub(crate) fn open_stream(
         &self,
         app: &AppHandle,
         conversation: &Conversation,
         cwd: Option<&Path>,
     ) -> Result<ExternalReplyStream, String> {
-        let message_id = format!("msg_{}", Uuid::new_v4());
-        let guard = self.reply.register_single(app, conversation, &message_id)?;
+        let message_id = self.stage_protocol(app, conversation)?;
         let baseline = cwd.and_then(|cwd| {
             crate::chat::turn_diff::spawn_baseline(
                 &conversation.id,
@@ -110,7 +143,6 @@ impl<'a> ExternalRun<'a> {
         });
         Ok(ExternalReplyStream {
             message_id,
-            guard,
             baseline,
         })
     }
@@ -160,21 +192,15 @@ pub async fn run_external_cli_slash_command(
     if !is_cli_slash_input(slash_command) {
         return Err("外部 CLI slash 命令必须以 / 开头".to_string());
     }
-    let _bot_activity = conversation
-        .bot_id
-        .as_deref()
-        .map(|bot_id| {
-            crate::bots::service(app)
-                .inner()
-                .begin_activity(bot_id, &conversation.id)
-        })
-        .transpose()?;
-    let bot_guard = conversation
+    let trimmed_bot_id = conversation
         .bot_id
         .as_deref()
         .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(|id| (id.to_string(), conversation.id.clone()));
+        .filter(|id| !id.is_empty());
+    let mut bot_activity = trimmed_bot_id
+        .map(|bot_id| crate::bots::begin_activity(app, bot_id, &conversation.id))
+        .transpose()?;
+    let bot_guard = trimmed_bot_id.map(|id| (id.to_string(), conversation.id.clone()));
     if let Some((ref bot_id, ref conv_id)) = bot_guard {
         crate::bots::runtime::on_bot_turn_started(app, bot_id, conv_id);
     }
@@ -191,6 +217,9 @@ pub async fn run_external_cli_slash_command(
     )
     .await;
     if let Some((bot_id, conv_id)) = bot_guard {
+        if let Some(activity) = bot_activity.take() {
+            activity.release_for_emit();
+        }
         let ok = matches!(res, Ok(ExternalCliTurnOutcome::Completed));
         crate::bots::runtime::on_bot_turn_finished(app, &bot_id, &conv_id, None, ok);
     }
@@ -252,6 +281,8 @@ pub(crate) async fn run_external_cli_reply_in(
         })
         .await?;
     let cancellation = lease.cancel_on_drop();
+    crate::chat::draft_journal::ensure_run_can_start(app, &conversation.id)?;
+    turn.stage_protocol(app, conversation)?;
     let conversation_id = conversation.id.clone();
     let request_user_id = (entry == AgentRunEntry::Send
         && !is_cli_slash_input(latest_user_message))
@@ -290,7 +321,7 @@ pub(crate) async fn run_external_cli_reply_in(
                 &settings,
                 conversation,
                 output,
-                &turn.reply,
+                &turn,
                 active_skill_id,
                 title_from_first_user,
                 entry,
@@ -299,10 +330,22 @@ pub(crate) async fn run_external_cli_reply_in(
             .await
         }),
     );
-    let result = turn
-        .drive(state, &conversation_id, &lease, run)
-        .await
-        .ok_or_else(|| "cancelled".to_owned())?;
+    let result = match turn.drive(state, &conversation_id, &lease, run).await {
+        Some(Ok(outcome)) => Ok(outcome),
+        Some(Err(err)) => {
+            let reason = if is_cancellation(&err) {
+                "cancelled"
+            } else {
+                err.as_str()
+            };
+            turn.settle_uncommitted(app, &conversation_id, conversation.revision, reason);
+            Err(err)
+        }
+        None => {
+            turn.settle_uncommitted(app, &conversation_id, conversation.revision, "cancelled");
+            return Err("cancelled".to_owned());
+        }
+    };
     if result
         .as_ref()
         .is_err_and(|error| turn.failed_before_delivery(error))
@@ -336,7 +379,7 @@ async fn commit_external_reply(
     settings: &Settings,
     conversation: &mut Conversation,
     output: ExternalTurnOutput,
-    reply: &ChatReplyGuard<'_>,
+    turn: &ExternalRun<'_>,
     active_skill_id: Option<&str>,
     title_from_first_user: Option<&str>,
     entry: AgentRunEntry,
@@ -360,10 +403,13 @@ async fn commit_external_reply(
     } = output;
     let ExternalReplyStream {
         message_id,
-        mut guard,
         baseline,
     } = stream;
-    let run_id = reply.run_id();
+    let run_id = turn.run_id();
+    let mut guard = turn
+        .take_protocol_guard()
+        .map(|(_, guard)| guard)
+        .unwrap_or_else(|| RegisteredRunGuard::new(app, run_id, conversation.revision));
     let status = match &outcome {
         ExternalCliTurnOutcome::Completed => "completed",
         ExternalCliTurnOutcome::Cancelled => "cancelled",

@@ -7,8 +7,8 @@ import { Button, IconButton } from '../../components/Button'
 import { notifyError } from '../../components/appNoticeStore'
 import { confirmDialog } from '../../components/dialogQueue'
 import type { Lang } from '../../components/i18n'
-import { HtmlFrame } from '../HtmlFrame'
-import { htmlThemeCss } from '../htmlPreviewTheme'
+import { HtmlFrame } from '../markdown/HtmlFrame'
+import { htmlThemeCss } from '../markdown/htmlPreviewTheme'
 import { botErrorMessage } from './botsStore'
 
 const EMPTY_PAGES: BotPageSummary[] = []

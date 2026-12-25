@@ -1,21 +1,30 @@
-use std::{collections::HashMap, fs, path::Path, time::Duration};
+//! Thin Tauri commands and host tool-dispatch glue around `kivio_tools::mcp::registry`.
 
 use crate::host::{AppHandle, Manager, State};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{
     chat::types::ToolCallStatus,
-    native_tools::{
-        resolve_tool_write_path, FileMutationResult, NativeToolWorkspace, ReadFileResult,
-    },
-    settings::{ChatMcpServer, Settings, WebSearchProvider},
+    native_tools::{resolve_tool_write_path, NativeToolWorkspace},
+    settings::ChatMcpServer,
     state::AppState,
 };
 
 use super::types::{
     list_native_builtin_tool_defs, mcp_tool_visible_to, mixer_generate_image_tool_for,
-    native_skill_tools, tool_definition_from_mcp, ChatToolDefinition, McpToolCallResult,
+    tool_definition_from_mcp, ChatToolDefinition, McpToolCallResult,
+};
+
+pub use kivio_tools::mcp::registry::{
+    eligible_mcp_servers, extract_mcp_app_resource, file_mutation_tool_result,
+    find_runtime_mcp_server, list_server_tools, list_skill_tool_defs,
+    mcp_server_is_runtime_eligible, mcp_server_tool_enabled, read_file_tool_result,
+    select_warmup_servers, skill_runtime_tools_enabled, tools_from_mcp,
+    unavailable_mcp_servers_note, web_fetch_configured, web_search_configured,
+    web_search_provider_configured, CliImportScan, CliMcpGroup, ConnectorToolInfo,
+    EnabledToolCatalog, McpAppLoadedResource, McpImportResult, McpListToolsResult, McpTestResult,
+    COLD_TOOL_LIST_TIMEOUT, WARM_TOOL_LIST_TIMEOUT,
 };
 
 #[derive(Clone)]
@@ -71,45 +80,14 @@ impl<'a> NativeToolContext<'a> {
             plan_state: ctx.plan_state,
             mcp_tool_ids: ctx.mcp_tool_ids,
             mcp_server_ids: ctx.mcp_server_ids,
-            approval_policy: ctx.approval_policy,
+            approval_policy: ctx.bot_tools.map_or(ctx.approval_policy, |bot| {
+                bot.effective_approval(ctx.approval_policy)
+            }),
             interactive_host: ctx.interactive_host,
             vault_environment: ctx.vault_environment,
             vault_redactions: ctx.vault_redactions,
         }
     }
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct McpListToolsResult {
-    pub success: bool,
-    pub tools: Vec<ChatToolDefinition>,
-    pub error: Option<String>,
-    pub discovery_pending: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct McpTestResult {
-    pub success: bool,
-    pub tools: Vec<ChatToolDefinition>,
-    pub error: Option<String>,
-    pub icons: Vec<super::icons::McpIconImage>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct McpImportResult {
-    pub success: bool,
-    pub servers: Vec<ChatMcpServer>,
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Default)]
-pub struct EnabledToolCatalog {
-    pub tools: Vec<ChatToolDefinition>,
-    pub unavailable_mcp_servers: Vec<String>,
-    pub discovery_pending: bool,
 }
 
 #[cfg_attr(feature = "desktop", tauri::command)]
@@ -241,12 +219,6 @@ async fn collect_display_mcp_tool_defs(
 
 /// Discover the enabled MCP servers once. A live schema is preferred; when a
 /// connection fails, one matching last-known schema is the only fallback.
-/// There is deliberately no aggregate tool-list cache: connected sessions
-/// already retain their schema, and failed sessions already have reconnect
-/// backoff, so another cache only creates stale-state invalidation paths.
-///
-/// 有快照的服务使用 [`WARM_TOOL_LIST_TIMEOUT`] 快速回退；首次发现使用完整连接预算。
-/// 各服务并行且有界，超时与失败同路降级到落盘快照 / unavailable。
 pub(crate) async fn collect_enabled_mcp_tool_defs(
     state: &AppState,
     sink: super::manager::McpEventSink<'_>,
@@ -285,17 +257,6 @@ pub(crate) async fn collect_enabled_mcp_tool_defs(
     (tools, unavailable)
 }
 
-/// 有匹配快照时快速回退。没有快照的首次使用必须允许完整握手和发现，
-/// 否则按需连接会把正常但启动超过 3 秒的服务排除在首轮工具列表之外。
-pub(crate) const WARM_TOOL_LIST_TIMEOUT: Duration = Duration::from_secs(3);
-const COLD_TOOL_LIST_TIMEOUT: Duration = Duration::from_secs(
-    super::conn::HANDSHAKE_TIMEOUT.as_secs() + super::conn::LIST_TOOLS_TIMEOUT.as_secs(),
-);
-
-/// 有界等待的现场 listing。生产路径（sink 带 AppHandle）把 listing spawn 成独立后台任务，
-/// 超时只**放弃等待、不取消任务**——慢 server 后台继续连完，成功后 `remember_mcp_tools`
-/// 写快照 + emit Connected，下一轮直接可用。无 AppHandle（单测 / headless sink）拿不到
-/// `'static` 的状态引用，退化为对 future 本体 timeout（超时即取消，对测试语义足够）。
 async fn list_tools_bounded(
     state: &AppState,
     sink: super::manager::McpEventSink<'_>,
@@ -334,23 +295,6 @@ async fn list_tools_bounded(
     }
 }
 
-/// 预热目标筛选：None = 全部 runtime-eligible 的 server；Some = 其中 id 命中的子集。
-/// 停用 / 全局工具开关关闭的 server 一律不预热。
-fn select_warmup_servers(
-    settings: &crate::settings::Settings,
-    server_ids: Option<&[String]>,
-) -> Vec<ChatMcpServer> {
-    eligible_mcp_servers(settings)
-        .into_iter()
-        .filter(|server| server_ids.is_none_or(|ids| ids.iter().any(|id| id == &server.id)))
-        .cloned()
-        .collect()
-}
-
-/// 后台预热 MCP 连接：对指定（None = 全部启用）的 server 各自发起一次「连接 + tools/list」。
-/// fire-and-forget：立即返回 Ok，结果经 `mcp-server-state` 事件推送呈现（连接中 → 已连接/错误）；
-/// 成功的 tools/list 会顺手写内存 + 落盘快照。连接池单飞门闩保证与手动「测试连接」/
-/// 对话触发的连接并发无害；单个 server 失败只打日志 + emit Error，不影响其他 server。
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_mcp_warmup(
     app: AppHandle,
@@ -370,27 +314,6 @@ pub async fn chat_mcp_warmup(
     Ok(())
 }
 
-/// Apply the server's explicit per-tool setting and SEP-1865 visibility filter.
-/// Tools with `_meta.ui.visibility` omitting `"model"` stay hidden from the LLM
-/// while remaining callable by same-server MCP App views via `mcp_app_call_tool`.
-pub(crate) fn tools_from_mcp(
-    server: &ChatMcpServer,
-    tools: Vec<crate::mcp::types::McpTool>,
-) -> Vec<ChatToolDefinition> {
-    tools
-        .into_iter()
-        .filter(|tool| {
-            !crate::mcp::types::is_mcp_app_only_tool(tool)
-                && mcp_server_tool_enabled(server, &tool.name)
-        })
-        .map(|tool| tool_definition_from_mcp(server, tool))
-        .collect()
-}
-
-fn mcp_server_tool_enabled(server: &ChatMcpServer, tool_name: &str) -> bool {
-    server.enabled_tools.is_empty() || server.enabled_tools.iter().any(|name| name == tool_name)
-}
-
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_mcp_test_server(
     app: AppHandle,
@@ -398,7 +321,6 @@ pub async fn chat_mcp_test_server(
     server: ChatMcpServer,
     timeout_ms: Option<u64>,
 ) -> Result<McpTestResult, String> {
-    // tauri command 必须返回 Result 才能用 State<'_, _>；前端仍读 McpTestResult（永不 Err）。
     let manager = state.mcp_manager();
     let prepared = manager.prepare_server_for_test(Some(&app), &server).await;
     let http = crate::api::shared_mcp_http_client();
@@ -430,467 +352,16 @@ pub async fn chat_mcp_test_server(
     })
 }
 
-fn json_scalar_to_string(value: &Value) -> Option<String> {
-    match value {
-        Value::String(s) => Some(s.clone()),
-        Value::Number(n) => Some(n.to_string()),
-        Value::Bool(b) => Some(b.to_string()),
-        _ => None,
-    }
-}
-
-fn json_object_to_string_map(value: Option<&Value>) -> HashMap<String, String> {
-    let Some(map) = value.and_then(Value::as_object) else {
-        return HashMap::new();
-    };
-    map.iter()
-        .filter_map(|(k, v)| {
-            let key = k.trim();
-            if key.is_empty() {
-                return None;
-            }
-            json_scalar_to_string(v).map(|val| (key.to_string(), val))
-        })
-        .collect()
-}
-
-fn toml_table_to_string_map(value: Option<&toml::Value>) -> HashMap<String, String> {
-    let Some(table) = value.and_then(toml::Value::as_table) else {
-        return HashMap::new();
-    };
-    table
-        .iter()
-        .filter_map(|(k, v)| {
-            let key = k.trim();
-            if key.is_empty() {
-                return None;
-            }
-            let rendered = match v {
-                toml::Value::String(s) => Some(s.clone()),
-                toml::Value::Integer(n) => Some(n.to_string()),
-                toml::Value::Float(f) => Some(f.to_string()),
-                toml::Value::Boolean(b) => Some(b.to_string()),
-                _ => None,
-            }?;
-            Some((key.to_string(), rendered))
-        })
-        .collect()
-}
-
-fn parse_cursor_server_entry(name: String, entry: &Value) -> Option<ChatMcpServer> {
-    let obj = entry.as_object()?;
-    let command = obj
-        .get("command")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let args = obj
-        .get("args")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(json_scalar_to_string)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let env = json_object_to_string_map(obj.get("env"));
-    let headers = json_object_to_string_map(obj.get("headers"));
-    let cwd = obj
-        .get("cwd")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let url = obj
-        .get("url")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    let raw_transport = obj
-        .get("transport")
-        .and_then(Value::as_str)
-        .or_else(|| obj.get("type").and_then(Value::as_str));
-    if command.trim().is_empty() && url.is_empty() {
-        return None;
-    }
-    let transport = normalize_imported_transport(raw_transport, &url);
-    Some(imported_mcp_server(
-        name, transport, url, command, args, env, headers, cwd,
-    ))
-}
-
-fn parse_cursor_mcp_servers_from_value(root: &Value) -> Vec<ChatMcpServer> {
-    let Some(map) = root.get("mcpServers").and_then(Value::as_object) else {
-        return Vec::new();
-    };
-    let mut entries: Vec<(&String, &Value)> = map.iter().collect();
-    entries.sort_by(|a, b| a.0.cmp(b.0));
-    entries
-        .into_iter()
-        .filter_map(|(name, value)| parse_cursor_server_entry(name.clone(), value))
-        .collect()
-}
-
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub fn chat_mcp_import_json(path: String) -> McpImportResult {
-    let raw = match fs::read_to_string(&path) {
-        Ok(raw) => raw,
-        Err(err) => {
-            return McpImportResult {
-                success: false,
-                servers: Vec::new(),
-                error: Some(format!("Read mcp.json failed: {err}")),
-            }
-        }
-    };
-    let parsed: Value = match json5::from_str(&raw) {
-        Ok(parsed) => parsed,
-        Err(err) => {
-            return McpImportResult {
-                success: false,
-                servers: Vec::new(),
-                error: Some(format!("Parse mcp.json failed: {err}")),
-            }
-        }
-    };
-
-    let servers = parse_cursor_mcp_servers_from_value(&parsed);
-
-    McpImportResult {
-        success: true,
-        servers,
-        error: None,
-    }
+    kivio_tools::mcp::registry::chat_mcp_import_json(path)
 }
 
-/// 一个 CLI 的 MCP 扫描结果。`available` = 该 CLI 的配置文件存在（与是否解析出
-/// server 无关）；解析失败降级为 `available:true, servers:[]`，不炸整个扫描。
-#[derive(Debug, Clone, Serialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct CliMcpGroup {
-    available: bool,
-    servers: Vec<ChatMcpServer>,
-}
-
-/// 四个本地 CLI（Claude Code / Codex / OpenCode / Pi）的 MCP 扫描结果。
-#[derive(Debug, Clone, Serialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct CliImportScan {
-    claude: CliMcpGroup,
-    codex: CliMcpGroup,
-    opencode: CliMcpGroup,
-    pi: CliMcpGroup,
-}
-
-/// 组装一条导入用的 `ChatMcpServer`：新 uuid、默认停用、无连接器/认证。
-fn imported_mcp_server(
-    name: String,
-    transport: String,
-    url: String,
-    command: String,
-    args: Vec<String>,
-    env: HashMap<String, String>,
-    headers: HashMap<String, String>,
-    cwd: Option<String>,
-) -> ChatMcpServer {
-    ChatMcpServer {
-        id: format!("mcp-{}", uuid::Uuid::new_v4()),
-        name,
-        enabled: false,
-        transport,
-        url,
-        command,
-        args,
-        env,
-        headers,
-        cwd,
-        enabled_tools: Vec::new(),
-        connector_id: None,
-        auth: None,
-    }
-}
-
-/// 读 `~/.claude.json` 顶层 `mcpServers`（schema 同 Cursor mcp.json）。跳过
-/// `projects[*].mcpServers`。文件缺失 → `available:false`；逐条容错解析。
-fn parse_claude_mcp(home: &Path) -> CliMcpGroup {
-    let path = home.join(".claude.json");
-    if !path.exists() {
-        return CliMcpGroup::default();
-    }
-    let servers = fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| json5::from_str::<Value>(&raw).ok())
-        .map(|parsed| parse_cursor_mcp_servers_from_value(&parsed))
-        .unwrap_or_default();
-    CliMcpGroup {
-        available: true,
-        servers,
-    }
-}
-
-/// 读 `~/.codex/config.toml` 的 `[mcp_servers.*]`（同时支持 stdio 与 Streamable HTTP）。
-/// 逐条容错解析，单条格式异常或数字类型 env 值不会拖垮整个文件。
-fn parse_codex_mcp(home: &Path) -> CliMcpGroup {
-    let path = home.join(".codex").join("config.toml");
-    if !path.exists() {
-        return CliMcpGroup::default();
-    }
-    let servers = fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| toml::from_str::<toml::Value>(&raw).ok())
-        .and_then(|root| {
-            root.get("mcp_servers")
-                .and_then(toml::Value::as_table)
-                .cloned()
-        })
-        .map(|table| {
-            let mut entries: Vec<(String, toml::Value)> = table.into_iter().collect();
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
-            entries
-                .into_iter()
-                .filter_map(|(name, value)| {
-                    let tbl = value.as_table()?;
-                    let url = tbl
-                        .get("url")
-                        .and_then(toml::Value::as_str)
-                        .unwrap_or_default()
-                        .trim()
-                        .to_string();
-                    let command = tbl
-                        .get("command")
-                        .and_then(toml::Value::as_str)
-                        .unwrap_or_default()
-                        .trim()
-                        .to_string();
-                    if !url.is_empty() {
-                        let headers = toml_table_to_string_map(
-                            tbl.get("http_headers").or_else(|| tbl.get("headers")),
-                        );
-                        return Some(imported_mcp_server(
-                            name,
-                            "streamable_http".to_string(),
-                            url,
-                            String::new(),
-                            Vec::new(),
-                            HashMap::new(),
-                            headers,
-                            None,
-                        ));
-                    }
-                    if command.is_empty() {
-                        return None;
-                    }
-                    let args = tbl
-                        .get("args")
-                        .and_then(toml::Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|item| match item {
-                                    toml::Value::String(s) => Some(s.clone()),
-                                    toml::Value::Integer(n) => Some(n.to_string()),
-                                    toml::Value::Float(f) => Some(f.to_string()),
-                                    toml::Value::Boolean(b) => Some(b.to_string()),
-                                    _ => None,
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default();
-                    let env = toml_table_to_string_map(tbl.get("env"));
-                    let cwd = tbl
-                        .get("cwd")
-                        .and_then(toml::Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                    Some(imported_mcp_server(
-                        name,
-                        "stdio".to_string(),
-                        String::new(),
-                        command,
-                        args,
-                        env,
-                        HashMap::new(),
-                        cwd,
-                    ))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    CliMcpGroup {
-        available: true,
-        servers,
-    }
-}
-
-/// 读 `~/.config/opencode/opencode.json` 或 `opencode.jsonc` 的 `mcp.*`（local→stdio / remote→http）。
-/// 使用 JSON5 解析器以兼容 JSONC 注释与尾逗号，逐条容错解析。
-fn parse_opencode_mcp(home: &Path) -> CliMcpGroup {
-    let dir = home.join(".config").join("opencode");
-    let path = if dir.join("opencode.json").exists() {
-        dir.join("opencode.json")
-    } else if dir.join("opencode.jsonc").exists() {
-        dir.join("opencode.jsonc")
-    } else {
-        return CliMcpGroup::default();
-    };
-    let servers = fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| json5::from_str::<Value>(&raw).ok())
-        .and_then(|root| root.get("mcp").and_then(Value::as_object).cloned())
-        .map(|map| {
-            let mut entries: Vec<(String, Value)> = map.into_iter().collect();
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
-            entries
-                .into_iter()
-                .filter_map(|(name, value)| {
-                    let obj = value.as_object()?;
-                    let server_type = obj.get("type").and_then(Value::as_str);
-                    let url = obj
-                        .get("url")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .trim()
-                        .to_string();
-                    let is_remote = server_type
-                        .map(|kind| {
-                            kind.eq_ignore_ascii_case("remote")
-                                || kind.eq_ignore_ascii_case("http")
-                                || kind.eq_ignore_ascii_case("sse")
-                                || kind.eq_ignore_ascii_case("streamable_http")
-                                || kind.eq_ignore_ascii_case("streamable-http")
-                        })
-                        .unwrap_or_else(|| !url.is_empty());
-                    if is_remote {
-                        if url.is_empty() {
-                            return None;
-                        }
-                        let headers = json_object_to_string_map(obj.get("headers"));
-                        Some(imported_mcp_server(
-                            name,
-                            "streamable_http".to_string(),
-                            url,
-                            String::new(),
-                            Vec::new(),
-                            HashMap::new(),
-                            headers,
-                            None,
-                        ))
-                    } else {
-                        let (command, args) = match obj.get("command") {
-                            Some(Value::Array(arr)) => {
-                                let mut parts = arr.iter().filter_map(json_scalar_to_string);
-                                let cmd = parts.next().unwrap_or_default();
-                                (cmd, parts.collect::<Vec<_>>())
-                            }
-                            Some(Value::String(cmd)) => (
-                                cmd.clone(),
-                                obj.get("args")
-                                    .and_then(Value::as_array)
-                                    .map(|arr| {
-                                        arr.iter()
-                                            .filter_map(json_scalar_to_string)
-                                            .collect::<Vec<_>>()
-                                    })
-                                    .unwrap_or_default(),
-                            ),
-                            _ => return None,
-                        };
-                        if command.trim().is_empty() {
-                            return None;
-                        }
-                        let env = json_object_to_string_map(
-                            obj.get("environment").or_else(|| obj.get("env")),
-                        );
-                        Some(imported_mcp_server(
-                            name,
-                            "stdio".to_string(),
-                            String::new(),
-                            command,
-                            args,
-                            env,
-                            HashMap::new(),
-                            None,
-                        ))
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    CliMcpGroup {
-        available: true,
-        servers,
-    }
-}
-
-/// 读 Pi 用户级 MCP 配置。自有层认 `PI_CODING_AGENT_DIR`（否则 `~/.pi/agent/mcp.json`），
-/// 再合并 `~/.config/mcp/mcp.json` 与 `~/.agents` 共享层；按优先级去重，单层解析失败跳过。
-fn parse_pi_mcp(home: &Path) -> CliMcpGroup {
-    let agent_dir = std::env::var_os("PI_CODING_AGENT_DIR")
-        .filter(|value| !value.is_empty())
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| home.join(".pi").join("agent"));
-    parse_pi_mcp_layers([
-        agent_dir.join("mcp.json"),
-        home.join(".config").join("mcp").join("mcp.json"),
-        home.join(".agents").join("mcp.json"),
-        home.join(".agents").join("mcp").join("mcp.json"),
-    ])
-}
-
-fn parse_pi_mcp_layers(candidates: impl IntoIterator<Item = std::path::PathBuf>) -> CliMcpGroup {
-    let mut available = false;
-    let mut seen = std::collections::HashSet::new();
-    let mut servers = Vec::new();
-    for path in candidates {
-        if !path.exists() {
-            continue;
-        }
-        available = true;
-        let Some(parsed) = fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| json5::from_str::<Value>(&raw).ok())
-        else {
-            continue;
-        };
-        for server in parse_cursor_mcp_servers_from_value(&parsed) {
-            if !seen.insert(server.name.clone()) {
-                continue;
-            }
-            servers.push(server);
-        }
-    }
-    CliMcpGroup { available, servers }
-}
-
-/// 扫描本机已安装的 Claude Code / Codex / OpenCode / Pi 配置，解析出可导入的
-/// MCP 服务器（按 CLI 分组）。缺配置文件 = 该组 `available:false`；单个 CLI
-/// 解析失败降级为空组，绝不 panic、绝不返回 Err。
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub fn chat_cli_import_scan() -> CliImportScan {
-    let Some(base) = directories::BaseDirs::new() else {
-        return CliImportScan::default();
-    };
-    let home = base.home_dir();
-    CliImportScan {
-        claude: parse_claude_mcp(home),
-        codex: parse_codex_mcp(home),
-        opencode: parse_opencode_mcp(home),
-        pi: parse_pi_mcp(home),
-    }
+    kivio_tools::mcp::registry::chat_cli_import_scan()
 }
 
-/// 单个连接器工具的元信息（名称 + 描述），给连接器详情面板的工具列表用。
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ConnectorToolInfo {
-    pub name: String,
-    pub description: String,
-}
-
-/// 列出某个 MCP server 的工具（含描述）。连接器详情面板用来渲染「工具」列表
-/// 与逐工具允许/停用开关。不按 enabled_tools 过滤——前端需要拿到全部工具名
-/// 才能正确展开/收拢白名单。
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_mcp_list_tool_defs(
     app: AppHandle,
@@ -915,7 +386,6 @@ pub async fn chat_mcp_list_tool_defs(
         .collect())
 }
 
-/// 读取某个 MCP server 的持久连接状态快照（状态点 / handshake 次数 / stderr 尾巴）。
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_mcp_server_status(
     state: State<'_, AppState>,
@@ -924,7 +394,6 @@ pub async fn chat_mcp_server_status(
     Ok(state.mcp_server_state(&server_id).await)
 }
 
-/// 主动断开某个 MCP server 的持久会话（重连按钮）：下次调用透明重连。
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_mcp_reload_server(
     app: AppHandle,
@@ -933,106 +402,6 @@ pub async fn chat_mcp_reload_server(
 ) -> Result<(), String> {
     state.mcp_reload_server(Some(&app), &server_id).await;
     Ok(())
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct McpAppLoadedResource {
-    pub preview_id: String,
-    pub mime_type: String,
-    pub prefers_border: bool,
-}
-
-fn find_runtime_mcp_server(settings: &Settings, server_id: &str) -> Result<ChatMcpServer, String> {
-    if !settings.chat_tools.enabled {
-        return Err("MCP tools are disabled".to_string());
-    }
-    settings
-        .chat_tools
-        .servers
-        .iter()
-        .find(|server| server.id == server_id && mcp_server_is_runtime_eligible(server))
-        .cloned()
-        .ok_or_else(|| "MCP server is disabled or missing".to_string())
-}
-
-fn is_mcp_app_html_mime(mime: Option<&str>) -> bool {
-    match mime.map(str::trim) {
-        None | Some("") => true,
-        Some(value) => {
-            let lower = value.to_ascii_lowercase();
-            lower == "text/html" || lower.starts_with("text/html;")
-        }
-    }
-}
-
-pub(crate) fn extract_mcp_app_resource(
-    contents: &[kivio_agent_sdk::mcp::McpResourceContents],
-) -> Result<(String, String, Option<String>, bool), String> {
-    use base64::Engine as _;
-    use kivio_agent_sdk::mcp::McpResourceContents;
-
-    let item = contents
-        .first()
-        .ok_or_else(|| "MCP App resource returned empty contents".to_string())?;
-    let (html, mime_type, meta) = match item {
-        McpResourceContents::Text {
-            mime_type,
-            text,
-            meta,
-            ..
-        } => {
-            if !is_mcp_app_html_mime(mime_type.as_deref()) {
-                return Err(format!(
-                    "Unsupported MCP App MIME type: {}",
-                    mime_type.as_deref().unwrap_or("")
-                ));
-            }
-            (
-                text.clone(),
-                mime_type
-                    .clone()
-                    .filter(|value| !value.trim().is_empty())
-                    .unwrap_or_else(|| "text/html;profile=mcp-app".to_string()),
-                meta.as_ref(),
-            )
-        }
-        McpResourceContents::Blob {
-            mime_type,
-            blob,
-            meta,
-            ..
-        } => {
-            if !is_mcp_app_html_mime(mime_type.as_deref()) {
-                return Err(format!(
-                    "Unsupported MCP App MIME type: {}",
-                    mime_type.as_deref().unwrap_or("")
-                ));
-            }
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(blob.trim())
-                .map_err(|error| format!("Invalid MCP App base64 resource: {error}"))?;
-            let text = String::from_utf8(bytes)
-                .map_err(|error| format!("MCP App resource is not valid UTF-8 HTML: {error}"))?;
-            (
-                text,
-                mime_type
-                    .clone()
-                    .filter(|value| !value.trim().is_empty())
-                    .unwrap_or_else(|| "text/html;profile=mcp-app".to_string()),
-                meta.as_ref(),
-            )
-        }
-    };
-    let ui_meta = meta.and_then(|value| value.get("ui"));
-    let csp = Some(crate::html_preview::build_mcp_app_csp(
-        ui_meta.and_then(|ui| ui.get("csp")),
-    ));
-    let prefers_border = ui_meta
-        .and_then(|ui| ui.get("prefersBorder"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    Ok((html, mime_type, csp, prefers_border))
 }
 
 #[derive(Deserialize)]
@@ -1237,7 +606,6 @@ pub async fn call_tool(
             });
         }
     };
-    // 走持久连接池：复用长连接、liveness 探活 + 透明重连、按 server_id 隔离。
     let mut result = state
         .mcp_manager()
         .mcp_call_tool(
@@ -1250,10 +618,6 @@ pub async fn call_tool(
         )
         .await?;
     crate::chat::tool_output::redact_mcp_output(&mut result, redactions);
-    // R1：MCP 工具结果里的图片 artifact 直达模型——vision 主模型直喂原图，
-    // 纯文本主模型走辅助视觉模型审查向分析（R2）。通用于所有 MCP server，非
-    // officecli 专属；无 native_ctx（如独立调用场景）时无法解析会话 provider/
-    // model，直接跳过，保留 client.rs 生成的 `[image: <mime>]` 占位符。
     if let Some(ctx) = native_ctx.as_ref() {
         crate::chat::commands::attach_image_artifacts_for_model(
             app,
@@ -1266,7 +630,6 @@ pub async fn call_tool(
         )
         .await;
     }
-    // OfficeCLI 插件：文档写/改成功后默认拉起 live preview（浏览器实时看）
     #[cfg(feature = "desktop")]
     if let Some(note) =
         crate::plugins::note_after_officecli_tool(app, state, tool, &arguments, &result)
@@ -1278,175 +641,6 @@ pub async fn call_tool(
         }
     }
     Ok(result)
-}
-
-/// 一次性列出某个 server 的工具。给设置页的「测试连接」按钮用 —— 测的是**还没保存**
-/// 的草稿配置，所以刻意不进连接池。
-///
-/// 整体套一层超时：rmcp 的握手本身不带超时，死服务器会把设置页挂死。这里取消 future
-/// 是安全的（连接建完就拆，握手和 tools/list 都是幂等读），和 `tools/call` 不同。
-async fn list_server_tools(
-    http: &reqwest::Client,
-    server: &ChatMcpServer,
-    timeout_ms: u64,
-) -> Result<(Vec<ChatToolDefinition>, Vec<super::icons::McpIconImage>), String> {
-    let (tools, info) = tokio::time::timeout(
-        Duration::from_millis(timeout_ms.max(1_000)),
-        super::conn::inspect_server_once(server, http),
-    )
-    .await
-    .map_err(|_| format!("MCP connection to {} timed out", server.name))??;
-    let icons = if let Some(info) = info {
-        // Only remote Streamable HTTP servers may fetch same-origin remote icons; stdio servers
-        // are limited to inline `data:` icons to prevent SSRF via `website_url`.
-        let origin = if server.transport == "streamable_http" {
-            Some(server.url.as_str())
-        } else {
-            None
-        };
-        super::icons::load_icons(info.icons.as_deref().unwrap_or_default(), origin).await
-    } else {
-        Vec::new()
-    };
-    Ok((tools_from_mcp(server, tools), icons))
-}
-
-fn normalize_imported_transport(raw_transport: Option<&str>, url: &str) -> String {
-    let raw = raw_transport
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    if raw == "stdio" {
-        "stdio".to_string()
-    } else if matches!(
-        raw.as_str(),
-        "http" | "sse" | "streamable_http" | "streamable-http"
-    ) || !url.trim().is_empty()
-    {
-        "streamable_http".to_string()
-    } else {
-        "stdio".to_string()
-    }
-}
-
-pub(crate) fn mcp_server_is_runtime_eligible(server: &ChatMcpServer) -> bool {
-    if !server.enabled || crate::app_mcp::is_reserved_server_name(server.id.trim()) {
-        return false;
-    }
-    // Package ownership must be resolved before the broader catalog-plugin prefix.
-    // Use the same owner switch as package skills and lifecycle reconciliation.
-    if let Some(package_id) = server
-        .connector_id
-        .as_deref()
-        .and_then(|connector_id| connector_id.strip_prefix("plugin:package:"))
-    {
-        return crate::plugins::packages::owner_enabled(package_id);
-    }
-    if let Some(plugin_id) = server
-        .connector_id
-        .as_deref()
-        .and_then(|connector_id| connector_id.strip_prefix("plugin:"))
-    {
-        return crate::plugins::is_enabled(plugin_id) && crate::plugins::is_installed(plugin_id);
-    }
-    true
-}
-
-fn eligible_mcp_servers(settings: &crate::settings::Settings) -> Vec<&ChatMcpServer> {
-    if !settings.chat_tools.enabled {
-        return Vec::new();
-    }
-    settings
-        .chat_tools
-        .servers
-        .iter()
-        .filter(|server| mcp_server_is_runtime_eligible(server))
-        .collect()
-}
-
-/// 从未成功连接过（Error 态且无缓存工具）的已启用 server 说明，注入系统提示词：
-/// 让模型知道这些 server 已配置但当前不可用，而不是"不存在"。无此类 server ⇒ None。
-pub fn unavailable_mcp_servers_note(names: &[String]) -> Option<String> {
-    if names.is_empty() {
-        return None;
-    }
-    Some(format!(
-        "MCP servers configured but currently unreachable (connection failed, tools unavailable): {}. \
-         If the user asks about these tools, tell them the server is configured but failing to \
-         connect (they can check it in Settings) ? do not claim the tool does not exist.",
-        names.join(", ")
-    ))
-}
-
-fn tinyfish_mcp_configured(settings: &crate::settings::Settings) -> bool {
-    let url = settings.lens.web_search.tinyfish_mcp_url.trim();
-    if url.is_empty() {
-        return false;
-    }
-    if settings
-        .lens
-        .web_search
-        .tinyfish_mcp_auth
-        .as_ref()
-        .is_some_and(|auth| !auth.access_token.trim().is_empty())
-    {
-        return true;
-    }
-    let normalized = url.trim_end_matches('/');
-    settings.chat_tools.servers.iter().any(|server| {
-        if server.url.trim().trim_end_matches('/') != normalized {
-            return false;
-        }
-        server
-            .headers
-            .get("Authorization")
-            .is_some_and(|value| !value.trim().is_empty())
-            || server
-                .auth
-                .as_ref()
-                .is_some_and(|auth| !auth.access_token.trim().is_empty())
-    })
-}
-
-pub(crate) fn web_search_provider_configured(
-    settings: &crate::settings::Settings,
-    provider: WebSearchProvider,
-) -> bool {
-    match provider {
-        WebSearchProvider::Tavily => !settings.lens.web_search.tavily_api_key.trim().is_empty(),
-        WebSearchProvider::Exa => !settings.lens.web_search.exa_api_key.trim().is_empty(),
-        WebSearchProvider::ExaMcp => !settings.lens.web_search.exa_mcp_url.trim().is_empty(),
-        WebSearchProvider::Ollama => !settings.lens.web_search.ollama_api_key.trim().is_empty(),
-        WebSearchProvider::Grok => !settings.lens.web_search.grok_api_key.trim().is_empty(),
-        WebSearchProvider::Deepseek => !settings.lens.web_search.deepseek_api_key.trim().is_empty(),
-        WebSearchProvider::Brave => !settings.lens.web_search.brave_api_key.trim().is_empty(),
-        WebSearchProvider::Serper => !settings.lens.web_search.serper_api_key.trim().is_empty(),
-        WebSearchProvider::Bocha => !settings.lens.web_search.bocha_api_key.trim().is_empty(),
-        WebSearchProvider::Zhipu => !settings.lens.web_search.zhipu_api_key.trim().is_empty(),
-        WebSearchProvider::Tinyfish => !settings.lens.web_search.tinyfish_api_key.trim().is_empty(),
-        WebSearchProvider::TinyfishMcp => tinyfish_mcp_configured(settings),
-        WebSearchProvider::Searxng => !settings.lens.web_search.searxng_base_url.trim().is_empty(),
-        WebSearchProvider::Kimi => !settings.lens.web_search.kimi_api_key.trim().is_empty(),
-        // Keyless public endpoint: always usable.
-        WebSearchProvider::Keenable => true,
-        WebSearchProvider::Specstream => !settings
-            .lens
-            .web_search
-            .specstream_api_key
-            .trim()
-            .is_empty(),
-        WebSearchProvider::Sofya => !settings.lens.web_search.sofya_api_key.trim().is_empty(),
-        WebSearchProvider::Unknown => false,
-    }
-}
-
-pub(crate) fn web_search_configured(settings: &crate::settings::Settings) -> bool {
-    web_search_provider_configured(settings, settings.lens.web_search.provider)
-}
-
-pub(crate) fn web_fetch_configured(settings: &crate::settings::Settings) -> bool {
-    crate::web_search::resolved_fetch_provider(&settings.lens.web_search)
-        .is_some_and(|provider| web_search_provider_configured(settings, provider))
 }
 
 async fn call_mixer_tool(
@@ -1499,7 +693,7 @@ async fn call_skill_tool(
         .registry()
         .find(&skill_name)
         .ok_or_else(|| format!("Skill not found: {skill_name}"))?;
-    if let Some(err) = crate::settings::skill_global_unavailable_error(
+    if let Some(err) = crate::skills::skill_global_unavailable_error(
         &settings.chat_tools,
         &record.meta.id,
         &skill_name,
@@ -1521,18 +715,6 @@ async fn call_skill_tool(
     })
 }
 
-pub fn skill_runtime_tools_enabled(settings: &crate::settings::Settings) -> bool {
-    settings.chat_tools.native_tools.skill_runtime
-}
-
-pub fn list_skill_tool_defs(settings: &crate::settings::Settings) -> Vec<ChatToolDefinition> {
-    if skill_runtime_tools_enabled(settings) {
-        native_skill_tools()
-    } else {
-        Vec::new()
-    }
-}
-
 async fn call_native_tool(
     app: &AppHandle,
     state: &AppState,
@@ -1549,9 +731,6 @@ async fn call_native_tool(
         return Err(format!("Unknown native tool: {}", tool.name));
     };
 
-    // Conversation-scoped tools (todo) run before workspace resolution: they
-    // only need the conversation id and must not fail when the conversation
-    // project cannot be resolved.
     if let NativeToolCall::Conversation(handler) = &entry.call {
         let ctx = native_ctx
             .as_ref()
@@ -1573,8 +752,6 @@ async fn call_native_tool(
         return Ok(result);
     }
     if let NativeToolCall::SubAgent(handler) = &entry.call {
-        // Sub-agent management tools manage agents, not files: dispatch before
-        // workspace resolution with the parent run context.
         let ctx = native_ctx
             .as_ref()
             .ok_or_else(|| format!("{} requires an agent context", entry.name))?;
@@ -1587,8 +764,6 @@ async fn call_native_tool(
         .await;
     }
     if matches!(entry.call, NativeToolCall::HostMediated) {
-        // ask_user is host-mediated in chat/agent/execute.rs and must never
-        // reach the registry dispatcher; keep the legacy fallback wording.
         return Err(format!("Unknown native tool: {}", tool.name));
     }
 
@@ -1793,9 +968,6 @@ async fn call_native_tool(
     Ok(result)
 }
 
-/// Runs a file mutation tool on the blocking thread pool so in-process path
-/// lock waits (`Condvar::wait`) and large synchronous IO do not stall tokio
-/// runtime workers.
 async fn run_blocking_file_mutation<T, F>(
     workspace: &NativeToolWorkspace,
     arguments: &Value,
@@ -1812,27 +984,6 @@ where
         .map_err(|err| format!("File mutation task failed: {err}"))?
 }
 
-pub fn file_mutation_tool_result(result: FileMutationResult) -> Result<McpToolCallResult, String> {
-    let content = result.model_content();
-    let is_error = !result.ok;
-    let structured = serde_json::to_value(&result)
-        .map_err(|err| format!("Serialize file mutation result failed: {err}"))?;
-    Ok(McpToolCallResult {
-        content,
-        is_error,
-        raw: structured.clone(),
-        artifacts: Vec::new(),
-        structured_content: Some(structured),
-        follow_up_user_messages: Vec::new(),
-    })
-}
-
-/// Build a downloadable file-card artifact when an ordinary-chat `write` resolves
-/// inside that conversation's workbench. Returns `None` for project/external/temp
-/// writes and for standalone calls
-/// without a conversation context. Re-resolves the write path the same way
-/// `write_file` did (pure path resolution, no IO) so the absolute on-disk path
-/// is reliable across project vs. global workspaces.
 fn delivery_artifact_for_write(
     workspace: &NativeToolWorkspace,
     arguments: &Value,
@@ -1846,64 +997,6 @@ fn delivery_artifact_for_write(
         return None;
     }
     crate::native_tools::build_delivery_artifact_for_path(&resolved).ok()
-}
-
-pub fn read_file_tool_result(result: ReadFileResult) -> Result<McpToolCallResult, String> {
-    // structured_content 保留完整 ReadFileResult 给前端 ToolCallBlock 渲染（不变）。
-    let structured = serde_json::to_value(&result)
-        .map_err(|err| format!("Serialize read_file result failed: {err}"))?;
-    // 模型看到的 content 改成 cat -n 风格（`行号\t内容` + 精简头），行号便于模型引用并构造
-    // 后续 edit_file。行号仅供参考、不属于文件内容；read_file/edit_file 描述里已说明
-    // old_string 不要带行号前缀。
-    let content = format_read_file_for_model(&result);
-    Ok(McpToolCallResult {
-        content,
-        is_error: false,
-        raw: structured.clone(),
-        artifacts: Vec::new(),
-        structured_content: Some(structured),
-        follow_up_user_messages: Vec::new(),
-    })
-}
-
-/// 把 ReadFileResult 渲染成模型友好的 `cat -n` 文本：一行精简元数据头 + `右对齐行号\t原文`，
-/// 续读通知贴在**末尾**（对齐 pi）：模型读完一页，最后一眼看到的就是「用 offset=N 继续」，
-/// 不会被两千行正文冲掉。没截断就没有尾注。
-fn format_read_file_for_model(result: &ReadFileResult) -> String {
-    let mut out = format!(
-        "{} — lines {}-{} of {}",
-        result.path, result.start_line, result.end_line, result.total_lines
-    );
-    if !result.content.is_empty() {
-        let start = result.start_line.max(1);
-        out.push('\n');
-        let numbered: Vec<String> = result
-            .content
-            .lines()
-            .enumerate()
-            .map(|(i, line)| format!("{:>6}\t{}", start + i, line))
-            .collect();
-        out.push_str(&numbered.join("\n"));
-    }
-    let footer = read_continuation_footer(result);
-    if !footer.is_empty() {
-        out.push_str("\n\n");
-        out.push_str(&footer);
-    }
-    out
-}
-
-/// 尾注正文：优先用 `read_file` 产出的通知（已含触顶原因）；截断了却没通知时兜底给一句
-/// 最简的「用 offset=N 继续」，保证「截断必有下一步」这条契约不依赖上游。
-fn read_continuation_footer(result: &ReadFileResult) -> String {
-    if !result.warnings.is_empty() {
-        return result.warnings.join("\n");
-    }
-    match (result.truncated, result.next_offset) {
-        (true, Some(next)) => format!("[More lines in file. Use offset={next} to continue.]"),
-        (true, None) => "[Output truncated.]".to_string(),
-        (false, _) => String::new(),
-    }
 }
 
 pub(crate) async fn resolve_native_workspace(
@@ -1958,6 +1051,29 @@ pub(crate) async fn resolve_native_workspace(
 
 #[cfg(test)]
 mod tests {
+    use std::{collections::HashMap, fs, path::Path};
+
+    use super::*;
+
+    fn enabled_server(id: &str) -> ChatMcpServer {
+        ChatMcpServer {
+            id: id.into(),
+            name: id.into(),
+            enabled: true,
+            transport: "stdio".into(),
+            command: "echo".into(),
+            ..Default::default()
+        }
+    }
+
+    fn settings_with_servers(servers: Vec<ChatMcpServer>) -> crate::settings::Settings {
+        crate::host_wiring::install_all_hosts();
+        let mut settings = crate::settings::Settings::default();
+        settings.chat_tools.enabled = true;
+        settings.chat_tools.servers = servers;
+        settings
+    }
+
     #[test]
     fn mcp_grants_keep_exposed_tools_separate_from_server_authority() {
         let mut first = crate::mcp::types::native_read_file_tool();
@@ -2053,7 +1169,7 @@ mod tests {
             ..Default::default()
         };
         let state = crate::state::test_app_state();
-        crate::settings::update_settings_in_memory(&state, |settings| {
+        crate::state::update_settings_in_memory(&state, |settings| {
             settings.chat_tools.enabled = true;
             settings.chat_tools.servers = vec![server.clone()];
             Ok(())
@@ -2177,7 +1293,7 @@ mod tests {
             )
             .await
             .is_err());
-            crate::settings::update_settings_in_memory(&state, |settings| {
+            crate::state::update_settings_in_memory(&state, |settings| {
                 settings.chat_tools.enabled = false;
                 Ok(())
             })
@@ -2192,7 +1308,7 @@ mod tests {
             )
             .await
             .is_err());
-            crate::settings::update_settings_in_memory(&state, |settings| {
+            crate::state::update_settings_in_memory(&state, |settings| {
                 settings.chat_tools.enabled = true;
                 settings.chat_tools.servers[0].enabled = false;
                 Ok(())
@@ -2213,57 +1329,6 @@ mod tests {
             let _ = fs::remove_dir_all(&state.usage_dir);
         });
     }
-
-    #[test]
-    fn successful_file_receipt_omits_code_but_preserves_disk_and_review() {
-        let dir = tempfile::tempdir().unwrap();
-        let workspace = crate::native_tools::NativeToolWorkspace::global(&[dir
-            .path()
-            .to_string_lossy()
-            .into_owned()]);
-        let source = "def answer():\n    return 42\n".repeat(100);
-        let mut mutation = crate::native_tools::write_file(
-            &workspace,
-            &crate::native_tools::WriteArgs {
-                path: "answer.py".into(),
-                content: source.clone(),
-            },
-        )
-        .unwrap();
-        mutation.warnings.push("retained warning".into());
-        let original_diff = mutation.diff.clone();
-        let result = super::file_mutation_tool_result(mutation).unwrap();
-        assert!(!result.is_error);
-        assert!(result.content.len() < 250);
-        assert!(!result.content.contains("def answer"));
-        assert!(result.content.contains("retained warning"));
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("answer.py")).unwrap(),
-            source
-        );
-        assert_eq!(
-            result.structured_content.as_ref().unwrap()["diff"],
-            original_diff
-        );
-
-        let edit = crate::native_tools::edit_file(&workspace, &serde_json::json!({
-            "path": "answer.py", "edits": [{"old_string": source, "new_string": "def answer():\n    return 43\n"}],
-        })).unwrap();
-        let result = super::file_mutation_tool_result(edit).unwrap();
-        assert!(!result.is_error);
-        assert!(!result.content.contains("return 43"));
-        assert!(result.structured_content.as_ref().unwrap()["diff"]
-            .as_str()
-            .unwrap()
-            .contains("return 43"));
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("answer.py")).unwrap(),
-            "def answer():\n    return 43\n"
-        );
-    }
-
-    use super::*;
-    use crate::native_tools::ReadFileResult;
 
     #[tokio::test]
     async fn passive_catalog_uses_matching_snapshots_without_opening_sessions() {
@@ -2310,807 +1375,5 @@ mod tests {
         assert!(tools.is_empty());
         assert!(!pending);
         assert!(state.mcp_test_sessions_empty().await);
-    }
-
-    #[test]
-    fn read_file_tool_result_preserves_structured_content() {
-        let result = ReadFileResult {
-            path: "src/App.tsx".to_string(),
-            resolved_path: "/tmp/project/src/App.tsx".to_string(),
-            content: "alpha\nbeta".to_string(),
-            total_lines: 2,
-            start_line: 1,
-            end_line: 2,
-            truncated: false,
-            file_size: 10,
-            next_offset: None,
-            warnings: Vec::new(),
-        };
-
-        let output = read_file_tool_result(result).expect("tool result");
-        let structured = output
-            .structured_content
-            .as_ref()
-            .expect("structured content");
-
-        assert!(!output.is_error);
-        assert_eq!(output.raw, *structured);
-        assert_eq!(structured["path"], "src/App.tsx");
-        assert_eq!(structured["resolved_path"], "/tmp/project/src/App.tsx");
-        assert_eq!(structured["content"], "alpha\nbeta");
-        assert_eq!(structured["total_lines"], 2);
-        assert_eq!(structured["start_line"], 1);
-        assert_eq!(structured["end_line"], 2);
-        assert_eq!(structured["truncated"], false);
-        assert_eq!(structured["file_size"], 10);
-        // 模型看到的 content 是 cat -n 文本（不再是 JSON），结构化内容仍完整保留给前端。
-        assert_eq!(
-            output.content,
-            "src/App.tsx — lines 1-2 of 2\n     1\talpha\n     2\tbeta"
-        );
-    }
-
-    #[test]
-    fn runtime_eligibility_rejects_disabled_server_and_accepts_plain_enabled_server() {
-        let mut server = ChatMcpServer::default();
-        assert!(!mcp_server_is_runtime_eligible(&server));
-
-        server.enabled = true;
-        assert!(mcp_server_is_runtime_eligible(&server));
-    }
-
-    #[test]
-    fn package_runtime_eligibility_tracks_owner_and_server_switches() {
-        let root = tempfile::tempdir().unwrap();
-        let _scope = crate::plugins::packages::TestPackagesRoot::new(root.path());
-        let id = uuid::Uuid::new_v4().to_string();
-        let dir = root.path().join(&id);
-        fs::create_dir(&dir).unwrap();
-        let record = dir.join("record.json");
-        let mut server = enabled_server("package-test");
-        server.connector_id = Some(format!("plugin:package:{id}"));
-
-        assert!(!mcp_server_is_runtime_eligible(&server), "missing package");
-        fs::write(&record, r#"{"enabled":true}"#).unwrap();
-        assert!(mcp_server_is_runtime_eligible(&server), "enabled package");
-        let settings = settings_with_servers(vec![server.clone()]);
-        assert_eq!(select_warmup_servers(&settings, None).len(), 1);
-        assert_eq!(
-            select_warmup_servers(&settings, Some(&[server.id.clone()])).len(),
-            1
-        );
-
-        server.enabled = false;
-        assert!(!mcp_server_is_runtime_eligible(&server), "disabled server");
-        server.enabled = true;
-        fs::write(&record, r#"{"enabled":false}"#).unwrap();
-        assert!(!mcp_server_is_runtime_eligible(&server), "disabled package");
-        assert!(select_warmup_servers(&settings, None).is_empty());
-        fs::write(&record, "invalid json").unwrap();
-        assert!(!mcp_server_is_runtime_eligible(&server), "broken record");
-
-        for connector in [
-            "plugin:package:",
-            "plugin:package:invalid",
-            "plugin:missing-plugin",
-        ] {
-            server.connector_id = Some(connector.into());
-            assert!(!mcp_server_is_runtime_eligible(&server), "{connector}");
-        }
-        server.connector_id = Some("connector:example".into());
-        assert!(mcp_server_is_runtime_eligible(&server));
-    }
-
-    fn enabled_server(id: &str) -> ChatMcpServer {
-        ChatMcpServer {
-            id: id.to_string(),
-            name: format!("{id} server"),
-            enabled: true,
-            transport: "stdio".to_string(),
-            command: "true".to_string(),
-            ..ChatMcpServer::default()
-        }
-    }
-
-    fn settings_with_servers(servers: Vec<ChatMcpServer>) -> crate::settings::Settings {
-        let mut settings = crate::settings::Settings::default();
-        settings.chat_tools.enabled = true;
-        settings.chat_tools.servers = servers;
-        settings
-    }
-
-    #[test]
-    fn warmup_selection_covers_all_eligible_or_the_requested_subset() {
-        let mut disabled = enabled_server("off");
-        disabled.enabled = false;
-        let settings =
-            settings_with_servers(vec![enabled_server("a"), enabled_server("b"), disabled]);
-
-        // None = 全部 eligible（停用的不预热）
-        let all = select_warmup_servers(&settings, None);
-        assert_eq!(
-            all.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
-            vec!["a", "b"]
-        );
-
-        // Some = 指定 id 子集；未知 id / 停用 server 被忽略
-        let subset = select_warmup_servers(
-            &settings,
-            Some(&["b".to_string(), "off".to_string(), "ghost".to_string()]),
-        );
-        assert_eq!(
-            subset.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
-            vec!["b"]
-        );
-    }
-
-    #[test]
-    fn warmup_selection_is_empty_when_chat_tools_disabled() {
-        let mut settings = settings_with_servers(vec![enabled_server("a")]);
-        settings.chat_tools.enabled = false;
-        assert!(select_warmup_servers(&settings, None).is_empty());
-    }
-
-    #[tokio::test]
-    async fn excluded_cold_server_does_not_delay_tool_collection() {
-        let state = crate::state::test_app_state();
-        let settings = settings_with_servers(vec![enabled_server("excluded")]);
-        let result = tokio::time::timeout(
-            Duration::from_millis(500),
-            collect_enabled_mcp_tool_defs(&state, None, &settings, Some(&[])),
-        )
-        .await
-        .expect("an excluded server must not start its transport");
-        assert!(result.0.is_empty());
-        assert!(result.1.is_empty());
-        let _ = std::fs::remove_dir_all(&state.usage_dir);
-    }
-
-    /// 一快一慢（慢 = 永不应答握手）的工具收集：慢 server 不把整轮拖到全局 60s 超时，
-    /// 快 server 工具照常返回。unix-gated：依赖 python3 + sleep 起 stdio 假 server。
-    #[cfg(unix)]
-    mod warm_timeout {
-        use super::*;
-        use crate::state::test_app_state;
-        use std::io::Write;
-
-        fn write_fast_fake_server() -> std::path::PathBuf {
-            let script = r#"#!/usr/bin/env python3
-import sys, json
-while True:
-    line = sys.stdin.readline()
-    if not line:
-        break
-    line = line.strip()
-    if not line:
-        continue
-    try:
-        msg = json.loads(line)
-    except Exception:
-        continue
-    mid = msg.get("id")
-    method = msg.get("method")
-    if mid is None:
-        continue
-    if method == "initialize":
-        resp = {"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"fake","version":"1.0.0"}}}
-    elif method == "tools/list":
-        resp = {"jsonrpc":"2.0","id":mid,"result":{"tools":[{"name":"echo","description":"Echo","inputSchema":{"type":"object"}}]}}
-    else:
-        resp = {"jsonrpc":"2.0","id":mid,"result":{}}
-    sys.stdout.write(json.dumps(resp)+"\n")
-    sys.stdout.flush()
-"#;
-            let mut path = std::env::temp_dir();
-            path.push(format!("kivio-fake-mcp-warm-{}.py", uuid::Uuid::new_v4()));
-            let mut file = std::fs::File::create(&path).expect("create fake server");
-            file.write_all(script.as_bytes())
-                .expect("write fake server");
-            path
-        }
-
-        fn fast_server(script: &std::path::Path) -> ChatMcpServer {
-            ChatMcpServer {
-                id: "fast".to_string(),
-                name: "fast server".to_string(),
-                enabled: true,
-                transport: "stdio".to_string(),
-                command: "python3".to_string(),
-                args: vec!["-u".to_string(), script.to_str().unwrap().to_string()],
-                ..ChatMcpServer::default()
-            }
-        }
-
-        /// 进程能起但永不应答 initialize：没有本地超时时会等满全局 tool timeout（默认 60s）。
-        fn hanging_server() -> ChatMcpServer {
-            ChatMcpServer {
-                id: "hang".to_string(),
-                name: "hang server".to_string(),
-                enabled: true,
-                transport: "stdio".to_string(),
-                command: "sleep".to_string(),
-                args: vec!["120".to_string()],
-                ..ChatMcpServer::default()
-            }
-        }
-
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn slow_server_is_bounded_and_fast_server_tools_survive() {
-            let script = write_fast_fake_server();
-            let state = test_app_state();
-            let settings = settings_with_servers(vec![fast_server(&script), hanging_server()]);
-
-            let started = std::time::Instant::now();
-            let (tools, unavailable) =
-                collect_enabled_mcp_tool_defs(&state, None, &settings, None).await;
-            let elapsed = started.elapsed();
-
-            assert!(
-                elapsed < Duration::from_secs(COLD_TOOL_LIST_TIMEOUT.as_secs() + 7),
-                "collection must be bounded by the per-server timeout, took {elapsed:?}"
-            );
-            assert!(
-                tools.iter().any(|tool| tool.id == "mcp__fast__echo"),
-                "fast server tools must survive the slow sibling: {tools:?}"
-            );
-            assert_eq!(
-                unavailable,
-                vec!["hang server".to_string()],
-                "the hanging server has no snapshot, so it is unavailable this round"
-            );
-
-            state.mcp_disconnect_all().await;
-            let _ = std::fs::remove_file(&script);
-            let _ = std::fs::remove_dir_all(&state.usage_dir);
-        }
-
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn slow_server_with_snapshot_degrades_to_last_known_schema() {
-            let state = test_app_state();
-            let server = hanging_server();
-            state.set_mcp_tool_snapshot(
-                server.id.clone(),
-                crate::mcp::manager::config_fingerprint(&server),
-                vec![crate::mcp::types::McpTool {
-                    name: "cached_tool".to_string(),
-                    description: "from snapshot".to_string(),
-                    input_schema: serde_json::json!({ "type": "object" }),
-                    output_schema: None,
-                    annotations: None,
-                    meta: None,
-                }],
-            );
-            let settings = settings_with_servers(vec![server]);
-
-            let (tools, unavailable) =
-                collect_enabled_mcp_tool_defs(&state, None, &settings, None).await;
-
-            assert!(
-                tools.iter().any(|tool| tool.id == "mcp__hang__cached_tool"),
-                "timeout with a matching snapshot must degrade to last-known schema: {tools:?}"
-            );
-            assert!(unavailable.is_empty());
-
-            state.mcp_disconnect_all().await;
-            let _ = std::fs::remove_dir_all(&state.usage_dir);
-        }
-    }
-
-    #[test]
-    fn read_file_tool_result_numbers_from_offset_and_flags_truncation() {
-        let result = ReadFileResult {
-            path: "src/big.txt".to_string(),
-            resolved_path: "/tmp/project/src/big.txt".to_string(),
-            content: "line ten\nline eleven".to_string(),
-            total_lines: 100,
-            start_line: 10,
-            end_line: 11,
-            truncated: true,
-            file_size: 4096,
-            next_offset: Some(12),
-            warnings: Vec::new(),
-        };
-        // 没有上游通知时，尾注兜底；且一定在正文**之后**。
-        let output = read_file_tool_result(result.clone()).expect("tool result");
-        assert_eq!(
-            output.content,
-            "src/big.txt — lines 10-11 of 100\n    10\tline ten\n    11\tline eleven\n\n[More lines in file. Use offset=12 to continue.]"
-        );
-
-        // 上游给了通知（触顶原因）就原样贴在末尾，不再重复头部的 truncated 标记。
-        let output = read_file_tool_result(ReadFileResult {
-            warnings: vec![
-                "[Showing lines 10-11 of 100 (50KB limit). Use offset=12 to continue.]".to_string(),
-            ],
-            ..result
-        })
-        .expect("tool result");
-        assert!(output.content.ends_with(
-            "    11\tline eleven\n\n[Showing lines 10-11 of 100 (50KB limit). Use offset=12 to continue.]"
-        ));
-        assert!(!output.content.contains("truncated;"));
-    }
-
-    fn temp_home(tag: &str) -> std::path::PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("kivio-cli-import-{tag}-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&dir).expect("create temp home");
-        dir
-    }
-
-    #[test]
-    fn parse_claude_mcp_reads_top_level_servers() {
-        let home = temp_home("claude");
-        fs::write(
-            home.join(".claude.json"),
-            r#"{
-              "mcpServers": {
-                "codegraph": {
-                  "command": "codegraph",
-                  "args": ["mcp"],
-                  "env": { "CODEGRAPH_DB": "/tmp/cg.db" }
-                }
-              },
-              "projects": {
-                "/some/path": { "mcpServers": { "should-skip": { "command": "nope" } } }
-              }
-            }"#,
-        )
-        .unwrap();
-
-        let group = parse_claude_mcp(&home);
-        assert!(group.available);
-        assert_eq!(group.servers.len(), 1);
-        let server = &group.servers[0];
-        assert_eq!(server.name, "codegraph");
-        assert_eq!(server.transport, "stdio");
-        assert_eq!(server.command, "codegraph");
-        assert_eq!(server.args, vec!["mcp".to_string()]);
-        assert_eq!(
-            server.env.get("CODEGRAPH_DB").map(String::as_str),
-            Some("/tmp/cg.db")
-        );
-        assert!(!server.enabled);
-        assert!(server.connector_id.is_none());
-
-        fs::remove_dir_all(&home).ok();
-    }
-
-    #[test]
-    fn parse_codex_mcp_reads_toml_env_subtable() {
-        let home = temp_home("codex");
-        fs::create_dir_all(home.join(".codex")).unwrap();
-        fs::write(
-            home.join(".codex").join("config.toml"),
-            r#"
-[mcp_servers.node_repl]
-command = "node"
-args = ["--experimental-repl-await"]
-startup_timeout_sec = 20
-
-[mcp_servers.node_repl.env]
-NODE_ENV = "development"
-FOO = "bar"
-"#,
-        )
-        .unwrap();
-
-        let group = parse_codex_mcp(&home);
-        assert!(group.available);
-        assert_eq!(group.servers.len(), 1);
-        let server = &group.servers[0];
-        assert_eq!(server.name, "node_repl");
-        assert_eq!(server.transport, "stdio");
-        assert_eq!(server.command, "node");
-        assert_eq!(server.args, vec!["--experimental-repl-await".to_string()]);
-        assert_eq!(
-            server.env.get("NODE_ENV").map(String::as_str),
-            Some("development")
-        );
-        assert_eq!(server.env.get("FOO").map(String::as_str), Some("bar"));
-
-        fs::remove_dir_all(&home).ok();
-    }
-
-    #[test]
-    fn parse_opencode_mcp_splits_local_command_array() {
-        let home = temp_home("opencode");
-        fs::create_dir_all(home.join(".config").join("opencode")).unwrap();
-        fs::write(
-            home.join(".config").join("opencode").join("opencode.json"),
-            r#"{
-              "mcp": {
-                "local-fs": {
-                  "type": "local",
-                  "command": ["npx", "-y", "@modelcontextprotocol/server-filesystem", "/tmp"],
-                  "environment": { "DEBUG": "1" }
-                },
-                "remote-svc": {
-                  "type": "remote",
-                  "url": "https://mcp.example.com/mcp",
-                  "headers": { "Authorization": "Bearer x" }
-                }
-              }
-            }"#,
-        )
-        .unwrap();
-
-        let group = parse_opencode_mcp(&home);
-        assert!(group.available);
-        assert_eq!(group.servers.len(), 2);
-
-        let local = group.servers.iter().find(|s| s.name == "local-fs").unwrap();
-        assert_eq!(local.transport, "stdio");
-        assert_eq!(local.command, "npx");
-        assert_eq!(
-            local.args,
-            vec![
-                "-y".to_string(),
-                "@modelcontextprotocol/server-filesystem".to_string(),
-                "/tmp".to_string()
-            ]
-        );
-        assert_eq!(local.env.get("DEBUG").map(String::as_str), Some("1"));
-
-        let remote = group
-            .servers
-            .iter()
-            .find(|s| s.name == "remote-svc")
-            .unwrap();
-        assert_eq!(remote.transport, "streamable_http");
-        assert_eq!(remote.url, "https://mcp.example.com/mcp");
-        assert_eq!(
-            remote.headers.get("Authorization").map(String::as_str),
-            Some("Bearer x")
-        );
-
-        fs::remove_dir_all(&home).ok();
-    }
-
-    #[test]
-    fn parsers_return_unavailable_group_when_config_missing() {
-        let home = temp_home("missing");
-        assert!(!parse_claude_mcp(&home).available);
-        assert!(!parse_codex_mcp(&home).available);
-        assert!(!parse_opencode_mcp(&home).available);
-        assert!(!parse_pi_mcp(&home).available);
-        fs::remove_dir_all(&home).ok();
-    }
-
-    #[test]
-    fn parse_pi_mcp_merges_layers_and_dedupes_by_name() {
-        let home = temp_home("pi");
-        // Pi 自有层：同名 server 应压过共享层。
-        fs::create_dir_all(home.join(".pi").join("agent")).unwrap();
-        fs::write(
-            home.join(".pi").join("agent").join("mcp.json"),
-            r#"{
-              "mcpServers": {
-                "shared": { "command": "pi-owned", "args": ["stdio"] }
-              }
-            }"#,
-        )
-        .unwrap();
-        // 共享层：一个同名（应被去重）+ 一个独有的 http server。
-        fs::create_dir_all(home.join(".config").join("mcp")).unwrap();
-        fs::write(
-            home.join(".config").join("mcp").join("mcp.json"),
-            r#"{
-              "mcpServers": {
-                "shared": { "command": "should-lose" },
-                "remote": { "url": "https://mcp.example.com/mcp", "headers": { "X-Token": "t" } }
-              }
-            }"#,
-        )
-        .unwrap();
-
-        let group = parse_pi_mcp(&home);
-        assert!(group.available);
-        assert_eq!(group.servers.len(), 2);
-        let shared = group
-            .servers
-            .iter()
-            .find(|server| server.name == "shared")
-            .expect("shared server");
-        assert_eq!(shared.command, "pi-owned");
-        assert_eq!(shared.transport, "stdio");
-        let remote = group
-            .servers
-            .iter()
-            .find(|server| server.name == "remote")
-            .expect("remote server");
-        assert_eq!(remote.url, "https://mcp.example.com/mcp");
-        assert_eq!(remote.transport, "streamable_http");
-
-        fs::remove_dir_all(&home).ok();
-    }
-
-    #[test]
-    fn parse_pi_mcp_skips_corrupt_layer_but_reads_others() {
-        let home = temp_home("pi-corrupt");
-        fs::create_dir_all(home.join(".pi").join("agent")).unwrap();
-        fs::write(home.join(".pi").join("agent").join("mcp.json"), "{ nope").unwrap();
-        fs::create_dir_all(home.join(".agents")).unwrap();
-        fs::write(
-            home.join(".agents").join("mcp.json"),
-            r#"{ "mcpServers": { "ok": { "command": "run" } } }"#,
-        )
-        .unwrap();
-
-        let group = parse_pi_mcp(&home);
-        assert!(group.available);
-        assert_eq!(group.servers.len(), 1);
-        assert_eq!(group.servers[0].name, "ok");
-
-        fs::remove_dir_all(&home).ok();
-    }
-
-    #[test]
-    fn parse_pi_mcp_layers_reads_relocated_agent_dir() {
-        let home = temp_home("pi-relocated");
-        let agent = home.join("custom-pi");
-        fs::create_dir_all(&agent).unwrap();
-        fs::write(
-            agent.join("mcp.json"),
-            r#"{ "mcpServers": { "moved": { "command": "run" } } }"#,
-        )
-        .unwrap();
-        fs::create_dir_all(home.join(".config").join("mcp")).unwrap();
-        fs::write(
-            home.join(".config").join("mcp").join("mcp.json"),
-            r#"{ "mcpServers": { "shared": { "command": "shared" } } }"#,
-        )
-        .unwrap();
-
-        let group = parse_pi_mcp_layers([
-            agent.join("mcp.json"),
-            home.join(".config").join("mcp").join("mcp.json"),
-            home.join(".agents").join("mcp.json"),
-            home.join(".agents").join("mcp").join("mcp.json"),
-        ]);
-        assert!(group.available);
-        assert_eq!(group.servers.len(), 2);
-        assert!(group.servers.iter().any(|server| server.name == "moved"));
-        assert!(group.servers.iter().any(|server| server.name == "shared"));
-
-        fs::remove_dir_all(&home).ok();
-    }
-
-    #[test]
-    fn parsers_degrade_to_empty_group_on_corrupt_config() {
-        let home = temp_home("corrupt");
-        fs::write(home.join(".claude.json"), "{ not valid json").unwrap();
-        fs::create_dir_all(home.join(".codex")).unwrap();
-        fs::write(home.join(".codex").join("config.toml"), "= broken toml =").unwrap();
-        fs::create_dir_all(home.join(".config").join("opencode")).unwrap();
-        fs::write(
-            home.join(".config").join("opencode").join("opencode.json"),
-            "not json at all",
-        )
-        .unwrap();
-
-        let claude = parse_claude_mcp(&home);
-        assert!(claude.available);
-        assert!(claude.servers.is_empty());
-        let codex = parse_codex_mcp(&home);
-        assert!(codex.available);
-        assert!(codex.servers.is_empty());
-        let opencode = parse_opencode_mcp(&home);
-        assert!(opencode.available);
-        assert!(opencode.servers.is_empty());
-
-        fs::remove_dir_all(&home).ok();
-    }
-
-    #[test]
-    fn tools_from_mcp_hides_app_only_tools_and_extract_mcp_app_resource_validates_mime() {
-        use base64::Engine as _;
-        let server = ChatMcpServer {
-            id: "srv-app".into(),
-            name: "App Server".into(),
-            enabled: true,
-            transport: "stdio".into(),
-            url: String::new(),
-            command: "app".into(),
-            args: Vec::new(),
-            env: std::collections::HashMap::new(),
-            headers: std::collections::HashMap::new(),
-            cwd: None,
-            enabled_tools: Vec::new(),
-            connector_id: None,
-            auth: None,
-        };
-        let defs = tools_from_mcp(
-            &server,
-            vec![
-                crate::mcp::types::McpTool {
-                    name: "public_widget".into(),
-                    description: String::new(),
-                    input_schema: serde_json::json!({ "type": "object" }),
-                    output_schema: None,
-                    annotations: None,
-                    meta: Some(serde_json::json!({
-                        "ui": { "resourceUri": "ui://app/main", "visibility": ["model", "app"] }
-                    })),
-                },
-                crate::mcp::types::McpTool {
-                    name: "private_refresh".into(),
-                    description: String::new(),
-                    input_schema: serde_json::json!({ "type": "object" }),
-                    output_schema: None,
-                    annotations: None,
-                    meta: Some(serde_json::json!({
-                        "ui": { "visibility": ["app"] }
-                    })),
-                },
-            ],
-        );
-        assert_eq!(defs.len(), 1);
-        assert_eq!(defs[0].name, "public_widget");
-        assert_eq!(defs[0].mcp_app_resource_uri(), Some("ui://app/main"));
-
-        let encoded = base64::engine::general_purpose::STANDARD.encode("<h1>Hello</h1>");
-        let (html, mime, csp, prefers_border) =
-            extract_mcp_app_resource(&[kivio_agent_sdk::mcp::McpResourceContents::Blob {
-                uri: "ui://app/main".into(),
-                mime_type: Some("text/html;profile=mcp-app".into()),
-                blob: encoded,
-                meta: Some(serde_json::json!({
-                    "ui": {
-                        "prefersBorder": true,
-                        "csp": { "connectDomains": ["https://api.app.example"] }
-                    }
-                })),
-            }])
-            .expect("decode valid MCP App blob");
-        assert_eq!(html, "<h1>Hello</h1>");
-        assert_eq!(mime, "text/html;profile=mcp-app");
-        assert!(prefers_border);
-        assert!(csp
-            .unwrap()
-            .contains("connect-src https://api.app.example;"));
-
-        assert!(
-            extract_mcp_app_resource(&[kivio_agent_sdk::mcp::McpResourceContents::Text {
-                uri: "ui://app/main".into(),
-                mime_type: Some("application/json".into()),
-                text: "{}".into(),
-                meta: None,
-            },])
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn mcp_app_tool_visibility_requires_app_audience_when_declared() {
-        let mut tool = crate::mcp::types::McpTool {
-            name: "read_status".into(),
-            description: String::new(),
-            input_schema: serde_json::json!({ "type": "object" }),
-            output_schema: None,
-            annotations: None,
-            meta: None,
-        };
-        assert!(mcp_tool_visible_to(&tool, "app"));
-        tool.meta = Some(serde_json::json!({ "ui": { "visibility": ["model"] } }));
-        assert!(!mcp_tool_visible_to(&tool, "app"));
-        tool.meta = Some(serde_json::json!({ "ui": { "visibility": ["app"] } }));
-        assert!(mcp_tool_visible_to(&tool, "app"));
-        assert!(!mcp_tool_visible_to(&tool, "model"));
-    }
-
-    #[test]
-    fn find_runtime_mcp_server_rejects_when_chat_tools_disabled() {
-        let mut settings = settings_with_servers(vec![enabled_server("s1")]);
-        assert!(find_runtime_mcp_server(&settings, "s1").is_ok());
-        settings.chat_tools.enabled = false;
-        assert!(find_runtime_mcp_server(&settings, "s1").is_err());
-    }
-
-    #[test]
-    fn parse_codex_mcp_supports_http_servers_and_coerces_scalar_env() {
-        let home = temp_home("codex-http");
-        fs::create_dir_all(home.join(".codex")).unwrap();
-        fs::write(
-            home.join(".codex").join("config.toml"),
-            r#"
-[mcp_servers.remote_api]
-url = "https://mcp.example.com/mcp"
-
-[mcp_servers.remote_api.http_headers]
-Authorization = "Bearer abc"
-X-Version = 2
-
-[mcp_servers.local_svc]
-command = "node"
-args = ["server.js"]
-
-[mcp_servers.local_svc.env]
-PORT = 8080
-DEBUG = true
-
-[mcp_servers.broken_empty]
-enabled = true
-"#,
-        )
-        .unwrap();
-
-        let group = parse_codex_mcp(&home);
-        assert!(group.available);
-        assert_eq!(group.servers.len(), 2);
-        // Sorted deterministically by name.
-        assert_eq!(group.servers[0].name, "local_svc");
-        assert_eq!(group.servers[0].transport, "stdio");
-        assert_eq!(
-            group.servers[0].env.get("PORT").map(String::as_str),
-            Some("8080")
-        );
-        assert_eq!(
-            group.servers[0].env.get("DEBUG").map(String::as_str),
-            Some("true")
-        );
-
-        assert_eq!(group.servers[1].name, "remote_api");
-        assert_eq!(group.servers[1].transport, "streamable_http");
-        assert_eq!(group.servers[1].url, "https://mcp.example.com/mcp");
-        assert_eq!(
-            group.servers[1]
-                .headers
-                .get("Authorization")
-                .map(String::as_str),
-            Some("Bearer abc")
-        );
-        assert_eq!(
-            group.servers[1]
-                .headers
-                .get("X-Version")
-                .map(String::as_str),
-            Some("2")
-        );
-
-        fs::remove_dir_all(&home).ok();
-    }
-
-    #[test]
-    fn parse_opencode_mcp_supports_jsonc_and_resilient_entries() {
-        let home = temp_home("opencode-jsonc");
-        fs::create_dir_all(home.join(".config").join("opencode")).unwrap();
-        fs::write(
-            home.join(".config").join("opencode").join("opencode.jsonc"),
-            r#"{
-              // JSONC comment and trailing comma
-              "mcp": {
-                "bad-entry": "not-an-object",
-                "good-local": {
-                  "type": "local",
-                  "command": ["npx", "-y", "demo-mcp"],
-                  "environment": { "PORT": 3000, },
-                },
-              }
-            }"#,
-        )
-        .unwrap();
-
-        let group = parse_opencode_mcp(&home);
-        assert!(group.available);
-        assert_eq!(group.servers.len(), 1);
-        assert_eq!(group.servers[0].name, "good-local");
-        assert_eq!(
-            group.servers[0].env.get("PORT").map(String::as_str),
-            Some("3000")
-        );
-        fs::remove_dir_all(&home).ok();
-    }
-
-    #[test]
-    fn normalize_imported_transport_handles_streamable_http_and_explicit_stdio() {
-        assert_eq!(
-            normalize_imported_transport(Some("streamable-http"), "https://x.test/mcp"),
-            "streamable_http"
-        );
-        assert_eq!(
-            normalize_imported_transport(Some("stdio"), "https://ignored.example"),
-            "stdio"
-        );
     }
 }

@@ -1,3 +1,4 @@
+import { StrictMode } from 'react'
 import { selectEnvironmentView } from '../api/environmentView'
 import { useExternalAgents } from './externalRuntimeCatalog'
 import { onExternalAgentsUpdated } from '../api/externalCliSettings'
@@ -1219,5 +1220,193 @@ describe('AgentModelPicker · built-in models and thinking level', () => {
     expect(panel()).toBeInTheDocument()
     act(() => { fireEvent.keyDown(window, { key: 'Escape' }) })
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  })
+
+  it('reuses confirmed external model catalog across conversations in the same project and previews across projects on the same host', async () => {
+    const winSession = {}
+    selectEnvironmentView('win', false, winSession)
+    detectAgents.mockResolvedValue([{ id: 'codex', name: 'Codex', available: true }])
+    detectModels.mockResolvedValueOnce({
+      models: [{ id: 'gpt-5.3-codex', label: 'GPT-5.3 Codex' }],
+      reasoningOptions: [{ id: 'high', label: 'High' }],
+      source: 'probed',
+    })
+    const codexRuntime: AgentRuntimeConfig = {
+      kind: 'external',
+      externalAgentId: 'codex',
+      externalModel: 'gpt-5.3-codex',
+      externalReasoning: 'high',
+    }
+    const view = renderPicker({
+      agentRuntime: codexRuntime,
+      conversationId: 'conv-1',
+      conversationProjectId: 'proj-shared',
+      conversationWorktreePath: null,
+    })
+    try {
+      await waitFor(() => expect(trigger()).toHaveTextContent('GPT-5.3 Codex'))
+      expect(detectModels).toHaveBeenCalledTimes(1)
+
+      // Switching to another conversation in the same project on the same host reuses the confirmed catalog without another RPC.
+      view.rerenderWith({
+        agentRuntime: codexRuntime,
+        conversationId: 'conv-2',
+        conversationProjectId: 'proj-shared',
+        conversationWorktreePath: null,
+      })
+      await act(async () => {})
+      expect(detectModels).toHaveBeenCalledTimes(1)
+      expect(trigger()).toHaveTextContent('GPT-5.3 Codex')
+
+      // Switching to a different project on the same host immediately previews the known host-agent catalog and skips snapshotOnly.
+      detectModels.mockImplementationOnce(() => new Promise(() => {}))
+      view.rerenderWith({
+        agentRuntime: codexRuntime,
+        conversationId: 'conv-3',
+        conversationProjectId: 'proj-other',
+        conversationWorktreePath: null,
+      })
+      openPicker()
+      expect(panel()).toHaveTextContent('GPT-5.3 Codex')
+      expect(detectModels).toHaveBeenCalledTimes(2)
+      expect(detectModels.mock.calls[1]?.[3]).toBeUndefined()
+    } finally {
+      view.unmount()
+      selectEnvironmentView('', true)
+    }
+  })
+
+  it('reuses cached device CLI scan and thinking capabilities across device switches and conversations', async () => {
+    const winSession = {}
+    selectEnvironmentView('win', false, winSession)
+    detectAgents.mockResolvedValue([{ id: 'claude', name: 'Windows Claude', available: true }])
+    thinkingCapabilitiesForModel.mockResolvedValue({ levels: ['low', 'medium', 'high'], offMode: 'supported' })
+    const first = renderPicker({ conversationId: 'conv-1', providerId: 'p1', model: 'm1' })
+    try {
+      await waitFor(() => expect(trigger()).toHaveTextContent('High'))
+      expect(detectAgents).toHaveBeenCalledTimes(1)
+      expect(thinkingCapabilitiesForModel).toHaveBeenCalledTimes(1)
+
+      // Same device, another conversation with the same builtin model: no duplicate RPCs.
+      first.rerenderWith({ conversationId: 'conv-2', providerId: 'p1', model: 'm1' })
+      await act(async () => {})
+      expect(detectAgents).toHaveBeenCalledTimes(1)
+      expect(thinkingCapabilitiesForModel).toHaveBeenCalledTimes(1)
+
+      // Leave win -> mac -> return to the same live win session: cached scan & thinking capabilities stay warm.
+      first.unmount()
+      selectEnvironmentView('mac', true, {})
+      selectEnvironmentView('win', false, winSession)
+      const back = renderPicker({ conversationId: 'conv-2', providerId: 'p1', model: 'm1' })
+      expect(trigger()).toHaveTextContent('High')
+      await act(async () => {})
+      expect(detectAgents).toHaveBeenCalledTimes(1)
+      expect(thinkingCapabilitiesForModel).toHaveBeenCalledTimes(1)
+      back.unmount()
+    } finally {
+      selectEnvironmentView('', true)
+    }
+  })
+
+  it('completes the external CLI scan under React StrictMode and after unmounting mid-scan on a live session', async () => {
+    const liveSession = {}
+    selectEnvironmentView('local-win', true, liveSession)
+    const installed = [
+      { id: 'antigravity', name: 'Antigravity CLI', available: true, models: [] },
+      { id: 'claude', name: 'Claude Code', available: true, models: [] },
+      { id: 'codex', name: 'Codex CLI', available: true, models: [] },
+    ]
+    let resolveAborted!: (value: unknown[]) => void
+    let resolveResumed!: (value: unknown[]) => void
+    detectAgents
+      .mockImplementationOnce(() => new Promise(resolve => { resolveAborted = resolve }))
+      .mockImplementationOnce(() => new Promise(resolve => { resolveResumed = resolve }))
+
+    // Direct non-StrictMode unmount mid-scan (e.g. pending/route transition on session > 0):
+    // must re-fetch on remount rather than deadlocking in `loading`.
+    const first = renderHook(() => useExternalAgents('c1', true, 'antigravity'))
+    try {
+      expect(detectAgents).toHaveBeenCalledTimes(1)
+      expect(first.result.current.status).toBe('loading')
+      first.unmount()
+
+      const second = renderHook(() => useExternalAgents('c1', true, 'antigravity'))
+      try {
+        expect(detectAgents).toHaveBeenCalledTimes(2)
+        await act(async () => {
+          resolveAborted(installed)
+          resolveResumed(installed)
+        })
+        await waitFor(() => expect(second.result.current.status).toBe('ready'))
+        expect(second.result.current.availableAgents.map(a => a.id)).toEqual(['antigravity', 'claude', 'codex'])
+
+        // Aborting a forced refresh mid-flight restores the confirmed list instead of stranding `loading`.
+        detectAgents.mockReturnValueOnce(new Promise(() => {}))
+        act(() => { second.result.current.retry() })
+        expect(second.result.current.status).toBe('loading')
+        second.unmount()
+
+        const resumed = renderHook(() => useExternalAgents('c1', true, 'antigravity'))
+        try {
+          expect(resumed.result.current.status).toBe('ready')
+          expect(resumed.result.current.availableAgents.map(a => a.id)).toEqual(['antigravity', 'claude', 'codex'])
+        } finally {
+          resumed.unmount()
+        }
+      } finally {
+        second.unmount()
+      }
+
+      // Also verify React StrictMode double-mount on a fresh live session (session > 0).
+      selectEnvironmentView('local-win-strict', true, {})
+      let resolveStrict1!: (value: unknown[]) => void
+      let resolveStrict2!: (value: unknown[]) => void
+      detectAgents
+        .mockImplementationOnce(() => new Promise(resolve => { resolveStrict1 = resolve }))
+        .mockImplementationOnce(() => new Promise(resolve => { resolveStrict2 = resolve }))
+      const strict = renderHook(() => useExternalAgents('c2', true, 'antigravity'), {
+        wrapper: ({ children }) => <StrictMode>{children}</StrictMode>,
+      })
+      try {
+        await act(async () => {
+          resolveStrict1(installed)
+          resolveStrict2?.(installed)
+        })
+        await waitFor(() => expect(strict.result.current.status).toBe('ready'))
+        expect(strict.result.current.availableAgents.map(a => a.id)).toEqual(['antigravity', 'claude', 'codex'])
+      } finally {
+        strict.unmount()
+      }
+    } finally {
+      first.unmount()
+      selectEnvironmentView('', true)
+    }
+  })
+
+  it('keeps the active external CLI visible and selected in the rail while availability scan is still pending', async () => {
+    detectAgents.mockReturnValue(new Promise(() => {}))
+    detectModels.mockResolvedValue({
+      models: [{ id: 'gemini-4-neon', label: 'Gemini Neon' }],
+      currentModel: 'gemini-4-neon',
+      currentReasoning: 'high',
+      reasoningOptions: [{ id: 'high', label: 'High' }],
+      reasoningByModel: { 'gemini-4-neon': [{ id: 'high', label: 'High' }] },
+      source: 'probed',
+    })
+    renderPicker({
+      agentRuntime: {
+        kind: 'external',
+        externalAgentId: 'antigravity',
+        externalModel: 'gemini-4-neon',
+        externalReasoning: 'high',
+      },
+      conversationId: 'pending-scan-rail',
+    })
+    await waitFor(() => expect(trigger()).toHaveTextContent('Gemini Neon'))
+    openPicker()
+    const antigravityRadio = within(panel()).getByRole('radio', { name: 'Antigravity CLI' })
+    expect(antigravityRadio).toHaveAttribute('aria-checked', 'true')
+    expect(within(panel()).getByRole('radio', { name: 'Kivio Agent' })).toHaveAttribute('aria-checked', 'false')
+    expect(within(panel()).getByRole('radio', { name: 'Kivio Chat' })).toHaveAttribute('aria-checked', 'false')
   })
 })

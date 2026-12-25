@@ -43,6 +43,13 @@ export function BackupSection({ controller, lang }: {
           <Button size="sm" disabled={disabled} onClick={controller.exportChatBackup}><Upload size={13} />{zh ? '导出全量备份' : 'Export full backup'}</Button>
           <Button size="sm" disabled={disabled} onClick={controller.restoreChatBackup}><Download size={13} />{zh ? '恢复全量备份' : 'Restore full backup'}</Button>
         </div>
+      </div><div className="backup-divider">
+        <div className="backup-row">
+          <div className="backup-copy"><p className="kv-row-label">{zh ? '合并导入聊天' : 'Merge chat history'}</p>
+            <p className="kv-row-desc">{zh ? '从全量备份导入新的对话和附件，保留本机聊天记录。两边各自续聊的对话会保留各自的版本。' : 'Import new chat history and attachments from a full backup while keeping local chats. Diverged conversations retain both versions.'}</p>
+          </div>
+          <Button size="sm" disabled={disabled} onClick={controller.mergeChatBackup}><Download size={13} />{zh ? '合并导入' : 'Merge import'}</Button>
+        </div>
       </div></div>
     </section>
     <WebDavBackupSection controller={controller} lang={lang} />

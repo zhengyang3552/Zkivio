@@ -2,10 +2,12 @@ use crate::chat::types::{AdditionalDirectory, ChatMessage};
 use crate::external_agents::skill_stage::{with_skill_root_preamble, SKILLS_CWD_ALIAS};
 use crate::external_agents::types::RuntimeAgentDef;
 
-pub(crate) const INSTRUCTIONS_OPEN: &str = "<kivio_instructions>";
-pub(crate) const INSTRUCTIONS_CLOSE: &str = "</kivio_instructions>";
-pub(crate) const USER_REQUEST_OPEN: &str = "<user_request>";
-pub(crate) const USER_REQUEST_CLOSE: &str = "</user_request>";
+pub use kivio_external_agents::protocol_helpers::is_cli_slash_input;
+#[cfg(test)]
+pub(crate) use kivio_external_agents::protocol_helpers::prepend_fallback_instructions;
+pub(crate) use kivio_external_agents::protocol_helpers::{
+    INSTRUCTIONS_CLOSE, INSTRUCTIONS_OPEN, USER_REQUEST_CLOSE, USER_REQUEST_OPEN,
+};
 
 #[derive(Clone)]
 pub struct ComposedExternalPrompt {
@@ -30,10 +32,6 @@ impl ComposedExternalPrompt {
             self.full_prompt.push_str(suffix);
         }
     }
-}
-
-pub fn is_cli_slash_input(content: &str) -> bool {
-    content.trim_start().starts_with('/')
 }
 
 /// 该 CLI 的会话级系统指令是否走**启动 flag** 而不是 prompt 正文。
@@ -118,23 +116,6 @@ fn assemble_prompt(
         full_prompt: full,
         instructions_block,
     }
-}
-
-/// Prepend fallback standing instructions onto an already-composed first-turn prompt when an ACP
-/// server did not advertise native session-level system prompt append at `initialize`.
-pub(crate) fn prepend_fallback_instructions(instructions: &str, prompt: &str) -> String {
-    let instructions = instructions.trim();
-    if instructions.is_empty() {
-        return prompt.to_string();
-    }
-    let open_line = format!("{INSTRUCTIONS_OPEN}\n");
-    if let Some(rest) = prompt.strip_prefix(&open_line) {
-        return format!("{INSTRUCTIONS_OPEN}\n{instructions}\n\n---\n\n{rest}");
-    }
-    format!(
-        "{INSTRUCTIONS_OPEN}\n{instructions}\n{INSTRUCTIONS_CLOSE}\n\n{USER_REQUEST_OPEN}\n{}\n{USER_REQUEST_CLOSE}",
-        prompt.trim()
-    )
 }
 
 /// Upper bound for the visible history carried into a fresh native session. Newest

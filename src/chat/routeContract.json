@@ -11,6 +11,7 @@
     "mcp",
     "knowledge",
     "notes",
+    "groups",
     "reading",
     "artifacts",
     "media",
@@ -28,19 +29,18 @@
     "mcp",
     "knowledge",
     "notes",
-    "reading",
-    "media",
-    "extensions"
+    "groups",
+    "media"
   ],
   "cases": [
     {
-      "name": "reading preview",
+      "name": "removed reading preview",
       "raw": "#chat/reading",
       "path": "chat/reading",
       "kind": "reading",
       "decodedConversationId": null,
-      "rememberable": true,
-      "restorable": true
+      "rememberable": false,
+      "restorable": false
     },
     {
       "name": "media station",
@@ -214,6 +214,24 @@
       "restorable": true
     },
     {
+      "name": "bot group main room",
+      "raw": "#chat/groups/bgr_room1",
+      "path": "chat/groups/bgr_room1",
+      "kind": "groups",
+      "decodedConversationId": null,
+      "rememberable": true,
+      "restorable": true
+    },
+    {
+      "name": "bot group thread room",
+      "raw": "#chat/groups/bgr_room1/bgt_thread1",
+      "path": "chat/groups/bgr_room1/bgt_thread1",
+      "kind": "groups",
+      "decodedConversationId": null,
+      "rememberable": true,
+      "restorable": true
+    },
+    {
       "name": "settings is transient",
       "raw": "#chat/settings?tab=general",
       "path": "chat/settings",
@@ -277,13 +295,13 @@
       "restorable": false
     },
     {
-      "name": "bundled extension",
+      "name": "removed bundled extension",
       "raw": "#chat/extensions/study",
       "path": "chat/extensions/study",
       "kind": "extensions",
       "decodedConversationId": null,
-      "rememberable": true,
-      "restorable": true
+      "rememberable": false,
+      "restorable": false
     }
   ]
 }

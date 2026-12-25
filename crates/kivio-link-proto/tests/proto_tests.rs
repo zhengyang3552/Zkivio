@@ -132,7 +132,10 @@ fn dpop_es256_proof_rfc7638_thumbprint_ath_and_clock_skew() {
     let verified = verify_dpop_proof(&input).expect("verify DPoP proof");
     assert_eq!(verified.thumbprint, kp.thumbprint());
     assert_eq!(verified.jti, "dpop-jti-1");
-    assert_eq!(verified.ath.as_deref(), Some(compute_dpop_ath(access_token).as_str()));
+    assert_eq!(
+        verified.ath.as_deref(),
+        Some(compute_dpop_ath(access_token).as_str())
+    );
 
     // Wrong access token -> AccessTokenHashMismatch
     let mut bad_ath = input.clone();
@@ -203,7 +206,10 @@ fn host_request_codes_and_tunnel_binary_json_framing_and_window() {
             stream_id: 1,
             method: "POST".to_string(),
             path_and_query: "/oauth/token?x=1".to_string(),
-            headers: vec![("x-forwarded-prefix".to_string(), "/kivio-link/t/env-1".to_string())],
+            headers: vec![(
+                "x-forwarded-prefix".to_string(),
+                "/kivio-link/t/env-1".to_string(),
+            )],
             end_stream: false,
         },
         TunnelFrame::HttpRequestBody {

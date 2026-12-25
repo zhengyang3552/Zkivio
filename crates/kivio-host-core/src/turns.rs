@@ -39,7 +39,7 @@ struct ChatRunIndexes {
     pending_steering: HashMap<String, Vec<SteeringMessage>>,
     pending_follow_up: HashMap<String, Vec<SteeringMessage>>,
     pending_goal_user_queue: HashSet<String>,
-    auto_compact_failures: HashMap<String, u32>,
+    auto_compact_failures: HashMap<String, (String, u32)>,
     context_measurements: HashMap<String, LiveContextMeasurement>,
 }
 
@@ -291,6 +291,24 @@ impl ChatRuntimeState {
             .unwrap_or_default()
     }
 
+    /// Removes unconsumed pending steering messages matching `predicate` across active
+    /// conversations (e.g. retracting a child-question mailbox wake after the user already
+    /// answered the question). Returns the number of retracted messages.
+    pub fn retract_steering_matching(
+        &self,
+        mut predicate: impl FnMut(&str, &SteeringMessage) -> bool,
+    ) -> usize {
+        let mut indexes = self.indexes();
+        let mut retracted = 0usize;
+        indexes.pending_steering.retain(|conversation_id, queue| {
+            let before = queue.len();
+            queue.retain(|msg| !predicate(conversation_id, msg));
+            retracted += before.saturating_sub(queue.len());
+            !queue.is_empty()
+        });
+        retracted
+    }
+
     pub fn push_follow_up(&self, conversation_id: &str, message: SteeringMessage) -> bool {
         let mut indexes = self.indexes();
         if !has_active_generation(&indexes, conversation_id) {
@@ -533,24 +551,37 @@ impl ChatRuntimeState {
         slot.clone()
     }
 
-    /// Consecutive automatic compaction failures, kept for the life of the process like
-    /// ZCode's per-session circuit breaker.
+    /// Consecutive automatic compaction failures, scoped to the active compression target
+    /// so switching model/provider/key automatically resets the breaker.
     pub fn auto_compact_failures(&self, conversation_id: &str) -> u32 {
-        self.indexes()
-            .auto_compact_failures
-            .get(conversation_id)
-            .copied()
-            .unwrap_or(0)
+        self.auto_compact_failures_for_target(conversation_id, "")
     }
 
     pub fn set_auto_compact_failures(&self, conversation_id: &str, failures: u32) {
+        self.set_auto_compact_failures_for_target(conversation_id, "", failures);
+    }
+
+    pub fn auto_compact_failures_for_target(&self, conversation_id: &str, target: &str) -> u32 {
+        self.indexes()
+            .auto_compact_failures
+            .get(conversation_id)
+            .and_then(|(stored_target, count)| (stored_target == target).then_some(*count))
+            .unwrap_or(0)
+    }
+
+    pub fn set_auto_compact_failures_for_target(
+        &self,
+        conversation_id: &str,
+        target: &str,
+        failures: u32,
+    ) {
         let mut indexes = self.indexes();
         if failures == 0 {
             indexes.auto_compact_failures.remove(conversation_id);
         } else {
             indexes
                 .auto_compact_failures
-                .insert(conversation_id.to_string(), failures);
+                .insert(conversation_id.to_string(), (target.to_string(), failures));
         }
     }
 
@@ -1161,6 +1192,25 @@ mod tests {
         assert_eq!(runtime.auto_compact_failures("b"), 2);
         runtime.set_auto_compact_failures("b", 0);
         assert_eq!(runtime.auto_compact_failures("b"), 0);
+    }
+
+    #[test]
+    fn auto_compact_failures_reset_when_target_fingerprint_changes() {
+        let runtime = ChatRuntimeState::default();
+        runtime.set_auto_compact_failures_for_target("conv", "provider-a:model-1", 3);
+        assert_eq!(
+            runtime.auto_compact_failures_for_target("conv", "provider-a:model-1"),
+            3
+        );
+        assert_eq!(
+            runtime.auto_compact_failures_for_target("conv", "provider-a:model-2"),
+            0
+        );
+        runtime.set_auto_compact_failures("conv", 0);
+        assert_eq!(
+            runtime.auto_compact_failures_for_target("conv", "provider-a:model-1"),
+            0
+        );
     }
 
     #[test]

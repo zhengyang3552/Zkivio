@@ -1125,14 +1125,8 @@ async fn explicit_endpoint_headers_and_call_overrides_reach_the_wire() {
             }
             assert!(received.body.get("tools").is_none(), "{case:?}");
             match case {
-                ProtocolCase::Gemini => assert_eq!(
-                    received.body["toolConfig"]["functionCallingConfig"]["mode"],
-                    "NONE"
-                ),
-                ProtocolCase::Anthropic => {
-                    assert_eq!(received.body["tool_choice"], json!({"type":"none"}))
-                }
-                _ => assert_eq!(received.body["tool_choice"], "none", "{case:?}"),
+                ProtocolCase::Gemini => assert!(received.body.get("toolConfig").is_none()),
+                _ => assert!(received.body.get("tool_choice").is_none(), "{case:?}"),
             }
         }
     }

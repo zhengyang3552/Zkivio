@@ -2,7 +2,7 @@
 
 `kivio-agent-sdk` runs a model and tool loop in a Rust host without Tauri or the Kivio application. The desktop application uses this same crate through a path dependency.
 
-Version `0.1.0-alpha.1` is a source-consumed prerelease under [GPL-3.0-or-later](LICENSE). SDK v2 names the design iteration, not a published `2.0` release. This repository does not publish the crate as part of the migration or change its license. Public APIs can change between prereleases; pin a repository commit and keep your lockfile. External distribution requires a separate license-suitability decision by the project owner. No minimum supported Rust version is promised; local verification used Rust 1.96.0 on Windows.
+Version `0.1.0-alpha.1` is a source-consumed prerelease under [MIT](LICENSE). SDK v2 names the design iteration, not a published `2.0` release. This repository does not publish the crate to a package registry. Public APIs can change between prereleases; pin a repository commit and keep your lockfile. No minimum supported Rust version is promised; local verification used Rust 1.96.0 on Windows.
 
 ## Run the examples without credentials
 
@@ -233,7 +233,7 @@ Run its CLI with the same explicitly supplied live environment.
 cargo run --locked --manifest-path tests/fixtures/agent-sdk-consumer/Cargo.toml
 ```
 
-Windows is the locally verified SDK platform for this prerelease. CI configures stable Rust tests and packaged consumption on Windows, macOS and Linux; current-commit three-platform runs remain unverified. The v2 live Chat smoke test used `deepseek-v4.1-flash`, executed echo once and returned `Completed`. This does not verify live Responses, Anthropic or Gemini compatibility, or desktop UI behavior. See [the v2 acceptance record](../../docs/prd/kivio-agent-sdk-v2-plan.md) and [migration guide](docs/contracts.md#migrate-from-the-initial-sdk) for the actual scope.
+Windows is the locally verified SDK platform for this prerelease. CI configures stable Rust tests and packaged consumption on Windows, macOS and Linux; current-commit three-platform runs remain unverified. The v2 live Chat smoke test used `deepseek-v4.1-flash`, executed echo once and returned `Completed`. This does not verify live Responses, Anthropic or Gemini compatibility, or desktop UI behavior. See the [migration guide](docs/contracts.md#migrate-from-the-initial-sdk) for the API contract scope.
 
 ## Inject runtime context
 

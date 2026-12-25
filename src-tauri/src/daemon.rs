@@ -1,13 +1,15 @@
 //! Window-independent execution host. The main thread owns startup, shutdown
 //! and the exit code. No secondary event loop drives the HTTP or Chat runtime.
 use crate::{
-    app_data, chat, extensions,
-    host::{self, lifecycle::*, Manager},
-    host_startup, im, kivio_link, path_env, remote_web, state, usage,
+    app_data, chat,
+    host::{self, ensure_async_runtime, Manager},
+    host_lifecycle::*,
+    host_startup, host_wiring, im, kivio_link, path_env, remote_web, state, usage,
 };
 use std::process::ExitCode;
 
 pub fn run_headless_daemon(opts: kivio_link::cli::UpOptions) -> ExitCode {
+    host_wiring::install_all_hosts();
     let (data_dir, owner, config) = match kivio_link::cli::prepare_headless_up(&opts) {
         Ok(prepared) => prepared,
         Err((code, err)) => {
@@ -54,15 +56,14 @@ fn serve(
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
 
     host_startup::recover_data(&app_data_dir, Some(&guard))?;
-    chat::gc::sweep_conversation_side_artifacts(app);
     let settings = load_runtime_settings(app, Some(&guard))?;
     let usage_dir = usage::usage_dir(app).unwrap_or_else(|_| app_data_dir.join("usage"));
     install_runtime(app, settings, usage_dir);
+    chat::gc::sweep_conversation_side_artifacts(app);
     install_host_work(app, &app_data_dir, Some(&guard))?;
     let gateway = install_host_services(app, &app_data_dir, guard, "headless")?;
-    let bound = host::async_runtime::block_on(gateway.start_with_override_config(app, remote_cfg))
+    let bound = host::async_runtime::block_on(gateway.start_with_override_config(remote_cfg))
         .map_err(std::io::Error::other)?;
-    extensions::resume(app.clone());
     start_host_workers(app);
     let env_id = gateway
         .kivio_link()
@@ -79,6 +80,7 @@ fn serve(
     );
 
     if opts.link || opts.cloud_token.is_some() || opts.for_email.is_some() || opts.label.is_some() {
+        let gateway_for_link = std::sync::Arc::clone(&gateway);
         let connector = std::sync::Arc::clone(gateway.kivio_link().connector());
         let update = kivio_link::tunnel::KivioLinkHostUpdateInput {
             enabled: Some(true),
@@ -92,12 +94,20 @@ fn serve(
             cloud_token: opts
                 .cloud_token
                 .or_else(|| std::env::var("KIVIO_LINK_TOKEN").ok()),
+            cloud_email: None,
+            expected_cloud_user_id: None,
             for_email: opts.for_email,
             unlink: None,
         };
         host::async_runtime::spawn(async move {
+            gateway_for_link.ensure_for_kivio_link().await;
             match connector.update_host_config(update).await {
                 Ok(snap) => {
+                    if !snap.enabled {
+                        gateway_for_link.stop_hidden_loopback_if_idle().await;
+                    } else {
+                        gateway_for_link.reconcile_kivio_link_listeners().await;
+                    }
                     if let Some(pending) = snap.pending_host_request {
                         println!(
                             "Kivio Link waiting for approval ({}): verification code {}",
@@ -108,6 +118,7 @@ fn serve(
                     }
                 }
                 Err(err) => {
+                    gateway_for_link.stop_hidden_loopback_if_idle().await;
                     eprintln!("Kivio Link setup warning: {err}");
                 }
             }

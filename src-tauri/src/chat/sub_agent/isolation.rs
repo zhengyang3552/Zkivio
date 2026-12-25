@@ -230,6 +230,7 @@ impl IsolationLease {
         &self.cwd
     }
 
+    #[cfg(test)]
     pub(crate) fn recovery_directory(&self) -> &Path {
         &self.directory
     }

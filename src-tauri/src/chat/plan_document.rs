@@ -1,16 +1,10 @@
 use crate::chat::types::{AgentPlanMode, AgentPlanState, AgentPlanStatus, Conversation};
 use crate::host::AppHandle;
 use crate::mcp::types::{ChatToolDefinition, McpToolCallResult};
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema, ts_rs::TS)]
-pub struct PlanDocument {
-    pub id: String,
-    pub title: String,
-    pub path: String,
-}
+pub use kivio_host_core::chat_types::PlanDocument;
 
 pub fn tool() -> ChatToolDefinition {
     ChatToolDefinition {
@@ -32,7 +26,7 @@ pub fn append_tools(tools: &mut Vec<ChatToolDefinition>, plan_mode: bool) {
 }
 
 fn plan_directory(app: &AppHandle, conversation: &Conversation) -> Result<PathBuf, String> {
-    let settings = crate::settings::load_settings(app);
+    let settings = crate::state::load_settings(app);
     match crate::chat::storage::resolve_conversation_working_directory(
         app,
         conversation,

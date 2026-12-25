@@ -6,10 +6,11 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+use super::cache::{is_same_or_child_key, normalize_path_key};
 use crate::host::Emitter;
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
@@ -32,6 +33,118 @@ struct WorkspaceActivityPayload {
     truncated: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct WatchRevisionSnapshot {
+    pub(super) active: bool,
+    pub(super) fs_revision: u64,
+    #[cfg(test)]
+    pub(super) git_revision: u64,
+}
+
+#[derive(Default)]
+struct WatchedRootState {
+    active_count: usize,
+    fs_revision: u64,
+    git_revision: u64,
+}
+
+#[derive(Default)]
+struct WatchRegistry {
+    roots: HashMap<String, WatchedRootState>,
+}
+
+fn watch_registry() -> &'static Mutex<WatchRegistry> {
+    static REGISTRY: OnceLock<Mutex<WatchRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(WatchRegistry::default()))
+}
+
+fn register_watched_key(key: &str) {
+    let mut reg = watch_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let entry = reg.roots.entry(key.to_string()).or_default();
+    entry.active_count = entry.active_count.saturating_add(1);
+    if entry.fs_revision == 0 {
+        entry.fs_revision = 1;
+    }
+    if entry.git_revision == 0 {
+        entry.git_revision = 1;
+    }
+}
+
+fn unregister_watched_key(key: &str) {
+    let mut reg = watch_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(entry) = reg.roots.get_mut(key) {
+        entry.active_count = entry.active_count.saturating_sub(1);
+    }
+}
+
+/// 查询目标工作目录是否受活动 watcher 覆盖，以及覆盖它的全部根（含祖先监听根）的聚合版本号。
+pub(super) fn watch_snapshot(workdir: &Path) -> WatchRevisionSnapshot {
+    let target_key = normalize_path_key(workdir);
+    let reg = watch_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut snapshot = WatchRevisionSnapshot::default();
+    for (root_key, state) in &reg.roots {
+        if is_same_or_child_key(&target_key, root_key) {
+            if state.active_count > 0 {
+                snapshot.active = true;
+            }
+            snapshot.fs_revision = snapshot.fs_revision.wrapping_add(state.fs_revision);
+            #[cfg(test)]
+            {
+                snapshot.git_revision = snapshot.git_revision.wrapping_add(state.git_revision);
+            }
+        }
+    }
+    snapshot
+}
+
+/// 记录一次目录变更事件并立即通知同域缓存（fs 搜索索引 / 项目图标 / git 缓存）失效。
+pub(super) fn record_watch_activity(
+    workdir: &Path,
+    fs: bool,
+    git: bool,
+    changed_paths: &[String],
+    truncated: bool,
+) {
+    if !fs && !git {
+        return;
+    }
+    let workdir_key = normalize_path_key(workdir);
+    {
+        let mut reg = watch_registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = reg.roots.entry(workdir_key.clone()).or_default();
+        if fs {
+            entry.fs_revision = entry.fs_revision.wrapping_add(1).max(1);
+        }
+        if fs || git {
+            entry.git_revision = entry.git_revision.wrapping_add(1).max(1);
+        }
+    }
+    if fs {
+        super::fs::invalidate_from_watch(&workdir_key, changed_paths, truncated);
+    }
+    if fs || git {
+        super::git::invalidate_from_watch(&workdir_key, git);
+    }
+}
+
+#[cfg(test)]
+pub(super) fn set_watched_for_test(workdir: &Path, active: bool) {
+    let key = normalize_path_key(workdir);
+    if active {
+        register_watched_key(&key);
+    } else {
+        unregister_watched_key(&key);
+    }
+}
+
 #[derive(Default)]
 struct WatchInner {
     desired: BTreeSet<String>,
@@ -48,6 +161,7 @@ pub struct WorkspaceWatchService {
 
 impl WorkspaceWatchService {
     pub fn new(app_handle: crate::host::AppHandle) -> Self {
+        super::pull_requests::configure_app_cache_dir(&app_handle);
         Self {
             app_handle,
             inner: Mutex::new(WatchInner::default()),
@@ -67,7 +181,7 @@ impl WorkspaceWatchService {
         };
         inner.desired = desired.clone();
         // drop handle 即停 watcher：native watcher 断开聚合线程 channel，
-        // 轮询兜底线程观察到 stop 标志退出。
+        // 轮询兜底线程观察到 stop 标志退出，并在 Drop 时注销活动监听根。
         inner
             .watchers
             .retain(|workdir, _| desired.contains(workdir));
@@ -97,6 +211,8 @@ impl WorkspaceWatchService {
         changed_paths: Vec<String>,
         truncated: bool,
     ) {
+        // 先使后端缓存失效再发前端事件，避免前端收到事件立即拉取时命中旧缓存。
+        record_watch_activity(Path::new(workdir), fs, git, &changed_paths, truncated);
         let payload = WorkspaceActivityPayload {
             workdir: workdir.to_string(),
             revision: self.next_revision(workdir),
@@ -124,15 +240,19 @@ pub async fn dock_workspace_watch_set(
 
 // ---- 每目录 watcher ----
 
-/// 保持 watcher 存活的句柄：drop 即停。
+/// 保持 watcher 存活的句柄：drop 即停并注销活动监听根。
 struct WatcherHandle {
     _watcher: Option<RecommendedWatcher>,
     stop: Arc<AtomicBool>,
+    watched_key: Option<String>,
 }
 
 impl Drop for WatcherHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        if let Some(key) = self.watched_key.take() {
+            unregister_watched_key(&key);
+        }
     }
 }
 
@@ -248,6 +368,8 @@ fn spawn_workdir_watcher(workdir: String, service: Weak<WorkspaceWatchService>) 
                     );
                 }
             }
+            let watched_key = normalize_path_key(Path::new(&workdir));
+            register_watched_key(&watched_key);
             let thread_workdir = workdir.clone();
             let spawned = thread::Builder::new()
                 .name("dock-workspace-watch".to_string())
@@ -258,6 +380,7 @@ fn spawn_workdir_watcher(workdir: String, service: Weak<WorkspaceWatchService>) 
             WatcherHandle {
                 _watcher: Some(watcher),
                 stop,
+                watched_key: Some(watched_key),
             }
         }
         Err(error) => {
@@ -272,9 +395,12 @@ fn spawn_workdir_watcher(workdir: String, service: Weak<WorkspaceWatchService>) 
             if let Err(error) = spawned {
                 eprintln!("spawn workspace watch poll fallback failed: {error}");
             }
+            // 轮询兜底只能采样根/HEAD/index mtime，不能保证感知深层子目录变更，
+            // 因此不登记为原生递归 watcher（搜索索引走短 TTL 兜底刷新）。
             WatcherHandle {
                 _watcher: None,
                 stop,
+                watched_key: None,
             }
         }
     }
@@ -615,5 +741,38 @@ mod tests {
         }
         assert_eq!(big.changed.len(), 64);
         assert!(big.truncated);
+    }
+
+    #[test]
+    fn watch_registry_tracks_active_roots_and_ancestor_revisions() {
+        let dir = temp_dir("registry");
+        let child = dir.join("packages").join("app");
+        std::fs::create_dir_all(&child).expect("create child");
+
+        let before = watch_snapshot(&child);
+        assert!(!before.active);
+
+        set_watched_for_test(&dir, true);
+        let active_snap = watch_snapshot(&child);
+        assert!(active_snap.active);
+        assert!(active_snap.fs_revision >= 1);
+
+        record_watch_activity(&dir, true, false, &["packages/app/index.ts".into()], false);
+        let after_fs = watch_snapshot(&child);
+        assert!(after_fs.active);
+        assert!(after_fs.fs_revision > active_snap.fs_revision);
+        assert!(after_fs.git_revision > active_snap.git_revision);
+
+        record_watch_activity(&dir, false, true, &[".git/HEAD".into()], false);
+        let after_git = watch_snapshot(&child);
+        assert_eq!(after_git.fs_revision, after_fs.fs_revision);
+        assert!(after_git.git_revision > after_fs.git_revision);
+
+        set_watched_for_test(&dir, false);
+        let inactive = watch_snapshot(&child);
+        assert!(!inactive.active);
+        assert_eq!(inactive.fs_revision, after_git.fs_revision);
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

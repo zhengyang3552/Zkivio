@@ -4,6 +4,7 @@ import { environmentView } from '../../api/environmentView'
 import { invokeEntity as invoke, listen } from '../../api/environmentIpc'
 import { api } from '../../api/tauri'
 import { isTauriRuntime } from '../utils'
+import { getVcsRefsGeneration, invalidateVcsRefs, saveCachedVcsRefs } from './vcsRefsCache'
 import {
   normalizeDockFsListResult,
   normalizeDockFsSearchResult,
@@ -69,6 +70,19 @@ const MOCK_MUTATION: GitMutationResult = {
 const commitDiffs = new Map<string, Promise<GitDiffResult>>()
 const MAX_COMMIT_DIFFS = 24
 const MAX_DIFF_CHARS = 384 * 1024
+
+async function invokeGitRefMutation(
+  cmd: string,
+  args: Record<string, unknown>,
+): Promise<GitMutationResult> {
+  if (!isTauriRuntime()) return MOCK_MUTATION
+  const envId = environmentView().environmentId
+  const result = normalizeGitMutationResult(await invoke(cmd, args))
+  if (result.ok) {
+    void invalidateVcsRefs(envId)
+  }
+  return result
+}
 
 export const dockApi = {
   async projectRepositories(workdir: string): Promise<string[]> {
@@ -227,8 +241,12 @@ export const dockApi = {
 
   async gitBranches(workdir: string): Promise<GitBranchesResult> {
     if (!isTauriRuntime()) return { branches: [], remotes: [], remoteBranches: [], defaultBranch: '' }
+    const envId = environmentView().environmentId
+    const expectedGeneration = getVcsRefsGeneration(envId)
     const raw = await invoke('dock_git_branches', { workdir })
-    return normalizeGitBranchesResult(raw)
+    const result = normalizeGitBranchesResult(raw)
+    void saveCachedVcsRefs(workdir, result, { environmentId: envId, expectedGeneration })
+    return result
   },
 
   async gitDiffStat(workdir: string): Promise<GitDiffStat> {
@@ -270,18 +288,15 @@ export const dockApi = {
   },
 
   async gitCommit(workdir: string, message: string): Promise<GitMutationResult> {
-    if (!isTauriRuntime()) return MOCK_MUTATION
-    return normalizeGitMutationResult(await invoke('dock_git_commit', { workdir, message }))
+    return invokeGitRefMutation('dock_git_commit', { workdir, message })
   },
 
   async gitPush(workdir: string): Promise<GitMutationResult> {
-    if (!isTauriRuntime()) return MOCK_MUTATION
-    return normalizeGitMutationResult(await invoke('dock_git_push', { workdir }))
+    return invokeGitRefMutation('dock_git_push', { workdir })
   },
 
   async gitPull(workdir: string): Promise<GitMutationResult> {
-    if (!isTauriRuntime()) return MOCK_MUTATION
-    return normalizeGitMutationResult(await invoke('dock_git_pull', { workdir }))
+    return invokeGitRefMutation('dock_git_pull', { workdir })
   },
 
   /** GitHub CLI 是否已安装并登录；ready 时 account 为登录账号。 */
@@ -292,23 +307,19 @@ export const dockApi = {
 
   /** 用 gh 新建远程仓库、设为 origin 并推送当前分支。 */
   async gitPublish(workdir: string, repository: string, isPrivate: boolean): Promise<GitMutationResult> {
-    if (!isTauriRuntime()) return MOCK_MUTATION
-    return normalizeGitMutationResult(await invoke('dock_git_publish', { workdir, repository, private: isPrivate }))
+    return invokeGitRefMutation('dock_git_publish', { workdir, repository, private: isPrivate })
   },
 
   async gitSwitchBranch(workdir: string, branch: string): Promise<GitMutationResult> {
-    if (!isTauriRuntime()) return MOCK_MUTATION
-    return normalizeGitMutationResult(await invoke('dock_git_switch_branch', { workdir, branch }))
+    return invokeGitRefMutation('dock_git_switch_branch', { workdir, branch })
   },
 
   async gitCreateBranch(workdir: string, branch: string, startPoint?: string): Promise<GitMutationResult> {
-    if (!isTauriRuntime()) return MOCK_MUTATION
-    return normalizeGitMutationResult(await invoke('dock_git_create_branch', { workdir, branch, startPoint: startPoint ?? null }))
+    return invokeGitRefMutation('dock_git_create_branch', { workdir, branch, startPoint: startPoint ?? null })
   },
 
   async gitInit(workdir: string, branch?: string): Promise<GitMutationResult> {
-    if (!isTauriRuntime()) return MOCK_MUTATION
-    return normalizeGitMutationResult(await invoke('dock_git_init', { workdir, branch: branch ?? null }))
+    return invokeGitRefMutation('dock_git_init', { workdir, branch: branch ?? null })
   },
 
   async gitAddToGitignore(workdir: string, path: string): Promise<GitMutationResult> {
@@ -347,8 +358,7 @@ export const dockApi = {
   },
 
   async pullRequestCheckout(workdir: string, number: number): Promise<GitMutationResult> {
-    if (!isTauriRuntime()) return MOCK_MUTATION
-    return normalizeGitMutationResult(await invoke('dock_pr_checkout', { workdir, number }))
+    return invokeGitRefMutation('dock_pr_checkout', { workdir, number })
   },
 
   /** 为当前分支创建 PR；远端缺分支或有未推送提交时后端先推送。返回新 PR 链接。 */
@@ -357,6 +367,9 @@ export const dockApi = {
     input: { title: string; body: string; base: string; draft: boolean },
   ): Promise<{ url: string }> {
     if (!isTauriRuntime()) throw new Error('Pull requests require the desktop app')
-    return invoke<{ url: string }>('dock_pr_create', { workdir, ...input })
+    const envId = environmentView().environmentId
+    const created = await invoke<{ url: string }>('dock_pr_create', { workdir, ...input })
+    void invalidateVcsRefs(envId)
+    return created
   },
 }

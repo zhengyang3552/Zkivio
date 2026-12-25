@@ -1,6 +1,6 @@
 import { useDockCapabilities } from './useDockCapabilities'
 // Git 面板：Changes（分组列表 + 提交框）/ History（提交线图 + 文件统计）两视图。
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Check,
   ChevronDown,
@@ -16,9 +16,12 @@ import {
 } from 'lucide-react'
 import { i18n, type Lang } from '../../components/i18n'
 import { Button, IconButton } from '../../components/Button'
+import { ErrorNotice } from '../../components/AppNotice'
+import { notifyError } from '../../components/appNoticeStore'
+import { confirmDialog } from '../../components/dialogQueue'
 import { Input, TextArea } from '../../settings/public/controls'
 import { dockApi } from './api'
-import { ConfirmDialog } from './ConfirmDialog'
+import { loadCachedVcsRefs, readCachedVcsRefs } from './vcsRefsCache'
 import { DiffView } from './DiffView'
 import { GitHistory } from './GitHistory'
 import { DockContextMenu, type DockMenuAnchor, type DockMenuItem } from './DockContextMenu'
@@ -68,40 +71,55 @@ export function GitPanel({ workdir, active, lang, onRevealInTree }: GitPanelProp
   const [commitMessage, setCommitMessage] = useState('')
   const [selectedPath, setSelectedPath] = useState<string | null>(null)
   const [menu, setMenu] = useState<{ anchor: DockMenuAnchor; entry: GitStatusEntry } | null>(null)
-  const [discardTarget, setDiscardTarget] = useState<GitStatusEntry | null>(null)
   const [historyRefresh, setHistoryRefresh] = useState(0)
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({})
+  const workdirRef = useRef(workdir)
+  workdirRef.current = workdir
 
   // 分支下拉
   const [branchOpen, setBranchOpen] = useState(false)
   usePopoverMenu(branchOpen, () => setBranchOpen(false))
-  const [branches, setBranches] = useState<GitBranchItem[] | null>(null)
+  const [branches, setBranches] = useState<GitBranchItem[] | null>(() =>
+    workdir ? readCachedVcsRefs(workdir)?.branches ?? null : null,
+  )
   const [newBranch, setNewBranch] = useState('')
 
   useEffect(() => {
-    if (!branchOpen || branches !== null || !workdir) return
+    if (!branchOpen || !workdir) return
     let cancelled = false
+    let liveArrived = false
+    const syncCached = readCachedVcsRefs(workdir)
+    if (syncCached) {
+      setBranches((prev) => prev ?? syncCached.branches)
+    } else {
+      void loadCachedVcsRefs(workdir).then((cached) => {
+        if (!cancelled && !liveArrived && cached) {
+          setBranches((prev) => prev ?? cached.branches)
+        }
+      })
+    }
     dockApi
       .gitBranches(workdir)
       .then((result) => {
+        liveArrived = true
         if (!cancelled) setBranches(result.branches)
       })
       .catch(() => {
-        if (!cancelled) setBranches([])
+        liveArrived = true
+        if (!cancelled) setBranches((prev) => prev ?? [])
       })
     return () => {
       cancelled = true
     }
-  }, [branchOpen, branches, workdir])
+  }, [branchOpen, workdir])
 
   // workdir 切换时重置本地 UI 状态。
   useEffect(() => {
     setSelectedPath(null)
     setCommitMessage('')
-    setBranches(null)
+    setBranches(workdir ? readCachedVcsRefs(workdir)?.branches ?? null : null)
     setBranchOpen(false)
     setMenu(null)
-    setDiscardTarget(null)
   }, [workdir])
 
   const partitioned = useMemo(
@@ -111,8 +129,8 @@ export function GitPanel({ workdir, active, lang, onRevealInTree }: GitPanelProp
 
   const mutate = (action: Parameters<typeof review.runMutation>[0]) => {
     if (!gitWrite) return
-    void review.runMutation(action).catch(() => {
-      // 错误已落到 review.mutationError，这里只吞掉 rejection。
+    void review.runMutation(action).catch((err) => {
+      notifyError(err instanceof Error ? err.message : String(err))
     })
   }
 
@@ -122,14 +140,22 @@ export function GitPanel({ workdir, active, lang, onRevealInTree }: GitPanelProp
     void review
       .runMutation(() => dockApi.gitCommit(workdir, message))
       .then(() => setCommitMessage(''))
-      .catch(() => {})
+      .catch((err) => {
+        notifyError(err instanceof Error ? err.message : String(err))
+      })
   }
 
-  const handleDiscardConfirm = () => {
-    const target = discardTarget
-    setDiscardTarget(null)
-    if (!target) return
-    mutate(() => dockApi.gitDiscard(workdir, target.path, target.oldPath))
+  const handleDiscard = async (target: GitStatusEntry) => {
+    if (!gitWrite) return
+    const startWorkdir = workdir
+    const confirmed = await confirmDialog({
+      title: t.dockGitDiscardTitle,
+      message: target.path,
+      confirmLabel: t.dockGitDiscardConfirm,
+      danger: true,
+    })
+    if (!confirmed || workdirRef.current !== startWorkdir) return
+    mutate(() => dockApi.gitDiscard(startWorkdir, target.path, target.oldPath))
   }
 
   const handleSelectEntry = (entry: GitStatusEntry) => {
@@ -159,7 +185,7 @@ export function GitPanel({ workdir, active, lang, onRevealInTree }: GitPanelProp
         label: t.dockGitDiscard,
         icon: <Undo2 strokeWidth={1.75} />,
         danger: true,
-        onSelect: () => setDiscardTarget(entry),
+        onSelect: () => void handleDiscard(entry),
       })
       items.push({
         key: 'gitignore',
@@ -281,7 +307,7 @@ export function GitPanel({ workdir, active, lang, onRevealInTree }: GitPanelProp
                         variant="ghost"
                         onClick={(e) => {
                           e.stopPropagation()
-                          setDiscardTarget(entry)
+                          void handleDiscard(entry)
                         }}
                       >
                         <Undo2 size={12} />
@@ -436,26 +462,7 @@ export function GitPanel({ workdir, active, lang, onRevealInTree }: GitPanelProp
         )}
       </div>
 
-      {/* 错误横幅 */}
-      {(review.viewError || review.mutationError || (status && status.status === 'error')) && (
-        <div className="flex items-start gap-1.5 border-b border-red-500/20 bg-red-500/10 px-2 py-1.5 text-[11px] text-danger">
-          <span className="min-w-0 flex-1 break-all">
-            {review.mutationError || review.viewError || status?.error}
-          </span>
-          <button
-            type="button"
-            aria-label={t.dockClose}
-            title={t.dockClose}
-            className="shrink-0 rounded p-0.5 hover:bg-red-500/20"
-            onClick={() => {
-              review.clearMutationError()
-              void review.refresh({ silent: true })
-            }}
-          >
-            <X size={11} />
-          </button>
-        </div>
-      )}
+      <ErrorNotice message={active ? (review.viewError || (status && status.status === 'error' ? status.error : null)) : null} />
 
       {view === 'changes' ? (
         <>
@@ -556,16 +563,6 @@ export function GitPanel({ workdir, active, lang, onRevealInTree }: GitPanelProp
           anchor={menu.anchor}
           items={menuItems(menu.entry)}
           onClose={() => setMenu(null)}
-        />
-      )}
-      {discardTarget && (
-        <ConfirmDialog
-          lang={lang}
-          title={t.dockGitDiscardTitle}
-          message={discardTarget.path}
-          confirmLabel={t.dockGitDiscardConfirm}
-          onConfirm={handleDiscardConfirm}
-          onCancel={() => setDiscardTarget(null)}
         />
       )}
     </div>

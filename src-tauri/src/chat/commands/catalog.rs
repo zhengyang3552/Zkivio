@@ -87,6 +87,11 @@ pub(crate) async fn chat_get_conversations(
         .list(&app, read_offset, read_limit, folder, project_id, set_id)
         .await
         .map_err(crate::chat::repository::repository_error)?;
+    if sidebar || bot_id.is_some() {
+        conversations.retain(|item| {
+            !crate::bots::group_mentions::is_bot_group_seat_conversation_id(&item.id)
+        });
+    }
     if let Some(bot_id) = &bot_id {
         conversations.retain(|item| item.bot_id.as_ref() == Some(bot_id));
         if !sidebar {
@@ -124,19 +129,23 @@ pub(crate) async fn chat_get_conversations(
     } else {
         BTreeMap::new()
     };
+    let state = app.state::<AppState>();
+    let running_conversation_ids = state.chat_protocol().running_conversation_ids();
+    let running_set: HashSet<&str> = running_conversation_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let pending_interactions = state.chat_protocol().pending_interaction_refs();
     let mut conversations = serde_json::to_value(conversations).map_err(|e| e.to_string())?;
     if let Some(items) = conversations.as_array_mut() {
         for item in items {
             if let Some(id) = item["id"].as_str().map(str::to_owned) {
+                let is_running = running_set.contains(id.as_str());
+                item["isRunning"] = serde_json::json!(is_running);
                 crate::peer_handoff::attach_thread_peer_metadata(&app, &id, item);
                 if let Some(queue) = queue.as_ref().filter(|q| q.has_triage(&id)) {
                     if let Ok(thread) = load_conversation(&app, &id) {
-                        item["triage"] = queue.triage_status(
-                            &thread,
-                            app.state::<AppState>()
-                                .chat_runtime()
-                                .has_active_reply(&thread.id),
-                        );
+                        item["triage"] = queue.triage_status(&thread, is_running);
                     }
                 }
             }
@@ -146,6 +155,8 @@ pub(crate) async fn chat_get_conversations(
         "success": true,
         "conversations": conversations,
         "delegatedParents": delegated_parents,
+        "runningConversationIds": running_conversation_ids,
+        "pendingInteractions": pending_interactions,
     }))
 }
 
@@ -397,6 +408,7 @@ pub(crate) async fn chat_session_skills(
 pub(crate) async fn chat_get_conversation(
     app: AppHandle,
     conversation_id: String,
+    mark_viewed: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     let repository = crate::chat::repository::repository(&app);
     // 存量迁移：老会话的 `model_messages` 里可能还躺着图片 base64（外置是后来才补的）。
@@ -416,14 +428,9 @@ pub(crate) async fn chat_get_conversation(
         }
     };
     reconcile_conversation_orphan_tool_segments(&mut conversation);
-    if let Some(queue) = app.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>() {
-        match queue.mark_viewed(&conversation_id) {
-            Ok(true) => {
-                let _ = app.emit("chat-conversations-changed", ());
-            }
-            Ok(false) => {}
-            Err(error) => eprintln!("mark conversation viewed ({conversation_id}): {error}"),
-        }
+    crate::html_render::reconcile_stored_html_render_records(&app, &mut conversation);
+    if mark_viewed.unwrap_or(true) {
+        mark_conversation_viewed_all(&app, &conversation_id);
     }
     strip_transcripts_for_frontend(&mut conversation);
     let mut conv_value = serde_json::to_value(&conversation).map_err(|e| e.to_string())?;
@@ -468,7 +475,44 @@ pub(crate) struct HistoryPageResponse {
     deferred_tool_results: DeferredToolResults,
 }
 
-/// Return a bounded first-paint window and a compact turn directory. The
+pub(crate) fn mark_conversation_viewed_all(app: &AppHandle, conversation_id: &str) -> bool {
+    let mut changed = false;
+    if let Some(queue) = app.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>() {
+        match queue.mark_viewed(conversation_id) {
+            Ok(true) => {
+                crate::remote_web::record_shell_conversation_unread_changed(
+                    app,
+                    conversation_id,
+                    false,
+                );
+                let _ = app.emit("chat-conversations-changed", ());
+                changed = true;
+            }
+            Ok(false) => {}
+            Err(error) => eprintln!("mark conversation viewed ({conversation_id}): {error}"),
+        }
+    }
+    if let Ok(true) = crate::chat::inbox::mark_conversation_terminal_read(app, conversation_id) {
+        changed = true;
+    }
+    changed
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub(crate) async fn chat_mark_conversation_viewed(
+    app: AppHandle,
+    conversation_id: String,
+) -> Result<Value, String> {
+    let id = conversation_id;
+    let changed =
+        crate::host::async_runtime::spawn_blocking(move || mark_conversation_viewed_all(&app, &id))
+            .await
+            .map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({
+        "success": true,
+        "changed": changed,
+    }))
+}
 /// repository remains authoritative; edits and sends still use full snapshots.
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_get_conversation_window(
@@ -495,6 +539,7 @@ pub(crate) async fn chat_get_conversation_window(
                 let history_directory = view.directory(&ranges)?;
                 let page = view.messages(app, id, &ranges, defer_tool_results.unwrap_or(false))?;
                 conversation.messages = page.messages;
+                crate::html_render::reconcile_stored_html_render_records(app, &mut conversation);
                 Ok(HistoryWindowResponse {
                     success: true,
                     conversation,
@@ -514,19 +559,7 @@ pub(crate) async fn chat_get_conversation_window(
         })
         .await?;
     if mark_viewed == Some(true) {
-        if let Some(queue) =
-            app_for_view.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
-        {
-            match queue.mark_viewed(&id_for_view) {
-                Ok(true) => {
-                    let _ = app_for_view.emit("chat-conversations-changed", ());
-                }
-                Ok(false) => {}
-                Err(error) => {
-                    eprintln!("mark conversation viewed ({id_for_view}): {error}");
-                }
-            }
-        }
+        mark_conversation_viewed_all(&app_for_view, &id_for_view);
     }
     let mut payload = serde_json::to_value(response).map_err(|e| e.to_string())?;
     if let Some(conv_obj) = payload.get_mut("conversation") {
@@ -619,12 +652,17 @@ pub(crate) async fn chat_get_conversation_page(
         .with_existing_conversation_storage(&app, &conversation_id, move |app, id| {
             crate::chat::history_projection::read(app, id, |view| {
                 let range = view.page_range(before, after, defer_tool_results.unwrap_or(false))?;
-                let page = view.messages(
+                let mut page = view.messages(
                     app,
                     id,
                     std::slice::from_ref(&range),
                     defer_tool_results.unwrap_or(false),
                 )?;
+                crate::html_render::reconcile_stored_html_render_messages(
+                    app,
+                    id,
+                    &mut page.messages,
+                );
                 Ok(HistoryPageResponse {
                     success: true,
                     revision: view.revision,
@@ -1539,7 +1577,16 @@ pub(crate) fn chat_delete_assistant(
 
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn device_pending_interactions(state: State<'_, AppState>) -> Vec<Value> {
-    state.chat_protocol().pending_interaction_refs()
+    state
+        .chat_protocol()
+        .pending_interaction_refs()
+        .into_iter()
+        .filter(|entry| {
+            entry["conversationId"]
+                .as_str()
+                .is_none_or(|cid| !kivio_host_core::shell::is_bot_group_seat_conversation_id(cid))
+        })
+        .collect()
 }
 
 /// Only inspect registered projects, never a path supplied by a remote client.

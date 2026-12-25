@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, test } from 'node:test'
+import { fileURLToPath } from 'node:url'
 import {
-  collectCrossDomainEdges,
-  isPublicInterfaceEdge,
+  formatViolation,
   newViolations,
 } from './check-architecture.mjs'
 
@@ -18,7 +19,7 @@ function fixture(files) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kivio-architecture-'))
   fixtures.push(root)
   fs.writeFileSync(path.join(root, 'tsconfig.json'), JSON.stringify({
-    compilerOptions: { moduleResolution: 'bundler', baseUrl: '.', paths: { '@/*': ['src/*'] } },
+    compilerOptions: { moduleResolution: 'bundler', resolveJsonModule: true, baseUrl: '.', paths: { '@/*': ['src/*'] } },
     include: ['src'],
   }))
   for (const [name, contents] of Object.entries(files)) {
@@ -29,6 +30,49 @@ function fixture(files) {
   return root
 }
 
+test('piped CLI reports are complete and the normal gate exits nonzero for violations', () => {
+  const edgeCount = 4096
+  const unknownCount = 800
+  const files = {
+    'src/chat/a.ts': "import './b'\n".repeat(edgeCount),
+    'src/chat/b.ts': 'export {}',
+  }
+  for (let i = 0; i < unknownCount; i += 1) {
+    files[`src/unclaimed/u${String(i).padStart(3, '0')}.ts`] = 'export {}\n'
+  }
+  const root = fs.realpathSync(fixture(files))
+  const script = path.join(root, 'scripts', 'check-architecture.mjs')
+  fs.mkdirSync(path.dirname(script))
+  fs.copyFileSync(new URL('./check-architecture.mjs', import.meta.url), script)
+  fs.copyFileSync(new URL('../architecture-boundaries.json', import.meta.url), path.join(root, 'architecture-boundaries.json'))
+  fs.symlinkSync(fileURLToPath(new URL('../node_modules', import.meta.url)), path.join(root, 'node_modules'), 'junction')
+  const run = (...args) => {
+    const result = spawnSync(process.execPath, [script, ...args], {
+      encoding: 'utf8', timeout: 15_000, maxBuffer: 4 * 1024 * 1024,
+    })
+    assert.ifError(result.error)
+    return result
+  }
+
+  const graph = run('--graph')
+  assert.equal(graph.status, 0, graph.stderr)
+  assert.ok(graph.stdout, 'the CLI wrote a graph')
+  const { edges } = JSON.parse(graph.stdout)
+  assert.equal(edges.length, edgeCount)
+  assert.equal(edges.at(-1).line, edgeCount)
+
+  const list = run('--list')
+  assert.equal(list.status, 0, list.stderr)
+  const violations = JSON.parse(list.stdout)
+  assert.equal(violations.length, unknownCount)
+  assert(violations.some((violation) => violation.source === `src/unclaimed/u${String(unknownCount - 1).padStart(3, '0')}.ts`))
+
+  const check = run()
+  assert.equal(check.status, 1)
+  assert.equal(check.stdout, '')
+  assert.equal(check.stderr.match(/\[unknown_module_path\]/g)?.length, unknownCount)
+})
+
 test('resolves relative, aliased, re-exported and dynamic literal imports', () => {
   const root = fixture({
     'src/chat/relative.ts': "import '../settings/a'",
@@ -36,10 +80,10 @@ test('resolves relative, aliased, re-exported and dynamic literal imports', () =
     'src/chat/dynamic.ts': "void import('../settings/a')",
     'src/settings/a.ts': 'export const a = 1',
   })
-  assert.deepEqual(collectCrossDomainEdges(root), [
-    { source: 'src/chat/alias.ts', target: 'src/settings/a.ts' },
-    { source: 'src/chat/dynamic.ts', target: 'src/settings/a.ts' },
-    { source: 'src/chat/relative.ts', target: 'src/settings/a.ts' },
+  assert.deepEqual(newViolations(root), [
+    { kind: 'deep_feature_import', source: 'src/chat/alias.ts', target: 'src/settings/a.ts' },
+    { kind: 'deep_feature_import', source: 'src/chat/dynamic.ts', target: 'src/settings/a.ts' },
+    { kind: 'deep_feature_import', source: 'src/chat/relative.ts', target: 'src/settings/a.ts' },
   ])
 })
 
@@ -51,8 +95,6 @@ test('allows a feature to depend only on another feature public interface', () =
     'src/settings/internal.ts': 'export const value = 1',
   })
 
-  const edges = collectCrossDomainEdges(root)
-  assert.equal(edges.some(isPublicInterfaceEdge), true)
   assert.deepEqual(newViolations(root, { existingViolations: [] }), [{
     kind: 'deep_feature_import',
     source: 'src/chat/blocked.ts',
@@ -211,8 +253,7 @@ test('fails closed when a new src path has no declared Module', () => {
   }), [{ kind: 'unknown_module_path', source: 'src/unclaimed/entry.ts', target: 'src/unclaimed/entry.ts' }])
 })
 
-test('CLI diagnostic prints every exact witness edge instead of undefined endpoints', async () => {
-  const { formatViolation } = await import('./check-architecture.mjs')
+test('CLI diagnostic prints every exact witness edge instead of undefined endpoints', () => {
   const formatted = formatViolation({
     kind: 'module_cycle', modules: ['api', 'chat'], cycle: ['api', 'chat', 'api'], witness: [
       { source: 'src/api/bridge.ts', line: 4, specifier: '../chat/public/x', target: 'src/chat/public/x.ts', type: 're-export' },
@@ -261,14 +302,122 @@ test('an exact baseline permits only the recorded violation kind and edge', () =
   }])
 })
 
-test('detects no-substitution template literal dynamic imports and Vite query suffix imports', () => {
+test('detects no-substitution template literal dynamic imports with Vite query suffixes and import attributes', () => {
   const root = fixture({
-    'src/onboarding/a.ts': 'export const x = () => import(`../settings/private`); export const y = () => import("../settings/other?raw")',
+    'src/onboarding/a.ts': 'export const x = () => import(`../settings/private`); export const y = () => import("../settings/other?raw"); void import("../settings/prefs.json", { with: { type: "json" } })',
     'src/settings/private.ts': 'export const p = 1',
     'src/settings/other.ts': 'export const o = 2',
+    'src/settings/prefs.json': '{}',
   })
   assert.deepEqual(newViolations(root, { existingViolations: [] }), [
     { kind: 'deep_feature_import', source: 'src/onboarding/a.ts', target: 'src/settings/other.ts' },
+    { kind: 'deep_feature_import', source: 'src/onboarding/a.ts', target: 'src/settings/prefs.json' },
     { kind: 'deep_feature_import', source: 'src/onboarding/a.ts', target: 'src/settings/private.ts' },
+  ])
+})
+
+test('detects eager cycles and self-imports inside one owner while preserving the default type and lazy import policy', () => {
+  const root = fixture({
+    'src/chat/a.ts': "import b, { type Shape } from './b'; export default b",
+    'src/chat/b.ts': "export { default } from './a'; export type Shape = string",
+    'src/chat/self.ts': "import './self'; export const selfLoop = 1",
+    'src/chat/loader.ts': "export const load = () => import('./page')",
+    'src/chat/page.ts': "import './loader'",
+    'src/settings/view.ts': "import { type Props } from './controller'",
+    'src/settings/controller.ts': "import './view'; export type Props = string",
+  })
+  assert.deepEqual(newViolations(root), [
+    {
+      kind: 'eager_import_cycle',
+      files: ['src/chat/a.ts', 'src/chat/b.ts'],
+    },
+    {
+      kind: 'eager_import_cycle',
+      files: ['src/chat/self.ts'],
+    },
+  ])
+})
+
+test('detects static type import cycles for modules configured with checkStaticTypeCycles', () => {
+  const root = fixture({
+    'src/chat/AgentHub.tsx': "import './delegation'",
+    'src/chat/SharedSubagentGroup.tsx': "import './AgentHub'; export type SharedSubagentMember = string",
+    'src/chat/delegation.ts': "import type { SharedSubagentMember } from './SharedSubagentGroup'; export type Member = SharedSubagentMember",
+    'src/chat/loader.ts': "export const load = () => import('./page')",
+    'src/chat/page.ts': "import './loader'",
+  })
+  const violations = newViolations(root, {
+    modules: [{ name: 'chat', role: 'feature', checkStaticTypeCycles: true, paths: ['src/chat/**'] }],
+    existingViolations: [],
+  })
+  assert.equal(violations.length, 1)
+  assert.deepEqual(violations[0], {
+    kind: 'static_type_import_cycle',
+    files: ['src/chat/AgentHub.tsx', 'src/chat/SharedSubagentGroup.tsx', 'src/chat/delegation.ts'],
+    witness: [{
+      source: 'src/chat/delegation.ts', target: 'src/chat/SharedSubagentGroup.tsx',
+      type: 'type-only', line: 1, specifier: './SharedSubagentGroup',
+    }],
+  })
+  assert.equal(formatViolation(violations[0]), [
+    '[static_type_import_cycle] cycle includes type-only dependencies: src/chat/AgentHub.tsx, src/chat/SharedSubagentGroup.tsx, src/chat/delegation.ts',
+    '    [type-only] src/chat/delegation.ts:1 -> src/chat/SharedSubagentGroup.tsx (./SharedSubagentGroup)',
+  ].join('\n'))
+})
+
+test('enforces static type acyclicity by default on foundation modules', () => {
+  const root = fixture({
+    'src/utils/a.ts': "import type { B } from './b'; export const a = 1; export type A = B",
+    'src/utils/b.ts': "import { a } from './a'; export type B = number; export const b = a",
+  })
+  const violations = newViolations(root)
+  assert.deepEqual(violations.map(({ kind, files }) => ({ kind, files })), [{
+    kind: 'static_type_import_cycle',
+    files: ['src/utils/a.ts', 'src/utils/b.ts'],
+  }])
+})
+
+test('supports nested module public prefixes, wildcard excludes, and exact public_reverse_dependency checks', () => {
+  const root = fixture({
+    'src/chat/consumer.ts': [
+      "import { fmt } from './media/public/format'",
+      "import { secret } from './media/internal'",
+      "import { nested } from './media/public/deep/nested'",
+      'export const out = [fmt, secret, nested]',
+    ].join('\n'),
+    'src/chat/media/public/format.ts': "export { fmt } from '../internal'",
+    'src/chat/media/public/deep/nested.ts': 'export const nested = 1',
+    'src/chat/media/internal.ts': 'export const fmt = 1; export const secret = 2',
+    'src/chat/public/shared.ts': 'export const shared = 1',
+    'src/chat/notes/public/bad.ts': "export { shared } from '../../public/shared'",
+    'src/chat/notes/view.ts': "import { shared } from '../public/shared'; export const v = shared",
+  })
+  const violations = newViolations(root, {
+    modules: [
+      {
+        name: 'chat',
+        role: 'feature',
+        paths: ['src/chat/**'],
+        exclude: ['src/chat/media/**', 'src/chat/notes/**'],
+      },
+      {
+        name: 'chat-media',
+        role: 'feature',
+        public: 'src/chat/media/public/',
+        paths: ['src/chat/media/**'],
+      },
+      {
+        name: 'chat-notes',
+        role: 'feature',
+        public: 'src/chat/notes/public/',
+        paths: ['src/chat/notes/**'],
+      },
+    ],
+    existingViolations: [],
+  })
+  assert.deepEqual(violations, [
+    { kind: 'deep_feature_import', source: 'src/chat/consumer.ts', target: 'src/chat/media/internal.ts' },
+    { kind: 'deep_feature_import', source: 'src/chat/consumer.ts', target: 'src/chat/media/public/deep/nested.ts' },
+    { kind: 'public_reverse_dependency', source: 'src/chat/notes/public/bad.ts', target: 'src/chat/public/shared.ts' },
   ])
 })

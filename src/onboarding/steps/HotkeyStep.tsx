@@ -1,13 +1,12 @@
 import { useEffect, useState, type CSSProperties } from 'react'
-import type { ReactNode } from 'react'
 import type { Settings } from '../../api/tauri'
-import { HotkeyInput, Select, Toggle } from '../../settings/public/controls'
+import { HotkeyInput } from '../../settings/public/controls'
 import type { I18n } from '../../components/i18n'
 import { buildHotkey, formatHotkey, getPlatform } from '../../settings/public/hotkeys'
 import { OnboardingFormRow } from '../OnboardingFormRow'
 import { OnboardingBlock, OnboardingStepFrame } from '../OnboardingStepFrame'
 
-type RecordingTarget = 'chat' | 'main' | 'screenshot' | 'selectedText' | 'replace' | 'lens'
+type RecordingTarget = 'chat' | 'closeChat'
 
 type HotkeyStepProps = {
   t: I18n
@@ -21,13 +20,8 @@ type HotkeyField = {
   hint: string
   value: string
   placeholder: string
+  error?: string
   onClear: () => void
-}
-
-type HotkeySection = {
-  title: string
-  lead?: ReactNode
-  fields: HotkeyField[]
 }
 
 /**
@@ -64,6 +58,10 @@ export function HotkeyStep({ t, settings, onChange }: HotkeyStepProps) {
     const handleKeyDown = (event: KeyboardEvent) => {
       event.preventDefault()
       event.stopPropagation()
+      if (event.key === 'Escape') {
+        setRecordingTarget(null)
+        return
+      }
       const hotkey = buildHotkey(event)
       if (!hotkey) return
 
@@ -71,32 +69,8 @@ export function HotkeyStep({ t, settings, onChange }: HotkeyStepProps) {
         case 'chat':
           onChange({ ...settings, chatHotkey: hotkey })
           break
-        case 'main':
-          onChange({ ...settings, hotkey })
-          break
-        case 'screenshot':
-          onChange({
-            ...settings,
-            screenshotTranslation: { ...settings.screenshotTranslation, hotkey },
-          })
-          break
-        case 'selectedText':
-          onChange({
-            ...settings,
-            screenshotTranslation: { ...settings.screenshotTranslation, textHotkey: hotkey },
-          })
-          break
-        case 'replace':
-          onChange({
-            ...settings,
-            screenshotTranslation: { ...settings.screenshotTranslation, replaceHotkey: hotkey },
-          })
-          break
-        case 'lens':
-          onChange({
-            ...settings,
-            lens: { ...settings.lens, hotkey },
-          })
+        case 'closeChat':
+          onChange({ ...settings, closeChatHotkey: hotkey })
           break
       }
       setRecordingTarget(null)
@@ -105,106 +79,32 @@ export function HotkeyStep({ t, settings, onChange }: HotkeyStepProps) {
     return () => window.removeEventListener('keydown', handleKeyDown, true)
   }, [onChange, recordingTarget, settings])
 
-  const sections: HotkeySection[] = [
+  const chatKey = (settings.chatHotkey || '').trim().toLowerCase()
+  const closeChatKey = (settings.closeChatHotkey || '').trim().toLowerCase()
+  const duplicateChatHotkeys = Boolean(chatKey && closeChatKey && chatKey === closeChatKey)
+
+  const fields: HotkeyField[] = [
     {
-      title: t.onboardingHotkeySectionChat,
-      fields: [{
-        id: 'chat',
-        label: t.chatHotkeyLabel,
-        hint: t.onboardingHotkeyChatHint,
-        value: settings.chatHotkey || '',
-        placeholder: 'CommandOrControl+Shift+K',
-        onClear: () => onChange({ ...settings, chatHotkey: '' }),
-      }],
+      id: 'chat',
+      label: t.chatHotkeyLabel,
+      hint: t.onboardingHotkeyChatHint,
+      value: settings.chatHotkey || '',
+      placeholder: 'CommandOrControl+Shift+K',
+      error: duplicateChatHotkeys ? t.hotkeyConflictWith.replace('{partner}', t.hotkeyScopeCloseChat) : undefined,
+      onClear: () => onChange({ ...settings, chatHotkey: '' }),
     },
     {
-      title: t.onboardingHotkeySectionLens,
-      fields: [{
-        id: 'lens',
-        label: t.onboardingHotkeyLens,
-        hint: t.onboardingHotkeyLensHint,
-        value: settings.lens.hotkey,
-        placeholder: 'CommandOrControl+Shift+G',
-        onClear: () => onChange({
-          ...settings,
-          lens: { ...settings.lens, hotkey: '' },
-        }),
-      }],
-    },
-    {
-      title: t.onboardingHotkeySectionTranslator,
-      fields: [{
-        id: 'main',
-        label: t.onboardingHotkeyTranslator,
-        hint: t.onboardingHotkeyTranslatorHint,
-        value: settings.hotkey || '',
-        placeholder: 'CommandOrControl+Alt+T',
-        onClear: () => onChange({ ...settings, hotkey: '' }),
-      }],
-    },
-    {
-      title: t.onboardingHotkeySectionQuickTranslate,
-      lead: (
-        <OnboardingFormRow label={t.ocrEngine} hint={t.ocrEngineHint} stack>
-          <Select
-            className="w-full max-w-[260px]"
-            value={settings.screenshotTranslation?.ocrMode ?? 'cloud_vision'}
-            onChange={(value) => onChange({
-              ...settings,
-              screenshotTranslation: {
-                ...settings.screenshotTranslation,
-                ocrMode: value as 'cloud_vision' | 'system' | 'rapid_ocr',
-              },
-            })}
-            options={[
-              { value: 'cloud_vision', label: t.ocrEngineCloudVision },
-              { value: 'system', label: t.ocrEngineSystem },
-              { value: 'rapid_ocr', label: t.ocrEngineRapidOcr },
-            ]}
-          />
-        </OnboardingFormRow>
-      ),
-      fields: [
-        {
-          id: 'screenshot',
-          label: t.onboardingHotkeyScreenshot,
-          hint: t.onboardingHotkeyScreenshotHint,
-          value: settings.screenshotTranslation.hotkey,
-          placeholder: 'CommandOrControl+Shift+A',
-          onClear: () => onChange({
-            ...settings,
-            screenshotTranslation: { ...settings.screenshotTranslation, hotkey: '' },
-          }),
-        },
-        {
-          id: 'selectedText',
-          label: t.onboardingHotkeySelectedText,
-          hint: t.onboardingHotkeySelectedTextHint,
-          value: settings.screenshotTranslation.textHotkey,
-          placeholder: 'CommandOrControl+Shift+T',
-          onClear: () => onChange({
-            ...settings,
-            screenshotTranslation: { ...settings.screenshotTranslation, textHotkey: '' },
-          }),
-        },
-        {
-          id: 'replace',
-          label: t.onboardingHotkeyReplace,
-          hint: t.onboardingHotkeyReplaceHint,
-          value: settings.screenshotTranslation?.replaceHotkey || '',
-          placeholder: 'CommandOrControl+Shift+R',
-          onClear: () => onChange({
-            ...settings,
-            screenshotTranslation: { ...settings.screenshotTranslation, replaceHotkey: '' },
-          }),
-        },
-      ],
+      id: 'closeChat',
+      label: t.closeChatHotkeyLabel,
+      hint: t.onboardingHotkeyCloseChatHint,
+      value: settings.closeChatHotkey || '',
+      placeholder: 'CommandOrControl+Shift+W',
+      error: duplicateChatHotkeys ? t.hotkeyConflictWith.replace('{partner}', t.hotkeyScopeChat) : undefined,
+      onClear: () => onChange({ ...settings, closeChatHotkey: '' }),
     },
   ]
 
-  const replaceEnabled = settings.screenshotTranslation.replaceEnabled !== false
-  const allFields = sections.flatMap((section) => section.fields)
-  const focused = allFields.find((field) => field.id === (recordingTarget ?? focusTarget)) ?? allFields[0]
+  const focused = fields.find((field) => field.id === (recordingTarget ?? focusTarget)) ?? fields[0]
 
   return (
     <OnboardingStepFrame
@@ -214,58 +114,36 @@ export function HotkeyStep({ t, settings, onChange }: HotkeyStepProps) {
       subtitle={t.onboardingHotkeyDesc}
       art={<KeycapArt t={t} label={focused.label} hotkey={focused.value} recording={recordingTarget !== null} />}
     >
-      {sections.map((section, sectionIndex) => (
-        <OnboardingBlock key={section.title} order={sectionIndex} label={section.title}>
-          {section.lead}
-          {section.fields.map((field) => (
-            <div
-              key={field.id}
-              className={`ob-hotkey-row${focused.id === field.id ? ' is-focused' : ''}`}
-              onPointerEnter={() => { if (!recordingTarget) setFocusTarget(field.id) }}
-              onFocus={() => { if (!recordingTarget) setFocusTarget(field.id) }}
-            >
-              <OnboardingFormRow
-                label={field.label}
-                hint={field.hint}
-                stack
-                extra={field.id === 'replace' ? (
-                  <label className="onboarding-inline-toggle">
-                    <Toggle
-                      checked={replaceEnabled}
-                      onChange={(enabled) => onChange({
-                        ...settings,
-                        screenshotTranslation: {
-                          ...settings.screenshotTranslation,
-                          replaceEnabled: enabled,
-                        },
-                      })}
-                    />
-                    <span>{t.onboardingHotkeyReplaceEnabled}</span>
-                  </label>
-                ) : undefined}
-              >
-                <div className={`onboarding-hotkey-control${field.id === 'replace' && !replaceEnabled ? ' onboarding-hotkey-control--disabled' : ''}`}>
-                  <HotkeyInput
-                    value={field.value}
-                    placeholder={field.placeholder}
-                    recording={recordingTarget === field.id}
-                    onToggleRecording={() => {
-                      if (field.id === 'replace' && !replaceEnabled) return
-                      setFocusTarget(field.id)
-                      setRecordingTarget((current) => (current === field.id ? null : field.id))
-                    }}
-                    recordLabel={t.hotkeyRecord}
-                    recordingLabel={t.hotkeyRecording}
-                    recordingPlaceholder={t.hotkeyRecordingPlaceholder}
-                    onClear={field.onClear}
-                    clearLabel={t.hotkeyClear}
-                  />
-                </div>
-              </OnboardingFormRow>
-            </div>
-          ))}
-        </OnboardingBlock>
-      ))}
+      <OnboardingBlock order={0} label={t.onboardingHotkeySectionChat}>
+        {fields.map((field) => (
+          <div
+            key={field.id}
+            className={`ob-hotkey-row${focused.id === field.id ? ' is-focused' : ''}`}
+            onPointerEnter={() => { if (!recordingTarget) setFocusTarget(field.id) }}
+            onFocus={() => { if (!recordingTarget) setFocusTarget(field.id) }}
+          >
+            <OnboardingFormRow label={field.label} hint={field.hint} stack>
+              <div className="onboarding-hotkey-control">
+                <HotkeyInput
+                  value={field.value}
+                  placeholder={field.placeholder}
+                  recording={recordingTarget === field.id}
+                  onToggleRecording={() => {
+                    setFocusTarget(field.id)
+                    setRecordingTarget((current) => (current === field.id ? null : field.id))
+                  }}
+                  recordLabel={t.hotkeyRecord}
+                  recordingLabel={t.hotkeyRecording}
+                  recordingPlaceholder={t.hotkeyRecordingPlaceholder}
+                  onClear={field.onClear}
+                  clearLabel={t.hotkeyClear}
+                  error={field.error}
+                />
+              </div>
+            </OnboardingFormRow>
+          </div>
+        ))}
+      </OnboardingBlock>
     </OnboardingStepFrame>
   )
 }

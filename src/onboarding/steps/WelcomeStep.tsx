@@ -1,12 +1,11 @@
 import { useEffect, useRef, type CSSProperties, type PointerEvent } from 'react'
-import { Check, Crop, Languages, MessageSquare, TerminalSquare } from 'lucide-react'
-import type { I18n, Lang } from '../../components/i18n'
+import { Check, MessageSquare, TerminalSquare } from 'lucide-react'
+import type { I18n } from '../../components/i18n'
 import { AgentIcon } from '../../components/AgentIcon'
 import { KivioBlob } from '../../chat/public/mascot'
 
 type WelcomeStepProps = {
   t: I18n
-  lang: Lang
 }
 
 const CLI_AGENTS = [
@@ -21,10 +20,10 @@ const CLI_AGENTS = [
 const order = (i: number) => ({ '--i': i } as CSSProperties)
 
 /**
- * 序章：左侧是墨墨与主张，右侧是四张会动的「产品切片」——Agent 执行、外部 CLI、Lens 框选、截图翻译，
+ * 序章：左侧是墨墨与主张，右侧是两张会动的「产品切片」——内置 Agent 执行与本机外部编码 CLI，
  * 鼠标移动时按景深轻微视差。底部跑马灯列出其余能力。
  */
-export function WelcomeStep({ t, lang }: WelcomeStepProps) {
+export function WelcomeStep({ t }: WelcomeStepProps) {
   const heroRef = useRef<HTMLDivElement>(null)
   const frameRef = useRef(0)
   useEffect(() => () => cancelAnimationFrame(frameRef.current), [])
@@ -44,8 +43,6 @@ export function WelcomeStep({ t, lang }: WelcomeStepProps) {
   }
 
   const ticker = t.onboardingWelcomeTicker.split(' · ')
-  const translateFrom = lang === 'zh' ? 'Ship it before Friday.' : '周五之前上线。'
-  const translateTo = lang === 'zh' ? '周五之前上线。' : 'Ship it before Friday.'
 
   return (
     <div className="ob-hero" ref={heroRef} onPointerMove={handlePointerMove}>
@@ -106,32 +103,6 @@ export function WelcomeStep({ t, lang }: WelcomeStepProps) {
               </span>
             </div>
             <div className="ob-cli-note">{t.onboardingWelcomeDemoCli}</div>
-          </div>
-        </div>
-
-        <div className="ob-depth ob-depth--lens" style={order(4)}>
-          <div className="ob-vig ob-vig--lens">
-            <header className="ob-vig-head"><Crop size={13} />Lens</header>
-            <div className="ob-lens-screen">
-              <span className="ob-lens-bar" />
-              <span className="ob-lens-bar ob-lens-bar--short" />
-              <svg className="ob-lens-chart" viewBox="0 0 120 48" preserveAspectRatio="none">
-                <path d="M2 40 C 18 38, 26 30, 38 26 S 56 6, 66 8 S 84 30, 96 34 S 112 36, 118 30" />
-              </svg>
-              <span className="ob-lens-select"><i /><i /><i /><i /></span>
-            </div>
-            <div className="ob-lens-answer">{t.onboardingWelcomeDemoLens}</div>
-          </div>
-        </div>
-
-        <div className="ob-depth ob-depth--translate" style={order(5)}>
-          <div className="ob-vig ob-vig--translate">
-            <header className="ob-vig-head"><Languages size={13} />{t.onboardingWelcomeDemoTranslate}</header>
-            <div className="ob-tr-stack">
-              <span className="ob-tr-from">{translateFrom}</span>
-              <span className="ob-tr-to">{translateTo}</span>
-              <span className="ob-tr-sweep" />
-            </div>
           </div>
         </div>
       </section>

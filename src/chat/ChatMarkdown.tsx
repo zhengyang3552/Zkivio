@@ -1,7 +1,7 @@
 import { createContext, isValidElement, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ComponentPropsWithoutRef, type ReactNode } from 'react'
 import { useT } from '../components/i18n'
 import { createPortal } from 'react-dom'
-import { Code2, ExternalLink, Eye, Loader2, Terminal } from 'lucide-react'
+import { Code2, ExternalLink, Eye, Loader2, MessageSquareText, Terminal } from 'lucide-react'
 import { SkillIcon } from '../settings/public/icons'
 import type { BlockProps, Components, UrlTransform } from 'streamdown'
 import { Block, defaultRehypePlugins, defaultRemarkPlugins, normalizeHtmlIndentation, parseMarkdownIntoBlocks } from 'streamdown'
@@ -13,10 +13,10 @@ import { toString as markdownText } from 'mdast-util-to-string'
 import { cjk } from '@streamdown/cjk'
 import remarkCjkFriendlyGfmStrikethrough from 'remark-cjk-friendly-gfm-strikethrough'
 import remarkBreaks from 'remark-breaks'
-import { markdownMathPlugin, MARKDOWN_MATH_TAG, preloadMarkdownMathWhenIdle } from './markdownMathPlugin'
-import { MarkdownMath } from './MarkdownMath'
-import { remarkLiteralUnderscore } from './markdownUtils'
-import { MarkdownErrorBoundary } from './MarkdownErrorBoundary'
+import { markdownMathPlugin, MARKDOWN_MATH_TAG, preloadMarkdownMathWhenIdle } from './markdown/markdownMathPlugin'
+import { MarkdownMath } from './markdown/MarkdownMath'
+import { remarkLiteralUnderscore, ROOT_FILE_LINE_RE, stripAsciiControlChars } from './markdown/markdownUtils'
+import { MarkdownErrorBoundary } from './markdown/MarkdownErrorBoundary'
 import type { ChatToolArtifact } from './types'
 import { artifactDataUrl, isImageArtifact } from './artifacts'
 import { artifactReferenceId } from './artifactReferences'
@@ -34,43 +34,51 @@ import {
   resolvePluginByRef,
   useComposerPlugins,
   type ComposerPluginItem,
-} from './composerPluginsStore'
+} from './composer/composerPluginsStore'
+import {
+  normalizeConversationMentionsForMarkdown,
+  parseConversationMentionRef,
+  resolveConversationMentionTitle,
+  useComposerConversationsSnapshot,
+} from './composer/composerConversationsStore'
 import { PluginEntityIcon } from './PluginEntityIcon'
-import { OpenDelegatedConversation } from './delegation'
-import { parseInlineCommandOrSkill, parseInlineFileReference, type ParsedInlineFileRef } from './slashCommands'
+import { OpenDelegatedConversation } from './subagents/delegation'
+import { parseInlineCommandOrSkill, parseInlineFileReference, type ParsedInlineFileRef } from './composer/slashCommands'
 import type { BotSummary } from '../api/botContracts'
 import { requestDockPreview } from './dock/dockPreview'
 import { SiteIcon } from './linkSiteIcon'
 import { loadArtifactDataUrl, loadAttachmentDataUrl, loadWorkspaceImagePreview } from './attachmentPreview'
 import { openChatImageViewer } from './imageViewer'
-import { decodeCodexFollowupPrompt } from './codexMarkdownDirectives'
+import { decodeCodexFollowupPrompt } from './markdown/codexMarkdownDirectives'
 import { citationKey, citationMapsEqual, remarkCitations, type CitationKey, type CitationView } from './citations'
-import { citationPopoverPosition, type CitationPopoverPosition } from './citationPopover'
-import { isWebCitation } from './webSearchCitations'
+import { citationPopoverPosition, type CitationPopoverPosition } from './markdown/citationPopover'
+import { isWebCitation } from './markdown/webSearchCitations'
 import { ChatInlineImage } from './ChatInlineImage'
-import { MarkdownStreamingContext } from './markdownStreaming'
+import { MarkdownStreamingContext } from './markdown/markdownStreaming'
 import { isMessageNavigationEagerHydrate, remainingChatScrollQuietMs } from './messageNavigationStore'
 import { LiveRevealContext, useRevealedText } from './streamReveal'
-import { readSettledBlock, rememberSettledBlock } from './settledMarkdownBlocks'
-import { buildMarkdownEntry, getSettledMarkdownCacheEntry, getSettledMarkdownOutline, type SettledMarkdownCacheEntry } from './settledMarkdownCache'
+import { readSettledBlock, rememberSettledBlock } from './markdown/settledMarkdownBlocks'
+import { buildMarkdownEntry, getSettledMarkdownCacheEntry, getSettledMarkdownOutline, type SettledMarkdownCacheEntry } from './markdown/settledMarkdownCache'
 import {
   outlineItemsForSource,
   type MarkdownHeadingOutlineItem,
-} from './markdownHeadingOutline'
+} from './markdown/markdownHeadingOutline'
 import { ScrollFollowingContext } from './scroll/useScrollFollow'
 import { ChatHeavyIsland } from './ChatHeavyIsland'
 import { contentRevision } from './messageListVirtualization'
-import { HtmlFrame, TimelineHtmlPage } from './HtmlFrame'
+import { HtmlFrame, TimelineHtmlPage } from './markdown/HtmlFrame'
 import { readThemeKey, readThemeToken, useThemeKey } from './chatTheme'
 import { getConversationTransitionSnapshot } from './conversationTransitionStore'
 import { api } from '../api/tauri'
+import { isRemoteWebSession } from '../api/remoteBridge'
 import { copyToClipboard } from '../utils/clipboard'
+import { LRUCache } from '../utils/lruCache'
 import { Button, IconButton } from '../components/Button'
-import { kbOpenSource } from './knowledgeBase'
+import { kbOpenSource } from './knowledge/public/api'
 import { notifyError } from '../components/appNoticeStore'
 import { CliCommandReport } from './CliCommandReport'
 import { parseCliReport } from './cliCommandReportData'
-import { isSvgSource, readSvgPreview } from './svgPreview'
+import { isSvgSource, readSvgPreview } from './markdown/svgPreview'
 
 interface ChatMarkdownProps {
   content: string
@@ -347,10 +355,20 @@ function rulesForLanguage(language: string, code = ''): TokenRule[] {
 
 // 高亮结果缓存：键 = 语言 + 源码。虚拟列表会卸载屏外气泡，往回翻或切回同一会话时同一批
 // 代码块会整批重新挂载 —— 一个大对话里有两百多个代码块，重扫 + 重建元素数组不便宜。
-// 与 mermaidSvgCache / texCache 同一模式：用外部 Map 而非 useMemo（React 可能丢弃 useMemo）。
+// 与 mermaidSvgCache / texCache 同一模式：用外部 LRU 而非 useMemo（React 可能丢弃 useMemo），
+// 同时约束条目数与近似字节预算，避免巨型代码块把堆撑大或挤空普通条目。
 // React 元素是不可变描述符，跨挂载复用安全。
-const highlightCache = new Map<string, ReactNode[]>()
 const HIGHLIGHT_CACHE_MAX = 400
+const HIGHLIGHT_CACHE_MAX_BYTES = 6 * 1024 * 1024
+const HIGHLIGHT_CACHE_MAX_ENTRY_BYTES = HIGHLIGHT_CACHE_MAX_BYTES / 4
+const HIGHLIGHT_CACHE_ENTRY_OVERHEAD_BYTES = 64
+const HIGHLIGHT_SPAN_OVERHEAD_BYTES = 128
+const HIGHLIGHT_PLAIN_TOKEN_OVERHEAD_BYTES = 16
+const highlightCache = new LRUCache<ReactNode[]>(
+  HIGHLIGHT_CACHE_MAX,
+  HIGHLIGHT_CACHE_MAX_BYTES,
+  HIGHLIGHT_CACHE_MAX_ENTRY_BYTES,
+)
 
 // 导出给 dock 文件查看器复用（逐行调用，块注释跨行会降级——查看器场景可接受）。
 // 流式增长块不走这里：每个 delta 全文都变，扫描和 span 会在主线程上反复重建，
@@ -359,23 +377,46 @@ const HIGHLIGHT_CACHE_MAX = 400
 export function highlightCode(code: string, language: string) {
   const key = `${language}\n${code}`
   const cached = highlightCache.get(key)
-  if (cached) {
-    // LRU：命中挪到队尾。
-    highlightCache.delete(key)
-    highlightCache.set(key, cached)
-    return cached
+  if (cached !== undefined) return cached
+
+  const tokens = scanTokens(code, rulesForLanguage(language, code))
+  let tokenOverhead = 0
+  const rendered: ReactNode[] = new Array(tokens.length)
+  for (let index = 0; index < tokens.length; index++) {
+    const token = tokens[index]
+    if (token.className) {
+      tokenOverhead += HIGHLIGHT_SPAN_OVERHEAD_BYTES
+      rendered[index] = <span key={index} className={token.className}>{token.text}</span>
+    } else {
+      tokenOverhead += HIGHLIGHT_PLAIN_TOKEN_OVERHEAD_BYTES
+      rendered[index] = token.text
+    }
   }
-  const rendered = scanTokens(code, rulesForLanguage(language, code)).map((token, index) => (
-    token.className
-      ? <span key={index} className={token.className}>{token.text}</span>
-      : token.text
-  ))
-  highlightCache.set(key, rendered)
-  if (highlightCache.size > HIGHLIGHT_CACHE_MAX) {
-    const oldest = highlightCache.keys().next().value
-    if (oldest !== undefined) highlightCache.delete(oldest)
-  }
+  const approximateBytes = HIGHLIGHT_CACHE_ENTRY_OVERHEAD_BYTES + (key.length + code.length) * 2 + tokenOverhead
+  highlightCache.set(key, rendered, approximateBytes)
   return rendered
+}
+
+// eslint-disable-next-line react-refresh/only-export-components -- 测试清理辅助，热更新损失可接受
+export function clearHighlightCache(): void {
+  highlightCache.clear()
+}
+
+// eslint-disable-next-line react-refresh/only-export-components -- 测试与诊断辅助，热更新损失可接受
+export function getHighlightCacheStats(): {
+  size: number
+  totalBytes: number
+  maxEntries: number
+  maxBytes: number
+  maxEntryBytes: number
+} {
+  return {
+    size: highlightCache.size,
+    totalBytes: highlightCache.totalBytes,
+    maxEntries: HIGHLIGHT_CACHE_MAX,
+    maxBytes: HIGHLIGHT_CACHE_MAX_BYTES,
+    maxEntryBytes: HIGHLIGHT_CACHE_MAX_ENTRY_BYTES,
+  }
 }
 
 function normalizeCodeBlockText(code: string): string {
@@ -888,7 +929,9 @@ function HtmlCodePreviewContent({ html, streaming }: { html: string; streaming: 
     }
   }, [html, showPreview])
 
+  const remoteWeb = isRemoteWebSession()
   const openInBrowser = () => {
+    if (remoteWeb) return
     void api.openHtmlPreview(htmlPreviewSrcDoc(html)).catch((error) => notifyError(`${t.chatMsgOpenPageFailed}${String(error)}`))
   }
   const source = (canReturn: boolean) => (
@@ -896,9 +939,11 @@ function HtmlCodePreviewContent({ html, streaming }: { html: string; streaming: 
       {canReturn && <IconButton size="sm" onClick={() => setView('preview')} label={t.chatMdViewPreview}>
         <Eye size={14} strokeWidth={2} />
       </IconButton>}
-      <IconButton size="sm" onClick={openInBrowser} label={t.chatMsgOpenInBrowser}>
-        <ExternalLink size={14} strokeWidth={2} />
-      </IconButton>
+      {!remoteWeb && (
+        <IconButton size="sm" onClick={openInBrowser} label={t.chatMsgOpenInBrowser}>
+          <ExternalLink size={14} strokeWidth={2} />
+        </IconButton>
+      )}
     </>} />
   )
 
@@ -918,7 +963,7 @@ function HtmlCodePreviewContent({ html, streaming }: { html: string; streaming: 
           <HtmlFrame
             src={livePreviewUrl}
             liveHtml={htmlPreviewSrcDoc(html)}
-            onOpenInBrowser={openInBrowser}
+            onOpenInBrowser={remoteWeb ? undefined : openInBrowser}
             onSendPrompt={onSendPrompt}
           />
         )}
@@ -926,7 +971,7 @@ function HtmlCodePreviewContent({ html, streaming }: { html: string; streaming: 
     )
   }
   if (view === 'source') return source(true)
-  return <HtmlFrame src={previewUrl} fullscreenHtml={html} onSource={() => setView('source')} onOpenInBrowser={openInBrowser}
+  return <HtmlFrame src={previewUrl} fullscreenHtml={html} onSource={() => setView('source')} onOpenInBrowser={remoteWeb ? undefined : openInBrowser}
     onSendPrompt={onSendPrompt} failed={failed} fallback={source(false)} />
 }
 
@@ -1045,6 +1090,21 @@ function SvgCodePreview({ source, language }: { source: string; language: string
     return <HtmlCodePreview html={source} />
   }
   const snapshot = analysis.source === source ? analysis.result.snapshot : null
+  const sanitizedSvg = snapshot?.svg ?? null
+  const remoteWeb = isRemoteWebSession()
+  const openSanitizedSvgInBrowser = () => {
+    if (remoteWeb) return
+    const safeSvg = sanitizedSvg ?? readSvgPreview(source).snapshot?.svg ?? null
+    if (!safeSvg) {
+      notifyError(`${t.chatMsgOpenPageFailed}${t.chatMdSvgUnavailable}`)
+      return
+    }
+    const documentHtml = '<!doctype html><html><head><meta charset="utf-8">'
+      + '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:; font-src data:;">'
+      + '<style>html,body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#fff}svg{max-width:100%;height:auto}</style>'
+      + `</head><body>${safeSvg}</body></html>`
+    void api.openHtmlPreview(documentHtml).catch((error) => notifyError(`${t.chatMsgOpenPageFailed}${String(error)}`))
+  }
   const status = streaming ? t.chatMdSvgDrawing
     : snapshot?.complete && !failed ? frame?.svg === snapshot.svg ? 'SVG' : t.chatMdSvgLoading
       : t.chatMdSvgUnavailable
@@ -1063,8 +1123,10 @@ function SvgCodePreview({ source, language }: { source: string; language: string
           label={view === 'preview' ? t.chatMsgViewSource : t.chatMdViewPreview}>
           {view === 'preview' ? <Code2 size={14} strokeWidth={2} /> : <Eye size={14} strokeWidth={2} />}
         </IconButton>
-        <IconButton size="sm" onClick={() => void api.openHtmlPreview(source).catch((error) => console.error('Failed to open SVG preview:', error))}
-          label={t.chatMsgOpenInBrowser}><ExternalLink size={14} strokeWidth={2} /></IconButton>
+        {!remoteWeb && (
+          <IconButton size="sm" onClick={openSanitizedSvgInBrowser} disabled={!sanitizedSvg}
+            label={t.chatMsgOpenInBrowser}><ExternalLink size={14} strokeWidth={2} /></IconButton>
+        )}
       </div>
     </div>
   </>
@@ -1292,32 +1354,53 @@ function LinkAnchor({
   /** 相对路径链接要靠它在后端解析会话工作目录；没有就只能放弃打开（但仍不导航）。 */
   conversationId?: string | null
 }) {
-  const decodedHref = decodeKivioInternalUrl(href)
+  const rawDecodedHref = decodeKivioInternalUrl(href)
+  const cleanedHref = stripAsciiControlChars(rawDecodedHref).trim()
   const t = useT()
-  const isWeb = /^https?:\/\//i.test(decodedHref)
+  const isWeb = /^https?:\/\//i.test(cleanedHref)
   // 这些 scheme 保留 <a> 默认行为，由系统协议处理器接走（不会导航 webview 自身）。
-  const isSystemScheme = /^(mailto|tel|sms):/i.test(decodedHref)
+  const isSystemScheme = /^(mailto|tel|sms):/i.test(cleanedHref)
   // 页内锚点（目录跳转）保留默认行为：它不会导航走，只是滚动。
-  const isHashOnly = decodedHref.startsWith('#')
-  const localTarget = !isWeb && !isSystemScheme && !isHashOnly && decodedHref ? localLinkTarget(decodedHref) : null
-  const safeHref = isWeb || isSystemScheme || isHashOnly || localTarget ? decodedHref : undefined
+  const isHashOnly = cleanedHref.startsWith('#')
+  const localTarget = !isWeb && !isSystemScheme && !isHashOnly && cleanedHref ? localLinkTarget(rawDecodedHref) : null
+  // 本地文件链接绝不写入原生可导航 `href`，防止中键/拖拽/远端右键绕过 onClick 导航或执行脚本。
+  const safeHref = isWeb || isSystemScheme || isHashOnly ? cleanedHref : undefined
   const { onContextMenu, menu } = useFileLocationMenu(
     localTarget && !localTarget.folder && (conversationId || /^(?:[a-z]:[\\/]|\/)/i.test(localTarget.path))
       ? () => api.revealLocalFile(localTarget.path, conversationId)
       : undefined,
   )
+  const activateLocalTarget = () => {
+    if (!localTarget) return
+    if (localTarget.preview && requestDockPreview(localTarget.path, { line: localTarget.line, conversationId })) return
+    const path = localTarget.line !== undefined || !/^file:\/\//i.test(cleanedHref)
+      ? localTarget.path : cleanedHref
+    void api
+      .openLocalFile(path, conversationId)
+      .catch((err) => notifyError(t.chatMsgOpenLinkFailed + String(err)))
+  }
   return (
     <>
     <a
       // 不能加 target="_blank"：WRY 的 new-window 处理在 WKWebView 委托层，
       // JS preventDefault 拦不住，会和下面的 openExternal 各开一个网页（双开）。
       href={safeHref || undefined}
-      rel="noopener noreferrer"
+      role={localTarget ? 'link' : undefined}
+      tabIndex={localTarget ? 0 : undefined}
+      rel={safeHref ? 'noopener noreferrer' : undefined}
       onContextMenu={onContextMenu}
       // Tailwind preflight 会抹掉 <a> 的颜色和下划线，不加样式链接与正文无法区分。
       className={localTarget
         ? 'cursor-pointer font-medium text-[var(--accent)] no-underline hover:underline hover:decoration-1 hover:underline-offset-[3px]'
-        : 'cursor-pointer text-[var(--accent)] underline decoration-[color-mix(in_srgb,var(--accent)_35%,transparent)] decoration-1 underline-offset-[3px] transition-colors hover:decoration-[var(--accent)]'}
+        : safeHref
+          ? 'cursor-pointer text-[var(--accent)] underline decoration-[color-mix(in_srgb,var(--accent)_35%,transparent)] decoration-1 underline-offset-[3px] transition-colors hover:decoration-[var(--accent)]'
+          : 'cursor-default text-inherit no-underline'}
+      onKeyDown={localTarget ? (event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault()
+          activateLocalTarget()
+        }
+      } : undefined}
       onClick={(event) => {
         // 除了系统 scheme 和页内锚点，**一律**掐掉默认导航。<a> 的默认行为会把 Tauri
         // webview 自己导航走，整个聊天 UI（含未落盘的会话状态）随之消失——实测点一条 CLI
@@ -1326,19 +1409,13 @@ function LinkAnchor({
         if (isSystemScheme || isHashOnly) return
         event.preventDefault()
         if (isWeb) {
-          void api.openExternal(decodedHref).catch((err) => notifyError(t.chatMsgOpenLinkFailed + String(err)))
+          void api.openExternal(cleanedHref).catch((err) => notifyError(t.chatMsgOpenLinkFailed + String(err)))
           return
         }
-        if (!localTarget) return
-        if (localTarget.preview && requestDockPreview(localTarget.path, { line: localTarget.line, conversationId })) return
-        const path = localTarget.line !== undefined || !/^file:\/\//i.test(decodedHref)
-          ? localTarget.path : decodedHref
-        void api
-          .openLocalFile(path, conversationId)
-          .catch((err) => notifyError(t.chatMsgOpenLinkFailed + String(err)))
+        activateLocalTarget()
       }}
     >
-      {isWeb && <SiteIcon url={decodedHref} />}
+      {isWeb && <SiteIcon url={cleanedHref} />}
       {localTarget && <FileKindIcon name={localTarget.name} folder={localTarget.folder} />}
       {children}
     </a>
@@ -1348,8 +1425,20 @@ function LinkAnchor({
 }
 
 function localLinkTarget(href: string) {
-  const position = /(?:#L(\d+)(?:C\d+)?(?:-L?\d+(?:C\d+)?)?|:(\d+)(?:[:-]\d+)?)$/i.exec(href)
-  let path = position ? href.slice(0, position.index) : href.replace(/(\.(?:md|markdown))#[^/\\]*$/i, '$1')
+  // 先解码、剥离 ASCII 控制字符并 trim，避免 `java\tscript:` 或 `file%3A//evil.example/...` 绕过协议与主机校验。
+  const normalized = stripAsciiControlChars(safeDecodeURIComponent(href)).trim()
+  if (!normalized) return null
+  if (
+    /^[a-z][\w+.-]*:/i.test(normalized)
+    && !/^(?:sandbox:\/\/|sandbox:\/|file:\/\/|[a-z]:[\\/])/i.test(normalized)
+    && !ROOT_FILE_LINE_RE.test(normalized)
+  ) {
+    return null
+  }
+  const position = /(?:#L(\d+)(?:C\d+)?(?:-L?\d+(?:C\d+)?)?|:(\d+)(?:[:-]\d+)?)$/i.exec(normalized)
+  let path = position ? normalized.slice(0, position.index) : normalized.replace(/(\.(?:md|markdown))#[^/\\]*$/i, '$1')
+  path = path.trim()
+  if (!path) return null
   if (/^sandbox:\/\//i.test(path)) {
     path = `/${path.slice('sandbox://'.length).replace(/^\/+/, '')}`
   } else if (/^sandbox:\//i.test(path)) {
@@ -1358,15 +1447,15 @@ function localLinkTarget(href: string) {
     try {
       const url = new URL(path)
       if (url.hostname && url.hostname !== 'localhost') return null
-      path = url.pathname
+      path = stripAsciiControlChars(safeDecodeURIComponent(url.pathname))
     } catch {
       return null
     }
   } else if (/^[a-z][\w+.-]*:/i.test(path) && !/^[a-z]:[\\/]/i.test(path)) {
     return null
   }
-  path = safeDecodeURIComponent(path).replace(/^\/(?=[a-z]:[\\/])/i, '')
-  if (/^[\\/]{2}/.test(path)) return null
+  path = path.replace(/^\/(?=[a-z]:[\\/])/i, '')
+  if (!path || /^[\\/]{2}/.test(path)) return null
   const folder = /[\\/]$/.test(path)
   const trimmed = path.replace(/[\\/]+$/, '')
   const name = trimmed.slice(Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\')) + 1)
@@ -1473,7 +1562,7 @@ function CitationChip({ n, hit }: { n: number; hit?: CitationView }) {
               <button
                 type="button"
                 onClick={() => {
-                  void api.openExternal(web.url).catch((err) => console.error('openExternal failed', err))
+                  void api.openExternal(web.url).catch((err) => notifyError(t.chatMsgOpenLinkFailed + String(err)))
                 }}
                 className="mb-1 flex w-full items-center gap-1 font-medium text-neutral-700 hover:underline"
                 title={web.url}
@@ -1789,6 +1878,43 @@ function InlinePluginEntity({ plugin }: { plugin: ComposerPluginItem }) {
   )
 }
 
+function InlineConversationEntity({ conversationId, fallbackTitle }: { conversationId: string; fallbackTitle: string }) {
+  const openConversation = useContext(OpenDelegatedConversation)
+  const conversations = useComposerConversationsSnapshot()
+  const title = resolveConversationMentionTitle(conversations, conversationId, fallbackTitle)
+  const inner = (
+    <>
+      <MessageSquareText size="0.95em" strokeWidth={1.85} className="inline-block shrink-0" aria-hidden="true" />
+      {'\u2060'}
+      <span>{title}</span>
+    </>
+  )
+  if (openConversation) {
+    return (
+      <button
+        type="button"
+        className="chat-inline-entity"
+        data-entity-kind="conversation"
+        data-conversation-mention={conversationId}
+        title={title}
+        onClick={() => openConversation(conversationId)}
+      >
+        {inner}
+      </button>
+    )
+  }
+  return (
+    <span
+      className="chat-inline-entity"
+      data-entity-kind="conversation"
+      data-conversation-mention={conversationId}
+      title={title}
+    >
+      {inner}
+    </span>
+  )
+}
+
 function MarkdownAtInlineCode({
   trimmed,
   conversationId,
@@ -1800,6 +1926,8 @@ function MarkdownAtInlineCode({
 }) {
   const { bots } = useBotsSnapshot()
   const plugins = useComposerPlugins()
+  const convRef = parseConversationMentionRef(trimmed)
+  if (convRef) return <InlineConversationEntity conversationId={convRef.conversationId} fallbackTitle={convRef.title} />
   const bot = resolveBotByRef(bots, { name: trimmed })
   if (bot) return <InlineBotEntity bot={bot} />
   const plugin = resolvePluginByRef(plugins, trimmed)
@@ -2378,7 +2506,10 @@ function ChatMarkdownComponent({
     () => (variant === 'reasoning'
       ? visibleContent
       : normalizePluginMentionsForMarkdown(
-          normalizeBotMentionsForMarkdown(visibleContent, bots),
+          normalizeBotMentionsForMarkdown(
+            normalizeConversationMentionsForMarkdown(visibleContent),
+            bots,
+          ),
           plugins,
         )),
     [bots, plugins, variant, visibleContent],

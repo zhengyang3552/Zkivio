@@ -2,7 +2,7 @@
 name = "kivio-link-server"
 version = "0.1.0"
 edition = "2021"
-license = "GPL-3.0-or-later"
+license = "MIT"
 description = "Lightweight single-binary zero-trust DPoP broker and multiplexed reverse tunnel server for Kivio Link"
 
 [[bin]]

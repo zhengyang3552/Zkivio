@@ -284,7 +284,7 @@ describe('ExternalAgentsSettings', () => {
     expect(screen.getByRole('button', { name: '复制命令' })).toBeInTheDocument()
   })
 
-  it('rescans all agents after an update command finishes', async () => {
+  it('syncs updated agents from backend cache after an update command finishes', async () => {
     renderPanel()
 
     const update = await screen.findByRole('button', { name: '更新' })
@@ -292,8 +292,9 @@ describe('ExternalAgentsSettings', () => {
 
     await waitFor(() => {
       expect(mockInstall).toHaveBeenCalledWith('claude', 'prepared-plan')
-      expect(mockDetect).toHaveBeenCalledWith(true)
+      expect(mockDetect).toHaveBeenCalledWith(false)
     })
+    expect(mockDetect).not.toHaveBeenCalledWith(true)
     expect(screen.getByRole('status')).toHaveTextContent('安装完成')
     expect(screen.getByRole('status')).not.toHaveTextContent('DeepSeek')
     expect(screen.queryByText('安装日志')).not.toBeInTheDocument()
@@ -325,7 +326,7 @@ describe('ExternalAgentsSettings', () => {
     const dialog = screen.getByRole('dialog', { name: '添加 Claude Code 供应商' })
     expect(within(dialog).getByRole('button', { name: '添加并使用' })).toBeInTheDocument()
     expect(mockInstall).toHaveBeenLastCalledWith('claude', 'retry-plan')
-    expect(mockDetect).toHaveBeenCalledWith(true)
+    expect(mockDetect).toHaveBeenCalledWith(false)
   })
 
   it('does not resubmit completed batch updates while refreshing their plans', async () => {
@@ -456,6 +457,83 @@ describe('ExternalAgentsSettings', () => {
     mockInstall.mockResolvedValue()
     fireEvent.click(await screen.findByRole('button', { name: '更新' }))
     await waitFor(() => expect(mockInstall).toHaveBeenLastCalledWith('claude', 'retry-plan'))
+  })
+
+  it('shows active install status in sidebar without carrying auth warning tone', async () => {
+    mockDetect.mockResolvedValue([
+      {
+        id: 'claude',
+        name: 'Claude Code',
+        available: true,
+        capabilities,
+        path: 'C:\\npm\\claude.cmd',
+        version: '2.1.347',
+        models: [],
+        authStatus: 'auth_required',
+      },
+    ])
+    let emit: Parameters<typeof mockOnInstallLog>[0] | undefined
+    mockOnInstallLog.mockImplementation(async (handler) => {
+      emit = handler
+      return () => {}
+    })
+    let finishInstall: () => void = () => {}
+    mockInstall.mockImplementation(
+      () => new Promise<void>((resolve) => { finishInstall = resolve }),
+    )
+
+    renderPanel()
+    const subBefore = await screen.findByText('未登录')
+    expect(subBefore).toHaveClass('warn')
+
+    fireEvent.click(await screen.findByRole('button', { name: '更新' }))
+    await waitFor(() => expect(mockInstall).toHaveBeenCalledOnce())
+
+    const nav = screen.getByRole('navigation')
+    const runningSub = nav.querySelector('.kv-cli-nav-sub')
+    expect(runningSub).toHaveTextContent('执行中…')
+    expect(runningSub).not.toHaveClass('warn')
+
+    emit?.({ agentId: 'claude', planId: 'prepared-plan', kind: 'waitingForWriter' })
+    await waitFor(() => {
+      expect(nav.querySelector('.kv-cli-nav-sub')).toHaveTextContent('等待前一个安装或更新完成')
+    })
+    expect(nav.querySelector('.kv-cli-nav-sub')).not.toHaveClass('warn')
+
+    finishInstall()
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('安装完成'))
+  })
+
+  it('allows cancelling a running installation and displays version check error details', async () => {
+    mockInstallInfo.mockRejectedValue(new Error('proxy handshake timeout'))
+    renderPanel()
+    expect(await screen.findByText('版本检查失败')).toBeInTheDocument()
+    expect(screen.getByText('proxy handshake timeout')).toBeInTheDocument()
+
+    mockInstallInfo.mockResolvedValue({
+      agentId: 'claude',
+      localVersion: '1.0.0',
+      latestVersion: '1.1.0',
+      updateAvailable: true,
+      command: 'npm install',
+      docsUrl: 'https://docs',
+      configDir: null,
+      ...preparedInstall,
+    })
+    fireEvent.click(screen.getByRole('button', { name: /重新检查版本/ }))
+    const updateBtn = await screen.findByRole('button', { name: '更新' })
+
+    let finish: (value: 'cancelled') => void = () => {}
+    mockInstall.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    vi.mocked(externalCliSettingsApi.cancelExternalCliInstallWait).mockImplementationOnce(async () => {
+      finish('cancelled')
+    })
+
+    fireEvent.click(updateBtn)
+    const cancelBtn = await screen.findByRole('button', { name: '取消' })
+    fireEvent.click(cancelBtn)
+    expect(externalCliSettingsApi.cancelExternalCliInstallWait).toHaveBeenCalledWith('prepared-plan')
+    await waitFor(() => expect(screen.queryByRole('status')).not.toBeInTheDocument())
   })
 
   it('reminds about the DeepSeek key only after a dsh install finishes', async () => {
@@ -833,7 +911,7 @@ describe('ExternalAgentsSettings', () => {
       latestVersion: '0.50.2',
       updateAvailable: false,
       command: 'npm install -g @mariozechner/pi-coding-agent@latest',
-      docsUrl: 'https://github.com/badlogic/pi-mono',
+      docsUrl: 'https://github.com/earendil-works/pi',
       ...preparedInstall,
       configDir: '/home/u/.pi/agent',
     })
@@ -1114,7 +1192,7 @@ describe('ExternalAgentsSettings', () => {
       latestVersion: '0.50.2',
       updateAvailable: false,
       command: 'npm install -g @earendil-works/pi-coding-agent@latest',
-      docsUrl: 'https://github.com/badlogic/pi-mono',
+      docsUrl: 'https://github.com/earendil-works/pi',
       ...preparedInstall,
       configDir: '/home/u/.pi/agent',
     })
@@ -1151,7 +1229,7 @@ describe('ExternalAgentsSettings', () => {
       latestVersion: '0.50.2',
       updateAvailable: false,
       command: 'npm install -g @earendil-works/pi-coding-agent@latest',
-      docsUrl: 'https://github.com/badlogic/pi-mono',
+      docsUrl: 'https://github.com/earendil-works/pi',
       ...preparedInstall,
       configDir: '/home/u/.pi/agent',
     })

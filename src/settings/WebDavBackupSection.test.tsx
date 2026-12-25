@@ -25,6 +25,7 @@ describe('WebDAV configuration form', () => {
     expect(screen.getByRole('button', { name: 'Export configuration' })).toBeEnabled()
     expect(screen.getByRole('button', { name: 'Export full backup' })).toBeEnabled()
     expect(screen.getByRole('button', { name: 'Restore full backup' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Merge import' })).toBeEnabled()
     expect(screen.getByText(/notes, note folders and Trash, plus L1\/L2 memory and knowledge bases/)).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Export everything' })).not.toBeInTheDocument()
     expect(screen.queryByLabelText('Remote backup type')).not.toBeInTheDocument()
@@ -37,7 +38,10 @@ describe('WebDAV configuration form', () => {
     const port: SettingsBackupPort = {
       pickImport: async () => null, pickExport: async () => null, import: async () => {}, export: async () => {},
       webdav: {
-        load: async () => config, save, test: async () => {}, list: async () => [{ kind: 'chat', name: 'kivio-chat-test.zip', size: 42, modified: '' }], upload: vi.fn(async () => {}),
+        load: async () => config, save, test: async () => {}, list: async () => [
+          { kind: 'chat', name: 'kivio-chat-test.zip', size: 42, modified: '' },
+          { kind: 'configuration', name: 'kivio-config-test.zip', size: 12, modified: '' },
+        ], upload: vi.fn(async () => {}),
         download: async () => ({ id: '', path: '' }), release: async () => {}, delete: async () => {},
         confirmRestore: async () => false, confirmDelete: async () => false,
       },
@@ -53,7 +57,9 @@ describe('WebDAV configuration form', () => {
     await user.click(screen.getByRole('button', { name: 'Upload backup' }))
     expect(port.webdav!.upload).toHaveBeenCalledWith('chat')
     await user.click(screen.getByRole('button', { name: 'Restore backup' }))
-    expect(await screen.findByRole('button', { name: 'Restore kivio-chat-test.zip' })).toBeEnabled()
+    expect(await screen.findByRole('button', { name: 'Merge kivio-chat-test.zip' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Restore kivio-chat-test.zip' })).toBeEnabled()
+    expect(screen.queryByRole('button', { name: 'Merge kivio-config-test.zip' })).not.toBeInTheDocument()
     expect(screen.getByRole('dialog')).toHaveTextContent('Full chat backup')
     await user.click(screen.getByRole('button', { name: 'Close' }))
     await user.click(screen.getByRole('button', { name: 'Manage connection' }))

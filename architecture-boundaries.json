@@ -9,18 +9,86 @@
         "src/main.tsx",
         "src/RemoteWebGate.tsx",
         "src/browserDefaults.ts",
-        "src/chat/Chat.tsx"
+        "src/chat/Chat.tsx",
+        "src/chat/ChatCenterViewport.tsx",
+        "src/chat/ChatGlobalOverlays.tsx",
+        "src/chat/ChatSettingsPane.tsx",
+        "src/chat/scheduledTasks/TasksCenter.tsx"
       ]
     },
     {
       "name": "chat",
       "role": "feature",
-      "purpose": "Chat conversations, execution, and presentation",
+      "purpose": "Chat conversations, execution, presentation, and tightly coupled workbench core",
       "paths": [
-        "src/chat/**"
+        "src/chat/**",
+        "src/chat/knowledge/knowledgeBaseHits.ts",
+        "src/chat/market/PluginCenterParts.tsx",
+        "src/chat/market/PluginCenterHeading.tsx"
       ],
       "exclude": [
-        "src/chat/Chat.tsx"
+        "src/chat/Chat.tsx",
+        "src/chat/ChatCenterViewport.tsx",
+        "src/chat/ChatGlobalOverlays.tsx",
+        "src/chat/ChatSettingsPane.tsx",
+        "src/chat/scheduledTasks/TasksCenter.tsx",
+        "src/chat/automation/**",
+        "src/chat/knowledge/**",
+        "src/chat/market/**",
+        "src/chat/media/**",
+        "src/chat/notes/**"
+      ]
+    },
+    {
+      "name": "chat-automation",
+      "role": "feature",
+      "purpose": "Visual workflow automation canvas, inspectors, and draft lifecycle",
+      "public": "src/chat/automation/public/",
+      "paths": [
+        "src/chat/automation/**"
+      ]
+    },
+    {
+      "name": "chat-knowledge",
+      "role": "feature",
+      "purpose": "Knowledge base libraries, document ingestion, and retrieval testing",
+      "public": "src/chat/knowledge/public/",
+      "paths": [
+        "src/chat/knowledge/**"
+      ],
+      "exclude": [
+        "src/chat/knowledge/knowledgeBaseHits.ts"
+      ]
+    },
+    {
+      "name": "chat-market",
+      "role": "feature",
+      "purpose": "Plugin marketplace browsing, installation, and lifecycle",
+      "public": "src/chat/market/public/",
+      "paths": [
+        "src/chat/market/**"
+      ],
+      "exclude": [
+        "src/chat/market/PluginCenterParts.tsx",
+        "src/chat/market/PluginCenterHeading.tsx"
+      ]
+    },
+    {
+      "name": "chat-media",
+      "role": "feature",
+      "purpose": "Media station generation jobs, canvas, and formatting",
+      "public": "src/chat/media/public/",
+      "paths": [
+        "src/chat/media/**"
+      ]
+    },
+    {
+      "name": "chat-notes",
+      "role": "feature",
+      "purpose": "Notes library, folders, and Milkdown note editor",
+      "public": "src/chat/notes/public/",
+      "paths": [
+        "src/chat/notes/**"
       ]
     },
     {
@@ -76,6 +144,7 @@
       "name": "data",
       "role": "foundation",
       "purpose": "Model database and catalog normalization",
+      "checkStaticTypeCycles": true,
       "paths": [
         "src/data/**"
       ]
@@ -84,6 +153,7 @@
       "name": "generated",
       "role": "foundation",
       "purpose": "Generated transport contracts",
+      "checkStaticTypeCycles": true,
       "paths": [
         "src/generated/**"
       ]
@@ -92,6 +162,7 @@
       "name": "utils",
       "role": "foundation",
       "purpose": "Domain-neutral utilities",
+      "checkStaticTypeCycles": true,
       "paths": [
         "src/utils/**"
       ]
@@ -108,6 +179,7 @@
       "name": "theme",
       "role": "foundation",
       "purpose": "Theme definitions, semantic palettes, and application lifecycle",
+      "checkStaticTypeCycles": true,
       "paths": [
         "src/theme/**"
       ]
@@ -118,30 +190,6 @@
       "purpose": "Build-time Vite ambient types",
       "paths": [
         "src/vite-env.d.ts"
-      ]
-    },
-    {
-      "name": "extensions",
-      "role": "feature",
-      "purpose": "Bundled extension discovery, lifecycle, hooks and management",
-      "paths": [
-        "src/extensions/**"
-      ]
-    },
-    {
-      "name": "extension-sdk",
-      "role": "sdk",
-      "purpose": "Versioned public host capabilities for bundled extensions",
-      "paths": [
-        "extensions/sdk/**"
-      ]
-    },
-    {
-      "name": "study",
-      "role": "feature",
-      "purpose": "Optional Study extension including reader, native services and Word integration",
-      "paths": [
-        "extensions/study/**"
       ]
     }
   ],

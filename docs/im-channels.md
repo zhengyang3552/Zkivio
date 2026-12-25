@@ -1,6 +1,6 @@
 # 消息渠道（IM Gateway）
 
-Kivio 内置面向 **Bot（数字员工）** 的纯 Rust 多平台即时通讯网关（领域负责人：`src-tauri/src/im/`），零外部 sidecar、免公网 IP 出站直连。一个 Bot 可同时挂载多个消息渠道（`1 Bot ↔ N Channels`），一条渠道归属一个 Bot。
+Kivio 内置面向 **Bot（数字员工）** 的纯 Rust 多平台即时通讯网关（核心实现位于 `crates/kivio-im/`，宿主桥接与命令入口位于 `src-tauri/src/im/`），零外部 sidecar、免公网 IP 出站直连。一个 Bot 可同时挂载多个消息渠道（`1 Bot ↔ N Channels`），一条渠道归属一个 Bot。
 
 ## 入口与界面
 
@@ -50,6 +50,8 @@ Kivio 内置面向 **Bot（数字员工）** 的纯 Rust 多平台即时通讯�
 
 接入 Kivio 内置服务的外部 CLI 可在可写会话中用 `kivio_attachment_prepare_upload` 暂存小文件，再通过 `send_to_user` 的 `attachment_ids` 提交本会话的文件，每次最多 4 个。该途径受 CLI 请求体和暂存容量限制。相同内容使用不同的文件名时会分别发送。共享主对话不能直接转发历史附件编号。
 
+通过消息渠道发起的轮次也会收到一个专用的输出目录。Bot 可以把本轮生成的图片和文件写到该目录，再用 Markdown 链接引用它们。网关将引用的原文件作为附件发送。普通本机路径继续按文本处理。
+
 同一回复里，文件内容和交付文件名都相同的附件只发一次。网关按单个文件限制发送大小。QQ 官方、Telegram、飞书、企业微信、钉钉、KOOK 和 iMessage 上限为 25 MiB，个人微信、OneBot、Discord、Slack、Matrix 和 Mattermost 上限为 10 MiB。平台、账号和桥接程序可能另有限制。QQ 官方超过 20 MiB 的图片、Telegram 和飞书超过 10 MiB 的静态图片按普通文件发送，保留原件。若部分文件失败，Bot 会提示未确认送达的数量。
 
 ## IM 对话体验与安全能力
@@ -69,19 +71,20 @@ Kivio 内置面向 **Bot（数字员工）** 的纯 Rust 多平台即时通讯�
 
 **回复和推送范围**。在独立话题里使用 `/new` 会清空该话题的群聊背景与空提及等待。`/stop` 仅中断本人在对应渠道、聊天和话题发起的当前轮次。主动推送目标留空时只尝试最近私聊，并复查发件人权限。仅有群聊记录时跳过自动推送。需要发到群里时请明确填写目标会话 ID。
 
+Bot 被另一个 Bot 唤醒后，给用户的回复可发送到该 Bot 已开启主动推送的官方 QQ 渠道。留空目标会话时，须有一条发件人已明确授权的最近私聊记录。也可在渠道设置中指定推送目标。QQ 客户端的主动消息许可和平台频控同样适用。
+
 ## 凭据存储与安全红线
 
 遵循 [统一工程规范：严禁使用系统钥匙串存储凭据](engineering-standards.md#严禁使用系统钥匙串存储凭据)，IM 网关**绝对不使用系统钥匙串（macOS Keychain / Windows Credential Manager / Linux Secret Service / Rust `keyring`）**，避免开发重编译或应用升级签名变更反复弹出系统密码框。
 
 - **非敏感元数据**：`<app_data_dir>/im/im.sqlite`（SQLite WAL），存储渠道配置、Bot 绑定、会话路由绑定、有界去重表、配对请求、轮询游标与不可逆的 SHA-256 `identity_fingerprint`（防同一上游账号重复挂载）。
-- **敏感凭据**：`<app_data_dir>/im/credentials/<credential_ref>.json`，由 `src-tauri/src/im/credentials.rs` 串行锁保护，临时文件 + `fsync` + 原子 `rename` 写入，Unix 下强制目录 `0700`、文件 `0600` 权限，严禁写入业务 SQLite、日志或前端 IPC 快照；OneBot（可选 Token）与 macOS iMessage 支持无远程密钥直连。
+- **敏感凭据**：`<app_data_dir>/im/credentials/<credential_ref>.json`，由 `crates/kivio-im/src/credentials.rs` 串行锁保护，临时文件 + `fsync` + 原子 `rename` 写入，Unix 下强制目录 `0700`、文件 `0600` 权限，严禁写入业务 SQLite、日志或前端 IPC 快照；OneBot（可选 Token）与 macOS iMessage 支持无远程密钥直连。
 
 ## 模块结构与验证
 
-- **Rust 后端**：`src-tauri/src/im/`
-  - `mod.rs`（`ImGateway` 唯一领域负责人，与 `AppState` 并列由 Tauri `manage` 托管）
-  - `types.rs` / `store.rs` / `credentials.rs` / `format.rs` / `t2i.rs` / `stt.rs` / `router.rs` / `commands.rs`
-  - `adapters/{mod,ws,feishu,wecom,wechat,qq,telegram,dingtalk,discord,slack,onebot,kook,mattermost,matrix,imessage}.rs`
+- **Rust 后端**：
+  - `crates/kivio-im/src/`（独立核心 crate）：`lib.rs`（`ImGateway` 唯一领域负责人）、`host.rs`（宿主回调契约）、`types.rs` / `store.rs` / `credentials.rs` / `format.rs` / `media.rs` / `t2i.rs` / `stt.rs` / `router.rs`、`adapters/{mod,ws,feishu,wecom,wechat,qq,telegram,dingtalk,discord,slack,onebot,kook,mattermost,matrix,imessage}.rs`
+  - `src-tauri/src/im/`（应用层适配）：`mod.rs`（宿主桥接实现与 `ImGateway` 装配）与 `commands.rs`（Tauri 命令入口）
 - **TypeScript 前端**：
   - `src/api/imContracts.ts`（命令与类型适配）
   - `src/settings/public/im.ts`（跨特性公开接口，供 `BotSettingsPanel` 挂载 `BotImSection`）
@@ -90,6 +93,7 @@ Kivio 内置面向 **Bot（数字员工）** 的纯 Rust 多平台即时通讯�
 常用验证命令：
 
 ```bash
+cargo test --manifest-path crates/kivio-im/Cargo.toml
 cargo test --manifest-path src-tauri/Cargo.toml --lib "im::"
 npm run architecture:check
 npx vitest run src/settings/im/ImChannelsTab.test.tsx src/chat/bots/BotsWorkbench.test.tsx

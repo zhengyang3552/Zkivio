@@ -513,8 +513,9 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
   await expect(page.getByText('今天查北京天气')).toBeVisible()
   await page.screenshot({ path: testInfo.outputPath('00-bot-sidebar-empty.png') })
 
-  // 2. 点击「新建 Bot」打开弹窗 -> 预览空白灵感卡 -> 打开「模板」选择「首席日常助理」
-  await botsSection.getByRole('button', { name: '新建 Bot' }).click()
+  // 2. 点击「新建 Bot 或群聊」菜单 ->「新建 Bot」打开弹窗 -> 预览空白灵感卡 -> 打开「模板」选择「首席日常助理」
+  await botsSection.getByRole('button', { name: '新建 Bot 或群聊' }).click()
+  await page.getByRole('menuitem', { name: '新建 Bot' }).click()
   const createDialog = page.getByRole('dialog', { name: '新建 bot' })
   await expect(createDialog).toBeVisible()
   await expect(createDialog.getByPlaceholder('给它起个名字…')).toBeVisible()
@@ -603,10 +604,9 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
   // 4. 推送 Needs You 事项 -> 验证侧栏与顶栏同时亮起琥珀色「1」徽标，且侧栏折叠态仍透出琥珀色头像胶囊条 -> 拍板唤醒
   await page.evaluate(() => window.__pushNeedsYouItem('bot_chief_1'))
   await expect(botsSection.getByTitle('有事项等待你拍板')).toHaveText('1')
-  const botsToggleBtn = botsSection.getByRole('button', { name: 'Bots', exact: true })
-  await botsToggleBtn.click()
+  await botsSection.getByRole('button', { name: '收起 Bots 列表' }).click()
   await page.screenshot({ path: testInfo.outputPath('03b-bot-sidebar-collapsed.png') })
-  await botsToggleBtn.click()
+  await botsSection.getByRole('button', { name: '展开 Bots 列表' }).click()
   await expect(titlebarItemsBtn).toContainText('首席日常助理')
 
   await expect(page.getByText('确认周报分发范围与图表形式')).toBeVisible()

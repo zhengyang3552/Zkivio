@@ -1,35 +1,47 @@
 import { parseSettingsTab, type SettingsTab } from '../settings/public/tabs'
-import type { PluginSection } from './market/PluginCenterHeading'
+import { pluginCenterHash } from './chatRoutes'
 import { chatRouteKind, decodeChatRouteId, pathFromHash } from './routeCodec'
 
-export type ChatSettingsRoute =
-  | { tab: SettingsTab }
-  | { tab: 'plugins'; section: PluginSection }
-  | { tab: 'plugins'; pluginId: string | null }
+export type ChatSettingsRoute = { tab: SettingsTab }
 
 export function chatSettingsHash(route: ChatSettingsRoute): string {
   if (route.tab === 'chat') return '#chat/settings'
   const query = new URLSearchParams({ tab: route.tab })
-  if ('section' in route && route.section !== 'plugins') query.set('section', route.section)
-  if ('pluginId' in route && route.pluginId) query.set('pluginId', route.pluginId)
   return `#chat/settings?${query}`
+}
+
+export type LegacyPluginCenterRedirect =
+  | { view: 'plugins'; hash: string }
+  | { view: 'skill'; hash: '#chat/skill' }
+  | { view: 'mcp'; hash: '#chat/mcp' }
+
+/** 旧 `#chat/settings?tab=plugins...` 链接回退到独立的插件 / Skill / MCP 中心页。 */
+export function getLegacyPluginCenterRedirect(hash: string): LegacyPluginCenterRedirect | null {
+  const path = pathFromHash(hash)
+  if (chatRouteKind(path) !== 'settings') return null
+  const query = new URLSearchParams(hash.split('?')[1])
+  const tab = query.get('tab') ?? decodeChatRouteId('chat/settings/', path)
+  if (tab !== 'plugins') return null
+  const section = query.get('section')
+  if (section === 'skill') return { view: 'skill', hash: '#chat/skill' }
+  if (section === 'mcp') return { view: 'mcp', hash: '#chat/mcp' }
+  const pluginId = query.get('pluginId')
+  return {
+    view: 'plugins',
+    hash: pluginCenterHash(pluginId),
+  }
 }
 
 export function getChatSettingsRoute(hash: string): ChatSettingsRoute | null {
   const path = pathFromHash(hash)
   switch (chatRouteKind(path)) {
     case 'sessions': return { tab: 'sessions' }
-    case 'skill': return { tab: 'plugins', section: 'skill' }
-    case 'mcp': return { tab: 'plugins', section: 'mcp' }
-    case 'extensions': return path === 'chat/extensions' ? { tab: 'plugins', section: 'extensions' } : null
-    case 'plugins': return { tab: 'plugins', pluginId: decodeChatRouteId('chat/plugins/', path) }
+    case 'assistants': return { tab: 'assistants' }
     case 'settings': {
+      if (getLegacyPluginCenterRedirect(hash)) return null
       const query = new URLSearchParams(hash.split('?')[1])
       const tab = parseSettingsTab(query.get('tab') ?? decodeChatRouteId('chat/settings/', path)) ?? 'chat'
-      if (tab !== 'plugins') return { tab }
-      const section = query.get('section')
-      if (section === 'skill' || section === 'mcp' || section === 'extensions') return { tab, section }
-      return { tab, pluginId: query.get('pluginId') }
+      return { tab }
     }
     default: return null
   }

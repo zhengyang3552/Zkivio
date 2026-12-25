@@ -3,6 +3,57 @@ import { expect, test } from '@playwright/test'
 const fixture = '/scripts/fixtures/chat-performance.html'
 const viewport = '.chat-scroll-viewport'
 
+test('Side Ask inherits the open conversation and remembers its own effort after reload', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('kivio-chat-dev-conversations', JSON.stringify([
+      { id: 'side-first', title: '第一条主对话', model: 'first-model', thinking_level: 'medium' },
+      { id: 'side-second', title: '第二条主对话', model: 'second-model', thinking_level: 'high' },
+    ].map(conversation => ({
+      ...conversation, provider_id: 'demo', agent_runtime: { kind: 'chat' }, revision: 1,
+      updated_at: 2, created_at: 1,
+      messages: [{ id: conversation.id + '-message', role: 'user', content: '主对话消息', timestamp: 1 }],
+    }))))
+  })
+
+  async function openSideAsk(conversation) {
+    await page.goto(`/#chat/${conversation}`)
+    await page.evaluate(async () => {
+      const { api } = await import('/src/api/tauri.ts')
+      const { refreshSettingsSnapshot } = await import('/src/api/settingsCache.ts')
+      api.thinkingCapabilitiesForModel = async () => ({ levels: ['low', 'medium', 'high'], offMode: 'supported' })
+      api.getSettings = async () => ({
+        version: { epoch: 'side-ask', revision: 1 },
+        settings: {
+          chatTools: { nativeTools: {} }, chat: {},
+          providers: [{ id: 'demo', name: 'Test provider', enabled: true, enabledModels: ['first-model', 'second-model'], availableModels: [] }],
+        },
+      })
+      await refreshSettingsSnapshot()
+    })
+    await expect(page.getByText('主对话消息', { exact: true })).toBeVisible()
+    const panel = page.getByRole('region', { name: '旁路提问' })
+    if (!(await panel.isVisible())) await page.keyboard.press('ControlOrMeta+e')
+    await expect(panel).toBeVisible()
+    return panel
+  }
+
+  let panel = await openSideAsk('side-first')
+  await expect(panel.getByRole('button', { name: 'first-model' })).toBeVisible()
+  let effort = panel.getByRole('button', { name: '思考强度' })
+  await expect(effort).toHaveText('Medium')
+  await effort.click()
+  await page.getByRole('option', { name: 'Low', exact: true }).click()
+  await expect(effort).toHaveText('Low')
+  await expect(page.locator('.kv-agent-picker > button')).toContainText('Medium')
+
+  await page.reload()
+  panel = await openSideAsk('side-second')
+  effort = panel.getByRole('button', { name: '思考强度' })
+  await expect(effort).toHaveText('Low')
+  await expect(panel.getByRole('button', { name: 'first-model' })).toBeVisible()
+  await expect(page.locator('.kv-agent-picker > button')).toContainText('second-model')
+})
+
 test('keeps conversation and project shortcuts scoped to the open search', async ({ page }) => {
   await page.addInitScript(() => {
     const chats = [

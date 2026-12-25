@@ -157,7 +157,7 @@ function WebAccessSettings({ lang }: { lang: Lang }) {
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
   const [portDraft, setPortDraft] = useState<string | null>(null)
   const [hostDraft, setHostDraft] = useState<string | null>(null)
-  const [preferredBase, setPreferredBase] = useState('')
+  const [preferredBase, setPreferredBase] = useState<string | null>(null)
   const [mobileAddress, setMobileAddress] = useState('')
   const [pairing, setPairing] = useState<{ info: RemoteWebPairingInfo; scope: string } | null>(null)
   const [nowMs, setNowMs] = useState(() => Date.now())
@@ -258,7 +258,7 @@ function WebAccessSettings({ lang }: { lang: Lang }) {
         setPreferredBase(next.httpsUrl)
         setPairing(null)
       } else if (!enabled && preferredBase && preferredBase === tailscale?.httpsUrl) {
-        setPreferredBase('')
+        setPreferredBase(null)
         setPairing(null)
       }
       try {
@@ -317,18 +317,23 @@ function WebAccessSettings({ lang }: { lang: Lang }) {
     { value: 'loopback', label: zh ? '仅本机与 SSH 隧道（推荐）' : 'Local and SSH tunnels (recommended)' },
     { value: 'lan', label: zh ? '局域网 / Tailscale' : 'LAN / Tailscale' },
   ]
+  const lanTlsPairingUrls = network.lanTlsUrls ?? []
   const lanPairingUrls = config.bindMode === 'lan' ? network.lanUrls : []
   const tailscaleHttpsUrl = tailscale?.httpsUrl ?? ''
-  const mobile = preferredBase === 'mobile'
+  const defaultLanTlsUrl = lanTlsPairingUrls[0] ?? ''
+  const effectivePreferredBase = preferredBase ?? (tailscaleHttpsUrl || defaultLanTlsUrl || '')
+  const mobile = effectivePreferredBase === 'mobile'
+  const isLanTlsSelected = lanTlsPairingUrls.includes(effectivePreferredBase)
   const selectedBase =
     mobile ||
-    (tailscaleHttpsUrl && preferredBase === tailscaleHttpsUrl) ||
-    lanPairingUrls.includes(preferredBase) ||
-    preferredBase === network.localUrl
-      ? preferredBase
+    (tailscaleHttpsUrl && effectivePreferredBase === tailscaleHttpsUrl) ||
+    isLanTlsSelected ||
+    lanPairingUrls.includes(effectivePreferredBase) ||
+    effectivePreferredBase === network.localUrl
+      ? effectivePreferredBase
       : ''
   const pairingBase = mobile ? mobilePairingAddress(mobileAddress) : selectedBase
-  const pairingScope = JSON.stringify([config.bindMode, config.port, snapshot.masterTokenMasked, selectedBase, pairingBase || lanPairingUrls[0] || network.localUrl])
+  const pairingScope = JSON.stringify([config.bindMode, config.port, snapshot.masterTokenMasked, selectedBase, pairingBase || lanPairingUrls[0] || network.localUrl, network.tlsFingerprint ?? ''])
   const activePairing = pairing?.scope === pairingScope ? pairing.info : null
   const dateTime = new Intl.DateTimeFormat(zh ? 'zh-CN' : 'en', { dateStyle: 'medium', timeStyle: 'short' })
   const expiryTime = new Intl.DateTimeFormat(zh ? 'zh-CN' : 'en', { timeStyle: 'medium' })
@@ -432,7 +437,9 @@ function WebAccessSettings({ lang }: { lang: Lang }) {
             ? (zh ? '填写手机可访问、证书受信任的 HTTPS 反向代理地址，需支持 WebSocket。' : 'Use a trusted HTTPS reverse proxy reachable from your phone with WebSocket support.')
             : tailscaleHttpsUrl && selectedBase === tailscaleHttpsUrl
               ? (zh ? 'Tailscale HTTPS 具备受信任证书，Kivio Mobile（iOS / Android）、桌面端与浏览器均可直接扫码直连，不经过云端中继。' : 'Tailscale HTTPS uses a trusted certificate and works directly for Kivio Mobile, Desktop, and browsers without a cloud relay.')
-              : (zh ? 'HTTP 二维码仅供浏览器或桌面直连使用。Kivio Mobile 推荐登录同一 Kivio Link 账号，或开启下方 Tailscale HTTPS 后直接扫码。' : 'HTTP codes are for browsers and desktop direct pairing. For Kivio Mobile, sign in to Kivio Link or enable Tailscale HTTPS below to scan directly.')}
+              : isLanTlsSelected
+                ? (zh ? '局域网 HTTPS 二维码内嵌本机证书指纹，同一 Wi-Fi 下的 Kivio Mobile（iOS / Android）与桌面端扫码即可加密直连，无需 Tailscale 或云端中继。' : 'LAN HTTPS QR embeds this host certificate fingerprint so Kivio Mobile and Desktop on the same Wi-Fi connect directly over encrypted TLS without Tailscale or a cloud relay.')
+                : (zh ? 'HTTP 二维码仅供浏览器或桌面直连使用。Kivio Mobile 推荐登录同一 Kivio Link 账号，或开启下方 Tailscale HTTPS 后直接扫码。' : 'HTTP codes are for browsers and desktop direct pairing. For Kivio Mobile, sign in to Kivio Link or enable Tailscale HTTPS below to scan directly.')}
         >
           <div className="flex flex-wrap items-center gap-2">
             <Select
@@ -446,6 +453,10 @@ function WebAccessSettings({ lang }: { lang: Lang }) {
                 ...(tailscaleHttpsUrl
                   ? [{ value: tailscaleHttpsUrl, label: `Tailscale HTTPS · ${tailscaleHttpsUrl}` }]
                   : []),
+                ...lanTlsPairingUrls.map(url => ({
+                  value: url,
+                  label: `${zh ? '局域网 HTTPS（手机与电脑直连）' : 'LAN HTTPS (Mobile & Desktop)'} · ${url}`,
+                })),
                 ...lanPairingUrls.map(url => ({ value: url, label: url })),
                 { value: network.localUrl, label: `${zh ? '本机 / SSH' : 'Local / SSH'} · ${network.localUrl}` },
                 { value: 'mobile', label: 'Kivio Mobile · HTTPS' },
@@ -548,8 +559,8 @@ function WebAccessSettings({ lang }: { lang: Lang }) {
                       ? `已绑定 ${tailscale.selfDnsName ?? tailscale.httpsUrl}${tailscale.tailscaleIps[0] ? ` · ${tailscale.tailscaleIps[0]}` : ''}，可在上方配对地址选择 Tailscale HTTPS 给手机/电脑扫码直连。`
                       : `Active on ${tailscale.selfDnsName ?? tailscale.httpsUrl}${tailscale.tailscaleIps[0] ? ` · ${tailscale.tailscaleIps[0]}` : ''}. Pick Tailscale HTTPS above for direct Mobile/Desktop QR pairing.`)
                     : (zh
-                      ? `本机已接入 Tailnet${tailscale.tailscaleIps[0] ? `（${tailscale.tailscaleIps[0]}）` : ''}。开启 Tailscale Serve 可在仅监听本机回环的情况下签发受信任 HTTPS，供手机与跨网电脑直连。`
-                      : `Connected to your Tailnet${tailscale.tailscaleIps[0] ? ` (${tailscale.tailscaleIps[0]})` : ''}. Enable Tailscale Serve to expose trusted HTTPS from loopback for Mobile and cross-network direct access.`)
+                      ? `本机已接入 Tailnet${tailscale.tailscaleIps[0] ? ` · ${tailscale.tailscaleIps[0]}` : ''}。开启 Tailscale Serve 可在仅监听本机回环的情况下签发受信任 HTTPS，供手机与跨网电脑直连。`
+                      : `Connected to your Tailnet${tailscale.tailscaleIps[0] ? ` · ${tailscale.tailscaleIps[0]}` : ''}. Enable Tailscale Serve to expose trusted HTTPS from loopback for Mobile and cross-network direct access.`)
             }
           >
             <div className="flex flex-wrap items-center gap-2">
@@ -795,7 +806,7 @@ function WebAccessSettings({ lang }: { lang: Lang }) {
       <SettingsGroup
         title={
           snapshot.sessions.length > 0
-            ? (zh ? `已连接设备（${onlineCount}/${snapshot.sessions.length} 在线）` : `Connected devices (${onlineCount}/${snapshot.sessions.length} online)`)
+            ? (zh ? `已连接设备 · ${onlineCount}/${snapshot.sessions.length} 在线` : `Connected devices · ${onlineCount}/${snapshot.sessions.length} online`)
             : (zh ? '已连接设备' : 'Connected devices')
         }
       >
@@ -809,12 +820,14 @@ function WebAccessSettings({ lang }: { lang: Lang }) {
           <SettingRow
             key={session.sessionId}
             label={
-              <span className="flex flex-wrap items-center gap-2">
+              <span className="flex min-w-0 items-center gap-2 whitespace-nowrap">
                 <DeviceGlyph size={17} />
-                <span className="font-medium wrap-anywhere">{session.deviceLabel}</span>
-                <StatusBadge active={session.online}>
-                  {session.online ? (zh ? '在线' : 'Online') : (zh ? '离线' : 'Offline')}
-                </StatusBadge>
+                <span className="min-w-0 truncate font-medium" title={session.deviceLabel}>{session.deviceLabel}</span>
+                <span className="shrink-0">
+                  <StatusBadge active={session.online}>
+                    {session.online ? (zh ? '在线' : 'Online') : (zh ? '离线' : 'Offline')}
+                  </StatusBadge>
+                </span>
               </span>
             }
             description={[

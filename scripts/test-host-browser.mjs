@@ -364,7 +364,8 @@ async function verifyWorkbench(browser, a, b, check, phase, restartPeer, transfe
     check(new URL(first.url()).searchParams.get('env') === bookmark.searchParams.get('env'),
       'project was opened in the wrong environment')
     phase('create a Bot on B from a project on A')
-    await first.getByRole('button', { name: /^(New Bot|新建 Bot)$/ }).first().click()
+    await first.getByRole('button', { name: /^(New Bot or Group|新建 Bot 或群聊)$/ }).first().click()
+    await first.getByRole('menuitem', { name: /^(New Bot|新建 Bot)$/ }).click()
     const modal = first.locator('.kv-bot-create-modal')
     await modal.locator('input[maxlength="64"]').fill('Remote placement')
     const device = modal.getByRole('button', { name: /Runs on|运行设备/ })

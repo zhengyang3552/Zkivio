@@ -9,11 +9,15 @@ import {
   configureChatProtocolFilter,
   knownChatConversationRevision,
   setExclusiveConversationIds,
+  subscribeChatProtocol,
   subscribeChatProtocolIssues,
   syncChatProtocol,
 } from './chatProtocol'
 
-const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }))
+const { invokeMock, listenMock } = vi.hoisted(() => ({
+  invokeMock: vi.fn(),
+  listenMock: vi.fn(),
+}))
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: invokeMock,
   // 生产代码经 Channel 订阅实时事件;测试用 chatProtocolTesting.ingest 直灌,
@@ -21,6 +25,9 @@ vi.mock('@tauri-apps/api/core', () => ({
   Channel: class {
     onmessage: ((payload: unknown) => void) | null = null
   },
+}))
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: listenMock,
 }))
 
 function event(seq: number, type: ChatRunEventEnvelope['type'] = 'run_started') {
@@ -84,6 +91,8 @@ describe('chat protocol sequencing', () => {
   beforeEach(() => {
     chatProtocolTesting.reset()
     invokeMock.mockReset()
+    listenMock.mockReset()
+    listenMock.mockResolvedValue(() => {})
     invokeMock.mockResolvedValue({
       protocolVersion: 1,
       conversationRevision: 0,
@@ -540,6 +549,8 @@ describe('chat protocol sync', () => {
   beforeEach(() => {
     chatProtocolTesting.reset()
     invokeMock.mockReset()
+    listenMock.mockReset()
+    listenMock.mockResolvedValue(() => {})
   })
 
   it('isolates revision cursors and discards a previous device’s pending sync', async ({ onTestFinished }) => {
@@ -646,5 +657,78 @@ describe('chat protocol sync', () => {
     chatProtocolTesting.ingest({ ...event(1), runId: 'live-run', conversationId: 'other' } as ChatRunEventEnvelope)
     chatProtocolTesting.ingest({ ...event(2, 'text_delta'), runId: 'live-run', conversationId: 'other' } as ChatRunEventEnvelope)
     expect(chatProtocolTesting.conversationIdsToResync()).toEqual(['other'])
+  })
+
+  it('rolls back subscriber registration when ensureListener() rejects', async () => {
+    chatProtocolTesting.resetNativeListener()
+    invokeMock.mockRejectedValueOnce(new Error('channel subscribe failed'))
+    const subscriber = vi.fn()
+    await expect(subscribeChatProtocol(subscriber)).rejects.toThrow('channel subscribe failed')
+
+    // Rolled-back subscriber must NOT receive subsequent protocol events.
+    chatProtocolTesting.ingest(event(1))
+    expect(subscriber).not.toHaveBeenCalled()
+  })
+
+  it('awaits hookChannelResetListener() before subscribing to the chat protocol channel', async () => {
+    chatProtocolTesting.resetNativeListener()
+    const order: string[] = []
+    let finishListen!: () => void
+    listenMock.mockImplementationOnce(() => new Promise<() => void>((resolve) => {
+      order.push('listen:start')
+      finishListen = () => {
+        order.push('listen:done')
+        resolve(() => {})
+      }
+    }))
+    invokeMock.mockImplementation(async (cmd) => {
+      if (cmd === 'chat_protocol_subscribe') order.push('subscribe')
+      return syncResult()
+    })
+
+    const subPromise = subscribeChatProtocol(vi.fn())
+    await vi.waitFor(() => expect(order).toEqual(['listen:start']))
+    expect(invokeMock).not.toHaveBeenCalledWith('chat_protocol_subscribe', expect.anything())
+
+    finishListen()
+    await subPromise
+    expect(order).toEqual(['listen:start', 'listen:done', 'subscribe'])
+  })
+
+  it('validates run seq as positive safe integer in handleLiveEvent production shape guard while permitting seq=0 subagent_updated and hook_failed', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const issues: string[] = []
+    const seen: ChatRunEventEnvelope[] = []
+    subscribeChatProtocolIssues((issue) => issues.push(issue))
+    chatProtocolTesting.subscribe((item) => {
+      if (item.scope === 'run') seen.push(item)
+    })
+    invokeMock.mockResolvedValue(syncResult())
+
+    try {
+      // Invalid seq values on standard run events fail shape validation directly
+      for (const badSeq of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, '1', undefined]) {
+        const badEvent = { ...event(1, 'text_delta'), seq: badSeq }
+        expect(chatProtocolTesting.hasValidLiveEventShape(badEvent as unknown as Record<string, unknown>)).toBe(false)
+        chatProtocolTesting.receiveLive(badEvent)
+      }
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      expect(seen).toEqual([])
+      expect(issues.filter((i) => i === 'invalid_event')).toHaveLength(7)
+
+      // Valid seq >= 1 and seq=0 for subagent_updated / hook_failed pass production shape validation
+      expect(chatProtocolTesting.hasValidLiveEventShape(event(1) as unknown as Record<string, unknown>)).toBe(true)
+      expect(chatProtocolTesting.hasValidLiveEventShape(event(0, 'hook_failed') as unknown as Record<string, unknown>)).toBe(true)
+      expect(chatProtocolTesting.hasValidLiveEventShape({
+        ...event(0),
+        type: 'subagent_updated',
+      } as unknown as Record<string, unknown>)).toBe(true)
+
+      chatProtocolTesting.receiveLive(event(1))
+      chatProtocolTesting.receiveLive(event(0, 'hook_failed'))
+      expect(seen.map((item) => item.type)).toEqual(['run_started', 'hook_failed'])
+    } finally {
+      errorSpy.mockRestore()
+    }
   })
 })

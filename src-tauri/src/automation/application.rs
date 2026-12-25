@@ -342,12 +342,14 @@ struct BotBuiltinRunContext<'a> {
     model: &'a str,
     thinking_level: Option<&'a str>,
     home_dir: &'a Path,
+    activity: Option<crate::bots::AppBotActivityGuard<'a>>,
 }
 
 struct BotExternalRunContext<'a> {
     bot: &'a crate::bots::types::Bot,
     runtime: &'a AgentRuntimeConfig,
     home_dir: &'a Path,
+    activity: Option<crate::bots::AppBotActivityGuard<'a>>,
 }
 
 pub(crate) async fn run_bot_node(
@@ -490,7 +492,7 @@ pub(crate) async fn run_agent_node(
         } else {
             workspace::bot_conversation_id(&request.automation_id, &bot.id)
         };
-        let _bot_activity = bots.begin_activity(&bot.id, &activity_id)?;
+        let bot_activity = crate::bots::begin_activity(app, &bot.id, &activity_id)?;
         let bot_home = bots.store.bot_home_dir(&bot);
         if bot_runtime.is_external() {
             return run_external_agent_node(
@@ -503,6 +505,7 @@ pub(crate) async fn run_agent_node(
                     bot: &bot,
                     runtime: &bot_runtime,
                     home_dir: &bot_home,
+                    activity: Some(bot_activity),
                 }),
             )
             .await;
@@ -519,6 +522,7 @@ pub(crate) async fn run_agent_node(
                 model: &bot_model,
                 thinking_level: bot_thinking.as_deref(),
                 home_dir: &bot_home,
+                activity: Some(bot_activity),
             }),
         )
         .await;
@@ -623,7 +627,7 @@ async fn run_builtin_agent_node(
     run_id: &str,
     prompt: &str,
     spec: &AgentSpec,
-    bot_ctx: Option<BotBuiltinRunContext<'_>>,
+    mut bot_ctx: Option<BotBuiltinRunContext<'_>>,
 ) -> Result<NodeOutput, String> {
     let state = app.state::<AppState>();
     let state: &AppState = &state;
@@ -881,7 +885,10 @@ async fn run_builtin_agent_node(
         crate::bots::runtime::on_bot_turn_started(app, &ctx.bot.id, &conversation_id);
     }
     let outcome = run_agent_loop(Box::new(config), host, executor, &events, handle).await;
-    if let Some(ctx) = bot_ctx.as_ref() {
+    if let Some(ctx) = bot_ctx.as_mut() {
+        if let Some(activity) = ctx.activity.take() {
+            activity.release_for_emit();
+        }
         if let Some(bots) = crate::bots::try_service(app) {
             let _ = bots
                 .memory_turns
@@ -1084,7 +1091,7 @@ async fn run_external_agent_node(
     _run_id: &str,
     node_id: &str,
     spec: &AgentSpec,
-    bot_ctx: Option<BotExternalRunContext<'_>>,
+    mut bot_ctx: Option<BotExternalRunContext<'_>>,
 ) -> Result<NodeOutput, String> {
     let agent_id = if let Some(ctx) = bot_ctx.as_ref() {
         ctx.runtime
@@ -1163,7 +1170,10 @@ async fn run_external_agent_node(
         None,
     )
     .await;
-    if let Some(ctx) = bot_ctx.as_ref() {
+    if let Some(ctx) = bot_ctx.as_mut() {
+        if let Some(activity) = ctx.activity.take() {
+            activity.release_for_emit();
+        }
         let completed_ok = matches!(
             reply_outcome,
             Ok(crate::external_agents::ExternalCliTurnOutcome::Completed)

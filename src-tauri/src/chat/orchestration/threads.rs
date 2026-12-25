@@ -400,13 +400,7 @@ pub(super) async fn search(
         (offset < ids.len()).then_some(offset)
     } else {
         loop {
-            let page = super::super::voice_orchestrator::list_threads(
-                app,
-                offset,
-                limit - matches.len(),
-                None,
-            )
-            .await?;
+            let page = list_threads(app, offset, limit - matches.len(), None).await?;
             let rows = page["threads"].as_array().ok_or("Invalid thread page")?;
             // The list cursor also counts hidden conversations. Request one page at
             // a time so a continuation never skips matches inside a filtered page.
@@ -415,7 +409,7 @@ pub(super) async fn search(
                     .as_str()
                     .and_then(|id| load_conversation(app, id).ok())
                 {
-                    if check_voice_target(&thread).is_ok() {
+                    if check_host_target(&thread).is_ok() {
                         matches.extend(search_thread(thread));
                     }
                 }
@@ -569,7 +563,7 @@ pub(super) async fn organize(
                 assert_target_within_limits(app, queue, parent, &candidate, false)?;
             }
         } else {
-            check_voice_target(&candidate)?;
+            check_host_target(&candidate)?;
         }
         candidate
     } else {
@@ -603,10 +597,9 @@ pub(super) async fn organize(
         (false, None) => None,
     };
     if pinned.is_none() && archived.is_none() {
-        let active = app
-            .state::<AppState>()
-            .chat_runtime()
-            .has_active_reply(&thread.id);
+        let state = app.state::<AppState>();
+        let active = state.chat_protocol().has_running_run(&thread.id)
+            || state.chat_runtime().has_active_generation(&thread.id);
         queue.update_triage(&thread.id, |marks| match args.action {
             Organization::Snooze | Organization::Unsnooze => marks.snoozed_until = snooze,
             Organization::Settle => marks.set_settled(&thread, active),
@@ -615,6 +608,11 @@ pub(super) async fn organize(
             Organization::MarkRead => marks.unread = false,
             _ => unreachable!(),
         })?;
+        crate::remote_web::record_shell_conversation_unread_changed(
+            app,
+            &thread.id,
+            queue.is_marked_unread(&thread.id),
+        );
         let _ = app.emit("chat-conversations-changed", ());
         return Ok(json!({"thread_id":thread.id,"triage":queue.triage_status(&thread,active)}));
     }
@@ -1614,4 +1612,233 @@ mod reasoning_tests {
         assert!(finished.get("next").is_none());
         assert_eq!(finished["work_state"], "result_available");
     }
+}
+
+pub(crate) fn is_legacy_voice_conversation(conversation: &Conversation) -> bool {
+    crate::bots::group_mentions::is_bot_group_seat_conversation_id(&conversation.id)
+        || conversation.assistant_id.as_deref()
+            == Some(crate::chat::types::VOICE_ORCHESTRATOR_ASSISTANT_ID)
+        || conversation
+            .assistant_snapshot
+            .as_ref()
+            .is_some_and(|snapshot| {
+                snapshot.id == crate::chat::types::VOICE_ORCHESTRATOR_ASSISTANT_ID
+            })
+}
+
+fn nonempty_str(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+pub(super) fn list_projects(app: &AppHandle) -> Result<Vec<Value>, String> {
+    Ok(crate::chat::storage::get_projects(app)?
+        .into_iter()
+        .map(|project| {
+            json!({"id": project.id, "name": project.name, "root_path": project.root_path})
+        })
+        .collect())
+}
+
+pub(super) async fn list_threads(
+    app: &AppHandle,
+    mut offset: usize,
+    limit: usize,
+    project_id: Option<String>,
+) -> Result<Value, String> {
+    let folder = project_id
+        .as_deref()
+        .map(|id| crate::chat::storage::find_project_by_id(app, id).map(|project| project.name))
+        .transpose()?;
+    let state = app.state::<AppState>();
+    let mut conversations = Vec::new();
+    while conversations.len() <= limit {
+        let page = crate::chat::repository::repository(app)
+            .list(
+                app,
+                offset,
+                limit + 1 - conversations.len(),
+                folder.clone(),
+                project_id.clone(),
+                None,
+            )
+            .await
+            .map_err(crate::chat::repository::repository_error)?;
+        let count = page.len();
+        for item in page {
+            if item.assistant_id.as_deref()
+                == Some(crate::chat::types::VOICE_ORCHESTRATOR_ASSISTANT_ID)
+                || crate::bots::group_mentions::is_bot_group_seat_conversation_id(&item.id)
+            {
+                offset += 1;
+                continue;
+            }
+            if conversations.len() == limit {
+                return Ok(json!({"threads":conversations,"next_offset":offset}));
+            }
+            offset += 1;
+            let runtime = if item.agent_runtime.is_external() {
+                item.agent_runtime
+                    .external_agent_id
+                    .as_deref()
+                    .unwrap_or("kivio")
+            } else {
+                "kivio"
+            };
+            let project = if item.project_id.is_some() || item.folder.is_some() {
+                Some(json!({"id": item.project_id, "name": item.folder}))
+            } else {
+                None
+            };
+            conversations.push(json!({
+                "id": item.id,
+                "title": item.title,
+                "project": project,
+                "runtime": runtime,
+                "running": state.chat_protocol().has_running_run(&item.id)
+                    || state.chat_runtime().has_active_generation(&item.id),
+                "updated_at": item.updated_at,
+            }));
+        }
+        if count == 0 {
+            break;
+        }
+    }
+    Ok(json!({"threads": conversations, "next_offset": null}))
+}
+
+pub(super) async fn create_thread(
+    app: &AppHandle,
+    title: &str,
+    route: LaunchRoute,
+    admitted_id: Option<&str>,
+) -> Result<String, String> {
+    use crate::chat::repository::{repository, repository_error};
+    let agent = nonempty_str(route.agent.as_deref()).unwrap_or_else(|| "kivio".into());
+    let provider_id = nonempty_str(route.provider_id.as_deref());
+    let model = nonempty_str(route.model.as_deref());
+    let reasoning = nonempty_str(route.reasoning.as_deref());
+    let project_id = nonempty_str(route.project_id.as_deref());
+    if agent != "kivio" {
+        let def = crate::external_agents::registry::get_agent_def(&agent)
+            .ok_or_else(|| format!("外部 CLI 代理不可用：{agent}"))?;
+        if !crate::external_agents::spawn::external_agent_available(def, false).await {
+            return Err(format!("外部 CLI 代理不可用：{agent}"));
+        }
+    }
+    let (runtime, thinking_level) = if agent == "kivio" {
+        let thinking_level = if let Some(requested) = reasoning.as_deref() {
+            let state = app.state::<AppState>();
+            let settings = state.settings_read();
+            let resolved_provider = provider_id
+                .as_deref()
+                .and_then(|id| settings.providers.iter().find(|p| p.enabled && p.id == id))
+                .or_else(|| settings.providers.iter().find(|p| p.enabled));
+            let resolved_model = model
+                .as_deref()
+                .or_else(|| {
+                    resolved_provider.and_then(|p| p.enabled_models.first().map(String::as_str))
+                })
+                .ok_or("Model is unavailable for the selected provider")?;
+            let choices = builtin_reasoning_choices(resolved_provider, resolved_model);
+            resolve_reasoning_choice(Some(requested), None, false, &choices, resolved_model)?
+        } else {
+            None
+        };
+        (AgentRuntimeConfig::default(), thinking_level)
+    } else {
+        let external_reasoning = if let Some(requested) = reasoning.as_deref() {
+            let catalog = model_catalog(app, &agent, None).await?;
+            let effective_model = model
+                .as_deref()
+                .filter(|m| *m != "default")
+                .or_else(|| catalog["currentModel"].as_str());
+            let choices = catalog_reasoning_choices(&catalog, effective_model);
+            let resolved = resolve_reasoning_choice(
+                Some(requested),
+                None,
+                false,
+                &choices,
+                effective_model.unwrap_or(&agent),
+            )?;
+            finalize_external_reasoning(&agent, effective_model, Some(requested), resolved)?
+        } else {
+            None
+        };
+        (
+            AgentRuntimeConfig {
+                kind: AgentRuntimeKind::External,
+                external_agent_id: Some(agent),
+                external_model: model.clone(),
+                external_reasoning,
+                ..Default::default()
+            },
+            None,
+        )
+    };
+    if let Some(id) = admitted_id {
+        if repository(app)
+            .revision(app, id)
+            .await
+            .map_err(repository_error)?
+            .is_some()
+        {
+            let existing = repository(app)
+                .get(app, id)
+                .await
+                .map_err(repository_error)?;
+            if existing.project_id != project_id
+                || existing.worktree.is_some()
+                || existing.thinking_level != thinking_level
+                || provider_id
+                    .as_ref()
+                    .is_some_and(|id| id != &existing.provider_id)
+                || model.as_ref().is_some_and(|name| name != &existing.model)
+                || serde_json::to_value(&existing.agent_runtime)
+                    .map_err(|error| error.to_string())?
+                    != serde_json::to_value(&runtime).map_err(|error| error.to_string())?
+            {
+                return Err("The prepared conversation has changed; its data was preserved".into());
+            }
+            return Ok(existing.id);
+        }
+    }
+    use crate::chat::commands::catalog::{create_chat_conversation_configured, ConversationLaunch};
+    let state = app.state::<AppState>();
+    let conversation = create_chat_conversation_configured(
+        app,
+        state.inner(),
+        provider_id,
+        model,
+        None,
+        project_id,
+        None,
+        None,
+        false,
+        Some(ConversationLaunch {
+            id: admitted_id
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("conv_{}", uuid::Uuid::new_v4())),
+            title: title.into(),
+            runtime: Some(runtime),
+            thinking_level,
+            cwd: None,
+            worktree: None,
+            bot_id: None,
+        }),
+    )
+    .await?;
+    if let Some(agent_id) = conversation.agent_runtime.external_agent_id.as_deref() {
+        if let Err(error) = crate::external_agents::provider_profile::persist_selected_model(
+            agent_id,
+            conversation.agent_runtime.external_model.as_deref(),
+            None,
+        ) {
+            eprintln!("[external-agent] 模型落盘失败（{agent_id}）：{error}");
+        }
+    }
+    let _ = crate::host::Emitter::emit(app, "chat-conversations-changed", ());
+    Ok(conversation.id)
 }

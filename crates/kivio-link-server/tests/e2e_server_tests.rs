@@ -113,8 +113,7 @@ async fn connect_simulated_host_tunnel(
     tokio::spawn(async move {
         let mut http_req_meta: std::collections::HashMap<u32, InFlightHttpReq> =
             std::collections::HashMap::new();
-        let mut open_ws_streams: std::collections::HashSet<u32> =
-            std::collections::HashSet::new();
+        let mut open_ws_streams: std::collections::HashSet<u32> = std::collections::HashSet::new();
         let mut awaiting_credit = None;
 
         loop {
@@ -810,10 +809,7 @@ async fn full_e2e_auth_dpop_broker_subpath_tunnel_ws_reaper_host_requests_and_we
     assert_eq!(envs_online.environments.len(), 1);
     assert_eq!(envs_online.environments[0].status, "online");
     assert_eq!(
-        envs_online.environments[0]
-            .descriptor
-            .as_ref()
-            .unwrap()["alwaysOn"],
+        envs_online.environments[0].descriptor.as_ref().unwrap()["alwaysOn"],
         json!(true)
     );
 
@@ -937,10 +933,7 @@ async fn full_e2e_auth_dpop_broker_subpath_tunnel_ws_reaper_host_requests_and_we
     );
 
     // 7. Raw WebSocket-over-Tunnel Upgrade Roundtrip (& Pre-upgrade 401 Rejection)
-    let bad_ws_url = format!(
-        "{}ws/v1?ticket=reject",
-        connect_res.endpoint.ws_base_url
-    );
+    let bad_ws_url = format!("{}ws/v1?ticket=reject", connect_res.endpoint.ws_base_url);
     let bad_ws_err = tokio_tungstenite::connect_async(&bad_ws_url)
         .await
         .unwrap_err();
@@ -1094,7 +1087,10 @@ async fn full_e2e_auth_dpop_broker_subpath_tunnel_ws_reaper_host_requests_and_we
         host_ctx.clone(),
     )
     .await;
-    assert!(gen_2 > gen_1, "generation must advance across reap + reconnect");
+    assert!(
+        gen_2 > gen_1,
+        "generation must advance across reap + reconnect"
+    );
 
     tokio::time::sleep(Duration::from_millis(300)).await;
     {
@@ -1373,8 +1369,9 @@ async fn root_origin_signer_persistence_concurrent_multiplexing_generation_race_
         .unwrap();
     assert_eq!(link_a.endpoint.http_base_url, format!("{base}/t/{env_id}/"));
 
-    // Cross-account isolation: User B cannot re-claim User A's active environment
-    let hijack_proof = host_key
+    // Cross-account isolation: User B cannot hijack User A's active environment with a different key
+    let spoof_hijack_key = Ed25519KeyPair::generate().unwrap();
+    let hijack_proof = spoof_hijack_key
         .sign_jwt(
             LINK_PROOF_TYP,
             &LinkProofClaims {
@@ -1385,7 +1382,7 @@ async fn root_origin_signer_persistence_concurrent_multiplexing_generation_race_
                 iat: now_secs(),
                 exp: now_secs() + 300,
                 environment_id: env_id.clone(),
-                environment_public_key: host_key.public_key_pem().to_string(),
+                environment_public_key: spoof_hijack_key.public_key_pem().to_string(),
                 descriptor: json!({ "environmentId": env_id }),
                 challenge: None,
                 nonce: None,
@@ -1527,7 +1524,11 @@ async fn root_origin_signer_persistence_concurrent_multiplexing_generation_race_
             },
         )
         .unwrap();
-    let mut ws_req = link_a.tunnel_connect_url.as_str().into_client_request().unwrap();
+    let mut ws_req = link_a
+        .tunnel_connect_url
+        .as_str()
+        .into_client_request()
+        .unwrap();
     ws_req.headers_mut().insert(
         "authorization",
         format!("Bearer {}", link_a.environment_credential)
@@ -1881,7 +1882,11 @@ async fn public_auth_routes_enforce_per_ip_rate_limit_with_retry_after() {
             .send()
             .await
             .unwrap();
-        assert_eq!(res.status(), 200, "request #{idx} within limit should succeed");
+        assert_eq!(
+            res.status(),
+            200,
+            "request #{idx} within limit should succeed"
+        );
     }
 
     let throttled = http
@@ -1912,5 +1917,540 @@ async fn public_auth_routes_enforce_per_ip_rate_limit_with_retry_after() {
         .unwrap();
     assert_eq!(other_ip.status(), 200);
 
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn cryptographic_ownership_transfer_spoof_rejection_and_host_self_unlink() {
+    let dir = TempDir::new().unwrap();
+    let server = spawn_test_server_on_subpath(&dir, "", 300).await;
+    let base = format!("http://{}", server.local_addr);
+    let http = reqwest::Client::new();
+
+    // Register User A and User B.
+    let reg_a: Value = http
+        .post(format!("{base}/api/v1/auth/register"))
+        .json(&json!({ "email": "alice@example.com", "password": "Password123!" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token_a = reg_a["accessToken"].as_str().unwrap().to_owned();
+
+    let reg_b: Value = http
+        .post(format!("{base}/api/v1/auth/register"))
+        .json(&json!({ "email": "bob@example.com", "password": "Password123!" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token_b = reg_b["accessToken"].as_str().unwrap().to_owned();
+
+    let host_key = Ed25519KeyPair::generate().unwrap();
+    let spoof_key = Ed25519KeyPair::generate().unwrap();
+    let other_host_key = Ed25519KeyPair::generate().unwrap();
+    let env_id = "env-transfer-test";
+    let other_env_id = "env-other-host";
+
+    let sign_link_proof = |key: &Ed25519KeyPair, eid: &str, challenge: Option<String>| {
+        let now = now_secs();
+        let claims = LinkProofClaims {
+            iss: env_issuer(eid),
+            aud: base.clone(),
+            sub: eid.to_string(),
+            jti: Uuid::new_v4().to_string(),
+            iat: now,
+            exp: now + 300,
+            environment_id: eid.to_string(),
+            environment_public_key: key.public_key_pem().to_string(),
+            descriptor: json!({ "environmentId": eid, "label": "Physical Mac" }),
+            challenge,
+            nonce: Some(Uuid::new_v4().to_string()),
+            scopes: vec!["environment:link".to_string()],
+        };
+        key.sign_jwt(LINK_PROOF_TYP, &claims).unwrap()
+    };
+
+    // 1. User A links env-transfer-test with host_key and opens a live tunnel.
+    let link_a_res = http
+        .post(format!("{base}/api/v1/environments/link"))
+        .bearer_auth(&token_a)
+        .json(&json!({ "proof": sign_link_proof(&host_key, env_id, None) }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(link_a_res.status(), 200);
+    let link_a: EnvironmentLinkResponse = link_a_res.json().await.unwrap();
+    let cred_a = link_a.environment_credential.clone();
+
+    let ctx = SimulatedHostContext {
+        env_id: env_id.to_string(),
+        host_key: host_key.clone(),
+        relay_issuer: base.clone(),
+        cloud_mint_pub_pem: link_a.cloud_mint_public_key.clone(),
+        minted_credentials: Arc::new(Mutex::new(Vec::new())),
+        received_webhooks: Arc::new(Mutex::new(Vec::new())),
+    };
+    let (_stop_a, _gen_a) =
+        connect_simulated_host_tunnel(&link_a.tunnel_connect_url, &cred_a, ctx.clone()).await;
+    assert_eq!(server.state.tunnel_hub.active_count(), 1);
+
+    // 2. User B tries to spoof env-transfer-test with a different key -> 409 account_mismatch!
+    let spoof_res = http
+        .post(format!("{base}/api/v1/environments/link"))
+        .bearer_auth(&token_b)
+        .json(&json!({ "proof": sign_link_proof(&spoof_key, env_id, None) }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spoof_res.status(), 409);
+    let spoof_body: Value = spoof_res.json().await.unwrap();
+    assert_eq!(spoof_body["code"], "account_mismatch");
+    // User A's tunnel is still live!
+    assert_eq!(server.state.tunnel_hub.active_count(), 1);
+
+    // 2b. User B tries to transfer env-transfer-test with the SAME host_key WITHOUT a user-bound
+    // link challenge -> rejected with 409 account_mismatch!
+    let unchallenged_res = http
+        .post(format!("{base}/api/v1/environments/link"))
+        .bearer_auth(&token_b)
+        .json(&json!({ "proof": sign_link_proof(&host_key, env_id, None) }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unchallenged_res.status(), 409);
+    let unchallenged_body: Value = unchallenged_res.json().await.unwrap();
+    assert_eq!(unchallenged_body["code"], "account_mismatch");
+    assert_eq!(server.state.tunnel_hub.active_count(), 1);
+
+    // 3. User B fetches a user-bound link-challenge and links env-transfer-test with the SAME
+    // physical host_key -> 200 OK ownership transfer!
+    let challenge_b: Value = http
+        .post(format!("{base}/api/v1/environments/link-challenge"))
+        .bearer_auth(&token_b)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let challenge_b_jwt = challenge_b["challenge"].as_str().unwrap().to_owned();
+    let link_b_res = http
+        .post(format!("{base}/api/v1/environments/link"))
+        .bearer_auth(&token_b)
+        .json(&json!({ "proof": sign_link_proof(&host_key, env_id, Some(challenge_b_jwt)) }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(link_b_res.status(), 200);
+    let link_b: EnvironmentLinkResponse = link_b_res.json().await.unwrap();
+    let cred_b = link_b.environment_credential.clone();
+    assert_ne!(cred_a, cred_b);
+
+    // User A's stale tunnel must be disconnected immediately!
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(server.state.tunnel_hub.active_count(), 0);
+
+    // User A no longer sees env-transfer-test; User B owns it.
+    let list_a: ListEnvironmentsResponse = http
+        .get(format!("{base}/api/v1/environments"))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(list_a.environments.is_empty());
+
+    let list_b: ListEnvironmentsResponse = http
+        .get(format!("{base}/api/v1/environments"))
+        .bearer_auth(&token_b)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list_b.environments.len(), 1);
+    assert_eq!(list_b.environments[0].environment_id, env_id);
+
+    // Old credential cred_a must be rejected with HTTP 401 on /api/v1/tunnel/connect.
+    let mut bad_ws_req = link_a
+        .tunnel_connect_url
+        .as_str()
+        .into_client_request()
+        .unwrap();
+    bad_ws_req
+        .headers_mut()
+        .insert("authorization", format!("Bearer {cred_a}").parse().unwrap());
+    let ws_err = tokio_tungstenite::connect_async(bad_ws_req)
+        .await
+        .unwrap_err();
+    match ws_err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status().as_u16(), 401);
+        }
+        other => panic!("expected HTTP 401 on revoked tunnel credential, got {other:?}"),
+    }
+
+    // 4. Connect a new live tunnel for User B with cred_b.
+    let (_stop_b, _gen_b) =
+        connect_simulated_host_tunnel(&link_b.tunnel_connect_url, &cred_b, ctx).await;
+    assert_eq!(server.state.tunnel_hub.active_count(), 1);
+
+    // 5. Another host's credential cannot DELETE env-transfer-test (403 Forbidden).
+    let link_other: EnvironmentLinkResponse = http
+        .post(format!("{base}/api/v1/environments/link"))
+        .bearer_auth(&token_b)
+        .json(&json!({ "proof": sign_link_proof(&other_host_key, other_env_id, None) }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cross_del = http
+        .delete(format!("{base}/api/v1/environments/{env_id}"))
+        .bearer_auth(&link_other.environment_credential)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_del.status(), 403);
+
+    // 6. Host self-unlinks env-transfer-test using its own Bearer cred_b!
+    let self_del = http
+        .delete(format!("{base}/api/v1/environments/{env_id}"))
+        .bearer_auth(&cred_b)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(self_del.status(), 200);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(server.state.tunnel_hub.active_count(), 0);
+
+    // User B no longer sees env-transfer-test (only env-other-host remains).
+    let list_b_after: ListEnvironmentsResponse = http
+        .get(format!("{base}/api/v1/environments"))
+        .bearer_auth(&token_b)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list_b_after.environments.len(), 1);
+    assert_eq!(list_b_after.environments[0].environment_id, other_env_id);
+
+    server.shutdown().await;
+}
+
+struct SseReader {
+    resp: reqwest::Response,
+    buf: Vec<u8>,
+}
+
+impl SseReader {
+    fn new(resp: reqwest::Response) -> Self {
+        Self {
+            resp,
+            buf: Vec::new(),
+        }
+    }
+
+    async fn next_event(&mut self, timeout: Duration) -> Option<(String, Value)> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if let Some(pos) = self.buf.windows(2).position(|w| w == b"\n\n") {
+                let block: Vec<u8> = self.buf.drain(..pos + 2).collect();
+                let text = String::from_utf8_lossy(&block[..pos]);
+                let mut event_name = String::new();
+                let mut data_lines = Vec::new();
+                for line in text.lines() {
+                    let line = line.trim_end_matches('\r');
+                    if line.starts_with(':') {
+                        continue;
+                    }
+                    if let Some(ev) = line.strip_prefix("event:") {
+                        event_name = ev.trim().to_owned();
+                    } else if let Some(d) = line.strip_prefix("data:") {
+                        data_lines.push(d.trim_start().to_owned());
+                    }
+                }
+                if !data_lines.is_empty() {
+                    let joined = data_lines.join("\n");
+                    let parsed: Value = serde_json::from_str(&joined).expect("valid SSE JSON");
+                    return Some((event_name, parsed));
+                }
+                continue;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            match tokio::time::timeout(remaining, self.resp.chunk()).await {
+                Ok(Ok(Some(chunk))) => self.buf.extend_from_slice(&chunk),
+                _ => return None,
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn e2e_directory_sse_pushes_lifecycle_ownership_transfer_and_isolates_accounts() {
+    let dir = TempDir::new().unwrap();
+    let server = spawn_test_server_on_subpath(&dir, "", 300).await;
+    let base = format!("http://{}", server.local_addr);
+    let http = reqwest::Client::new();
+
+    // Register Account A and Account B.
+    let reg_a: AuthTokenResponse = http
+        .post(format!("{base}/api/v1/auth/register"))
+        .json(&json!({ "email": "sse-a@example.com", "password": "Password123!" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let reg_b: AuthTokenResponse = http
+        .post(format!("{base}/api/v1/auth/register"))
+        .json(&json!({ "email": "sse-b@example.com", "password": "Password123!" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Open SSE streams for both accounts.
+    let sse_resp_a = http
+        .get(format!("{base}/api/v1/environments/events"))
+        .bearer_auth(&reg_a.access_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp_a.status(), 200);
+    assert!(sse_resp_a
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.contains("text/event-stream")));
+    assert_eq!(
+        sse_resp_a
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache")
+    );
+    assert_eq!(
+        sse_resp_a
+            .headers()
+            .get("x-accel-buffering")
+            .and_then(|v| v.to_str().ok()),
+        Some("no")
+    );
+
+    let sse_resp_b = http
+        .get(format!("{base}/api/v1/environments/events"))
+        .bearer_auth(&reg_b.access_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp_b.status(), 200);
+
+    let mut sse_a = SseReader::new(sse_resp_a);
+    let mut sse_b = SseReader::new(sse_resp_b);
+
+    // 1. Both receive initial `connected` frame.
+    let (ev_name_a, ev_a0) = sse_a
+        .next_event(Duration::from_secs(2))
+        .await
+        .expect("connected A");
+    assert_eq!(ev_name_a, "connected");
+    assert_eq!(ev_a0["type"], "connected");
+    assert_eq!(ev_a0["keepAliveSeconds"], 25);
+
+    let (ev_name_b, ev_b0) = sse_b
+        .next_event(Duration::from_secs(2))
+        .await
+        .expect("connected B");
+    assert_eq!(ev_name_b, "connected");
+    assert_eq!(ev_b0["type"], "connected");
+
+    // Helper to sign link proof.
+    let host_key = Ed25519KeyPair::generate().unwrap();
+    let env_id = "env-sse-lifecycle";
+    let sign_link_proof = |challenge: Option<String>| {
+        let now = now_secs();
+        let claims = LinkProofClaims {
+            iss: env_issuer(env_id),
+            aud: base.clone(),
+            sub: env_id.to_string(),
+            jti: Uuid::new_v4().to_string(),
+            iat: now,
+            exp: now + 120,
+            environment_id: env_id.to_string(),
+            environment_public_key: host_key.public_key_pem().to_string(),
+            scopes: vec!["environment:full".to_string()],
+            nonce: Some(Uuid::new_v4().to_string()),
+            challenge,
+            descriptor: json!({
+                "environmentId": env_id,
+                "label": "SSE Workstation",
+                "serverVersion": "4.0.9",
+                "protocolVersion": 1,
+                "platform": { "os": "windows", "arch": "x64" },
+                "capabilities": {}
+            }),
+        };
+        host_key.sign_jwt(LINK_PROOF_TYP, &claims).unwrap()
+    };
+
+    // 2. Link environment to Account A -> Account A gets `environment_linked`, Account B gets nothing.
+    let link_a: EnvironmentLinkResponse = http
+        .post(format!("{base}/api/v1/environments/link"))
+        .bearer_auth(&reg_a.access_token)
+        .json(&json!({ "proof": sign_link_proof(None) }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let (name, ev) = sse_a
+        .next_event(Duration::from_secs(2))
+        .await
+        .expect("environment_linked");
+    assert_eq!(name, "directory_changed");
+    assert_eq!(ev["reason"], "environment_linked");
+    assert_eq!(ev["environmentId"], env_id);
+    assert!(
+        sse_b.next_event(Duration::from_millis(120)).await.is_none(),
+        "Account B must not receive Account A's environment_linked event"
+    );
+
+    // 3. Connect host tunnel -> Account A gets `tunnel_online`.
+    let ctx = SimulatedHostContext {
+        env_id: env_id.to_string(),
+        host_key: host_key.clone(),
+        relay_issuer: base.clone(),
+        cloud_mint_pub_pem: link_a.cloud_mint_public_key.clone(),
+        minted_credentials: Arc::new(Mutex::new(Vec::new())),
+        received_webhooks: Arc::new(Mutex::new(Vec::new())),
+    };
+    let (stop_tx, gen_a) = connect_simulated_host_tunnel(
+        &link_a.tunnel_connect_url,
+        &link_a.environment_credential,
+        ctx.clone(),
+    )
+    .await;
+
+    let (name, ev) = sse_a
+        .next_event(Duration::from_secs(2))
+        .await
+        .expect("tunnel_online");
+    assert_eq!(name, "directory_changed");
+    assert_eq!(ev["reason"], "tunnel_online");
+    assert_eq!(ev["environmentId"], env_id);
+    assert_eq!(ev["status"], "online");
+    assert_eq!(ev["generation"], gen_a);
+
+    // 4. Update preferences -> Account A gets `preferences_updated`.
+    let pref_res = http
+        .post(format!("{base}/api/v1/environments/{env_id}/preferences"))
+        .bearer_auth(&reg_a.access_token)
+        .json(&json!({ "label": "Renamed SSE Box" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pref_res.status(), 200);
+
+    let (name, ev) = sse_a
+        .next_event(Duration::from_secs(2))
+        .await
+        .expect("preferences_updated");
+    assert_eq!(name, "directory_changed");
+    assert_eq!(ev["reason"], "preferences_updated");
+    assert_eq!(ev["environmentId"], env_id);
+
+    // 5. Disconnect host tunnel -> Account A gets `tunnel_offline`.
+    let _ = stop_tx.send(()).await;
+    let (name, ev) = sse_a
+        .next_event(Duration::from_secs(2))
+        .await
+        .expect("tunnel_offline");
+    assert_eq!(name, "directory_changed");
+    assert_eq!(ev["reason"], "tunnel_offline");
+    assert_eq!(ev["environmentId"], env_id);
+    assert_eq!(ev["status"], "offline");
+    assert_eq!(ev["generation"], gen_a);
+
+    // Account B still has received zero events from Account A's operations.
+    assert!(
+        sse_b.next_event(Duration::from_millis(120)).await.is_none(),
+        "Account B must stay strictly isolated from Account A"
+    );
+
+    // 6. Ownership transfer to Account B with challenge -> A gets `environment_unlinked`, B gets `environment_linked`.
+    let chal_b: Value = http
+        .post(format!("{base}/api/v1/environments/link-challenge"))
+        .bearer_auth(&reg_b.access_token)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let chal_jwt = chal_b["challenge"].as_str().unwrap().to_owned();
+    let transfer_res = http
+        .post(format!("{base}/api/v1/environments/link"))
+        .bearer_auth(&reg_b.access_token)
+        .json(&json!({ "proof": sign_link_proof(Some(chal_jwt)) }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(transfer_res.status(), 200);
+
+    let (_, ev_old) = sse_a
+        .next_event(Duration::from_secs(2))
+        .await
+        .expect("old owner environment_unlinked");
+    assert_eq!(ev_old["reason"], "environment_unlinked");
+    assert_eq!(ev_old["environmentId"], env_id);
+
+    let (_, ev_new) = sse_b
+        .next_event(Duration::from_secs(2))
+        .await
+        .expect("new owner environment_linked");
+    assert_eq!(ev_new["reason"], "environment_linked");
+    assert_eq!(ev_new["environmentId"], env_id);
+
+    // 7. Account B unlinks -> Account B gets `environment_unlinked`, Account A gets nothing.
+    let del_res = http
+        .delete(format!("{base}/api/v1/environments/{env_id}"))
+        .bearer_auth(&reg_b.access_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_res.status(), 200);
+
+    let (_, ev_b_unlinked) = sse_b
+        .next_event(Duration::from_secs(2))
+        .await
+        .expect("Account B environment_unlinked");
+    assert_eq!(ev_b_unlinked["reason"], "environment_unlinked");
+    assert_eq!(ev_b_unlinked["environmentId"], env_id);
+    assert!(sse_a.next_event(Duration::from_millis(120)).await.is_none());
+
+    drop(sse_a);
+    drop(sse_b);
     server.shutdown().await;
 }

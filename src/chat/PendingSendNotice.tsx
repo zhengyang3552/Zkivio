@@ -35,13 +35,16 @@ export const PendingSendNotice = memo(function PendingSendNotice({ view, convers
     }
   }, [view, conversationId, id, attempt])
   if (!id) return null
-  return <div role="status" className="flex items-center gap-2 text-xs">
-    <span>{zh ? '上一条消息的送达状态待确认，请勿重复发送。' : 'Delivery is unconfirmed. Check before resending.'}</span>
-    <Button size="sm" disabled={checking} onClick={() => setAttempt(n => n + 1)}>
-      {zh ? '核对消息' : 'Check delivery'}
-    </Button>
-    <Button size="sm" variant="ghost" onClick={() => forgetPendingSend(view, conversationId, id)}>
-      {zh ? '移除提醒' : 'Dismiss'}
-    </Button>
+  const text = zh ? '上一条消息的送达状态待确认，请勿重复发送。' : 'Delivery is unconfirmed. Check before resending.'
+  return <div role="status" className="flex min-w-0 items-center gap-2 text-xs">
+    <span className="min-w-0 flex-1 truncate whitespace-nowrap" title={text}>{text}</span>
+    <span className="flex shrink-0 items-center gap-2">
+      <Button size="sm" disabled={checking} onClick={() => setAttempt(n => n + 1)}>
+        {zh ? '核对消息' : 'Check delivery'}
+      </Button>
+      <Button size="sm" variant="ghost" onClick={() => forgetPendingSend(view, conversationId, id)}>
+        {zh ? '移除提醒' : 'Dismiss'}
+      </Button>
+    </span>
   </div>
 })

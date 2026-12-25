@@ -272,6 +272,7 @@ mod tests {
     use serde_json::json;
 
     fn select(chat: &mut Conversation, cli: Option<&str>, provider: &str, model: &str) {
+        crate::host_wiring::install_all_hosts();
         let before = AgentIdentity {
             provider: AgentProvider::selected(&chat.agent_runtime, &chat.provider_id),
             name: None,
@@ -308,6 +309,7 @@ mod tests {
 
     #[test]
     fn provider_handoff_native_branch_restores_private_context_only_to_its_owner() {
+        crate::host_wiring::install_all_hosts();
         use crate::chat::session_history::{
             archive_branch, ensure_migrated, history, switch_branch,
         };

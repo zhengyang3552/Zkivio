@@ -109,7 +109,7 @@ export function AnnotateToolbar({
           className={`w-9 h-9 rounded-[10px] flex items-center justify-center transition-[background-color,color,box-shadow,transform] ${
             canUndo
               ? 'text-neutral-600 hover:bg-neutral-900/[0.05] active:scale-90 motion-reduce:active:scale-100'
-              : 'text-neutral-300 dark:text-neutral-600 cursor-not-allowed'
+              : 'text-[var(--text-faint)] opacity-50 cursor-not-allowed'
           }`}
         >
           <Undo2 size={16} strokeWidth={1.75} />

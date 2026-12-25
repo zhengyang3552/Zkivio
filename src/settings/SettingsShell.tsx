@@ -5,12 +5,15 @@ import { forwardRef, useImperativeHandle, useState, useEffect, useCallback, useM
 import {
   X, RefreshCw,
   ArrowLeft, Settings, SwatchBook, Command, Server, Box, SquareTerminal,
-  MessagesSquare, MonitorSmartphone, Layers, Search, Workflow, Plug,
+  MessagesSquare, MonitorSmartphone, Layers, Search, Workflow,
   Languages, ScanEye, LibraryBig, ChartColumn, CloudUpload, Info,
 } from 'lucide-react'
 import { confirm, open, save } from '../api/environmentDialog'
+import { environmentCapabilities, subscribeEnvironmentCapabilities } from '../api/environmentView'
+import { isRemoteWebSession } from '../api/remoteBridge'
 import {
   api,
+  isTauriRuntime,
   type Settings as SettingsType,
   type ModelProvider,
   type ModelInfo,
@@ -33,8 +36,8 @@ import { useSettingsUpdateController } from './useSettingsUpdateController'
 import { useSettingsOcrDownloads } from './useSettingsOcrDownloads'
 import { useSettingsPermissions } from './useSettingsPermissions'
 import { applyProviderDraftIntent, type ProviderDraftIntent } from './providerDraftIntents'
-import { i18n, LangContext, type Lang } from '../components/i18n'
-import { KivioMarkIcon, ComputerIcon } from './NavIcons'
+import { LangContext, useLocale, type Lang } from '../components/i18n'
+import { AgentIcon, KivioMarkIcon, ComputerIcon } from './NavIcons'
 import { formatHotkeyError, getPlatform } from './utils'
 import { type ProviderPreset } from './providerPresets'
 import { ProviderModelsPicker } from './ProviderModelsPicker'
@@ -52,19 +55,22 @@ import { ChatTab } from './tabs/ChatTab'
 import { ProvidersTab } from './tabs/ProvidersTab'
 import { HooksTab } from './tabs/HooksTab'
 import { ComputerControlTab } from './tabs/ComputerControlTab'
-import { AppearanceGroup, BehaviorGroup, PermissionsGroup, NetworkProxyGroup } from './tabs/GeneralTab'
+import { AppearanceGroup, BehaviorGroup, PermissionsGroup, NetworkProxyGroup, SidebarExtensionShortcutsRow } from './tabs/GeneralTab'
 import type { CustomProxyDraft } from './tabs/GeneralTab'
 import { AppInfoGroup, UpdateGroup } from './tabs/AboutTab'
 import { useSettingsMemoryEditor } from './useSettingsMemoryEditor'
 import { useProviderCatalogController } from './useProviderCatalogController'
 import { useSettingsBackupController } from './useSettingsBackupController'
 import { BackupSection } from './BackupSection'
+import { CacheStorageSection } from './CacheStorageSection'
 import { useSettingsHotkeyRecorder, type HotkeyScopeKey } from './useSettingsHotkeyRecorder'
 import { useProviderModalController } from './useProviderModalController'
 import { useSettingsOnboardingController } from './useSettingsOnboardingController'
 import { ModelDetailDrawer } from './ModelDetailDrawer'
 import { ProviderModelTestModal } from './ProviderModelTestModal'
 import { Button } from '../components/Button'
+import { Modal } from '../components/Modal'
+import { hasActiveEscapeOverlay } from '../components/escapeStack'
 import { confirmDialog } from '../components/dialogQueue'
 import { ThemeTab } from './tabs/ThemeTab'
 import type { ThemeDefinition } from '../theme/types'
@@ -90,6 +96,8 @@ const UI_FONT_BASE_PX = 14
 
 export interface SettingsShellProps {
   variant: 'standalone' | 'embedded'
+  /** Embedded keep-alive visibility; false suspends global keydown capture while hidden. */
+  active?: boolean
   onClose: () => void
   onSettingsChange: () => void
   onReady?: () => void
@@ -103,14 +111,14 @@ export interface SettingsShellProps {
   navFooter?: ReactNode
   /** Chat 宿主提供的领域视图；设置只决定它们出现的位置。 */
   renderSessionCenter?: (lang: Lang) => ReactNode
-  renderPluginCenter?: (lang: Lang) => ReactNode
+  renderAssistantCenter?: (lang: Lang) => ReactNode
   renderReleaseNotes: (markdown: string) => ReactNode
   onOpenReleaseHighlights?: (appVersion: string) => void
   resolveReleaseHighlightsLabel?: (appVersion: string, lang: Lang) => string | undefined
 }
 
 export interface SettingsShellHandle {
-  requestClose: (options?: SettingsCloseOptions) => void
+  requestClose: (options?: SettingsCloseOptions) => Promise<boolean>
 }
 
 /** 快捷键作用域。原本是组件体内的局部 type，抽 HotkeysTab 后需要跨模块共享，提到模块作用域。 */
@@ -150,7 +158,7 @@ function resolveEffectiveChatMaxOutput(settings: SettingsData, fallbackTokens: n
  * 设置面板主组件（standalone / embedded 双宿主）
  */
 export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>(function SettingsShell(
-  { variant, onClose, onSettingsChange, onReady, reserveTrafficLightSpace = false, initialTab, onTabChange, hideNav = false, navFooter, renderSessionCenter, renderPluginCenter, renderReleaseNotes, onOpenReleaseHighlights, resolveReleaseHighlightsLabel },
+  { variant, active = true, onClose, onSettingsChange, onReady, reserveTrafficLightSpace = false, initialTab, onTabChange, hideNav = false, navFooter, renderSessionCenter, renderAssistantCenter, renderReleaseNotes, onOpenReleaseHighlights, resolveReleaseHighlightsLabel },
   ref,
 ) {
   const onSettingsChangeRef = useRef(onSettingsChange)
@@ -168,6 +176,11 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
   }
   const editorController = editorControllerRef.current
   const editorView = useSyncExternalStore(editorController.subscribe, () => editorController.snapshot)
+  const envCapabilities = useSyncExternalStore(
+    subscribeEnvironmentCapabilities,
+    environmentCapabilities,
+    environmentCapabilities,
+  )
   const { settings, loading, loadError, hasUnsavedChanges } = editorView
   const setSettings = useCallback((update: SetStateAction<SettingsData | null>) => {
     editorController.edit((current) => {
@@ -201,7 +214,6 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
   const confirmDeleteProviderId = providerModals.deleteId
   const drawerModel = providerModals.drawerModel
   const modelTestProviderId = providerModals.testId
-  const { closePicker, cancelDelete } = providerModals
   const requestWindowFocus = useWindowInteractionFocus()
   useModelDatabase()
   const updates = useSettingsUpdateController(settings ? settings.autoCheckUpdate : null)
@@ -242,6 +254,11 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
         return typeof path === 'string' ? path : null
       },
       export: api.exportChatBackup,
+      merge: api.mergeChatBackup,
+      confirmMerge: () => confirm(lang === 'zh'
+        ? '保留本机记录，只导入备份中的新聊天和附件。同一对话在备份中含有本机没有的记录时，备份版本会作为独立副本导入。若有新记录，应用将重启以完成导入。继续？'
+        : 'Keep this device’s chats and import new chat history and attachments. If a matching conversation contains new history, the backup version is imported as a separate copy. The app restarts if there is new history to import. Continue?',
+      { title: lang === 'zh' ? '合并导入聊天' : 'Merge chat history' }),
       restore: api.restoreChatBackup,
       confirmRestore: () => confirm(lang === 'zh'
         ? '将替换项目记录、助手、集和全部聊天数据。备份涵盖的笔记、记忆、知识库和数字员工数据（含家目录文件）也会被替换。恢复后应用会重启，原数据保留在本机。继续？'
@@ -285,7 +302,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
     committed: () => onSettingsChangeRef.current(),
     navigate: () => { window.location.hash = '#chat/onboarding' },
   }, lang)
-  const t = i18n[lang]
+  const t = useLocale(lang)
   const controllerSaveError = editorView.saveError.startsWith('Settings conflict: ')
     ? `${lang === 'zh' ? '设置冲突：' : 'Settings conflict: '}${editorView.saveError.slice('Settings conflict: '.length)}`
     : editorView.saveError.startsWith('Save failed: ')
@@ -464,19 +481,55 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
     }
   }, [saveWarning])
 
+  const closeRequestRef = useRef<Promise<boolean> | null>(null)
+
   /**
    * 关闭设置页：默认等待 flush 成功；显式 waitForSave=false 才立即退场。
+   * 返回 true 表示已放行并触发 onClose，false 表示被录制/用户取消/保存失败阻止。
    */
-  const handleCloseRequest = useCallback((options?: SettingsCloseOptions) => {
-    if (recordingTarget) return
-    void (async () => {
+  const handleCloseRequest = useCallback((options?: SettingsCloseOptions): Promise<boolean> => {
+    if (recordingTarget) return Promise.resolve(false)
+    if (closeRequestRef.current && options?.waitForSave !== false) {
+      return closeRequestRef.current
+    }
+    const run = (async (): Promise<boolean> => {
       if (themeDraft && !await confirmDialog({
         message: lang === 'zh' ? '自定义主题尚未保存。放弃编辑并关闭？' : 'The custom theme is not saved. Discard edits and close?',
         danger: true,
-      })) return
+      })) return false
       setThemeDraft(null)
-      await editorController.requestClose(onClose, options)
+      let closed = false
+      await editorController.requestClose(() => {
+        closed = true
+        onClose()
+      }, options)
+      if (
+        !closed
+        && options?.waitForSave !== false
+        && editorController.snapshot.conflicts.length === 0
+        && editorController.snapshot.saveError
+      ) {
+        const discard = await confirmDialog({
+          title: lang === 'zh' ? '保存设置失败' : 'Failed to save settings',
+          message: lang === 'zh'
+            ? `${editorController.snapshot.saveError}\n\n放弃未保存修改并关闭？`
+            : `${editorController.snapshot.saveError}\n\nDiscard unsaved changes and close?`,
+          confirmLabel: lang === 'zh' ? '放弃并关闭' : 'Discard & close',
+          danger: true,
+        })
+        if (discard) {
+          editorController.discardUnsavedChanges()
+          closed = true
+          onClose()
+        }
+      }
+      return closed
     })()
+    closeRequestRef.current = run
+    void run.finally(() => {
+      if (closeRequestRef.current === run) closeRequestRef.current = null
+    })
+    return run
   }, [editorController, onClose, recordingTarget, themeDraft, lang])
 
   useImperativeHandle(ref, () => ({ requestClose: handleCloseRequest }), [handleCloseRequest])
@@ -491,38 +544,20 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
     })
   }, [])
 
-  // 全局键盘：Esc 关闭、Cmd/Ctrl+S 立即 flush；弹窗打开时优先处理弹窗内的 Esc
+  // 全局键盘：Esc 关闭、Cmd/Ctrl+S 立即 flush；弹窗/菜单打开时交由统一 LIFO Escape Stack / 原生 <dialog> 处理
   useEffect(() => {
+    if (!active) return
     const handler = (e: KeyboardEvent) => {
       if (recordingTarget) return
       // 应用内确认框（原生 <dialog>）和自带 Esc 处理的弹窗/下拉菜单自己处理 Esc；
       // 捕获阶段在这里先接住会把整个设置页关掉（即便焦点落在弹窗外或 body 上）。
       if (
         (e.target instanceof Element && e.target.closest('dialog[open], [data-own-escape]')) ||
-        (e.key === 'Escape' && document.querySelector('dialog[open], [data-own-escape]'))
+        (e.key === 'Escape' && (hasActiveEscapeOverlay() || document.querySelector('dialog[open], [data-own-escape]')))
       ) return
 
-      if (modelPickerProviderId) {
-        if (e.key === 'Escape') {
-          e.preventDefault()
-          e.stopPropagation()
-          closePicker()
-        }
-        return
-      }
-
-      // 删除供应商弹窗：Esc 取消；不绑定 Enter，避免误触发破坏性删除
-      if (confirmDeleteProviderId) {
-        if (e.key === 'Escape') {
-          e.preventDefault()
-          e.stopPropagation()
-          cancelDelete()
-        }
-        return
-      }
-
       if (e.key === 'Escape') {
-        handleCloseRequest()
+        void handleCloseRequest()
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
         e.preventDefault()
         if (hasUnsavedChanges) void persistSettingsNow()
@@ -531,12 +566,9 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
     window.addEventListener('keydown', handler, true)
     return () => window.removeEventListener('keydown', handler, true)
   }, [
+    active,
     handleCloseRequest,
     recordingTarget,
-    confirmDeleteProviderId,
-    modelPickerProviderId,
-    closePicker,
-    cancelDelete,
     hasUnsavedChanges,
     persistSettingsNow,
   ])
@@ -756,13 +788,6 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
     })
   }, [setSettings])
 
-  const updateVoice = useCallback((updates: Partial<NonNullable<SettingsData['voice']>>) => {
-    setSettings((prev) => {
-      if (!prev) return prev
-      return { ...prev, voice: { ...prev.voice, ...updates } }
-    })
-  }, [setSettings])
-
   const updateChatMemory = useCallback((updates: Partial<ChatMemoryConfig>) => {
     setSettings((prev) => {
       if (!prev) return prev
@@ -865,8 +890,13 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
     : (lang === 'zh' ? '未配置聊天模型' : 'No chat model configured')
 
   const zh = lang === 'zh'
-  const isRemoteWeb = typeof document !== 'undefined' && document.documentElement.dataset.remoteWeb === '1'
-  const remoteHiddenTabs = new Set(['hotkeys', 'computerControl', 'translate', 'lens', 'backup'])
+  const isRemoteWeb = isRemoteWebSession()
+  const hasHostPhysicalTools = !isRemoteWeb && envCapabilities.hostPhysicalTools
+  const isLocalAdmin = !isRemoteWeb && envCapabilities.sessionTier === 'local_admin'
+  const hiddenTabs = new Set<SettingsTab>([
+    ...(!hasHostPhysicalTools ? (['hotkeys', 'computerControl', 'translate', 'lens'] as const) : []),
+    ...(!isLocalAdmin ? (['backup'] as const) : []),
+  ])
   // 分组只决定导航里的排列；标签页 id 与各页内容不变。
   const allNavGroups = [
     {
@@ -898,15 +928,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
         { id: 'webSearch' as const, label: t.tabWebSearch, icon: Search },
         { id: 'computerControl' as const, label: zh ? '电脑操控' : 'Computer control', icon: ComputerIcon },
         { id: 'hooks' as const, label: t.tabHooks, icon: Workflow },
-        { id: 'plugins' as const, label: t.chatNavPlugins, icon: Plug },
-      ],
-    },
-    {
-      id: 'screen',
-      label: zh ? '屏幕工具' : 'Screen tools',
-      items: [
-        { id: 'translate' as const, label: t.tabTranslation, icon: Languages },
-        { id: 'lens' as const, label: t.lensTabLabel, icon: ScanEye },
+        { id: 'assistants' as const, label: t.chatNavAssistants, icon: AgentIcon },
       ],
     },
     {
@@ -919,6 +941,14 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
       ],
     },
     {
+      id: 'screen',
+      label: zh ? '屏幕工具' : 'Screen tools',
+      items: [
+        { id: 'translate' as const, label: t.tabTranslation, icon: Languages },
+        { id: 'lens' as const, label: t.lensTabLabel, icon: ScanEye },
+      ],
+    },
+    {
       id: 'about',
       label: '',
       items: [
@@ -926,12 +956,12 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
       ],
     },
   ]
-  const navGroups = isRemoteWeb
+  const navGroups = hiddenTabs.size > 0
     ? allNavGroups
-        .map((group) => ({ ...group, items: group.items.filter((item) => !remoteHiddenTabs.has(item.id)) }))
+        .map((group) => ({ ...group, items: group.items.filter((item) => !hiddenTabs.has(item.id)) }))
         .filter((group) => group.items.length > 0)
     : allNavGroups
-  const displayTab = isRemoteWeb && remoteHiddenTabs.has(activeTab) ? 'general' : activeTab
+  const displayTab = hiddenTabs.has(activeTab) ? 'general' : activeTab
   const pageMeta: Record<typeof activeTab, { title: string; subtitle: string; right?: string }> = {
     backup: {
       title: lang === 'zh' ? '备份与同步' : 'Backup & sync',
@@ -999,8 +1029,8 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
       title: t.tabHooks,
       subtitle: t.hooksPageSubtitle,
     },
-    plugins: {
-      title: t.chatNavPlugins,
+    assistants: {
+      title: t.chatNavAssistants,
       subtitle: '',
     },
     sessions: {
@@ -1092,10 +1122,10 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
       </>
     )
 
-  const isPluginsTab = activeTab === 'plugins'
+  const isCenterTab = activeTab === 'assistants'
   const settingsMain = (
-        <main className={`kv-content ${variant === 'embedded' ? 'settings-embedded-main' : ''}${activeTab === 'sessions' ? ' kv-content--wide' : activeTab === 'usage' ? ' kv-content--usage' : isPluginsTab ? ' kv-content--plugins' : ''}`}>
-          {isPluginsTab ? (
+        <main className={`kv-content ${variant === 'embedded' ? 'settings-embedded-main' : ''}${activeTab === 'sessions' ? ' kv-content--wide' : activeTab === 'usage' ? ' kv-content--usage' : isCenterTab ? ' kv-content--plugins' : ''}`}>
+          {isCenterTab ? (
             <div className="settings-plugins-drag-strip" onMouseDown={handleSettingsDragMouseDown} />
           ) : (
             <header
@@ -1139,10 +1169,41 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
             </header>
           )}
 
+          {editorView.conflicts.length > 0 && (
+            <div
+              role="alert"
+              className="mx-6 mb-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-danger/30 bg-[var(--danger-soft)] px-3.5 py-2.5 text-[12px] text-[var(--text)]"
+            >
+              <div className="min-w-0 flex-1 break-words">
+                <strong className="mr-1.5 font-semibold text-danger">
+                  {lang === 'zh' ? '设置冲突' : 'Settings conflict'}
+                </strong>
+                <span>{controllerSaveError}</span>
+              </div>
+              <div className="flex shrink-0 flex-wrap items-center gap-2">
+                <Button
+                  size="sm"
+                  onClick={() => editorController.resolveConflictsWithRemote()}
+                  data-tauri-drag-region="false"
+                >
+                  {lang === 'zh' ? '采用最新设置' : 'Use latest settings'}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  onClick={() => void editorController.overwriteConflictsWithLocal()}
+                  data-tauri-drag-region="false"
+                >
+                  {lang === 'zh' ? '以当前修改覆盖' : 'Overwrite with local'}
+                </Button>
+              </div>
+            </div>
+          )}
+
           <div
-            className={`kv-scroll custom-scrollbar ${variant === 'embedded' ? 'settings-embedded-scroll' : ''}${activeTab === 'sessions' || isPluginsTab ? ' kv-scroll--fill' : ''}${isPluginsTab ? ' kv-scroll--plugins' : ''}`}
+            className={`kv-scroll custom-scrollbar ${variant === 'embedded' ? 'settings-embedded-scroll' : ''}${activeTab === 'sessions' || isCenterTab ? ' kv-scroll--fill' : ''}${isCenterTab ? ' kv-scroll--plugins' : ''}`}
           >
-            {!isRemoteWeb && activeTab === 'backup' && <BackupSection controller={settingsBackup} lang={lang} />}
+            {isLocalAdmin && activeTab === 'backup' && <BackupSection controller={settingsBackup} lang={lang} />}
 
             {activeTab === 'themes' && (
               <ThemeTab settings={settings} lang={lang} draft={themeDraft}
@@ -1167,7 +1228,8 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                   t={t}
                   lang={lang}
                   onUpdateSettings={updateSettings}
-                  hideStartupWindow={isRemoteWeb}
+                  onUpdateChat={updateChat}
+                  hideStartupWindow={!hasHostPhysicalTools}
                 />
 
                 <NetworkProxyGroup
@@ -1178,7 +1240,18 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                   onUpdateSettings={updateSettings}
                 />
 
+                <CacheStorageSection
+                  lang={lang}
+                  hostCachesAvailable={isTauriRuntime() && isLocalAdmin}
+                />
+
                 <SettingsGroup title={lang === 'zh' ? '其他' : 'Other'}>
+                  <SidebarExtensionShortcutsRow
+                    settings={settings}
+                    t={t}
+                    lang={lang}
+                    onUpdateSettings={updateSettings}
+                  />
                   <SettingRow
                     label={lang === 'zh' ? '首次使用引导' : 'Setup wizard'}
                     description={t.onboardingRestartDesc}
@@ -1195,7 +1268,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                   </SettingRow>
                 </SettingsGroup>
 
-                {!isRemoteWeb && permissions.status?.platform === 'macos' && (
+                {hasHostPhysicalTools && permissions.status?.platform === 'macos' && (
                   <PermissionsGroup
                     t={t}
                     permissionStatus={permissions.status}
@@ -1208,7 +1281,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
             )}
 
             {/* ===== 翻译设置标签页 ===== */}
-            {!isRemoteWeb && activeTab === 'translate' && (
+            {hasHostPhysicalTools && activeTab === 'translate' && (
               <>
                 <TranslateTab
                   settings={settings}
@@ -1241,7 +1314,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
             )}
 
             {/* ===== 快捷键标签页：集中所有全局热键 ===== */}
-            {!isRemoteWeb && activeTab === 'hotkeys' && (
+            {hasHostPhysicalTools && activeTab === 'hotkeys' && (
               <HotkeysTab
                 settings={settings}
                 t={t}
@@ -1257,7 +1330,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
             )}
 
             {/* ===== Lens 标签页 ===== */}
-            {!isRemoteWeb && activeTab === 'lens' && (
+            {hasHostPhysicalTools && activeTab === 'lens' && (
               <LensTab
                 settings={settings}
                 t={t}
@@ -1271,7 +1344,6 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
             {/* ===== AI 客户端标签页 ===== */}
             {activeTab === 'chat' && (
               <ChatTab
-                settings={settings}
                 t={t}
                 lang={lang}
                 chatConfig={chatConfig}
@@ -1281,7 +1353,6 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                 chatMaxOutputSourceLabel={chatMaxOutputSourceLabel}
                 chatMaxOutputModelLabel={chatMaxOutputModelLabel}
                 onUpdateChat={updateChat}
-                onUpdateVoice={updateVoice}
                 onUpdateNativeTools={updateNativeTools}
               />
             )}
@@ -1337,7 +1408,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
               isRemoteWeb ? <KivioLinkEnvironmentsSection lang={lang} /> : <RemoteAccessTab lang={lang} />
             )}
 
-            {!isRemoteWeb && activeTab === 'computerControl' && (
+            {hasHostPhysicalTools && activeTab === 'computerControl' && (
               <ComputerControlTab lang={lang} tools={settings.chatTools} onChange={updateChatTools} />
             )}
 
@@ -1350,9 +1421,9 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
               />
             )}
 
-            {activeTab === 'plugins' && renderPluginCenter && (
+            {activeTab === 'assistants' && renderAssistantCenter && (
               <LangContext.Provider value={lang}>
-                {renderPluginCenter(lang)}
+                {renderAssistantCenter(lang)}
               </LangContext.Provider>
             )}
 
@@ -1459,7 +1530,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
             })()}
           </div>
 
-          <ErrorNotice message={visibleSaveError} />
+          <ErrorNotice message={editorView.conflicts.length > 0 ? (providerCatalog.error ? visibleSaveError : null) : visibleSaveError} />
           <ErrorNotice message={visibleSaveError ? null : saveWarning} tone="warning" />
 
         </main>
@@ -1531,30 +1602,34 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
       })()}
       {/* 删除提供商确认弹窗 */}
       {confirmDeleteProviderId && (
-        <div className="kv-modal-backdrop" data-tauri-drag-region="false">
-          <div className="kv-modal space-y-3">
-            <h3 className="text-[14px] font-semibold">{t.confirmDeleteProvider}</h3>
-            <p className="kv-panel-body">{t.confirmDeleteProviderDesc}</p>
-            <div className="flex justify-end gap-2 pt-1">
-              <Button
-                onClick={providerModals.cancelDelete}
-                data-tauri-drag-region="false"
-              >
-                {t.cancel}
-              </Button>
-              <Button
-                variant="danger"
-                onClick={() => {
-                  if (confirmDeleteProviderId) deleteProvider(confirmDeleteProviderId)
-                  providerModals.cancelDelete()
-                }}
-                data-tauri-drag-region="false"
-              >
-                {t.deleteProvider}
-              </Button>
-            </div>
+        <Modal
+          open
+          onClose={providerModals.cancelDelete}
+          role="alertdialog"
+          className="space-y-3"
+          ariaLabel={t.confirmDeleteProvider}
+        >
+          <h3 className="text-[14px] font-semibold">{t.confirmDeleteProvider}</h3>
+          <p className="kv-panel-body">{t.confirmDeleteProviderDesc}</p>
+          <div className="flex justify-end gap-2 pt-1">
+            <Button
+              onClick={providerModals.cancelDelete}
+              data-tauri-drag-region="false"
+            >
+              {t.cancel}
+            </Button>
+            <Button
+              variant="danger"
+              onClick={() => {
+                if (confirmDeleteProviderId) deleteProvider(confirmDeleteProviderId)
+                providerModals.cancelDelete()
+              }}
+              data-tauri-drag-region="false"
+            >
+              {t.deleteProvider}
+            </Button>
           </div>
-        </div>
+        </Modal>
       )}
     </>
   )

@@ -69,7 +69,7 @@ export function AvatarField({
           aria-label={zh ? '移除头像' : 'Remove avatar'}
           title={zh ? '移除头像' : 'Remove avatar'}
           data-tauri-drag-region="false"
-          className="absolute -right-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full bg-neutral-700 text-white ring-2 ring-white hover:bg-neutral-900 dark:bg-neutral-500"
+          className="absolute -right-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full bg-[var(--text)] text-[var(--theme-surface)] ring-2 ring-[var(--theme-surface)] hover:opacity-85"
         >
           <X size={10} />
         </button>

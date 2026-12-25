@@ -1,21 +1,23 @@
-import { useEffect } from 'react'
+import { useEffect, useRef } from 'react'
 
 /**
  * 订阅一个 Tauri 事件，处理「订阅是异步的、但组件可能在 await 期间卸载」这个竞态。
  *
- * Chat.tsx 里这套样板重复了 13 次（let cancelled / let unlisten / setupListener /
- * 卸载时 unlisten?.()），每处都得自己记着「await 返回后要再查一次 cancelled，
- * 否则订阅泄漏」。收敛到这里，调用点只写 handler。
+ * 最新回调通过 ref 持有，调用方无需手动维护易错的 deps 数组；保留可选 `deps` 参数
+ * 以兼容需要显式重建订阅（例如切换 environment view）的场景。
  *
  * @param subscribe Tauri 侧的 `api.onXxx`，返回 unlisten 的 Promise
- * @param handler   事件处理；卸载后不再被调用
- * @param deps      handler 的依赖；变化时重新订阅（与手写 effect 语义一致）
+ * @param handler   事件处理；卸载后不再被调用，始终读取最新闭包
+ * @param deps      可选；变化时重建底层订阅
  */
 export function useTauriEvent<T>(
   subscribe: (handler: (payload: T) => void) => Promise<() => void>,
   handler: (payload: T) => void,
-  deps: React.DependencyList,
+  deps: React.DependencyList = [],
 ): void {
+  const handlerRef = useRef(handler)
+  handlerRef.current = handler
+
   useEffect(() => {
     let cancelled = false
     let unlisten: (() => void) | undefined
@@ -24,7 +26,7 @@ export function useTauriEvent<T>(
       try {
         const dispose = await subscribe((payload) => {
           if (cancelled) return
-          handler(payload)
+          handlerRef.current(payload)
         })
         // await 期间可能已卸载：此时立即退订，否则订阅泄漏。
         if (cancelled) dispose()
@@ -38,7 +40,8 @@ export function useTauriEvent<T>(
       cancelled = true
       unlisten?.()
     }
-    // subscribe 是稳定的模块级函数；handler 的依赖由调用方经 deps 传入。
+    // subscribe 通常为模块级函数，handler 通过 handlerRef 始终读取最新闭包；
+    // 仅在 subscribe 或显式传入的 deps 变化时重建订阅。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, deps)
+  }, [subscribe, ...deps])
 }

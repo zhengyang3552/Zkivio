@@ -87,6 +87,7 @@ pub struct ApplicationRunResult {
     /// 与累计 `usage` 区分——累计是多步之和会虚高，锚点须是单次调用值。None = provider 未报。
     pub last_step_usage: Option<crate::chat::model::ModelUsage>,
     pub history: kivio_agent_sdk::agent::SessionHistory,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub compacted: bool,
     /// Agent-loop L2 compaction boundary for timeline UI persistence.
     pub compaction_boundaries: Vec<crate::chat::types::CompactionBoundaryRecord>,
@@ -307,19 +308,19 @@ impl SessionPolicy for AppSessionPolicy<'_> {
         _run: RecoverySnapshot<'_>,
         failure: RecoveryFailure<'_>,
     ) -> String {
-        if let Some(kind) = self.context.summary_failure {
+        if let Some(error) = self.context.summary_failure.as_ref() {
             if matches!(failure, RecoveryFailure::Blocked)
                 || matches!(failure, RecoveryFailure::Error(error) if error.kind == crate::chat::model::ModelErrorKind::ContextOverflow)
             {
-                return self.recovery.summary_failed(kind);
+                return self.recovery.summary_failed(error);
             }
         }
         self.recovery.recovery_failed(failure)
     }
 
     fn context_blocked(&mut self, _run: RecoverySnapshot<'_>) -> String {
-        if let Some(kind) = self.context.summary_failure {
-            return self.recovery.summary_failed(kind);
+        if let Some(error) = self.context.summary_failure.as_ref() {
+            return self.recovery.summary_failed(error);
         }
         self.recovery.context_blocked()
     }
@@ -460,16 +461,10 @@ pub(crate) async fn run_session(
 ) -> Result<ApplicationRunResult, ApplicationRunError> {
     use crate::chat::agent::types::AgentRunConfig;
     use crate::chat::tool_runtime::{ApplicationToolExecutor, RunToolSnapshot};
-    let approval_policy = if config.bot_tools.is_some() {
-        config.settings.chat_tools.approval_policy.clone()
-    } else {
-        config.effective_chat_tools.approval_policy.clone()
-    };
+    let approval_policy = config.effective_chat_tools.approval_policy.clone();
     if let Some(bot) = &config.bot_tools {
-        config.effective_chat_tools.approval_policy = bot
-            .policy
-            .effective_approval(&config.settings.chat_tools.approval_policy)
-            .to_owned();
+        config.effective_chat_tools.approval_policy =
+            bot.policy.effective_approval(&approval_policy).to_owned();
     }
     config
         .settings
@@ -597,12 +592,13 @@ fn application_result(
             policy.recovery.take_degraded()
         }
         AgentRunStatus::Failed(kivio_agent_sdk::agent::AgentFailure::Model { stage, source }) => {
-            if let Some(kind) = policy
+            if let Some(error) = policy
                 .context
                 .summary_failure
+                .as_ref()
                 .filter(|_| source.kind == crate::chat::model::ModelErrorKind::ContextOverflow)
             {
-                policy.recovery.summary_failed(kind);
+                policy.recovery.summary_failed(error);
                 policy.recovery.take_degraded()
             } else {
                 let mut card = policy.recovery.model_failure_card(source);

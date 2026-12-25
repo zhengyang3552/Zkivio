@@ -1,6 +1,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { setEnvironmentCapabilities } from '../../api/environmentView'
 import { api } from '../../api/tauri'
 import { ImChannelsTab } from './ImChannelsTab'
 import { BotImSection } from './BotImSection'
@@ -464,16 +465,21 @@ describe('Settings ImChannelsTab & BotImSection', () => {
     expect(mockCreateChannel).not.toHaveBeenCalled()
   })
 
-  it.each(['remote', 'windows'])('keeps iMessage permission controls local on %s', async (host) => {
-    if (host === 'remote') document.documentElement.dataset.remoteWeb = '1'
-    else vi.spyOn(navigator, 'platform', 'get').mockReturnValue('Win32')
-    render(<ImChannelModal open lang="en" bots={SAMPLE_BOTS} defaultPlatform="imessage" onClose={() => {}} />)
-    expect(screen.getByText(/in Kivio Desktop on your Mac/)).toBeVisible()
-    expect(screen.getByRole('button', { name: 'Request & Check Permissions' })).toBeDisabled()
-    expect(screen.queryByRole('button', { name: 'Open Automation' })).toBeNull()
-    expect(screen.getByRole('button', { name: 'Create Channel' })).toBeDisabled()
-    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Enter', metaKey: true })
-    expect(mockCreateChannel).not.toHaveBeenCalled()
+  it.each(['remote', 'remote-desktop', 'windows'])('keeps iMessage permission controls local on %s', async (host) => {
+    try {
+      if (host === 'remote') document.documentElement.dataset.remoteWeb = '1'
+      else if (host === 'remote-desktop') setEnvironmentCapabilities({ sessionTier: 'owner_full_device', hostPhysicalTools: false })
+      else vi.spyOn(navigator, 'platform', 'get').mockReturnValue('Win32')
+      render(<ImChannelModal open lang="en" bots={SAMPLE_BOTS} defaultPlatform="imessage" onClose={() => {}} />)
+      expect(screen.getByText(/in Kivio Desktop on your Mac/)).toBeVisible()
+      expect(screen.getByRole('button', { name: 'Request & Check Permissions' })).toBeDisabled()
+      expect(screen.queryByRole('button', { name: 'Open Automation' })).toBeNull()
+      expect(screen.getByRole('button', { name: 'Create Channel' })).toBeDisabled()
+      fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Enter', metaKey: true })
+      expect(mockCreateChannel).not.toHaveBeenCalled()
+    } finally {
+      setEnvironmentCapabilities({ sessionTier: 'local_admin', hostPhysicalTools: true })
+    }
   })
 
   it('ignores a late iMessage permission result after switching channels', async () => {
@@ -687,12 +693,13 @@ describe('Settings ImChannelsTab & BotImSection', () => {
     }
   })
 
-  it('shows group and proactive controls only on platforms that support them', async () => {
+  it('allows proactive push on QQ and hides group controls on WeChat', async () => {
     const user = userEvent.setup()
     render(<ImChannelModal open lang="en" bots={SAMPLE_BOTS} onClose={() => {}} />)
     await user.type(screen.getByPlaceholderText('App ID (cli_...)'), 'cli_feishu')
     await user.click(screen.getByRole('button', { name: 'QQ' }))
-    expect(screen.queryByLabelText('Proactive push', { exact: true })).not.toBeInTheDocument()
+    expect(screen.getByRole('switch', { name: 'Proactive push' })).toBeChecked()
+    expect(screen.getByLabelText('Proactive Push Target Chat ID')).toBeInTheDocument()
     expect(screen.getByLabelText('App ID', { exact: true })).toHaveValue('')
     expect(screen.getByRole('button', { name: 'Group Chat Policy' })).toBeInTheDocument()
     await user.click(screen.getByText('Group Context & Safety'))
@@ -935,5 +942,39 @@ describe('Settings ImChannelsTab & BotImSection', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('closes only an open Select menu on Escape inside ImChannelModal and discards stale test results on credential edits', async () => {
+    const user = userEvent.setup()
+    const onClose = vi.fn()
+    let resolveTest!: (res: { ok: boolean; message: string }) => void
+    vi.mocked(api.imTestChannel).mockImplementationOnce(
+      () => new Promise((resolve) => { resolveTest = resolve }),
+    )
+
+    render(<ImChannelModal open lang="en" bots={SAMPLE_BOTS} onClose={onClose} />)
+    const dialog = screen.getByRole('dialog')
+
+    // Open Select inside the modal and press Escape: ONLY the Select closes, NOT ImChannelModal
+    const regionSelect = screen.getByRole('button', { name: 'Region' })
+    await user.click(regionSelect)
+    expect(screen.getByRole('listbox')).toBeInTheDocument()
+
+    const option = screen.getByRole('option', { name: 'Feishu China' })
+    fireEvent.keyDown(option, { key: 'Escape' })
+    fireEvent(dialog, new Event('cancel', { cancelable: true }))
+    expect(screen.queryByRole('listbox')).toBeNull()
+    expect(onClose).not.toHaveBeenCalled()
+
+    // Start test connection, then edit App ID before it finishes — stale result must be discarded
+    await user.type(screen.getByLabelText('App ID'), 'cli_old')
+    await user.type(screen.getByLabelText('App Secret'), 'sec_old')
+    await user.click(screen.getByRole('button', { name: 'Test Connection' }))
+
+    await user.type(screen.getByLabelText('App ID'), '_updated')
+    await act(async () => {
+      resolveTest({ ok: true, message: 'Stale OK' })
+    })
+    expect(screen.queryByText('Stale OK')).toBeNull()
   })
 })

@@ -47,7 +47,7 @@ import { Button, IconButton } from '../../components/Button'
 import { Toggle } from '../../settings/public/controls'
 import { useT, useLang } from '../../components/i18n'
 import { useDocumentDark } from '../../theme/useDocumentDark'
-import { getBotsSnapshotSync } from '../bots/botsStore'
+import { getBotsSnapshotSync } from '../public/bots'
 import { WorkflowWorkbench } from './WorkflowWorkbench'
 import { localizeValidationIssue, mergeValidationIssues, workflowIssues } from './workflowData'
 import { ValidationContext } from './nodes/chrome'
@@ -58,7 +58,8 @@ import { NodeInspector } from './NodeInspector'
 import { RunDetails } from './RunDetails'
 import { RunStatusCapsule } from './RunStatusCapsule'
 import { useAutomationRunState } from './useAutomationRunState'
-import type { AutomationSaveStatus } from './automationDraftStore'
+import { automationDraftPresence, type AutomationSaveStatus } from './automationDraftStore'
+import { draftLifecycleLabels, useDraftErrorNotice } from '../public/draftLifecycle'
 import {
   autoLayoutNodes,
   canConnect,
@@ -104,6 +105,9 @@ export interface AutomationEditorSaveStatus {
   error: string
   remoteHint: string
   onRetry: () => void
+  onDiscardAndBack?: () => void
+  onLoadLatest?: () => void
+  onOverwriteDraft?: () => void
 }
 
 const nodeTypes = {
@@ -310,9 +314,11 @@ function EditorInner({
   titlebarHost?: HTMLDivElement | null
 }) {
   const t = useT()
+  const lang = useLang()
   const dark = useDocumentDark()
-  const english = useLang() === 'en'
+  const english = lang === 'en'
   const say = (zh: string, en: string) => (english ? en : zh)
+  const lifecycleLabels = draftLifecycleLabels(lang)
   const [nodes, setNodes] = useNodesState<AutomationRfNode>(toRfNodes(automation.nodes))
   const [edges, setEdges, onEdgesChange] = useEdgesState(toRfEdges(automation))
   const [selectedId, setSelectedId] = useState<string | null>(
@@ -1045,6 +1051,7 @@ function EditorInner({
     ? saveStatus.status === 'saved' ? say('已保存', 'Saved')
       : saveStatus.status === 'saving' ? say('正在保存…', 'Saving…')
       : saveStatus.status === 'pending' ? say('有未保存的修改', 'Unsaved changes')
+      : saveStatus.status === 'conflict' ? say('检测到外部更新 · 草稿已保留', 'External update · draft retained')
       : say('保存失败 · 草稿已保留', 'Save failed · draft retained')
     : ''
 
@@ -1095,7 +1102,12 @@ function EditorInner({
       ) : null}
       {isTauriRuntime() && saveStatus?.status === 'error' ? (
         <Button size="sm" onClick={saveStatus.onRetry} data-tauri-drag-region="false">
-          {say('重试保存', 'Retry save')}
+          {lifecycleLabels.retrySave}
+        </Button>
+      ) : null}
+      {isTauriRuntime() && (saveStatus?.status === 'error' || saveStatus?.status === 'conflict') && saveStatus.onDiscardAndBack ? (
+        <Button size="sm" variant="ghost" onClick={saveStatus.onDiscardAndBack} data-tauri-drag-region="false">
+          {lifecycleLabels.discardAndReturn}
         </Button>
       ) : null}
     </>
@@ -1175,6 +1187,12 @@ function EditorInner({
     </>
   )
 
+  useDraftErrorNotice(automationDraftPresence, {
+    message: saveStatus?.error,
+    actionLabel: saveStatus?.status === 'error' ? lifecycleLabels.retrySave : undefined,
+    onAction: saveStatus?.status === 'error' ? saveStatus.onRetry : undefined,
+  })
+
   return (
     <div className={`kv-automation-editor${dockedInTitlebar ? ' is-titlebar-docked' : ''}`}>
       {titlebarHost ? createPortal(
@@ -1246,24 +1264,28 @@ function EditorInner({
             </header>
           ) : null}
 
-          {saveStatus?.error || saveStatus?.remoteHint ? (
+          {saveStatus?.remoteHint ? (
             <div className="kv-automation-banner-stack">
-              {saveStatus?.error ? (
-                <div role="alert" className="kv-automation-banner is-error">
-                  <div className="kv-automation-banner-copy">
-                    <AlertCircle size={14} aria-hidden />
-                    <span>{saveStatus.error}</span>
-                  </div>
+              <div className="kv-automation-banner is-warning" role="status">
+                <div className="kv-automation-banner-copy">
+                  <AlertTriangle size={14} aria-hidden />
+                  <span>{saveStatus.remoteHint}</span>
                 </div>
-              ) : null}
-              {saveStatus?.remoteHint ? (
-                <div className="kv-automation-banner is-warning">
-                  <div className="kv-automation-banner-copy">
-                    <AlertTriangle size={14} aria-hidden />
-                    <span>{saveStatus.remoteHint}</span>
+                {(saveStatus.onLoadLatest || saveStatus.onOverwriteDraft) ? (
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {saveStatus.onLoadLatest ? (
+                      <Button size="sm" variant="ghost" onClick={saveStatus.onLoadLatest}>
+                        {lifecycleLabels.loadLatest}
+                      </Button>
+                    ) : null}
+                    {saveStatus.onOverwriteDraft ? (
+                      <Button size="sm" onClick={saveStatus.onOverwriteDraft}>
+                        {lifecycleLabels.overwriteWithDraft}
+                      </Button>
+                    ) : null}
                   </div>
-                </div>
-              ) : null}
+                ) : null}
+              </div>
             </div>
           ) : null}
 
@@ -1313,8 +1335,8 @@ function EditorInner({
               }}
               defaultViewport={defaultViewport}
               onMoveEnd={(_, viewport) => {
+                // Pure viewport pan/zoom stays local and never marks the workflow business-dirty.
                 viewportRef.current = viewport
-                onChange(persist(automation, nodesRef.current, edgesRef.current, viewport))
               }}
               fitView={false}
               minZoom={0.45}

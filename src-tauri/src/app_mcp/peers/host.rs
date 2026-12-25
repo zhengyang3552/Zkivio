@@ -80,7 +80,7 @@ impl Anchor {
                 tool.call_approved_peer_task(app, thread, grant, args, review)
                     .await
             }
-            Self::HostLevel { app, .. } => tool.call(app, orchestration::Caller::Voice, args).await,
+            Self::HostLevel { app, .. } => tool.call(app, orchestration::Caller::Host, args).await,
             #[cfg(test)]
             Self::Fixture => Ok(match tool {
                 Tool::Delegate => {
@@ -720,7 +720,7 @@ where
                 let value = if name == "orchestrator_capabilities" {
                     let definition = Tool::Capabilities.definition();
                     validate_arguments(&definition["inputSchema"], &arguments)?;
-                    Box::pin(Tool::Capabilities.call(app, orchestration::Caller::Voice, arguments))
+                    Box::pin(Tool::Capabilities.call(app, orchestration::Caller::Host, arguments))
                         .await?
                 } else if name == "kivio_project_list" {
                     let offset = arguments["offset"].as_u64().unwrap_or(0) as usize;
@@ -1018,7 +1018,7 @@ async fn submit(
         let app = app.clone();
         let owner = match anchor {
             Anchor::Conversation { thread, .. } => thread.clone(),
-            _ => orchestration::VOICE_OWNER.to_owned(),
+            _ => orchestration::HOST_OWNER.to_owned(),
         };
         let anchor = anchor.clone();
         let hub = event_hub.clone();

@@ -1,3 +1,4 @@
+import { Context } from '@deepseek-ai/cordis'
 import Schema from '@deepseek-ai/schemastery'
 import { HarnessSdkJsonRpcServer } from '@deepseek-ai/dsh-sdk-jsonrpc-server'
 import { JsonRpcLineTransport } from '@deepseek-ai/dsh-sdk-protocol'
@@ -412,7 +413,7 @@ export class KivioHarnessSdkJsonRpcServer extends HarnessSdkJsonRpcServer {
   async readStoredHistory({ cwd, sessionId }) {
     const expected = await projectDirectory(cwd)
     const stored = await this.readStoredSession(requireSessionId(sessionId), expected)
-    if (!stored) throw new Error('dsh session belongs to a different project or is a subagent')
+    if (!stored) throw new Error('dsh session belongs to a different project or is not a primary session')
     const events = []
     for (const event of stored.events) {
       if (isChatMessage(event)) {
@@ -463,7 +464,7 @@ async function projectDirectory(path) {
 }
 
 async function matchesProject(header, expected) {
-  return header.origin !== 'subagent' && matchesDirectory(header.cwd, expected)
+  return header.origin !== 'subagent' && header.origin !== 'side' && matchesDirectory(header.cwd, expected)
 }
 
 async function matchesDirectory(cwd, expected) {
@@ -610,7 +611,8 @@ export const Config = Schema.object({
 })
 
 export function apply(ctx, config) {
-  const rootFiber = ctx.root.fiber
+  // Cordis 4.2 moved the root reference to the Context.root symbol and throws on plain ctx.root.
+  const rootFiber = (Context?.root ? ctx[Context.root] : ctx.root).fiber
   const input = config.input ?? process.stdin
   const output = config.output ?? process.stdout
   const exit = config.exit ?? ((code) => process.exit(code))
@@ -647,6 +649,9 @@ export function apply(ctx, config) {
   input.once('error', onInputClosed)
 
   transport.onRequest(async (method, params) => {
+    if (method === 'initialize') {
+      await ctx.get('loader')?.await?.()
+    }
     const result = await server.handleRequest(method, params)
     if (method === 'shutdown') setImmediate(() => disposeAndExit())
     return result

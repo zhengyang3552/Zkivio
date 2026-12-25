@@ -1,3 +1,4 @@
+import * as tauriWindow from '@tauri-apps/api/window'
 import type { Window } from '@tauri-apps/api/window'
 import { environmentView, executionPreferenceKey } from '../api/environmentView'
 import { api } from '../api/tauri'
@@ -274,7 +275,6 @@ export type RememberedDockTab =
   | 'pulls'
   | 'terminal'
   | 'tasks'
-  | 'devices'
   | 'preview'
 
 export function getRememberedDockOpen(): boolean {
@@ -298,7 +298,7 @@ export function rememberDockWidth(width: number) {
 
 export function getRememberedDockTab(): RememberedDockTab {
   const raw = getLocalStorageItem(executionPreferenceKey(CHAT_DOCK_TAB_KEY))
-  return raw === 'side_ask' || raw === 'git' || raw === 'pulls' || raw === 'terminal' || raw === 'tasks' || raw === 'devices' || raw === 'preview'
+  return raw === 'side_ask' || raw === 'git' || raw === 'pulls' || raw === 'terminal' || raw === 'tasks' || raw === 'preview'
     ? raw
     : 'files'
 }
@@ -469,8 +469,7 @@ async function isChatGeometryOnAnyMonitor(geometry: ChatWindowGeometry): Promise
   if (hasWindowsMinimizedSentinel(geometry)) return false
 
   try {
-    const { availableMonitors } = await import('@tauri-apps/api/window')
-    const monitors = await availableMonitors()
+    const monitors = await tauriWindow.availableMonitors()
     if (monitors.length === 0) return true
 
     const windowRect: LogicalRect = {
@@ -530,16 +529,15 @@ export function rememberChatSize(width: number, height: number) {
 export async function restoreChatWindowGeometry(win: Window): Promise<void> {
   if (await win.isMaximized()) return
 
-  const { LogicalPosition, LogicalSize } = await import('@tauri-apps/api/window')
   const geo = getRememberedChatGeometry()
   const canRestorePosition = !isWindows || await isChatGeometryOnAnyMonitor(geo)
   if (isWindows && !canRestorePosition) {
     forgetRememberedChatGeometry()
   }
 
-  await win.setSize(new LogicalSize(geo.width, geo.height))
+  await win.setSize(new tauriWindow.LogicalSize(geo.width, geo.height))
   if (canRestorePosition && geometryHasPosition(geo)) {
-    await win.setPosition(new LogicalPosition(geo.x!, geo.y!))
+    await win.setPosition(new tauriWindow.LogicalPosition(geo.x!, geo.y!))
   } else {
     await win.center()
   }

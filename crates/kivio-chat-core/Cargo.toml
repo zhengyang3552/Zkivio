@@ -1,0 +1,50 @@
+[package]
+name = "kivio-chat-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+workspace = "../../src-tauri"
+
+[features]
+test-support = ["kivio-host-core/test-support"]
+
+[dependencies]
+kivio-host-core = { workspace = true }
+kivio-agent-sdk = { workspace = true, features = ["skills", "coding"] }
+kivio-external-agents = { workspace = true }
+base64 = { workspace = true }
+calamine = "0.39.0"
+chrono = { workspace = true }
+directories = { workspace = true }
+html-escape = "0.2"
+image = { workspace = true }
+parking_lot = { workspace = true }
+pdf-extract = "0.12.1"
+regex = { workspace = true }
+rusqlite = { workspace = true }
+scraper = "0.23"
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
+sha2 = { workspace = true }
+sqlite-vec = "0.1"
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
+uuid = { workspace = true, features = ["serde"] }
+wait-timeout = "0.2"
+zip = { workspace = true }
+
+[build-dependencies]
+serde_json = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+winapi-util = "0.1.11"
+windows = { version = "0.61.3", features = ["Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+kivio-host-core = { workspace = true, features = ["test-support"] }
+tokio = { workspace = true, features = ["test-util", "rt-multi-thread"] }

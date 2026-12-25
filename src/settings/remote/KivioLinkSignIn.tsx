@@ -6,6 +6,7 @@ import {
   kivioLinkCloudApi,
   KivioLinkHttpError,
   safeIsTauriRuntime,
+  type KivioLinkDeviceTokenPollResult,
   type KivioLinkOAuthProviderId,
   type KivioLinkRelayStatus,
 } from '../../api/environmentContracts'
@@ -101,7 +102,8 @@ export function KivioLinkSignIn({
   const [password, setPassword] = useState('')
   const [working, setWorking] = useState(false)
   const request = useRef<AbortController | null>(null)
-  const secure = safeIsTauriRuntime() || (window.isSecureContext !== false && Boolean(globalThis.crypto?.subtle))
+  const isDesktop = safeIsTauriRuntime()
+  const secure = isDesktop || (window.isSecureContext !== false && Boolean(globalThis.crypto?.subtle))
   const valid = validRelayUrl(relayUrl)
   const status = discovery?.relayUrl === relayUrl ? discovery.status : undefined
   const busy = disabled || working || !valid
@@ -157,8 +159,26 @@ export function KivioLinkSignIn({
       if (!signal.aborted) onSignedIn?.()
     } catch (cause) {
       if (signal.aborted) return
-      if (cause instanceof KivioLinkHttpError && (cause.code ?? cause.reason) === 'expired_token') {
+      const isHttpErr = cause instanceof KivioLinkHttpError
+      const reason = isHttpErr ? cause.reason : undefined
+      const code = isHttpErr ? cause.code : undefined
+      if (reason === 'expired_token' || code === 'expired_token') {
         report(zh ? '设备授权码已过期，请重新发起登录。' : 'Device code expired. Please sign in again.')
+      } else if (reason === 'invalid_credentials' || code === 'invalid_credentials') {
+        report(zh ? '邮箱或密码错误，请检查后重试。' : 'Invalid email or password. Please check and try again.')
+      } else if (
+        code === 'email_already_registered' ||
+        reason === 'email_already_registered' ||
+        code === 'email_already_exists' ||
+        reason === 'email_already_exists'
+      ) {
+        report(zh ? '该邮箱已注册，请直接登录或更换邮箱。' : 'This email is already registered. Sign in or use another email.')
+      } else if (
+        reason === 'auth_rate_limited' ||
+        code === 'auth_rate_limited' ||
+        (isHttpErr && cause.status === 429)
+      ) {
+        report(zh ? '登录尝试过于频繁，请稍后再试。' : 'Too many sign-in attempts. Please wait a moment and try again.')
       } else {
         report(zh ? '无法登录 Kivio Link。请检查服务地址和授权状态后重试。'
           : 'Could not sign in to Kivio Link. Check the server URL and authorization, then retry.')
@@ -170,11 +190,16 @@ export function KivioLinkSignIn({
 
   async function authorizeDevice(provider: KivioLinkOAuthProviderId, signal: AbortSignal) {
     const grant = await kivioLinkCloudApi.startDeviceAuth({
-      relayUrl, clientId: onSignedIn ? 'kivio-web' : 'kivio-desktop', scope: 'environments:all',
+      relayUrl, clientId: isDesktop ? 'kivio-desktop' : 'kivio-web', scope: 'environments:all',
     }, signal)
     if (signal.aborted) return
     if (!grant.userCode || !grant.deviceCode) throw new Error('Invalid device grant')
-    const launchUrl = buildKivioLinkOAuthStartUrl({ relayUrl, provider, userCode: grant.userCode })
+    const launchUrl = buildKivioLinkOAuthStartUrl({
+      relayUrl,
+      provider,
+      userCode: grant.userCode,
+      ...(provider === 'google' ? { prompt: 'select_account' as const } : {}),
+    })
     const expiresAt = Date.now() + grant.expiresIn * 1000
     setPendingDeviceAuth({ provider, userCode: grant.userCode, launchUrl })
     void openSystemBrowserUrl(launchUrl).catch(() => {
@@ -183,16 +208,43 @@ export function KivioLinkSignIn({
 
     // The device code stays in this attempt, separate from the user-visible verification code.
     let interval = Math.max(30, grant.interval * 1000)
+    let nextDelay = interval
     while (!signal.aborted) {
-      await delay(Math.max(0, Math.min(interval, expiresAt - Date.now())), signal)
+      await delay(Math.max(0, Math.min(nextDelay, expiresAt - Date.now())), signal)
+      nextDelay = interval
       if (signal.aborted) return
       if (Date.now() >= expiresAt) {
         throw new KivioLinkHttpError({ status: 400, code: 'expired_token', message: 'Expired device code' })
       }
-      const outcome = await kivioLinkCloudApi.pollDeviceToken({ relayUrl, deviceCode: grant.deviceCode }, signal)
+      let outcome: KivioLinkDeviceTokenPollResult
+      try {
+        outcome = await kivioLinkCloudApi.pollDeviceToken({ relayUrl, deviceCode: grant.deviceCode }, signal)
+      } catch (pollErr) {
+        if (signal.aborted) return
+        if (pollErr instanceof KivioLinkHttpError) {
+          if (pollErr.status === 429) {
+            if (pollErr.retryAfterSeconds) {
+              nextDelay = Math.max(interval, pollErr.retryAfterSeconds * 1000)
+            } else {
+              interval += 5000
+              nextDelay = interval
+            }
+            continue
+          }
+          if (pollErr.status >= 500) {
+            continue
+          }
+          throw pollErr
+        }
+        // Transient network error (e.g. Wi-Fi switch or brief disconnect): keep polling until expiresAt.
+        continue
+      }
       if (signal.aborted) return
       if (outcome.status === 'pending') {
-        if (outcome.slowDown) interval += 5000
+        if (outcome.slowDown) {
+          interval += 5000
+          nextDelay = interval
+        }
         continue
       }
       if (!outcome.accessToken) throw new Error('Invalid token response')
@@ -293,8 +345,8 @@ export function KivioLinkSignIn({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs text-[var(--text-muted)]">
               {zh
-                ? `请在系统浏览器中完成 ${pendingDeviceAuth.provider === 'google' ? 'Google' : 'GitHub'} 授权，并核对以下设备验证码：`
-                : `Complete ${pendingDeviceAuth.provider === 'google' ? 'Google' : 'GitHub'} sign-in in your browser and confirm this device code:`}
+                ? `请在${isDesktop ? '系统浏览器' : '浏览器'}中完成 ${pendingDeviceAuth.provider === 'google' ? 'Google' : 'GitHub'} 授权，并核对以下设备验证码：`
+                : `Complete ${pendingDeviceAuth.provider === 'google' ? 'Google' : 'GitHub'} sign-in in your ${isDesktop ? 'system browser' : 'browser'} and confirm this device code:`}
             </span>
             <code className="select-all rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1 font-mono text-sm font-semibold tracking-wider text-[var(--text)]">
               {pendingDeviceAuth.userCode}
@@ -310,9 +362,9 @@ export function KivioLinkSignIn({
               }}
             >
               <ExternalLink size={13} aria-hidden="true" />
-              {onSignedIn
-                ? (zh ? '打开授权页面' : 'Open sign-in page')
-                : (zh ? '重新打开浏览器' : 'Reopen browser')}
+              {isDesktop
+                ? (zh ? '重新打开浏览器' : 'Reopen browser')
+                : (zh ? '打开授权页面' : 'Open sign-in page')}
             </Button>
             <Button
               size="sm"

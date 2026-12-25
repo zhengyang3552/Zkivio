@@ -228,6 +228,56 @@ describe('useConversationContext: compaction', () => {
     expect(result.current.current?.context_state?.compaction_boundaries).toEqual([boundary])
     expect(result.current.ctx.contextState?.compactionBoundaries).toEqual([boundary])
   })
+
+  it('surfaces automatic 85% compaction failure immediately and clears it on later success', async () => {
+    const { result } = setup()
+    render(<AppNoticeHost />)
+    await act(async () => {})
+
+    act(() => {
+      compactionListener?.({
+        conversationId: 'c1',
+        trigger: 'agent_loop',
+        phase: 'failed',
+        error: '压缩模型配置无效或摘要请求被拒绝，请检查模型和接口设置。\nHTTP 400 Invalid request',
+      } as never)
+    })
+    expect(result.current.ctx.compactingConversationIds.has('c1')).toBe(false)
+    expect(result.current.ctx.contextError).toContain('HTTP 400 Invalid request')
+    expect(screen.getByRole('alert')).toHaveTextContent('压缩模型配置无效或摘要请求被拒绝')
+
+    act(() => {
+      compactionListener?.({
+        conversationId: 'c1',
+        trigger: 'agent_loop',
+        phase: 'completed',
+        boundary: { id: 'b-ok', created_at: 2 },
+      } as never)
+    })
+    expect(result.current.ctx.contextError).toBe('')
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('retains background bot compaction failure for display when switching into that conversation', async () => {
+    const { result, currentConversationIdRef } = setup()
+    await act(async () => {})
+
+    act(() => {
+      compactionListener?.({
+        conversationId: 'bot-monitor',
+        trigger: 'agent_loop',
+        phase: 'failed',
+        error: '摘要模型认证失败，请检查该供应商的 API Key 或登录状态。',
+      } as never)
+    })
+    expect(result.current.ctx.contextError).toBe('')
+
+    act(() => {
+      currentConversationIdRef.current = 'bot-monitor'
+      result.current.setCurrent({ ...conversation(), id: 'bot-monitor' })
+    })
+    expect(result.current.ctx.contextError).toBe('摘要模型认证失败，请检查该供应商的 API Key 或登录状态。')
+  })
 })
 
 describe('useConversationContext: clear + live usage', () => {

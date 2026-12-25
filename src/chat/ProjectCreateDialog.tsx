@@ -1,5 +1,7 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { open } from '../api/environmentDialog'
+import { canUseHostDialogs } from '../api/environmentIpc'
+import { isRemoteWebSession } from '../api/remoteBridge'
 import { ArrowLeft, CornerDownLeft, FolderOpen, FolderPlus, Github, MessagesSquare, Search, X, type LucideIcon } from 'lucide-react'
 import { Button, IconButton } from '../components/Button'
 import { FolderIcon } from '../components/FileIcon'
@@ -89,6 +91,7 @@ interface ProjectCreateDialogProps {
  */
 export function ProjectCreateDialog({ saving = false, error = '', onCreate, onClose }: ProjectCreateDialogProps) {
   const t = useT()
+  const hostDialogsAvailable = canUseHostDialogs() && !isRemoteWebSession()
   const [step, setStep] = useState<Step>('sources')
   const [query, setQuery] = useState('')
   const [active, setActive] = useState(0)
@@ -148,6 +151,13 @@ export function ProjectCreateDialog({ saving = false, error = '', onCreate, onCl
   }
 
   const openLocalFolder = async () => {
+    if (!hostDialogsAvailable) {
+      setRootPath('')
+      setName('')
+      setNameTouched(false)
+      goTo('folder')
+      return
+    }
     const path = await withPicker(t.chatPickProjectFolder)
     if (!path) return
     adoptFolder(path)
@@ -156,6 +166,7 @@ export function ProjectCreateDialog({ saving = false, error = '', onCreate, onCl
   const adoptFolder = (path: string) => {
     setRootPath(path)
     setName(folderName(path))
+    setNameTouched(false)
     goTo('folder')
   }
 
@@ -250,10 +261,12 @@ export function ProjectCreateDialog({ saving = false, error = '', onCreate, onCl
   const invalidFolderName = (step === 'blank' || step === 'clone')
     && (/[\\/:*?"<>|\p{Cc}]/u.test(name) || name.trimEnd().endsWith('.'))
   const nameValid = Boolean(name.trim()) && !invalidFolderName
+  const trimmedRootPath = rootPath.trim()
+  const trimmedParentDir = parentDir.trim()
   const canSubmit = !saving && !picking && nameValid && (
-    step === 'folder' ? Boolean(rootPath)
-      : step === 'blank' ? Boolean(parentDir)
-        : step === 'clone' ? Boolean(url.trim() && parentDir)
+    step === 'folder' ? Boolean(trimmedRootPath)
+      : step === 'blank' ? Boolean(trimmedParentDir)
+        : step === 'clone' ? Boolean(url.trim() && trimmedParentDir)
           : step === 'plain'
   )
 
@@ -262,13 +275,13 @@ export function ProjectCreateDialog({ saving = false, error = '', onCreate, onCl
     const trimmedName = name.trim()
     setSubmittedStep(step)
     if (step === 'folder') {
-      onCreate({ kind: 'local', name: trimmedName, rootPath })
+      onCreate({ kind: 'local', name: trimmedName, rootPath: trimmedRootPath })
     } else if (step === 'blank') {
-      rememberParentDir(parentDir)
-      onCreate({ kind: 'local', name: trimmedName, rootPath: joinPath(parentDir, trimmedName), ensureRootDir: true })
+      rememberParentDir(trimmedParentDir)
+      onCreate({ kind: 'local', name: trimmedName, rootPath: joinPath(trimmedParentDir, trimmedName), ensureRootDir: true })
     } else if (step === 'clone') {
-      rememberParentDir(parentDir)
-      onCreate({ kind: 'clone', name: trimmedName, url: url.trim(), parentDir })
+      rememberParentDir(trimmedParentDir)
+      onCreate({ kind: 'clone', name: trimmedName, url: url.trim(), parentDir: trimmedParentDir })
     } else if (step === 'plain') {
       onCreate({ kind: 'local', name: trimmedName, rootPath: null })
     }
@@ -321,16 +334,29 @@ export function ProjectCreateDialog({ saving = false, error = '', onCreate, onCl
   )
 
   const locationField = (
-    <FieldBlock label={t.projectCreateLocation}>
-      {pathCard(parentDir, t.projectCreateNoLocation, (
-        <Button size="sm" onClick={() => void chooseLocation()} disabled={saving || picking}>
-          {parentDir ? t.projectCreateChange : t.projectCreateChooseLocation}
-        </Button>
-      ))}
-      {parentDir && name.trim() && (
+    <FieldBlock label={t.projectCreateLocation} htmlFor={hostDialogsAvailable ? undefined : `${formId}-parent-dir`}>
+      {hostDialogsAvailable ? (
+        pathCard(parentDir, t.projectCreateNoLocation, (
+          <Button size="sm" onClick={() => void chooseLocation()} disabled={saving || picking}>
+            {parentDir ? t.projectCreateChange : t.projectCreateChooseLocation}
+          </Button>
+        ))
+      ) : (
+        <Input
+          id={`${formId}-parent-dir`}
+          value={parentDir}
+          mono
+          onChange={setParentDir}
+          placeholder="/path/to/workspace"
+          disabled={saving}
+          spellCheck={false}
+          autoComplete="off"
+        />
+      )}
+      {trimmedParentDir && name.trim() && (
         <p className="mt-1.5 truncate text-[11.5px] text-[var(--text-muted)]">
           {t.projectCreateWillCreate}
-          <span className="ml-1 font-mono text-[var(--text)]">{joinPath(parentDir, name.trim())}</span>
+          <span className="ml-1 font-mono text-[var(--text)]">{joinPath(trimmedParentDir, name.trim())}</span>
         </p>
       )}
     </FieldBlock>
@@ -502,12 +528,29 @@ export function ProjectCreateDialog({ saving = false, error = '', onCreate, onCl
               )}
               {nameField}
               {step === 'folder' && (
-                <FieldBlock label={t.projectCreateFolder}>
-                  {pathCard(rootPath, '', (
-                    <Button size="sm" variant="ghost" onClick={() => void changeFolder()} disabled={saving || picking}>
-                      {t.projectCreateChange}
-                    </Button>
-                  ))}
+                <FieldBlock label={t.projectCreateFolder} htmlFor={hostDialogsAvailable ? undefined : `${formId}-root-path`}>
+                  {hostDialogsAvailable ? (
+                    pathCard(rootPath, '', (
+                      <Button size="sm" variant="ghost" onClick={() => void changeFolder()} disabled={saving || picking}>
+                        {t.projectCreateChange}
+                      </Button>
+                    ))
+                  ) : (
+                    <Input
+                      id={`${formId}-root-path`}
+                      value={rootPath}
+                      mono
+                      onChange={(value) => {
+                        setRootPath(value)
+                        if (!nameTouched) setName(value.trim() ? folderName(value.trim()) : '')
+                      }}
+                      placeholder="/path/to/project"
+                      data-autofocus
+                      disabled={saving}
+                      spellCheck={false}
+                      autoComplete="off"
+                    />
+                  )}
                 </FieldBlock>
               )}
               {(step === 'blank' || step === 'clone') && locationField}

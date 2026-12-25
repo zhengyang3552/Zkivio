@@ -11,8 +11,11 @@ import {
   pathFromHash,
 } from './routeCodec'
 import {
+  botGroupHash,
+  getRouteBotGroup,
   isChatAssistantCenterPath,
   isChatAutomationsPath,
+  isChatBotGroupsPath,
   isChatKnowledgeCenterPath,
   isChatMcpCenterPath,
   isChatNotesPath,
@@ -55,10 +58,24 @@ describe('chat route codec', () => {
     ['chat/mcp/item', isChatMcpCenterPath],
     ['chat/knowledge/item', isChatKnowledgeCenterPath],
     ['chat/notes/item', isChatNotesPath],
+    ['chat/groups/bgr_1', isChatBotGroupsPath],
     ['chat/onboarding/item', isChatOnboardingRoute],
     ['chat/popout/item', isChatPopoutRoute],
   ] as const)('keeps the %s center wrapper behavior', (path, matches) => {
     expect(matches(path)).toBe(true)
     expect(matches('chat/conversation-1')).toBe(false)
+  })
+
+  it('encodes and parses bot group room and sub-thread hashes', () => {
+    expect(botGroupHash('bgr_team')).toBe('#chat/groups/bgr_team')
+    expect(botGroupHash('bgr_team', 'bgt_1')).toBe('#chat/groups/bgr_team/bgt_1')
+    expect(getRouteBotGroup('chat/groups/bgr_team')).toEqual({
+      groupId: 'bgr_team',
+      threadId: null,
+    })
+    expect(getRouteBotGroup('chat/groups/bgr_team/bgt_1')).toEqual({
+      groupId: 'bgr_team',
+      threadId: 'bgt_1',
+    })
   })
 })

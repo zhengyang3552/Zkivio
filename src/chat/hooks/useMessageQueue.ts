@@ -1,10 +1,37 @@
 import { environmentView, subscribeEnvironmentView } from '../../api/environmentView'
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { getSettingsCached, subscribeSettings } from '../../api/settingsCache'
+import type { RunningSubmitMode } from '../../api/tauri'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { chatApi, normalizeAgentRuntime } from '../api'
 import type { BotDirectReplyQuote } from '../composerDraft'
-import { isCodexGoalControl } from '../externalCliSlashCommands'
+import { isCodexGoalControl } from '../composer/externalCliSlashCommands'
 import { userFollowUpId, userSteerId } from '../segments'
 import type { Conversation, PendingAttachment, ContextCompactionResult } from '../types'
+
+function readRunningSubmitMode(settings?: { chat?: { runningSubmitMode?: RunningSubmitMode } } | null): RunningSubmitMode {
+  return settings?.chat?.runningSubmitMode === 'steer' ? 'steer' : 'queue'
+}
+
+/** 读取并订阅运行中提交按键映射（默认 queue：Enter 排队，Ctrl/Cmd+Enter 引导）。 */
+export function useRunningSubmitMode(): RunningSubmitMode {
+  const [mode, setMode] = useState<RunningSubmitMode>('queue')
+  useEffect(() => {
+    let active = true
+    void getSettingsCached()
+      .then((settings) => {
+        if (active) setMode(readRunningSubmitMode(settings))
+      })
+      .catch(() => {})
+    const unsubscribe = subscribeSettings((settings) => {
+      if (active) setMode(readRunningSubmitMode(settings))
+    })
+    return () => {
+      active = false
+      unsubscribe()
+    }
+  }, [])
+  return mode
+}
 
 /** 排队中的一条消息。`id` 一路带到后端并回到插话卡上，用来对账出队。 */
 export interface QueuedMessage {
@@ -12,6 +39,7 @@ export interface QueuedMessage {
   /** Switched devices before the delivery result arrived. Restore or remove manually. */
   needsReview?: boolean
   id: string
+  conversationId?: string
   content: string
   attachments: PendingAttachment[]
   botDirectReply?: BotDirectReplyQuote
@@ -133,6 +161,7 @@ export function useMessageQueue({ onSendMessage, onRestoreToComposer, onPendingC
     if (!trimmed && attachments.length === 0) return null
     const message: QueuedMessage = {
       id: nextQueuedId(),
+      conversationId,
       content: trimmed,
       attachments,
       steering: false,
@@ -153,7 +182,7 @@ export function useMessageQueue({ onSendMessage, onRestoreToComposer, onPendingC
     if (deliveringRef.current.get(conversationId)?.id === id
       || queuedRef.current[conversationId]?.some((item) => item.kind === 'compact')) return
     patch(conversationId, (items) => [...items, {
-      id, kind: 'compact', content: '/compact', attachments: [], steering: false,
+      id, conversationId, kind: 'compact', content: '/compact', attachments: [], steering: false,
     }])
   }, [patch])
 
@@ -168,7 +197,10 @@ export function useMessageQueue({ onSendMessage, onRestoreToComposer, onPendingC
     const message = find(conversationId, messageId)
     if (!message || isQueuedSubmitted(message)) return
     patch(conversationId, (items) => items.filter((item) => item.id !== messageId))
-    callbacksRef.current.onRestoreToComposer(message)
+    callbacksRef.current.onRestoreToComposer({
+      ...message,
+      conversationId: message.conversationId ?? conversationId,
+    })
   }, [view, patch])
 
   /** Pi `clear_queue` 退回的原文：出队（含已提交）并写回输入框。 */
@@ -185,6 +217,7 @@ export function useMessageQueue({ onSendMessage, onRestoreToComposer, onPendingC
     }))
     callbacksRef.current.onRestoreToComposer({
       id: nextQueuedId(),
+      conversationId,
       content: trimmed.join('\n\n'),
       attachments: [],
       steering: false,
@@ -354,18 +387,22 @@ export function useMessageQueue({ onSendMessage, onRestoreToComposer, onPendingC
     content: string,
     attachments: PendingAttachment[],
     botDirectReply?: BotDirectReplyQuote,
+    options?: { mode?: RunningSubmitMode; canSteer?: boolean },
   ) => {
     const goalControl = !botDirectReply && !attachments.length
       && isCodexGoalControl(content)
       && normalizeAgentRuntime(conversation).externalAgentId === 'codex'
     const message = enqueue(conversation.id, content, attachments, goalControl, botDirectReply)
-    if (message && goalControl) {
+    if (!message) return null
+    if (goalControl) {
       // Let the actor stop the current turn if needed. Settlement sends the queued command.
       void chatApi.steerMessage(conversation.id, message.id, message.content, attachments)
         .catch((err) => console.error('Failed to notify Codex of a queued goal command:', err))
+    } else if (options?.mode === 'steer' && options.canSteer && !botDirectReply) {
+      void steer(conversation.id, message.id)
     }
     return message
-  }, [enqueue])
+  }, [enqueue, steer])
 
   const commands = useMemo(() => ({
     enqueue, enqueueCompact, remove, restoreToComposer, restoreClearedQueue, clearConversation,

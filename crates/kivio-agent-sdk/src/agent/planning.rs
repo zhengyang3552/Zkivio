@@ -225,13 +225,14 @@ pub(crate) async fn planning_step(
                     env,
                     true,
                 );
+                let step_has_images = !stream.images.is_empty();
                 state.generated_images.append(&mut stream.images);
                 let finish_kind = stream.finish_reason.as_ref().map(|reason| reason.kind);
                 if stream.tool_calls.is_empty()
                     && sanitize_assistant_text_response(&stream.text)
                         .trim()
                         .is_empty()
-                    && state.generated_images.is_empty()
+                    && !step_has_images
                 {
                     // The rejected attempt never enters history; withdraw what it streamed
                     // (reasoning, buffered text, tool drafts) before retrying or recovering.
@@ -499,6 +500,7 @@ pub(crate) struct StreamCallError {
     pub(crate) error: ModelError,
     pub(crate) usage: Option<crate::model::ModelUsage>,
     pub(crate) billing_usage: Option<crate::model::ModelUsage>,
+    pub(crate) pending_discard: Option<super::stream::PendingAttemptDiscard>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -555,6 +557,7 @@ pub(crate) async fn stream_model_call<'a>(
                 error,
                 usage: None,
                 billing_usage: None,
+                pending_discard: None,
             };
         }
         let text = error
@@ -563,10 +566,12 @@ pub(crate) async fn stream_model_call<'a>(
             .unwrap_or_else(|| sink.snapshot().0);
         let text = sanitize_assistant_text_response(&text);
         error.partial_text = (!text.trim().is_empty()).then_some(text);
+        let pending_discard = (!preserve_drafts()).then(|| sink.take_pending_discard());
         StreamCallError {
             error,
             usage: None,
             billing_usage: None,
+            pending_discard,
         }
     })?;
     if sink.request_was_started() {
@@ -580,6 +585,7 @@ pub(crate) async fn stream_model_call<'a>(
             error,
             usage: output.usage,
             billing_usage: output.billing_usage,
+            pending_discard: None,
         });
     }
     if !sink.request_was_started() {
@@ -608,12 +614,15 @@ pub(crate) async fn stream_model_call<'a>(
                 error,
                 usage: stream_output.usage,
                 billing_usage: stream_output.billing_usage,
+                pending_discard: None,
             });
         }
+        let pending_discard = (!preserve_drafts()).then(|| sink.take_pending_discard());
         return Err(StreamCallError {
             error: ModelError::with_kind(message, ModelErrorKind::EmptyResponse),
             usage: stream_output.usage,
             billing_usage: stream_output.billing_usage,
+            pending_discard,
         });
     }
     Ok(stream_output)

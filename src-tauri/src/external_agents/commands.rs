@@ -5,36 +5,118 @@ use crate::external_agents::detection::{
     detect_agent_models, native_provider_summaries, scan_availability, AVAILABILITY_CACHE_KEY,
     AVAILABILITY_CACHE_TTL, EXTERNAL_AGENT_MODELS_CACHE_TTL, EXTERNAL_AGENT_MODELS_FALLBACK_TTL,
 };
+use crate::external_agents::discovery_state::EXTERNAL_CLI_SNAPSHOT_SCHEMA_VERSION;
 use crate::external_agents::registry::{get_agent_def, AGENT_DEFS};
-use crate::external_agents::slash::{cache_key, list_external_cli_slash_commands};
-use crate::external_agents::types::{CachedAgentModels, DetectedAgent, ModelSource};
+use crate::external_agents::slash::{
+    cache_key, list_external_cli_slash_commands, workspace_command_key, SLASH_COMMANDS_CACHE_TTL,
+    SLASH_COMMANDS_EMPTY_CACHE_TTL,
+};
+use crate::external_agents::types::{CachedAgentModels, DetectedAgent, ModelSource, SlashStrategy};
 use crate::external_agents::workspace::resolve_detection_cwd;
 use crate::state::AppState;
 
-/// 上次探测到的可用性快照落盘位置。内存缓存只活一个进程，重启后第一次打开设置页 / 运行时
-/// 选择器要干等一轮全量探测（9 个 CLI × version+auth 子进程）才有内容——快照就是为了让那一
-/// 眼先有东西看。
-fn availability_snapshot_path(state: &AppState) -> std::path::PathBuf {
-    state.usage_dir.join("external-agent-availability.json")
+pub(super) const AVAILABILITY_SNAPSHOT_FILE: &str = "external-agent-availability.json";
+pub(super) const MODELS_SNAPSHOT_FILE: &str = "external-agent-models.json";
+pub(super) const SLASH_COMMANDS_SNAPSHOT_FILE: &str = "external-agent-slash-commands.json";
+pub(super) const COMPOSER_PLUGINS_SNAPSHOT_FILE: &str = "external-agent-composer-plugins.json";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ExternalCliSnapshotPaths {
+    pub primary: std::path::PathBuf,
+    pub legacy: Option<std::path::PathBuf>,
 }
 
-fn load_availability_snapshot(state: &AppState) -> Option<Vec<DetectedAgent>> {
-    let content = std::fs::read_to_string(availability_snapshot_path(state)).ok()?;
-    serde_json::from_str(&content).ok()
+/// Resolve rebuildable external CLI disk cache paths under `app_cache_dir()/external-cli/`,
+/// falling back to `usage_dir` only when `app_cache_dir()` is unavailable, and retaining the
+/// legacy `usage_dir/<filename>` path for transparent warm-upgrade reads.
+pub(super) fn resolve_external_cli_snapshot_paths(
+    app_cache_dir: Option<&std::path::Path>,
+    usage_dir: &std::path::Path,
+    filename: &str,
+) -> ExternalCliSnapshotPaths {
+    match app_cache_dir {
+        Some(cache_dir) => ExternalCliSnapshotPaths {
+            primary: cache_dir.join("external-cli").join(filename),
+            legacy: Some(usage_dir.join(filename)),
+        },
+        None => ExternalCliSnapshotPaths {
+            primary: usage_dir.join(filename),
+            legacy: None,
+        },
+    }
 }
 
-fn save_availability_snapshot(state: &AppState, agents: &[DetectedAgent]) {
-    let Ok(content) = serde_json::to_string(agents) else {
+pub(super) fn external_cli_snapshot_paths(
+    app: &AppHandle,
+    state: &AppState,
+    filename: &str,
+) -> ExternalCliSnapshotPaths {
+    resolve_external_cli_snapshot_paths(
+        app.path().app_cache_dir().ok().as_deref(),
+        &state.usage_dir,
+        filename,
+    )
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AvailabilitySnapshotEnvelope {
+    schema_version: u32,
+    #[serde(default)]
+    updated_at_ms: i64,
+    agents: Vec<DetectedAgent>,
+}
+
+fn parse_availability_snapshot(content: &str) -> Option<Vec<DetectedAgent>> {
+    if let Ok(envelope) = serde_json::from_str::<AvailabilitySnapshotEnvelope>(content) {
+        if envelope.schema_version == EXTERNAL_CLI_SNAPSHOT_SCHEMA_VERSION {
+            return Some(envelope.agents);
+        }
+        return None;
+    }
+    // Transparent backward-compatibility with legacy unversioned array snapshots.
+    serde_json::from_str::<Vec<DetectedAgent>>(content).ok()
+}
+
+fn load_availability_snapshot_from_paths(
+    paths: &ExternalCliSnapshotPaths,
+) -> Option<Vec<DetectedAgent>> {
+    let try_read = |path: &std::path::Path| {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|content| parse_availability_snapshot(&content))
+    };
+    try_read(&paths.primary).or_else(|| paths.legacy.as_deref().and_then(try_read))
+}
+
+fn save_availability_snapshot_to_path(path: &std::path::Path, agents: &[DetectedAgent]) {
+    let envelope = AvailabilitySnapshotEnvelope {
+        schema_version: EXTERNAL_CLI_SNAPSHOT_SCHEMA_VERSION,
+        updated_at_ms: chrono::Utc::now().timestamp_millis(),
+        agents: agents.to_vec(),
+    };
+    let Ok(content) = serde_json::to_string(&envelope) else {
         return;
     };
-    let path = availability_snapshot_path(state);
-    if let Err(err) = crate::chat::storage::atomic_write(&path, &content, "外部 CLI 可用性快照")
+    if let Err(err) = crate::chat::storage::atomic_write(path, &content, "外部 CLI 可用性快照")
     {
         eprintln!("[external-agent] 保存可用性快照失败: {err}");
     }
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
+/// 上次探测到的可用性快照落盘位置。内存缓存只活一个进程，重启后第一次打开设置页 / 运行时
+/// 选择器要干等一轮全量探测（9 个 CLI × version+auth 子进程）才有内容——快照就是为了让那一
+/// 眼先有东西看。
+fn load_availability_snapshot(app: &AppHandle, state: &AppState) -> Option<Vec<DetectedAgent>> {
+    let paths = external_cli_snapshot_paths(app, state, AVAILABILITY_SNAPSHOT_FILE);
+    load_availability_snapshot_from_paths(&paths)
+}
+
+fn save_availability_snapshot(app: &AppHandle, state: &AppState, agents: &[DetectedAgent]) {
+    let paths = external_cli_snapshot_paths(app, state, AVAILABILITY_SNAPSHOT_FILE);
+    save_availability_snapshot_to_path(&paths.primary, agents);
+}
+
 pub async fn chat_detect_external_agents(
     app: AppHandle,
     state: crate::host::State<'_, AppState>,
@@ -57,7 +139,7 @@ pub async fn chat_detect_external_agents(
         // 内存没有（刚启动 / TTL 过期）就先把上次的快照端上去，真探测丢到后台，
         // 探完通过 `external-agents-updated` 推给前端。用户看到的是「立刻有列表，
         // 几秒后自己刷新」，而不是空列表 + 手动点重新扫描。
-        if let Some(agents) = load_availability_snapshot(&state) {
+        if let Some(agents) = load_availability_snapshot(&app, &state) {
             spawn_availability_refresh(app);
             return Ok(serde_json::json!({
                 "success": true,
@@ -97,13 +179,15 @@ async fn refresh_availability(app: &AppHandle, state: &AppState) -> Vec<Detected
     let discovery = state.external_discovery();
     let previous = discovery
         .get_cached_detected_agents(AVAILABILITY_CACHE_KEY, AVAILABILITY_CACHE_TTL)
-        .or_else(|| load_availability_snapshot(state))
+        .or_else(|| load_availability_snapshot(app, state))
         .unwrap_or_default();
     let scan = scan_availability(AGENT_DEFS, &previous).await;
-    if scan.complete {
+    // 只要全部 CLI 都有结果（刚探完的或维护期间沿用上次已确认结果的），就回写缓存，
+    // 避免另一个 CLI 正在安装时把已完成更新的结果整包丢弃。
+    if scan.complete || scan.agents.len() >= AGENT_DEFS.len() {
         discovery
             .set_cached_detected_agents(AVAILABILITY_CACHE_KEY.to_string(), scan.agents.clone());
-        save_availability_snapshot(state, &scan.agents);
+        save_availability_snapshot(app, state, &scan.agents);
     }
     let agents = stamp_availability(scan.agents);
     let _ = app.emit(
@@ -111,6 +195,52 @@ async fn refresh_availability(app: &AppHandle, state: &AppState) -> Vec<Detected
         serde_json::json!({ "agents": &agents }),
     );
     agents
+}
+
+/// 单个 CLI 安装/更新/取消后的精准刷新：只失效并重探该 CLI，原地合并回缓存并推送，
+/// 不清空其他正在运行或检查版本的 CLI 缓存，也不触发全量 10-CLI 重扫。
+pub(crate) async fn refresh_single_availability(
+    app: &AppHandle,
+    state: &AppState,
+    agent_id: &str,
+) -> Option<DetectedAgent> {
+    let def = get_agent_def(agent_id)?;
+    let _guard = state
+        .external_discovery()
+        .acquire_availability_probe()
+        .await;
+    let discovery = state.external_discovery();
+    let mut list = discovery
+        .get_cached_detected_agents(AVAILABILITY_CACHE_KEY, AVAILABILITY_CACHE_TTL)
+        .or_else(|| load_availability_snapshot(app, state))
+        .unwrap_or_default();
+    if let Some(prev_path) = list
+        .iter()
+        .find(|agent| agent.id == agent_id)
+        .and_then(|agent| agent.path.as_deref())
+    {
+        crate::external_agents::spawn::invalidate_probe_cache(std::path::Path::new(prev_path));
+    }
+    let updated = crate::external_agents::detection::detect_availability_single(def)
+        .await
+        .ok()?;
+    if let Some(slot) = list.iter_mut().find(|agent| agent.id == agent_id) {
+        *slot = updated.clone();
+    } else if !list.is_empty() {
+        list.push(updated.clone());
+    }
+    if list.len() >= AGENT_DEFS.len() {
+        discovery.set_cached_detected_agents(AVAILABILITY_CACHE_KEY.to_string(), list.clone());
+        save_availability_snapshot(app, state, &list);
+    }
+    if !list.is_empty() {
+        let agents = stamp_availability(list);
+        let _ = app.emit(
+            "external-agents-updated",
+            serde_json::json!({ "agents": &agents }),
+        );
+    }
+    Some(updated)
 }
 
 /// 后台重探可用性并广播结果。single-flight 锁用 `try_lock`：已经有人在探就直接算了，
@@ -126,7 +256,6 @@ fn spawn_availability_refresh(app: AppHandle) {
 }
 
 /// 解析 Pi 实际使用的 agent 目录（认 `PI_CODING_AGENT_DIR`）。
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn chat_external_cli_pi_agent_dir() -> Option<String> {
     crate::external_agents::provider_profile::pi_agent_dir()
         .map(|path| path.to_string_lossy().into_owned())
@@ -134,7 +263,6 @@ pub fn chat_external_cli_pi_agent_dir() -> Option<String> {
 
 /// 供应商弹窗的「获取模型」：拿填好的 base_url + key 去中转站问模型列表。
 /// 只作建议用，拉不到就报错文案，不影响手填。
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_external_cli_fetch_relay_models(
     state: crate::host::State<'_, AppState>,
     base_url: String,
@@ -144,12 +272,10 @@ pub async fn chat_external_cli_fetch_relay_models(
 }
 
 /// 扫描本机 cc-switch 的库，列出可导入的供应商。只读，不写任何东西。
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_external_cli_scan_cc_switch() -> Result<serde_json::Value, String> {
     let scan = crate::external_agents::cc_switch::scan()?;
     serde_json::to_value(scan).map_err(|e| e.to_string())
 }
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_external_cli_import_cc_switch(
     selections: Vec<super::cc_switch::ImportSelection>,
 ) -> Result<Vec<super::cc_switch::ImportedProvider>, String> {
@@ -207,7 +333,6 @@ fn model_snapshot_key(agent_id: &str, cwd_key: &str) -> String {
 }
 
 /// Read a display snapshot without spawning a CLI; the same command owns the subsequent refresh.
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_detect_external_agent_models(
     app: AppHandle,
     state: crate::host::State<'_, AppState>,
@@ -260,7 +385,7 @@ pub(super) async fn discover_agent_models(
     let launch_revision = super::overrides::launch_revision(agent_id)
         .ok_or_else(|| "CLI 配置正在更新，请重试".to_string())?;
     let snapshot_key = model_snapshot_key(agent_id, &cwd_key);
-    let snapshot_path = state.usage_dir.join("external-agent-models.json");
+    let snapshot_paths = external_cli_snapshot_paths(app, state, MODELS_SNAPSHOT_FILE);
 
     if !force {
         if let Some(cached) = state.external_discovery().get_cached_external_agent_models(
@@ -272,7 +397,11 @@ pub(super) async fn discover_agent_models(
         }
     }
 
-    let previous = discovery.load_model_snapshot(&snapshot_path, &snapshot_key);
+    let previous = discovery.load_model_snapshot_with_fallback(
+        &snapshot_paths.primary,
+        snapshot_paths.legacy.as_deref(),
+        &snapshot_key,
+    );
     if snapshot_only {
         let cached = previous.unwrap_or_else(|| CachedAgentModels {
             models: crate::external_agents::types::fallback_models_from_pairs(def.fallback_models),
@@ -332,7 +461,7 @@ pub(super) async fn discover_agent_models(
         return Err("CLI 配置已变更，请重新获取模型".into());
     }
     if cached.source == ModelSource::Probed {
-        discovery.save_model_snapshot(&snapshot_path, snapshot_key, cached.clone());
+        discovery.save_model_snapshot(&snapshot_paths.primary, snapshot_key, cached.clone());
     }
     Ok((cached, false, None))
 }
@@ -418,7 +547,55 @@ fn cached_models_payload(
     payload
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
+fn slash_snapshot_key(agent_id: &str, cwd_key: &str) -> String {
+    use sha2::{Digest, Sha256};
+    // Configurations may contain secrets; persist only their digest, never raw config.
+    let identity = serde_json::json!([
+        "slash-v1",
+        agent_id,
+        cwd_key,
+        super::overrides::agent_config(agent_id)
+    ]);
+    format!("{:x}", Sha256::digest(identity.to_string().as_bytes()))
+}
+
+fn spawn_slash_commands_refresh(
+    app: AppHandle,
+    agent_id: String,
+    conversation_id: Option<String>,
+    cwd: std::path::PathBuf,
+    snapshot_path: std::path::PathBuf,
+    snapshot_key: String,
+) {
+    crate::host::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        let Some(_refresh_guard) = state
+            .external_discovery()
+            .try_begin_background_refresh(format!("slash:{snapshot_key}"))
+        else {
+            return;
+        };
+        if let Ok((true, commands, _)) =
+            kivio_external_agents::slash::list_external_cli_slash_commands_with(
+                state.external_discovery(),
+                state.external_live_sessions(),
+                &agent_id,
+                conversation_id.as_deref(),
+                &cwd,
+            )
+            .await
+        {
+            if !commands.is_empty() {
+                state.external_discovery().save_slash_commands_snapshot(
+                    &snapshot_path,
+                    snapshot_key,
+                    commands,
+                );
+            }
+        }
+    });
+}
+
 pub async fn chat_list_external_cli_slash_commands(
     app: AppHandle,
     state: crate::host::State<'_, AppState>,
@@ -427,9 +604,84 @@ pub async fn chat_list_external_cli_slash_commands(
     project_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let cwd = super::slash::picker_cwd(&app, conversation_id.as_deref(), project_id.as_deref())?;
+    let def = get_agent_def(&agent_id);
+    let cacheable =
+        def.is_some_and(|d| !matches!(d.slash_strategy, SlashStrategy::None | SlashStrategy::Dsh));
+
+    let mut persist_target: Option<(std::path::PathBuf, String)> = None;
+    let mut warm_in_memory_or_live = false;
+
+    if cacheable {
+        let cwd_text = cwd.to_string_lossy();
+        let snapshot_key = slash_snapshot_key(&agent_id, &cwd_text);
+        let snapshot_paths =
+            external_cli_snapshot_paths(&app, &state, SLASH_COMMANDS_SNAPSHOT_FILE);
+        let discovery = state.external_discovery();
+        let revision = super::overrides::launch_revision(&agent_id);
+        let has_live = revision.is_some_and(|rev| {
+            conversation_id.as_deref().is_some_and(|cid| {
+                state
+                    .external_live_sessions()
+                    .slash_commands(cid, &agent_id, &cwd_text, rev)
+                    .is_some()
+            })
+        });
+        let has_memory = revision.is_some_and(|rev| {
+            let mem_key = workspace_command_key(&agent_id, rev, &cwd_text);
+            discovery
+                .get_cached_external_slash_commands(
+                    &mem_key,
+                    SLASH_COMMANDS_CACHE_TTL,
+                    SLASH_COMMANDS_EMPTY_CACHE_TTL,
+                )
+                .is_some()
+        });
+        warm_in_memory_or_live = has_live || has_memory;
+
+        if !warm_in_memory_or_live {
+            if let Some(commands) = discovery.load_slash_commands_snapshot_with_fallback(
+                &snapshot_paths.primary,
+                snapshot_paths.legacy.as_deref(),
+                &snapshot_key,
+            ) {
+                spawn_slash_commands_refresh(
+                    app.clone(),
+                    agent_id.clone(),
+                    conversation_id.clone(),
+                    cwd.clone(),
+                    snapshot_paths.primary,
+                    snapshot_key,
+                );
+                let message = commands.is_empty().then(|| {
+                    format!(
+                        "{} 未上报任何斜杠命令。",
+                        def.map(|d| d.name).unwrap_or(agent_id.as_str())
+                    )
+                });
+                return Ok(serde_json::json!({
+                    "success": true,
+                    "supportsSlashCommands": true,
+                    "commands": commands,
+                    "message": message,
+                    "cached": true,
+                }));
+            }
+        }
+        persist_target = Some((snapshot_paths.primary, snapshot_key));
+    }
+
     let (supports, commands, message) =
         list_external_cli_slash_commands(&state, &agent_id, conversation_id.as_deref(), &cwd)
             .await?;
+    if supports && !commands.is_empty() && !warm_in_memory_or_live {
+        if let Some((path, snapshot_key)) = persist_target {
+            state.external_discovery().save_slash_commands_snapshot(
+                &path,
+                snapshot_key,
+                commands.clone(),
+            );
+        }
+    }
     Ok(serde_json::json!({
         "success": true,
         "supportsSlashCommands": supports,
@@ -438,7 +690,6 @@ pub async fn chat_list_external_cli_slash_commands(
     }))
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_set_agent_runtime(
     app: AppHandle,
     conversation_id: String,
@@ -603,7 +854,7 @@ mod tests {
         cached.models = fallback_models_from_pairs(claude.fallback_models);
         assert_eq!(
             cached_models_payload(claude, &cached, false)["initialModel"],
-            "claude-opus-5-5"
+            "claude-opus-5-6"
         );
         cached.current_model = Some("custom-gateway".into());
         assert!(cached_models_payload(claude, &cached, false)["initialModel"].is_null());
@@ -634,6 +885,99 @@ mod tests {
         assert_eq!(response[0]["capabilities"]["account"], "native");
         assert!(response[0].get("supportsSteering").is_none());
     }
+
+    #[test]
+    fn external_cli_snapshot_paths_prefer_app_cache_dir_with_usage_dir_fallback() {
+        let cache = std::path::Path::new("/tmp/kivio-cache");
+        let usage = std::path::Path::new("/tmp/kivio-data/usage");
+
+        let migrated =
+            resolve_external_cli_snapshot_paths(Some(cache), usage, AVAILABILITY_SNAPSHOT_FILE);
+        assert_eq!(
+            migrated.primary,
+            cache.join("external-cli").join(AVAILABILITY_SNAPSHOT_FILE)
+        );
+        assert_eq!(
+            migrated.legacy,
+            Some(usage.join(AVAILABILITY_SNAPSHOT_FILE))
+        );
+
+        let fallback = resolve_external_cli_snapshot_paths(None, usage, MODELS_SNAPSHOT_FILE);
+        assert_eq!(fallback.primary, usage.join(MODELS_SNAPSHOT_FILE));
+        assert_eq!(fallback.legacy, None);
+    }
+
+    #[test]
+    fn availability_snapshot_migrates_from_legacy_usage_dir_and_recovers_corrupt_primary() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("cache");
+        let usage_dir = dir.path().join("usage");
+        std::fs::create_dir_all(&usage_dir).unwrap();
+
+        let paths = resolve_external_cli_snapshot_paths(
+            Some(&cache_dir),
+            &usage_dir,
+            AVAILABILITY_SNAPSHOT_FILE,
+        );
+        let legacy_json = serde_json::json!([{
+            "id": "claude",
+            "name": "Claude Code",
+            "available": true,
+            "path": "claude",
+            "version": "1.0.0",
+            "models": [],
+            "reasoningOptions": [],
+            "authStatus": null
+        }]);
+        std::fs::write(paths.legacy.as_ref().unwrap(), legacy_json.to_string()).unwrap();
+
+        // Warm upgrade: primary missing -> reads legacy usage_dir file transparently.
+        let from_legacy =
+            load_availability_snapshot_from_paths(&paths).expect("legacy fallback hit");
+        assert_eq!(from_legacy.len(), 1);
+        assert_eq!(from_legacy[0].id, "claude");
+        assert_eq!(from_legacy[0].version.as_deref(), Some("1.0.0"));
+
+        // Saving writes versioned envelope into app_cache_dir/external-cli/.
+        let mut updated = from_legacy.clone();
+        updated[0].version = Some("2.0.0".into());
+        save_availability_snapshot_to_path(&paths.primary, &updated);
+        assert!(paths.primary.is_file());
+        let from_primary =
+            load_availability_snapshot_from_paths(&paths).expect("primary cache hit");
+        assert_eq!(from_primary[0].version.as_deref(), Some("2.0.0"));
+
+        // Corrupt primary transparently falls back to legacy rather than crashing.
+        std::fs::write(&paths.primary, "{broken-json").unwrap();
+        let recovered =
+            load_availability_snapshot_from_paths(&paths).expect("fallback on corrupt primary");
+        assert_eq!(recovered[0].version.as_deref(), Some("1.0.0"));
+
+        // Wrong schemaVersion in primary is rejected and falls back.
+        let wrong_schema = serde_json::json!({
+            "schemaVersion": EXTERNAL_CLI_SNAPSHOT_SCHEMA_VERSION + 42,
+            "updatedAtMs": 0,
+            "agents": updated,
+        });
+        std::fs::write(&paths.primary, wrong_schema.to_string()).unwrap();
+        let fallback_after_schema_mismatch =
+            load_availability_snapshot_from_paths(&paths).expect("fallback on schema mismatch");
+        assert_eq!(
+            fallback_after_schema_mismatch[0].version.as_deref(),
+            Some("1.0.0")
+        );
+    }
+
+    #[test]
+    fn slash_snapshot_key_isolates_agents_and_workspaces() {
+        let a = slash_snapshot_key("claude", "/repo-a");
+        let b = slash_snapshot_key("claude", "/repo-b");
+        let c = slash_snapshot_key("codex", "/repo-a");
+        assert_eq!(a, slash_snapshot_key("claude", "/repo-a"));
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(b, c);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -641,7 +985,6 @@ mod tests {
 // ---------------------------------------------------------------------------------------------
 
 /// 列出某个项目下可导入的原生会话（按项目工作目录过滤，已导入的带标记）。
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_list_importable_cli_sessions(
     app: AppHandle,
     project_id: String,
@@ -659,7 +1002,6 @@ pub struct ImportSessionRequest {
 }
 
 /// 批量导入。**单条失败不影响其它条**——一次勾十条，不该因为其中一条的文件损坏就全军覆没。
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_import_cli_sessions(
     app: AppHandle,
     project_id: String,
@@ -696,18 +1038,15 @@ pub async fn chat_import_cli_sessions(
 }
 
 /// 这条导入的对话，在 CLI 那边是不是已经有新内容了（ADR-0002 的过期提示）。
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn chat_imported_history_stale(app: AppHandle, conversation_id: String) -> bool {
     crate::external_agents::import::imported_history_is_stale(&app, &conversation_id)
 }
 
 /// 本地 CLI 对话绑定的原生会话 id（live handle，否则 Claude 的 `{id}.json`）。
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn chat_external_native_session_id(app: AppHandle, conversation_id: String) -> Option<String> {
     crate::external_agents::session::bound_native_session_id(&app, &conversation_id)
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_external_cli_account(
     app: AppHandle,
     state: crate::host::State<'_, AppState>,
@@ -819,7 +1158,6 @@ pub struct CodexResetResult {
     refreshed: bool,
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_external_cli_redeem_codex_reset_credit(
     app: AppHandle,
     state: crate::host::State<'_, AppState>,

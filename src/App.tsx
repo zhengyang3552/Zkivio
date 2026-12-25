@@ -3,10 +3,11 @@ import { AppNoticeHost } from './components/AppNotice'
 import { lazy, Suspense, useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react'
 import { Select, TextArea } from './settings/public/controls'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
+import { getCurrentWindow } from '@tauri-apps/api/window'
 import { api, isTauriRuntime } from './api/tauri'
 import { getWindowPreferences, subscribeSettings, updateSettingsCached } from './api/settingsCache'
 import { applyThemeSettings, disposeTheme } from './theme/theme'
-import { i18n, LangContext, type Lang } from './components/i18n'
+import { ensureLocale, isLocaleLoaded, LangContext, useLocale, type Lang } from './components/i18n'
 import { useWindowInteractionFocus } from './api/windowFocus'
 import { ChatWindowHost } from './chat/ChatWindowHost'
 import {
@@ -24,6 +25,7 @@ import { isChatPopoutPath } from './chat/popout/popoutRoutes'
 import { ChatErrorBoundary } from './chat/ChatErrorBoundary'
 import './styles/translator.css'
 import { getTranslationLanguageOptions } from './settings/public/translationLanguages'
+import { getCurrentWindowRole, isChatWindowRole } from './utils/windowRole'
 
 const Lens = lazy(() => import('./Lens'))
 const Chat = lazy(() => import('./chat/Chat'))
@@ -61,7 +63,7 @@ function Translator({
   const translateSeq = useRef(0)
   const previousTargetLang = useRef<string | null>(null)
   const requestWindowFocus = useWindowInteractionFocus()
-  const t = i18n[lang]
+  const t = useLocale(lang)
   const languageOptions = getTranslationLanguageOptions(t)
   const targetName = languageOptions.find(option => option.value === (targetLang === 'auto' ? resolvedTargetLang : targetLang))?.label
   const targetLabel = targetLang === 'auto'
@@ -259,26 +261,58 @@ function Translator({
 const UI_MONO_FALLBACK_STACK =
   'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, monospace'
 
-function App() {
-  // 从 URL hash 和查询参数解析当前模式
-  const getMode = () => {
-    const urlParams = new URLSearchParams(window.location.search)
-    const hash = window.location.hash.replace('#', '')
-    const path = urlParams.get('mode') || hash.split('?')[0] || ''
+const CSS_GENERIC_FONT_FAMILIES = new Set([
+  'serif',
+  'sans-serif',
+  'monospace',
+  'cursive',
+  'fantasy',
+  'system-ui',
+  'ui-serif',
+  'ui-sans-serif',
+  'ui-monospace',
+  'ui-rounded',
+  'emoji',
+  'math',
+  'fangsong',
+])
 
-    // 弹出窗必须走独立瘦壳，不能落入主窗 Chat.tsx（会把侧栏/设置/中心页一起打进来）。
-    if (isChatPopoutPath(path)) {
-      return 'chat-popout'
-    }
-    // 支持 #chat 或 #chat/conversation-id
-    if (isChatPath(path)) {
-      return 'chat'
-    }
-
-    return path
+function stripControlChars(value: string): string {
+  let out = ''
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i)
+    if (code >= 0x20 && code !== 0x7f) out += value[i]
   }
+  return out
+}
 
-  const [mode, setMode] = useState(getMode)
+/**
+ * Sanitize a user-configured CSS `font-family` list before writing it into a CSS
+ * custom property: strips outer quotes, control chars/newlines, CSS comment tokens,
+ * and declaration/tag-breakout syntax (`"`, `'`, `;`, `{`, `}`, `</`, `<`, `>`, `\`),
+ * formatting comma-separated family names safely while keeping generic keywords unquoted.
+ */
+function sanitizeCssFontFamily(raw: string | null | undefined): string {
+  if (!raw) return ''
+  const families: string[] = []
+  for (const part of raw.split(',')) {
+    const stripped = stripControlChars(part)
+      .trim()
+      .replace(/^['"]+|['"]+$/g, '')
+      .replace(/<\/|[<>]/g, '')
+      .replace(/\/\*|\*\//g, '')
+      .replace(/["';{}\\]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+    if (!stripped) continue
+    const lower = stripped.toLowerCase()
+    families.push(CSS_GENERIC_FONT_FAMILIES.has(lower) ? lower : `"${stripped}"`)
+  }
+  return families.join(', ')
+}
+
+function App() {
+  const [mode, setMode] = useState(getCurrentWindowRole)
   const [translucentSidebar, setTranslucentSidebar] = useState(false)
   const [translateSource, setTranslateSource] = useState<string>('')
   const [lang, setLang] = useState<Lang>('zh')
@@ -329,23 +363,23 @@ function App() {
     applyThemeSettings(settings)
     setTranslucentSidebar(settings.translucentSidebar)
     // UI 字号（整体缩放）+ 自定义字体：仅作用于聊天窗口，翻译窗/Lens 保持原始几何与布局。
-    // 直接读 hash（稳定的 import）而非 mode state，避免让 applyTheme 变成不稳定依赖。
+    // 直接读当前窗口角色（稳定的 import）而非 mode state，避免让 applyTheme 变成不稳定依赖。
     const root = document.documentElement
-    if (isChatPath(hashPath())) {
+    if (isChatWindowRole(getCurrentWindowRole())) {
       const scale = Math.min(1.4, Math.max(0.8, settings.uiFontScale ?? 1))
       // 用原生 webview 缩放（等同浏览器 Cmd+加号），而非 CSS zoom —— CSS zoom 会打乱
       // 聊天消息列表 virtualizer 虚拟滚动的 scrollTop/scrollHeight 几何量，导致流式生成时跟随钉底失效。
       if (isTauriRuntime()) void getCurrentWebview().setZoom(scale).catch(() => {})
-      const family = (settings.uiFontFamily ?? '').trim()
+      const family = sanitizeCssFontFamily(settings.uiFontFamily)
       root.style.setProperty(
         '--chat-font-sans-custom',
-        family ? `"${family}", var(--chat-font-sans-default)` : '',
+        family ? `${family}, var(--chat-font-sans-default)` : '',
       )
-      const mono = (settings.uiFontMono ?? '').trim()
+      const mono = sanitizeCssFontFamily(settings.uiFontMono)
       root.style.setProperty(
         '--font-mono',
         mono
-          ? `"${mono}", ${UI_MONO_FALLBACK_STACK}`
+          ? `${mono}, ${UI_MONO_FALLBACK_STACK}`
           : UI_MONO_FALLBACK_STACK,
       )
     }
@@ -353,7 +387,16 @@ function App() {
       setTargetLang(settings.targetLang || 'auto')
       setTranslateSource(settings.translatorModel || 'AI')
     }
-    setLang((settings.settingsLanguage as Lang) || 'zh')
+    const nextLang = (settings.settingsLanguage as Lang) || 'zh'
+    if (!isLocaleLoaded(nextLang)) {
+      try {
+        await ensureLocale(nextLang)
+      } catch (error) {
+        console.error('[App] Unable to load locale dictionary', error)
+      }
+      if (generation !== applyGeneration.current) return
+    }
+    setLang(nextLang)
     // 首次应用主题后（下一帧）再开启主题色过渡，避免初始 light↔dark 闪烁；
     // 之后用户切换主题/系统主题变化时才平滑过渡。classList.add 幂等。
     requestAnimationFrame(() => {
@@ -382,7 +425,7 @@ function App() {
   useEffect(() => {
     const handler = () => {
       const path = hashPath()
-      const nextMode = getMode()
+      const nextMode = getCurrentWindowRole()
       if (isChatPath(path)) {
         rememberCurrentChatRoute()
       }
@@ -433,7 +476,7 @@ function App() {
     if (!isTauriRuntime()) return
     if (!isChatPath(hashPath()) || standbyGeometryRef.current) return
     try {
-      const win = (await import('@tauri-apps/api/window')).getCurrentWindow()
+      const win = getCurrentWindow()
       const geometry = await snapshotChatWindowGeometry(win)
       if (geometry && isChatPath(hashPath()) && !standbyGeometryRef.current) {
         rememberChatGeometry(geometry)
@@ -446,7 +489,7 @@ function App() {
   const revealChatWindow = useCallback(async () => {
     if (!isTauriRuntime()) return
     try {
-      const win = (await import('@tauri-apps/api/window')).getCurrentWindow()
+      const win = getCurrentWindow()
       const [visible, minimized] = await Promise.all([win.isVisible(), win.isMinimized()])
       const fromStandby = standbyGeometryRef.current
       const placementVisible = visible && !minimized && !fromStandby
@@ -518,9 +561,10 @@ function App() {
 
     const setup = async () => {
       try {
-        const win = (await import('@tauri-apps/api/window')).getCurrentWindow()
+        const win = getCurrentWindow()
         await new Promise(resolve => window.setTimeout(resolve, 0))
-        if (!cancelled) readyToRemember = true
+        if (cancelled) return
+        readyToRemember = true
 
         // resize/move 在拖动中高频触发；几何持久化（多次 IPC 读尺寸 + 写 store）debounce 到停止后做一次，
         // 否则每帧都发 IPC 会和窗口伸缩/拖动的渲染抢资源，造成明显卡顿（Windows/WebView2 尤甚）。
@@ -535,17 +579,27 @@ function App() {
         const resizeHandler = await win.onResized(() => {
           persistIfReady()
         })
+        if (cancelled) {
+          resizeHandler()
+          return
+        }
+        unlistenResize = resizeHandler
+
         const moveHandler = await win.onMoved(() => {
           persistIfReady()
         })
         if (cancelled) {
-          resizeHandler()
           moveHandler()
-        } else {
-          unlistenResize = resizeHandler
-          unlistenMove = moveHandler
+          unlistenResize?.()
+          unlistenResize = undefined
+          return
         }
+        unlistenMove = moveHandler
       } catch (err) {
+        unlistenResize?.()
+        unlistenResize = undefined
+        unlistenMove?.()
+        unlistenMove = undefined
         console.error('[App] Failed to track chat window geometry:', err)
       }
     }
@@ -555,7 +609,9 @@ function App() {
       cancelled = true
       if (geomTimer !== undefined) clearTimeout(geomTimer)
       unlistenResize?.()
+      unlistenResize = undefined
       unlistenMove?.()
+      unlistenMove = undefined
     }
   }, [mode, persistChatWindowGeometry])
 

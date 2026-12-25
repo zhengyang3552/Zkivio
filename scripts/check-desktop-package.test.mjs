@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { checkMacApp, checkResources, checkVersions } from './check-desktop-package.mjs'
+import { checkDistAssets, checkMacApp, checkResources, checkVersions } from './check-desktop-package.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 function fixture(t) {
@@ -178,4 +178,30 @@ test('packaged resources reject missing licenses, changed files and stale skills
   assert.ok(skillFile, 'Fixture must include a skill')
   writeFileSync(path.join(packaged, 'skills', skillFile), 'changed')
   assert.throws(() => checkResources(directory, packaged), /packaged files must match/)
+})
+
+test('frontend bundle guard accepts single katex/mermaid core chunks and rejects duplicates', t => {
+  const assetsDir = path.join(fixture(t), 'dist', 'assets')
+  mkdirSync(assetsDir, { recursive: true })
+  writeFileSync(path.join(assetsDir, 'index-abc123.js'), '')
+  writeFileSync(path.join(assetsDir, 'katex-aaa111.js'), '')
+  writeFileSync(path.join(assetsDir, 'KaTeX_Main-Regular-xxx.woff2'), '')
+  writeFileSync(path.join(assetsDir, 'mermaid.core-bbb222.js'), '')
+  writeFileSync(path.join(assetsDir, 'flowDiagram-ccc333.js'), '')
+
+  const ok = checkDistAssets(assetsDir)
+  assert.deepEqual(ok.katexChunks, ['katex-aaa111.js'])
+  assert.deepEqual(ok.mermaidCoreChunks, ['mermaid.core-bbb222.js'])
+
+  // Duplicate KaTeX chunk must fail
+  writeFileSync(path.join(assetsDir, 'katex-ddd444.js'), '')
+  assert.throws(() => checkDistAssets(assetsDir), /Duplicate KaTeX chunks/)
+  rmSync(path.join(assetsDir, 'katex-ddd444.js'))
+
+  // Duplicate Mermaid core chunk must fail
+  writeFileSync(path.join(assetsDir, 'mermaid-GHXKKRXX-eee555.js'), '')
+  assert.throws(() => checkDistAssets(assetsDir), /Duplicate Mermaid core chunks/)
+  rmSync(path.join(assetsDir, 'mermaid-GHXKKRXX-eee555.js'))
+
+  assert.equal(checkDistAssets(assetsDir).jsCount, 4)
 })

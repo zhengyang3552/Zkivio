@@ -74,16 +74,16 @@
 
 [T3 Code 的连接设计](https://github.com/pingdotgg/t3code/blob/main/docs/internals/09_connection-runtime.md)让连接层处理会话恢复，[Orca 的监听客户端](https://github.com/stablyai/orca/blob/main/src/renderer/src/runtime/files/watching/runtime-file-watch-client.ts#L31-L87)共享底层监听并单独确认就绪。Kivio 沿用现有认证连接，文件页不会自己新建连接或重试登录。原有[本地工作区监听](../../../src-tauri/src/dock/watch.rs)一次替换整个目录集合，因此仅继续服务于本机。
 
-1. [宿主](../../../src-tauri/src/remote_web/server.rs)在已认证的 WebSocket 握手中声明 `workspaceWatch`。只有具备完整环境访问权限的连接可以订阅。[客户端](../../../src/environment-runtime/workspaceWatch.ts)等到能力确认后才发新帧，旧宿主继续原有读取。
-2. [监听实现](../../../src-tauri/src/remote_web/server/workspace.rs)为每个连接保留一个前台文件页。根目录复用 `dock_fs_list` 的授权检查，最多再加 16 个可见展开目录。逐项核实物理路径，拒绝越界和重定向，非递归监听。相同目录集合可以共享系统监听，每个连接单独核对权限。最后一个连接退出时释放。最多同时安装 4 组监听、持有 32 组，超限退回轮询。
+1. [宿主](../../../crates/kivio-remote/src/remote_web/server.rs)在已认证的 WebSocket 握手中声明 `workspaceWatch`。只有具备完整环境访问权限的连接可以订阅。[客户端](../../../src/environment-runtime/workspaceWatch.ts)等到能力确认后才发新帧，旧宿主继续原有读取。
+2. [监听实现](../../../crates/kivio-remote/src/remote_web/server/workspace.rs)为每个连接保留一个前台文件页。根目录复用 `dock_fs_list` 的授权检查，最多再加 16 个可见展开目录。逐项核实物理路径，拒绝越界和重定向，非递归监听。相同目录集合可以共享系统监听，每个连接单独核对权限。最后一个连接退出时释放。最多同时安装 4 组监听、持有 32 组，超限退回轮询。
 3. [文件树](../../../src/chat/dock/useFileTree.ts)先显示可用内容，收到就绪确认再静默核对一次，覆盖安装期间发生变化的时间段。确认后停止定时拉取。变更按 200 ms 窗口合并，网络消息只带订阅编号和状态，不含文件名、路径或内容。收到变化后重新读取可见目录。在途期间继续收到通知，完成后只补读一次。窗口隐藏、切换设备或关闭文件页释放旧订阅。目录消失时缩小监听集合，保留父目录。
 4. [Windows 目录通知](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-readdirectorychangesw)可能因缓冲区溢出丢失变更。[notify 的平台说明](https://docs.rs/notify/latest/notify/)也指出某些网络文件系统没有可靠事件。宿主在发通知前及空闲每 45 秒复查授权和目录修改时间。即使没有事件，时间变化也触发核对。该机制无法保证发现时间戳未变化的漏报。4 秒没收到就绪、原生监听失败或需重新扫描时，文件页恢复退避轮询。此轮仅覆盖可见文件树，搜索结果、已打开的文件内容和 Git 面板保留各自现有刷新规则。
 
-[真实回环测试](../../../src-tauri/src/remote_web/server.rs)用两个 WebSocket 订阅同一个临时目录，一个取消后另一个仍收到真实写入通知。拒绝越界订阅，项目移除后再写文件收到不可用状态。[客户端模拟时钟](../../../src/chat/dock/useFileTree.test.tsx)验证就绪后空闲 120 秒新增 0 次定时目录读取，30 条重叠通知产生一次读取和一次补读。不包含首次读取、就绪核对、聚焦和主动刷新。
+[真实回环测试](../../../crates/kivio-remote/src/remote_web/server.rs)用两个 WebSocket 订阅同一个临时目录，一个取消后另一个仍收到真实写入通知。拒绝越界订阅，项目移除后再写文件收到不可用状态。[客户端模拟时钟](../../../src/chat/dock/useFileTree.test.tsx)验证就绪后空闲 120 秒新增 0 次定时目录读取，30 条重叠通知产生一次读取和一次补读。不包含首次读取、就绪核对、聚焦和主动刷新。
 
 ### 只预热可能打开的设备
 
-参考 [TanStack Query 的事件预取](https://tanstack.com/query/latest/docs/framework/react/guides/prefetching#prefetch-in-event-handlers)。[侧栏与多设备工作台](../../../src/chat/editorIntent.ts)在鼠标停留或键盘聚焦 120 ms 后才触发。滚动中、窗口隐藏、当前设备、未连接、休眠、目录正恢复的设备跳过。[预热](../../../src/environment-runtime/editorPreload.ts)只用已有连接读取项目列表和侧栏前 80 行，不打开会话正文、启动 CLI、探测额度或访问文件。任一时刻只保留一个目标，最多 3 秒，按完整查询匹配，每项只交接一次。连接更换、设备目录更新、超时、请求失败均走正常读取。项目仍按宿主手排顺序显示。
+参考 [TanStack Query 的事件预取](https://tanstack.com/query/latest/docs/framework/react/guides/prefetching#prefetch-in-event-handlers)。[侧栏与多设备工作台](../../../src/chat/composer/editorIntent.ts)在鼠标停留或键盘聚焦 120 ms 后才触发。滚动中、窗口隐藏、当前设备、未连接、休眠、目录正恢复的设备跳过。[预热](../../../src/environment-runtime/editorPreload.ts)只用已有连接读取项目列表和侧栏前 80 行，不打开会话正文、启动 CLI、探测额度或访问文件。任一时刻只保留一个目标，最多 3 秒，按完整查询匹配，每项只交接一次。连接更换、设备目录更新、超时、请求失败均走正常读取。项目仍按宿主手排顺序显示。
 
 [桌面与 Remote Web 测试](../../../src/environment-runtime/environmentRouting.test.tsx)把一次项目列表读取固定为 150 ms，结果如下。提前量从预热请求发出算起，另有上述 120 ms 停留门槛。
 
@@ -103,7 +103,7 @@
 | --- | --- |
 | [桌面与 Web 从 A 切到 B](../../../src/environment-runtime/environmentRouting.test.tsx) | 针对一个编辑器事件，原先 A 没有收到退订，B 收到订阅、退订、再订阅。现在 A 退订一次，B 订阅一次。同一轮卸载和挂载共享订阅。各设备通知另行保留。 |
 | [当前连接已有供应商和收藏](../../../src/chat/AgentModelPicker.test.tsx) | 第一次渲染即就绪，额外异步读取为 0。换连接后使用新宿主的设置。 |
-| [内置模型 A → B → A](../../../src/chat/useThinkingLevel.ts) | 同一视图、连接、模型、供应商、设置版本和模型库版本共享进行中的查询。B 尚未返回就切回 A，旧的 High 不会覆盖新选的 XHigh。已完成的历史展示不能触发回写。 |
+| [内置模型 A → B → A](../../../src/chat/composer/useThinkingLevel.ts) | 同一视图、连接、模型、供应商、设置版本和模型库版本共享进行中的查询。B 尚未返回就切回 A，旧的 High 不会覆盖新选的 XHigh。已完成的历史展示不能触发回写。 |
 | [回访同一连接的 CLI](../../../src/chat/ExternalCliAccount.test.tsx) | 点击并选定 CLI 后，可与可用性检测并行读取宿主已缓存的额度。测试中有效命中只读一次，登录变化重新读取，预读超时则在 2 秒后走正常查询。未核实支持前不显示额度。 |
 
 跨设备只记住最近 8 个已验证连接各自最后确认支持原生额度的 CLI 标识。额度仍按当前视图、连接、CLI 和项目或会话隔离。悬停不读取额度，重连不继承旧标识。2 秒是预读交接上限，无法取消的迟到回复会被丢弃。表中是受控测试的请求次数和状态变化，实际切换耗时仍需测量。
@@ -137,7 +137,7 @@
 | 首次打开 Windows 对话 | 点击后优先请求会话窗口，跳过远端不存在的本机弹窗检查。仅合并同一次进行中的路由读取。历史里的 HTML 页面等对应消息挂载后再申请签名 | [启动和回访测试](../../../src/chat/Chat.loading.test.tsx)检查窗口请求先于项目列表。普通和严格模式均只读一次。[页面测试](../../../src/chat/MessageBubble.htmlRender.test.tsx)让签名停在未完成状态，检查正文已经可读 |
 | Mac → Windows → Mac | 回到同一连接的已缓存会话时，先展示正文和对应模型，允许编辑草稿。完成增量核对后恢复发送和模型变更。替换连接会隔离旧数据 | 暂停增量响应，断言回访期间和核对后完整窗口重读次数都为零。严格模式重复运行组件初始化时也保留窗口 |
 | 切换项目、集或 CLI | 目标未确认时不挂载默认模型选择器，不查询默认工作目录。已确认支持额度的远端 CLI 优先读取宿主缓存，缓存超时或未命中时再走正常探测 | [额度测试](../../../src/chat/ExternalCliAccount.test.tsx)覆盖命中、登录变化和两秒超时。[目录测试](../../../src/chat/hooks/useRightDock.test.tsx)检查只读取已确认的目标 |
-| 展开分组后切换设备 | 摘要按更新时间、手动行位置和置顶规则排序，分组与会话行都到齐后再切成可编辑列表。助手列表独立更新 | [侧栏测试](../../../src/chat/Sidebar.test.tsx)故意延迟会话行，核对交接前后的顺序。[设备目录测试](../../../src/chat/DeviceWorkbench.test.tsx)防止旧位置覆盖手动调整 |
+| 展开分组后切换设备 | 摘要按更新时间、手动行位置和置顶规则排序，分组与会话行都到齐后再切成可编辑列表。助手列表独立更新 | [侧栏测试](../../../src/chat/Sidebar.test.tsx)故意延迟会话行，核对交接前后的顺序。[设备目录测试](../../../src/chat/devices/DeviceWorkbench.test.tsx)防止旧位置覆盖手动调整 |
 | 回到文件面板 | 记住各设备的活动标签。窗口内为最近 8 台设备保留文件、Git、PR、任务标签，最近 24 个文件树偏移按连接、目录和隐藏文件选项区分 | [标签测试](../../../src/chat/dock/RightDock.test.tsx)和[滚动测试](../../../src/chat/dock/FileTreePanel.test.tsx)核对重建、换目录和换连接。不会自动启动终端或恢复搜索输入 |
 
 后台设备的分组行位置在目录可用后按连接补读一次。旧宿主不支持、请求失败或摘要缺少目标会话时，摘要仍可能与完整列表不同。浏览器回归使用模拟设备，覆盖 Chromium、Firefox 和 WebKit 中的同 ID 阅读位置、侧栏图标和顶栏布局。上述检查能证明请求顺序和恢复行为，不能估算真实 Windows 链路的提速比例。
@@ -166,13 +166,13 @@
 
 ### Windows 作为宿主升级后生效
 
-[宿主 HTTP 接口](../../../src-tauri/src/remote_web/server.rs)对模型资料库、会话窗口、会话列表三类大 JSON 响应启用协商压缩。仅对明确接受 gzip 且正文至少 32 KiB 的请求使用。小响应、设置、二进制及不声明支持的客户端沿用原格式。现有 Windows 设备仍运行旧版，以上实机数字未计入该改动。双端升级后还应复测跨网络传输字节数和首次打开耗时。
+[宿主 HTTP 接口](../../../crates/kivio-remote/src/remote_web/server.rs)对模型资料库、会话窗口、会话列表三类大 JSON 响应启用协商压缩。仅对明确接受 gzip 且正文至少 32 KiB 的请求使用。小响应、设置、二进制及不声明支持的客户端沿用原格式。现有 Windows 设备仍运行旧版，以上实机数字未计入该改动。双端升级后还应复测跨网络传输字节数和首次打开耗时。
 
 ## 第八轮桌面端、Link 与手机端联调
 
-- **设备状态。** 打开[多设备工作台](../../../src/chat/DeviceWorkbench.tsx)或手动刷新时，显示当前连接的路由、宿主报告的版本、请求往返耗时和文件实时更新能力。切项目时无需等待这次探测。Mac 开发版连到 Windows 时，远端报告 4.0.8，当前连接未开放文件实时更新。两次请求分别用时 589 ms 和 2,191 ms，包含服务端处理时间，不能用来衡量会话切换速度。
+- **设备状态。** 打开[多设备工作台](../../../src/chat/devices/DeviceWorkbench.tsx)或手动刷新时，显示当前连接的路由、宿主报告的版本、请求往返耗时和文件实时更新能力。切项目时无需等待这次探测。Mac 开发版连到 Windows 时，远端报告 4.0.8，当前连接未开放文件实时更新。两次请求分别用时 589 ms 和 2,191 ms，包含服务端处理时间，不能用来衡量会话切换速度。
 - **模型与供应商。** [桌面客户端](../../../src/data/modelDatabaseSync.ts)只在同一已验证连接内复用模型资料库的快照标识。宿主确认快照未变时返回 `null`，重启或替换资料库后重新发送。模型资料库只提供模型资料，实际可用的 CLI、供应商和额度仍要向目标设备查询。手机使用的 `mobile_catalog` 也支持协商压缩。
-- **弱网传输。** [Link](../../../crates/kivio-link-server/README.md)与[宿主](../../../src-tauri/src/kivio_link/tunnel.rs)协商后，每个 HTTP 响应有独立的 256 KiB 发送窗口。Link 每消费至少 128 KiB 补回相应额度，慢速下载只暂停自己的响应。旧版 Link 沿用原传输方式。新版 Link 给旧宿主的每条流设置独立的缓冲上限。
+- **弱网传输。** [Link](../../../crates/kivio-link-server/README.md)与[宿主](../../../crates/kivio-remote/src/kivio_link/tunnel.rs)协商后，每个 HTTP 响应有独立的 256 KiB 发送窗口。Link 每消费至少 128 KiB 补回相应额度，慢速下载只暂停自己的响应。旧版 Link 沿用原传输方式。新版 Link 给旧宿主的每条流设置独立的缓冲上限。
 - **手机恢复。** 重连先恢复当前会话、待审批事项和发送回执，任务列表等后台读取最多延后 1.5 秒。合并同设备同项目并发的 CLI 扫描。文件页只在前台订阅获授权的当前目录，350 ms 内的连续变化合并读取。旧宿主或订阅失效时每 30 秒补读，拒绝访问后停止。
 
 在本机用两个隔离的宿主和模拟模型运行直连与 Link 联调。新版宿主配新版 Link、旧开发版宿主配新版 Link、新版宿主配 v4.0.8 Link 均通过。通过两个隧道读取同一份桌面模型资料库，原始 HTTP 正文 2,427,046 字节，gzip 后分别为 259,573 和 259,480 字节。解压后逐字节一致，携带匹配的快照标识再次读取均返回 `null`。该数据只反映这份响应正文的大小。

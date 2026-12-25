@@ -160,7 +160,18 @@ impl SubAgentManager {
     pub fn interruption_epoch(&self, root: &str) -> u64 {
         self.with_interruption(root, |state| state.epoch)
     }
+}
 
+pub(crate) fn is_delegated_child_conversation(
+    app: &crate::host::AppHandle,
+    conversation_id: &str,
+) -> bool {
+    use crate::host::Manager;
+    app.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
+        .is_some_and(|queue| queue.owner(conversation_id).is_some())
+}
+
+impl SubAgentManager {
     /// Lock order: interruption state before runtime run reservations.
     pub(crate) fn with_interruption_epoch<R>(
         &self,

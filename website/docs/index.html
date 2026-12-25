@@ -422,7 +422,7 @@
       <ul>
         <li><b>BYOK（自带密钥与订阅）</b> —— 模型请求从本机直连所选供应商（支持四种原生协议与多 Key 池自动轮换），或复用本机外部 CLI 原生登录状态。</li>
         <li><b>本地优先与零钥匙串弹窗</b> —— 设置、对话、知识库索引、用量统计全部落在本机应用数据目录；敏感 OAuth / IM / 远程凭据采用 <code>0700/0600</code> 原子私有 JSON 存储（彻底杜绝操作系统钥匙串反复弹窗），并支持超 4 GiB ZIP64 WebDAV 备份。</li>
-        <li><b>开源可审计</b> —— GPL-3.0-or-later 全量开源，Rust + React 代码逐行可读。</li>
+        <li><b>开源可审计</b> —— MIT 全量开源，Rust + React 代码逐行可读。</li>
       </ul>
       <h2 id="overview-capabilities">能力总览</h2>
       <table>
@@ -484,8 +484,8 @@
         <li>第一次使用文件或 Shell 工具时，应用会请求一次「允许本对话读写文件与执行命令」授权。</li>
         <li>Stop 会中断当前生成，但已经产生的文本与工具结果会保留。</li>
       </ul>
-      <h2 id="qs-screen">第四步 · 试试屏幕工具</h2>
-      <p>按 <kbd>⌘/Ctrl+Alt+T</kbd> 唤出划词翻译，或按 <kbd>⌘/Ctrl+Shift+G</kbd> 唤出 Lens，圈选屏幕区域后直接提问。macOS 首次使用会请求辅助功能与屏幕录制权限。所有热键都是开关式且可重设，完整列表见 <a href="#/hotkeys">快捷键</a>。</p>
+      <h2 id="qs-screen">第四步 · 可选：启用屏幕工具</h2>
+      <p>屏幕辅助工具（快速翻译、选中翻译、截图翻译、替换翻译、Lens、截图标注）的热键默认留空，按需在「设置 → 快捷键」绑定后即可随时唤出（快速翻译也可直接从托盘菜单打开）。macOS 首次使用会请求辅助功能与屏幕录制权限。所有热键都是开关式且可重设，完整说明见 <a href="#/hotkeys">快捷键</a>。</p>
       <h2 id="qs-agents">第五步 · 可选：切换本地 Agent</h2>
       <p>打开聊天窗口的运行时选择器，选中已配置的本机 CLI。外部代理使用自己的登录和配置，输出显示在当前对话中。详见<a href="#/local-agents">聊天运行时</a>。</p>
     </article>
@@ -973,7 +973,7 @@
       <h1>划词翻译</h1>
       <p class="lead">全局热键唤出，流式出译文，提交即回填原应用。空闲仅 ~50MB。</p>
       <h2 id="tr-usage">使用</h2>
-      <p>默认热键 <kbd>⌘/Ctrl+Alt+T</kbd>（<code>CommandOrControl+Alt+T</code>）在鼠标位置唤出一个极简翻译窗口；再按一次或按 <kbd>Esc</kbd> 关闭。输入停顿 600ms 后自动发起翻译请求，结果流式显示。</p>
+      <p>快速翻译热键默认留空，可在「设置 → 快捷键」按需绑定（也可直接从系统托盘菜单打开）。按下热键会在鼠标位置唤出一个极简翻译窗口；再按一次或按 <kbd>Esc</kbd> 关闭。输入停顿 600ms 后自动发起翻译请求，结果流式显示。</p>
       <p>翻译结果上按 <kbd>Enter</kbd> 提交：译文会写入系统剪贴板，窗口立即销毁（不是隐藏，回收内存）；如果开启了「自动粘贴」，还会在 600ms 后模拟一次粘贴快捷键，把译文直接贴回你刚才所在的应用（macOS 需要辅助功能权限）。</p>
       <h2 id="tr-prompt">自定义提示词</h2>
       <p>设置里可以自定义翻译提示词模板，支持 <code>{lang}</code>（目标语言）和 <code>{text}</code>（待译文本）两个占位符；留空则使用内置默认模板 —— 要求完整直译、不改写不摘要、保留 LaTeX 公式、不加多余空行和评论。翻译单独使用「翻译」功能自己的服务商与模型设置，与聊天、Lens 等功能互不影响。</p>
@@ -984,7 +984,7 @@
       <h1>Lens 取景</h1>
       <p class="lead">圈选屏幕任意区域或窗口，画面直接进入视觉对话。</p>
       <h2 id="lens-capture">窗口与区域捕获</h2>
-      <p>默认热键 <kbd>⌘/Ctrl+Shift+G</kbd> 唤出一个全屏透明取景层，支持两种捕获方式：</p>
+      <p>Lens 取景热键默认留空，在「设置 → 快捷键」按需绑定后即可唤出一个全屏透明取景层，支持两种捕获方式：</p>
       <ul>
         <li><b>悬停高亮</b> —— 鼠标移到某个应用窗口上会自动高亮整个窗口，松开鼠标（不拖拽）即捕获该窗口（macOS 支持窗口枚举；Windows 上以拖拽区域为主）。</li>
         <li><b>拖拽圈选</b> —— 按住拖出一个矩形区域，松开即捕获该区域画面。</li>
@@ -1000,7 +1000,7 @@
       <h1>截图翻译与 OCR</h1>
       <p class="lead">三种 OCR 引擎，任何环境可用。</p>
       <h2 id="ocr-engines">引擎选择</h2>
-      <p>三个独立的截图翻译热键：<kbd>⌘/Ctrl+Shift+A</kbd>（截图翻译）、<kbd>⌘/Ctrl+Shift+T</kbd>（翻译当前选中文字）、<kbd>⌘/Ctrl+Shift+R</kbd>（原位替换翻译，直接把译文叠加在原文上方）。</p>
+      <p>支持三个独立的截图与划词翻译热键：截图翻译、翻译当前选中文字、原位替换翻译（直接把译文叠加在原文上方）。三者默认均留空，可在「设置 → 快捷键」中按需单独绑定。</p>
       <table>
         <thead><tr><th>引擎</th><th>说明</th></tr></thead>
         <tbody>
@@ -1071,16 +1071,11 @@
       <table>
         <thead><tr><th>功能</th><th>默认组合</th><th>作用</th></tr></thead>
         <tbody>
-          <tr><td>打开 / 关闭聊天窗口</td><td><code>⌘/Ctrl+Shift+K</code> / <code>⌘/Ctrl+Shift+W</code></td><td>打开或关闭客户端窗口</td></tr>
-          <tr><td>截图标注</td><td><code>⌘/Ctrl+Shift+S</code></td><td>截取屏幕并标注</td></tr>
-          <tr><td>快速翻译</td><td><code>⌘/Ctrl+Alt+T</code></td><td>打开/关闭悬浮翻译窗口</td></tr>
-          <tr><td>Lens 取景</td><td><code>⌘/Ctrl+Shift+G</code></td><td>打开/关闭 Lens 屏幕取景问答</td></tr>
-          <tr><td>截图翻译</td><td><code>⌘/Ctrl+Shift+A</code></td><td>截取一块屏幕区域并翻译</td></tr>
-          <tr><td>选中文字翻译</td><td><code>⌘/Ctrl+Shift+T</code></td><td>直接翻译当前选中的文字，不截图</td></tr>
-          <tr><td>原位替换翻译</td><td><code>⌘/Ctrl+Shift+R</code></td><td>圈选区域，译文直接叠加在原文位置上</td></tr>
+          <tr><td>打开聊天窗口</td><td><code>⌘/Ctrl+Shift+K</code></td><td>打开或切回 AI 客户端主窗口</td></tr>
+          <tr><td>关闭聊天窗口</td><td><code>⌘/Ctrl+Shift+W</code></td><td>关闭客户端窗口</td></tr>
         </tbody>
       </table>
-      <p>表中为正式版的默认值。可在设置中修改或清空热键；Kivio Dev 的全局热键初始为空。</p>
+      <p>正式版默认仅绑定上述主窗口开关热键；可选屏幕辅助工具（快速翻译、选中文字翻译、截图翻译、原位替换翻译、Lens 取景、截图标注）默认留空，可在「设置 → 快捷键」按需配置，已有旧版升级用户保存的热键会继续保留。Kivio Dev 的全局热键初始全部为空。</p>
       <h2 id="hk-custom">自定义</h2>
       <p>设置面板里点击热键输入框，直接按下想要的组合键即可录制，无需手动输入字符串。修饰键的常见写法（<code>cmd</code>/<code>command</code>、<code>ctrl</code>/<code>control</code>、<code>opt</code>/<code>option</code>/<code>alt</code> 等）都会被自动规范化成统一形式，不用担心大小写或别名问题。</p>
       <p>保存前会做重复检测，如果新组合和另一个已启用的热键冲突，会在输入框旁提示冲突对象。留空即可完全禁用某个热键。</p>
@@ -1525,7 +1520,7 @@ function applyDocsLang(lang) {
       <ul>
         <li><b>Bring Your Own Subscriptions</b> — Model requests connect directly from your machine using your existing API keys or authenticated local CLI subscriptions, with zero token resale or quota caps.</li>
         <li><b>Local-First &amp; Zero OS Keychain Popups</b> — Threads, SQLite knowledge indexes, and metrics live in your local app data directory; sensitive OAuth, IM, and remote credentials are stored in atomic <code>0700/0600</code> private JSON files so macOS Keychain prompts never interrupt rebuilds or updates.</li>
-        <li><b>Fully Open Source</b> — Licensed under GPL-3.0-or-later across the entire Rust workspace and React frontend.</li>
+        <li><b>Fully Open Source</b> — Licensed under MIT across the entire Rust workspace and React frontend.</li>
       </ul>
       <h2 id="overview-capabilities">Capabilities Index</h2>
       <table>

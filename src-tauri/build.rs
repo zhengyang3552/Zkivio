@@ -1,5 +1,5 @@
 #[cfg(not(feature = "desktop"))]
-#[path = "src/remote_web/embed.rs"]
+#[path = "../crates/kivio-remote/src/embed.rs"]
 mod embed;
 
 #[cfg(feature = "desktop")]
@@ -27,59 +27,6 @@ fn main() {
         "unsupported Kivio identity"
     );
     println!("cargo:rustc-env=KIVIO_APP_IDENTIFIER={identifier}");
-
-    // Share package discovery with Vite: every bundled manifest is included in the native catalog.
-    println!("cargo:rerun-if-changed=../extensions");
-    let mut ids = Vec::new();
-    for entry in std::fs::read_dir("../extensions").expect("extension directory") {
-        let manifest = entry.expect("extension entry").path().join("manifest.json");
-        if !manifest.is_file() {
-            continue;
-        }
-        let data: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&manifest).unwrap()).expect("extension manifest");
-        let id = data["id"].as_str().expect("extension id");
-        assert!(data["apiVersion"] == 1, "unsupported extension API: {id}");
-        assert!(
-            id.starts_with(|c: char| c.is_ascii_lowercase())
-                && id
-                    .chars()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
-            "invalid extension id"
-        );
-        assert!(
-            !ids.contains(&id.to_owned()),
-            "duplicate extension id: {id}"
-        );
-        ids.push(id.to_owned());
-    }
-    ids.sort();
-    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-    std::fs::write(
-        out.join("extension_ids.json"),
-        serde_json::to_vec(&ids).unwrap(),
-    )
-    .unwrap();
-
-    // Embed the shipped expert profiles in every desktop binary, including portable builds.
-    let directory = std::path::Path::new("resources/experts");
-    println!("cargo:rerun-if-changed={}", directory.display());
-    let mut experts = Vec::new();
-    for entry in std::fs::read_dir(directory).expect("expert directory") {
-        let path = entry.expect("expert entry").path();
-        if path.extension().is_some_and(|ext| ext == "json") {
-            let bytes = std::fs::read(&path).expect("expert file");
-            let expert: serde_json::Value = serde_json::from_slice(&bytes)
-                .unwrap_or_else(|error| panic!("invalid expert {}: {error}", path.display()));
-            experts.push(expert);
-        }
-    }
-    experts.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
-    std::fs::write(
-        out.join("experts.json"),
-        serde_json::to_vec(&experts).unwrap(),
-    )
-    .unwrap();
 
     #[cfg(feature = "desktop")]
     build_desktop();
@@ -124,7 +71,7 @@ fn build_desktop() {
     let target_dir = out_dir.ancestors().nth(3).expect("Cargo output directory");
     for (source, target) in [
         ("resources/skills", "skills"),
-        ("resources/word", "word"),
+        ("resources/plugins", "plugins"),
         ("../docs/licenses", "licenses"),
     ] {
         println!("cargo:rerun-if-changed={source}");

@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { api } from '../../api/tauri'
+import * as appNoticeStore from '../../components/appNoticeStore'
 import type { BotSummary, BotUsageReport, VaultSecretMeta } from '../../api/botContracts'
 import { BotPagesPanel } from './BotPagesPanel'
 import { BotSettingsPanel } from './BotSettingsPanel'
@@ -8,7 +9,7 @@ import { BotUsageSection } from './BotUsageSection'
 import { BotVaultSection } from './BotVaultSection'
 import { setBotsSnapshotLocal } from './botsStore'
 
-vi.mock('../knowledgeBase', () => ({
+vi.mock('../knowledge/knowledgeBase', () => ({
   kbListLibraries: vi.fn(async () => []),
   onKbIndex: vi.fn(async () => () => {}),
 }))
@@ -21,7 +22,7 @@ vi.mock('./BotRuntimeFields', () => ({
   BotRuntimeFields: () => <div data-testid="bot-runtime-fields" />,
 }))
 
-vi.mock('../HtmlFrame', () => ({
+vi.mock('../markdown/HtmlFrame', () => ({
   HtmlFrame: ({ src, title, onSendPrompt }: { src: string | null; title?: string; onSendPrompt?: (p: string) => void }) => (
     <div data-testid="html-frame" data-src={src ?? ''} data-title={title ?? ''}>
       <button type="button" onClick={() => onSendPrompt?.('refresh page')}>
@@ -296,5 +297,17 @@ describe('Bot Upgrades UI', () => {
       'data-src',
       'http://127.0.0.1:43210/preview/prev_second',
     )
+  })
+
+  it('surfaces initial botsVaultList() errors via notifyError instead of showing No local secrets', async () => {
+    const notifySpy = vi.spyOn(appNoticeStore, 'notifyError')
+    vi.mocked(api.botsVaultList).mockRejectedValueOnce(new Error('vault file unreadable'))
+
+    render(<BotVaultSection botId="bot_alpha" active lang="zh" />)
+
+    await waitFor(() => expect(notifySpy).toHaveBeenCalledWith('vault file unreadable'))
+    expect(screen.getByText(/读取凭据列表失败/)).toBeVisible()
+    expect(screen.queryByText(/暂无本地凭据/)).toBeNull()
+    notifySpy.mockRestore()
   })
 })

@@ -10,7 +10,7 @@
   :where(input, textarea, [contenteditable=""], [contenteditable="true"],
     [contenteditable="plaintext-only"], .ProseMirror, pre, code, .prose,
     .chat-reading-content, .chat-markdown, .chat-user-bubble, .translator-result,
-    .reading-app .textLayer, .kv-notice-copy) {
+    .kv-notice-copy) {
     -webkit-user-select: text;
     user-select: text;
   }

@@ -23,6 +23,7 @@ pub struct BudgetDecision {
     pub summarize: bool,
     pub blocked: bool,
     pub before: usize,
+    pub anchored: bool,
     pub budget: usize,
     pub trigger: &'static str,
     pub rapid_refills: u32,
@@ -34,6 +35,7 @@ fn post_compaction_limit(budget: usize) -> usize {
 
 /// Room for history on the main request, independent of the summarizer's model.
 /// A custom threshold can trigger early without proportionally shrinking the tail.
+#[derive(Clone, Copy)]
 pub struct HistoryBudget<'a> {
     pub(super) request: usize,
     pub(super) limit: usize,
@@ -85,7 +87,6 @@ impl BudgetState {
         let budget = threshold
             .unwrap_or_else(|| request_context_budget(window, max_output))
             .min(hard_limit);
-        let hard_pressure = full > hard_limit;
         let force = matches!(reason, ContextReason::Overflow);
         let (anchor, trailing) = if pruned {
             (None, 0)
@@ -105,9 +106,9 @@ impl BudgetState {
         } else {
             (None, 0)
         };
-        let before = crate::model::context_usage::effective_context_tokens(anchor, trailing, full)
-            .0
-            .max(full);
+        let (before, anchored) =
+            crate::model::context_usage::effective_context_tokens(anchor, trailing, full);
+        let hard_pressure = before > hard_limit;
         let rapid_refills = if self
             .last_compacted_round
             .is_some_and(|round| run.completed_tool_rounds.saturating_sub(round) < 3)
@@ -126,6 +127,7 @@ impl BudgetState {
             // threshold alone says nothing about whether the request can fit.
             blocked: hard_pressure,
             before,
+            anchored,
             budget,
             trigger: if force || hard_pressure {
                 "reactive"
@@ -136,7 +138,7 @@ impl BudgetState {
         }
     }
     pub fn accepts(&self, before: usize, after: usize, budget: usize) -> bool {
-        after < before && after <= post_compaction_limit(budget)
+        after < before && after <= budget
     }
     pub fn failed(&mut self) {
         self.failures = self.failures.saturating_add(1);
@@ -286,9 +288,12 @@ impl SessionPolicy for BudgetContextPolicy {
                         progress.compaction("failed", Some(decision.trigger), None);
                     }
                 }
-                Err(kind) if kind != crate::model::ModelErrorKind::Cancelled => {
+                Err(error) if !error.is_cancelled() => {
                     self.state.failed();
-                    progress.compaction("failed", Some(decision.trigger), None);
+                    progress.compaction_failed(
+                        Some(decision.trigger),
+                        (!error.message.is_empty()).then_some(error.message.as_str()),
+                    );
                 }
                 Err(_) => {
                     progress.compaction("interrupted", Some(decision.trigger), None);
@@ -368,5 +373,90 @@ mod tests {
         assert!(!soft.blocked);
         assert!(assess(ContextReason::BeforeRequest, 61_000).blocked);
         assert!(assess(ContextReason::Overflow, 9_000).summarize);
+    }
+
+    #[test]
+    fn provider_reported_anchor_past_hard_limit_forces_compaction_despite_low_char_estimate_and_prior_failures(
+    ) {
+        let mut state = BudgetState::new(3, Some(292_200), 0);
+        let history = [
+            RuntimeMessage::from("task"),
+            RuntimeMessage::text(crate::model::ModelRole::Assistant, "answer"),
+            RuntimeMessage::from("follow-up"),
+        ];
+        let run = ContextSnapshot {
+            history: &history,
+            tools: &[],
+            last_step_usage: None,
+            runtime_len_at_last_call: 0,
+            initial_anchor_valid: true,
+            completed_tool_rounds: 0,
+        };
+        // Mirrors real 272k overflow where provider-reported usage is 292.2k (107.4%)
+        // while local character heuristic (`full = 267_600`) stays below `hard_limit` (267_904).
+        let decision = state.assess(
+            ContextReason::BeforeRequest,
+            &run,
+            272_000,
+            128_000,
+            Some(231_200),
+            "openai_responses",
+            267_600,
+            false,
+        );
+        assert!(decision.blocked);
+        assert!(decision.summarize);
+        assert_eq!(decision.trigger, "reactive");
+        assert_eq!(decision.before, 292_200);
+        assert!(decision.anchored);
+        state.applied(0, decision.rapid_refills);
+        assert_eq!(state.failures, 0);
+    }
+
+    #[test]
+    fn valid_reported_usage_strictly_wins_over_inflated_char_estimate_and_zero_falls_back() {
+        let history = [
+            RuntimeMessage::from("task"),
+            RuntimeMessage::text(crate::model::ModelRole::Assistant, "answer"),
+            RuntimeMessage::from("follow-up"),
+        ];
+        let anchored_run = ContextSnapshot {
+            history: &history,
+            tools: &[],
+            last_step_usage: None,
+            runtime_len_at_last_call: 0,
+            initial_anchor_valid: true,
+            completed_tool_rounds: 0,
+        };
+        let state = BudgetState::new(0, Some(120_000), 1_500);
+        let decision = state.assess(
+            ContextReason::BeforeRequest,
+            &anchored_run,
+            272_000,
+            16_384,
+            Some(231_200),
+            "openai_responses",
+            310_000,
+            false,
+        );
+        assert!(decision.anchored);
+        assert_eq!(decision.before, 121_500);
+        assert!(!decision.summarize);
+        assert!(!decision.blocked);
+
+        let zero_state = BudgetState::new(0, Some(0), 0);
+        let fallback = zero_state.assess(
+            ContextReason::BeforeRequest,
+            &anchored_run,
+            272_000,
+            16_384,
+            Some(231_200),
+            "openai_responses",
+            245_000,
+            false,
+        );
+        assert!(!fallback.anchored);
+        assert_eq!(fallback.before, 245_000);
+        assert!(fallback.summarize);
     }
 }

@@ -21,7 +21,10 @@ describe('ConversationLoadingState', () => {
   it('explains a long wait without covering a retained conversation', () => {
     const cold = render(<ConversationLoadingState />)
     act(() => { vi.advanceTimersByTime(2000) })
-    expect(cold.getByText('正在等待设备响应…')).toBeVisible()
+    const hint = cold.getByText('正在等待设备响应…')
+    expect(hint).toBeVisible()
+    // Detach the delayed hint from flex flow so appearing at 2s never shifts the centered logo upward.
+    expect(hint).toHaveClass('absolute')
     cold.unmount()
     const preview = render(<ConversationLoadingState retained />)
     act(() => { vi.advanceTimersByTime(2000) })

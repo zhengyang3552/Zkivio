@@ -87,6 +87,21 @@ describe('environment-scoped navigation', () => {
     setup('/#chat/old', desktop ? [a, b] : [a], desktop)
     expect([scope(), location.hash]).toEqual([a, '#chat/old'])
   })
+
+  it('still fires hashchange for same-owner navigation when ?env is absent', async () => {
+    const registry = setup('/?env=local+%2B+1#chat/first', [a, b], true)
+    // Strip ?env without changing editorOwner so same-owner navigation must reconcile the URL and still fire hashchange.
+    history.replaceState(null, '', '/#chat/first')
+    const onHashChange = vi.fn()
+    window.addEventListener('hashchange', onHashChange)
+    try {
+      openEnvironmentRoute(registry, a, '#chat/second')
+      expect([scope(), location.hash, editorOwner(registry)]).toEqual([a, '#chat/second', a])
+      await vi.waitFor(() => expect(onHashChange).toHaveBeenCalledTimes(1))
+    } finally {
+      window.removeEventListener('hashchange', onHashChange)
+    }
+  })
 })
 
 describe('targeted workbench requests', () => {

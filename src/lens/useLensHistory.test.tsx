@@ -85,6 +85,7 @@ describe('useLensHistory', () => {
 
     await act(async () => { commitImage(); releaseNew('new thumbnail'); await newest })
     expect(result.current.items[0]).toMatchObject({
+      imageId: 'a',
       imagePreview: 'new thumbnail', messages: [{ role: 'assistant', content: 'final error' }],
     })
     await act(async () => { releaseOld('old thumbnail'); await old })
@@ -107,5 +108,22 @@ describe('useLensHistory', () => {
       expect(lensCommitImageToHistory).toHaveBeenCalledOnce()
       expect(result.current.items[0].imagePreview).toBe('')
     } finally { log.mockRestore() }
+  })
+
+  it('does not spuriously delete on mount when persisted imageId differs from item.id and deletes imageId on eviction', async () => {
+    loadHistoryFromStorage.mockReturnValue([
+      { ...item('hist-0'), imageId: 'img-0' },
+      { ...item('hist-1'), imageId: 'img-1' },
+    ])
+    const { result } = renderHook(() => useLensHistory())
+
+    expect(lensDeleteHistoryImage).not.toHaveBeenCalled()
+
+    act(() => result.current.upsert({ ...item('hist-2'), imageId: 'img-2' }))
+
+    await waitFor(() => expect(lensDeleteHistoryImage).toHaveBeenCalledWith('img-1'))
+    expect(lensDeleteHistoryImage).toHaveBeenCalledTimes(1)
+    expect(lensDeleteHistoryImage).not.toHaveBeenCalledWith('hist-1')
+    expect(lensDeleteHistoryImage).not.toHaveBeenCalledWith('hist-0')
   })
 })

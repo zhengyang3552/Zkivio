@@ -25,9 +25,16 @@ export type CliInstallInfoEntry = {
   /** 最近一次检查完成的时间；从未检查过为 `null`。 */
   checkedAt: number | null
   failed: boolean
+  error: string | null
 }
 
-const EMPTY_ENTRY: CliInstallInfoEntry = { info: null, checking: false, checkedAt: null, failed: false }
+const EMPTY_ENTRY: CliInstallInfoEntry = {
+  info: null,
+  checking: false,
+  checkedAt: null,
+  failed: false,
+  error: null,
+}
 /** 这段时间内重复打开同一个 CLI 不再重查。 */
 const FRESH_MS = 5 * 60_000
 /** 后端的安装计划 10 分钟过期；留出余量，超过就先换一份新的再执行。 */
@@ -69,6 +76,7 @@ export function checkCliInstallInfo(
   if (
     !force &&
     !current.failed &&
+    current.info?.latestVersion != null &&
     current.checkedAt !== null &&
     Date.now() - current.checkedAt < FRESH_MS
   ) {
@@ -76,14 +84,16 @@ export function checkCliInstallInfo(
   }
   const task = Promise.resolve().then(async () => {
     let info: ExternalCliInstallInfo | null = null
+    let error: string | null = null
     try {
       if (rescan) await rescan()
       info = await externalCliSettingsApi.externalCliInstallInfo(agentId)
-    } catch {
+    } catch (err) {
       info = null
+      error = err instanceof Error ? err.message : String(err)
     }
     pending.delete(agentId)
-    write(agentId, { info, checking: false, checkedAt: Date.now(), failed: info === null })
+    write(agentId, { info, checking: false, checkedAt: Date.now(), failed: info === null, error })
   })
   pending.set(agentId, task)
   write(agentId, { ...current, checking: true })
@@ -199,7 +209,7 @@ export async function runCliInstall(
   write(agentId, { ...entry, info: { ...info, planId: null } })
   await startCliInstall(agentId, planId, {
     install: (id, plan) => externalCliSettingsApi.externalCliInstall(id, plan),
-    // 版本检查读取探测缓存，安装后先重新探测，再生成计划。
-    afterDone: (id, cancelled) => checkCliInstallInfo(id, true, cancelled ? undefined : () => reloadAgents(true)),
+    // 后端在安装/更新结束前已原地重探该 CLI 并回写缓存，这里用缓存态同步列表即可，不再触发 10-CLI 全量重扫。
+    afterDone: (id, cancelled) => checkCliInstallInfo(id, true, cancelled ? undefined : () => reloadAgents(false)),
   })
 }

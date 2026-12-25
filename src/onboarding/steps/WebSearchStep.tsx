@@ -198,17 +198,6 @@ export function WebSearchStep({ t, lang, settings, onChange }: WebSearchStepProp
             }}
           />
         </OnboardingFormRow>
-        <OnboardingFormRow label={t.webSearchLensSection} hint={t.lensWebSearchHint}>
-          <Toggle
-            checked={ready && webSearch.enabled}
-            disabled={!ready}
-            ariaLabel={t.webSearchLensSection}
-            onChange={(enabled) => {
-              if (!ready) return
-              updateWebSearch({ enabled })
-            }}
-          />
-        </OnboardingFormRow>
       </OnboardingBlock>
     </OnboardingStepFrame>
   )

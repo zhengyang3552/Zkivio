@@ -33,7 +33,7 @@ export function CompactionDivider({ boundary, lang = 'zh' }: CompactionDividerPr
     lines.push(`${t.contextCompactionFreed}: ${Math.max(0, tokens.before - tokens.after).toLocaleString('en-US')}`)
   }
   const tooltip = [
-    `${t.contextCompactionDivider} (${trigger})`,
+    `${t.contextCompactionDivider} · ${trigger}`,
     lines.join('\n'),
     formatDurationHint(record),
   ].filter(Boolean).join('\n\n')
@@ -41,9 +41,9 @@ export function CompactionDivider({ boundary, lang = 'zh' }: CompactionDividerPr
   return (
     <TimelineDivider data-compaction-divider-id={record.id}
       title={tooltip} label={t.contextCompactionDividerAria}>
-      <Minimize2 size={14} aria-hidden="true" />
-      <span>{t.contextCompactionDivider}</span>
-      {hasPair && <span className="chat-compaction-divider-arrow">
+      <Minimize2 size={14} className="shrink-0" aria-hidden="true" />
+      <span className="truncate">{t.contextCompactionDivider}</span>
+      {hasPair && <span className="chat-compaction-divider-arrow shrink-0">
         {formatTokens(tokens.before)} → {formatTokens(tokens.after)}
       </span>}
     </TimelineDivider>

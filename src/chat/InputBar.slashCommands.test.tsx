@@ -1,12 +1,14 @@
 import { render } from '../test/renderWithNotices'
 import { act, fireEvent, screen, waitFor } from '@testing-library/react'
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { selectEnvironmentView } from '../api/environmentView'
 import { InputBar } from './InputBar'
 import { setBotsSnapshotLocal } from './bots/botsStore'
-import { clearComposerPluginsLocal, type ComposerPluginItem } from './composerPluginsStore'
+import { clearComposerPluginsLocal, type ComposerPluginItem } from './composer/composerPluginsStore'
+import { clearComposerConversationsLocal, setComposerConversationsLocal } from './composer/composerConversationsStore'
 import { getComposerDraft, setComposerDraft } from './composerDraft'
 import { dockApi } from './dock/api'
-import type { ExternalCliSlashCommandDto } from './externalCliSlashCommands'
+import type { ExternalCliSlashCommandDto } from './composer/externalCliSlashCommands'
 import { useState } from 'react'
 import type { AgentPlanMode, PendingAttachment } from './types'
 
@@ -19,19 +21,23 @@ const cli = vi.hoisted(() => ({
   plugins: [] as ComposerPluginItem[],
   list: vi.fn<(agent: string, conversationId?: string | null, projectId?: string | null) => Promise<{ commands: ExternalCliSlashCommandDto[] }>>(),
   listPlugins: vi.fn<(agent?: string | null, conversationId?: string | null, projectId?: string | null) => Promise<ComposerPluginItem[]>>(),
+  searchConversations: vi.fn<(query: string, limit?: number) => Promise<Array<{ id: string; title: string; preview?: string; updated_at?: number }>>>(),
 }))
 beforeEach(() => {
   setBotsSnapshotLocal({ bots: [] })
   clearComposerPluginsLocal()
+  clearComposerConversationsLocal()
   cli.commands = [{ name: 'compact', slash: '/compact' }]
   cli.plugins = []
   cli.list.mockReset().mockImplementation(async () => ({ commands: cli.commands }))
   cli.listPlugins.mockReset().mockImplementation(async () => cli.plugins)
+  cli.searchConversations.mockReset().mockResolvedValue([])
 })
 vi.mock('./api', () => ({ chatApi: {
   getProjects: () => Promise.resolve([]),
   listExternalCliSlashCommands: cli.list,
   listComposerPlugins: cli.listPlugins,
+  searchConversations: cli.searchConversations,
 } }))
 
 beforeAll(() => {
@@ -490,10 +496,122 @@ describe('InputBar with real command editor', () => {
     fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' })
     await waitFor(() => expect(send).toHaveBeenCalledWith('@Figma 检查设计稿尺寸', [], expect.anything()))
 
-    // Built-in Kivio Agent needs_auth MCP item navigates to MCP settings
+    // Built-in Kivio Agent needs_auth MCP item navigates to MCP center
     rerender(<InputBar onSend={send} conversationId="plugin-mentions-builtin" />)
     paste('@Git')
     fireEvent.click(await screen.findByRole('option', { name: 'GitHub' }))
-    expect(window.location.hash).toBe('#chat/settings?tab=plugins&section=mcp')
+    expect(window.location.hash).toBe('#chat/mcp')
+  })
+
+  it('lists conversations in @ menu, excludes current chat, supports remote search, inserts inline chips, and sends canonical tokens', async () => {
+    setComposerConversationsLocal([
+      { id: 'conv_current', title: '当前对话', updatedAt: 300 },
+      { id: 'conv_arch', title: '架构评审方案', preview: '讨论存储架构', updatedAt: 200 },
+      { id: 'conv_archived', title: '已归档对话', archived: true, updatedAt: 250 },
+    ])
+    cli.searchConversations.mockResolvedValue([
+      { id: 'conv_old', title: '支付幂等改造', preview: '历史深入讨论', updated_at: 50 },
+    ])
+
+    const send = vi.fn().mockResolvedValue(true)
+    render(<InputBar onSend={send} conversationId="conv_current" />)
+
+    paste('@')
+    const archOpt = await screen.findByRole('option', { name: '架构评审方案' })
+    expect(archOpt).toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: '当前对话' })).toBeNull()
+    expect(screen.queryByRole('option', { name: '已归档对话' })).toBeNull()
+
+    fireEvent.click(archOpt)
+    const archChip = screen.getByRole('textbox').querySelector('[data-conversation-mention="conv_arch"]')
+    expect(archChip).not.toBeNull()
+    expect(archChip).toHaveTextContent('架构评审方案')
+    expect(archChip).not.toHaveTextContent('chat:conv_arch')
+
+    paste('并结合 @幂等')
+    const oldOpt = await screen.findByRole('option', { name: '支付幂等改造' })
+    fireEvent.click(oldOpt)
+    const oldChip = screen.getByRole('textbox').querySelector('[data-conversation-mention="conv_old"]')
+    expect(oldChip).not.toBeNull()
+    expect(oldChip).toHaveTextContent('支付幂等改造')
+
+    paste('输出总结')
+    fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' })
+    await waitFor(() => expect(send).toHaveBeenCalledWith(
+      '@[架构评审方案](chat:conv_arch) 并结合 @[支付幂等改造](chat:conv_old) 输出总结',
+      [],
+      expect.anything(),
+    ))
+  })
+
+  it('reuses external CLI slash commands across same-project conversations and isolates them per device session', async () => {
+    const winSession = {}
+    const macSession = {}
+    cli.commands = [{ name: 'deploy', slash: '/deploy' }]
+    selectEnvironmentView('win', false, winSession)
+    try {
+      const props = {
+        onSend: vi.fn(),
+        usesExternalRuntime: true,
+        externalAgentName: 'claude',
+        projectId: 'proj-shared',
+      }
+      const { rerender, unmount } = render(<InputBar {...props} conversationId="conv-1" />)
+      paste('/dep')
+      expect(await screen.findByRole('option', { name: /^deploy\b/ })).toBeInTheDocument()
+      expect(cli.list).toHaveBeenCalledTimes(1)
+
+      // Another conversation in the same project on the same device reuses the cached slash catalog.
+      rerender(<InputBar {...props} conversationId="conv-2" />)
+      fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Escape' })
+      paste('/dep')
+      expect(await screen.findByRole('option', { name: /^deploy\b/ })).toBeInTheDocument()
+      expect(cli.list).toHaveBeenCalledTimes(1)
+
+      // Switching to another device isolates the slash catalog and queries that device.
+      unmount()
+      cli.commands = [{ name: 'mac-only', slash: '/mac-only' }]
+      selectEnvironmentView('mac', false, macSession)
+      render(<InputBar {...props} conversationId="conv-mac" />)
+      paste('/mac')
+      expect(await screen.findByRole('option', { name: /^mac-only\b/ })).toBeInTheDocument()
+      expect(screen.queryByRole('option', { name: /^deploy\b/ })).toBeNull()
+      expect(cli.list).toHaveBeenCalledTimes(2)
+    } finally {
+      selectEnvironmentView('', true)
+    }
+  })
+
+  it('isolates @plugin mentions per device session and restores the previous device cache on return', async () => {
+    const winSession = {}
+    const macSession = {}
+    selectEnvironmentView('win', false, winSession)
+    cli.plugins = [{ id: 'p-win', name: 'WinPlugin', kind: 'plugin', status: 'connected', settingsTarget: 'plugins' }]
+    try {
+      const first = render(<InputBar onSend={vi.fn()} conversationId="conv-win" />)
+      paste('@Win')
+      expect(await screen.findByRole('option', { name: /WinPlugin/ })).toBeInTheDocument()
+      const winCalls = cli.listPlugins.mock.calls.length
+      first.unmount()
+
+      // Switch to mac: must not leak WinPlugin.
+      cli.plugins = [{ id: 'p-mac', name: 'MacPlugin', kind: 'plugin', status: 'connected', settingsTarget: 'plugins' }]
+      selectEnvironmentView('mac', false, macSession)
+      const second = render(<InputBar onSend={vi.fn()} conversationId="conv-mac" />)
+      paste('@')
+      expect(await screen.findByRole('option', { name: /MacPlugin/ })).toBeInTheDocument()
+      expect(screen.queryByRole('option', { name: /WinPlugin/ })).toBeNull()
+      second.unmount()
+
+      // Return to still-live win session: WinPlugin is immediately restored from its own session cache.
+      selectEnvironmentView('win', false, winSession)
+      const back = render(<InputBar onSend={vi.fn()} conversationId="conv-win-2" />)
+      paste('@Win')
+      expect(await screen.findByRole('option', { name: /WinPlugin/ })).toBeInTheDocument()
+      expect(cli.listPlugins.mock.calls.length).toBeLessThanOrEqual(winCalls + 1)
+      back.unmount()
+    } finally {
+      selectEnvironmentView('', true)
+    }
   })
 })

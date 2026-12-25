@@ -29,6 +29,7 @@ import {
   XCircle,
 } from 'lucide-react'
 import type { AutomationMeta } from '../../api/automationContracts'
+import { isRemoteWebSession } from '../../api/remoteBridge'
 import { api } from '../../api/tauri'
 import type {
   BotItem,
@@ -38,6 +39,7 @@ import type {
   BotItemStatus,
 } from '../../api/botContracts'
 import { Button, IconButton } from '../../components/Button'
+import { pushEscapeHandler } from '../../components/escapeStack'
 import { Input, SearchInput, Select, TextArea } from '../../settings/public/controls'
 import { notifyError } from '../../components/appNoticeStore'
 import type { Lang } from '../../components/i18n'
@@ -307,8 +309,8 @@ function formatItemEvent(ev: BotItemEvent, zh: boolean): string {
     case 'made': {
       const st = typeof data.status === 'string' ? statusLabel(data.status, zh) : ''
       return zh
-        ? `${actorName}创建事项${st ? `（${st}）` : ''}`
-        : `${actorName} created item${st ? ` (${st})` : ''}`
+        ? `${actorName}创建事项${st ? ` · ${st}` : ''}`
+        : `${actorName} created item${st ? ` · ${st}` : ''}`
     }
     case 'status': {
       const to = typeof data.to === 'string' ? statusLabel(data.to, zh) : ''
@@ -323,7 +325,7 @@ function formatItemEvent(ev: BotItemEvent, zh: boolean): string {
         return zh ? `你已完成拍板：${joined}` : `You answered: ${joined}`
       }
       if (data.answers && typeof data.answers === 'object') {
-        const note = typeof data.note === 'string' && data.note ? `（${data.note}）` : ''
+        const note = typeof data.note === 'string' && data.note ? ` · ${data.note}` : ''
         return zh ? `你已完成拍板${note}` : `You answered${note}`
       }
       const body = typeof data.body === 'string' ? data.body : ''
@@ -367,44 +369,61 @@ function ItemLinksRow({
   onOpenConversation?: (id: string) => void
 }) {
   if (links.length === 0) return null
+  const remoteWeb = isRemoteWebSession()
   return (
     <div className="flex flex-wrap gap-1.5">
-      {links.map((link, idx) => (
-        <button
-          key={`${link.kind}-${link.ref}-${idx}`}
-          type="button"
-          onClick={() => {
-            if (link.kind === 'delegation') {
-              onOpenConversation?.(link.targetConversationId || link.ref)
-            } else if (link.kind === 'schedule') {
-              window.location.hash = `#chat/schedules/${encodeURIComponent(link.ref)}`
-            } else if (link.kind === 'automation') {
-              window.location.hash = `#chat/automations/${encodeURIComponent(link.ref)}`
-            } else if (link.kind === 'file') {
-              const targetPath = resolveFileLinkPath(link.ref, homePath)
-              void api.openLocalFile(targetPath).catch((err) => notifyError(botErrorMessage(err)))
-            } else if (link.kind === 'url') {
-              if (/^https?:\/\//i.test(link.ref.trim())) {
-                window.open(link.ref.trim(), '_blank', 'noopener,noreferrer')
+      {links.map((link, idx) => {
+        const icon = link.kind === 'delegation' ? (
+          <GitFork size={11} className="shrink-0 text-blue-500" />
+        ) : link.kind === 'schedule' ? (
+          <Clock size={11} className="shrink-0 text-violet-500" />
+        ) : link.kind === 'automation' ? (
+          <Workflow size={11} className="shrink-0 text-amber-600" />
+        ) : link.kind === 'file' ? (
+          <FileText size={11} className="shrink-0 text-emerald-600" />
+        ) : (
+          <ExternalLink size={11} className="shrink-0 text-[var(--text-muted)]" />
+        )
+        const label = link.label || link.ref
+        if (link.kind === 'file' && remoteWeb) {
+          return (
+            <span
+              key={`${link.kind}-${link.ref}-${idx}`}
+              title={resolveFileLinkPath(link.ref, homePath)}
+              className="inline-flex max-w-full items-center gap-1.5 rounded-md bg-[color-mix(in_srgb,var(--text)_5.5%,transparent)] px-2 py-0.5 text-[11.5px] text-[var(--text-muted)]"
+            >
+              {icon}
+              <span className="truncate">{label}</span>
+            </span>
+          )
+        }
+        return (
+          <button
+            key={`${link.kind}-${link.ref}-${idx}`}
+            type="button"
+            onClick={() => {
+              if (link.kind === 'delegation') {
+                onOpenConversation?.(link.targetConversationId || link.ref)
+              } else if (link.kind === 'schedule') {
+                window.location.hash = `#chat/schedules/${encodeURIComponent(link.ref)}`
+              } else if (link.kind === 'automation') {
+                window.location.hash = `#chat/automations/${encodeURIComponent(link.ref)}`
+              } else if (link.kind === 'file') {
+                const targetPath = resolveFileLinkPath(link.ref, homePath)
+                void api.openLocalFile(targetPath).catch((err) => notifyError(botErrorMessage(err)))
+              } else if (link.kind === 'url') {
+                if (/^https?:\/\//i.test(link.ref.trim())) {
+                  window.open(link.ref.trim(), '_blank', 'noopener,noreferrer')
+                }
               }
-            }
-          }}
-          className="inline-flex max-w-full items-center gap-1.5 rounded-md bg-[color-mix(in_srgb,var(--text)_5.5%,transparent)] px-2 py-0.5 text-[11.5px] text-[var(--text)] transition-colors duration-[var(--kv-dur-fast)] hover:bg-[color-mix(in_srgb,var(--text)_9%,transparent)]"
-        >
-          {link.kind === 'delegation' ? (
-            <GitFork size={11} className="shrink-0 text-blue-500" />
-          ) : link.kind === 'schedule' ? (
-            <Clock size={11} className="shrink-0 text-violet-500" />
-          ) : link.kind === 'automation' ? (
-            <Workflow size={11} className="shrink-0 text-amber-600" />
-          ) : link.kind === 'file' ? (
-            <FileText size={11} className="shrink-0 text-emerald-600" />
-          ) : (
-            <ExternalLink size={11} className="shrink-0 text-[var(--text-muted)]" />
-          )}
-          <span className="truncate">{link.label || link.ref}</span>
-        </button>
-      ))}
+            }}
+            className="inline-flex max-w-full items-center gap-1.5 rounded-md bg-[color-mix(in_srgb,var(--text)_5.5%,transparent)] px-2 py-0.5 text-[11.5px] text-[var(--text)] transition-colors duration-[var(--kv-dur-fast)] hover:bg-[color-mix(in_srgb,var(--text)_9%,transparent)]"
+          >
+            {icon}
+            <span className="truncate">{label}</span>
+          </button>
+        )
+      })}
     </div>
   )
 }
@@ -750,6 +769,7 @@ export function BotItemsPanel({
   onOpenSettings?: () => void
 }) {
   const zh = lang === 'zh'
+  const remoteWeb = isRemoteWebSession()
   const { bots } = useBotsSnapshot()
   const bot = useMemo(() => findBotById(bots, botId), [bots, botId])
   const scheduledState = useScheduledTasks()
@@ -768,13 +788,24 @@ export function BotItemsPanel({
   const [detailCache, setDetailCache] = useState<Record<number, BotItemDetail>>({})
   const [commentDraft, setCommentDraft] = useState('')
   const [sendingComment, setSendingComment] = useState(false)
-  // 请求序号：只有最新一次 list 请求的结果才允许写入状态，避免旧响应覆盖新 Bot 的数据
+  // 请求序号与挂载守卫：只有最新一次请求的结果才允许写入状态，避免旧响应覆盖新 Bot 或卸载后写状态
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
   const itemsRequestSeq = useRef(0)
+  const auxRequestSeq = useRef(0)
+  const detailRequestSeq = useRef(0)
 
   // 切换 Bot 时统一复位所有按 Bot 作用域的状态，避免上一个 Bot 的事项/详情/草稿串到新 Bot。
   // 这里刻意不依赖 active：切换 dock 标签不应丢弃正在编辑的内容。
   useEffect(() => {
     itemsRequestSeq.current += 1
+    auxRequestSeq.current += 1
+    detailRequestSeq.current += 1
     setItems([])
     setLoading(false)
     setExpandedNumber(null)
@@ -784,6 +815,7 @@ export function BotItemsPanel({
     setNewTitle('')
     setNewDoneMeans('')
     setNewDescription('')
+    setBotTopicIds([])
   }, [botId])
 
   const [menuOpen, setMenuOpen] = useState(false)
@@ -797,11 +829,13 @@ export function BotItemsPanel({
 
   const loadBotAuxData = useCallback(async () => {
     if (!botId) return
+    const seq = ++auxRequestSeq.current
     try {
       const [conversations, autoList] = await Promise.all([
         chatApi.getBotConversations(botId),
         api.automationList ? api.automationList().catch(() => []) : Promise.resolve([]),
       ])
+      if (!mountedRef.current || seq !== auxRequestSeq.current) return
       setBotTopicIds(conversations.map(c => c.id))
       setAllAutomations(Array.isArray(autoList) ? autoList : [])
     } catch {
@@ -854,23 +888,27 @@ export function BotItemsPanel({
         setMenuOpen(false)
       }
     }
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setMenuOpen(false)
-    }
+    const disposeEscape = pushEscapeHandler(() => {
+      setMenuOpen(false)
+      return true
+    })
     document.addEventListener('pointerdown', onDown)
-    document.addEventListener('keydown', onKey)
     return () => {
+      disposeEscape()
       document.removeEventListener('pointerdown', onDown)
-      document.removeEventListener('keydown', onKey)
     }
   }, [menuOpen])
 
   const loadDetail = useCallback(
     async (itemNumber: number) => {
+      if (!botId) return
+      const seq = ++detailRequestSeq.current
       try {
         const detail = await api.botsGetItemDetail(botId, itemNumber)
+        if (!mountedRef.current || seq !== detailRequestSeq.current) return
         setDetailCache((prev) => ({ ...prev, [itemNumber]: detail }))
       } catch (err) {
+        if (!mountedRef.current || seq !== detailRequestSeq.current) return
         notifyError(botErrorMessage(err))
       }
     },
@@ -884,17 +922,17 @@ export function BotItemsPanel({
     setLoading(true)
     try {
       const list = await api.botsListItems(botId, showClosed)
-      if (seq !== itemsRequestSeq.current) return
+      if (!mountedRef.current || seq !== itemsRequestSeq.current) return
       setItems(list)
       if (active && bot?.unseenItemActivity) {
         const maxLoaded = list.reduce((mx, it) => Math.max(mx, it.lastEventId || 0), 0)
         markBotActivitySeen(botId, Math.max(bot.itemsLastEventId || 0, maxLoaded))
       }
     } catch (err) {
-      if (seq !== itemsRequestSeq.current) return
+      if (!mountedRef.current || seq !== itemsRequestSeq.current) return
       notifyError(botErrorMessage(err))
     } finally {
-      if (seq === itemsRequestSeq.current) setLoading(false)
+      if (mountedRef.current && seq === itemsRequestSeq.current) setLoading(false)
     }
   }, [active, bot?.itemsLastEventId, bot?.unseenItemActivity, botId, showClosed])
 
@@ -1090,16 +1128,17 @@ export function BotItemsPanel({
                   <Settings size={15} strokeWidth={1.75} />
                 </IconButton>
               )}
-              <button
+              <IconButton
                 ref={moreBtnRef}
-                type="button"
-                aria-label={zh ? '更多操作' : 'More'}
-                title={zh ? '更多操作' : 'More'}
+                size="sm"
+                variant="ghost"
+                label={zh ? '更多操作' : 'More'}
+                aria-haspopup="menu"
+                aria-expanded={menuOpen}
                 onClick={() => setMenuOpen((v) => !v)}
-                className="kv-icon-btn sm ghost"
               >
                 <MoreHorizontal size={15} strokeWidth={1.75} />
-              </button>
+              </IconButton>
             </div>
           </div>
         </div>
@@ -1173,20 +1212,22 @@ export function BotItemsPanel({
               <Copy strokeWidth={1.75} />
               {zh ? '复制家目录路径' : 'Copy Home Path'}
             </button>
-            <button
-              type="button"
-              role="menuitem"
-              className="kv-menu-item"
-              onClick={() => {
-                setMenuOpen(false)
-                void api
-                  .openLocalFile(bot.homePath)
-                  .catch((err) => notifyError(botErrorMessage(err)))
-              }}
-            >
-              <FolderOpen strokeWidth={1.75} />
-              {zh ? '打开家目录' : 'Open Home Folder'}
-            </button>
+            {!remoteWeb && (
+              <button
+                type="button"
+                role="menuitem"
+                className="kv-menu-item"
+                onClick={() => {
+                  setMenuOpen(false)
+                  void api
+                    .openLocalFile(bot.homePath)
+                    .catch((err) => notifyError(botErrorMessage(err)))
+                }}
+              >
+                <FolderOpen strokeWidth={1.75} />
+                {zh ? '打开家目录' : 'Open Home Folder'}
+              </button>
+            )}
           </div>,
           document.body,
         )}

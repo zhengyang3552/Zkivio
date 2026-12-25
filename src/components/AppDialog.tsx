@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
 import { Button } from './Button'
+import { pushDialogEscape } from './escapeStack'
 import { useT } from './i18n'
 import { currentDialog, registerDialogHost, settleDialog, subscribeDialogs, type DialogRequest } from './dialogQueue'
 
@@ -33,9 +34,11 @@ function AppDialog({ request }: { request: DialogRequest }) {
     // 记下原焦点，关闭后还回去（原生 <dialog> 在元素被卸载时不会自动还焦点）。
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null
     if (!dialog.open) dialog.showModal()
+    const { dispose } = pushDialogEscape(null)
     const initialFocus = danger ? cancelRef.current : confirmRef.current
     initialFocus?.focus()
     return () => {
+      dispose()
       dialog.close()
       if (previous?.isConnected) previous.focus()
     }

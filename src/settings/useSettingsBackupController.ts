@@ -16,6 +16,7 @@ export interface WebDavBackupPort {
 }
 type WebDavAction = { type: 'load' | 'list' } | { type: 'save' | 'test'; input: WebDavConfigInput }
   | { type: 'upload'; kind: WebDavBackupKind } | { type: 'restore'; backup: WebDavBackup; trusted: boolean }
+  | { type: 'merge'; backup: WebDavBackup }
   | { type: 'delete'; name: string }
 export interface SettingsBackupPort {
   chatBackup?: {
@@ -23,6 +24,8 @@ export interface SettingsBackupPort {
     pickImport(): Promise<string | null>
     export(path: string): Promise<void>
     restore(path: string, downloadId?: string): Promise<void>
+    merge(path: string, downloadId?: string): Promise<number>
+    confirmMerge(): Promise<boolean>
     confirmRestore(): Promise<boolean>
   }
   webdav?: WebDavBackupPort
@@ -64,6 +67,7 @@ export function useSettingsBackupController(port: SettingsBackupPort, lang: Lang
     setStatus(null)
     const zh = langRef.current === 'zh'
     let cleanupWarning = ''
+    let mergedCount = 0
     const phase = (text: string) => { if (live.current) setWebdavPhase(text) }
     try {
       if (action.type === 'load') {
@@ -77,15 +81,18 @@ export function useSettingsBackupController(port: SettingsBackupPort, lang: Lang
       } else if (action.type === 'test') {
         phase(zh ? '正在测试读取、写入和删除权限…' : 'Testing read, write and delete access…')
         await remote.test(action.input)
-      } else if (action.type === 'restore') {
+      } else if (action.type === 'restore' || action.type === 'merge') {
+        const isMerge = action.type === 'merge'
         const chat = action.backup.kind === 'chat' ? portRef.current.chatBackup : undefined
-        if (action.backup.kind === 'chat' && !chat) throw new Error('Chat restore unavailable')
-        if (!await (chat ? chat.confirmRestore() : remote.confirmRestore())) return false
+        if ((action.backup.kind === 'chat' || isMerge) && !chat) throw new Error(isMerge ? 'Chat merge unavailable' : 'Chat restore unavailable')
+        if (isMerge && action.backup.kind !== 'chat') throw new Error('Only full chat backups can be merged')
+        if (!await (isMerge ? chat!.confirmMerge() : chat ? chat.confirmRestore() : remote.confirmRestore())) return false
         phase(zh ? '正在下载备份…' : 'Downloading backup…')
         const download = await remote.download(action.backup.name)
         try {
-          phase(zh ? '正在校验并恢复备份…' : 'Validating and restoring backup…')
-          if (chat) await chat.restore(download.path, download.id)
+          phase(isMerge ? (zh ? '正在校验并合并聊天记录…' : 'Validating and merging chat history…') : (zh ? '正在校验并恢复备份…' : 'Validating and restoring backup…'))
+          if (isMerge) mergedCount = await chat!.merge(download.path, download.id)
+          else if (chat) await chat.restore(download.path, download.id)
           else await portRef.current.import(download.path, action.trusted)
         } finally {
           try { await remote.release(download.id) }
@@ -113,7 +120,11 @@ export function useSettingsBackupController(port: SettingsBackupPort, lang: Lang
           throw error
         }
       }
-      if (live.current) setStatus({ kind: 'ok', msg: (action.type === 'restore'
+      if (live.current) setStatus({ kind: 'ok', msg: (action.type === 'merge'
+        ? (mergedCount > 0
+          ? (zh ? `已准备合并导入 ${mergedCount} 条对话，正在重启…` : `Ready to merge ${mergedCount} conversation(s). Restarting…`)
+          : (zh ? '备份中没有需要导入的新聊天记录。' : 'The backup contains no new chat history to import.'))
+        : action.type === 'restore'
         ? (action.backup.kind === 'chat' ? (zh ? '聊天备份已准备完成，正在重启…' : 'Chat backup ready. Restarting…') : (zh ? '配置已恢复。' : 'Configuration restored.'))
         : action.type === 'test' ? (zh ? '连接测试成功。' : 'Connection test succeeded.')
         : action.type === 'save' ? (zh ? 'WebDAV 配置已保存。' : 'WebDAV configuration saved.')
@@ -130,7 +141,7 @@ export function useSettingsBackupController(port: SettingsBackupPort, lang: Lang
     }
   }, [])
 
-  const run = useCallback(async (action: 'import' | 'restore' | 'export' | 'exportChat' | 'restoreChat'): Promise<void> => {
+  const run = useCallback(async (action: 'import' | 'restore' | 'export' | 'exportChat' | 'restoreChat' | 'mergeChat'): Promise<void> => {
     if (inFlight.current) return
     inFlight.current = true
     setBusy(true)
@@ -138,17 +149,25 @@ export function useSettingsBackupController(port: SettingsBackupPort, lang: Lang
     setStatus(null)
     const zh = langRef.current === 'zh'
     try {
-      if (action === 'exportChat' || action === 'restoreChat') {
+      if (action === 'exportChat' || action === 'restoreChat' || action === 'mergeChat') {
         const chat = portRef.current.chatBackup
         if (!chat) return
         const path = action === 'exportChat' ? await chat.pickExport() : await chat.pickImport()
         if (!path) return
+        let mergedCount = 0
         if (action === 'restoreChat') {
           if (!await chat.confirmRestore()) return
           await chat.restore(path)
+        } else if (action === 'mergeChat') {
+          if (!await chat.confirmMerge()) return
+          mergedCount = await chat.merge(path)
         } else await chat.export(path)
         if (live.current) setStatus({ kind: 'ok', msg: action === 'exportChat'
           ? (zh ? '聊天全量备份已导出。' : 'Full chat backup exported.')
+          : action === 'mergeChat'
+            ? (mergedCount > 0
+              ? (zh ? `已准备合并导入 ${mergedCount} 条对话，正在重启…` : `Ready to merge ${mergedCount} conversation(s). Restarting…`)
+              : (zh ? '备份中没有需要导入的新聊天记录。' : 'The backup contains no new chat history to import.'))
           : (zh ? '聊天备份已准备完成，正在重启…' : 'Chat backup ready. Restarting…') })
         return
       }
@@ -182,6 +201,7 @@ export function useSettingsBackupController(port: SettingsBackupPort, lang: Lang
   const restoreBackup = useCallback(() => run('restore'), [run])
   const exportBackup = useCallback(() => run('export'), [run])
   const exportChatBackup = useCallback(() => run('exportChat'), [run])
+  const mergeChatBackup = useCallback(() => run('mergeChat'), [run])
   const restoreChatBackup = useCallback(() => run('restoreChat'), [run])
-  return { busy, status, statusSource, webdavConfig, webdavFiles, webdavPhase, runWebDav, importBackup, restoreBackup, exportBackup, exportChatBackup, restoreChatBackup }
+  return { busy, status, statusSource, webdavConfig, webdavFiles, webdavPhase, runWebDav, importBackup, restoreBackup, exportBackup, exportChatBackup, mergeChatBackup, restoreChatBackup }
 }

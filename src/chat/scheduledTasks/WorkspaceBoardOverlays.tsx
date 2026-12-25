@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { isRemoteWebSession } from '../../api/remoteBridge'
 import {
   AlertCircle,
   Archive,
@@ -42,6 +43,7 @@ import type {
   WorkspaceStatusDefinition,
 } from '../../api/workspaceBoardContracts'
 import { Button, IconButton } from '../../components/Button'
+import { Modal } from '../../components/Modal'
 import { useT } from '../../components/i18n'
 import { Input, Select, TextArea, Toggle } from '../../settings/public/controls'
 import { dockApi } from '../dock/api'
@@ -480,7 +482,7 @@ export function WorkspaceCardContextMenu({
         {t.chatWorkspaceBoardEditDetails}
       </button>
 
-      {workspace.existsOnDisk && <>
+      {workspace.existsOnDisk && !isRemoteWebSession() && <>
         <div className="kv-workspace-popover-divider" />
         <button type="button" role="menuitem" className="kv-menu-item"
           onClick={() => trigger({ type: 'open_folder' })}>
@@ -531,34 +533,29 @@ export function EditWorkspaceDialog({
   onClose: () => void
 }) {
   const t = useT()
+  const titleId = useId()
   const [displayName, setDisplayName] = useState(workspace.displayName ?? '')
   const [comment, setComment] = useState(workspace.comment ?? '')
   const fallbackTitle = workspace.isRoot ? workspace.projectName : (workspace.branch || workspace.projectName)
 
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault()
-        onClose()
-      }
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [onClose])
-
-  return createPortal(
-    <div className="kv-modal-backdrop kv-modal-backdrop--portal" onMouseDown={event => {
-      if (event.target === event.currentTarget) onClose()
-    }}>
-      <form className="kv-modal kv-workspace-dialog" role="dialog" aria-modal="true"
-        aria-label={t.chatWorkspaceBoardEditTitle}
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      className="kv-workspace-dialog"
+      ariaLabelledBy={titleId}
+      initialFocusSelector="#ws-edit-name"
+    >
+      <form
+        className="flex min-h-0 flex-1 flex-col"
         onSubmit={event => {
           event.preventDefault()
           onSave(displayName, comment)
           onClose()
-        }}>
+        }}
+      >
         <div className="kv-workspace-dialog-head">
-          <h3>{t.chatWorkspaceBoardEditTitle}</h3>
+          <h3 id={titleId}>{t.chatWorkspaceBoardEditTitle}</h3>
           <IconButton size="xs" variant="ghost" label={t.dockViewerCancel} onClick={onClose}>
             <X size={15} />
           </IconButton>
@@ -592,8 +589,7 @@ export function EditWorkspaceDialog({
           <Button type="submit" variant="primary">{t.dockViewerSave}</Button>
         </div>
       </form>
-    </div>,
-    document.body,
+    </Modal>
   )
 }
 
@@ -615,6 +611,7 @@ export function CreateWorkspaceDialog({
   onClose: () => void
 }) {
   const t = useT()
+  const titleId = useId()
   const [projectId, setProjectId] = useState(() =>
     projects.some(p => p.id === initialProjectId) ? initialProjectId : (projects[0]?.id ?? ''),
   )
@@ -655,17 +652,6 @@ export function CreateWorkspaceDialog({
     return () => { cancelled = true }
   }, [isGitRepo, selectedProject])
 
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !submitting) {
-        event.preventDefault()
-        onClose()
-      }
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [onClose, submitting])
-
   async function submit(openChat: boolean) {
     if (!selectedProject || submitting) return
     setSubmitting(true)
@@ -692,18 +678,24 @@ export function CreateWorkspaceDialog({
     ...branches.map(name => ({ value: name, label: name })),
   ]
 
-  return createPortal(
-    <div className="kv-modal-backdrop kv-modal-backdrop--portal" onMouseDown={event => {
-      if (event.target === event.currentTarget && !submitting) onClose()
-    }}>
-      <form className="kv-modal kv-workspace-dialog kv-workspace-dialog--create" role="dialog" aria-modal="true"
-        aria-label={t.chatWorkspaceBoardNewWorkspace}
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      className="kv-workspace-dialog kv-workspace-dialog--create"
+      ariaLabelledBy={titleId}
+      closeOnEscape={!submitting}
+      closeOnBackdropClick={!submitting}
+    >
+      <form
+        className="flex min-h-0 flex-1 flex-col"
         onSubmit={event => {
           event.preventDefault()
           void submit(true)
-        }}>
+        }}
+      >
         <div className="kv-workspace-dialog-head">
-          <h3>{t.chatWorkspaceBoardNewWorkspace}</h3>
+          <h3 id={titleId}>{t.chatWorkspaceBoardNewWorkspace}</h3>
           <IconButton size="xs" variant="ghost" label={t.dockViewerCancel} disabled={submitting} onClick={onClose}>
             <X size={15} />
           </IconButton>
@@ -812,7 +804,6 @@ export function CreateWorkspaceDialog({
           </Button>
         </div>
       </form>
-    </div>,
-    document.body,
+    </Modal>
   )
 }

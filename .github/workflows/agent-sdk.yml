@@ -26,6 +26,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: agent-sdk-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   standalone:
     strategy:
@@ -59,7 +63,7 @@ jobs:
           workspaces: |
             crates/kivio-agent-sdk -> target
             tests/fixtures/agent-sdk-consumer -> target
-          cache-workspace-crates: false
+          cache-workspace-crates: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check SDK boundaries

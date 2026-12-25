@@ -1,10 +1,13 @@
-import { forwardRef, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
+import { createContext, forwardRef, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { createPortal } from 'react-dom'
 import { Check, ChevronDown, ExternalLink, Search, X } from 'lucide-react'
 import { formatHotkey, getPlatform, type SelectOption } from './utils'
 import { Button, IconButton } from '../components/Button'
+import { markEscapeConsumed, pushEscapeHandler } from '../components/escapeStack'
 import { copyToClipboard, readClipboardText } from '../utils/clipboard'
 import { TextEditContextMenu } from './TextEditContextMenu'
+
+const SettingRowLabelContext = createContext<string | undefined>(undefined)
 
 const MENU_GAP = 6
 const MENU_MARGIN = 8
@@ -79,12 +82,14 @@ function useSelectMenuRect(
  * 开关切换组件 — on 态用 brand 蓝，slider 加双层阴影
  */
 export function Toggle({ checked, onChange, disabled, ariaLabel }: { checked: boolean; onChange: (v: boolean) => void; disabled?: boolean; ariaLabel?: string }) {
+  const rowLabelId = useContext(SettingRowLabelContext)
   return (
     <button
       type="button"
       onClick={() => !disabled && onChange(!checked)}
       disabled={disabled}
       aria-label={ariaLabel}
+      aria-labelledby={!ariaLabel ? rowLabelId : undefined}
       role="switch"
       aria-checked={checked}
       className={`kv-toggle ${checked ? 'on' : ''}`}
@@ -110,14 +115,6 @@ function useSelectMenuOpen(
       if (triggerRef.current?.contains(target) || menuRef.current?.contains(target)) return
       setOpen(false)
     }
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault()
-        event.stopPropagation()
-        setOpen(false)
-        returnFocusRef.current?.focus()
-      }
-    }
     const handleLayoutChange = () => updateMenuRect()
     const handleScroll = (event: Event) => {
       const target = event.target
@@ -137,14 +134,17 @@ function useSelectMenuOpen(
     }
     const dialog = triggerRef.current?.closest('dialog[open]')
 
+    const popEscape = pushEscapeHandler(() => {
+      setOpen(false)
+      returnFocusRef.current?.focus()
+    })
     document.addEventListener('pointerdown', handlePointerDown)
-    document.addEventListener('keydown', handleKeyDown)
     window.addEventListener('resize', handleLayoutChange)
     window.addEventListener('scroll', handleScroll, true)
     dialog?.addEventListener('animationend', handleLayoutChange)
     return () => {
+      popEscape()
       document.removeEventListener('pointerdown', handlePointerDown)
-      document.removeEventListener('keydown', handleKeyDown)
       window.removeEventListener('resize', handleLayoutChange)
       window.removeEventListener('scroll', handleScroll, true)
       dialog?.removeEventListener('animationend', handleLayoutChange)
@@ -209,6 +209,7 @@ function SelectMenuPortal({
     if (event.key === 'Escape') {
       event.preventDefault()
       event.stopPropagation()
+      markEscapeConsumed()
       onClose()
       return
     }
@@ -312,6 +313,7 @@ export const Select = forwardRef<HTMLButtonElement, {
   /** 无可关联原生 label 时，为触发按钮提供可访问名称。 */
   ariaLabel?: string
 }>(function Select({ value, onChange, options, className = '', disabled: disabledProp = false, title, ariaLabel, placeholder = '', triggerIcon, triggerLabel, size = 'md', menuMinWidth }, forwardedRef) {
+  const rowLabelId = useContext(SettingRowLabelContext)
   const [open, setOpen] = useState(false)
   const triggerRef = useRef<HTMLButtonElement | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
@@ -340,6 +342,7 @@ export const Select = forwardRef<HTMLButtonElement, {
       if (open && event.key === 'Escape') {
         event.preventDefault()
         event.stopPropagation()
+        markEscapeConsumed()
         setOpen(false)
         return
       }
@@ -358,7 +361,7 @@ export const Select = forwardRef<HTMLButtonElement, {
   return (
     <div className={`relative ${className}`}>
       {triggerLabel !== undefined ? (
-        <Button {...triggerProps} variant="ghost" size={size} className="max-w-full min-w-0" aria-label={ariaLabel}>
+        <Button {...triggerProps} variant="ghost" size={size} className="max-w-full min-w-0" aria-label={ariaLabel} aria-labelledby={!ariaLabel ? rowLabelId : undefined}>
           {triggerIcon && <span className="flex shrink-0 items-center">{triggerIcon}</span>}
           <span className="min-w-0 truncate">{triggerLabel}</span>
           <ChevronDown size={14} className={`shrink-0 transition-transform ${open ? 'rotate-180' : ''}`} aria-hidden="true" />
@@ -373,6 +376,7 @@ export const Select = forwardRef<HTMLButtonElement, {
           type="button"
           className="kv-select kv-select-button relative text-left"
           aria-label={ariaLabel}
+          aria-labelledby={!ariaLabel ? rowLabelId : undefined}
         >
           <span className="block truncate">{displayLabel}</span>
           <ChevronDown size={14} strokeWidth={2.25} className="kv-select-chevron" aria-hidden="true" />
@@ -758,15 +762,18 @@ export function SettingRow({ label, description, children, className = '', stack
   className?: string
   stack?: boolean
 }) {
+  const labelId = useId()
   return (
     <div className={`${stack ? 'kv-row-stack' : 'kv-row'} ${className}`}>
       <div className="kv-row-text">
-        <span className="kv-row-label">{label}</span>
+        <span id={labelId} className="kv-row-label">{label}</span>
         {description && (
           <p className="kv-row-desc">{description}</p>
         )}
       </div>
-      {stack ? children : <div className="kv-row-control">{children}</div>}
+      <SettingRowLabelContext.Provider value={labelId}>
+        {stack ? children : <div className="kv-row-control">{children}</div>}
+      </SettingRowLabelContext.Provider>
     </div>
   )
 }

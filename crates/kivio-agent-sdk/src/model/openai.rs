@@ -140,9 +140,8 @@ fn official_model_profile(model: &str) -> Option<OfficialModelProfile> {
         "gpt-5.6" | "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna" | "gpt-6-sol"
         | "gpt-6-luna" => (OFF_AND_MAX, "medium", ToolsWithoutReasoning),
         "gpt-6.1-terra" => (OFF_AND_MAX, "medium", NoTools),
-        "gpt-6-astra" | "gpt-6.1-sol" | "gpt-6.2-astra" | "gpt-6.2-sol" => {
-            (WITH_MAX, "medium", NoTools)
-        }
+        "gpt-6-astra" | "gpt-6.1-sol" | "gpt-6.2-astra" | "gpt-6.2-sol" | "gpt-6.3-astra"
+        | "gpt-6.3-sol" => (WITH_MAX, "medium", NoTools),
         _ => return None,
     };
     Some(OfficialModelProfile {
@@ -600,8 +599,15 @@ pub fn request_body(request: &GenerateRequest, stream: bool, options: &OpenAiCha
     super::apply_body_options(&mut body, &request.options.provider_options, stream);
     finish_official_request(&mut body, request, options.endpoint.as_ref(), false);
     if request.options.tool_choice == super::ToolChoice::None {
-        body.as_object_mut().unwrap().remove("tools");
-        body["tool_choice"] = Value::String("none".to_string());
+        let fields = body.as_object_mut().unwrap();
+        for key in [
+            "tools",
+            "tool_choice",
+            "parallel_tool_calls",
+            "web_search_options",
+        ] {
+            fields.remove(key);
+        }
     }
     body
 }
@@ -1993,7 +1999,7 @@ mod tests {
         };
         let body = request_body(&request, true, &options);
         assert!(body.get("tools").is_none());
-        assert_eq!(body["tool_choice"], "none");
+        assert!(body.get("tool_choice").is_none());
         assert_eq!(body["vendor"], "call");
         assert!(body.get("temperature").is_none());
         assert!(body.get("max_tokens").is_none());

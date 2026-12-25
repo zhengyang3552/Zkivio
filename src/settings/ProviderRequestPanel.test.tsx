@@ -28,11 +28,11 @@ describe('ProviderRequestPanel', () => {
 
   it('shows default retention for OpenAI and Anthropic', () => {
     renderPanel({ apiFormat: 'openai_chat' })
-    expect(screen.getByRole('button', { name: t.promptCacheShort })).toBeTruthy()
+    expect(screen.getByRole('button', { name: t.promptCaching })).toHaveTextContent(t.promptCacheShort)
 
     cleanup()
     renderPanel({ apiFormat: 'anthropic_messages' })
-    expect(screen.getByRole('button', { name: t.promptCacheShort })).toBeTruthy()
+    expect(screen.getByRole('button', { name: t.promptCaching })).toHaveTextContent(t.promptCacheShort)
   })
 
   it('disables retention control on protocols with no cache field', () => {
@@ -40,16 +40,17 @@ describe('ProviderRequestPanel', () => {
       cleanup()
       renderPanel({ apiFormat })
       expect(screen.getByText(t.promptCachingUnsupported), apiFormat).toBeTruthy()
-      // 缓存策略选择器在「Prompt 缓存」标签附近；禁用时显示「关闭」
-      const triggers = screen.getAllByRole('button', { name: t.promptCacheNone })
-      expect(triggers.some((el) => (el as HTMLButtonElement).disabled), apiFormat).toBe(true)
+      // 缓存策略选择器关联「Prompt 缓存」标签；禁用时显示「关闭」
+      const trigger = screen.getByRole('button', { name: t.promptCaching })
+      expect(trigger, apiFormat).toHaveTextContent(t.promptCacheNone)
+      expect(trigger, apiFormat).toBeDisabled()
     }
   })
 
   it('can switch retention to none', async () => {
     const user = userEvent.setup()
     const { onUpdateProvider, provider } = renderPanel({ apiFormat: 'openai_chat' })
-    await user.click(screen.getByRole('button', { name: t.promptCacheShort }))
+    await user.click(screen.getByRole('button', { name: t.promptCaching }))
     // listbox 选项里的「关闭」
     const options = await screen.findAllByRole('option')
     const noneOpt = options.find((el) => el.textContent === t.promptCacheNone)

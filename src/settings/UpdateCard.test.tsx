@@ -150,4 +150,39 @@ describe('UpdateCard & appUpdateStore', () => {
 
     store.dispose()
   })
+
+  it('keeps truthful download state when dismiss() is called while downloading, skips auto-install, and unblocks checks once finished', async () => {
+    const downloadDeferred = deferred<string>()
+    const checkUpdate = vi.fn(async () => ({
+      available: true,
+      version: '4.3.0',
+      htmlUrl: 'https://github.com/ZMGID/kivio/releases/tag/v4.3.0',
+    }))
+    const port = makePort({
+      checkUpdate,
+      downloadUpdate: vi.fn(() => downloadDeferred.promise),
+    })
+    const store = createAppUpdateStore(port)
+    await store.check()
+
+    const flight = store.downloadAndInstall()
+    expect(store.getSnapshot().downloadState).toBe('downloading')
+
+    // Dismissing during an active download must hide/collapse the card while keeping downloadState truthful
+    store.dismiss()
+    expect(store.getSnapshot().downloadState).toBe('downloading')
+    expect(store.getSnapshot().cardCollapsed).toBe(true)
+
+    // When download completes, it must NOT auto-install, resets cleanly to idle, and unblocks subsequent checks
+    downloadDeferred.resolve('/tmp/kivio-4.3.0.dmg')
+    await flight
+    expect(port.installUpdate).not.toHaveBeenCalled()
+    expect(store.getSnapshot().downloadState).toBe('idle')
+
+    await store.check()
+    expect(checkUpdate).toHaveBeenCalledTimes(2)
+    expect(store.getSnapshot().status).toBe('available')
+
+    store.dispose()
+  })
 })

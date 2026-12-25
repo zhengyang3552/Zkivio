@@ -6,18 +6,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentStatus {
-    Running,
-    Idle,
-    Parked,
-    Aborted,
-}
+pub use kivio_host_core::chat_types::AgentStatus;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -287,6 +278,22 @@ impl AgentRegistry {
             id = record.parent_id;
         }
         false
+    }
+
+    pub(crate) fn discard_unpublished(&self, root: &str, id: &str, generation: u64) -> bool {
+        let mut inner = self.lock();
+        let Some(agents) = inner.agents.get_mut(root) else {
+            return false;
+        };
+        if agents
+            .get(id)
+            .is_some_and(|record| !record.published && record.generation == generation)
+        {
+            agents.remove(id);
+            true
+        } else {
+            false
+        }
     }
 
     /// Every live (running/idle) agent except `id` (OMP `listVisibleTo`).

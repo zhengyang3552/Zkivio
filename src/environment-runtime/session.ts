@@ -1,10 +1,24 @@
-import { InvalidRpcResultError, readRpcResult, UnconfirmedCommandError, type ReportedDirectEndpoint } from '../api/environmentContracts'
+import {
+  InvalidRpcResultError,
+  isRemoteSessionTier,
+  parseRemotePolicyError,
+  readRpcResult,
+  RemoteHttpError,
+  UnconfirmedCommandError,
+  type ExecutionEnvironmentCapabilities,
+  type ExecutionEnvironmentDescriptor,
+  type ExecutionEnvironmentPlatform,
+  type RemoteSessionTier,
+  type ReportedDirectEndpoint,
+} from '../api/environmentContracts'
 import type { EnvironmentAuthorizationService } from './authorization'
 import { recordServerClock } from './clock'
 import { joinBaseUrlPath } from './hostClassification'
 import {
   ConnectionBlockedError,
   ConnectionTransientError,
+  deriveFallbackSessionTier,
+  isConnectionAttemptError,
   type ConnectionAttemptError,
   type PreparedConnection,
   type PreparedHttpAuthorization,
@@ -13,7 +27,18 @@ import {
 export const DEFAULT_SOCKET_ACK_WINDOW = 16
 export const DEFAULT_PING_INTERVAL_MS = 5_000
 export const DEFAULT_PING_TIMEOUT_MS = 15_000
+export const DEFAULT_RPC_TIMEOUT_MS = 30_000
+export const DEFAULT_RELAY_RPC_TIMEOUT_MS = 45_000
+export const MAX_CONCURRENT_FRAME_PARTS = 64
+export const MAX_TOTAL_FRAME_PART_BYTES = 32 * 1024 * 1024
+export const FRAME_PART_ASSEMBLY_TTL_MS = 30_000
 export const CLIENT_PING_FRAME = '{"_tag":"Ping"}'
+
+const partTextEncoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null
+
+function measureFramePartBytes(chunk: string): number {
+  return partTextEncoder ? partTextEncoder.encode(chunk).byteLength : chunk.length * 2
+}
 
 export interface WebSocketLike {
   readonly readyState: number
@@ -35,6 +60,136 @@ export interface SessionHelloPayload {
   readonly directEndpoints?: ReadonlyArray<ReportedDirectEndpoint>
   readonly ackWindow?: number
   readonly workspaceWatch?: boolean
+  readonly sessionTier?: RemoteSessionTier
+}
+
+/**
+ * Non-sensitive host configuration and capability metadata persisted in IndexedDB
+ * (`server-config` store) so reconnect/reload has the last known host profile before
+ * live handshake completes. Never includes credentials, tokens, or session IDs.
+ */
+export interface CachedServerConfig {
+  readonly environmentId: string
+  readonly label: string
+  readonly serverVersion: string
+  readonly protocolVersion?: number
+  readonly dbMigration?: string | number | null
+  readonly platform: ExecutionEnvironmentPlatform
+  readonly alwaysOn?: boolean | null
+  readonly capabilities: ExecutionEnvironmentCapabilities
+  readonly ackWindow?: number
+  readonly workspaceWatch?: boolean
+}
+
+export interface ServerConfigCacheAdapter {
+  loadServerConfig<T = unknown>(
+    environmentId: string,
+    validate?: (payload: unknown) => payload is T,
+  ): Promise<T | null>
+  saveServerConfig<T = unknown>(environmentId: string, config: T): Promise<boolean>
+}
+
+function sanitizeCapabilities(
+  capabilities: ExecutionEnvironmentCapabilities | undefined,
+): ExecutionEnvironmentCapabilities {
+  const clean: ExecutionEnvironmentCapabilities = {}
+  if (!capabilities) return clean
+  for (const [key, value] of Object.entries(capabilities)) {
+    if (
+      typeof value === 'boolean' ||
+      (typeof value === 'number' && Number.isFinite(value)) ||
+      typeof value === 'string'
+    ) {
+      clean[key] = value
+    }
+  }
+  return clean
+}
+
+export function isCachedServerConfig(value: unknown): value is CachedServerConfig {
+  if (!isRecord(value)) return false
+  if (typeof value.environmentId !== 'string' || !value.environmentId.trim()) return false
+  if (typeof value.label !== 'string') return false
+  if (typeof value.serverVersion !== 'string') return false
+  if (
+    value.protocolVersion !== undefined &&
+    (typeof value.protocolVersion !== 'number' || !Number.isFinite(value.protocolVersion))
+  ) {
+    return false
+  }
+  if (
+    value.dbMigration !== undefined &&
+    value.dbMigration !== null &&
+    typeof value.dbMigration !== 'string' &&
+    typeof value.dbMigration !== 'number'
+  ) {
+    return false
+  }
+  if (
+    !isRecord(value.platform) ||
+    typeof value.platform.os !== 'string' ||
+    typeof value.platform.arch !== 'string'
+  ) {
+    return false
+  }
+  if (
+    value.platform.machine !== undefined &&
+    value.platform.machine !== null &&
+    typeof value.platform.machine !== 'string'
+  ) {
+    return false
+  }
+  if (
+    value.alwaysOn !== undefined &&
+    value.alwaysOn !== null &&
+    typeof value.alwaysOn !== 'boolean'
+  ) {
+    return false
+  }
+  if (!isRecord(value.capabilities)) return false
+  if (
+    value.ackWindow !== undefined &&
+    (typeof value.ackWindow !== 'number' || !Number.isFinite(value.ackWindow))
+  ) {
+    return false
+  }
+  if (value.workspaceWatch !== undefined && typeof value.workspaceWatch !== 'boolean') {
+    return false
+  }
+  return true
+}
+
+export function buildCachedServerConfig(
+  descriptor: ExecutionEnvironmentDescriptor,
+  hello?: Pick<SessionHelloPayload, 'protocolVersion' | 'ackWindow' | 'workspaceWatch'>,
+): CachedServerConfig {
+  const dbMigration =
+    descriptor.dbMigration !== undefined
+      ? descriptor.dbMigration
+      : descriptor.databaseMigration !== undefined
+        ? descriptor.databaseMigration
+        : null
+  const protocolVersion =
+    hello?.protocolVersion ??
+    descriptor.protocolVersion ??
+    descriptor.orchestrationProtocolVersion
+  const ackWindow = hello?.ackWindow ?? descriptor.capabilities?.wsAckWindow
+  return {
+    environmentId: descriptor.environmentId,
+    label: descriptor.label,
+    serverVersion: descriptor.serverVersion,
+    ...(protocolVersion !== undefined ? { protocolVersion } : {}),
+    dbMigration,
+    platform: {
+      os: descriptor.platform.os,
+      arch: descriptor.platform.arch,
+      ...(descriptor.platform.machine !== undefined ? { machine: descriptor.platform.machine } : {}),
+    },
+    ...(descriptor.alwaysOn !== undefined ? { alwaysOn: descriptor.alwaysOn } : {}),
+    capabilities: sanitizeCapabilities(descriptor.capabilities),
+    ...(typeof ackWindow === 'number' && Number.isFinite(ackWindow) ? { ackWindow } : {}),
+    ...(hello?.workspaceWatch !== undefined ? { workspaceWatch: hello.workspaceWatch } : {}),
+  }
 }
 
 /**
@@ -214,12 +369,19 @@ export class SlidingWindowAckTracker {
   }
 }
 
+export interface AuthorizedFetchInit extends RequestInit {
+  /** Keep the HTTP request alive if the server closes the session WebSocket mid-flight (e.g. logout). */
+  readonly surviveSessionClose?: boolean
+}
+
 export interface EnvironmentRpcSession {
   readonly prepared: PreparedConnection
   readonly ready: Promise<SessionHelloPayload>
   readonly closed: Promise<ConnectionAttemptError>
   getInboundFrames(): number
   isAwaitingReply(): boolean
+  getSessionTier?(): RemoteSessionTier
+  getServerConfig?(): CachedServerConfig | null
   updateHttpAuthorization(nextAuth: PreparedHttpAuthorization): void
   probe(signal?: AbortSignal): Promise<void>
   sendFrame(frame: Record<string, unknown>): void
@@ -230,7 +392,7 @@ export interface EnvironmentRpcSession {
     args?: Record<string, unknown>,
     options?: { readonly commandId?: string; readonly signal?: AbortSignal },
   ): Promise<T>
-  fetchAuthorized(path: string, init?: RequestInit): Promise<Response>
+  fetchAuthorized(path: string, init?: AuthorizedFetchInit): Promise<Response>
   close(): void
 }
 
@@ -253,8 +415,18 @@ export interface OpenRpcSessionOptions {
   readonly fetchImpl?: typeof fetch
   readonly pingIntervalMs?: number
   readonly pingTimeoutMs?: number
+  readonly rpcTimeoutMs?: number
+  readonly maxConcurrentFrameParts?: number
+  readonly maxTotalFramePartBytes?: number
+  readonly framePartAssemblyTtlMs?: number
   readonly monotonicNow?: () => number
   readonly wallNow?: () => number
+  readonly cachedServerConfig?: CachedServerConfig | null
+  readonly serverConfigCache?: ServerConfigCacheAdapter
+  readonly refreshHttpAuthorization?: (
+    rejectedAccessToken?: string,
+    signal?: AbortSignal,
+  ) => Promise<PreparedHttpAuthorization>
 }
 
 export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): EnvironmentRpcSession {
@@ -263,11 +435,20 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
   const wsFactory: WebSocketFactory =
     options.createWebSocket ?? ((url: string) => new WebSocket(url) as unknown as WebSocketLike)
   const fetchFn = options.fetchImpl ?? ((input, init) => fetch(input, init))
+  const monoNow = options.monotonicNow ?? (() => performance.now())
   const wallNow = options.wallNow ?? (() => Date.now())
+  const rpcTimeoutMs =
+    options.rpcTimeoutMs ?? (via === 'relay' ? DEFAULT_RELAY_RPC_TIMEOUT_MS : DEFAULT_RPC_TIMEOUT_MS)
+  const maxConcurrentFrameParts = options.maxConcurrentFrameParts ?? MAX_CONCURRENT_FRAME_PARTS
+  const maxTotalFramePartBytes = options.maxTotalFramePartBytes ?? MAX_TOTAL_FRAME_PART_BYTES
+  const framePartAssemblyTtlMs = options.framePartAssemblyTtlMs ?? FRAME_PART_ASSEMBLY_TTL_MS
 
   let currentHttpAuth = prepared.httpAuthorization
+  let authRefreshInFlight: Promise<PreparedHttpAuthorization> | null = null
+  let sessionTier: RemoteSessionTier = deriveFallbackSessionTier(prepared.httpAuthorization)
   let inboundFrames = 0
   let awaitingReply = false
+  const sessionAbort = new AbortController()
   const activeReads = new Set<AbortController>()
   let running = 0
   let background = 0
@@ -294,6 +475,7 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
   let pingTimedOut = false
   let probeCounter = 0
   let idleProbeId: string | undefined
+  let shellBootstrapSequence: number | undefined
   let lastAppliedSequence: number | undefined
   let openingSubscription: string | undefined
 
@@ -303,8 +485,96 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
     string,
     { readonly requestedAtMs: number; readonly resolve: () => void; readonly reject: (err: Error) => void }
   >()
-  const partBuffers = new Map<string, string[]>()
-  const ackTracker = new SlidingWindowAckTracker(prepared.descriptor?.capabilities.wsAckWindow)
+  interface PartBufferEntry {
+    readonly chunks: string[]
+    bytes: number
+    updatedAtMs: number
+  }
+  const partBuffers = new Map<string, PartBufferEntry>()
+  const droppedPartIds = new Set<string>()
+  let totalPartBufferBytes = 0
+  let partCleanupTimer: ReturnType<typeof setTimeout> | null = null
+
+  const recordDroppedPartId = (partId: string) => {
+    if (droppedPartIds.size >= 256) {
+      const oldest = droppedPartIds.values().next().value
+      if (oldest !== undefined) droppedPartIds.delete(oldest)
+    }
+    droppedPartIds.add(partId)
+  }
+
+  const deletePartBuffer = (partId: string, markDropped: boolean) => {
+    const existing = partBuffers.get(partId)
+    if (existing) {
+      partBuffers.delete(partId)
+      totalPartBufferBytes = Math.max(0, totalPartBufferBytes - existing.bytes)
+    }
+    if (markDropped) recordDroppedPartId(partId)
+  }
+
+  const schedulePartCleanup = () => {
+    if (partCleanupTimer !== null) {
+      clearTimeout(partCleanupTimer)
+      partCleanupTimer = null
+    }
+    if (closed || partBuffers.size === 0 || framePartAssemblyTtlMs <= 0) return
+    let oldestUpdated = Infinity
+    for (const entry of partBuffers.values()) {
+      if (entry.updatedAtMs < oldestUpdated) oldestUpdated = entry.updatedAtMs
+    }
+    const delay = Math.max(1, Math.ceil(oldestUpdated + framePartAssemblyTtlMs - monoNow()))
+    partCleanupTimer = setTimeout(() => {
+      partCleanupTimer = null
+      pruneExpiredPartBuffers(monoNow())
+      schedulePartCleanup()
+    }, delay)
+  }
+
+  const pruneExpiredPartBuffers = (now: number) => {
+    if (framePartAssemblyTtlMs <= 0 || partBuffers.size === 0) return
+    for (const [partId, entry] of [...partBuffers.entries()]) {
+      if (now - entry.updatedAtMs >= framePartAssemblyTtlMs) {
+        deletePartBuffer(partId, true)
+      }
+    }
+  }
+  let currentServerConfig: CachedServerConfig | null =
+    prepared.descriptor && prepared.descriptor.environmentId === prepared.environmentId
+      ? buildCachedServerConfig(prepared.descriptor)
+      : options.cachedServerConfig &&
+          options.cachedServerConfig.environmentId === prepared.environmentId
+        ? options.cachedServerConfig
+        : null
+  let liveHandshakeCompleted = false
+  let ackWindowUpdatedByLive = false
+  const initialAckWindow =
+    prepared.descriptor?.capabilities.wsAckWindow ??
+    currentServerConfig?.ackWindow ??
+    currentServerConfig?.capabilities.wsAckWindow
+  const ackTracker = new SlidingWindowAckTracker(initialAckWindow)
+
+  if (!currentServerConfig && options.serverConfigCache) {
+    void options.serverConfigCache
+      .loadServerConfig(prepared.environmentId, isCachedServerConfig)
+      .then((cached) => {
+        if (
+          closed ||
+          liveHandshakeCompleted ||
+          !cached ||
+          cached.environmentId !== prepared.environmentId
+        ) {
+          return
+        }
+        currentServerConfig = cached
+        if (!ackWindowUpdatedByLive) {
+          const cachedWindow = cached.ackWindow ?? cached.capabilities.wsAckWindow
+          if (typeof cachedWindow === 'number' && Number.isFinite(cachedWindow)) {
+            ackTracker.setWindowSize(cachedWindow)
+          }
+        }
+      })
+      .catch(() => {})
+  }
 
   let resolveReady!: (hello: SessionHelloPayload) => void
   let rejectReady!: (err: ConnectionAttemptError) => void
@@ -346,12 +616,19 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
   const finishWithFailure = (error: ConnectionAttemptError, byClient = false) => {
     if (closed) return
     closed = true
+    sessionAbort.abort()
     for (const read of activeReads) read.abort()
     activeReads.clear()
     pingController.stop()
     openingSubscription = undefined
     ackTracker.clearAll()
+    if (partCleanupTimer !== null) {
+      clearTimeout(partCleanupTimer)
+      partCleanupTimer = null
+    }
     partBuffers.clear()
+    droppedPartIds.clear()
+    totalPartBufferBytes = 0
     for (const pending of pendingProbes.values()) {
       pending.reject(error)
     }
@@ -474,6 +751,7 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
         })
       }
       if (typeof frame.ackWindow === 'number') {
+        ackWindowUpdatedByLive = true
         ackTracker.setWindowSize(frame.ackWindow)
       }
       const directEndpoints = Array.isArray(frame.directEndpoints)
@@ -482,7 +760,11 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
       if (directEndpoints && directEndpoints.length > 0) {
         for (const listener of endpointListeners) listener(directEndpoints)
       }
-      resolveReady({
+      const reportedSessionTier = isRemoteSessionTier(frame.sessionTier)
+        ? frame.sessionTier
+        : deriveFallbackSessionTier(currentHttpAuth)
+      sessionTier = reportedSessionTier
+      const helloPayload: SessionHelloPayload = {
         protocolVersion: typeof frame.protocolVersion === 'number' ? frame.protocolVersion : 1,
         sessionId: typeof frame.sessionId === 'string' ? frame.sessionId : undefined,
         environmentId: reportedEnvId ?? prepared.environmentId,
@@ -490,7 +772,40 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
         directEndpoints,
         ...(frame.workspaceWatch === true ? { workspaceWatch: true } : {}),
         ackWindow: typeof frame.ackWindow === 'number' ? frame.ackWindow : undefined,
-      })
+        sessionTier: reportedSessionTier,
+      }
+      liveHandshakeCompleted = true
+      if (prepared.descriptor && prepared.descriptor.environmentId === prepared.environmentId) {
+        currentServerConfig = buildCachedServerConfig(prepared.descriptor, helloPayload)
+      } else if (currentServerConfig) {
+        currentServerConfig = {
+          ...currentServerConfig,
+          protocolVersion: helloPayload.protocolVersion,
+          ...(helloPayload.ackWindow !== undefined ? { ackWindow: helloPayload.ackWindow } : {}),
+          ...(helloPayload.workspaceWatch !== undefined
+            ? { workspaceWatch: helloPayload.workspaceWatch }
+            : {}),
+        }
+      } else {
+        currentServerConfig = {
+          environmentId: prepared.environmentId,
+          label: prepared.label,
+          serverVersion: 'unknown',
+          protocolVersion: helloPayload.protocolVersion,
+          platform: { os: 'unknown', arch: 'other' },
+          capabilities: {},
+          ...(helloPayload.ackWindow !== undefined ? { ackWindow: helloPayload.ackWindow } : {}),
+          ...(helloPayload.workspaceWatch !== undefined
+            ? { workspaceWatch: helloPayload.workspaceWatch }
+            : {}),
+        }
+      }
+      if (options.serverConfigCache) {
+        void options.serverConfigCache
+          .saveServerConfig(prepared.environmentId, currentServerConfig)
+          .catch(() => {})
+      }
+      resolveReady(helloPayload)
     }
 
     // 3. Session Revoked
@@ -525,6 +840,27 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
       }
     }
 
+    if (
+      frame.type === 'shell_snapshot' ||
+      frame.type === 'shell_events' ||
+      frame.type === 'shell_changes'
+    ) {
+      const snap = isRecord(frame.snapshot) ? frame.snapshot : undefined
+      const baseSeq =
+        typeof frame.throughSequence === 'number'
+          ? frame.throughSequence
+          : typeof frame.sequence === 'number'
+            ? frame.sequence
+            : typeof snap?.snapshotSequence === 'number'
+              ? snap.snapshotSequence
+              : typeof snap?.sequence === 'number'
+                ? snap.sequence
+                : undefined
+      if (baseSeq !== undefined) {
+        shellBootstrapSequence = baseSeq
+      }
+    }
+
     for (const listener of frameListeners) {
       listener(frame)
     }
@@ -546,19 +882,79 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
 
     // Reassemble multi-part frames when server chunks large payloads
     if (parsed._tag === 'FramePart' && typeof parsed.partId === 'string') {
-      const buf = partBuffers.get(parsed.partId) ?? []
-      if (typeof parsed.chunk === 'string') buf.push(parsed.chunk)
+      const partId = parsed.partId
+      const now = monoNow()
+      pruneExpiredPartBuffers(now)
+
+      if (droppedPartIds.has(partId)) {
+        if (parsed.final === true) droppedPartIds.delete(partId)
+        schedulePartCleanup()
+        return
+      }
+
+      const chunk = typeof parsed.chunk === 'string' ? parsed.chunk : ''
+      const chunkBytes = measureFramePartBytes(chunk)
+      const existing = partBuffers.get(partId)
+      const nextEntryBytes = (existing?.bytes ?? 0) + chunkBytes
+
+      if (nextEntryBytes > maxTotalFramePartBytes) {
+        deletePartBuffer(partId, parsed.final !== true)
+        schedulePartCleanup()
+        return
+      }
+
       if (parsed.final === true) {
-        partBuffers.delete(parsed.partId)
+        const chunks = existing ? existing.chunks : []
+        if (existing) deletePartBuffer(partId, false)
+        if (chunk) chunks.push(chunk)
+        schedulePartCleanup()
         try {
-          const joined: unknown = JSON.parse(buf.join(''))
+          const joined: unknown = JSON.parse(chunks.join(''))
           if (isRecord(joined)) handleDecodedFrame(joined)
         } catch {
           // Drop malformed reassembled frame
         }
-      } else {
-        partBuffers.set(parsed.partId, buf)
+        return
       }
+
+      // Evict oldest incomplete assemblies when exceeding concurrent count or total byte budget.
+      while (!existing && partBuffers.size >= maxConcurrentFrameParts) {
+        const oldestKey = partBuffers.keys().next().value
+        if (oldestKey === undefined) break
+        deletePartBuffer(oldestKey, true)
+      }
+      while (totalPartBufferBytes + chunkBytes > maxTotalFramePartBytes && partBuffers.size > 0) {
+        let evicted = false
+        for (const candidateKey of partBuffers.keys()) {
+          if (candidateKey === partId) continue
+          deletePartBuffer(candidateKey, true)
+          evicted = true
+          break
+        }
+        if (!evicted) break
+      }
+      if (totalPartBufferBytes + chunkBytes > maxTotalFramePartBytes) {
+        deletePartBuffer(partId, true)
+        schedulePartCleanup()
+        return
+      }
+
+      if (existing) {
+        // Refresh insertion order so recently active assemblies are evicted last.
+        partBuffers.delete(partId)
+        if (chunk) existing.chunks.push(chunk)
+        existing.bytes += chunkBytes
+        existing.updatedAtMs = now
+        partBuffers.set(partId, existing)
+      } else {
+        partBuffers.set(partId, {
+          chunks: chunk ? [chunk] : [],
+          bytes: chunkBytes,
+          updatedAtMs: now,
+        })
+      }
+      totalPartBufferBytes += chunkBytes
+      schedulePartCleanup()
       return
     }
 
@@ -583,6 +979,13 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
       )
       return
     }
+    if (prepared.tlsFingerprint && prepared.dpopBaseUrl) {
+      auth.invalidatePinnedTlsProxy(
+        prepared.dpopBaseUrl,
+        prepared.tlsFingerprint,
+        prepared.pinnedTlsProxyId,
+      )
+    }
     finishWithFailure(
       new ConnectionTransientError({
         reason: pingTimedOut ? 'timeout' : 'transport',
@@ -597,7 +1000,147 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
     )
   }
 
-  async function fetchAuthorized(path: string, init: RequestInit = {}): Promise<Response> {
+  interface ManagedRequestSignal {
+    readonly signal: AbortSignal
+    readonly didTimeout: () => boolean
+    readonly didSessionAbort: () => boolean
+    readonly didCallerAbort: () => boolean
+    readonly abortError: () => Error
+    readonly dispose: () => void
+  }
+
+  function createRequestSignal(
+    callerSignal?: AbortSignal,
+    ignoreSessionAbort = false,
+  ): ManagedRequestSignal {
+    const controller = new AbortController()
+    let timedOut = false
+    let sessionAborted = false
+    let callerAborted = false
+    let timer: ReturnType<typeof setTimeout> | null = null
+
+    const abortError = (): Error => {
+      if (timedOut) {
+        return new ConnectionTransientError({
+          reason: 'timeout',
+          detail: '请求目标设备超时。',
+          hop: via === 'relay' ? 'tunnel' : 'server',
+          via,
+        })
+      }
+      return new DOMException('连接已关闭或请求已取消。', 'AbortError')
+    }
+
+    const onCallerAbort = () => {
+      if (controller.signal.aborted) return
+      callerAborted = true
+      controller.abort(new DOMException('连接已关闭或请求已取消。', 'AbortError'))
+    }
+    const onSessionAbort = () => {
+      if (controller.signal.aborted) return
+      sessionAborted = true
+      controller.abort(new DOMException('连接已关闭或请求已取消。', 'AbortError'))
+    }
+
+    if (callerSignal?.aborted) {
+      onCallerAbort()
+    } else if (!ignoreSessionAbort && (closed || sessionAbort.signal.aborted)) {
+      onSessionAbort()
+    } else {
+      callerSignal?.addEventListener('abort', onCallerAbort, { once: true })
+      if (!ignoreSessionAbort) {
+        sessionAbort.signal.addEventListener('abort', onSessionAbort, { once: true })
+      }
+      if (rpcTimeoutMs > 0 && Number.isFinite(rpcTimeoutMs)) {
+        timer = setTimeout(() => {
+          timer = null
+          if (controller.signal.aborted) return
+          timedOut = true
+          controller.abort(new DOMException('Request timed out', 'TimeoutError'))
+        }, rpcTimeoutMs)
+      }
+    }
+
+    return {
+      signal: controller.signal,
+      didTimeout: () => timedOut,
+      didSessionAbort: () => sessionAborted,
+      didCallerAbort: () => callerAborted,
+      abortError,
+      dispose: () => {
+        if (timer !== null) {
+          clearTimeout(timer)
+          timer = null
+        }
+        callerSignal?.removeEventListener('abort', onCallerAbort)
+        if (!ignoreSessionAbort) {
+          sessionAbort.signal.removeEventListener('abort', onSessionAbort)
+        }
+      },
+    }
+  }
+
+  function raceWithAbort<T>(promise: Promise<T>, reqSignal: ManagedRequestSignal): Promise<T> {
+    if (reqSignal.signal.aborted) {
+      void promise.catch(() => {})
+      return Promise.reject(reqSignal.abortError())
+    }
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = () => {
+        void promise.catch(() => {})
+        reject(reqSignal.abortError())
+      }
+      reqSignal.signal.addEventListener('abort', onAbort, { once: true })
+      promise.then(
+        (value) => {
+          reqSignal.signal.removeEventListener('abort', onAbort)
+          resolve(value)
+        },
+        (error) => {
+          reqSignal.signal.removeEventListener('abort', onAbort)
+          reject(error)
+        },
+      )
+    })
+  }
+
+  async function refreshCurrentHttpAuth(
+    staleAuth: PreparedHttpAuthorization,
+    rejectedAccessToken?: string,
+  ): Promise<PreparedHttpAuthorization | null> {
+    if (currentHttpAuth !== staleAuth) return currentHttpAuth
+    if (!options.refreshHttpAuthorization) return null
+    if (!authRefreshInFlight) {
+      const flight = options
+        .refreshHttpAuthorization(rejectedAccessToken, sessionAbort.signal)
+        .then((nextAuth) => {
+          if (!closed) {
+            currentHttpAuth = nextAuth
+            if (!readySettled) sessionTier = deriveFallbackSessionTier(nextAuth)
+          }
+          return nextAuth
+        })
+        .catch((err) => {
+          if (!closed && !sessionAbort.signal.aborted) {
+            finishWithFailure(isConnectionAttemptError(err) ? err : transportFailure())
+          }
+          throw err
+        })
+        .finally(() => {
+          if (authRefreshInFlight === flight) authRefreshInFlight = null
+        })
+      authRefreshInFlight = flight
+    }
+    return authRefreshInFlight
+  }
+
+  async function fetchAuthorizedInternal(
+    path: string,
+    init: RequestInit,
+    reqSignal: ManagedRequestSignal,
+    state?: { dispatched: boolean },
+    ignoreSessionAbort = false,
+  ): Promise<{ readonly response: Response; readonly usedAuth: PreparedHttpAuthorization }> {
     const url = path.startsWith('http://') || path.startsWith('https://')
       ? path
       : joinBaseUrlPath(prepared.httpBaseUrl, path)
@@ -608,28 +1151,93 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
       throw new Error('请求地址与设备连接不匹配。')
     }
     const method = (init.method ?? 'GET').toUpperCase()
-    const authorization = currentHttpAuth
     const checkRequest = () => {
-      if (closed || init.signal?.aborted) throw new DOMException('连接已关闭或请求已取消。', 'AbortError')
+      if ((!ignoreSessionAbort && closed) || reqSignal.signal.aborted) throw reqSignal.abortError()
     }
     checkRequest()
-    const authHeaders = await auth.buildAuthorizedHttpHeaders(url, method, authorization)
+    let authorization = currentHttpAuth
+    if (
+      options.refreshHttpAuthorization &&
+      authorization.kind === 'Dpop' &&
+      authorization.expiresAtEpochMs <= wallNow() + 5_000
+    ) {
+      const refreshed = await raceWithAbort(refreshCurrentHttpAuth(authorization), reqSignal)
+      if (refreshed) authorization = refreshed
+      checkRequest()
+    }
+    const relativeSuffix = endpoint.pathname.slice(prefix.length) || '/'
+    const dpopUrl = prepared.dpopBaseUrl
+      ? joinBaseUrlPath(prepared.dpopBaseUrl, relativeSuffix)
+      : url
+    const authHeaders = await auth.buildAuthorizedHttpHeaders(dpopUrl, method, authorization)
     checkRequest()
     const headers = new Headers(init.headers)
     for (const [k, v] of Object.entries(authHeaders)) {
       headers.set(k, v)
     }
     try {
-      return await fetchFn(url, {
-        ...init,
-        method,
-        headers,
-        redirect: 'error',
-        ...(authorization.kind === 'SameOriginCookie' ? { credentials: 'same-origin' } : {}),
-      })
+      if (state) state.dispatched = true
+      const response = await raceWithAbort(
+        fetchFn(url, {
+          ...init,
+          method,
+          headers,
+          signal: reqSignal.signal,
+          redirect: 'error',
+          ...(authorization.kind === 'SameOriginCookie' ? { credentials: 'same-origin' } : {}),
+        }),
+        reqSignal,
+      )
+      return { response, usedAuth: authorization }
     } catch (error) {
-      if (!init.signal?.aborted && isNetworkFailure(error)) throw transportFailure()
+      if (reqSignal.didTimeout()) {
+        if (prepared.tlsFingerprint && prepared.dpopBaseUrl) {
+          auth.invalidatePinnedTlsProxy(
+            prepared.dpopBaseUrl,
+            prepared.tlsFingerprint,
+            prepared.pinnedTlsProxyId,
+          )
+        }
+        throw reqSignal.abortError()
+      }
+      if (!reqSignal.didCallerAbort() && !reqSignal.didSessionAbort() && isNetworkFailure(error)) {
+        if (prepared.tlsFingerprint && prepared.dpopBaseUrl) {
+          auth.invalidatePinnedTlsProxy(
+            prepared.dpopBaseUrl,
+            prepared.tlsFingerprint,
+            prepared.pinnedTlsProxyId,
+          )
+        }
+        throw transportFailure()
+      }
       throw error
+    }
+  }
+
+  async function fetchAuthorized(path: string, init: AuthorizedFetchInit = {}): Promise<Response> {
+    const { surviveSessionClose = false, ...fetchInit } = init
+    const reqSignal = createRequestSignal(fetchInit.signal ?? undefined, surviveSessionClose)
+    try {
+      const { response: res, usedAuth } = await fetchAuthorizedInternal(
+        path,
+        fetchInit,
+        reqSignal,
+        undefined,
+        surviveSessionClose,
+      )
+      if (res.status === 401 && !surviveSessionClose && options.refreshHttpAuthorization) {
+        const rejectedToken = usedAuth.kind === 'Dpop' ? usedAuth.accessToken : undefined
+        const refreshed = await raceWithAbort(
+          refreshCurrentHttpAuth(usedAuth, rejectedToken),
+          reqSignal,
+        ).catch(() => null)
+        if (refreshed && refreshed !== usedAuth && !closed && !reqSignal.signal.aborted) {
+          return (await fetchAuthorizedInternal(path, fetchInit, reqSignal)).response
+        }
+      }
+      return res
+    } finally {
+      reqSignal.dispose()
     }
   }
 
@@ -649,25 +1257,46 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
     signal?: AbortSignal,
     commandId?: string,
     checkingReceipt = false,
+    retriedAfterAuthRefresh = false,
   ): Promise<T> {
-    const requestAuth = currentHttpAuth
+    let requestAuth = currentHttpAuth
     const headers: Record<string, string> = { 'Content-Type': 'application/json' }
     if (commandId) headers['X-Kivio-Command-Id'] = commandId
+    const reqSignal = createRequestSignal(signal)
+    const dispatchState = { dispatched: false }
     let res: Response | undefined
     try {
-      res = await fetchAuthorized('/api/v1/rpc', { method: 'POST', headers, body: payload, signal })
-      if (res.ok) {
-        const result = await readRpcResult(res)
-        if (!commandId && !checkingReceipt && closed) throw new DOMException('Connection closed', 'AbortError')
-        return result as T
+      try {
+        const dispatched = await fetchAuthorizedInternal(
+          '/api/v1/rpc',
+          { method: 'POST', headers, body: payload },
+          reqSignal,
+          dispatchState,
+        )
+        res = dispatched.response
+        requestAuth = dispatched.usedAuth
+        if (res.ok) {
+          const result = await raceWithAbort(readRpcResult(res), reqSignal)
+          if (!commandId && !checkingReceipt && closed) throw new DOMException('Connection closed', 'AbortError')
+          return result as T
+        }
+      } catch (error) {
+        if (checkingReceipt && !signal?.aborted) throw new UnconfirmedCommandError()
+        // A response stream can also disconnect after successful headers.
+        if (!commandId && res?.ok && !signal?.aborted && isNetworkFailure(error)) throw transportFailure()
+        const sessionAbortedInFlightWrite =
+          Boolean(commandId) && dispatchState.dispatched && reqSignal.didSessionAbort() && !signal?.aborted
+        if (
+          !sessionAbortedInFlightWrite &&
+          (!commandId || signal?.aborted || (error instanceof DOMException && error.name === 'AbortError' && !res))
+        ) {
+          throw error
+        }
+        // A dropped body, timed-out write, or session teardown mid-write is ambiguous.
+        res = undefined
       }
-    } catch (error) {
-      if (checkingReceipt && !signal?.aborted) throw new UnconfirmedCommandError()
-      // A response stream can also disconnect after successful headers.
-      if (!commandId && res?.ok && !signal?.aborted && isNetworkFailure(error)) throw transportFailure()
-      if (!commandId || signal?.aborted || (error instanceof DOMException && error.name === 'AbortError' && !res)) throw error
-      // A dropped body is just as ambiguous as a dropped response header.
-      res = undefined
+    } finally {
+      reqSignal.dispose()
     }
     if (commandId && (!res || res.status >= 500 || res.status === 408)) {
       if (prepared.descriptor?.capabilities.commandStatusLookup !== true || closed) {
@@ -682,7 +1311,23 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
     if (!commandId && !checkingReceipt && !signal?.aborted && [408, 502, 503, 504].includes(res.status)) {
       throw transportFailure(res.status)
     }
+    if (
+      res.status === 401 &&
+      !checkingReceipt &&
+      !retriedAfterAuthRefresh &&
+      options.refreshHttpAuthorization
+    ) {
+      if (requestAuth !== currentHttpAuth && !closed) {
+        return requestRpc<T>(payload, signal, commandId, checkingReceipt, true)
+      }
+      const rejectedToken = requestAuth.kind === 'Dpop' ? requestAuth.accessToken : undefined
+      const refreshed = await refreshCurrentHttpAuth(requestAuth, rejectedToken)
+      if (refreshed && refreshed !== requestAuth && !closed) {
+        return requestRpc<T>(payload, signal, commandId, checkingReceipt, true)
+      }
+    }
     const errData: unknown = await res.json().catch(() => null)
+    const policy = res.status === 403 ? parseRemotePolicyError(errData) : null
     const detail = isRecord(errData) && 'error' in errData ? errData.error : `RPC HTTP ${res.status}`
     // An earlier token may have expired during in-place renewal. Its delayed
     // 401 must not tear down the socket using the replacement credential.
@@ -705,6 +1350,9 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
     if ((commandId || checkingReceipt) && res.status === 409) {
       throw new UnconfirmedCommandError(typeof detail === 'string' ? detail : undefined)
     }
+    if (policy) {
+      throw new RemoteHttpError(res.status, detail, policy)
+    }
     const error = detail instanceof Error ? detail : new Error(typeof detail === 'string' ? detail : JSON.stringify(detail))
     throw Object.assign(error, { status: res.status })
   }
@@ -715,8 +1363,11 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
     closed: closedPromise,
     getInboundFrames: () => inboundFrames,
     isAwaitingReply: () => awaitingReply,
+    getSessionTier: () => sessionTier,
+    getServerConfig: () => currentServerConfig,
     updateHttpAuthorization(nextAuth) {
       currentHttpAuth = nextAuth
+      if (!readySettled) sessionTier = deriveFallbackSessionTier(nextAuth)
     },
     probe(signal?: AbortSignal): Promise<void> {
       if (signal?.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'))
@@ -759,6 +1410,7 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
     sendFrame(frame) {
       if (frame.type === 'subscribe_shell' || frame.type === 'unsubscribe_shell') {
         ackTracker.clearStream('shell')
+        shellBootstrapSequence = undefined
         lastAppliedSequence = undefined
         // Opening sessions pipeline their subscription before the socket is open.
         // Keep only the last requested subscription, never queue arbitrary writes.
@@ -768,8 +1420,12 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
         }
       }
       if (frame.type === 'shell_ack' && typeof frame.sequence === 'number') {
-        // The host window counts sequences, including batched replay.
-        const advanced = lastAppliedSequence === undefined ? 1 : Math.max(1, frame.sequence - lastAppliedSequence)
+        // The host window counts sequences relative to the server's bootstrap cursor, including batched replay.
+        const referenceSequence = lastAppliedSequence ?? shellBootstrapSequence
+        const advanced =
+          referenceSequence === undefined
+            ? 1
+            : Math.max(1, frame.sequence - referenceSequence)
         lastAppliedSequence = frame.sequence
         const count = ackTracker.recordInboundChunk('shell', advanced)
         if (count) sendRaw(JSON.stringify({ ...frame, streamId: 'shell', count }))

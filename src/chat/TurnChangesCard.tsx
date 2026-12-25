@@ -16,7 +16,7 @@ import { ChatDisclosureBody } from './ChatDisclosureBody'
 import { insertTextIntoComposer } from './composerInsert'
 import { DockContextMenu, type DockMenuAnchor, type DockMenuItem } from './dock/DockContextMenu'
 import { requestDockDiffPreview, requestDockPreview } from './dock/dockPreview'
-import { formatComposerFileMention } from './slashCommands'
+import { formatComposerFileMention } from './composer/slashCommands'
 import {
   buildTurnChangesTree,
   formatCompactDiffCount,

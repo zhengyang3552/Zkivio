@@ -1,4 +1,20 @@
 import type { ExecutionEnvironmentDescriptor } from '../api/environmentContracts'
+import {
+  clearEnvironmentCache,
+  clearVcsRefs,
+  deleteClientCache,
+  loadServerConfigCache,
+  loadThreadSnapshotCache,
+  loadVcsRefsCache,
+  readClientCache,
+  removeServerConfigCache,
+  removeThreadSnapshotCache,
+  removeVcsRefsCache,
+  saveServerConfigCache,
+  saveThreadSnapshotCache,
+  saveVcsRefsCache,
+  writeClientCache,
+} from '../utils/clientCacheDb'
 import { observeServerTime } from './clock'
 import { ConnectionTransientError, type EnvironmentId } from './model'
 import { waitUntilScrollIdle } from './scrollIdle'
@@ -136,27 +152,107 @@ export interface ShellCacheStorage {
   ): Promise<void>
 }
 
-export function createBrowserShellCacheStorage(prefix = 'kivio:shell-cache:'): ShellCacheStorage {
+const SHELL_CACHE_SCHEMA_VERSION = 1
+const DEFAULT_SHELL_CACHE_PREFIX = 'kivio:shell-cache:'
+
+interface StoredShellPayload {
+  readonly environmentId: EnvironmentId
+  readonly snapshot: ShellSnapshot
+  readonly origin?: ShellCacheOrigin
+}
+
+function isValidShellCacheOrigin(value: unknown): value is ShellCacheOrigin {
+  if (!isRecord(value)) return false
+  return (
+    typeof value.serverVersion === 'string' &&
+    (value.databaseMigration === null ||
+      typeof value.databaseMigration === 'string' ||
+      typeof value.databaseMigration === 'number') &&
+    typeof value.omitIdleSubagents === 'boolean' &&
+    typeof value.omitOlderSettled === 'boolean' &&
+    typeof value.snapshotAt === 'number' &&
+    Number.isFinite(value.snapshotAt)
+  )
+}
+
+function isValidStoredShellPayload(value: unknown): value is StoredShellPayload {
+  if (!isRecord(value)) return false
+  if (typeof value.environmentId !== 'string' || !isRecord(value.snapshot)) return false
+  if (
+    typeof value.snapshot.snapshotSequence !== 'number' ||
+    !Number.isFinite(value.snapshot.snapshotSequence)
+  ) {
+    return false
+  }
+  if (value.origin !== undefined && !isValidShellCacheOrigin(value.origin)) return false
+  return true
+}
+
+function removeLegacyLocalShellCache(legacyKey: string): void {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.removeItem(legacyKey)
+  } catch {
+    // Blocked browser storage must not stop credential revocation or migration.
+  }
+}
+
+function readAndClearLegacyLocalShellCache(
+  legacyKey: string,
+  environmentId: EnvironmentId,
+): StoredShellPayload | null {
+  let raw: string | null = null
+  try {
+    if (typeof localStorage === 'undefined') return null
+    raw = localStorage.getItem(legacyKey)
+    if (raw === null) return null
+    // Reclaim localStorage quota immediately whether the legacy value is valid or corrupt.
+    localStorage.removeItem(legacyKey)
+  } catch {
+    return null
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!isRecord(parsed) || parsed.environmentId !== environmentId || !isRecord(parsed.snapshot)) {
+      return null
+    }
+    const candidate: StoredShellPayload = {
+      environmentId,
+      snapshot: parsed.snapshot as unknown as ShellSnapshot,
+      ...(isValidShellCacheOrigin(parsed.origin) ? { origin: parsed.origin } : {}),
+    }
+    return isValidStoredShellPayload(candidate) ? candidate : null
+  } catch {
+    return null
+  }
+}
+
+export function createBrowserShellCacheStorage(prefix = DEFAULT_SHELL_CACHE_PREFIX): ShellCacheStorage {
   return {
     remove(environmentId) {
-      try {
-        if (typeof localStorage !== 'undefined') localStorage.removeItem(`${prefix}${environmentId}`)
-      } catch {
-        // Blocked browser storage must not stop credential revocation.
+      const storageKey = `${prefix}${environmentId}`
+      void deleteClientCache('shell', storageKey)
+      if (prefix === DEFAULT_SHELL_CACHE_PREFIX) {
+        void clearEnvironmentCache(environmentId)
       }
+      removeLegacyLocalShellCache(storageKey)
     },
     async load(environmentId) {
+      const storageKey = `${prefix}${environmentId}`
       try {
-        if (typeof localStorage === 'undefined') return null
-        const raw = localStorage.getItem(`${prefix}${environmentId}`)
-        if (!raw) return null
-        const parsed = JSON.parse(raw) as {
-          environmentId?: string
-          snapshot?: ShellSnapshot
-          origin?: ShellCacheOrigin
+        const hit = await readClientCache<StoredShellPayload>('shell', storageKey, {
+          schemaVersion: SHELL_CACHE_SCHEMA_VERSION,
+          validate: isValidStoredShellPayload,
+        })
+        if (hit && hit.payload.environmentId === environmentId) {
+          return { snapshot: hit.payload.snapshot, origin: hit.payload.origin }
         }
-        if (parsed.environmentId !== environmentId || !parsed.snapshot) return null
-        return { snapshot: parsed.snapshot, origin: parsed.origin }
+        const migrated = readAndClearLegacyLocalShellCache(storageKey, environmentId)
+        if (!migrated) return null
+        await writeClientCache('shell', storageKey, migrated, {
+          schemaVersion: SHELL_CACHE_SCHEMA_VERSION,
+          environmentId,
+        })
+        return { snapshot: migrated.snapshot, origin: migrated.origin }
       } catch {
         return null
       }
@@ -164,22 +260,70 @@ export function createBrowserShellCacheStorage(prefix = 'kivio:shell-cache:'): S
     async save(environmentId, snapshot, origin, signal) {
       await waitUntilScrollIdle(signal)
       if (signal?.aborted) return
-      const encoded = JSON.stringify({
-        schemaVersion: 1,
+      const validOrigin = origin && isValidShellCacheOrigin(origin) ? origin : undefined
+      const payload: StoredShellPayload = {
         environmentId,
         snapshot,
-        ...(origin ? { origin } : {}),
-      })
+        ...(validOrigin ? { origin: validOrigin } : {}),
+      }
       await waitUntilScrollIdle(signal)
       if (signal?.aborted) return
+      const storageKey = `${prefix}${environmentId}`
       try {
-        if (typeof localStorage !== 'undefined') {
-          localStorage.setItem(`${prefix}${environmentId}`, encoded)
-        }
+        await writeClientCache('shell', storageKey, payload, {
+          schemaVersion: SHELL_CACHE_SCHEMA_VERSION,
+          environmentId,
+        })
       } catch {
-        // Ignore storage quota errors
+        // Ignore unavailable storage; live shell state stays authoritative.
       }
+      removeLegacyLocalShellCache(storageKey)
     },
+  }
+}
+
+export interface EnvironmentAuxiliaryCacheStorage {
+  loadServerConfig<T = unknown>(
+    environmentId: EnvironmentId,
+    validate?: (payload: unknown) => payload is T,
+  ): Promise<T | null>
+  saveServerConfig<T = unknown>(environmentId: EnvironmentId, config: T): Promise<boolean>
+  removeServerConfig(environmentId: EnvironmentId): Promise<void>
+  loadThread<T = unknown>(
+    environmentId: EnvironmentId,
+    threadId: string,
+    validate?: (payload: unknown) => payload is T,
+  ): Promise<T | null>
+  saveThread<T = unknown>(environmentId: EnvironmentId, threadId: string, snapshot: T): Promise<boolean>
+  removeThread(environmentId: EnvironmentId, threadId: string): Promise<void>
+  loadVcsRefs<T = unknown>(
+    environmentId: EnvironmentId,
+    cwd: string,
+    validate?: (payload: unknown) => payload is T,
+  ): Promise<T | null>
+  saveVcsRefs<T = unknown>(environmentId: EnvironmentId, cwd: string, refs: T): Promise<boolean>
+  removeVcsRefs(environmentId: EnvironmentId, cwd: string): Promise<void>
+  clearVcsRefs(environmentId: EnvironmentId): Promise<void>
+  clearEnvironment(environmentId: EnvironmentId): Promise<void>
+}
+
+export function createBrowserEnvironmentCacheStorage(): EnvironmentAuxiliaryCacheStorage {
+  return {
+    loadServerConfig: (environmentId, validate) =>
+      loadServerConfigCache(environmentId, validate ? { validate } : undefined),
+    saveServerConfig: (environmentId, config) => saveServerConfigCache(environmentId, config),
+    removeServerConfig: (environmentId) => removeServerConfigCache(environmentId),
+    loadThread: (environmentId, threadId, validate) =>
+      loadThreadSnapshotCache(environmentId, threadId, validate ? { validate } : undefined),
+    saveThread: (environmentId, threadId, snapshot) =>
+      saveThreadSnapshotCache(environmentId, threadId, snapshot),
+    removeThread: (environmentId, threadId) => removeThreadSnapshotCache(environmentId, threadId),
+    loadVcsRefs: (environmentId, cwd, validate) =>
+      loadVcsRefsCache(environmentId, cwd, validate ? { validate } : undefined),
+    saveVcsRefs: (environmentId, cwd, refs) => saveVcsRefsCache(environmentId, cwd, refs),
+    removeVcsRefs: (environmentId, cwd) => removeVcsRefsCache(environmentId, cwd),
+    clearVcsRefs: (environmentId) => clearVcsRefs(environmentId),
+    clearEnvironment: (environmentId) => clearEnvironmentCache(environmentId),
   }
 }
 
@@ -725,6 +869,9 @@ export class EnvironmentShellController {
           break
         }
         waiting = false
+        if (this.origin) {
+          this.origin = { ...this.origin, snapshotAt: receivedAtMs }
+        }
         next = {
           ...next,
           status: 'live',

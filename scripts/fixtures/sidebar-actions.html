@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh">
+<head><meta charset="utf-8"><title>Sidebar actions</title></head>
+<body>
+<div id="root"></div>
+<script type="module">
+import React from 'react'
+import { createRoot } from 'react-dom/client'
+import { ConversationList } from '/src/chat/ConversationList.tsx'
+import { SidebarBotsSection } from '/src/chat/bots/SidebarBotsSection.tsx'
+import { setBotsSnapshotLocal } from '/src/chat/bots/botsStore.ts'
+import { ChatDockTabContext } from '/src/chat/dock/dockPreview.ts'
+import '/src/styles/app.css'
+
+const bot = {
+  id: 'bot', name: '日常助理', avatar: { kind: 'mascot', id: 'sunbird' }, homeConversationId: 'home',
+  needsYouCount: location.search === '?needsYou' ? 1 : 0,
+}
+setBotsSnapshotLocal({ bots: [bot] })
+const parent = { id: 'parent', title: '侧栏交互体验反馈问卷', updated_at: 2 }
+const branch = { id: 'branch', title: '反馈详情', updated_at: 1, forked_from: { conversation_id: parent.id } }
+createRoot(document.getElementById('root')).render(React.createElement(React.Fragment, null,
+  React.createElement(ConversationList, {
+    lang: 'zh', compact: true, projects: [], sets: [], conversations: [parent, branch],
+  }),
+  React.createElement(ChatDockTabContext.Provider, { value: tab => { window.openedTab = tab } },
+    React.createElement(SidebarBotsSection, {
+      lang: 'zh', currentConversationId: 'home', conversationPins: {},
+      conversations: [{ id: 'topic', bot_id: bot.id, title: '子话题' }],
+    }),
+  ),
+))
+</script>
+</body></html>

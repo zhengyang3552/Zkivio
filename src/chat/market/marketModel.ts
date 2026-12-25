@@ -1,6 +1,5 @@
 import type { MarketPlugin } from '../../api/market'
-import { decodeChatRouteId, encodeChatRouteId } from '../routeCodec'
-import { hashPath } from '../browserRoute'
+import { decodeChatRouteId, encodeChatRouteId, hashPath } from '../public/routes'
 import claudeIcons from './claude-market-icons.json'
 
 /** Supplemental HTTPS logos verified against ZCode's Claude catalog, 2026-09-29.

@@ -217,6 +217,37 @@ export class SettingsEditorController {
     this.publish({ saveError: this.conflictError() })
   }
 
+  /** Adopts the latest canonical remote settings and clears all merge conflicts. */
+  resolveConflictsWithRemote() {
+    if (!this.editor) return
+    this.clearAutosave()
+    this.editor = createSettingsEditorState(this.editor.canonical)
+    this.publish({ saveError: '' })
+    this.onSettingsChange()
+  }
+
+  /** Force-rebases the local draft onto the latest canonical version and re-saves. */
+  overwriteConflictsWithLocal(): Promise<boolean> {
+    if (!this.editor) return Promise.resolve(false)
+    if (this.saveFlight) {
+      return this.saveFlight.then(() => this.overwriteConflictsWithLocal())
+    }
+    this.clearAutosave()
+    this.editor = {
+      canonical: this.editor.canonical,
+      acknowledgedDraft: this.editor.canonical,
+      draft: this.editor.draft,
+      conflicts: [],
+    }
+    this.publish({ saveError: '' })
+    return this.flush()
+  }
+
+  /** Discards unsaved local edits and restores the last confirmed canonical snapshot. */
+  discardUnsavedChanges() {
+    this.resolveConflictsWithRemote()
+  }
+
   /** Replacement after an explicit import or a separately owned narrow write. */
   replace(snapshot: SettingsSnapshot) {
     this.version = snapshot.version

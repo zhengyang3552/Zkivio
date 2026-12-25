@@ -16,10 +16,7 @@ pub fn connect_device_verification_code(proof_key_thumbprint: &str) -> String {
         if idx == 4 {
             chars.push('-');
         }
-        let pos = BASE64URL_ALPHABET
-            .iter()
-            .position(|&c| c == b)
-            .unwrap_or(0);
+        let pos = BASE64URL_ALPHABET.iter().position(|&c| c == b).unwrap_or(0);
         let mapped = PAIRING_CODE_ALPHABET[pos % PAIRING_CODE_ALPHABET.len()] as char;
         chars.push(mapped);
     }

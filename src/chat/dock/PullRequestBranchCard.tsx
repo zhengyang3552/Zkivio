@@ -8,9 +8,10 @@ import { Button } from '../../components/Button'
 import { notifyError } from '../../components/appNoticeStore'
 import { Input, Select, TextArea, Toggle } from '../../settings/public/controls'
 import { dockApi } from './api'
+import { loadCachedVcsRefs, readCachedVcsRefs } from './vcsRefsCache'
 import { PullRequestRow } from './PullRequestRow'
 import { Collapse } from './PullRequestParts'
-import type { PullRequestList } from '../../api/dockContracts'
+import type { GitBranchesResult, PullRequestList } from '../../api/dockContracts'
 
 export function PullRequestBranchCard({ list, workdir, lang, t, expanded, onToggle, onRefresh }: {
   list: PullRequestList
@@ -32,22 +33,34 @@ export function PullRequestBranchCard({ list, workdir, lang, t, expanded, onTogg
   const branch = list.currentBranch
   const current = list.current
 
-  // 打开表单时：标题默认取最近一次提交说明，目标分支列出远端已有的分支。
+  // 打开表单时：标题默认取最近一次提交说明，目标分支先用缓存占位再由远端刷新。
   useEffect(() => {
     if (!creating) return
     let cancelled = false
-    dockApi.gitLog(workdir, 1, 0, false).then((log) => {
-      const subject = log.commits[0]?.subject ?? ''
-      if (!cancelled && subject) setTitle((prev) => prev || subject)
-    }).catch(() => {})
-    dockApi.gitBranches(workdir).then((result) => {
-      if (cancelled) return
+    let liveArrived = false
+    const applyBranches = (result: GitBranchesResult) => {
       const names = [
         list.defaultBranch,
         ...result.branches.filter((item) => item.upstream).map((item) => item.name),
         ...result.remoteBranches.map((item) => item.name.replace(`${item.remote}/`, '')),
       ].filter((name) => name && name !== branch && name !== 'HEAD')
       setBases([...new Set(names)])
+    }
+    dockApi.gitLog(workdir, 1, 0, false).then((log) => {
+      const subject = log.commits[0]?.subject ?? ''
+      if (!cancelled && subject) setTitle((prev) => prev || subject)
+    }).catch(() => {})
+    const syncCached = readCachedVcsRefs(workdir)
+    if (syncCached) {
+      applyBranches(syncCached)
+    } else {
+      void loadCachedVcsRefs(workdir).then((cached) => {
+        if (!cancelled && !liveArrived && cached) applyBranches(cached)
+      })
+    }
+    dockApi.gitBranches(workdir).then((result) => {
+      liveArrived = true
+      if (!cancelled) applyBranches(result)
     }).catch(() => {})
     return () => { cancelled = true }
   }, [creating, workdir, branch, list.defaultBranch])

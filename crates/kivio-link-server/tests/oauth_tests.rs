@@ -121,7 +121,13 @@ async fn handle_mock_google_userinfo(
             Json(json!({ "error": "unauthorized" })),
         );
     };
-    let Some(payload) = state.google_userinfo_by_token.lock().await.get(&tok).cloned() else {
+    let Some(payload) = state
+        .google_userinfo_by_token
+        .lock()
+        .await
+        .get(&tok)
+        .cloned()
+    else {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "invalid_token" })),
@@ -136,7 +142,9 @@ async fn handle_mock_github_token(
     Form(form): Form<HashMap<String, String>>,
 ) -> (StatusCode, Json<Value>) {
     assert_eq!(
-        headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()),
+        headers
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok()),
         Some("kivio-link-server")
     );
     assert_eq!(
@@ -187,7 +195,9 @@ async fn handle_mock_github_user(
     headers: HeaderMap,
 ) -> (StatusCode, Json<Value>) {
     assert_eq!(
-        headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()),
+        headers
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok()),
         Some("kivio-link-server")
     );
     assert_eq!(
@@ -195,10 +205,16 @@ async fn handle_mock_github_user(
         Some("application/vnd.github+json")
     );
     let Some(tok) = extract_bearer(&headers) else {
-        return (StatusCode::UNAUTHORIZED, Json(json!({ "message": "Bad credentials" })));
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "message": "Bad credentials" })),
+        );
     };
     let Some(payload) = state.github_user_by_token.lock().await.get(&tok).cloned() else {
-        return (StatusCode::UNAUTHORIZED, Json(json!({ "message": "Bad credentials" })));
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "message": "Bad credentials" })),
+        );
     };
     (StatusCode::OK, Json(payload))
 }
@@ -208,7 +224,9 @@ async fn handle_mock_github_emails(
     headers: HeaderMap,
 ) -> (StatusCode, Json<Value>) {
     assert_eq!(
-        headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()),
+        headers
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok()),
         Some("kivio-link-server")
     );
     assert_eq!(
@@ -216,10 +234,16 @@ async fn handle_mock_github_emails(
         Some("application/vnd.github+json")
     );
     let Some(tok) = extract_bearer(&headers) else {
-        return (StatusCode::UNAUTHORIZED, Json(json!({ "message": "Bad credentials" })));
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "message": "Bad credentials" })),
+        );
     };
     let Some(payload) = state.github_emails_by_token.lock().await.get(&tok).cloned() else {
-        return (StatusCode::UNAUTHORIZED, Json(json!({ "message": "Bad credentials" })));
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "message": "Bad credentials" })),
+        );
     };
     (StatusCode::OK, Json(payload))
 }
@@ -594,16 +618,14 @@ async fn google_oauth_pkce_exchange_device_user_code_and_unverified_rejection() 
     )
     .unwrap();
     let unv_q: HashMap<String, String> = unv_url.query_pairs().into_owned().collect();
-    mock_state
-        .expected_pkce_challenges
-        .lock()
-        .await
-        .insert("g_code_unverified".to_string(), unv_q["code_challenge"].clone());
-    mock_state
-        .code_to_token
-        .lock()
-        .await
-        .insert("g_code_unverified".to_string(), "g_tok_unverified".to_string());
+    mock_state.expected_pkce_challenges.lock().await.insert(
+        "g_code_unverified".to_string(),
+        unv_q["code_challenge"].clone(),
+    );
+    mock_state.code_to_token.lock().await.insert(
+        "g_code_unverified".to_string(),
+        "g_tok_unverified".to_string(),
+    );
     mock_state.google_userinfo_by_token.lock().await.insert(
         "g_tok_unverified".to_string(),
         json!({
@@ -769,16 +791,14 @@ async fn github_oauth_verified_email_selection_unverified_rejection_and_cross_pr
     .unwrap();
     let bad_q: HashMap<String, String> = bad_url.query_pairs().into_owned().collect();
 
-    mock_state
-        .expected_pkce_challenges
-        .lock()
-        .await
-        .insert("gh_code_unverified".to_string(), bad_q["code_challenge"].clone());
-    mock_state
-        .code_to_token
-        .lock()
-        .await
-        .insert("gh_code_unverified".to_string(), "gh_tok_unverified".to_string());
+    mock_state.expected_pkce_challenges.lock().await.insert(
+        "gh_code_unverified".to_string(),
+        bad_q["code_challenge"].clone(),
+    );
+    mock_state.code_to_token.lock().await.insert(
+        "gh_code_unverified".to_string(),
+        "gh_tok_unverified".to_string(),
+    );
     mock_state.github_user_by_token.lock().await.insert(
         "gh_tok_unverified".to_string(),
         json!({

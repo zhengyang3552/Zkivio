@@ -6,7 +6,7 @@
   "skills": "./skills/",
   "metadata": {
     "author": "Kivio",
-    "license": "GPL-3.0-or-later",
+    "license": "MIT",
     "homepage": "https://vercel.com/docs/cli"
   }
 }

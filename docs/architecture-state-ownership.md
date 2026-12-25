@@ -1,6 +1,6 @@
-# AppState 状态所有权迁移清单
+# AppState 状态所有权清单
 
-本清单对应 [`architecture-convergence-spec.md`](./prd/architecture-convergence-spec.md) 的 R3（延续前期 B3）。`AppState` 是应用组合根；持有领域句柄不代表允许调用方拿到领域 map、锁或任意写入字段。表中的“已迁移”指代码所有权与调用方已接线；测试结果和平台验收以本批交付记录为准。
+`AppState` 是应用组合根；持有领域句柄不代表允许调用方拿到领域 map、锁或任意写入字段。下表记录各领域状态的唯一负责人、调用入口、生命周期与锁顺序约束（对应 `npm run architecture:check` 中的 `AppState` 封装守卫）。
 
 ## R3-C：缓存、后台作业与平台生命周期
 

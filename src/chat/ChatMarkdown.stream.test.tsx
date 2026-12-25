@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ChatMarkdown } from './ChatMarkdown'
-import { MarkdownStreamingContext } from './markdownStreaming'
+import { MarkdownStreamingContext } from './markdown/markdownStreaming'
 import {
   beginConversationTransition,
   cancelConversationTransition,

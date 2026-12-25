@@ -1,60 +1,52 @@
-//! Tauri IPC command adapters for the IM Gateway.
+//! Host IPC command adapters for the IM Gateway.
 
-use crate::host::{AppHandle, Manager, State};
+use crate::host::{AppHandle, State};
 
-use crate::state::AppState;
-
-use super::adapters::{feishu, qq, wechat};
 use super::types::{
     ImChannelCreateInput, ImChannelSecrets, ImChannelSummary, ImChannelUpdateInput, ImPlatform,
     ImPlatformOptions, ImQrPollResult, ImQrStartResult, ImSnapshot, ImTestResult,
 };
-use super::{ImGateway, QrPendingSession};
+use super::{host_arc, HostImBotHost, ImGateway};
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn im_snapshot(app: AppHandle, gateway: State<'_, ImGateway>) -> Result<ImSnapshot, String> {
-    gateway.snapshot(&app)
+    let host = HostImBotHost::new(app);
+    gateway.snapshot(&host)
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn im_create_channel(
     app: AppHandle,
     gateway: State<'_, ImGateway>,
     input: ImChannelCreateInput,
 ) -> Result<ImChannelSummary, String> {
-    gateway.create_channel(&app, input)
+    gateway.create_channel(&host_arc(&app), input)
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn im_update_channel(
     app: AppHandle,
     gateway: State<'_, ImGateway>,
     id: String,
     patch: ImChannelUpdateInput,
 ) -> Result<ImChannelSummary, String> {
-    gateway.update_channel(&app, &id, patch)
+    gateway.update_channel(&host_arc(&app), &id, patch)
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn im_delete_channel(
     app: AppHandle,
     gateway: State<'_, ImGateway>,
     id: String,
 ) -> Result<(), String> {
-    gateway.delete_channel(&app, &id)
+    let host = HostImBotHost::new(app);
+    gateway.delete_channel(&host, &id)
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn im_reconnect_channel(
     app: AppHandle,
     gateway: State<'_, ImGateway>,
     id: String,
 ) -> Result<ImSnapshot, String> {
-    gateway.reconcile_channel(&app, &id);
-    gateway.snapshot(&app)
+    gateway.reconnect_channel(&host_arc(&app), &id)
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn im_test_channel(
     app: AppHandle,
     gateway: State<'_, ImGateway>,
@@ -63,9 +55,10 @@ pub async fn im_test_channel(
     secrets: Option<ImChannelSecrets>,
     platform_options: Option<ImPlatformOptions>,
 ) -> Result<ImTestResult, String> {
+    let host = HostImBotHost::new(app);
     Ok(gateway
         .test_channel(
-            &app,
+            &host,
             channel_id.as_deref(),
             platform,
             secrets,
@@ -74,173 +67,83 @@ pub async fn im_test_channel(
         .await)
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn im_approve_pairing(
     app: AppHandle,
     gateway: State<'_, ImGateway>,
     code: String,
 ) -> Result<ImSnapshot, String> {
-    gateway.approve_pairing(&app, &code).await
+    let host = HostImBotHost::new(app);
+    gateway.approve_pairing(&host, &code).await
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn im_reject_pairing(
     app: AppHandle,
     gateway: State<'_, ImGateway>,
     code: String,
 ) -> Result<ImSnapshot, String> {
-    gateway.reject_pairing(&app, &code)
+    let host = HostImBotHost::new(app);
+    gateway.reject_pairing(&host, &code)
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn im_remove_allowed_sender(
     app: AppHandle,
     gateway: State<'_, ImGateway>,
     channel_id: String,
     sender_id: String,
 ) -> Result<ImSnapshot, String> {
-    gateway
-        .store
-        .remove_allowed_sender(&channel_id, &sender_id)?;
-    gateway.publish_snapshot(&app)
+    let host = HostImBotHost::new(app);
+    gateway.remove_allowed_sender(&host, &channel_id, &sender_id)
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn im_start_wechat_qr(
     app: AppHandle,
     gateway: State<'_, ImGateway>,
     platform_options: Option<ImPlatformOptions>,
 ) -> Result<ImQrStartResult, String> {
-    let http = app.state::<AppState>().http();
-    let opts = platform_options.unwrap_or_default();
-    let (result, token) = wechat::start_qr_login(&http, &opts).await?;
-    gateway.put_qr_session(
-        result.session_id.clone(),
-        QrPendingSession::Wechat {
-            qrcode_token: token,
-            options: opts,
-            expires_at: super::store::now_secs() + result.expires_in_secs as i64,
-        },
-    );
-    Ok(result)
+    let host = HostImBotHost::new(app);
+    gateway.start_wechat_qr(&host, platform_options).await
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn im_poll_wechat_qr(
     app: AppHandle,
     gateway: State<'_, ImGateway>,
     session_id: String,
 ) -> Result<ImQrPollResult, String> {
-    let Some(QrPendingSession::Wechat {
-        qrcode_token,
-        options,
-        ..
-    }) = gateway.get_qr_session(&session_id)
-    else {
-        return Ok(ImQrPollResult {
-            status: "expired".into(),
-            message: Some("二维码会话已失效，请重新生成".into()),
-            secrets: None,
-            platform_options: None,
-            suggested_name: None,
-        });
-    };
-    let http = app.state::<AppState>().http();
-    let res = wechat::poll_qr_login(&http, &options, &qrcode_token).await;
-    if matches!(res.status.as_str(), "confirmed" | "expired") {
-        gateway.remove_qr_session(&session_id);
-    }
-    Ok(res)
+    let host = HostImBotHost::new(app);
+    gateway.poll_wechat_qr(&host, &session_id).await
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn im_start_feishu_qr(
     app: AppHandle,
     gateway: State<'_, ImGateway>,
     platform_options: Option<ImPlatformOptions>,
 ) -> Result<ImQrStartResult, String> {
-    let http = app.state::<AppState>().http();
-    let opts = platform_options.unwrap_or_default();
-    let (result, device_code) = feishu::start_qr_registration(&http, &opts).await?;
-    gateway.put_qr_session(
-        result.session_id.clone(),
-        QrPendingSession::Feishu {
-            device_code,
-            options: opts,
-            expires_at: super::store::now_secs() + result.expires_in_secs as i64,
-        },
-    );
-    Ok(result)
+    let host = HostImBotHost::new(app);
+    gateway.start_feishu_qr(&host, platform_options).await
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn im_poll_feishu_qr(
     app: AppHandle,
     gateway: State<'_, ImGateway>,
     session_id: String,
 ) -> Result<ImQrPollResult, String> {
-    let Some(QrPendingSession::Feishu {
-        device_code,
-        options,
-        ..
-    }) = gateway.get_qr_session(&session_id)
-    else {
-        return Ok(ImQrPollResult {
-            status: "expired".into(),
-            message: Some("飞书扫码注册会话已失效，请重新生成".into()),
-            secrets: None,
-            platform_options: None,
-            suggested_name: None,
-        });
-    };
-    let http = app.state::<AppState>().http();
-    let res = feishu::poll_qr_registration(&http, &options, &device_code).await;
-    if matches!(res.status.as_str(), "confirmed" | "expired") {
-        gateway.remove_qr_session(&session_id);
-    }
-    Ok(res)
+    let host = HostImBotHost::new(app);
+    gateway.poll_feishu_qr(&host, &session_id).await
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn im_start_qq_qr(
     app: AppHandle,
     gateway: State<'_, ImGateway>,
 ) -> Result<ImQrStartResult, String> {
-    let http = app.state::<AppState>().http();
-    let (result, task_id, key_b64) = qq::start_qr_bind(&http).await?;
-    gateway.put_qr_session(
-        result.session_id.clone(),
-        QrPendingSession::Qq {
-            task_id,
-            key_b64,
-            expires_at: super::store::now_secs() + result.expires_in_secs as i64,
-        },
-    );
-    Ok(result)
+    let host = HostImBotHost::new(app);
+    gateway.start_qq_qr(&host).await
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn im_poll_qq_qr(
     app: AppHandle,
     gateway: State<'_, ImGateway>,
     session_id: String,
 ) -> Result<ImQrPollResult, String> {
-    let Some(QrPendingSession::Qq {
-        task_id, key_b64, ..
-    }) = gateway.get_qr_session(&session_id)
-    else {
-        return Ok(ImQrPollResult {
-            status: "expired".into(),
-            message: Some("QQ 扫码绑定会话已失效，请重新生成".into()),
-            secrets: None,
-            platform_options: None,
-            suggested_name: None,
-        });
-    };
-    let http = app.state::<AppState>().http();
-    let res = qq::poll_qr_bind(&http, &task_id, &key_b64).await;
-    if matches!(res.status.as_str(), "confirmed" | "expired") {
-        gateway.remove_qr_session(&session_id);
-    }
-    Ok(res)
+    let host = HostImBotHost::new(app);
+    gateway.poll_qq_qr(&host, &session_id).await
 }

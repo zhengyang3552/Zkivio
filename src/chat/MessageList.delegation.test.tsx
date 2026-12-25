@@ -4,7 +4,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { LangContext } from '../components/i18n'
-import { delegationForMessage, type DelegationChild } from './delegation'
+import { delegationForMessage, type DelegationChild } from './subagents/delegation'
 import { MessageList } from './MessageList'
 import type { ChatMessage, ToolCallRecord } from './types'
 

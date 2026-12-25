@@ -1,6 +1,7 @@
 import {
   clientPrivateStoreRead,
   clientPrivateStoreWrite,
+  normalizeTlsFingerprint,
   safeIsTauriRuntime,
 } from '../api/environmentContracts'
 
@@ -334,20 +335,29 @@ export interface ParsedPairingUrlFragment {
   readonly secret: string
   readonly hostUrl: string | null
   readonly label: string | null
+  readonly tlsFingerprint?: string
 }
 
 /**
- * Parses a pairing secret from a URL string (either `#pair=<secret>` or a full
- * pairing link `https://.../pair?host=<url>&label=<name>#pair=<secret>`) without mutating history.
+ * Parses a pairing secret (and optional `&fp=sha256:<64-hex>` / `&pin=sha256:<64-hex>` TLS pin)
+ * from a URL string (either `#pair=<secret>` or a full pairing link
+ * `https://.../pair?host=<url>&label=<name>#pair=<secret>&fp=sha256:...`) without mutating history.
  */
 export function parsePairingInput(rawInput: string, defaultOrigin?: string): ParsedPairingUrlFragment | null {
   const trimmed = rawInput.trim()
   if (!trimmed) return null
 
   if (/^#pair(?:=|$)/.test(trimmed)) {
-    const secret = new URLSearchParams(trimmed.slice(1)).get('pair')?.trim() ?? ''
+    const params = new URLSearchParams(trimmed.slice(1))
+    const secret = params.get('pair')?.trim() ?? ''
     if (!secret) return null
-    return { secret, hostUrl: defaultOrigin ?? null, label: null }
+    const tlsFingerprint = normalizeTlsFingerprint(params.get('fp') ?? params.get('pin'))
+    return {
+      secret,
+      hostUrl: defaultOrigin ?? null,
+      label: null,
+      ...(tlsFingerprint ? { tlsFingerprint } : {}),
+    }
   }
 
   try {
@@ -358,14 +368,25 @@ export function parsePairingInput(rawInput: string, defaultOrigin?: string): Par
     const explicitHost = parsed.searchParams.get('host')?.trim() || null
     const label = parsed.searchParams.get('label')?.trim() || null
     const hostUrl = explicitHost ?? `${parsed.origin}${parsed.pathname.replace(/\/pair\/?$/, '/')}`
-    return { secret, hostUrl, label }
+    const tlsFingerprint = normalizeTlsFingerprint(
+      hashParams.get('fp') ??
+        hashParams.get('pin') ??
+        parsed.searchParams.get('fp') ??
+        parsed.searchParams.get('pin'),
+    )
+    return {
+      secret,
+      hostUrl,
+      label,
+      ...(tlsFingerprint ? { tlsFingerprint } : {}),
+    }
   } catch {
     return null
   }
 }
 
 /**
- * Extracts `#pair=<secret>` (and optional `?host=` / `?label=`) from `window.location`
+ * Extracts `#pair=<secret>` (and optional `&fp=`/`&pin=` and `?host=`/`?label=`) from `window.location`
  * and IMMEDIATELY scrubs the secret from the URL bar using `history.replaceState`
  * so the pairing secret never leaks via Referer, history, or screenshots.
  */
@@ -378,10 +399,18 @@ export function consumeWindowPairingFragment(
   const params = new URLSearchParams(rawHash.slice(1))
   const secret = params.get('pair')?.trim() ?? ''
   if (!secret) return null
+  const searchParams = new URLSearchParams(win.location.search)
+  const tlsFingerprint = normalizeTlsFingerprint(
+    params.get('fp') ??
+      params.get('pin') ??
+      searchParams.get('fp') ??
+      searchParams.get('pin'),
+  )
 
   params.delete('pair')
+  params.delete('fp')
+  params.delete('pin')
   const remainingHash = params.toString()
-  const searchParams = new URLSearchParams(win.location.search)
   const hostParam = searchParams.get('host')?.trim() || null
   const labelParam = searchParams.get('label')?.trim() || null
   if (hostParam) {
@@ -399,5 +428,6 @@ export function consumeWindowPairingFragment(
     secret,
     hostUrl: hostParam ?? win.location.origin,
     label: labelParam,
+    ...(tlsFingerprint ? { tlsFingerprint } : {}),
   }
 }

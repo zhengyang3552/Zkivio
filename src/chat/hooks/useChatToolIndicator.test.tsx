@@ -1,7 +1,8 @@
 import { act, renderHook } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { selectEnvironmentView } from '../../api/environmentView'
 import { api } from '../../api/tauri'
-import { getSettingsCached, refreshSettings, subscribeSettings, updateSettingsCached } from '../../api/settingsCache'
+import { getSettingsCached, peekSettings, refreshSettings, subscribeSettings, updateSettingsCached } from '../../api/settingsCache'
 import { useChatToolIndicator } from './useChatToolIndicator'
 import { DEFAULT_APPROVAL_POLICY } from '../approvalPolicies'
 
@@ -13,6 +14,7 @@ vi.mock('../../api/tauri', () => ({
   },
 }))
 vi.mock('../../api/settingsCache', () => ({
+  peekSettings: vi.fn(() => null),
   getSettingsCached: vi.fn(),
   refreshSettings: vi.fn(),
   subscribeSettings: vi.fn(),
@@ -21,6 +23,7 @@ vi.mock('../../api/settingsCache', () => ({
 
 const mockList = vi.mocked(api.chatMcpListTools)
 const mockServerState = vi.mocked(api.onMcpServerState)
+const mockPeek = vi.mocked(peekSettings)
 const mockGet = vi.mocked(getSettingsCached)
 const mockRefresh = vi.mocked(refreshSettings)
 const mockSubscribe = vi.mocked(subscribeSettings)
@@ -57,6 +60,7 @@ beforeEach(() => {
   settings = makeSettings()
   serverStateListener = null
   settingsListener = null
+  mockPeek.mockReset().mockReturnValue(null)
   mockGet.mockReset()
   mockGet.mockImplementation(async () => settings)
   mockRefresh.mockReset()
@@ -256,4 +260,78 @@ it('retains the last readable policy and scopes the first override even when ref
   await act(async () => result.current.setApprovalPolicy('auto'))
   expect(settings.chatTools.approvalPolicy).toBe('always_confirm')
   expect(settings.chatTools.projectApprovalPolicies).toEqual({ shop: 'auto' })
+})
+
+it('ignores stale out-of-order refresh responses and skips updates after unmount', async () => {
+  let resolveFirst!: (value: Settings) => void
+  let resolveSecond!: (value: Settings) => void
+  mockGet
+    .mockImplementationOnce(() => new Promise<Settings>((resolve) => { resolveFirst = resolve }))
+    .mockImplementationOnce(() => new Promise<Settings>((resolve) => { resolveSecond = resolve }))
+  mockList
+    .mockResolvedValueOnce({ success: true, tools: [{ id: 'fresh-1' }, { id: 'fresh-2' }], discoveryPending: false } as never)
+    .mockResolvedValueOnce({ success: true, tools: [{ id: 'stale-1' }], discoveryPending: false } as never)
+
+  const { result, unmount } = renderHook(() => useChatToolIndicator({ onSettingsChange: vi.fn() }))
+  let p1!: Promise<void>
+  let p2!: Promise<void>
+  await act(async () => {
+    p1 = result.current.refresh()
+    p2 = result.current.refresh()
+  })
+
+  // Second request finishes first with newer policy.
+  await act(async () => {
+    resolveSecond(makeSettings({ chatTools: { ...makeSettings().chatTools, approvalPolicy: 'auto' } }))
+    await p2
+  })
+  expect(result.current.approvalPolicy).toBe('auto')
+  expect(result.current.enabledToolCount).toBe(2)
+
+  // Stale first request finishes later and must not overwrite newer state.
+  await act(async () => {
+    resolveFirst(makeSettings({ chatTools: { ...makeSettings().chatTools, approvalPolicy: 'always_confirm' } }))
+    await p1
+  })
+  expect(result.current.approvalPolicy).toBe('auto')
+  expect(result.current.enabledToolCount).toBe(2)
+
+  // Late resolution after unmount must not throw or warn.
+  let resolveAfterUnmount!: (value: Settings) => void
+  mockGet.mockImplementationOnce(() => new Promise<Settings>((resolve) => { resolveAfterUnmount = resolve }))
+  let p3!: Promise<void>
+  await act(async () => {
+    p3 = result.current.refresh()
+  })
+  unmount()
+  await act(async () => {
+    resolveAfterUnmount(makeSettings({ chatTools: { ...makeSettings().chatTools, approvalPolicy: 'always_ask' } }))
+    await p3
+  })
+})
+
+it('hydrates policy, MCP servers and tool availability immediately on return to a live device session', async () => {
+  const winSession = {}
+  selectEnvironmentView('win', false, winSession)
+  settings = makeSettings({ chatTools: { ...makeSettings().chatTools, approvalPolicy: 'auto' } })
+  try {
+    const first = renderHook(() => useChatToolIndicator({ onSettingsChange: vi.fn() }))
+    await flush()
+    expect(first.result.current.approvalPolicy).toBe('auto')
+    expect(first.result.current.enabledToolCount).toBe(2)
+    first.unmount()
+
+    selectEnvironmentView('mac', true, {})
+    mockPeek.mockReturnValue(settings)
+    selectEnvironmentView('win', false, winSession)
+    const back = renderHook(() => useChatToolIndicator({ onSettingsChange: vi.fn() }))
+    // Immediately hydrated without waiting for the 1500ms idle task.
+    expect(back.result.current.approvalPolicy).toBe('auto')
+    expect(back.result.current.toolDiscoveryPending).toBe(false)
+    expect(back.result.current.enabledToolCount).toBe(2)
+    expect(back.result.current.mcpServers.map((server) => server.id)).toEqual(['srv', 'plugin-office'])
+    back.unmount()
+  } finally {
+    selectEnvironmentView('', true)
+  }
 })

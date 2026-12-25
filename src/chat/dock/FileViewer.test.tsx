@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { environmentView, selectEnvironmentView } from '../../api/environmentView'
 import { i18n } from '../../components/i18n'
-import { FileViewer } from './FileViewer'
+import { clearFileViewerDraftsForTest, FileViewer } from './FileViewer'
 
 const files = vi.hoisted(() => ({ fsRead: vi.fn(), fsWrite: vi.fn() }))
 vi.mock('./api', () => ({ dockApi: files }))
@@ -15,6 +15,7 @@ const props = { workdir: '/same', path: 'notes.txt', lang: 'en' as const, onClos
 const t = i18n.en
 afterEach(() => {
   cleanup()
+  clearFileViewerDraftsForTest()
   selectEnvironmentView('', true)
   vi.resetAllMocks()
 })
@@ -69,5 +70,22 @@ describe('FileViewer', () => {
     fireEvent.click(screen.getByRole('button', { name: t.dockViewerCancel }))
     expect(await screen.findByText('incoming text')).toBeInTheDocument()
     expect(files.fsWrite).not.toHaveBeenCalled()
+  })
+
+  it('caps in-memory drafts with an LRU limit of 32 entries', async () => {
+    files.fsRead.mockImplementation(async (_wd, path) => ({ content: `orig:${path}` }))
+    const view = render(<FileViewer {...props} path="file-0.txt" />)
+    for (let i = 0; i < 34; i++) {
+      view.rerender(<FileViewer {...props} path={`file-${i}.txt`} />)
+      await edit(`draft-${i}`)
+    }
+    // Oldest untouched draft (file-0.txt) was evicted
+    view.rerender(<FileViewer {...props} path="file-0.txt" />)
+    expect(await screen.findByText('orig:file-0.txt')).toBeInTheDocument()
+    expect(screen.queryByRole('textbox')).toBeNull()
+
+    // Recent draft (file-33.txt) is still retained
+    view.rerender(<FileViewer {...props} path="file-33.txt" />)
+    expect(await screen.findByRole('textbox')).toHaveValue('draft-33')
   })
 })

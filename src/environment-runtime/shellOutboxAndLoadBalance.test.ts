@@ -10,14 +10,15 @@ import { chooseLoadBalancedEnvironment } from './loadBalancing'
 import {
   scopedEntityKey,
   supportsHostPhysicalFeatures,
-  supportsNativeVoiceHelper,
   type ConnectionCatalogEntry,
   type PreparedConnection,
 } from './model'
 import { buildCrossMachineProjectGroups, canonicalizeGitRemoteUrl } from './projectGrouping'
 import { EnvironmentRegistry } from './registry'
 import { setListScrolling, waitUntilScrollIdle } from './scrollIdle'
-import type { EnvironmentRpcSession, SessionHelloPayload } from './session'
+import { createMemoryCredentialVault } from './clientStore'
+import { EnvironmentAuthorizationService } from './authorization'
+import { openEnvironmentRpcSession, type EnvironmentRpcSession, type SessionHelloPayload, type WebSocketLike } from './session'
 import {
   applyShellStreamEventsWithStatus,
   isThreadConfirmedDeletedInShell,
@@ -467,9 +468,6 @@ describe('3-Tier ShellStream, OpeningSession Pipelining, Partial-Snapshot Guard,
     expect(
       supportsHostPhysicalFeatures({ kind: 'Direct', environmentId: 'env-r', label: 'Remote', connectionId: 'c1' }),
     ).toBe(false)
-    expect(
-      supportsNativeVoiceHelper({ kind: 'KivioLink', environmentId: 'env-r', label: 'Remote' }),
-    ).toBe(false)
 
     const registry = new EnvironmentRegistry({
       driver: {
@@ -490,5 +488,96 @@ describe('3-Tier ShellStream, OpeningSession Pipelining, Partial-Snapshot Guard,
       registry.saveEnvironmentSettings('env-offline', {} as never, { epoch: '1', revision: 2 }),
     ).rejects.toThrow(/offline/i)
     registry.dispose()
+  })
+
+  it('aborts a stalled outbox write on session.close() and immediately reconciles via kivio_command_status on the replacement session', async () => {
+    const outbox = new ThreadOutboxStore()
+    outbox.enqueue({
+      commandId: 'cmd-stalled-1',
+      environmentId: 'env-1',
+      threadId: 'thread-new',
+      isCreation: true,
+      cmd: 'chat_create_conversation',
+      args: { title: 'Half-open write' },
+    })
+
+    const ws: WebSocketLike = {
+      readyState: 1,
+      onopen: null,
+      onmessage: null,
+      onclose: null,
+      onerror: null,
+      send: vi.fn(),
+      close: vi.fn(),
+    }
+    let fetchStarted!: () => void
+    const fetchStartedPromise = new Promise<void>((resolve) => { fetchStarted = resolve })
+    const stalledSession = openEnvironmentRpcSession({
+      prepared: {
+        environmentId: 'env-1',
+        label: 'Host',
+        target: { kind: 'Direct', environmentId: 'env-1', label: 'Host', connectionId: 'c1' },
+        httpBaseUrl: 'https://host.example.com',
+        socketUrl: 'wss://host.example.com/ws/v1',
+        httpAuthorization: { kind: 'Bearer', token: 'tok' },
+        descriptor: {
+          environmentId: 'env-1',
+          label: 'Host',
+          serverVersion: '4.0.9',
+          platform: { os: 'linux', arch: 'x64' },
+          capabilities: { commandStatusLookup: true },
+        },
+      },
+      auth: new EnvironmentAuthorizationService({ vault: createMemoryCredentialVault() }),
+      createWebSocket: () => ws,
+      fetchImpl: () => {
+        fetchStarted()
+        return new Promise<Response>(() => {})
+      },
+    })
+
+    const flushOld = outbox.flushEnvironment({
+      environmentId: 'env-1',
+      session: stalledSession,
+      snapshot: makeSnapshot(10),
+      removedAt: new Map(),
+      shellStatus: 'live',
+    })
+    await fetchStartedPromise
+    expect(outbox.getEntries()[0]?.status).toBe('sending')
+
+    // Closing the dead session immediately aborts the hanging write and re-queues the entry.
+    stalledSession.close()
+    await flushOld
+    expect(outbox.getEntries()[0]?.status).toBe('queued')
+
+    // A replacement session cancels the old session's backoff timer and reconciles immediately via kivio_command_status.
+    const statusCheck = vi.fn(async () => ({ id: 'thread-new', sequence: 10 }))
+    const replacementSession = {
+      prepared: {
+        environmentId: 'env-1',
+        descriptor: { capabilities: { commandStatusLookup: true } },
+      },
+      invokeRpc: statusCheck,
+    } as unknown as EnvironmentRpcSession
+
+    await outbox.flushEnvironment({
+      environmentId: 'env-1',
+      session: replacementSession,
+      snapshot: makeSnapshot(10),
+      removedAt: new Map(),
+      shellStatus: 'live',
+    })
+    expect(statusCheck).toHaveBeenCalledWith(
+      'kivio_command_status',
+      {
+        cmd: 'chat_create_conversation',
+        args: { title: 'Half-open write' },
+        commandId: 'cmd-stalled-1',
+      },
+      undefined,
+    )
+    expect(outbox.getEntries()).toHaveLength(0)
+    outbox.dispose()
   })
 })

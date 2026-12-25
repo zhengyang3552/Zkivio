@@ -1,4 +1,4 @@
-vi.mock('./ComposerEditor', () => import('./ComposerEditor.testSupport'))
+vi.mock('./composer/ComposerEditor', () => import('./composer/ComposerEditor.testSupport'))
 import { selectEnvironmentView } from '../api/environmentView'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { useState } from 'react'
@@ -104,6 +104,79 @@ describe('InputBar 发送清草稿', () => {
     expect(chatApi.steerMessage).not.toHaveBeenCalled()
     expect(input).toHaveValue('')
     expect(onSend).not.toHaveBeenCalled()
+  })
+
+  it('swaps Enter and Ctrl/Cmd+Enter between queue and steer and updates running hints', () => {
+    const onSendWhileRunning = vi.fn()
+    const { rerender } = render(
+      <InputBar
+        disabled
+        cancelVisible
+        onCancel={() => {}}
+        onSend={() => {}}
+        conversationId="running-key-map"
+        onSendWhileRunning={onSendWhileRunning}
+        runningSubmitMode="queue"
+        canSteerWhileRunning
+      />,
+    )
+    const input = screen.getByRole('textbox')
+    expect(input.getAttribute('placeholder')).toContain('Enter 排队')
+    expect(input.getAttribute('placeholder')).toContain('引导当前运行')
+
+    fireEvent.change(input, { target: { value: '默认回车排队' } })
+    expect(screen.getByRole('button', { name: '发送' }).getAttribute('title')).toContain('加入队列（Enter）')
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(onSendWhileRunning).toHaveBeenLastCalledWith('默认回车排队', [], undefined, 'queue')
+
+    fireEvent.change(input, { target: { value: 'Ctrl回车引导' } })
+    fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true })
+    expect(onSendWhileRunning).toHaveBeenLastCalledWith('Ctrl回车引导', [], undefined, 'steer')
+
+    fireEvent.change(input, { target: { value: 'Cmd回车引导' } })
+    fireEvent.keyDown(input, { key: 'Enter', metaKey: true })
+    expect(onSendWhileRunning).toHaveBeenLastCalledWith('Cmd回车引导', [], undefined, 'steer')
+
+    rerender(
+      <InputBar
+        disabled
+        cancelVisible
+        onCancel={() => {}}
+        onSend={() => {}}
+        conversationId="running-key-map"
+        onSendWhileRunning={onSendWhileRunning}
+        runningSubmitMode="steer"
+        canSteerWhileRunning
+      />,
+    )
+    expect(input.getAttribute('placeholder')).toContain('Enter 引导当前运行')
+
+    fireEvent.change(input, { target: { value: '切换后回车引导' } })
+    expect(screen.getByRole('button', { name: '发送' }).getAttribute('title')).toContain('引导当前运行（Enter）')
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(onSendWhileRunning).toHaveBeenLastCalledWith('切换后回车引导', [], undefined, 'steer')
+
+    fireEvent.change(input, { target: { value: '切换后Ctrl回车排队' } })
+    fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true })
+    expect(onSendWhileRunning).toHaveBeenLastCalledWith('切换后Ctrl回车排队', [], undefined, 'queue')
+
+    fireEvent.change(input, { target: { value: '切换后点按钮引导' } })
+    fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    expect(onSendWhileRunning).toHaveBeenLastCalledWith('切换后点按钮引导', [], undefined, 'steer')
+
+    rerender(
+      <InputBar
+        disabled
+        cancelVisible
+        onCancel={() => {}}
+        onSend={() => {}}
+        conversationId="running-key-map"
+        onSendWhileRunning={onSendWhileRunning}
+        runningSubmitMode="steer"
+        canSteerWhileRunning={false}
+      />,
+    )
+    expect(input.getAttribute('placeholder')).toBe(i18n.zh.chatRunningPlaceholderQueueOnly)
   })
 
   it('appends an inserted reference exactly once without remounting', () => {
@@ -484,6 +557,86 @@ describe('InputBar 发送清草稿', () => {
 
     expect(textarea).toHaveValue('另一条会话自己的草稿')
     expect(getComposerDraft(draftKey('c-own-draft'))?.input).toBe('另一条会话自己的草稿')
+  })
+
+  it('onAccepted 后切到另一会话且发送失败时，恢复原会话草稿而不覆盖当前会话输入', async () => {
+    let resolveSend!: (accepted: boolean) => void
+    const send = new Promise<boolean>((resolve) => { resolveSend = resolve })
+    const onSend = (_content: string, _attachments: PendingAttachment[], options?: { onAccepted?: () => void }) => {
+      options?.onAccepted?.()
+      return send
+    }
+    const { rerender } = render(<InputBar onSend={onSend} conversationId="c-origin" />)
+    const textarea = screen.getByPlaceholderText(i18n.zh.chatComposerPlaceholder)
+    fireEvent.change(textarea, { target: { value: '原会话失败消息' } })
+    fireEvent.keyDown(textarea, { key: 'Enter' })
+    await waitFor(() => expect(textarea).toHaveValue(''))
+
+    // 用户切到会话 B 并输入新内容
+    rerender(<InputBar onSend={onSend} conversationId="c-other" />)
+    fireEvent.change(textarea, { target: { value: '会话 B 的新输入' } })
+    await waitFor(() => expect(getComposerDraft(draftKey('c-other'))?.input).toBe('会话 B 的新输入'))
+
+    // 原会话发送前置失败（not_committed）
+    await act(async () => { resolveSend(false) })
+
+    // 会话 B 的当前输入不能被污染，且原会话草稿必须恢复到 draft store
+    expect(textarea).toHaveValue('会话 B 的新输入')
+    expect(getComposerDraft(draftKey('c-other'))?.input).toBe('会话 B 的新输入')
+    expect(getComposerDraft(draftKey('c-origin'))?.input).toBe('原会话失败消息')
+
+    // 切回原会话时可以看到被恢复的草稿
+    rerender(<InputBar onSend={onSend} conversationId="c-origin" />)
+    expect(textarea).toHaveValue('原会话失败消息')
+  })
+
+  it('欢迎页内联 InputBar 首发卸载切换到底栏 InputBar 后失败：空输入时恢复，已输入新词时不覆盖', async () => {
+    let finishFirst!: (accepted: boolean) => void
+    const firstPromise = new Promise<boolean>((resolve) => { finishFirst = resolve })
+
+    function WelcomeToActiveComposer({ conversationId, pending }: { conversationId: string; pending: Promise<boolean> }) {
+      const [hero, setHero] = useState(true)
+      const handleSend = (_content: string, _files: PendingAttachment[], options?: { onAccepted?: () => void }) => {
+        options?.onAccepted?.()
+        setHero(false)
+        return pending
+      }
+      return hero ? (
+        <div data-testid="hero-slot">
+          <InputBar key="inline" layout="inline" conversationId={conversationId} onSend={handleSend} />
+        </div>
+      ) : (
+        <div data-testid="bottom-slot">
+          <InputBar key="bottom" conversationId={conversationId} onSend={handleSend} />
+        </div>
+      )
+    }
+
+    // 场景 1：切到底栏后用户尚未输入新内容，发送失败应通过 store 恢复到新挂载的底栏 InputBar
+    const first = render(<WelcomeToActiveComposer conversationId="c-hero-restore" pending={firstPromise} />)
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: '欢迎页首条失败消息' } })
+    fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' })
+    await waitFor(() => expect(screen.getByTestId('bottom-slot')).toBeInTheDocument())
+    expect(screen.getByRole('textbox')).toHaveValue('')
+
+    await act(async () => { finishFirst(false) })
+    await waitFor(() => expect(screen.getByRole('textbox')).toHaveValue('欢迎页首条失败消息'))
+    expect(getComposerDraft(draftKey('c-hero-restore'))?.input).toBe('欢迎页首条失败消息')
+    first.unmount()
+
+    // 场景 2：切到底栏后用户已开始输入新内容，旧 inline InputBar 卸载后的失败回调不得覆盖新输入
+    let finishSecond!: (accepted: boolean) => void
+    const secondPromise = new Promise<boolean>((resolve) => { finishSecond = resolve })
+    render(<WelcomeToActiveComposer conversationId="c-hero-typed" pending={secondPromise} />)
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: '将被放弃的旧消息' } })
+    fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' })
+    await waitFor(() => expect(screen.getByTestId('bottom-slot')).toBeInTheDocument())
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: '底栏里刚打的新问题' } })
+    await waitFor(() => expect(getComposerDraft(draftKey('c-hero-typed'))?.input).toBe('底栏里刚打的新问题'))
+
+    await act(async () => { finishSecond(false) })
+    expect(screen.getByRole('textbox')).toHaveValue('底栏里刚打的新问题')
+    expect(getComposerDraft(draftKey('c-hero-typed'))?.input).toBe('底栏里刚打的新问题')
   })
 })
 

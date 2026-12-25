@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react'
-import type { DeviceDirectory } from '../DeviceWorkbenchData'
+import type { DeviceDirectory } from '../devices/DeviceWorkbenchData'
 import { botKey, deliveryHistory, resumeReturn, RETURN_EVENT, TRANSFER_PREFIX, workbenchBots } from './crossDeviceDelivery'
 
 // The controller may be the only machine with access to both hosts. Reconcile

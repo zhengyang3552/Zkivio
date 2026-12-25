@@ -1,40 +1,78 @@
-//! 能力插件（领域 CLI 等）：**优先用官方安装器**；启用开关由插件页统一管理。
-//!
-//! - 点「安装」→ 运行 catalog 里 GitHub README 的官方命令（按平台）
-//! - 「让 AI 代装」可选：前端开对话，把 `install_doc` 交给 Agent
-//! - 检测 PATH / 托管目录判断是否已安装
-//! - **启用** 后才注入 PATH 提示、Skill 门闸、MCP；关闭则全部卸下
-//! - 与独立 Skill 页、连接器 MCP 分离
+//! Thin Tauri command wrappers and re-exports for `kivio-tools::plugins`.
 
-mod catalog;
-mod install;
-mod lifecycle;
 pub mod marketplaces;
 pub mod packages;
-#[cfg(feature = "desktop")]
-mod preview;
-mod state;
 
-pub use catalog::{catalog_plugin, CatalogPlugin, PLUGIN_CATALOG};
-pub use install::{
-    get_install_brief, list_plugin_statuses, list_plugin_statuses_cached_with_state,
-    list_plugin_statuses_with_state, run_official_install, set_plugin_enabled, uninstall_plugin,
-    PluginActionResult, PluginInstallBrief, PluginStatus,
-};
-pub use lifecycle::{
-    ensure_officecli_mcp_flush_env, heal_and_persist_disabled_plugin_mcp, plugin_skill_available,
-    skill_owned_by_plugin,
-};
 #[cfg(feature = "desktop")]
-pub use preview::{note_after_officecli_tool, stop_all_previews};
-pub use state::{
-    enabled_bin_dirs, enabled_path_env, enabled_skill_roots, enabled_system_prompt, is_enabled,
-    is_installed, plugins_root, resolve_binary, resolve_binary_for_status,
+use std::sync::Arc;
+
+#[cfg(feature = "desktop")]
+pub use kivio_tools::plugins::stop_all_previews;
+pub use kivio_tools::plugins::{
+    catalog_plugin, enabled_bin_dirs, enabled_path_env, enabled_skill_roots, enabled_system_prompt,
+    get_install_brief, is_enabled, is_installed, list_plugin_statuses, plugin_skill_available,
+    plugins_root, resolve_binary, resolve_binary_for_status, run_official_install,
+    skill_owned_by_plugin, CatalogPlugin, PluginActionResult, PluginInstallBrief, PluginStatus,
+    PLUGIN_CATALOG,
 };
 
 use crate::host::{AppHandle, Manager, State};
-
+use crate::mcp::AppSettingsMcpHost;
 use crate::state::AppState;
+
+pub fn list_plugin_statuses_with_state(state: &AppState) -> Result<Vec<PluginStatus>, String> {
+    kivio_tools::plugins::list_plugin_statuses_with_settings(&state.settings_read())
+}
+
+pub fn list_plugin_statuses_cached_with_state(
+    state: &AppState,
+) -> Result<Vec<PluginStatus>, String> {
+    kivio_tools::plugins::list_plugin_statuses_cached_with_settings(&state.settings_read())
+}
+
+pub async fn set_plugin_enabled(
+    app: &AppHandle,
+    _state: &AppState,
+    id: &str,
+    enabled: bool,
+) -> Result<PluginActionResult, String> {
+    let host = AppSettingsMcpHost::new(app.clone());
+    kivio_tools::plugins::set_plugin_enabled(&host, id, enabled).await
+}
+
+pub async fn uninstall_plugin(
+    app: &AppHandle,
+    _state: &AppState,
+    id: &str,
+) -> Result<PluginActionResult, String> {
+    let host = AppSettingsMcpHost::new(app.clone());
+    kivio_tools::plugins::uninstall_plugin(&host, id).await
+}
+
+pub fn heal_and_persist_disabled_plugin_mcp(app: &AppHandle, _state: &AppState) {
+    let host = AppSettingsMcpHost::new(app.clone());
+    kivio_tools::plugins::heal_and_persist_disabled_plugin_mcp(&host);
+}
+
+pub fn ensure_officecli_mcp_flush_env(app: &AppHandle, _state: &AppState) {
+    let host = AppSettingsMcpHost::new(app.clone());
+    kivio_tools::plugins::ensure_officecli_mcp_flush_env(&host);
+}
+
+#[cfg(feature = "desktop")]
+pub fn note_after_officecli_tool(
+    app: &AppHandle,
+    _state: &AppState,
+    tool: &crate::mcp::types::ChatToolDefinition,
+    arguments: &serde_json::Value,
+    result: &crate::mcp::types::McpToolCallResult,
+) -> Option<String> {
+    if !app.is_desktop() {
+        return None;
+    }
+    let host = Arc::new(AppSettingsMcpHost::new(app.clone()));
+    kivio_tools::plugins::note_after_officecli_tool(host, tool, arguments, result)
+}
 
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn plugins_list(app: AppHandle) -> Result<Vec<PluginStatus>, String> {

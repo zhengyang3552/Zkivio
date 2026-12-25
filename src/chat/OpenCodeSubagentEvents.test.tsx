@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, within } from '@testing-library/react'
 import { beforeEach, describe, expect, it } from 'vitest'
-import { ExternalSubagentRuntimeContext } from './externalSubagentMember'
+import { ExternalSubagentRuntimeContext } from './subagents/externalSubagentMember'
 import { lifecycleSubagentProvider } from './segments'
 import { ToolCallBlock } from './ToolCallBlock'
 import { MessageBubble } from './MessageBubble'

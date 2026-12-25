@@ -1,12 +1,26 @@
 // 会话「来源」面板：知识库挂载、网络搜索。嵌在加号菜单的二级页里。
 // 仿 Notion「信息源」：每项一个开关，底部「管理来源」跳设置。
-import { useCallback, useContext, useEffect, useRef, useState } from 'react'
+import { useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { environmentReadScope, subscribeReadScope } from '../api/environmentView'
 import { useT, type I18n } from '../components/i18n'
 import { SlidersHorizontal, Library, Globe, SearchCheck } from 'lucide-react'
-import { kbListLibraries, onKbIndex, type KnowledgeLibrary } from './knowledgeBase'
-import { ComposerAddMenuCloseContext } from './composerAddMenuContext'
+import { kbListLibraries, onKbIndex, type KnowledgeLibrary } from './knowledge/public/api'
+import { ComposerAddMenuCloseContext } from './composer/composerAddMenuContext'
 import type { ChatMcpServer } from '../api/tauri'
 import type { WebSearchMode } from './types'
+
+const KB_LIBRARIES_TTL_MS = 60_000
+const MAX_KB_SESSIONS = 8
+const sessionLibrariesCache = new Map<number, { libs: KnowledgeLibrary[]; fetchedAt: number }>()
+
+function rememberSessionLibraries(session: number, libs: KnowledgeLibrary[]) {
+  if (session <= 0) return
+  sessionLibrariesCache.delete(session)
+  sessionLibrariesCache.set(session, { libs, fetchedAt: Date.now() })
+  if (sessionLibrariesCache.size > MAX_KB_SESSIONS) {
+    sessionLibrariesCache.delete(sessionLibrariesCache.keys().next().value!)
+  }
+}
 
 const WEB_SEARCH_OPTIONS: { value: WebSearchMode; label: keyof I18n; hint?: keyof I18n }[] = [
   { value: 'off', label: 'chatSourcesOff' },
@@ -82,11 +96,34 @@ export function SourcesButton({
 }) {
   const t = useT()
   const closeAddMenu = useContext(ComposerAddMenuCloseContext)
-  const [libraries, setLibraries] = useState<KnowledgeLibrary[]>([])
+  const session = useSyncExternalStore(subscribeReadScope, environmentReadScope)
+  const [loadedSession, setLoadedSession] = useState(session)
+  const [libraries, setLibraries] = useState<KnowledgeLibrary[]>(() =>
+    session > 0 ? sessionLibrariesCache.get(session)?.libs ?? [] : [],
+  )
+  if (loadedSession !== session) {
+    setLoadedSession(session)
+    setLibraries(session > 0 ? sessionLibrariesCache.get(session)?.libs ?? [] : [])
+  }
 
-  const loadLibs = useCallback(async () => {
+  const loadLibs = useCallback(async (force = false) => {
+    const activeSession = environmentReadScope()
+    if (force && activeSession > 0) {
+      sessionLibrariesCache.delete(activeSession)
+    }
+    if (!force && activeSession > 0) {
+      const cached = sessionLibrariesCache.get(activeSession)
+      if (cached && Date.now() - cached.fetchedAt < KB_LIBRARIES_TTL_MS) {
+        setLibraries(cached.libs)
+        const valid = knowledgeBaseIds.filter((id) => cached.libs.some((l) => l.id === id))
+        if (valid.length !== knowledgeBaseIds.length) void onChangeKnowledgeBaseIds(valid)
+        return
+      }
+    }
     try {
       const libs = await kbListLibraries()
+      if (environmentReadScope() !== activeSession) return
+      rememberSessionLibraries(activeSession, libs)
       setLibraries(libs)
       // 清理已删除库留下的陈旧挂载 id。
       const valid = knowledgeBaseIds.filter((id) => libs.some((l) => l.id === id))
@@ -100,10 +137,10 @@ export function SourcesButton({
   loadLibsRef.current = loadLibs
 
   useEffect(() => {
-    void loadLibsRef.current()
+    void loadLibsRef.current(false)
     let cancelled = false
     let unlisten: (() => void) | undefined
-    void onKbIndex(() => void loadLibsRef.current()).then((fn) => {
+    void onKbIndex(() => void loadLibsRef.current(true)).then((fn) => {
       if (cancelled) fn()
       else unlisten = fn
     })
@@ -111,7 +148,7 @@ export function SourcesButton({
       cancelled = true
       unlisten?.()
     }
-  }, [])
+  }, [session])
 
   const mountedKbCount = knowledgeBaseIds.length
 

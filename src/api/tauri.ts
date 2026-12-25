@@ -1,7 +1,7 @@
 // Tauri 前端与 Rust 后端的桥接模块
 // 所有 invoke 调用和事件监听都集中在这里，作为前后端的统一接口层
 
-import { convertFileSrc, invoke, invokeEntity, listen } from './environmentIpc'
+import { convertFileSrc, invokeEntity, invokeLocalHost, listen } from './environmentIpc'
 import { Channel } from '@tauri-apps/api/core'
 import { getVersion } from '@tauri-apps/api/app'
 import { getCurrentWindow, LogicalSize } from '@tauri-apps/api/window'
@@ -43,6 +43,13 @@ import type {
   BotConversationRef,
   BotCreatedResult,
   BotCreateInput,
+  BotGroupCreateInput,
+  BotGroupMessage,
+  BotGroupRoom,
+  BotGroupSendInput,
+  BotGroupThreadCreated,
+  BotGroupTranscriptPage,
+  BotGroupUpdateInput,
   BotHomeDocument,
   BotItem,
   BotItemDetail,
@@ -91,6 +98,26 @@ export interface ModelDatabaseSnapshot {
 export interface ThinkingCapabilities {
   levels: string[]
   offMode: 'supported' | 'upfront_only' | 'not_applicable' | 'unsupported' | 'unknown'
+}
+
+export type CacheCategoryId =
+  | 'external_cli'
+  | 'pull_requests'
+  | 'workspace_board'
+  | 'worktree_checkouts'
+  | 'shell_env'
+  | 'search_index'
+
+export interface CacheCategorySummary {
+  id: string
+  bytes: number
+  fileCount: number
+}
+
+export interface CacheStorageSummary {
+  totalBytes: number
+  totalFiles: number
+  categories: CacheCategorySummary[]
 }
 
 
@@ -281,6 +308,7 @@ export type ChatCompactionPayload = {
   phase: 'started' | 'completed' | 'microcompacted' | 'failed' | string
   trigger?: 'manual' | 'auto' | 'agent_loop' | string
   boundary?: CompactionBoundaryRecord | null
+  error?: string | null
 }
 
 export type ChatTodoStatus = 'pending' | 'in_progress' | 'completed'
@@ -611,6 +639,8 @@ export type SkillFileEntry = {
 import type { AgentRuntimeConfig } from './externalCliSettings'
 export type { AgentRuntimeConfig } from './externalCliSettings'
 
+export type RunningSubmitMode = 'queue' | 'steer'
+
 export type ChatModeConfig = {
   systemPrompt?: string
   webSearch?: boolean
@@ -648,6 +678,8 @@ export type ChatConfig = {
   antigravityQuotaEnabled?: boolean
   /** Kivio Chat 运行时专属设置（与 Agent 分离）。 */
   chatMode?: ChatModeConfig
+  /** 运行中按 Enter 与 Ctrl/Cmd+Enter 的引导/排队映射（默认 queue）。 */
+  runningSubmitMode?: RunningSubmitMode
 }
 
 export type ExternalCliAgentConfig = {
@@ -1354,13 +1386,6 @@ export type Settings = {
   defaultModels: DefaultModelsConfig
   /** Canonical backend responses always contain chat settings after migration. */
   chat: ChatConfig
-  voice?: {
-    /** null/absent = auto: Codex (ChatGPT subscription) when eligible, else GPT-Live. */
-    channel?: 'auto' | 'codex' | 'live' | null
-    liveProviderId?: string | null
-    orchestratorProviderId?: string | null
-    orchestratorModel?: string | null
-  } | null
   /** Canonical backend responses always contain chat memory settings after migration. */
   chatMemory: ChatMemoryConfig
   translatorPrompt?: string
@@ -1451,7 +1476,18 @@ export type Settings = {
   favoriteModels: string[]
   /** 已查看过的重大版本更新弹窗 ID 列表 */
   seenReleaseHighlights?: string[]
+  /** 侧边栏「扩展」区域显示的快捷入口列表（按显示顺序）。 */
+  sidebarExtensionShortcuts?: SidebarExtensionShortcutId[]
 }
+
+export type SidebarExtensionShortcutId =
+  | 'plugins'
+  | 'skill'
+  | 'mcp'
+  | 'knowledge'
+  | 'media'
+  | 'notes'
+  | 'assistants'
 
 /** Monotonic identity for one canonical settings snapshot.
  * `epoch` changes whenever the backend process restarts; `revision` is only
@@ -1958,36 +1994,6 @@ async function onChatProtocol(
 
 // ========== API 导出 ==========
 
-export type VoiceLiveStart = {
-  sessionId: string
-  answerSdp: string
-  conversationId: string
-}
-
-export type VoiceCodexEvent = { sessionId: string } & (
-  | { type: 'active' }
-  // Codex deltas may omit the speaker; the completed item supplies it.
-  | { type: 'partial'; role?: 'user' | 'assistant'; itemId?: string; delta: string }
-  | { type: 'final'; role: 'user' | 'assistant'; itemId: string; text: string; preserveLonger?: boolean }
-  | { type: 'levels'; mic: number; speaker: number }
-  | { type: 'working'; count: number }
-  | { type: 'closed'; error?: string }
-)
-
-
-export const peerSettingsApi = {
-    list: () => invoke<{
-      requests: { id: string; hint: string; thread: string }[]
-      incoming: { id: string; name: string; paired: boolean; repeatable_task: string | null; tasks: { id: string; title: string | null; text: string; execution?: { cwd?: string; sandbox?: string; project?: string; agent?: string }; route?: { agent?: string; model?: string; provider_id?: string; project_id?: string }; output_schema: Record<string, unknown> | null }[] }[]
-    }>('kivio_peer_settings', { action: { action: 'list' } }),
-    targets: () => invoke<{ targets: { id: string; name: string }[] }>('kivio_peer_settings', { action: { action: 'targets' } }),
-    invite: (thread: string, repeatableTask: string | null) => invoke<{ invitation: string; port: string; id: string }>('kivio_peer_settings', { action: { action: 'invite', thread, repeatable_task: repeatableTask } }),
-    connect: (requestId: string, invitation: string, port: number | null) => invoke<{ linked: string; notified: boolean }>('kivio_peer_settings', { action: { action: 'connect', request_id: requestId, invitation, port } }),
-    dismiss: (requestId: string) => invoke('kivio_peer_settings', { action: { action: 'dismiss', request_id: requestId } }),
-    revoke: (id: string) => invoke('kivio_peer_settings', { action: { action: 'revoke', id } }),
-    decide: (linkId: string, taskId: string, approve: boolean) => invoke('kivio_peer_settings', { action: { action: 'decide', link_id: linkId, task_id: taskId, approve } }),
-}
-
 export interface McpAppOrigin {
   conversationId: string
   serverId: string
@@ -1997,16 +2003,6 @@ export interface McpAppOrigin {
 
 export const api = {
   onPeerReview: (listener: (kind: 'link' | 'task') => void) => on('kivio-peer-review', listener),
-  voiceLiveStart: (args: { offerSdp: string; providerId?: string | null; model?: string | null }) =>
-    invoke<VoiceLiveStart>('voice_live_start', args),
-  voiceDelegate: (args: { conversationId: string; request: string }) =>
-    invoke<string>('voice_delegate', args),
-  voiceCodexReserve: () => invoke<string>('voice_codex_reserve'),
-  voiceCodexStart: (sessionId: string) => invoke<void>('voice_codex_start', { sessionId }),
-  voiceCodexStop: (sessionId: string) => invoke<void>('voice_codex_stop', { sessionId }),
-  voiceCodexMute: (sessionId: string, muted: boolean) => invoke<void>('voice_codex_mute', { sessionId, muted }),
-  onVoiceCodexEvent: (listener: (event: VoiceCodexEvent) => void): Promise<() => void> =>
-    isTauriRuntime() ? on<VoiceCodexEvent>('voice-codex-event', listener) : Promise.resolve(() => {}),
   /** 一次状态扫描可选附带行数统计，供同工作目录的 Git 徽标共享。 */
   async dockGitSnapshot(workdir: string, includeDiffStat = false): Promise<GitSnapshot> {
     const raw = await invokeEntity<{ state: unknown; diffStat?: unknown }>('dock_git_snapshot', { workdir, includeDiffStat })
@@ -2025,11 +2021,6 @@ export const api = {
   providerOAuthUsage: (provider: ModelProvider) => invokeEntity<ProviderOAuthUsage>('provider_oauth_usage', { provider }),
   providerOAuthDisconnect: (args: { credentialId: string; proxyMode: ProviderProxyMode }) =>
     invokeEntity<string | null>('provider_oauth_disconnect', args),
-  desktopPetGetEnabled: () => invoke<boolean>('desktop_pet_get_enabled'),
-  desktopPetSetEnabled: (enabled: boolean) =>
-    invoke<boolean>('desktop_pet_set_enabled', { enabled }),
-  onDesktopPetEnabledChanged: (listener: (enabled: boolean) => void) =>
-    on<boolean>('desktop-pet-enabled-changed', listener),
   // 设置相关
   getSettings: async () => normalizeSettingsSnapshot(await invokeEntity<SettingsSnapshot>('get_settings')),
   onKivioSettingsChanged: (listener: (event: SettingsChangedEvent) => void) =>
@@ -2037,8 +2028,8 @@ export const api = {
   // 某模型可选的思考等级列表（用户覆盖 modelOverrides → 模型库 reasoningEfforts → 家族兜底）。
   thinkingCapabilitiesForModel: (model: string, providerId?: string) =>
     invokeEntity<ThinkingCapabilities>('chat_thinking_capabilities_for_model', { model, providerId }),
-  getDefaultPromptTemplates: () => invoke<DefaultPromptTemplates>('get_default_prompt_templates'),
-  listSystemFonts: () => invoke<string[]>('list_system_fonts').catch(() => [] as string[]),
+  getDefaultPromptTemplates: () => invokeEntity<DefaultPromptTemplates>('get_default_prompt_templates'),
+  listSystemFonts: () => invokeLocalHost<string[]>('list_system_fonts').catch(() => [] as string[]),
   saveSettings: async (settings: Settings, expectedVersion: SettingsVersion) =>
     normalizeSettingsSnapshot(await invokeEntity<SettingsSnapshot>('save_settings', { settings, expectedVersion })),
   /** 轻量持久化收藏模型；后端返回最终 canonical Settings 供缓存原样采用。 */
@@ -2046,10 +2037,10 @@ export const api = {
     invokeEntity<SettingsSnapshot>('set_favorite_models', { models }).then(normalizeSettingsSnapshot),
   /** 轻量记录已读的重大版本更新弹窗 ID；后端追加去重并返回最新 canonical Settings。 */
   markReleaseHighlightsSeen: (ids: string[]) =>
-    invoke<SettingsSnapshot>('mark_release_highlights_seen', { ids }).then(normalizeSettingsSnapshot),
+    invokeEntity<SettingsSnapshot>('mark_release_highlights_seen', { ids }).then(normalizeSettingsSnapshot),
   /** 轻量持久化快速翻译卡宽度（拖拽缩放记忆；高度始终自动）。 */
   setTranslateCardSize: (width: number) =>
-    invoke<SettingsSnapshot>('set_translate_card_size', { width }).then(normalizeSettingsSnapshot),
+    invokeLocalHost<SettingsSnapshot>('set_translate_card_size', { width }).then(normalizeSettingsSnapshot),
   createHtmlPreview: async (html: string) => {
     const id = await invokeEntity<string>('create_html_preview', { html })
     return { id, url: convertFileSrc(id, 'kivio-preview') }
@@ -2071,28 +2062,32 @@ export const api = {
     return convertFileSrc(`render/${conversationId}/${attachmentId}`, 'kivio-preview')
   },
   releaseHtmlPreview: (id: string) => invokeEntity<void>('release_html_preview', { id }),
-  webdavLoad: () => invoke<WebDavConfig>('webdav_load'),
-  webdavSave: (input: WebDavConfigInput) => invoke<WebDavConfig>('webdav_save', { input }),
-  webdavTest: (input: WebDavConfigInput) => invoke<void>('webdav_test', { input }),
+  webdavLoad: () => invokeLocalHost<WebDavConfig>('webdav_load'),
+  webdavSave: (input: WebDavConfigInput) => invokeLocalHost<WebDavConfig>('webdav_save', { input }),
+  webdavTest: (input: WebDavConfigInput) => invokeLocalHost<void>('webdav_test', { input }),
   networkProxyTest: (settings: NetworkProxySettings) =>
-    invoke<NetworkProxyTestResult>('network_proxy_test', { settings }),
-  webdavList: () => invoke<WebDavBackup[]>('webdav_list'),
-  webdavUpload: (kind: WebDavBackupKind) => invoke<void>('webdav_upload', { kind }),
-  webdavDownload: (name: string) => invoke<WebDavDownload>('webdav_download', { name }),
-  webdavRelease: (id: string) => invoke<void>('webdav_release', { id }),
-  webdavDelete: (name: string) => invoke<void>('webdav_delete', { name }),
-  exportSettings: (path: string, share?: boolean) => invoke<void>('export_settings', { path, share }),
-  exportChatBackup: (path: string) => invoke<void>('export_chat_backup', { path }),
-  restoreChatBackup: (path: string, downloadId?: string) => invoke<void>('restore_chat_backup', { path, downloadId }),
+    invokeEntity<NetworkProxyTestResult>('network_proxy_test', { settings }),
+  webdavList: () => invokeLocalHost<WebDavBackup[]>('webdav_list'),
+  webdavUpload: (kind: WebDavBackupKind) => invokeLocalHost<void>('webdav_upload', { kind }),
+  webdavDownload: (name: string) => invokeLocalHost<WebDavDownload>('webdav_download', { name }),
+  webdavRelease: (id: string) => invokeLocalHost<void>('webdav_release', { id }),
+  webdavDelete: (name: string) => invokeLocalHost<void>('webdav_delete', { name }),
+  exportSettings: (path: string, share?: boolean) => invokeLocalHost<void>('export_settings', { path, share }),
+  exportChatBackup: (path: string) => invokeLocalHost<void>('export_chat_backup', { path }),
+  restoreChatBackup: (path: string, downloadId?: string) => invokeLocalHost<void>('restore_chat_backup', { path, downloadId }),
+  mergeChatBackup: (path: string, downloadId?: string) => invokeLocalHost<number>('merge_chat_backup', { path, downloadId }),
+  getCacheStorageSummary: () => invokeLocalHost<CacheStorageSummary>('get_cache_storage_summary'),
+  clearAppCaches: (categories?: CacheCategoryId[]) =>
+    invokeLocalHost<CacheStorageSummary>('clear_app_caches', categories !== undefined ? { categories } : {}),
   importSettings: async (path: string, expectedVersion: SettingsVersion, trusted?: boolean) =>
-    normalizeSettingsSnapshot(await invoke<SettingsSnapshot>('import_settings', { path, expectedVersion, trusted })),
+    normalizeSettingsSnapshot(await invokeLocalHost<SettingsSnapshot>('import_settings', { path, expectedVersion, trusted })),
   usageGetStats: (query?: UsageStatsQuery) =>
-    invoke<UsageStatsResponse>('usage_get_stats', { query }),
-  usageClear: () => invoke<void>('usage_clear'),
-  usageSyncCli: (forcePrices = false) => invoke<UsageScanReport>('usage_sync_cli', { forcePrices }),
+    invokeEntity<UsageStatsResponse>('usage_get_stats', { query }),
+  usageClear: () => invokeEntity<void>('usage_clear'),
+  usageSyncCli: (forcePrices = false) => invokeEntity<UsageScanReport>('usage_sync_cli', { forcePrices }),
   getRequestDebugRecords: () =>
-    invoke<RequestDebugRecord[]>('get_request_debug_records'),
-  clearRequestDebugRecords: () => invoke<void>('clear_request_debug_records'),
+    invokeEntity<RequestDebugRecord[]>('get_request_debug_records'),
+  clearRequestDebugRecords: () => invokeEntity<void>('clear_request_debug_records'),
 
   // 提供商相关
   fetchModels: (providerId: string, provider?: ProviderConnectionInput) =>
@@ -2104,7 +2099,7 @@ export const api = {
 
   // 测试网络搜索：用传入的（可能未保存的）配置真实跑一次搜索
   testWebSearch: (config: NonNullable<Settings['lens']['webSearch']>, query: string, imagePath?: string) =>
-    invoke<{
+    invokeEntity<{
       success: boolean
       provider?: string
       results?: { title: string; url: string; content: string; imageUrl?: string }[]
@@ -2112,22 +2107,22 @@ export const api = {
     }>('test_web_search', { config, query, imagePath }),
 
   // 权限相关（macOS）
-  getPermissionStatus: () => invoke<PermissionStatus>('get_permission_status'),
+  getPermissionStatus: () => invokeLocalHost<PermissionStatus>('get_permission_status'),
   openPermissionSettings: (kind: 'accessibility' | 'screen-recording' | 'automation' | 'full-disk-access') =>
-    invoke<void>('open_permission_settings', { kind }),
+    invokeLocalHost<void>('open_permission_settings', { kind }),
 
   // 应用信息
   getAppVersion: () => getVersion(),
-  openSettingsWindow: () => invoke<void>('open_settings_window'),
-  closeTranslatorWindow: () => invoke<void>('close_translator_window'),
+  openSettingsWindow: () => invokeLocalHost<void>('open_settings_window'),
+  closeTranslatorWindow: () => invokeLocalHost<void>('close_translator_window'),
 
   // 文本翻译
-  resolveTranslationTargetLang: (text: string) => invoke<string>('resolve_translation_target_lang', { text }),
-  translateText: (text: string) => invoke<string>('translate_text', { text }),
-  commitTranslation: (text: string) => invoke<void>('commit_translation', { text }),
+  resolveTranslationTargetLang: (text: string) => invokeLocalHost<string>('resolve_translation_target_lang', { text }),
+  translateText: (text: string) => invokeLocalHost<string>('translate_text', { text }),
+  commitTranslation: (text: string) => invokeLocalHost<void>('commit_translation', { text }),
 
   // 外部链接
-  openExternal: (url: string) => invoke<void>('open_external', { url }),
+  openExternal: (url: string) => invokeLocalHost<void>('open_external', { url }),
   /**
    * 打开模型输出里的本地文件链接（file:// / 绝对路径 / 相对路径）。
    * 相对路径由后端按会话工作目录解析，故要带 conversationId。扩展名/存在性/逃逸都在后端把关。
@@ -2151,10 +2146,10 @@ export const api = {
     const requestId = crypto.randomUUID()
     const channel = new Channel<OAuthDevicePrompt>()
     channel.onmessage = (prompt) => { if (!signal?.aborted) onDeviceCode?.(prompt) }
-    const cancel = () => { void invoke('connector_oauth_cancel', { requestId }).catch(() => {}) }
+    const cancel = () => { void invokeLocalHost('connector_oauth_cancel', { requestId }).catch(() => {}) }
     signal?.addEventListener('abort', cancel, { once: true })
     try {
-      const server = await invoke<ChatMcpServer>('connector_oauth_connect', { ...args, requestId, onDeviceCode: channel })
+      const server = await invokeLocalHost<ChatMcpServer>('connector_oauth_connect', { ...args, requestId, onDeviceCode: channel })
       if (signal?.aborted) throw new Error('OAUTH_CANCELLED')
       return server
     } finally {
@@ -2164,37 +2159,37 @@ export const api = {
   },
 
   /** 能力插件列表（目录 + 安装/启用状态） */
-  pluginsList: () => invoke<PluginStatus[]>('plugins_list'),
+  pluginsList: () => invokeEntity<PluginStatus[]>('plugins_list'),
   // Cached (no-spawn) status for instant first paint; follow with pluginsList to refine.
-  pluginsListCached: () => invoke<PluginStatus[]>('plugins_list_cached'),
+  pluginsListCached: () => invokeEntity<PluginStatus[]>('plugins_list_cached'),
   /** 取可选「让 AI 代装」任务 brief（含标准化安装文档） */
-  pluginsInstallBrief: (id: string) => invoke<PluginInstallBrief>('plugins_install_brief', { id }),
+  pluginsInstallBrief: (id: string) => invokeEntity<PluginInstallBrief>('plugins_install_brief', { id }),
   /** 运行当前系统对应的 GitHub README 安装命令 */
   pluginsRunOfficialInstall: (id: string) =>
-    invoke<PluginActionResult>('plugins_run_official_install', { id }),
+    invokeEntity<PluginActionResult>('plugins_run_official_install', { id }),
   pluginsSetEnabled: (id: string, enabled: boolean) =>
-    invoke<PluginActionResult>('plugins_set_enabled', { id, enabled }),
-  pluginsUninstall: (id: string) => invoke<PluginActionResult>('plugins_uninstall', { id }),
+    invokeEntity<PluginActionResult>('plugins_set_enabled', { id, enabled }),
+  pluginsUninstall: (id: string) => invokeEntity<PluginActionResult>('plugins_uninstall', { id }),
 
   /** 扩展 → 笔记 */
-  notesList: () => invoke<NoteMeta[]>('notes_list'),
-  notesSearch: (query: string) => invoke<NoteMeta[]>('notes_search', { query }),
-  notesRead: (id: string) => invoke<Note>('notes_read', { id }),
+  notesList: () => invokeEntity<NoteMeta[]>('notes_list'),
+  notesSearch: (query: string) => invokeEntity<NoteMeta[]>('notes_search', { query }),
+  notesRead: (id: string) => invokeEntity<Note>('notes_read', { id }),
   notesCreate: (title: string, content: string, folder: string, origin: string) =>
-    invoke<Note>('notes_create', { title, content, folder, origin }),
-  notesUpdate: (id: string, edit: NoteEdit) => invoke<Note>('notes_update', { id, edit }),
-  notesFoldersList: () => invoke<string[]>('notes_folders_list'),
-  notesFolderCreate: (name: string) => invoke<string[]>('notes_folder_create', { name }),
+    invokeEntity<Note>('notes_create', { title, content, folder, origin }),
+  notesUpdate: (id: string, edit: NoteEdit) => invokeEntity<Note>('notes_update', { id, edit }),
+  notesFoldersList: () => invokeEntity<string[]>('notes_folders_list'),
+  notesFolderCreate: (name: string) => invokeEntity<string[]>('notes_folder_create', { name }),
   notesFolderRename: (oldName: string, newName: string) =>
-    invoke<string[]>('notes_folder_rename', { old: oldName, new: newName }),
-  notesFolderDelete: (name: string) => invoke<string[]>('notes_folder_delete', { name }),
-  notesDelete: (id: string) => invoke<void>('notes_delete', { id }),
-  notesTrashList: () => invoke<NoteMeta[]>('notes_trash_list'),
-  notesRestore: (id: string) => invoke<void>('notes_restore', { id }),
+    invokeEntity<string[]>('notes_folder_rename', { old: oldName, new: newName }),
+  notesFolderDelete: (name: string) => invokeEntity<string[]>('notes_folder_delete', { name }),
+  notesDelete: (id: string) => invokeEntity<void>('notes_delete', { id }),
+  notesTrashList: () => invokeEntity<NoteMeta[]>('notes_trash_list'),
+  notesRestore: (id: string) => invokeEntity<void>('notes_restore', { id }),
   /** 在系统文件管理器里打开笔记目录（用户可直接拖入外部 .md）。返回该目录路径。 */
-  notesOpenFolder: () => invoke<string>('notes_open_folder'),
+  notesOpenFolder: () => invokeEntity<string>('notes_open_folder'),
   /** 笔记目录的绝对路径，用于订阅 workspace:activity 自动刷新。 */
-  notesDirPath: () => invoke<string>('notes_dir_path'),
+  notesDirPath: () => invokeEntity<string>('notes_dir_path'),
 
   /** 扩展 → 自动化。图存在 `{app_data}/automations/`，传输类型归 `src/api/automationContracts.ts`。 */
   automationList: () => invokeEntity<AutomationMeta[]>('automation_list'),
@@ -2264,6 +2259,8 @@ export const api = {
     invokeEntity('chat_traffic_light_center_y', { centerY }),
   chatReportNotificationView: (route: string, viewing: boolean): Promise<void> =>
     invokeEntity('chat_report_notification_view', { route, viewing }),
+  chatMarkConversationViewed: (conversationId: string): Promise<{ success: boolean }> =>
+    invokeEntity('chat_mark_conversation_viewed', { conversationId }),
   resizeWindow: async (width: number, height: number) => {
     const win = getCurrentWindow()
     await win.setSize(new LogicalSize(width, height))
@@ -2303,7 +2300,7 @@ export const api = {
 
   // 读取截图（lens ready 态拉缩略图用）
   explainReadImage: (imageId: string) =>
-    invoke<{ success: boolean; data?: string; error?: string }>('explain_read_image', { imageId }),
+    invokeLocalHost<{ success: boolean; data?: string; error?: string }>('explain_read_image', { imageId }),
 
   // Lens 模式
   onLensStream: (listener: (payload: LensStreamPayload) => void) =>
@@ -2358,6 +2355,7 @@ export const api = {
         phase: event.phase,
         trigger: event.trigger ?? undefined,
         boundary: event.boundary as CompactionBoundaryRecord | null,
+        error: event.error ?? undefined,
       })
     })
   },
@@ -2391,6 +2389,19 @@ export const api = {
     return onChatProtocol((event) => {
       if (event.type !== 'title_updated' || event.scope !== 'conversation') return
       listener({ conversationId: event.conversationId, revision: event.revision, title: event.title })
+    })
+  },
+  onChatConversationUpdated: (
+    listener: (payload: { conversationId: string; revision: number; archived: boolean }) => void,
+  ) => {
+    if (!isTauriRuntime()) return Promise.resolve(() => {})
+    return onChatProtocol((event) => {
+      if (event.type !== 'conversation_updated' || event.scope !== 'conversation') return
+      listener({
+        conversationId: event.conversationId,
+        revision: event.revision,
+        archived: event.archived,
+      })
     })
   },
   onChatTool: (listener: (payload: ChatToolProgressPayload) => void) => {
@@ -2555,14 +2566,30 @@ export const api = {
       }
     })
   },
+  onChatSessionConsentResolved: (
+    listener: (payload: { conversationId: string; runId: string }) => void,
+  ) => {
+    if (!isTauriRuntime()) return Promise.resolve(() => {})
+    return onChatProtocol((event) => {
+      if (event.scope === 'run' && event.type === 'session_consent_resolved') {
+        listener({ conversationId: event.conversationId, runId: event.runId })
+      }
+    })
+  },
   onChatProtocolIssue: (
-    listener: (notice: { issue: ChatProtocolIssue; conversationId?: string }) => void,
+    listener: (notice: { issue: ChatProtocolIssue; conversationId?: string; missingRunIds?: readonly string[] }) => void,
   ) => {
     if (!isTauriRuntime()) return Promise.resolve(() => {})
     return import('./chatProtocol').then(({ subscribeChatProtocolIssues }) =>
-      subscribeChatProtocolIssues((issue, conversationId) => {
-        listener({ issue, conversationId })
+      subscribeChatProtocolIssues((issue, conversationId, missingRunIds) => {
+        listener({ issue, conversationId, ...(missingRunIds?.length ? { missingRunIds } : {}) })
       }),
+    )
+  },
+  onChatProtocolReset: (listener: (payload: void) => void) => {
+    if (!isTauriRuntime()) return Promise.resolve(() => {})
+    return import('./chatProtocol').then(({ subscribeChatProtocolReset }) =>
+      subscribeChatProtocolReset(() => listener()),
     )
   },
   onChatConversationsChanged: (listener: (payload: 'rows' | null) => void) => {
@@ -2594,7 +2621,7 @@ export const api = {
     if (!isTauriRuntime()) {
       return Promise.resolve({ success: true, requests: [] as ChatExternalSendRequest[], pendingLeased: false })
     }
-    return invoke<{ success: boolean; requests: ChatExternalSendRequest[]; pendingLeased: boolean; error?: string | null }>('chat_take_external_sends', { ownerId })
+    return invokeLocalHost<{ success: boolean; requests: ChatExternalSendRequest[]; pendingLeased: boolean; error?: string | null }>('chat_take_external_sends', { ownerId })
   },
   chatAckExternalSend: (ownerId: string, requestId: string) =>
     isTauriRuntime()
@@ -2602,7 +2629,7 @@ export const api = {
       : Promise.resolve({ success: true }),
   chatRenewExternalSends: (ownerId: string) =>
     isTauriRuntime()
-      ? invoke<{ success: boolean; renewed: number }>('chat_renew_external_sends', { ownerId })
+      ? invokeLocalHost<{ success: boolean; renewed: number }>('chat_renew_external_sends', { ownerId })
       : Promise.resolve({ success: true, renewed: 0 }),
   chatReleaseExternalSends: (ownerId: string) =>
     isTauriRuntime()
@@ -2611,13 +2638,13 @@ export const api = {
   chatMcpListTools: (cachedOnly = false) =>
     invokeEntity<{ success: boolean; tools: ChatToolDefinition[]; error?: string | null; discoveryPending?: boolean }>('chat_mcp_list_tools', { cachedOnly }),
   computerControlCheck: (tool: 'cua' | 'playwright') =>
-    invoke<string>('computer_control_check', { tool }),
+    invokeLocalHost<string>('computer_control_check', { tool }),
   computerControlStatus: (tool: 'cua' | 'playwright', checkUpdates = true) =>
-    invoke<ControlToolStatus>('computer_control_status', { tool, checkUpdates }),
+    invokeLocalHost<ControlToolStatus>('computer_control_status', { tool, checkUpdates }),
   computerControlInstall: (tool: 'cua' | 'playwright') =>
-    invoke<SkillMeta>('computer_control_install', { tool }),
+    invokeLocalHost<SkillMeta>('computer_control_install', { tool }),
   computerControlUpdate: (tool: 'cua' | 'playwright') =>
-    invoke<SkillMeta>('computer_control_update', { tool }),
+    invokeLocalHost<SkillMeta>('computer_control_update', { tool }),
   chatMcpTestServer: (server: ChatMcpServer, timeoutMs?: number) =>
     invokeEntity<{ success: boolean; tools: ChatToolDefinition[]; error?: string | null; icons?: McpServerIcon[] }>(
       'chat_mcp_test_server',
@@ -2658,7 +2685,7 @@ export const api = {
       { skillId, projectCwd },
     ),
   chatSkillsImport: (path: string) =>
-    invoke<{ success: boolean; skill?: SkillMeta | null; error?: string | null }>(
+    invokeEntity<{ success: boolean; skill?: SkillMeta | null; error?: string | null }>(
       'chat_skills_import',
       { path },
     ),
@@ -2666,12 +2693,12 @@ export const api = {
   chatSkillsUninstall: (id: string) => invokeEntity<void>('chat_skills_uninstall', { id }),
   /** 技能市场：从 ClawHub 下载链 / GitHub 仓库 / 直链 zip 下载安装。 */
   chatSkillsInstallFromUrl: (url: string) =>
-    invoke<{ success: boolean; skill?: SkillMeta | null; error?: string | null }>(
+    invokeEntity<{ success: boolean; skill?: SkillMeta | null; error?: string | null }>(
       'chat_skills_install_from_url',
       { url },
     ),
   chatSkillsOpenFolder: () =>
-    invoke<{ success: boolean; path?: string | null; error?: string | null }>(
+    invokeEntity<{ success: boolean; path?: string | null; error?: string | null }>(
       'chat_skills_open_folder',
     ),
   /** Background tasks 面板列表（按对话过滤）：内置后台命令 + 外部 CLI 后台任务。 */
@@ -2688,7 +2715,7 @@ export const api = {
   chatMemorySave: (layer: 'l1' | 'l2', content: string, expectedContent: string) =>
     invokeEntity<ChatMemoryLayerContent>('chat_memory_save', { layer, content, expectedContent }),
   chatMemoryOpenFolder: () =>
-    invoke<{ success: boolean; path?: string | null; error?: string | null }>(
+    invokeEntity<{ success: boolean; path?: string | null; error?: string | null }>(
       'chat_memory_open_folder',
     ),
   chatSavePastedImage: (name: string, mimeType: string, dataBase64: string) =>
@@ -2696,7 +2723,7 @@ export const api = {
   chatSavePastedAttachment: (name: string, dataBase64: string) =>
     invokeEntity<ChatPastedImageResult>('chat_save_pasted_attachment', { name, dataBase64 }),
   chatInspectAttachmentPaths: (paths: string[]) =>
-    invoke<Array<{ path: string; name: string; type: 'image' | 'file' | 'video' | 'folder'; sizeBytes?: number }>>(
+    invokeEntity<Array<{ path: string; name: string; type: 'image' | 'file' | 'video' | 'folder'; sizeBytes?: number }>>(
       'chat_inspect_attachment_paths',
       { paths },
     ),
@@ -2751,14 +2778,14 @@ export const api = {
     }),
   onLensCloseRequest: (listener: () => void) =>
     on('lens-close-request', () => listener()),
-  lensListWindows: () => invoke<LensWindowInfo[]>('lens_list_windows'),
+  lensListWindows: () => invokeLocalHost<LensWindowInfo[]>('lens_list_windows'),
   // Tauri's binary IPC uses ArrayBuffer; its fallback transport returns byte arrays.
   lensReadFreezeFrame: (imageId: string) =>
-    invoke<ArrayBuffer | number[]>('lens_read_freeze_frame', { imageId }),
+    invokeLocalHost<ArrayBuffer | number[]>('lens_read_freeze_frame', { imageId }),
   lensReadImage: (imageId: string) =>
-    invoke<ArrayBuffer | number[]>('lens_read_image', { imageId }),
+    invokeLocalHost<ArrayBuffer | number[]>('lens_read_image', { imageId }),
   lensCaptureWindow: (windowId: number) =>
-    invoke<{ success: boolean; imageId?: string; error?: string }>('lens_capture_window', { windowId }),
+    invokeLocalHost<{ success: boolean; imageId?: string; error?: string }>('lens_capture_window', { windowId }),
   lensCaptureRegion: (params: {
     absoluteX: number
     absoluteY: number
@@ -2768,69 +2795,69 @@ export const api = {
     height: number
     scaleFactor: number
     freezeFrameImageId?: string
-  }) => invoke<{ success: boolean; imageId?: string; error?: string }>('lens_capture_region', params),
+  }) => invokeLocalHost<{ success: boolean; imageId?: string; error?: string }>('lens_capture_region', params),
   lensRegisterAnnotatedImage: (base64Png: string) =>
-    invoke<{ success: boolean; imageId?: string; error?: string }>(
+    invokeLocalHost<{ success: boolean; imageId?: string; error?: string }>(
       'lens_register_annotated_image', { base64Png }
     ),
   lensCopyImageToClipboard: (base64Png: string) =>
-    invoke<{ success: boolean; error?: string }>('lens_copy_image_to_clipboard', { base64Png }),
+    invokeLocalHost<{ success: boolean; error?: string }>('lens_copy_image_to_clipboard', { base64Png }),
   lensSaveAnnotatedPng: (base64Png: string, path: string) =>
-    invoke<{ success: boolean; error?: string }>('lens_save_annotated_png', { base64Png, path }),
+    invokeLocalHost<{ success: boolean; error?: string }>('lens_save_annotated_png', { base64Png, path }),
   lensTranslate: (imageId: string) =>
-    invoke<{ success: boolean; original?: string; translated?: string; error?: string }>(
+    invokeLocalHost<{ success: boolean; original?: string; translated?: string; error?: string }>(
       'lens_translate', { imageId }
     ),
   lensTranslateText: (text: string, requestId: string) =>
-    invoke<{ success: boolean; original?: string; translated?: string; error?: string }>(
+    invokeLocalHost<{ success: boolean; original?: string; translated?: string; error?: string }>(
       'lens_translate_text', { text, requestId }
     ),
   lensReplaceTranslate: (imageId: string) =>
-    invoke<{ success: boolean; regionCount?: number; missingBytes?: number; warning?: string; error?: string }>(
+    invokeLocalHost<{ success: boolean; regionCount?: number; missingBytes?: number; warning?: string; error?: string }>(
       'lens_replace_translate', { imageId }
     ),
   lensAsk: (imageId: string, messages: ExplainMessage[], options?: { webSearch?: boolean }) =>
-    invoke<{ success: boolean; response?: string; error?: string; webSearchResults?: LensWebSearchResult[] }>('lens_ask', {
+    invokeLocalHost<{ success: boolean; response?: string; error?: string; webSearchResults?: LensWebSearchResult[] }>('lens_ask', {
       imageId,
       messages,
       webSearch: options?.webSearch,
     }),
   lensSendToChat: (imageId: string, question: string) =>
-    invoke<{ success: boolean; requestId?: string; error?: string }>('lens_send_to_chat', {
+    invokeLocalHost<{ success: boolean; requestId?: string; error?: string }>('lens_send_to_chat', {
       imageId,
       question,
     }),
   // 把 Lens 完整多轮历史 + 截图同步到 AI 客户端，预置成一个新会话（不触发回复，落地末尾可续聊）。
   lensSendHistoryToChat: (imageId: string, messages: ExplainMessage[]) =>
-    invoke<{ success: boolean; requestId?: string; error?: string }>('lens_send_history_to_chat', {
+    invokeLocalHost<{ success: boolean; requestId?: string; error?: string }>('lens_send_history_to_chat', {
       imageId,
       messages,
     }),
-  lensCancelStream: () => invoke<void>('lens_cancel_stream'),
+  lensCancelStream: () => invokeLocalHost<void>('lens_cancel_stream'),
   // 让原生把 lens 浮窗内部 WKWebView 设为 first responder（修复复用窗口第二次打开偶尔不聚焦）。
-  lensFocusWebview: () => invoke<void>('lens_focus_webview'),
-  lensClose: () => invoke<void>('lens_close'),
+  lensFocusWebview: () => invokeLocalHost<void>('lens_focus_webview'),
+  lensClose: () => invokeLocalHost<void>('lens_close'),
   // 全局 Esc 兜底开关：select 全屏阶段由后端全局快捷键保证 Esc 必能退出（webview 未拿到
   // 键盘焦点/挂死时 JS keydown 收不到）；chat 模式离开 select 后关掉，把 Esc 语义交还 JS。
-  lensSetEscapeGuard: (active: boolean) => invoke<void>('lens_set_escape_guard', { active }),
+  lensSetEscapeGuard: (active: boolean) => invokeLocalHost<void>('lens_set_escape_guard', { active }),
   // 取走 select 态复位载荷（frame + freezeFrameImageId 的 JSON）。冷挂载兜底用：lens:reset
   // 事件可能早于监听注册被丢，前端挂载时主动拉一次，丢事件也不丢冻结帧。无 pending 返回 null。
-  lensTakeResetPayload: () => invoke<string | null>('lens_take_reset_payload'),
+  lensTakeResetPayload: () => invokeLocalHost<string | null>('lens_take_reset_payload'),
   // 把当前活跃 image 拷贝到 lens-history 持久目录，让重启后历史能继续提问
   lensCommitImageToHistory: (imageId: string) =>
-    invoke<void>('lens_commit_image_to_history', { imageId }),
+    invokeLocalHost<void>('lens_commit_image_to_history', { imageId }),
   // 历史淘汰一条记录时调用，删除 lens-history 中对应 PNG 防止目录无限增长
   lensDeleteHistoryImage: (imageId: string) =>
-    invoke<void>('lens_delete_history_image', { imageId }),
+    invokeLocalHost<void>('lens_delete_history_image', { imageId }),
   lensSetFloating: (rect: { x?: number; y?: number; width: number; height: number }) =>
-    invoke<void>('lens_set_floating', { rect }),
+    invokeLocalHost<void>('lens_set_floating', { rect }),
   // macOS 走 AppKit 原生 NSAnimationContext + animator setFrame,一次 IPC 触发,Core Animation
   // 在合成器线程驱动剩余帧;duration_ms 必须与前端 TRANSITION_MS 对齐。非 macOS 平台是 snap 兜底。
   lensAnimateFloating: (args: { x: number; y: number; width: number; height: number; durationMs: number }) =>
-    invoke<void>('lens_animate_floating', args),
+    invokeLocalHost<void>('lens_animate_floating', args),
 
   // 取走 Rust 端在 lens_request_internal 中抓到的选中文本（take 一次清一次）
-  takeLensSelection: () => invoke<string>('take_lens_selection'),
+  takeLensSelection: () => invokeLocalHost<string>('take_lens_selection'),
 
   // ========== 自动更新（仅检查 + 跳转，不做自动下载安装） ==========
 
@@ -2842,13 +2869,13 @@ export const api = {
   onModelDatabaseChanged: (listener: (snapshot: ModelDatabaseSnapshot) => void) =>
     on<ModelDatabaseSnapshot>('model-database-changed', listener),
 
-  checkUpdate: () => invoke<UpdateInfo>('check_github_latest_release'),
+  checkUpdate: () => invokeLocalHost<UpdateInfo>('check_github_latest_release'),
 
   /** 下载新版本安装包到 OS temp 目录，返回本地文件路径。下载进度通过 onUpdateDownloadProgress 派发 */
-  downloadUpdate: (version: string) => invoke<string>('download_update_asset', { version }),
+  downloadUpdate: (version: string) => invokeLocalHost<string>('download_update_asset', { version }),
 
   /** 启动安装包并退出当前应用（macOS：cp 新 .app 到 /Applications + open；Windows：spawn NSIS installer） */
-  installUpdate: (path: string) => invoke<void>('install_update_and_quit', { path }),
+  installUpdate: (path: string) => invokeLocalHost<void>('install_update_and_quit', { path }),
 
   /** 下载进度事件：每次百分比变化派发一次 */
   onUpdateDownloadProgress: (
@@ -2869,17 +2896,17 @@ export const api = {
   // ========== RapidOCR 离线 OCR ==========
 
   /** 查询 RapidOCR 两档模型 + onnxruntime dylib 是否就绪(standard/high 各自独立) */
-  rapidOcrStatus: () => invoke<RapidOcrStatus>('rapidocr_status'),
+  rapidOcrStatus: () => invokeLocalHost<RapidOcrStatus>('rapidocr_status'),
 
   /** 下载指定档位的 RapidOCR 包(onnxruntime dylib 共享 + 该档模型)到 app data 目录。
    *  阻塞到全部完成返回(standard ~30-50MB,high ~150MB),前端转圈圈等。 */
   rapidOcrInstall: (tier: RapidOcrTier) =>
-    invoke<RapidOcrInstallResult>('rapidocr_install', { tier }),
+    invokeLocalHost<RapidOcrInstallResult>('rapidocr_install', { tier }),
 
   replaceTranslationPackStatus: (tier: RapidOcrTier) =>
-    invoke<ReplaceTranslationPackStatus>('replace_translation_pack_status', { tier }),
+    invokeLocalHost<ReplaceTranslationPackStatus>('replace_translation_pack_status', { tier }),
   replaceTranslationPackInstall: (tier: RapidOcrTier) =>
-    invoke<RapidOcrInstallResult>('replace_translation_pack_install', { tier }),
+    invokeLocalHost<RapidOcrInstallResult>('replace_translation_pack_install', { tier }),
   onReplaceTranslationPackProgress: (listener: (progress: OfflineModelProgress) => void) =>
     on<OfflineModelProgress>('replace-translation-pack-progress', payload => listener(payload)),
 
@@ -2897,6 +2924,48 @@ export const api = {
     invokeEntity('bot_dm_rebind', { botId, messageId, conversationId, bindingVersion }),
   onBotDirectMessageChanged: (listener: (messageId: string) => void) =>
     on<string>('bot-direct-message-changed', listener),
+  botGroupRoomsList: () => invokeEntity<BotGroupRoom[]>('bot_group_rooms_list'),
+  botGroupRoomPage: (query: {
+    groupId: string
+    threadId?: string | null
+    beforeSequence?: number | null
+    limit?: number | null
+  }) =>
+    invokeEntity<BotGroupTranscriptPage>('bot_group_room_page', {
+      groupId: query.groupId,
+      threadId: query.threadId ?? null,
+      beforeSequence: query.beforeSequence ?? null,
+      limit: query.limit ?? null,
+    }),
+  botGroupRoomCreate: (input: BotGroupCreateInput) =>
+    invokeEntity<BotGroupRoom>('bot_group_room_create', { input }),
+  botGroupRoomUpdate: (input: BotGroupUpdateInput) =>
+    invokeEntity<BotGroupRoom>('bot_group_room_update', { input }),
+  botGroupRoomsReorder: (orderedIds: string[]) =>
+    invokeEntity<void>('bot_group_rooms_reorder', { orderedIds }),
+  botGroupRoomDelete: (groupId: string) =>
+    invokeEntity<void>('bot_group_room_delete', { groupId }),
+  botGroupRoomSend: (input: BotGroupSendInput) =>
+    invokeEntity<BotGroupMessage>('bot_group_room_send', { input }),
+  botGroupRoomStop: (groupId: string, threadId?: string | null, botId?: string | null) =>
+    invokeEntity<BotGroupRoom>('bot_group_room_stop', {
+      groupId,
+      threadId: threadId ?? null,
+      botId: botId ?? null,
+    }),
+  botGroupRoomContinue: (groupId: string, messageId: string) =>
+    invokeEntity<void>('bot_group_room_continue', { groupId, messageId }),
+  botGroupThreadCreate: (groupId: string, title?: string | null) =>
+    invokeEntity<BotGroupThreadCreated>('bot_group_thread_create', {
+      groupId,
+      title: title ?? null,
+    }),
+  botGroupThreadRename: (groupId: string, threadId: string, title: string) =>
+    invokeEntity<BotGroupRoom>('bot_group_thread_rename', { groupId, threadId, title }),
+  botGroupThreadDelete: (groupId: string, threadId: string) =>
+    invokeEntity<BotGroupRoom>('bot_group_thread_delete', { groupId, threadId }),
+  onBotGroupRoomChanged: (listener: (groupId: string) => void) =>
+    on<string>('bot-group-room-changed', listener),
   botsListTemplates: () => invokeEntity<BotTemplate[]>('bots_list_templates'),
   botsCreate: (input: BotCreateInput) => invokeEntity<BotCreatedResult>('bots_create', { input }),
   botsOpenHomeChat: (botId: string) =>
@@ -2961,34 +3030,34 @@ export const api = {
     on<BotsSnapshot | null>('bots-changed', (payload) => listener(payload)),
 
   // ========== 消息渠道（IM Gateway） ==========
-  imSnapshot: () => invoke<ImSnapshot>('im_snapshot'),
+  imSnapshot: () => invokeEntity<ImSnapshot>('im_snapshot'),
   imCreateChannel: (input: ImChannelCreateInput) =>
-    invoke<ImChannelSummary>('im_create_channel', { input }),
+    invokeEntity<ImChannelSummary>('im_create_channel', { input }),
   imUpdateChannel: (id: string, patch: ImChannelUpdateInput) =>
-    invoke<ImChannelSummary>('im_update_channel', { id, patch }),
-  imDeleteChannel: (id: string) => invoke<void>('im_delete_channel', { id }),
-  imReconnectChannel: (id: string) => invoke<ImSnapshot>('im_reconnect_channel', { id }),
+    invokeEntity<ImChannelSummary>('im_update_channel', { id, patch }),
+  imDeleteChannel: (id: string) => invokeEntity<void>('im_delete_channel', { id }),
+  imReconnectChannel: (id: string) => invokeEntity<ImSnapshot>('im_reconnect_channel', { id }),
   imTestChannel: (args: {
     channelId?: string
     platform: ImPlatform
     secrets?: ImChannelSecrets
     platformOptions?: ImPlatformOptions
-  }) => invoke<ImTestResult>('im_test_channel', args),
-  imApprovePairing: (code: string) => invoke<ImSnapshot>('im_approve_pairing', { code }),
-  imRejectPairing: (code: string) => invoke<ImSnapshot>('im_reject_pairing', { code }),
+  }) => invokeEntity<ImTestResult>('im_test_channel', args),
+  imApprovePairing: (code: string) => invokeEntity<ImSnapshot>('im_approve_pairing', { code }),
+  imRejectPairing: (code: string) => invokeEntity<ImSnapshot>('im_reject_pairing', { code }),
   imRemoveAllowedSender: (channelId: string, senderId: string) =>
-    invoke<ImSnapshot>('im_remove_allowed_sender', { channelId, senderId }),
+    invokeEntity<ImSnapshot>('im_remove_allowed_sender', { channelId, senderId }),
   imStartWechatQr: (platformOptions?: ImPlatformOptions) =>
-    invoke<ImQrStartResult>('im_start_wechat_qr', { platformOptions }),
+    invokeEntity<ImQrStartResult>('im_start_wechat_qr', { platformOptions }),
   imPollWechatQr: (sessionId: string) =>
-    invoke<ImQrPollResult>('im_poll_wechat_qr', { sessionId }),
+    invokeEntity<ImQrPollResult>('im_poll_wechat_qr', { sessionId }),
   imStartFeishuQr: (platformOptions?: ImPlatformOptions) =>
-    invoke<ImQrStartResult>('im_start_feishu_qr', { platformOptions }),
+    invokeEntity<ImQrStartResult>('im_start_feishu_qr', { platformOptions }),
   imPollFeishuQr: (sessionId: string) =>
-    invoke<ImQrPollResult>('im_poll_feishu_qr', { sessionId }),
-  imStartQqQr: () => invoke<ImQrStartResult>('im_start_qq_qr'),
+    invokeEntity<ImQrPollResult>('im_poll_feishu_qr', { sessionId }),
+  imStartQqQr: () => invokeEntity<ImQrStartResult>('im_start_qq_qr'),
   imPollQqQr: (sessionId: string) =>
-    invoke<ImQrPollResult>('im_poll_qq_qr', { sessionId }),
+    invokeEntity<ImQrPollResult>('im_poll_qq_qr', { sessionId }),
   onImChanged: (listener: (snapshot: ImSnapshot) => void) =>
     on<ImSnapshot>('im-changed', (payload) => listener(payload)),
 

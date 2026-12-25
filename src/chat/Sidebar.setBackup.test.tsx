@@ -6,7 +6,11 @@ import { Sidebar, type SidebarProps } from './Sidebar'
 import { getSettingsCached } from '../api/settingsCache'
 
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn(), save: vi.fn() }))
-vi.mock('../api/settingsCache', () => ({ getSettingsCached: vi.fn().mockResolvedValue({ chat: {} }) }))
+vi.mock('../api/settingsCache', () => ({
+  getSettingsCached: vi.fn().mockResolvedValue({ chat: {} }),
+  peekSettingsSnapshot: vi.fn(() => null),
+  subscribeSettings: vi.fn(() => () => {}),
+}))
 vi.mock('../components/dialogQueue', () => ({ alertDialog: vi.fn(), confirmDialog: vi.fn() }))
 
 const set = { id: 'set_one', name: '写作', created_at: 1, updated_at: 1 }

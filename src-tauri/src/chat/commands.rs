@@ -60,7 +60,6 @@ use reply::{agent_run_entry_label, complete_assistant_reply, complete_assistant_
 use reply_runtime::ReplyArm;
 
 mod direct_image;
-pub(crate) use direct_image::DIRECT_IMAGE_GENERATION_PENDING;
 
 #[cfg(debug_assertions)]
 mod probe_runtime;

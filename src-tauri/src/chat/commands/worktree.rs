@@ -2,8 +2,11 @@
 
 use std::time::Duration;
 
-use crate::host::{AppHandle, State};
+use crate::host::{AppHandle, Manager, State};
 use tokio::time::timeout;
+
+#[path = "worktree_cache.rs"]
+mod worktree_cache;
 
 use crate::chat::model_metadata::model_can_generate_images_directly;
 use crate::chat::types::ConversationWorktree;
@@ -32,9 +35,36 @@ pub(crate) async fn chat_create_conversation_worktree(
         .filter(|path| !path.trim().is_empty())
         .ok_or_else(|| format!("项目 {} 没有配置目录。", project.name))?;
     let id = conversation_id.clone();
+    let cache_root = app
+        .path()
+        .app_cache_dir()
+        .ok()
+        .map(|dir| dir.join(worktree_cache::WORKTREE_CHECKOUT_CACHE_SUBDIR));
     let (path, branch) = crate::host::async_runtime::spawn_blocking(move || {
         let repo = crate::dock::git::worktree_repository(&root, repository.as_deref())?;
-        crate::dock::git::create_conversation_worktree(&repo, &id, base_branch.as_deref())
+        let cached = cache_root
+            .as_deref()
+            .filter(|_| worktree_cache::platform_supports_cow())
+            .and_then(|cache_dir| {
+                worktree_cache::try_create_worktree_cached(
+                    cache_dir,
+                    &repo,
+                    &id,
+                    base_branch.as_deref(),
+                )
+            });
+        let result = match cached {
+            Some(pair) => Ok(pair),
+            None => {
+                crate::dock::git::create_conversation_worktree(&repo, &id, base_branch.as_deref())
+            }
+        };
+        if let (Ok((ref wt_path, _)), Some(cache_dir)) = (&result, cache_root) {
+            if worktree_cache::platform_supports_cow() {
+                worktree_cache::warm_worktree_cache_async(cache_dir, wt_path.clone());
+            }
+        }
+        result
     })
     .await
     .map_err(|e| format!("create worktree join: {e}"))??;

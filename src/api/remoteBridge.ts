@@ -1,7 +1,37 @@
 import { SERIALIZE_TO_IPC_FN } from '@tauri-apps/api/core'
-import { readRpcResult, UnconfirmedCommandError } from './environmentContracts'
+import {
+  extractRemotePolicyError,
+  formatRemotePolicyError,
+  isRemoteSessionTier,
+  parseRemotePolicyError,
+  readRpcResult,
+  RemoteHttpError,
+  UnconfirmedCommandError,
+  type RemoteCommandTier,
+  type RemotePolicyErrorCode,
+  type RemotePolicyErrorInfo,
+  type RemoteSessionTier,
+} from './environmentContracts'
 import { copyToClipboard } from '../utils/clipboard'
-import { environmentView, requireCurrentView, selectEnvironmentView, subscribeEnvironmentView } from './environmentView'
+import {
+  environmentCapabilities,
+  environmentView,
+  requireCurrentView,
+  selectEnvironmentView,
+  setEnvironmentCapabilities,
+  subscribeEnvironmentView,
+} from './environmentView'
+
+export {
+  extractRemotePolicyError,
+  formatRemotePolicyError,
+  parseRemotePolicyError,
+  RemoteHttpError,
+  type RemoteCommandTier,
+  type RemotePolicyErrorCode,
+  type RemotePolicyErrorInfo,
+  type RemoteSessionTier,
+}
 
 const API = '/api/v1'
 const RESET_EVENT = 'chat-protocol-channel-reset'
@@ -17,6 +47,7 @@ const METADATA = {
 const rowChanges = new Set([
   'conversation.run_started', 'conversation.run_completed', 'conversation.run_failed', 'conversation.run_cancelled',
   'conversation.approval_requested', 'conversation.consent_requested', 'conversation.input_requested',
+  'conversation.interaction_resolved', 'conversation.unread_updated',
   'conversation.subagent_updated', 'conversation.subagent_activity', 'conversation.title_updated',
   'conversation.goal_updated', 'conversation.plan_updated', 'conversation.todo_updated', 'conversation.updated',
 ])
@@ -26,12 +57,6 @@ export function sidebarChangeScope(event: Record<string, unknown>): 'rows' | nul
 }
 
 export type RemoteConnectionStatus = 'connecting' | 'connected' | 'reconnecting'
-
-export class RemoteHttpError extends Error {
-  constructor(readonly status: number, readonly detail?: unknown) {
-    super(typeof detail === 'string' ? detail : `Remote Web HTTP ${status}`)
-  }
-}
 
 let appVersion = 'remote'
 
@@ -46,11 +71,22 @@ export function isRemoteWebSession(): boolean {
   return typeof document !== 'undefined' && document.documentElement.dataset.remoteWeb === '1'
 }
 
-export function takeRemotePairingCode(): string | null {
-  if (!/^#pair(?:=|$)/.test(window.location.hash)) return null
-  const code = new URLSearchParams(window.location.hash.slice(1)).get('pair')
-  window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search)
-  return code
+const teardownListeners = new Set<() => void>()
+
+/** Subscribe to remote Tauri bridge teardown or replacement so module-level listeners can reset. */
+export function onRemoteBridgeTeardown(listener: () => void): () => void {
+  teardownListeners.add(listener)
+  return () => { teardownListeners.delete(listener) }
+}
+
+function notifyRemoteBridgeTeardown(): void {
+  for (const listener of [...teardownListeners]) {
+    try {
+      listener()
+    } catch {
+      // One teardown listener failing must not block others.
+    }
+  }
 }
 
 async function remoteRequest(path: string, options: RequestInit = {}): Promise<Response> {
@@ -65,8 +101,9 @@ async function responseValue(response: Response): Promise<unknown> {
     return null
   }
   const data: unknown = await response.json().catch(() => null)
+  const policy = response.status === 403 ? parseRemotePolicyError(data) : null
   const detail = data && typeof data === 'object' && 'error' in data ? data.error : undefined
-  throw new RemoteHttpError(response.status, detail)
+  throw new RemoteHttpError(response.status, detail, policy)
 }
 
 function remotePost(path: string, body?: unknown, signal?: AbortSignal): Promise<Response> {
@@ -102,6 +139,8 @@ export interface BoundHostSession {
   readonly environmentId: string
   readonly httpBaseUrl: string
   readonly serverVersion?: string
+  readonly sessionTier?: RemoteSessionTier
+  readonly hostPhysicalTools?: boolean
   invokeRpc(
     cmd: string,
     args: Record<string, unknown>,
@@ -111,12 +150,15 @@ export interface BoundHostSession {
   subscribeFrames(listener: (frame: Record<string, unknown>) => void): () => void
 }
 
+// Shell streams already drive conversation and bot catalog invalidations for BoundHostSession.
+const SHELL_DRIVEN_EDITOR_EVENTS = new Set(['chat-conversations-changed', 'bots-changed'])
+
 // Editor listeners move together. The previous socket may stay open for the sidebar.
 export function createEditorEventRelay(listeners: ReadonlyMap<string, unknown>) {
   let session: BoundHostSession | null = null
   const active = new Set<string>()
   function listen(event: string) {
-    if (!session || event.startsWith('tauri://') || active.has(event)) return
+    if (!session || event.startsWith('tauri://') || SHELL_DRIVEN_EDITOR_EVENTS.has(event) || active.has(event)) return
     active.add(event)
     session.sendFrame({ type: 'listen', event })
   }
@@ -250,7 +292,7 @@ const READ_ONLY_COMMAND_PREFIXES = [
 const READ_ONLY_COMMAND_EXACT = new Set([
   'dock_capabilities', 'dock_project_repositories', 'dock_project_preview',
   'dock_terminal_read',
-  'dock_fs_list', 'dock_fs_search', 'dock_fs_read', 'dock_project_icon', 'dock_resolve_cwd',
+  'dock_fs_list', 'dock_fs_search', 'dock_fs_page', 'dock_fs_read', 'dock_project_icon', 'dock_resolve_cwd',
   'dock_git_status', 'dock_git_snapshot', 'dock_git_diff', 'dock_git_log', 'dock_git_commit_diff',
   'dock_git_branches', 'dock_git_diff_stat', 'dock_git_publish_readiness',
   'dock_pr_list', 'dock_pr_links', 'dock_pr_detail',
@@ -272,10 +314,15 @@ const READ_ONLY_COMMAND_EXACT = new Set([
   'chat_imported_history_stale',
   'chat_external_native_session_id',
   'chat_memory_get',
+  'chat_workflow_runs',
   'mcp_app_load_resource',
+  'bot_groups',
+  'bot_group_rooms_list',
+  'bot_group_room_page',
   'bot_dm_contacts',
   'bot_dm_receiving_topics',
   'bot_dm_page',
+  'bots_open_page_preview',
   'im_snapshot',
   'usage_get_stats',
   'provider_oauth_account',
@@ -285,8 +332,34 @@ const READ_ONLY_COMMAND_EXACT = new Set([
   'scheduled_tasks_runs_dashboard',
   'scheduled_task_preview',
   'scheduled_task_webhook_status',
+  'automation_list',
+  'automation_get',
+  'automation_validate',
+  'automation_active_run',
+  'automation_runs_list',
+  'automation_run_get',
+  'workspace_board_snapshot',
+  'workspace_board_project_git',
+  'kb_list_libraries',
+  'kb_list_documents',
+  'notes_list',
+  'notes_search',
+  'notes_read',
+  'notes_trash_list',
+  'notes_folders_list',
+  'plugins_list',
+  'plugins_list_cached',
+  'plugin_packages_list',
+  'plugin_marketplaces_list',
+  'mobile_catalog',
+  'media_station_list',
+  'media_station_read',
+  'media_station_reference',
+  'kivio_command_status',
   'market_snapshot',
   'host_resources_snapshot',
+  'device_notifications',
+  'device_push_key',
   'device_pending_interactions',
   'device_project_identities',
   'remote_sign_asset_url',
@@ -298,6 +371,9 @@ const READ_ONLY_COMMAND_EXACT = new Set([
   'kivio_preview_tunnels_list',
   'webdav_load',
   'webdav_list',
+  'fetch_models',
+  'test_provider_connection',
+  'test_web_search',
   'network_proxy_test',
 ])
 
@@ -589,6 +665,7 @@ export function installRemoteTauriBridge({
   let hasConnected = false
   let disposed = false
   let connecting = false
+  const bridgeGlobals: { internals?: unknown; eventInternals?: unknown } = {}
 
   function unregisterCallback(id: number) {
     callbacks.delete(id)
@@ -621,9 +698,58 @@ export function installRemoteTauriBridge({
   let unsubSessionSource: (() => void) | undefined
   let unsubSessionFrames: (() => void) | undefined
   let attachedSession: BoundHostSession | null = null
+  let viewedConversationId: string | null = null
+  let viewLeaseTimer: number | undefined
+
+  function parseViewedConversationRoute(route: unknown, viewing: unknown): string | null {
+    if (viewing !== true || typeof route !== 'string') return null
+    const path = route.replace(/^#/, '').split('?')[0] ?? ''
+    if (!path.startsWith('chat/')) return null
+    try {
+      const id = decodeURIComponent(path.slice('chat/'.length)).trim()
+      return /^conv_[A-Za-z0-9_-]+$/.test(id) && id.length <= 256 ? id : null
+    } catch {
+      return null
+    }
+  }
+
+  function syncSocketViewLease(nextCid: string | null, forceSend = false) {
+    if (sessionSource) return
+    const changed = viewedConversationId !== nextCid
+    viewedConversationId = nextCid
+    if (viewLeaseTimer !== undefined) {
+      window.clearInterval(viewLeaseTimer)
+      viewLeaseTimer = undefined
+    }
+    if (changed || forceSend) {
+      send({
+        type: 'report_view',
+        conversationId: nextCid,
+        viewing: Boolean(nextCid),
+      })
+    }
+    if (nextCid) {
+      viewLeaseTimer = window.setInterval(() => {
+        if (disposed || viewedConversationId !== nextCid) return
+        send({
+          type: 'report_view',
+          conversationId: nextCid,
+          viewing: true,
+        })
+      }, 45_000)
+    }
+  }
 
   function handleInboundFrame(frame: Record<string, unknown>) {
     switch (frame.type) {
+      case 'hello':
+        if (isRemoteSessionTier(frame.sessionTier)) {
+          setEnvironmentCapabilities({
+            sessionTier: frame.sessionTier,
+            hostPhysicalTools: attachedSession?.hostPhysicalTools ?? false,
+          })
+        }
+        break
       case 'tauri_event':
         if (typeof frame.event === 'string') dispatch(frame.event, frame.payload)
         break
@@ -658,8 +784,13 @@ export function installRemoteTauriBridge({
 
   function syncBoundSession() {
     if (!sessionSource || disposed || lifetime.signal.aborted) return
+    const owner = sessionSource.getEditorOwner()
     const next = sessionSource.getEditorSession()
-    selectEnvironmentView(sessionSource.getEditorOwner(), false, next)
+    const sameRemoteEnv = environmentView().environmentId === owner && !environmentView().primaryLocal
+    selectEnvironmentView(owner, false, next, {
+      sessionTier: next?.sessionTier ?? (sameRemoteEnv ? environmentCapabilities().sessionTier : 'session_basic'),
+      hostPhysicalTools: next?.hostPhysicalTools ?? false,
+    })
     if (next === attachedSession) return
     unsubSessionFrames?.()
     unsubSessionFrames = undefined
@@ -696,6 +827,7 @@ export function installRemoteTauriBridge({
     eventRelay.attach(null)
     window.clearTimeout(reconnect)
     window.clearInterval(heartbeat)
+    window.clearInterval(viewLeaseTimer)
     window.clearTimeout(probeTimer)
     socket?.close()
     socket = undefined
@@ -710,11 +842,21 @@ export function installRemoteTauriBridge({
     document.removeEventListener('visibilitychange', onVisibilityChange)
     window.visualViewport?.removeEventListener('resize', syncVisualViewport)
     window.visualViewport?.removeEventListener('scroll', syncVisualViewport)
-    document.documentElement.style.removeProperty('--kv-vvh')
-    document.documentElement.style.removeProperty('--kv-vvt')
-    delete document.documentElement.dataset.keyboardOpen
-    Reflect.deleteProperty(window, '__TAURI_INTERNALS__')
-    Reflect.deleteProperty(window, '__TAURI_EVENT_PLUGIN_INTERNALS__')
+    const globalWindow = window as unknown as Record<string, unknown>
+    const ownsInternals = globalWindow.__TAURI_INTERNALS__ === bridgeGlobals.internals
+    const ownsEventInternals = globalWindow.__TAURI_EVENT_PLUGIN_INTERNALS__ === bridgeGlobals.eventInternals
+    if (ownsInternals) {
+      notifyRemoteBridgeTeardown()
+      document.documentElement.style.removeProperty('--kv-vvh')
+      document.documentElement.style.removeProperty('--kv-vvt')
+      delete document.documentElement.dataset.keyboardOpen
+      delete document.documentElement.dataset.remoteWeb
+      setEnvironmentCapabilities({ sessionTier: 'local_admin', hostPhysicalTools: true })
+      Reflect.deleteProperty(window, '__TAURI_INTERNALS__')
+    }
+    if (ownsEventInternals) {
+      Reflect.deleteProperty(window, '__TAURI_EVENT_PLUGIN_INTERNALS__')
+    }
   }
 
   function revoke() {
@@ -724,6 +866,7 @@ export function installRemoteTauriBridge({
     lifetime.abort()
     window.clearTimeout(reconnect)
     window.clearInterval(heartbeat)
+    window.clearInterval(viewLeaseTimer)
     window.clearTimeout(probeTimer)
     socket?.close()
   }
@@ -787,11 +930,23 @@ export function installRemoteTauriBridge({
         switch (frame.type) {
           case 'hello':
             retry = 1000
+            setEnvironmentCapabilities({
+              sessionTier: isRemoteSessionTier(frame.sessionTier)
+                ? frame.sessionTier
+                : (authorizeHeaders ? 'owner_full_device' : 'session_basic'),
+              hostPhysicalTools: false,
+            })
             onStatusChange('connected')
+            if (viewedConversationId) {
+              syncSocketViewLease(viewedConversationId, true)
+            }
             if (hasConnected) {
               for (const id of Array.from(channels.keys())) unregisterCallback(id)
               dispatch(RESET_EVENT, null)
               dispatch('chat-conversations-changed', null)
+              dispatch('bots-changed', null)
+              dispatch('scheduled-tasks-changed', null)
+              dispatch('device-notifications-changed', null)
             }
             hasConnected = true
             break
@@ -957,6 +1112,8 @@ export function installRemoteTauriBridge({
       case 'plugin:app|set_app_theme':
       case 'chat_remember_last_route':
       case 'chat_report_notification_view':
+        syncSocketViewLease(parseViewedConversationRoute(args.route, args.viewing))
+        return null
       case 'chat_window_set_opaque':
       case 'chat_traffic_light_center_y':
       case 'dock_workspace_watch_set':
@@ -1031,6 +1188,9 @@ export function installRemoteTauriBridge({
         if (commandId && (error.status === 408 || error.status === 409 || error.status >= 500)) {
           throw new UnconfirmedCommandError()
         }
+        if (error.code) {
+          throw error
+        }
         // Tauri rejects with the command's original value, including objects.
         throw error.detail ?? error
       }
@@ -1077,55 +1237,61 @@ export function installRemoteTauriBridge({
   window.visualViewport?.addEventListener('resize', syncVisualViewport)
   window.visualViewport?.addEventListener('scroll', syncVisualViewport)
   syncVisualViewport()
+  const replacingExistingBridge = '__TAURI_INTERNALS__' in window
+  bridgeGlobals.internals = {
+    invoke, metadata: METADATA, unregisterCallback, runCallback,
+    transformCallback(callback: Callback = () => {}, once = false) {
+      const id = ++callbackId
+      callbacks.set(id, { callback, once })
+      return id
+    },
+    convertFileSrc: (path: string, protocol?: string) => {
+      if (sessionSource) {
+        const signed = sessionSource.resolveAssetUrl(path, protocol)
+        return signed ?? ''
+      }
+      const customSigned = resolveAssetUrl?.(path, protocol)
+      if (customSigned) return customSigned
+      if (protocol === 'kivio-preview') {
+        return (httpBaseUrl || sessionSource)
+          ? `${endpointUrl('/preview')}?path=${encodeURIComponent(path)}`
+          : previewUrl(path)
+      }
+      const cachedSigned = signedAssets.get(path)
+      if (cachedSigned && cachedSigned.expiresAt > Date.now() + 30_000) {
+        return cachedSigned.url
+      }
+      if (httpBaseUrl || authorizeHeaders) {
+        // Asynchronously prefetch HMAC-signed 30-min bucketed asset URL for cross-origin / DPoP routes
+        void invoke('remote_sign_asset_url', { path })
+          .then((raw) => {
+            const rec = asRecord(raw)
+            if (typeof rec.url === 'string' && typeof rec.expiresAt === 'number') {
+              const resolvedUrl =
+                rec.url.startsWith('http://') || rec.url.startsWith('https://')
+                  ? rec.url
+                  : new URL(rec.url, httpBaseUrl || window.location.origin).toString()
+              signedAssets.set(path, { url: resolvedUrl, expiresAt: rec.expiresAt })
+            }
+          })
+          .catch(() => {})
+        return `${endpointUrl('/asset')}?path=${encodeURIComponent(path)}`
+      }
+      return `${API}/asset?path=${encodeURIComponent(path)}`
+    },
+  }
+  bridgeGlobals.eventInternals = { unregisterListener: unlisten }
   Object.defineProperty(window, '__TAURI_INTERNALS__', {
     configurable: true,
-    value: {
-      invoke, metadata: METADATA, unregisterCallback, runCallback,
-      transformCallback(callback: Callback = () => {}, once = false) {
-        const id = ++callbackId
-        callbacks.set(id, { callback, once })
-        return id
-      },
-      convertFileSrc: (path: string, protocol?: string) => {
-        if (sessionSource) {
-          const signed = sessionSource.resolveAssetUrl(path, protocol)
-          return signed ?? ''
-        }
-        const customSigned = resolveAssetUrl?.(path, protocol)
-        if (customSigned) return customSigned
-        if (protocol === 'kivio-preview') {
-          return (httpBaseUrl || sessionSource)
-            ? `${endpointUrl('/preview')}?path=${encodeURIComponent(path)}`
-            : previewUrl(path)
-        }
-        const cachedSigned = signedAssets.get(path)
-        if (cachedSigned && cachedSigned.expiresAt > Date.now() + 30_000) {
-          return cachedSigned.url
-        }
-        if (httpBaseUrl || authorizeHeaders) {
-          // Asynchronously prefetch HMAC-signed 30-min bucketed asset URL for cross-origin / DPoP routes
-          void invoke('remote_sign_asset_url', { path })
-            .then((raw) => {
-              const rec = asRecord(raw)
-              if (typeof rec.url === 'string' && typeof rec.expiresAt === 'number') {
-                const resolvedUrl =
-                  rec.url.startsWith('http://') || rec.url.startsWith('https://')
-                    ? rec.url
-                    : new URL(rec.url, httpBaseUrl || window.location.origin).toString()
-                signedAssets.set(path, { url: resolvedUrl, expiresAt: rec.expiresAt })
-              }
-            })
-            .catch(() => {})
-          return `${endpointUrl('/asset')}?path=${encodeURIComponent(path)}`
-        }
-        return `${API}/asset?path=${encodeURIComponent(path)}`
-      },
-    },
+    value: bridgeGlobals.internals,
   })
   Object.defineProperty(window, '__TAURI_EVENT_PLUGIN_INTERNALS__', {
     configurable: true,
-    value: { unregisterListener: unlisten },
+    value: bridgeGlobals.eventInternals,
   })
+  if (replacingExistingBridge) {
+    notifyRemoteBridgeTeardown()
+  }
   document.documentElement.dataset.remoteWeb = '1'
   if (/^#(?:translator|lens)(?:\?.*)?$/.test(window.location.hash) || !window.location.hash) {
     window.history.replaceState(window.history.state, '', '#chat')
@@ -1135,6 +1301,10 @@ export function installRemoteTauriBridge({
     unsubSessionSource = sessionSource.subscribeEditorSession(syncBoundSession)
     syncBoundSession()
   } else {
+    setEnvironmentCapabilities({
+      sessionTier: authorizeHeaders ? 'owner_full_device' : 'session_basic',
+      hostPhysicalTools: false,
+    })
     void connect()
   }
   return stop

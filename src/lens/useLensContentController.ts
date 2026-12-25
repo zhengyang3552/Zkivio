@@ -46,7 +46,7 @@ export function useLensContentController(options: LensSessionCoordinatorOptions 
     setIdentity(next)
   }, [])
   const capturedPreview = useImageObjectUrl(identity.preview.imageId, api.lensReadImage)
-  const imagePreview = identity.preview.url || capturedPreview
+  const imagePreview = capturedPreview || identity.preview.url
 
   const beginOpening = useCallback(() => {
     deliveredHandoffOpening.current = null
@@ -87,12 +87,13 @@ export function useLensContentController(options: LensSessionCoordinatorOptions 
     deliveredHandoffOpening.current = null
     retryingHandoffClose.current = false
     const owner = owners.current
+    const restoredImageId = item.imageId || (item.imagePreview ? item.id : '')
     return owner.session.restoreSession(() => {
       publish(previous => ({
         ...emptyContent(previous.mode),
-        imageId: item.imagePreview ? item.id : '',
+        imageId: restoredImageId,
         historyKey: item.id,
-        preview: { imageId: '', url: item.imagePreview },
+        preview: { imageId: restoredImageId, url: item.imagePreview },
       }))
       owner.conversation.restoreHistory(item.appLabel, item.messages)
       owner.selection.hide()

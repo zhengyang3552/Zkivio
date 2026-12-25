@@ -347,8 +347,16 @@ fn direct_delivery_after_restart_reuses_the_saved_input_and_waits_for_unpause() 
         .await
         .unwrap();
         assert_eq!(row().message.error, attempt.error);
+        assert!(row().message.has_reply);
 
-        // Old ledgers sometimes contain only the delivery acknowledgement for a terminal queue job.
+        // Old ledgers sometimes contain only the delivery acknowledgement for an unanswered terminal queue job.
+        store
+            .with_conn(|c| {
+                c.execute("DELETE FROM bot_dm_messages WHERE reply_to = ?1", [&id])
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            })
+            .unwrap();
         queue.release_finished_direct_attempt(&id).unwrap();
         queue
             .save_submission(
@@ -592,24 +600,5 @@ fn bot_send_creates_bots_dispatches_initial_work_and_enforces_caller_limits() {
         .unwrap();
         assert_eq!(master_retry["bot"]["id"], chart_bot_id);
         assert_eq!(master_retry["messageId"], dm_id);
-
-        // 6. Voice Orchestrator creates a Bot and dispatches initial work directly to its Home Chat.
-        let voice_created = crate::bots::tools::execute_voice_bot_tool(
-            app,
-            &json!({
-                "action": "create",
-                "name": "语音速记员",
-                "task": "把刚收到的产品需求拆成三条待办事项"
-            }),
-        )
-        .await
-        .unwrap();
-        assert_eq!(voice_created["status"], "created_and_dispatched");
-        let voice_bot_id = voice_created["bot"]["id"].as_str().unwrap();
-        assert!(!store.get_bot(voice_bot_id).unwrap().first_run);
-        assert_eq!(
-            voice_created["delivery"]["thread_id"],
-            voice_created["bot"]["homeConversationId"]
-        );
     });
 }

@@ -1,6 +1,7 @@
 import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react'
 import { useState } from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
+import * as settingsCache from '../../api/settingsCache'
 import * as desktop from '../../api/tauri'
 import { api, type ChatContextPayload } from '../../api/tauri'
 import { chatApi, normalizeAgentRuntime } from '../api'
@@ -74,4 +75,65 @@ it('shows only skills permitted by the expert and updates the menu when the expe
   await waitFor(() => expect(result.current.enabledSkills?.map(skill => skill.id)).toEqual(['approved']))
   rerender({ conversation: { ...saved, assistant_snapshot: null } })
   expect(result.current.enabledSkills?.map(skill => skill.id)).toEqual(['approved', 'outside'])
+})
+
+it('uses provider oauthProvider for builtinWebSearchSupported and guards stale set updates after conversation switch', async () => {
+  vi.spyOn(desktop, 'isTauriRuntime').mockReturnValue(true)
+  vi.spyOn(api, 'chatSessionSkills').mockResolvedValue({ success: true, warnings: [], skills: [] })
+  vi.spyOn(api, 'onMcpServerState').mockResolvedValue(() => {})
+  vi.spyOn(api, 'onChatContext').mockResolvedValue(() => {})
+  vi.spyOn(api, 'onChatCompaction').mockResolvedValue(() => {})
+  vi.spyOn(api, 'chatMcpListTools').mockResolvedValue({ success: true, tools: [], discoveryPending: false } as never)
+  vi.spyOn(settingsCache, 'getSettingsCached').mockResolvedValue({
+    providers: [
+      { id: 'p-oauth', apiFormat: 'openai_responses', baseUrl: 'https://chatgpt.com/backend-api', request: { oauth: { provider: 'chatgpt' } } },
+    ],
+    chatTools: { enabled: true, approvalPolicy: 'always_ask', nativeTools: { webSearch: true }, servers: [] },
+  } as never)
+
+  let resolveSetUpdate!: (value: Conversation) => void
+  vi.spyOn(chatApi, 'updateConversation').mockImplementationOnce(() => new Promise((resolve) => {
+    resolveSetUpdate = resolve
+  }))
+
+  const savedA: Conversation = {
+    id: 'conv-a', revision: 1, title: '', provider_id: 'p-oauth', model: 'gpt-5',
+    messages: [], created_at: 1, updated_at: 1, web_search_mode: 'builtin',
+  }
+  const savedB: Conversation = {
+    id: 'conv-b', revision: 1, title: '', provider_id: 'p-oauth', model: 'gpt-5',
+    messages: [], created_at: 1, updated_at: 1,
+  }
+  const setConversation = vi.fn()
+  const { result, rerender } = renderHook(
+    ({ conversation, conversationId }) => usePopoutComposer({
+      conversation, setConversation, conversationId, lang: 'en', displayMessages: [],
+      streaming: false, usesChatRuntime: false, usesExternalRuntime: false, runtime: normalizeAgentRuntime(conversation),
+      detectedExternalAgents: [], onSend: vi.fn(), onCancel: vi.fn(), cancelVisible: false,
+      cancelling: false, disabled: false,
+    }),
+    { initialProps: { conversation: savedA, conversationId: 'conv-a' } },
+  )
+
+  // Wait for useChatToolIndicator idle refresh to load provider OAuth types.
+  await waitFor(() => {
+    expect(result.current.builtinWebSearchSupported).toBe(
+      desktop.builtinWebSearchSupported('openai_responses', 'https://chatgpt.com/backend-api', 'chatgpt'),
+    )
+    expect(result.current.webSearchMode).toBe(
+      desktop.resolveProviderWebSearchMode('builtin', 'chatgpt'),
+    )
+  }, { timeout: 3000 })
+
+  // Start updating set on conv-a, switch to conv-b before update resolves -> stale update must not leak to conv-b.
+  let pendingSelect!: Promise<void>
+  act(() => {
+    pendingSelect = Promise.resolve(result.current.onSelectSet?.({ id: 'set-a', name: 'Set A' } as never))
+  })
+  rerender({ conversation: savedB, conversationId: 'conv-b' })
+  await act(async () => {
+    resolveSetUpdate({ ...savedA, revision: 2, set_id: 'set-a' })
+    await pendingSelect
+  })
+  expect(result.current.selectedSet).toBeNull()
 })

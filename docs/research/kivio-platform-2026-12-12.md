@@ -39,12 +39,12 @@
 | 观察 | 证据与局限 | 影响 |
 | --- | --- | --- |
 | 两份 SDK 源码有差异 | [独立仓来源](https://github.com/kivio-app/kivio-agent-sdk/blob/7706c601cf4f6415692435e7b84e18800b574425/docs/origin.md)及[独立仓模块](https://github.com/kivio-app/kivio-agent-sdk/blob/7706c601cf4f6415692435e7b84e18800b574425/src/agent/mod.rs)与[主仓模块](../../crates/kivio-agent-sdk/src/agent/mod.rs)对比。主仓导出 InjectionSources、InjectionQueue 等，独立仓该提交没有这些导出。两边包版本都标作 0.1.0-alpha.1 | 仅靠版本号复现不了桌面端编程行为。记录公开接口、来源和消费端验证 |
-| 运行循环已抽离，工具仍有宿主依赖 | [循环重导出](../../src-tauri/src/chat/agent/loop_.rs)、[文件工具](../../src-tauri/src/native_tools/files.rs)、[Shell 工具](../../src-tauri/src/native_tools/shell.rs)、[子代理执行器](../../src-tauri/src/chat/sub_agent/executor.rs) | 先复用工具行为。避免改写已经独立的 SDK 循环 |
+| 运行循环已抽离，工具仍有宿主依赖 | [循环重导出](../../src-tauri/src/chat/agent/loop_.rs)、[文件工具](../../crates/kivio-tools/src/native_tools/files.rs)、[Shell 工具](../../crates/kivio-tools/src/native_tools/shell.rs)、[子代理执行器](../../src-tauri/src/chat/sub_agent/executor.rs) | 先复用工具行为。避免改写已经独立的 SDK 循环 |
 | 等待连接时改变了写入目标 | 见下方独立复现。只确认了创建对话，不泛化到其他操作 | 最早可交付的修复。其他写入逐个增加对照 |
 | 复用守护进程仍可能写恢复状态 | [桌面启动](../../src-tauri/src/lib.rs#L537-L639)加载[定时任务](../../src-tauri/src/scheduled_tasks/mod.rs#L81-L104)和[编排队列](../../src-tauri/src/chat/orchestration_queue.rs#L945-L979)。加载中处理未终态，即使后面跳过了启动调度器 | 静态风险。需真实双进程验证是否覆盖在途状态 |
-| 持久本机管理凭据经过前端启动对象 | [Rust 启动返回](../../src-tauri/src/kivio_link/ownership.rs#L404-L448)与[前端接收](../../src/environment-runtime/registry.ts#L331-L332)可见同一字段。这里只检查代码，未读取本机凭据 | 与[工程规范](../engineering-standards.md)的凭据边界存在冲突。将复用认证留在 Rust，单独验证重连、注销和序列化结果 |
-| 回执与真实执行存在间隔 | [查询、调用和记录](../../src-tauri/src/remote_web/server.rs#L1158-L1218)为分开的操作。[回执主键](../../crates/kivio-host-core/src/shell.rs#L602-L612)只能证明记录唯一 | 并发和中途退出属于待验证风险。不能据此断言每种业务都会重复执行 |
-| 同机私聊与跨机线程委托各有基础 | [私聊定义](../prd/bot-direct-messaging.md)、[私聊投递](../../src-tauri/src/bots/direct.rs)、[远程委托](../../src-tauri/src/app_mcp/peers.rs)、[线程观察](../../src-tauri/src/peer_handoff/relay.rs) | 尚未验证两个真实宿主按 Bot 身份往返。不能把普通线程委托当作已验收的 Bot 协作 |
+| 持久本机管理凭据经过前端启动对象 | [Rust 启动返回](../../crates/kivio-remote/src/kivio_link/ownership.rs#L404-L448)与[前端接收](../../src/environment-runtime/registry.ts#L331-L332)可见同一字段。这里只检查代码，未读取本机凭据 | 与[工程规范](../engineering-standards.md)的凭据边界存在冲突。将复用认证留在 Rust，单独验证重连、注销和序列化结果 |
+| 回执与真实执行存在间隔 | [查询、调用和记录](../../crates/kivio-remote/src/remote_web/server.rs#L1158-L1218)为分开的操作。[回执主键](../../crates/kivio-host-core/src/shell.rs#L602-L612)只能证明记录唯一 | 并发和中途退出属于待验证风险。不能据此断言每种业务都会重复执行 |
+| 同机私聊与跨机线程委托各有基础 | [私聊定义](../prd/bot-direct-messaging.md)、[私聊投递](../../src-tauri/src/bots/direct.rs)、[远程委托](../../src-tauri/src/app_mcp/peers.rs)、[线程观察](../../crates/kivio-work/src/peer_handoff/relay.rs) | 尚未验证两个真实宿主按 Bot 身份往返。不能把普通线程委托当作已验收的 Bot 协作 |
 | 无窗口运行和无桌面依赖是两项能力 | [无头启动入口](../../src-tauri/src/lib.rs#L1350-L1396)仍使用 Tauri Builder | Linux 无显示环境的安装、启动与任务恢复单列验收，不能从函数名推断已经通过 |
 
 ## 验证记录

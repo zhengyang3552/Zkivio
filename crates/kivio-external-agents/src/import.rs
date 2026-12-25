@@ -1,0 +1,1576 @@
+//! 从本地 CLI 导入对话——可导入会话的枚举。
+//!
+//! 决策依据见 `docs/adr/0001..0003`。三条硬约束：
+//!
+//! 1. 只列出**工作目录等于给定项目根**的会话（ADR-0001）。路径比对必须 realpath-aware。
+//! 2. 走 ACP 的代理（opencode / kimi）由协议 `session/list` 枚举，不在这里读它们的私有存储。
+//! 3. 已导入的会话要标出来但仍然返回——前端负责置灰，不在后端悄悄过滤掉。
+
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+
+use crate::registry::{get_agent_def, AGENT_DEFS};
+use crate::types::{
+    CapabilitySupport, HistorySourceStrategy, HistoryTitleStrategy, ImportDiscoveryStrategy,
+    RuntimeAgentDef,
+};
+
+mod antigravity;
+mod dsh;
+pub(crate) mod pi;
+pub use pi::configured_session_dir as pi_configured_session_dir;
+
+/// 一条可导入的原生会话。
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportableSession {
+    /// `RuntimeAgentDef.id`。
+    pub agent_id: String,
+    pub import_history: CapabilitySupport,
+    /// 该 CLI 自己的会话 id——`session/load` / `--resume` 认的就是这个。
+    pub session_id: String,
+    pub title: Option<String>,
+    /// 会话创建时所在的工作目录（原样，未规范化，供 UI 展示）。
+    pub cwd: String,
+    /// 最后活动时间，epoch 毫秒。
+    pub updated_at: Option<i64>,
+    /// 消息条数。`None` = 该来源给不出（ACP `session/list` 不返回条数）——
+    /// 界面要显示"未知"而不是"0 条"。
+    pub message_count: Option<usize>,
+    /// 由本模块导入进来的。
+    pub already_imported: bool,
+    /// 已经有 Kivio 对话绑着这条原生会话时，那条对话的 id。
+    ///
+    /// **不等于"已导入"**：Kivio 自己创建的外部 CLI 对话运行时也会写绑定。两种都不能再导入
+    /// （绑定是 1:1 的），但界面上要说不同的话，并且都能点进去。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bound_conversation_id: Option<String>,
+}
+
+/// 把路径归一成可比对的键：解符号链接 / junction，统一分隔符，Windows 上忽略大小写。
+///
+/// 直接比字符串会在 junction、`8.3` 短名、大小写差异上失配——同一个目录被判成两个，
+/// 于是"项目内导入"什么都列不出来。`canonicalize` 失败（目录已不存在）时退回原路径，
+/// 让调用方仍能做纯字符串比对，而不是直接把这条会话丢掉。
+pub fn canonical_key(path: &str) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+    let resolved = crate::platform::strip_windows_verbatim_prefix(resolved);
+    let path = resolved.to_string_lossy();
+    if let Some(target) = crate::wsl::parse_wsl_unc(&path) {
+        return format!(
+            "wsl:{}/{}",
+            target.distro.to_lowercase(),
+            target.linux_path.trim_end_matches('/')
+        );
+    }
+    if cfg!(windows) && path.starts_with('/') && !crate::wsl::is_windows_drive_mount(&path) {
+        return path.trim_end_matches('/').to_owned();
+    }
+    let text = path;
+    let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    let text = text.replace('\\', "/");
+    let trimmed = text.trim_end_matches('/');
+    // 盘符根（`C:`）trim 后为空是正常的，保留原串避免退化成空键。
+    let key = if trimmed.is_empty() {
+        text.as_str()
+    } else {
+        trimmed
+    };
+    if cfg!(windows) {
+        key.to_lowercase()
+    } else {
+        key.to_string()
+    }
+}
+
+/// 两个路径是否指向同一个目录。
+pub fn paths_match(a: &str, b: &str) -> bool {
+    if a.trim().is_empty() || b.trim().is_empty() {
+        return false;
+    }
+    if canonical_key(a) == canonical_key(b) {
+        return true;
+    }
+    for (host, linux) in [(a, b), (b, a)] {
+        if linux.starts_with('/')
+            && crate::wsl::host_path_to_wsl(Path::new(host))
+                .is_some_and(|mapped| canonical_key(&mapped) == canonical_key(linux))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn home_dir() -> Option<PathBuf> {
+    directories::BaseDirs::new().map(|base| base.home_dir().to_path_buf())
+}
+
+pub fn file_mtime_ms(path: &Path) -> Option<i64> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    let since = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_millis();
+    i64::try_from(since).ok()
+}
+
+// ---------------------------------------------------------------------------------------------
+// claude
+// ---------------------------------------------------------------------------------------------
+
+/// claude 的会话目录：`~/.claude/projects/<编码后的 cwd>/<session-uuid>.jsonl`。
+///
+/// **不复刻那个目录编码规则。** 它把每个非字母数字字符换成 `-`、超过 200 字符还要截断加哈希，
+/// 是有损且未文档化的；而 jsonl 的每一条记录都明文带着 `cwd`。所以扫目录、读首行拿 cwd，
+/// 比按项目根正向算目录名稳得多，也免疫 claude 改编码。
+///
+/// ponytail: 全量扫描所有会话文件的首行（本机 66 目录 / 328 文件，读首行 4KB × 328 可忽略）。
+/// 会话数上千再优化成"按编码目录名直接定位、失败才回退扫描"。
+fn claude_projects_root() -> Option<PathBuf> {
+    Some(home_dir()?.join(".claude").join("projects"))
+}
+
+/// 读 jsonl 首部若干行，取出 `(session_id, cwd)`。
+///
+/// 首行未必是带 `cwd` 的记录（实测开头可能是 `queue-operation`），所以要往下多看几行；
+/// 但也不能读整个文件——单条会话实测可达 10MB。
+fn claude_session_identity(path: &Path) -> Option<(String, String)> {
+    use std::io::{BufRead, BufReader};
+
+    let file = std::fs::File::open(path).ok()?;
+    let reader = BufReader::new(file);
+    for line in reader.lines().take(50) {
+        let line = line.ok()?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        let cwd = value
+            .get("cwd")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let session_id = value
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        if !cwd.is_empty() && !session_id.is_empty() {
+            return Some((session_id.to_string(), cwd.to_string()));
+        }
+    }
+    None
+}
+
+/// 统计消息条数并取标题。只对 cwd 已匹配的文件调用——这里会读完整个文件。
+fn claude_session_detail(path: &Path) -> (usize, Option<String>) {
+    use std::io::{BufRead, BufReader};
+
+    let Ok(file) = std::fs::File::open(path) else {
+        return (0, None);
+    };
+    let mut count = 0usize;
+    let mut ai_title: Option<String> = None;
+    let mut first_user: Option<String> = None;
+
+    for line in BufReader::new(file).lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        // 子 agent 分支不计入条数，也不当标题来源（ADR-0002：sidechain 一律丢弃）。
+        if value.get("isSidechain").and_then(|v| v.as_bool()) == Some(true) {
+            continue;
+        }
+        match value.get("type").and_then(|v| v.as_str()) {
+            Some("user") | Some("assistant") => {
+                count += 1;
+                if first_user.is_none()
+                    && value.get("type").and_then(|v| v.as_str()) == Some("user")
+                {
+                    first_user = claude_message_text(&value);
+                }
+            }
+            Some("ai-title") => {
+                // 字段名是 `aiTitle`（不是 `title`/`content`——猜错会静默退回"第一句用户消息"）。
+                // 一条会话里有上百条 ai-title，标题随对话演进被重写，**取最后一条**才是当前标题。
+                if let Some(text) = value
+                    .get("aiTitle")
+                    .or_else(|| value.get("title"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    ai_title = Some(text.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let title = ai_title.or(first_user).map(|text| truncate_title(&text));
+    (count, title)
+}
+
+/// 从一条 claude 记录里取纯文本：`message.content` 可能是字符串，也可能是块数组。
+fn claude_message_text(value: &serde_json::Value) -> Option<String> {
+    let content = value.get("message")?.get("content")?;
+    if let Some(text) = content.as_str() {
+        let trimmed = text.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+    let blocks = content.as_array()?;
+    for block in blocks {
+        if block.get("type").and_then(|v| v.as_str()) == Some("text") {
+            if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// A user prompt on the active branch of a Claude transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaudeTranscriptPrompt {
+    pub text: String,
+    /// The chain entry just before this prompt: the last entry kept when rewinding it.
+    pub parent_uuid: Option<String>,
+}
+
+/// User prompts on the active branch of a Claude session, oldest first, for rewinding the native
+/// session to the visible history. `None` when the transcript cannot be found or read.
+pub fn claude_transcript_prompts(session_id: &str) -> Option<Vec<ClaudeTranscriptPrompt>> {
+    use std::io::{BufRead, BufReader};
+
+    let root = claude_projects_root()?;
+    let path = std::fs::read_dir(&root)
+        .ok()?
+        .flatten()
+        .map(|dir| dir.path().join(format!("{session_id}.jsonl")))
+        .find(|candidate| candidate.is_file())?;
+    let file = std::fs::File::open(path).ok()?;
+    let entries: Vec<serde_json::Value> = BufReader::new(file)
+        .lines()
+        .map_while(Result::ok)
+        .filter_map(|line| serde_json::from_str(&line).ok())
+        .collect();
+    Some(claude_active_prompts(&entries))
+}
+
+/// Walk from the newest conversational entry back through `parentUuid`. Sidechains (sub-agents),
+/// meta entries and tool results are not user prompts. A compaction boundary has no parent, so
+/// prompts before it are not returned; callers then cannot align and must not trim.
+fn claude_active_prompts(entries: &[serde_json::Value]) -> Vec<ClaudeTranscriptPrompt> {
+    fn uuid(entry: &serde_json::Value) -> Option<&str> {
+        entry.get("uuid").and_then(|v| v.as_str())
+    }
+    fn parent(entry: &serde_json::Value) -> Option<&str> {
+        entry
+            .get("parentUuid")
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.is_empty())
+    }
+    let main_chain: Vec<&serde_json::Value> = entries
+        .iter()
+        .filter(|entry| entry.get("isSidechain").and_then(|v| v.as_bool()) != Some(true))
+        .filter(|entry| uuid(entry).is_some())
+        .collect();
+    let by_uuid: std::collections::HashMap<&str, &serde_json::Value> = main_chain
+        .iter()
+        .filter_map(|entry| uuid(entry).map(|id| (id, *entry)))
+        .collect();
+    let Some(leaf) = main_chain.iter().rev().find(|entry| {
+        matches!(
+            entry.get("type").and_then(|v| v.as_str()),
+            Some("user") | Some("assistant")
+        )
+    }) else {
+        return Vec::new();
+    };
+    let mut prompts = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut cursor = Some(*leaf);
+    while let Some(entry) = cursor {
+        if !seen.insert(uuid(entry)) {
+            break;
+        }
+        let is_prompt = entry.get("type").and_then(|v| v.as_str()) == Some("user")
+            && entry.get("isMeta").and_then(|v| v.as_bool()) != Some(true);
+        if is_prompt {
+            if let Some(text) = claude_message_text(entry) {
+                prompts.push(ClaudeTranscriptPrompt {
+                    text,
+                    parent_uuid: parent(entry).map(str::to_string),
+                });
+            }
+        }
+        cursor = parent(entry).and_then(|id| by_uuid.get(id).copied());
+    }
+    prompts.reverse();
+    prompts
+}
+
+pub fn truncate_title(text: &str) -> String {
+    const MAX_CHARS: usize = 60;
+    let mut out: String = text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+    let trimmed = out.trim().to_string();
+    out = trimmed;
+    if out.chars().count() > MAX_CHARS {
+        out = out.chars().take(MAX_CHARS).collect::<String>() + "…";
+    }
+    out
+}
+
+/// 列出工作目录等于 `project_root` 的 claude 会话。
+///
+/// 目录不存在、单个文件损坏都不算错误——返回能读出来的部分，绝不因为一个坏文件让整个导入列表空掉。
+pub fn list_claude_sessions(project_root: &str) -> Vec<ImportableSession> {
+    let Some(root) = claude_projects_root() else {
+        return Vec::new();
+    };
+    let Ok(project_dirs) = std::fs::read_dir(&root) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for project_dir in project_dirs.flatten() {
+        if !project_dir.path().is_dir() {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(project_dir.path()) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let path = file.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let Some((session_id, cwd)) = claude_session_identity(&path) else {
+                continue;
+            };
+            if !paths_match(&cwd, project_root) {
+                continue;
+            }
+            let (message_count, title) = claude_session_detail(&path);
+            if message_count == 0 {
+                continue; // 空会话没有导入价值。
+            }
+            out.push(ImportableSession {
+                agent_id: "claude".to_string(),
+                import_history: CapabilitySupport::Native,
+                session_id,
+                title,
+                cwd,
+                updated_at: file_mtime_ms(&path),
+                message_count: Some(message_count),
+                already_imported: false,
+                bound_conversation_id: None,
+            });
+        }
+    }
+
+    out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// grok
+// ---------------------------------------------------------------------------------------------
+
+/// grok 的会话目录：`~/.grok/sessions/<百分号编码的 cwd>/<uuid>/`，其中 `summary.json` 是现成的
+/// 元数据索引（`info.id` / `info.cwd` / `updated_at` / `num_chat_messages` / `session_summary`）。
+///
+/// 枚举**只读 summary.json**，完全不碰 `chat_history.jsonl`——条数和标题它都给了。
+/// 目录名虽然是无损的百分号编码、可以反解，但 `info.cwd` 是明文，读它更直接也更稳。
+fn grok_sessions_root() -> Option<PathBuf> {
+    Some(home_dir()?.join(".grok").join("sessions"))
+}
+
+pub fn parse_rfc3339_ms(text: &str) -> Option<i64> {
+    // 只认 `YYYY-MM-DDTHH:MM:SS` 前缀，秒以下和时区后缀忽略——列表排序不需要那个精度。
+    let bytes = text.as_bytes();
+    if bytes.len() < 19 {
+        return None;
+    }
+    let num = |a: usize, b: usize| text.get(a..b)?.parse::<i64>().ok();
+    let (y, mo, d) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
+    let (h, mi, s) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
+    // 民用历 → Unix 天数（Howard Hinnant days_from_civil）。
+    let yy = if mo <= 2 { y - 1 } else { y };
+    let era = if yy >= 0 { yy } else { yy - 399 } / 400;
+    let yoe = yy - era * 400;
+    let mp = (mo + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(((days * 86_400) + h * 3_600 + mi * 60 + s) * 1_000)
+}
+
+/// 列出工作目录等于 `project_root` 的 grok 会话。
+pub fn list_grok_sessions(project_root: &str) -> Vec<ImportableSession> {
+    let Some(root) = grok_sessions_root() else {
+        return Vec::new();
+    };
+    let Ok(cwd_dirs) = std::fs::read_dir(&root) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for cwd_dir in cwd_dirs.flatten() {
+        if !cwd_dir.path().is_dir() {
+            continue;
+        }
+        let Ok(session_dirs) = std::fs::read_dir(cwd_dir.path()) else {
+            continue;
+        };
+        for session_dir in session_dirs.flatten() {
+            let summary_path = session_dir.path().join("summary.json");
+            let Ok(raw) = std::fs::read_to_string(&summary_path) else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                continue;
+            };
+            let Some(session) = grok_session_from_summary(&value, project_root) else {
+                continue;
+            };
+            let updated_at = value
+                .get("updated_at")
+                .and_then(|v| v.as_str())
+                .and_then(parse_rfc3339_ms)
+                .or_else(|| file_mtime_ms(&summary_path));
+            out.push(ImportableSession {
+                updated_at,
+                ..session
+            });
+        }
+    }
+
+    out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    out
+}
+
+/// 纯函数部分，方便单测：从一份 `summary.json` 得到会话（cwd 不匹配或空会话返回 `None`）。
+fn grok_session_from_summary(
+    value: &serde_json::Value,
+    project_root: &str,
+) -> Option<ImportableSession> {
+    let info = value.get("info")?;
+    let session_id = info.get("id")?.as_str()?.to_string();
+    let cwd = info.get("cwd")?.as_str()?.to_string();
+    if !paths_match(&cwd, project_root) {
+        return None;
+    }
+    // `num_messages` 实测常年为 0，真正有意义的是 `num_chat_messages`。
+    let message_count = value
+        .get("num_chat_messages")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize;
+    if message_count == 0 {
+        return None;
+    }
+    let title = value
+        .get("session_summary")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(truncate_title);
+    Some(ImportableSession {
+        agent_id: "grok".to_string(),
+        import_history: CapabilitySupport::Native,
+        session_id,
+        title,
+        cwd,
+        updated_at: None,
+        message_count: Some(message_count),
+        already_imported: false,
+        bound_conversation_id: None,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// codex
+// ---------------------------------------------------------------------------------------------
+
+/// codex 的会话：`~/.codex/sessions/YYYY/MM/DD/rollout-<时间>-<uuid>.jsonl`。
+///
+/// 按**日期**分目录，不按 cwd——所以必须逐个文件读首行的 `session_meta.payload.cwd` 来过滤。
+///
+/// 注意 `turn_context` 里也有 `cwd`，且**可能与 session_meta 不同**（同一条会话可以在别的目录
+/// 里被 resume；本机实测就有这种记录）。归属判定一律用 `session_meta` 的 cwd——那才是
+/// 「会话被创建时所在的目录」。
+fn codex_sessions_root() -> Option<PathBuf> {
+    Some(home_dir()?.join(".codex").join("sessions"))
+}
+
+fn codex_session_meta(path: &Path) -> Option<(String, String)> {
+    use std::io::{BufRead, BufReader};
+
+    let file = std::fs::File::open(path).ok()?;
+    for line in BufReader::new(file).lines().take(5) {
+        let line = line.ok()?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if value.get("type").and_then(|v| v.as_str()) != Some("session_meta") {
+            continue;
+        }
+        let payload = value.get("payload")?;
+        let id = payload.get("id")?.as_str()?.to_string();
+        let cwd = payload.get("cwd")?.as_str()?.to_string();
+        return Some((id, cwd));
+    }
+    None
+}
+
+/// 统计条数并取标题。只对 cwd 已匹配的文件调用。
+fn codex_session_detail(path: &Path) -> (usize, Option<String>) {
+    use std::io::{BufRead, BufReader};
+
+    let Ok(file) = std::fs::File::open(path) else {
+        return (0, None);
+    };
+    let mut count = 0usize;
+    let mut first_user: Option<String> = None;
+
+    for line in BufReader::new(file).lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        let payload = value.get("payload");
+        let outer = value.get("type").and_then(|v| v.as_str());
+        let inner = payload.and_then(|p| p.get("type")).and_then(|v| v.as_str());
+
+        match (outer, inner) {
+            (Some("event_msg"), Some("user_message")) => {
+                count += 1;
+                if first_user.is_none() {
+                    first_user = payload
+                        .and_then(|p| p.get("message"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                }
+            }
+            // 0.152+ paginated 线程：正文在 `item_completed` 里，同一文件不会再写 user_message。
+            (Some("event_msg"), Some("item_completed")) => {
+                if let Some((role, text)) =
+                    crate::import_history::codex_turn_item_text(payload.and_then(|p| p.get("item")))
+                {
+                    if role == "user" {
+                        count += 1;
+                        if first_user.is_none() {
+                            let text = text.trim();
+                            if !text.is_empty() {
+                                first_user = Some(text.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            // `developer` 角色是注入的权限说明等系统文本，不是对话内容。
+            (Some("response_item"), Some("message")) => {
+                let role = payload
+                    .and_then(|p| p.get("role"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                if role == "assistant" {
+                    count += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    (count, first_user.map(|t| truncate_title(&t)))
+}
+
+/// 列出工作目录等于 `project_root` 的 codex 会话。
+pub fn list_codex_sessions(project_root: &str) -> Vec<ImportableSession> {
+    let Some(root) = codex_sessions_root() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    // 目录层级固定是 年/月/日，直接三层遍历，不引第三方递归遍历。
+    for level1 in read_subdirs(&root) {
+        for level2 in read_subdirs(&level1) {
+            for level3 in read_subdirs(&level2) {
+                collect_codex_in_dir(&level3, project_root, &mut out);
+            }
+        }
+    }
+    out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    out
+}
+
+fn read_subdirs(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect()
+}
+
+fn collect_codex_in_dir(dir: &Path, project_root: &str, out: &mut Vec<ImportableSession>) {
+    let Ok(files) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for file in files.flatten() {
+        let path = file.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let Some((session_id, cwd)) = codex_session_meta(&path) else {
+            continue;
+        };
+        if !paths_match(&cwd, project_root) {
+            continue;
+        }
+        let (message_count, title) = codex_session_detail(&path);
+        if message_count == 0 {
+            continue;
+        }
+        out.push(ImportableSession {
+            agent_id: "codex".to_string(),
+            import_history: CapabilitySupport::Native,
+            session_id,
+            title,
+            cwd,
+            updated_at: file_mtime_ms(&path),
+            message_count: Some(message_count),
+            already_imported: false,
+            bound_conversation_id: None,
+        });
+    }
+}
+
+fn list_file_sessions_for(def: &RuntimeAgentDef, project_root: &str) -> Vec<ImportableSession> {
+    let mut sessions = match def.import.history_source {
+        HistorySourceStrategy::ClaudeJsonl => list_claude_sessions(project_root),
+        HistorySourceStrategy::GrokDirectory => list_grok_sessions(project_root),
+        HistorySourceStrategy::CodexRollout => list_codex_sessions(project_root),
+        HistorySourceStrategy::PiJsonl => pi::list_sessions(project_root),
+        HistorySourceStrategy::None => Vec::new(),
+    };
+    for session in &mut sessions {
+        session.agent_id = def.id.to_string();
+    }
+    sessions
+}
+
+/// 所有声明 file-history discovery 的 CLI 合起来枚举。
+pub fn list_file_based_sessions(project_root: &str) -> Vec<ImportableSession> {
+    let mut out = Vec::new();
+    for def in AGENT_DEFS {
+        if def.import.discovery == ImportDiscoveryStrategy::FileHistory {
+            out.extend(list_file_sessions_for(def, project_root));
+        }
+    }
+    out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// ACP（opencode / kimi）
+// ---------------------------------------------------------------------------------------------
+
+/// 用 ACP `session/list` 枚举某个代理在 `project_root` 下的会话。
+///
+/// `None` = 该代理不支持导入（未声明 `loadSession`，或 `session/list` 不存在）；
+/// `Some(vec![])` = 支持但这个目录下没有会话。两者在界面上要显示成不同的话。
+pub async fn list_acp_sessions(
+    agent_id: &str,
+    project_root: &str,
+) -> Option<Vec<ImportableSession>> {
+    use crate::registry::get_agent_def;
+    use crate::session::acp::probe_acp_sessions;
+    use crate::spawn::resolve_binary;
+    use crate::types::{RuntimeBuildOptions, RuntimeContext};
+
+    let def = get_agent_def(agent_id)?;
+    let resolved = resolve_binary(def).await?;
+
+    // ACP 的启动参数是常量（`acp` / `--acp`），与会话上下文无关，给个空壳即可。
+    let ctx = RuntimeContext {
+        extra_allowed_dirs: vec![],
+        resume_session_id: None,
+        new_session_id: None,
+        include_partial_messages: false,
+    };
+    let opts = RuntimeBuildOptions {
+        model: None,
+        reasoning: None,
+        sandbox: None,
+    };
+    let args = (def.build_args)(&ctx, &opts, None);
+    let args_ref: Vec<&str> = args.iter().map(String::as_str).collect();
+
+    let summaries = probe_acp_sessions(&resolved, &args_ref, Path::new(project_root), 25).await?;
+
+    Some(
+        summaries
+            .into_iter()
+            // agent 已按 cwd 过滤过，这里再兜一道：万一它忽略了 cwd 参数返回全局会话，
+            // 不能让别的项目的会话漏进这个项目的导入列表。
+            .filter_map(|s| {
+                let cwd = s.cwd.unwrap_or_else(|| project_root.to_string());
+                paths_match(&cwd, project_root).then(|| ImportableSession {
+                    agent_id: agent_id.to_string(),
+                    import_history: def.import.history_support(),
+                    session_id: s.session_id,
+                    title: s.title.as_deref().map(truncate_title),
+                    cwd,
+                    updated_at: s.updated_at,
+                    message_count: None,
+                    already_imported: false,
+                    bound_conversation_id: None,
+                })
+            })
+            .collect(),
+    )
+}
+
+// ---------------------------------------------------------------------------------------------
+// 导入
+// ---------------------------------------------------------------------------------------------
+
+/// 导入留下的指纹，用于**过期检测**（ADR-0002）。
+///
+/// 存在 `external-agent-sessions/imported-<conv_id>.json`，与会话绑定文件放在一起。
+/// 打开对话时拿 `source_path` 现在的 mtime / 条数与这里记的比，对不上就提示"CLI 那边有新内容"。
+/// **只提示，不同步。**
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportRecord {
+    pub conversation_id: String,
+    pub agent_id: String,
+    pub session_id: String,
+    /// 历史来源文件；走 ACP 重放的（opencode）没有文件，为 `None`。
+    #[serde(default)]
+    pub source_path: Option<String>,
+    #[serde(default)]
+    pub source_mtime_ms: Option<i64>,
+    #[serde(default)]
+    pub message_count: usize,
+    pub imported_at: i64,
+    #[serde(default)]
+    pub original_cwd: Option<String>,
+}
+
+pub fn import_record_path_in(
+    chat_data_root: &Path,
+    conversation_id: &str,
+) -> Result<PathBuf, String> {
+    crate::platform::validate_conversation_id(conversation_id)?;
+    let base = chat_data_root.join("external-agent-sessions");
+    std::fs::create_dir_all(&base).map_err(|e| format!("create sessions dir: {e}"))?;
+    Ok(base.join(format!("imported-{conversation_id}.json")))
+}
+
+pub fn save_import_record_in(chat_data_root: &Path, record: &ImportRecord) -> Result<(), String> {
+    let path = import_record_path_in(chat_data_root, &record.conversation_id)?;
+    let raw = serde_json::to_string_pretty(record).map_err(|e| e.to_string())?;
+    crate::platform::atomic_write(&path, &raw, "import record")
+}
+
+pub fn has_import_record_in(chat_data_root: &Path, conversation_id: &str) -> bool {
+    // A damaged or temporarily unreadable import record still represents a pinned CLI.
+    import_record_path_in(chat_data_root, conversation_id)
+        .and_then(|path| path.try_exists().map_err(|e| e.to_string()))
+        .unwrap_or(true)
+}
+
+pub fn load_import_record_in(chat_data_root: &Path, conversation_id: &str) -> Option<ImportRecord> {
+    let raw = std::fs::read_to_string(import_record_path_in(chat_data_root, conversation_id).ok()?)
+        .ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundConversation {
+    pub conversation_id: String,
+    /// `true` = 由本模块导入；`false` = Kivio 自己创建该对话时产生的绑定。
+    pub imported: bool,
+}
+
+pub fn scan_bound_sessions_in(
+    app_data_dir: &Path,
+) -> std::collections::HashMap<(String, String), BoundConversation> {
+    let Ok(entries) = std::fs::read_dir(app_data_dir.join("external-agent-sessions")) else {
+        return std::collections::HashMap::new();
+    };
+
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(name) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        files.push((name, value));
+    }
+    classify_binding_files(&files)
+}
+
+pub fn classify_binding_files(
+    files: &[(String, serde_json::Value)],
+) -> std::collections::HashMap<(String, String), BoundConversation> {
+    let mut imported_conversations = std::collections::HashSet::new();
+    let mut records = Vec::new();
+
+    for (name, value) in files {
+        if name.starts_with("imported-") {
+            if let Some(id) = value.get("conversationId").and_then(|v| v.as_str()) {
+                imported_conversations.insert(id.to_string());
+            }
+        }
+        // 三种文件形态字段名不同：`conv_*.json` 是 camelCase，`live-*.json` 是 snake_case。
+        let agent = value
+            .get("agentId")
+            .or_else(|| value.get("agent_id"))
+            .and_then(|v| v.as_str());
+        let session = value
+            .get("sessionId")
+            .or_else(|| value.get("session_id"))
+            .or_else(|| value.get("native_id"))
+            .and_then(|v| v.as_str());
+        let conversation = value
+            .get("conversationId")
+            .or_else(|| value.get("conversation_id"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .or_else(|| {
+                // `live-<conv_id>.json` 不带 conversationId，从文件名取。
+                name.strip_prefix("live-")
+                    .and_then(|rest| rest.strip_suffix(".json"))
+                    .map(str::to_string)
+            });
+        if let (Some(agent), Some(session), Some(conversation)) = (agent, session, conversation) {
+            records.push((agent.to_string(), session.to_string(), conversation));
+        }
+    }
+
+    records
+        .into_iter()
+        .map(|(agent, session, conversation)| {
+            let imported = imported_conversations.contains(&conversation);
+            (
+                (agent, session),
+                BoundConversation {
+                    conversation_id: conversation,
+                    imported,
+                },
+            )
+        })
+        .collect()
+}
+
+/// 定位读文件那几个 CLI 的历史来源。
+pub fn history_source_path(
+    agent_id: &str,
+    session_id: &str,
+    project_root: &str,
+) -> Option<PathBuf> {
+    let def = get_agent_def(agent_id)?;
+    match def.import.history_source {
+        HistorySourceStrategy::ClaudeJsonl => {
+            let root = claude_projects_root()?;
+            for project_dir in std::fs::read_dir(&root).ok()?.flatten() {
+                let candidate = project_dir.path().join(format!("{session_id}.jsonl"));
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+            None
+        }
+        HistorySourceStrategy::GrokDirectory => {
+            let root = grok_sessions_root()?;
+            for cwd_dir in std::fs::read_dir(&root).ok()?.flatten() {
+                let candidate = cwd_dir.path().join(session_id).join("chat_history.jsonl");
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+            None
+        }
+        HistorySourceStrategy::CodexRollout => {
+            // 文件名形如 `rollout-<时间>-<uuid>.jsonl`，按 uuid 后缀匹配。
+            let root = codex_sessions_root()?;
+            for l1 in read_subdirs(&root) {
+                for l2 in read_subdirs(&l1) {
+                    for l3 in read_subdirs(&l2) {
+                        for file in std::fs::read_dir(&l3).ok()?.flatten() {
+                            let path = file.path();
+                            let name = path.file_name()?.to_string_lossy().to_string();
+                            if name.ends_with(&format!("{session_id}.jsonl")) {
+                                return Some(path);
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        }
+        HistorySourceStrategy::PiJsonl => pi::source_path(project_root, session_id),
+        HistorySourceStrategy::None => None,
+    }
+}
+
+async fn load_acp_history(
+    agent_id: &str,
+    project_root: &str,
+    session_id: &str,
+) -> Option<Vec<crate::import_history::ImportedMessage>> {
+    use crate::session::acp::probe_acp_session_history;
+    use crate::spawn::resolve_binary;
+    use crate::types::{RuntimeBuildOptions, RuntimeContext};
+
+    let def = get_agent_def(agent_id)?;
+    let resolved = resolve_binary(def).await?;
+    let ctx = RuntimeContext {
+        extra_allowed_dirs: vec![],
+        resume_session_id: None,
+        new_session_id: None,
+        include_partial_messages: false,
+    };
+    let opts = RuntimeBuildOptions {
+        model: None,
+        reasoning: None,
+        sandbox: None,
+    };
+    let args = (def.build_args)(&ctx, &opts, None);
+    let args_ref: Vec<&str> = args.iter().map(String::as_str).collect();
+    let updates = probe_acp_session_history(
+        &resolved,
+        &args_ref,
+        Path::new(project_root),
+        session_id,
+        60,
+    )
+    .await?;
+    Some(crate::import_history::parse_acp_updates(&updates))
+}
+
+pub fn parse_file_history(
+    strategy: HistorySourceStrategy,
+    path: &Path,
+) -> Result<Vec<crate::import_history::ImportedMessage>, String> {
+    use crate::import_history::{
+        parse_claude_history, parse_codex_history, parse_grok_history, parse_pi_history,
+    };
+
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("读取会话失败：{e}"))?;
+    let messages = match strategy {
+        HistorySourceStrategy::ClaudeJsonl => parse_claude_history(&raw),
+        HistorySourceStrategy::GrokDirectory => parse_grok_history(&raw),
+        HistorySourceStrategy::CodexRollout => parse_codex_history(&raw),
+        HistorySourceStrategy::PiJsonl => parse_pi_history(&raw),
+        HistorySourceStrategy::None => return Err("该代理没有文件历史解析策略".to_string()),
+    };
+    Ok(messages)
+}
+
+pub async fn load_import_history(
+    def: &RuntimeAgentDef,
+    project_root: &str,
+    session_id: &str,
+) -> Result<
+    (
+        Vec<crate::import_history::ImportedMessage>,
+        Option<PathBuf>,
+        Option<i64>,
+    ),
+    String,
+> {
+    let messages = match def.import.discovery {
+        ImportDiscoveryStrategy::FileHistory => {
+            let path = history_source_path(def.id, session_id, project_root)
+                .ok_or_else(|| "原生会话文件已移动或删除，请刷新导入列表".to_string())?;
+            let record = ImportRecord {
+                conversation_id: String::new(),
+                agent_id: def.id.into(),
+                session_id: session_id.into(),
+                source_path: Some(path.to_string_lossy().into_owned()),
+                source_mtime_ms: None,
+                message_count: 0,
+                imported_at: 0,
+                original_cwd: None,
+            };
+            let cwd = original_import_cwd(&record)
+                .ok_or_else(|| "无法确认原生会话文件的身份和目录".to_string())?;
+            if !paths_match(&cwd, project_root) {
+                return Err("原生会话文件不属于此项目目录".into());
+            }
+            let messages = parse_file_history(def.import.history_source, &path)?;
+            if def.import.history_source == HistorySourceStrategy::PiJsonl && messages.is_empty() {
+                return Err("Pi 会话没有可显示的历史".into());
+            }
+            let mtime = file_mtime_ms(&path);
+            return Ok((messages, Some(path), mtime));
+        }
+        ImportDiscoveryStrategy::Acp { .. } => load_acp_history(def.id, project_root, session_id)
+            .await
+            .ok_or_else(|| "该代理当前不支持读取原生会话历史".to_string())?,
+        ImportDiscoveryStrategy::Antigravity => {
+            antigravity::load_history(project_root, session_id).await?
+        }
+        ImportDiscoveryStrategy::Dsh => dsh::load_history(project_root, session_id).await?,
+        ImportDiscoveryStrategy::None => return Err(format!("{} 不支持导入原生会话", def.name)),
+    };
+    if messages.is_empty() {
+        return Err("原生会话没有可显示的历史，无法导入".into());
+    }
+    Ok((messages, None, None))
+}
+
+pub async fn list_sessions_for(
+    def: &RuntimeAgentDef,
+    project_root: &str,
+) -> Result<Vec<ImportableSession>, String> {
+    let mut sessions = match def.import.discovery {
+        ImportDiscoveryStrategy::FileHistory => list_file_sessions_for(def, project_root),
+        ImportDiscoveryStrategy::Acp { .. } => list_acp_sessions(def.id, project_root)
+            .await
+            .ok_or_else(|| "该代理当前不支持枚举原生会话".to_string())?,
+        ImportDiscoveryStrategy::Antigravity => antigravity::list_sessions(project_root).await?,
+        ImportDiscoveryStrategy::Dsh => dsh::list_sessions(project_root).await?,
+        ImportDiscoveryStrategy::None => return Err(format!("{} 不支持导入原生会话", def.name)),
+    };
+    sessions.retain(|session| paths_match(&session.cwd, project_root));
+    Ok(sessions)
+}
+
+pub fn import_lock(agent_id: &str, session_id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    use std::sync::{Arc, Mutex, OnceLock, Weak};
+    type Locks = std::collections::HashMap<(String, String), Weak<tokio::sync::Mutex<()>>>;
+    static LOCKS: OnceLock<Mutex<Locks>> = OnceLock::new();
+    let mut locks = LOCKS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    let key = (agent_id.to_owned(), session_id.to_owned());
+    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    locks.insert(key, Arc::downgrade(&lock));
+    lock
+}
+
+pub fn original_import_cwd(record: &ImportRecord) -> Option<String> {
+    if let Some(cwd) = &record.original_cwd {
+        return Some(cwd.clone());
+    }
+    let path = Path::new(record.source_path.as_deref()?);
+    let (id, cwd) = match record.agent_id.as_str() {
+        "claude" => claude_session_identity(path)?,
+        "codex" => codex_session_meta(path)?,
+        "pi" => pi::identity(path)?,
+        "grok" => {
+            let value: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(path.parent()?.join("summary.json")).ok()?,
+            )
+            .ok()?;
+            (
+                value.get("info")?.get("id")?.as_str()?.to_owned(),
+                value.get("info")?.get("cwd")?.as_str()?.to_owned(),
+            )
+        }
+        _ => return None,
+    };
+    (id == record.session_id).then_some(cwd)
+}
+
+pub fn native_session_original_cwd(agent_id: &str, session_id: &str) -> Option<String> {
+    let source = history_source_path(agent_id, session_id, "")?;
+    original_import_cwd(&ImportRecord {
+        conversation_id: String::new(),
+        agent_id: agent_id.into(),
+        session_id: session_id.into(),
+        source_path: Some(source.to_string_lossy().into_owned()),
+        original_cwd: None,
+        source_mtime_ms: None,
+        message_count: 0,
+        imported_at: 0,
+    })
+}
+
+pub fn pi_source_matches(path: &Path, native_id: &str, cwd: &Path) -> bool {
+    pi::identity(path)
+        .is_some_and(|(id, root)| id == native_id && paths_match(&root, &cwd.to_string_lossy()))
+}
+
+/// CLI 自己生成的会话标题。拿不到就返回 `None`，由调用方退回"第一句用户消息"。
+pub fn source_title(agent_id: &str, source: Option<&Path>) -> Option<String> {
+    let path = source?;
+    let def = get_agent_def(agent_id)?;
+    match def.import.history_title {
+        HistoryTitleStrategy::Claude => claude_session_detail(path).1,
+        HistoryTitleStrategy::Grok => {
+            let summary = path.parent()?.join("summary.json");
+            let raw = std::fs::read_to_string(summary).ok()?;
+            let value = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+            value
+                .get("session_summary")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(truncate_title)
+        }
+        HistoryTitleStrategy::None => None,
+    }
+}
+
+pub fn record_history_is_stale(record: &ImportRecord) -> bool {
+    let Some(source) = record.source_path.as_deref() else {
+        return false;
+    };
+    let path = Path::new(source);
+    if !path.is_file() {
+        return false;
+    }
+    match (file_mtime_ms(path), record.source_mtime_ms) {
+        (Some(now), Some(then)) => now > then,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wsl_paths_preserve_linux_case_and_match_host_spelling() {
+        assert!(paths_match(r"\\wsl$\Ubuntu\home\User", "/home/User"));
+        assert!(!paths_match(r"\\wsl$\Ubuntu\home\User", "/home/user"));
+        assert!(!paths_match(
+            r"\\wsl$\Ubuntu\home\User",
+            r"\\wsl$\Ubuntu\home\user"
+        ));
+    }
+
+    #[test]
+    fn legacy_import_directory_requires_matching_source_identity() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.jsonl");
+        std::fs::write(
+            &path,
+            serde_json::json!({"sessionId":"native", "cwd":directory.path()}).to_string(),
+        )
+        .unwrap();
+        let mut record = ImportRecord {
+            conversation_id: "conv_test".into(),
+            agent_id: "claude".into(),
+            session_id: "wrong".into(),
+            source_path: Some(path.to_string_lossy().into_owned()),
+            source_mtime_ms: None,
+            message_count: 0,
+            imported_at: 0,
+            original_cwd: None,
+        };
+        assert!(original_import_cwd(&record).is_none());
+        record.session_id = "native".into();
+        assert_eq!(
+            original_import_cwd(&record).unwrap(),
+            directory.path().to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn canonical_key_normalizes_separators_and_trailing_slash() {
+        assert_eq!(
+            canonical_key(r"C:\Users\demo\proj"),
+            canonical_key("C:/Users/demo/proj/")
+        );
+    }
+
+    #[test]
+    fn canonical_key_is_case_insensitive_on_windows_only() {
+        let lower = canonical_key("C:/Users/demo/Proj");
+        let upper = canonical_key("C:/USERS/DEMO/PROJ");
+        if cfg!(windows) {
+            assert_eq!(lower, upper);
+        } else {
+            assert_ne!(lower, upper);
+        }
+    }
+
+    #[test]
+    fn canonical_key_never_returns_empty_for_drive_root() {
+        assert!(!canonical_key("C:/").is_empty());
+    }
+
+    #[test]
+    fn paths_match_rejects_blank_input() {
+        // 空项目根不该匹配上任何会话——否则会把全机器的会话都列出来。
+        assert!(!paths_match("", "C:/Users/demo"));
+        assert!(!paths_match("C:/Users/demo", "   "));
+    }
+
+    #[test]
+    fn paths_match_rejects_different_dirs() {
+        assert!(!paths_match("C:/Users/demo/a", "C:/Users/demo/b"));
+    }
+
+    #[test]
+    fn claude_identity_skips_leading_non_cwd_entries() {
+        let dir = std::env::temp_dir().join(format!("kivio-import-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.jsonl");
+        // 实测开头确实可能是 queue-operation 这类不带 cwd 的记录。
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"type":"queue-operation","operation":"enqueue"}"#,
+                "\n",
+                r#"{"type":"user","sessionId":"abc-123","cwd":"C:\\Users\\demo\\proj","message":{"content":"hello"}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let identity = claude_session_identity(&path).unwrap();
+        assert_eq!(identity.0, "abc-123");
+        assert_eq!(identity.1, r"C:\Users\demo\proj");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_active_prompts_follow_the_newest_branch() {
+        use serde_json::json;
+        let entries = vec![
+            json!({"type":"user","uuid":"u1","parentUuid":null,"message":{"role":"user","content":"1"}}),
+            json!({"type":"assistant","uuid":"a1","parentUuid":"u1","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}),
+            // An abandoned branch from a previous rewind.
+            json!({"type":"user","uuid":"old2","parentUuid":"a1","message":{"role":"user","content":"old 2"}}),
+            json!({"type":"assistant","uuid":"olda2","parentUuid":"old2","message":{"role":"assistant","content":"ok"}}),
+            json!({"type":"user","uuid":"u2","parentUuid":"a1","message":{"role":"user","content":[{"type":"text","text":"2"}]}}),
+            json!({"type":"assistant","uuid":"a2","parentUuid":"u2","message":{"role":"assistant","content":[{"type":"tool_use","id":"t"}]}}),
+            json!({"type":"user","uuid":"r2","parentUuid":"a2","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"x"}]}}),
+            json!({"type":"user","uuid":"meta","parentUuid":"r2","isMeta":true,"message":{"role":"user","content":"caveat"}}),
+            json!({"type":"assistant","uuid":"a2b","parentUuid":"meta","message":{"role":"assistant","content":"done"}}),
+            json!({"type":"user","uuid":"side","parentUuid":"a2b","isSidechain":true,"message":{"role":"user","content":"sub-agent"}}),
+            json!({"type":"file-history-snapshot","messageId":"a2b"}),
+        ];
+        let prompts = claude_active_prompts(&entries);
+        assert_eq!(
+            prompts,
+            vec![
+                ClaudeTranscriptPrompt {
+                    text: "1".into(),
+                    parent_uuid: None
+                },
+                ClaudeTranscriptPrompt {
+                    text: "2".into(),
+                    parent_uuid: Some("a1".into())
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn claude_detail_counts_messages_and_skips_sidechain() {
+        let dir = std::env::temp_dir().join(format!("kivio-import-test2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"type":"user","message":{"content":"第一句话"}}"#,
+                "\n",
+                r#"{"type":"assistant","message":{"content":[{"type":"text","text":"回答"}]}}"#,
+                "\n",
+                r#"{"type":"assistant","isSidechain":true,"message":{"content":[{"type":"text","text":"子 agent"}]}}"#,
+                "\n",
+                r#"{"type":"file-history-snapshot"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let (count, title) = claude_session_detail(&path);
+        assert_eq!(count, 2, "sidechain 与内部账务条目不计入");
+        assert_eq!(title.as_deref(), Some("第一句话"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncate_title_caps_by_chars_not_bytes() {
+        let long = "中".repeat(80);
+        let title = truncate_title(&long);
+        assert_eq!(title.chars().count(), 61, "60 字 + 省略号");
+    }
+
+    /// 拿本机真实的 `~/.claude/projects` 跑一遍。默认不跑（依赖本机数据）。
+    /// `cargo test --lib external_agents::import -- --ignored --nocapture KIVIO_IMPORT_ROOT=<项目根>`
+    #[test]
+    #[ignore]
+    fn smoke_list_claude_sessions_against_real_home() {
+        let root = std::env::var("KIVIO_IMPORT_ROOT")
+            .unwrap_or_else(|_| std::env::current_dir().unwrap().display().to_string());
+        let sessions = list_claude_sessions(&root);
+        println!("项目根 {root} 命中 {} 条 claude 会话", sessions.len());
+        for s in sessions.iter().take(5) {
+            println!(
+                "  {}  {} 条  {:?}  cwd={}",
+                s.session_id,
+                s.message_count.unwrap_or(0),
+                s.title,
+                s.cwd
+            );
+        }
+        assert!(
+            sessions.iter().all(|s| paths_match(&s.cwd, &root)),
+            "枚举结果里出现了工作目录不匹配的会话"
+        );
+    }
+
+    #[test]
+    fn kivio_own_session_is_bound_but_not_imported() {
+        // 这是上线后第一个真 bug：Kivio 自己驱动 claude 跑出来的会话，在导入列表里被标成
+        // "已导入"——用户从没导过它。绑定文件存在 ≠ 导入过。
+        let files = vec![(
+            "conv_ad015aa2.json".to_string(),
+            serde_json::json!({
+                "conversationId": "conv_ad015aa2",
+                "agentId": "claude",
+                "sessionId": "1433c5e7",
+                "stablePromptHash": "39d96b29",
+            }),
+        )];
+        let bound = classify_binding_files(&files);
+        let hit = bound
+            .get(&("claude".to_string(), "1433c5e7".to_string()))
+            .expect("应该识别为已绑定");
+        assert_eq!(hit.conversation_id, "conv_ad015aa2");
+        assert!(!hit.imported, "Kivio 自己创建的会话不是导入来的");
+    }
+
+    #[test]
+    fn imported_marker_flips_the_flag() {
+        let files = vec![
+            (
+                "conv_x.json".to_string(),
+                serde_json::json!({
+                    "conversationId": "conv_x",
+                    "agentId": "claude",
+                    "sessionId": "sess-1",
+                }),
+            ),
+            (
+                "imported-conv_x.json".to_string(),
+                serde_json::json!({
+                    "conversationId": "conv_x",
+                    "agentId": "claude",
+                    "sessionId": "sess-1",
+                }),
+            ),
+        ];
+        let bound = classify_binding_files(&files);
+        assert!(
+            bound
+                .get(&("claude".to_string(), "sess-1".to_string()))
+                .expect("已绑定")
+                .imported
+        );
+    }
+
+    #[test]
+    fn live_handle_takes_conversation_id_from_filename() {
+        // `live-*.json` 是 snake_case 且**不带** conversationId，只能从文件名取；
+        // 取不到的话这条绑定会被整条丢掉，于是重复导入的防护失效。
+        let files = vec![(
+            "live-conv_9f.json".to_string(),
+            serde_json::json!({
+                "agent_id": "opencode",
+                "protocol": "acp_json_rpc",
+                "native_id": "ses_abc",
+                "cwd": "C:/p",
+            }),
+        )];
+        let bound = classify_binding_files(&files);
+        let hit = bound
+            .get(&("opencode".to_string(), "ses_abc".to_string()))
+            .expect("live handle 也算绑定");
+        assert_eq!(hit.conversation_id, "conv_9f");
+        assert!(!hit.imported);
+    }
+
+    #[test]
+    fn parse_rfc3339_ms_matches_known_epochs() {
+        assert_eq!(parse_rfc3339_ms("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            parse_rfc3339_ms("2026-07-30T15:31:07.007792600Z"),
+            Some(1785425467000)
+        );
+        // 闰年 2 月末，跨月边界。
+        assert_eq!(
+            parse_rfc3339_ms("2024-02-29T00:00:00Z"),
+            Some(1709164800000)
+        );
+        assert_eq!(parse_rfc3339_ms("短"), None);
+    }
+
+    #[test]
+    fn grok_summary_uses_chat_count_not_num_messages() {
+        // 实测 `num_messages` 常年为 0，只有 `num_chat_messages` 有意义；用错字段会把所有会话判成空。
+        let value: serde_json::Value = serde_json::from_str(
+            r#"{"info":{"id":"019f","cwd":"C:/Users/demo/proj"},
+                "num_messages":0,"num_chat_messages":2,"session_summary":"聊了点什么"}"#,
+        )
+        .unwrap();
+        let session = grok_session_from_summary(&value, "C:/Users/demo/proj").unwrap();
+        assert_eq!(session.message_count, Some(2));
+        assert_eq!(session.title.as_deref(), Some("聊了点什么"));
+        assert_eq!(session.agent_id, "grok");
+    }
+
+    #[test]
+    fn grok_summary_rejects_other_project_and_empty_session() {
+        let other: serde_json::Value = serde_json::from_str(
+            r#"{"info":{"id":"a","cwd":"C:/Users/demo/other"},"num_chat_messages":5}"#,
+        )
+        .unwrap();
+        assert!(grok_session_from_summary(&other, "C:/Users/demo/proj").is_none());
+
+        let empty: serde_json::Value = serde_json::from_str(
+            r#"{"info":{"id":"a","cwd":"C:/Users/demo/proj"},"num_chat_messages":0}"#,
+        )
+        .unwrap();
+        assert!(grok_session_from_summary(&empty, "C:/Users/demo/proj").is_none());
+    }
+
+    #[test]
+    fn codex_detail_counts_user_and_assistant_but_not_developer() {
+        let dir = std::env::temp_dir().join(format!("kivio-import-codex-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"type":"session_meta","payload":{"id":"019c","cwd":"C:\\Users\\demo\\proj"}}"#, "\n",
+                r#"{"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"<permissions ...>"}]}}"#, "\n",
+                r#"{"type":"event_msg","payload":{"type":"user_message","message":"帮我看下这个"}}"#, "\n",
+                r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"好"}]}}"#, "\n",
+                r#"{"type":"event_msg","payload":{"type":"token_count"}}"#, "\n"
+            ),
+        )
+        .unwrap();
+
+        let (id, cwd) = codex_session_meta(&path).unwrap();
+        assert_eq!(id, "019c");
+        assert_eq!(cwd, r"C:\Users\demo\proj");
+
+        let (count, title) = codex_session_detail(&path);
+        assert_eq!(count, 2, "developer 注入文本与 token_count 不算对话");
+        assert_eq!(title.as_deref(), Some("帮我看下这个"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 三个读文件的 CLI 一起跑真实数据。
+    #[test]
+    #[ignore]
+    fn smoke_list_file_based_sessions_against_real_home() {
+        let root = std::env::var("KIVIO_IMPORT_ROOT")
+            .unwrap_or_else(|_| std::env::current_dir().unwrap().display().to_string());
+        let sessions = list_file_based_sessions(&root);
+        let mut by_agent = std::collections::BTreeMap::new();
+        for s in &sessions {
+            *by_agent.entry(s.agent_id.clone()).or_insert(0usize) += 1;
+        }
+        println!(
+            "项目根 {root} 共 {} 条，按 CLI：{by_agent:?}",
+            sessions.len()
+        );
+        for s in sessions.iter().take(8) {
+            println!(
+                "  [{}] {} {} 条 {:?}",
+                s.agent_id,
+                s.session_id,
+                s.message_count.unwrap_or(0),
+                s.title
+            );
+        }
+        assert!(sessions.iter().all(|s| paths_match(&s.cwd, &root)));
+    }
+
+    /// ACP 枚举跑真实数据。默认不跑（要起 CLI 进程）。
+    /// `KIVIO_IMPORT_ROOT=<项目根> cargo test --lib external_agents::import::tests::smoke_acp -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn smoke_list_acp_sessions_against_real_clis() {
+        let root = std::env::var("KIVIO_IMPORT_ROOT")
+            .unwrap_or_else(|_| std::env::current_dir().unwrap().display().to_string());
+        for def in AGENT_DEFS
+            .iter()
+            .filter(|def| matches!(def.import.discovery, ImportDiscoveryStrategy::Acp { .. }))
+        {
+            match list_acp_sessions(def.id, &root).await {
+                None => println!(
+                    "[{}] 不支持导入（未声明 loadSession 或无 session/list）",
+                    def.id
+                ),
+                Some(list) => {
+                    println!("[{}] {} 条", def.id, list.len());
+                    for s in list.iter().take(3) {
+                        println!("    {}  {:?}  cwd={}", s.session_id, s.title, s.cwd);
+                    }
+                    assert!(list.iter().all(|s| paths_match(&s.cwd, &root)));
+                    assert!(
+                        list.iter().all(|s| s.message_count.is_none()),
+                        "ACP 不返回条数，必须留 None 而不是 0"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn missing_file_history_is_an_error_instead_of_an_empty_import() {
+        let missing =
+            std::env::temp_dir().join(format!("missing-import-{}.jsonl", uuid::Uuid::new_v4()));
+        let error = parse_file_history(HistorySourceStrategy::ClaudeJsonl, &missing)
+            .expect_err("a disappeared source must fail");
+        assert!(error.contains("读取会话失败"));
+    }
+
+    #[tokio::test]
+    async fn agent_without_import_discovery_is_rejected() {
+        let def = get_agent_def("gemini").expect("gemini def");
+        let error = load_import_history(def, ".", "session")
+            .await
+            .expect_err("unsupported agents must not create empty conversations");
+        assert!(error.contains("不支持导入"));
+    }
+}

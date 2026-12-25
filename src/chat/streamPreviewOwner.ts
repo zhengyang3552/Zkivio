@@ -251,6 +251,19 @@ export function createStreamPreviewOwner() {
     summary(conversationId: string): Readonly<ConversationStreamSnapshot> | null {
       return snapshots.get(conversationId) ?? null
     },
+    matchesSubagent(payload: { parentConversationId: string; parentRunId?: string | null; parentToolCallId?: string | null }): boolean {
+      const group = getActiveGroup(payload.parentConversationId)
+      if (group) {
+        return payload.parentRunId
+          ? group.columns.some((col) => col.runId === payload.parentRunId)
+          : Boolean(payload.parentToolCallId && group.columns.some((col) => col.toolCalls.some((tool) => tool.id === payload.parentToolCallId)))
+      }
+      const preview = snapshots.get(payload.parentConversationId)
+      if (!preview) return false
+      return payload.parentRunId
+        ? preview.runId === payload.parentRunId
+        : Boolean(payload.parentToolCallId && preview.toolCalls.some((tool) => tool.id === payload.parentToolCallId))
+    },
     timing(conversationId: string) {
       const snapshot = snapshots.get(conversationId)
       if (snapshot) return snapshot
@@ -393,21 +406,39 @@ export function createStreamPreviewOwner() {
     projectDisplay(event: RunDisplayEvent): RunDisplayResult {
       if (disposed) return { accepted: false }
       const id = event.kind === 'subagent' ? event.payload.parentConversationId : event.payload.conversationId
-      if (event.kind === 'tool' && hasActiveGroup(id) && event.payload.messageId) {
-        const column = ensureGroupColumn(id, event.payload.messageId)
+      if (hasActiveGroup(id)) {
+        const group = getActiveGroup(id)
+        let column: GroupColumnSnapshot | null | undefined = null
+        if (event.kind === 'tool' || event.kind === 'userPrompt') {
+          column = event.payload.messageId
+            ? ensureGroupColumn(id, event.payload.messageId)
+            : group?.columns.find((col) => col.runId === event.payload.runId) ?? null
+        } else if (event.kind === 'status') {
+          column = group?.columns.find((col) => col.runId === event.payload.runId) ?? null
+        } else if (event.kind === 'subagent') {
+          column = (event.payload.parentRunId
+            ? group?.columns.find((col) => col.runId === event.payload.parentRunId)
+            : event.payload.parentToolCallId
+              ? group?.columns.find((col) => col.toolCalls.some((tool) => tool.id === event.payload.parentToolCallId))
+              : undefined) ?? null
+        }
         if (!column) return { accepted: false }
         const result = applyRunDisplayEvent(column, event)
         if (result.accepted) touchGroup(id)
         return result
       }
-      let snapshot = snapshots.get(id)
-      if (!snapshot) {
-        if (event.kind === 'status') return { accepted: false }
-        snapshot = beginRunSnapshot()
-        snapshots.set(id, snapshot)
+      const existing = snapshots.get(id)
+      if (!existing) {
+        if (event.kind === 'status' || event.kind === 'subagent') return { accepted: false }
+        const candidate = beginRunSnapshot()
+        const result = applyRunDisplayEvent(candidate, event)
+        if (!result.accepted) return result
+        snapshots.set(id, candidate)
+        showLater(id, candidate, false)
+        return result
       }
-      const result = applyRunDisplayEvent(snapshot, event)
-      if (result.accepted) showLater(id, snapshot, false)
+      const result = applyRunDisplayEvent(existing, event)
+      if (result.accepted) showLater(id, existing, false)
       return result
     },
     /** Immediate local freeze; terminal packets must still reach executionOwner. */

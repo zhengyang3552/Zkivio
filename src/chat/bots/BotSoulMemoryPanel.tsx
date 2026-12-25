@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type Dispatch, type SetStateAction } from 'react'
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
 import {
   AlertTriangle,
   Check,
@@ -13,6 +13,7 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react'
+import { environmentView, subscribeEnvironmentView } from '../../api/environmentView'
 import { api } from '../../api/tauri'
 import type {
   BotHomeDocument,
@@ -22,6 +23,7 @@ import type {
 import { Button, IconButton } from '../../components/Button'
 import { TextArea } from '../../settings/public/controls'
 import { notifyError } from '../../components/appNoticeStore'
+import { confirmDialog } from '../../components/dialogQueue'
 import type { Lang } from '../../components/i18n'
 import { botErrorMessage, findBotById, refreshBotsSnapshot, useBotsSnapshot } from './botsStore'
 
@@ -202,33 +204,85 @@ function HomeDocPreview({
 }
 
 type Editor = { doc: BotHomeDocument; draft: string; conflict: boolean; saving: boolean }
-type Editors = Record<string, Editor | undefined>
 type PanelProps = { botId: string; active: boolean; lang: Lang }
 
+const MAX_CACHED_EDITORS = 64
+const editorStore = new Map<string, Editor>()
+const editorListeners = new Set<() => void>()
+
+function emitEditorsChange() {
+  for (const listener of editorListeners) listener()
+}
+
+function subscribeEditors(listener: () => void) {
+  editorListeners.add(listener)
+  return () => {
+    editorListeners.delete(listener)
+  }
+}
+
+function pruneCleanEditors(preserveKey: string) {
+  if (editorStore.size <= MAX_CACHED_EDITORS) return
+  for (const [k, value] of editorStore) {
+    if (editorStore.size <= MAX_CACHED_EDITORS) break
+    if (k === preserveKey || value.saving || value.draft !== value.doc.content) continue
+    editorStore.delete(k)
+  }
+}
+
+function updateEditorEntry(key: string, updater: (current: Editor | undefined) => Editor | undefined) {
+  const prev = editorStore.get(key)
+  const next = updater(prev)
+  if (next === prev) return
+  if (next === undefined) {
+    editorStore.delete(key)
+  } else {
+    editorStore.delete(key)
+    editorStore.set(key, next)
+    pruneCleanEditors(key)
+  }
+  emitEditorsChange()
+}
+
+function botDocEditorKey(environmentId: string, botId: string, subTab: 'soul' | 'memory'): string {
+  return JSON.stringify([environmentId, botId, subTab])
+}
+
+/** @internal Reset module-level SOUL.md / MEMORY.md drafts in unit tests. */
+// eslint-disable-next-line react-refresh/only-export-components -- test-only helper
+export function resetBotSoulMemoryDraftsForTest(): void {
+  editorStore.clear()
+  emitEditorsChange()
+}
+
 export function BotSoulMemoryPanel(props: PanelProps) {
-  const [editors, setEditors] = useState<Editors>({})
-  return <BotMemoryView key={props.botId} {...props} editors={editors} setEditors={setEditors} />
+  const env = useSyncExternalStore(subscribeEnvironmentView, environmentView, environmentView)
+  return <BotMemoryView key={`${env.environmentId}\0${props.botId}`} {...props} environmentId={env.environmentId} />
 }
 
 function BotMemoryView({
-  botId, active, lang, editors, setEditors,
-}: PanelProps & { editors: Editors; setEditors: Dispatch<SetStateAction<Editors>> }) {
+  botId, active, lang, environmentId,
+}: PanelProps & { environmentId: string }) {
   const zh = lang === 'zh'
   const { bots } = useBotsSnapshot()
   const bot = useMemo(() => findBotById(bots, botId), [bots, botId])
 
   const [subTab, setSubTab] = useState<SubTab>('soul')
   const [viewMode, setViewMode] = useState<DocViewMode>('edit')
-  const key = botId + '/' + subTab
-  const editor = editors[key]
+  const docSubTab: 'soul' | 'memory' = subTab === 'memory' ? 'memory' : 'soul'
+  const key = botDocEditorKey(environmentId, botId, docSubTab)
+  const editor = useSyncExternalStore(
+    subscribeEditors,
+    () => editorStore.get(key),
+    () => editorStore.get(key),
+  )
   const doc = editor?.doc
   const draft = editor?.draft ?? ''
   const saving = editor?.saving ?? false
   const conflict = editor?.conflict ?? false
-  const setDraft = (text: string) => setEditors(prev => {
-    const current = prev[key]
-    return current ? { ...prev, [key]: { ...current, draft: text } } : prev
-  })
+  const setDraft = (text: string) => updateEditorEntry(key, (current) => (
+    current ? { ...current, draft: text } : current
+  ))
   const [quickMemory, setQuickMemory] = useState('')
   const [loading, setLoading] = useState(false)
   const [savedKey, setSavedKey] = useState<string | null>(null)
@@ -250,7 +304,20 @@ function BotMemoryView({
 
   const externalSignature = subTab === 'soul' ? bot?.soulSignature : bot?.memorySignature
   const requestReload = () => setRefresh(version => version + 1)
-  const reloadFromDisk = () => {
+  const reloadFromDisk = async () => {
+    if (subTab !== 'history' && dirty) {
+      const fileName = subTab === 'soul' ? 'SOUL.md' : 'MEMORY.md'
+      const confirmed = await confirmDialog({
+        title: zh ? `放弃未保存的 ${fileName} 修改？` : `Discard unsaved changes to ${fileName}?`,
+        message: zh
+          ? '加载磁盘最新版本将丢弃当前未保存的编辑内容。'
+          : 'Loading the latest version from disk will discard your unsaved edits.',
+        confirmLabel: zh ? '加载最新' : 'Load latest',
+        cancelLabel: zh ? '取消' : 'Cancel',
+        danger: true,
+      })
+      if (!confirmed) return
+    }
     reloadIntent.current = { key, draft }
     requestReload()
   }
@@ -268,15 +335,14 @@ function BotMemoryView({
         return
       }
       const loaded = await api.botsReadHomeDoc(botId, subTab === 'soul' ? 'SOUL.md' : 'MEMORY.md')
-      if (!current) return
-      setEditors(prev => {
-        const old = prev[key]
-        if (old?.saving) return prev
+      if (!current || environmentView().environmentId !== environmentId) return
+      updateEditorEntry(key, (old) => {
+        if (old?.saving) return old
         const preserve = old && old.draft !== old.doc.content
           && !(discard?.key === key && discard.draft === old.draft)
-        return { ...prev, [key]: preserve
+        return preserve
           ? { ...old, conflict: old.doc.signature !== loaded.signature }
-          : { doc: loaded, draft: loaded.content, conflict: false, saving: false } }
+          : { doc: loaded, draft: loaded.content, conflict: false, saving: false }
       })
     }
     void read().catch(err => {
@@ -285,21 +351,45 @@ function BotMemoryView({
       if (current) setLoading(false)
     })
     return () => { current = false }
-  }, [active, botId, key, subTab, externalSignature, refresh, saving, setEditors])
+  }, [active, botId, environmentId, key, subTab, externalSignature, refresh, saving])
 
-  const persistContent = async (content: string) => {
-    if (!editor || saving || subTab === 'history') return
+  const persistContent = async (content: string, options: { overwriteConflict?: boolean } = {}) => {
+    const currentEditor = editorStore.get(key)
+    if (!currentEditor || currentEditor.saving || subTab === 'history') return
     const fileName = subTab === 'soul' ? 'SOUL.md' : 'MEMORY.md'
-    setEditors(prev => ({ ...prev, [key]: { ...editor, draft: content, saving: true } }))
+    let expectedSignature = currentEditor.doc.signature
+    if (options.overwriteConflict) {
+      const confirmed = await confirmDialog({
+        title: zh ? `覆盖磁盘上的 ${fileName}？` : `Overwrite ${fileName} on disk?`,
+        message: zh
+          ? '磁盘文件已更新，继续保存将以当前编辑草稿覆盖磁盘最新版本。'
+          : 'The file changed on disk. Continuing will overwrite the latest disk version with your current draft.',
+        confirmLabel: zh ? '覆盖磁盘版本' : 'Overwrite disk version',
+        cancelLabel: zh ? '取消' : 'Cancel',
+        danger: true,
+      })
+      if (!confirmed || environmentView().environmentId !== environmentId) return
+    }
+    updateEditorEntry(key, (latest) => (latest ? { ...latest, draft: content, saving: true } : latest))
     try {
-      const updated = await api.botsWriteHomeDoc(botId, fileName, content, editor.doc.signature)
-      setEditors(prev => {
-        const latest = prev[key]
-        if (!latest) return prev
-        return { ...prev, [key]: {
-          doc: updated, draft: latest.draft === content ? updated.content : latest.draft,
-          conflict: false, saving: false,
-        } }
+      if (options.overwriteConflict) {
+        const latestOnDisk = await api.botsReadHomeDoc(botId, fileName)
+        if (environmentView().environmentId !== environmentId) {
+          updateEditorEntry(key, (latest) => (latest ? { ...latest, saving: false } : latest))
+          return
+        }
+        expectedSignature = latestOnDisk.signature
+        updateEditorEntry(key, (latest) => (latest ? { ...latest, doc: latestOnDisk } : latest))
+      }
+      const updated = await api.botsWriteHomeDoc(botId, fileName, content, expectedSignature)
+      updateEditorEntry(key, (latest) => {
+        if (!latest) return latest
+        return {
+          doc: updated,
+          draft: latest.draft === content ? updated.content : latest.draft,
+          conflict: false,
+          saving: false,
+        }
       })
       setSavedKey(key)
       window.setTimeout(() => setSavedKey(null), 2000)
@@ -307,15 +397,14 @@ function BotMemoryView({
     } catch (err) {
       const message = botErrorMessage(err)
       const diskConflict = message.includes('disk_conflict')
-      setEditors(prev => {
-        const latest = prev[key]
-        return latest ? { ...prev, [key]: { ...latest, saving: false, conflict: latest.conflict || diskConflict } } : prev
-      })
-      if (!diskConflict) notifyError(message)
+      updateEditorEntry(key, (latest) => (
+        latest ? { ...latest, saving: false, conflict: latest.conflict || diskConflict } : latest
+      ))
+      if (!diskConflict || options.overwriteConflict) notifyError(message)
     }
   }
 
-  const handleSave = () => persistContent(draft)
+  const handleSave = () => persistContent(draft, { overwriteConflict: conflict })
 
   const handleQuickAddMemory = async () => {
     const text = quickMemory.trim()
@@ -418,7 +507,7 @@ function BotMemoryView({
         <IconButton
           size="xs"
           label={zh ? '重新读取' : 'Reload'}
-          onClick={reloadFromDisk}
+          onClick={() => void reloadFromDisk()}
         >
           <RefreshCw size={13} className={loading ? 'kv-bot-spin' : ''} />
         </IconButton>
@@ -629,8 +718,8 @@ function BotMemoryView({
                   {zh ? '文件已由最新回合更新' : 'File updated on disk'}
                 </span>
               </span>
-              <Button size="sm" variant="ghost" onClick={reloadFromDisk}>
-                {zh ? '加载最新' : 'Reload'}
+              <Button size="sm" variant="ghost" onClick={() => void reloadFromDisk()}>
+                {zh ? '加载最新' : 'Load latest'}
               </Button>
             </div>
           )}
@@ -693,22 +782,25 @@ function BotMemoryView({
                 <Button
                   size="sm"
                   variant="ghost"
-                  onClick={() => {
-                    if (doc) setDraft(doc.content)
-                    requestReload()
-                  }}
+                  onClick={() => void reloadFromDisk()}
                 >
                   {zh ? '放弃修改' : 'Discard'}
                 </Button>
               )}
               <Button
                 size="sm"
-                variant="primary"
+                variant={conflict ? 'danger' : 'primary'}
                 disabled={!dirty || saving}
                 onClick={() => void handleSave()}
               >
                 <Save size={13} />
-                <span>{saving ? (zh ? '保存中…' : 'Saving…') : zh ? '保存' : 'Save'}</span>
+                <span>
+                  {saving
+                    ? (zh ? '保存中…' : 'Saving…')
+                    : conflict
+                      ? (zh ? '覆盖磁盘版本' : 'Overwrite disk version')
+                      : (zh ? '保存' : 'Save')}
+                </span>
               </Button>
             </div>
           </div>

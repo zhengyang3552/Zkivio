@@ -1310,7 +1310,7 @@ test('Sidebar Bots trailing status slots share one vertical center axis and clea
       const r = el.getBoundingClientRect()
       return r.left + r.width / 2
     }
-    const plusBtn = section.querySelector('button[aria-label="新建 Bot"]')
+    const plusBtn = section.querySelector('button[aria-label="新建 Bot 或群聊"]')
     const metas = [...section.querySelectorAll('.kv-bot-row-meta')]
     const clockSvg = metas[0]?.querySelector('svg')
     const countPill = metas[1]?.querySelector('.kv-bot-count-pill')

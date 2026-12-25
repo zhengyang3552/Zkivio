@@ -35,7 +35,7 @@ npm run test:host -- src-tauri/target/host/kivio --browser
 
 ## 启动时先决定谁有写入权
 
-[桌面入口](../../../src-tauri/src/lib.rs)可以持锁运行，也可以复用本地守护进程。[独立宿主](standalone-host.md)通过 Tokio 运行 `kivio up`。两个入口共用[服务注册、恢复与工作进程管理](../../../src-tauri/src/host/lifecycle.rs)。[宿主核心](../../../crates/kivio-host-core/README.md)可单独编译，持锁、命令受理、同步和轮次控制不要求窗口或应用句柄。
+[桌面入口](../../../src-tauri/src/lib.rs)可以持锁运行，也可以复用本地守护进程。[独立宿主](standalone-host.md)通过 Tokio 运行 `kivio up`。两个入口共用[服务注册、恢复与工作进程管理](../../../src-tauri/src/host_lifecycle.rs)。[宿主核心](../../../crates/kivio-host-core/README.md)可单独编译，持锁、命令受理、同步和轮次控制不要求窗口或应用句柄。
 
 | 场景 | 允许做的事 | 退出或失去所有权 |
 | --- | --- | --- |
@@ -44,7 +44,7 @@ npm run test:host -- src-tauri/target/host/kivio --browser
 | 无头宿主持锁 | 运行对话、代理、Bot、调度、IM 和授权接口，不启动截图或窗口交互 | 停止接收新写入，完成必要收尾，最后释放所有权 |
 | 未能取得锁，无法确认已有宿主可用 | 给出重连或只使用其他环境的入口 | 禁止自行接管数据目录或对未决任务作恢复判断 |
 
-[宿主核心](../../../crates/kivio-host-core/src/ownership.rs)持有排他锁，[本机连接适配器](../../../src-tauri/src/kivio_link/ownership.rs)负责探测和认证。桌面复用分支跳过[定时任务恢复](../../../src-tauri/src/scheduled_tasks/mod.rs)和[编排队列恢复](../../../src-tauri/src/chat/orchestration_queue.rs)。两个服务在写入前检查持锁许可。探测失败会终止启动，单独连接其他环境仍为目标。
+[宿主核心](../../../crates/kivio-host-core/src/ownership.rs)持有排他锁，[本机连接适配器](../../../crates/kivio-remote/src/kivio_link/ownership.rs)负责探测和认证。桌面复用分支跳过[定时任务恢复](../../../src-tauri/src/scheduled_tasks/mod.rs)和[编排队列恢复](../../../src-tauri/src/chat/orchestration_queue.rs)。两个服务在写入前检查持锁许可。探测失败会终止启动，单独连接其他环境仍为目标。
 
 **无头的两个验收条件。** 第一项是不开窗口也能工作和恢复，第二项是在没有桌面显示服务的 Linux 环境可安装、启动并执行真实任务。后者单独验证。保留桌面 Tauri 外壳，按实际阻塞点将文件定位、凭据读取、进度订阅与审批响应从 AppHandle 中解开。缺少窗口交互时返回明确的等待或不可用状态，不能自动放宽权限。
 
@@ -67,7 +67,7 @@ npm run test:host -- src-tauri/target/host/kivio --browser
 
 ## 回执、业务写入与恢复
 
-[RPC 入口](../../../src-tauri/src/remote_web/server.rs)已将有编号的命令交给[受理模块](../../../src-tauri/src/remote_web/server/receipts.rs)，先由 [Shell 存储](../../../crates/kivio-host-core/src/shell.rs)原子登记，再执行业务。创建对话与发送消息可核对业务记录。能力字段为 `commandStatusLookup`，查询方法为 `kivio_command_status`。以下是继续扩展到其他业务时的约束。
+[RPC 入口](../../../crates/kivio-remote/src/remote_web/server.rs)已将有编号的命令交给[受理模块](../../../crates/kivio-remote/src/remote_web/server/receipts.rs)，先由 [Shell 存储](../../../crates/kivio-host-core/src/shell.rs)原子登记，再执行业务。创建对话与发送消息可核对业务记录。能力字段为 `commandStatusLookup`，查询方法为 `kivio_command_status`。以下是继续扩展到其他业务时的约束。
 
 1. 宿主先鉴权，按稳定的授权来源、宿主和命令编号识别请求。记录操作类型、目标和规范化业务参数摘要。相同编号不同目标或内容直接报冲突。鉴权会话轮换不应使同一用户的重试变成新请求。
 2. 同一业务库能原子提交时，一起持久化唯一受理记录、业务变化及必要的待办。重复的并发请求仅一份进入执行，其余读取处理中或已保存结果。执行模型和外部命令不占用存储事务。

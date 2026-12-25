@@ -19,4 +19,4 @@ cargo test --locked --manifest-path crates/kivio-host-core/Cargo.toml
 cargo tree --locked --manifest-path crates/kivio-host-core/Cargo.toml --edges normal,build --prefix none
 ```
 
-完整服务的网络监听、模型配置、会话正文提交、审批、定时执行和 Bot 由[共享生命周期](../../src-tauri/src/host/lifecycle.rs)组装。[独立宿主](../../docs/design/kivio-platform/standalone-host.md)通过 Tokio 运行，桌面入口通过 Tauri 运行。参见[第二阶段执行边界](../../docs/design/kivio-platform/stage-2.md)。
+完整服务的网络监听、模型配置、会话正文提交、审批、定时执行和 Bot 由[共享生命周期](../../src-tauri/src/host_lifecycle.rs)组装。[独立宿主](../../docs/design/kivio-platform/standalone-host.md)通过 Tokio 运行，桌面入口通过 Tauri 运行。参见[第二阶段执行边界](../../docs/design/kivio-platform/stage-2.md)。

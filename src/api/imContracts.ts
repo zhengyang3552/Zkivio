@@ -232,7 +232,7 @@ export const IM_PLATFORMS: ImPlatformMeta[] = [
     zhName: 'QQ 机器人',
     enName: 'QQ Bot',
     shortTag: 'QQ',
-    supportsProactivePush: false,
+    supportsProactivePush: true,
     supportsGroups: true,
     supportsStreaming: true,
     supportsQrOnboarding: true,

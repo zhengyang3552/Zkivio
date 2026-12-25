@@ -93,6 +93,8 @@ async fn recall(
     id: &str,
 ) -> Result<String, String> {
     messages.push(json!({"role":"user","content":recall_question()}));
+    let (thinking_enabled, thinking_level) =
+        crate::chat::model_metadata::lightweight_thinking_for_model(Some(provider), model);
     let output = crate::chat::model::generate_via_stream_collect(
         state,
         provider,
@@ -102,7 +104,8 @@ async fn recall(
             messages,
             None,
             crate::chat::model::GenerateOptions {
-                thinking_enabled: false,
+                thinking_enabled,
+                thinking_level,
                 max_tokens: 1024,
                 ..Default::default()
             },

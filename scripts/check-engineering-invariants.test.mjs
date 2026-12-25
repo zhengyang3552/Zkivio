@@ -7,8 +7,10 @@ import {
   checkAppStateEncapsulation,
   checkChatExecutionOwnership,
   checkCssInvariants,
+  checkIpcEnvironmentScoping,
   checkMarkdownLinks,
   checkNoNewKeyringUsage,
+  checkSqliteOpenCentralized,
   checkTsMotionAndScrollbarInvariants,
   validateCommitMessage,
 } from './check-engineering-invariants.mjs'
@@ -120,4 +122,187 @@ test('CLI adapters may stream progress but Chat owns lifecycle and message commi
   const issues = checkChatExecutionOwnership(root)
   assert.deepEqual(issues.map(({ line }) => line), [1, 2])
   assert.ok(issues.every(({ kind, file }) => kind === 'chat_turn_ownership' && file.endsWith('session/example.rs')))
+})
+
+test('rejects bare Connection::open and Connection::open_with_flags in production Rust code', () => {
+  const root = makeTempWorkspace({
+    'src-tauri/src/bad_open.rs': [
+      'use rusqlite::Connection;',
+      'pub fn a(p: &std::path::Path) { let _ = Connection::open(p); }',
+      'pub fn b(p: &std::path::Path) { let _ = rusqlite::Connection::open_with_flags(p, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY); }',
+      'pub fn e(p: &std::path::Path) { let _ = Connection::open_with_flags_and_vfs(p, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY, "unix-none"); }',
+    ].join('\n'),
+    'crates/kivio-work/src/bad_flags.rs': [
+      'pub fn c(p: &std::path::Path) {',
+      '    let _ = Connection::open_with_flags(',
+      '        p,',
+      '        OpenFlags::SQLITE_OPEN_READ_WRITE,',
+      '    );',
+      '}',
+      'pub fn d(p: &std::path::Path) { let _ = rusqlite::Connection::open(p); }',
+    ].join('\n'),
+    'src-tauri/src/ok_helpers.rs': [
+      'pub fn ok_mem() { let _ = Connection::open_in_memory(); }',
+      'pub fn ok_helper(p: &std::path::Path) { let _ = kivio_host_core::sqlite::open_owned_rw(p, Default::default()); }',
+      'pub fn ok_comments_and_strings() {',
+      '    // Connection::open("line comment")',
+      '    /* outer /* Connection::open("nested comment") */ Connection::open_with_flags("still comment") */',
+      '    let _ = "Connection::open(\\"string\\")";',
+      '    let _ = r#"Connection::open_with_flags("raw string")"#;',
+      '}',
+    ].join('\n'),
+  })
+  const issues = checkSqliteOpenCentralized(root)
+  assert.deepEqual(
+    issues.map(({ kind, file, line }) => ({ kind, file, line })).sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line),
+    [
+      { kind: 'sqlite_direct_open_forbidden', file: 'crates/kivio-work/src/bad_flags.rs', line: 2 },
+      { kind: 'sqlite_direct_open_forbidden', file: 'crates/kivio-work/src/bad_flags.rs', line: 7 },
+      { kind: 'sqlite_direct_open_forbidden', file: 'src-tauri/src/bad_open.rs', line: 2 },
+      { kind: 'sqlite_direct_open_forbidden', file: 'src-tauri/src/bad_open.rs', line: 3 },
+      { kind: 'sqlite_direct_open_forbidden', file: 'src-tauri/src/bad_open.rs', line: 4 },
+    ],
+  )
+})
+
+test('allows excluded SQLite owner files, link-server crate, and dedicated test files', () => {
+  const root = makeTempWorkspace({
+    'crates/kivio-host-core/src/sqlite.rs': 'pub fn open(p: &Path) { let _ = Connection::open_with_flags(p, flags); }\n',
+    'crates/kivio-host-core/src/ownership.rs': 'pub fn probe(p: &Path) { let _ = Connection::open(p); }\n',
+    'crates/kivio-link-server/src/db.rs': 'pub fn open(p: &Path) { let _ = Connection::open(p); }\n',
+    'crates/kivio-work/src/store_tests.rs': 'fn t() { let _ = Connection::open("x"); }\n',
+    'src-tauri/src/chat/tests.rs': 'fn t() { let _ = Connection::open("x"); }\n',
+    'crates/kivio-chat-core/tests/integration.rs': 'fn t() { let _ = rusqlite::Connection::open("x"); }\n',
+    'src-tauri/src/chat/tests/helpers.rs': 'fn t() { let _ = Connection::open_with_flags("x", f); }\n',
+    'src-tauri/src/protests.rs': 'pub fn run(p: &Path) { let _ = Connection::open(p); }\n',
+  })
+  assert.deepEqual(
+    checkSqliteOpenCentralized(root).map(({ file, line }) => ({ file, line })),
+    [{ file: 'src-tauri/src/protests.rs', line: 1 }],
+  )
+})
+
+test('ignores #[cfg(test)] items while catching production code before and after tricky braces/comments/strings', () => {
+  const root = makeTempWorkspace({
+    'src-tauri/src/mixed.rs': [
+      '#[cfg(test)]',
+      'mod tests {',
+      '    fn with_braces_in_literals() {',
+      '        let _ = "}}}";',
+      '        let _ = r#"}}}"#;',
+      '        let _ = \'}\';',
+      '        /* } /* } */ } */',
+      '        // }',
+      '        let _ = Connection::open("inside mod tests");',
+      '    }',
+      '}',
+      '',
+      '#[cfg(test)]',
+      '#[allow(dead_code)]',
+      'pub(crate) fn test_helper<T, U>(x: T) -> Result<(), String>',
+      'where',
+      '    T: Clone,',
+      '    U: std::fmt::Debug,',
+      '{',
+      '    let _ = rusqlite::Connection::open_with_flags("in helper", flags);',
+      '    Ok(())',
+      '}',
+      '',
+      '#[cfg(all(test, unix))]',
+      'fn unix_test() { let _ = Connection::open("unix test"); }',
+      '',
+      '#[cfg(test)]',
+      'mod external_tests;',
+      '',
+      'enum Kind {',
+      '    #[cfg(test)]',
+      '    TestOnly,',
+      '    Prod,',
+      '}',
+      '',
+      'fn match_arms(k: Kind) {',
+      '    match k {',
+      '        #[cfg(test)]',
+      '        Kind::TestOnly => { let _ = Connection::open("match arm"); }',
+      '        Kind::Prod => { let _ = Connection::open("real prod violation"); }',
+      '    }',
+      '}',
+      '',
+      '#[cfg(not(test))]',
+      'fn prod_only() { let _ = Connection::open("cfg not test is prod"); }',
+      '',
+      '#[cfg(any(test, feature = "desktop"))]',
+      'fn desktop_or_test() { let _ = Connection::open("any feature is prod"); }',
+      '',
+      'fn prod_with_commented_cfg_test() {',
+      '    // #[cfg(test)]',
+      '    let _ = "#[cfg(test)]";',
+      '    let _ = Connection::open("must not be hidden by comment or string");',
+      '}',
+    ].join('\n'),
+  })
+  const issues = checkSqliteOpenCentralized(root)
+  assert.deepEqual(
+    issues.map(({ file, line }) => ({ file, line })),
+    [
+      { file: 'src-tauri/src/mixed.rs', line: 40 },
+      { file: 'src-tauri/src/mixed.rs', line: 45 },
+      { file: 'src-tauri/src/mixed.rs', line: 48 },
+      { file: 'src-tauri/src/mixed.rs', line: 53 },
+    ],
+  )
+})
+
+test('rejects bare invoke/invokeLocalHost for SessionBasic and OwnerFullDevice commands while allowing invokeEntity and local-only tiers', () => {
+  const root = makeTempWorkspace({
+    'crates/kivio-remote/src/remote_web/policy.rs': [
+      'pub const COMMAND_POLICIES: &[CommandPolicy] = &[',
+      '    local_physical("open_external", false),',
+      '    local_admin_ipc("webdav_load", true),',
+      '    session_basic("notes_list", true),',
+      '    session_basic_full_scope("chat_stop_run", false, ReceiptRequirement::Required),',
+      '    session_basic_receipt_required("market_install"),',
+      '    policy("kivio_command_status", CommandTier::SessionBasic, true, ReceiptRequirement::Forbidden, false, true),',
+      '    owner_full_device("dock_fs_write", false, ReceiptRequirement::Required),',
+      '    session_basic("list_system_fonts", true),',
+      '];',
+    ].join('\n'),
+    'src/api/good.ts': [
+      "import { invokeEntity, invokeLocalHost, invokeEntity as invoke } from './environmentIpc'",
+      "export const a = () => invokeEntity('notes_list')",
+      "export const b = () => invoke('market_install')",
+      "export const c = () => invokeLocalHost('open_external')",
+      "export const d = () => invokeLocalHost('webdav_load')",
+      "export const e = () => invokeLocalHost('list_system_fonts')",
+    ].join('\n'),
+    'src/api/environmentIpc.ts': [
+      "import { invoke } from '@tauri-apps/api/core'",
+      "export const lowLevel = () => invoke('notes_list')",
+    ].join('\n'),
+    'src/api/bad.ts': [
+      "import { invoke, invokeLocalHost as localInvoke } from './environmentIpc'",
+      "import * as core from '@tauri-apps/api/core'",
+      "export const a = () => invoke('notes_list')",
+      "export const b = () => localInvoke('dock_fs_write')",
+      "export const c = () => core.invoke('kivio_command_status')",
+    ].join('\n'),
+    'src/chat/api.ts': [
+      "import { invokeLocalHost } from '../api/environmentIpc'",
+      "export const stop = () => invokeLocalHost('chat_stop_run')",
+    ].join('\n'),
+    'src/api/bad.test.ts': [
+      "import { invoke } from './environmentIpc'",
+      "export const t = () => invoke('notes_list')",
+    ].join('\n'),
+  })
+  const issues = checkIpcEnvironmentScoping(root)
+  assert.deepEqual(
+    issues.map(({ kind, file, line }) => ({ kind, file, line })).sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line),
+    [
+      { kind: 'ipc_unscoped_entity_command', file: 'src/api/bad.ts', line: 3 },
+      { kind: 'ipc_unscoped_entity_command', file: 'src/api/bad.ts', line: 4 },
+      { kind: 'ipc_unscoped_entity_command', file: 'src/api/bad.ts', line: 5 },
+      { kind: 'ipc_unscoped_entity_command', file: 'src/chat/api.ts', line: 2 },
+    ],
+  )
 })

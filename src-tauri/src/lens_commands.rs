@@ -1837,6 +1837,11 @@ pub(crate) async fn lens_translate_text(
         emit_done(false, Some(&msg));
         return Ok(serde_json::json!({ "success": false, "error": msg }));
     }
+    if settings.screenshot_translation.model.trim().is_empty() {
+        let msg = "Please select a model first".to_string();
+        emit_done(false, Some(&msg));
+        return Ok(serde_json::json!({ "success": false, "error": msg }));
+    }
 
     let retry_attempts = effective_retry_attempts(&settings);
     let direct_translate = settings.screenshot_translation.direct_translate;

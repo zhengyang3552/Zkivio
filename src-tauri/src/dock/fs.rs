@@ -2,15 +2,21 @@
 //! 路径安全思路参考 LiveAgent `commands/workspace/fs.rs`，精简为
 //! `Result<T, String>` 错误模型。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use ignore::WalkBuilder;
 use serde::Serialize;
+
+use super::cache::{is_same_or_child_key, normalize_path_key, SingleFlightTtlCache};
+use super::watch;
 
 /// 单层列表上限：超出置 hasMore，前端提示收敛目录。
 const FS_LIST_MAX_ENTRIES: usize = 1000;
@@ -18,6 +24,19 @@ const FS_LIST_MAX_ENTRIES: usize = 1000;
 /// 先收一批更大的候选再按匹配质量排序截断。
 const FS_SEARCH_CANDIDATE_LIMIT: usize = 2000;
 const FS_SEARCH_DEFAULT_MAX_RESULTS: usize = 100;
+/// 工作区文件搜索内存索引单仓上限（纯内存，不落盘）。
+const WORKSPACE_INDEX_MAX_ENTRIES: usize = 25_000;
+/// 进程内最多缓存的工作区搜索索引数（按最近访问淘汰）。
+const WORKSPACE_INDEX_MAX_WORKSPACES: usize = 16;
+/// 工作区搜索索引空闲淘汰时长（15 分钟）。
+const WORKSPACE_INDEX_IDLE_TTL: Duration = Duration::from_secs(15 * 60);
+/// 当工作目录未被原生 watcher 监听时的短兜底 TTL，避免逐字输入重复扫盘同时快速感知外部变动。
+const WORKSPACE_INDEX_UNWATCHED_TTL: Duration = Duration::from_secs(3);
+/// 项目图标正负内存缓存策略：命中 5 分钟，未找到 60 秒。
+const PROJECT_ICON_POSITIVE_TTL: Duration = Duration::from_secs(5 * 60);
+const PROJECT_ICON_NEGATIVE_TTL: Duration = Duration::from_secs(60);
+const PROJECT_ICON_CACHE_CAPACITY: usize = 256;
+const PROJECT_ICON_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// 搜索时跳过的常见大目录（遍历时整棵剪枝）。
 const FS_SEARCH_SKIP_DIRS: &[&str] = &[
     "node_modules",
@@ -368,75 +387,320 @@ pub async fn dock_fs_list(
     .map_err(|e| format!("dock_fs_list join: {e}"))?
 }
 
-fn search_sort_key(path: &str, query: &str) -> (usize, usize, String) {
-    let normalized_path = path.to_lowercase();
-    let name = normalized_path
-        .rsplit('/')
-        .next()
-        .unwrap_or(&normalized_path);
-    let rank = if name.starts_with(query) {
-        0
-    } else if normalized_path.starts_with(query) {
-        1
-    } else if name.contains(query) {
-        2
-    } else {
-        3
-    };
-    (
-        rank,
-        path.bytes().filter(|b| *b == b'/').count(),
-        normalized_path,
-    )
+#[derive(Debug, Clone)]
+struct IndexedEntry {
+    path: String,
+    path_lower: String,
+    is_dir: bool,
+    hidden: bool,
 }
 
-fn fs_search_impl(
-    workdir: &Path,
-    query: String,
-    max_results: Option<usize>,
-    show_hidden: Option<bool>,
-) -> Result<FsSearchResponse, String> {
-    let query = query.trim().replace('\\', "/").to_lowercase();
-    if query.is_empty() {
-        return Ok(FsSearchResponse {
-            entries: Vec::new(),
-            truncated: false,
+#[derive(Debug)]
+struct WorkspaceIndexSnapshot {
+    entries: Vec<IndexedEntry>,
+    truncated: bool,
+    built_at: Instant,
+    watch_active: bool,
+    fs_revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SearchIndexKey {
+    workdir_key: String,
+    show_hidden: bool,
+}
+
+struct WorkspaceIndexRecord {
+    snapshot: Arc<WorkspaceIndexSnapshot>,
+    last_accessed: Instant,
+}
+
+enum IndexInFlightOutcome {
+    Pending,
+    Ready(Result<Arc<WorkspaceIndexSnapshot>, String>),
+    Aborted,
+}
+
+struct IndexInFlightSlot {
+    invalidated: AtomicBool,
+    outcome: Mutex<IndexInFlightOutcome>,
+    condvar: Condvar,
+}
+
+impl IndexInFlightSlot {
+    fn new() -> Self {
+        Self {
+            invalidated: AtomicBool::new(false),
+            outcome: Mutex::new(IndexInFlightOutcome::Pending),
+            condvar: Condvar::new(),
+        }
+    }
+
+    fn wait(&self) -> Option<Result<Arc<WorkspaceIndexSnapshot>, String>> {
+        let mut guard = self
+            .outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            match &*guard {
+                IndexInFlightOutcome::Pending => {
+                    guard = self
+                        .condvar
+                        .wait(guard)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+                IndexInFlightOutcome::Ready(result) => return Some(result.clone()),
+                IndexInFlightOutcome::Aborted => return None,
+            }
+        }
+    }
+
+    fn complete(&self, result: Result<Arc<WorkspaceIndexSnapshot>, String>) {
+        let mut guard = self
+            .outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = IndexInFlightOutcome::Ready(result);
+        self.condvar.notify_all();
+    }
+
+    fn abort(&self) {
+        let mut guard = self
+            .outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if matches!(*guard, IndexInFlightOutcome::Pending) {
+            *guard = IndexInFlightOutcome::Aborted;
+            self.condvar.notify_all();
+        }
+    }
+}
+
+#[derive(Default)]
+struct SearchIndexInner {
+    entries: HashMap<SearchIndexKey, WorkspaceIndexRecord>,
+    inflight: HashMap<SearchIndexKey, Arc<IndexInFlightSlot>>,
+}
+
+struct IndexLeaderGuard<'a> {
+    inner: &'a Mutex<SearchIndexInner>,
+    key: &'a SearchIndexKey,
+    slot: &'a Arc<IndexInFlightSlot>,
+    finished: bool,
+}
+
+impl Drop for IndexLeaderGuard<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if inner
+                .inflight
+                .get(self.key)
+                .is_some_and(|existing| Arc::ptr_eq(existing, self.slot))
+            {
+                inner.inflight.remove(self.key);
+            }
+        }
+        self.slot.abort();
+    }
+}
+
+/// 按 canonical workdir 维护的纯内存工作区文件路径索引：
+/// - 单仓上限 25,000 条、15 分钟空闲淘汰、无 watcher 时短 TTL 兜底；
+/// - 接入 `dock::watch` 版本号与事件失效，支持 single-flight 防并发扫盘风暴；
+/// - 绝不落盘。
+struct WorkspaceSearchIndexCache {
+    max_entries: usize,
+    max_workspaces: usize,
+    idle_ttl: Duration,
+    unwatched_ttl: Duration,
+    inner: Mutex<SearchIndexInner>,
+    #[cfg(test)]
+    build_count: std::sync::atomic::AtomicUsize,
+}
+
+impl WorkspaceSearchIndexCache {
+    fn new(
+        max_entries: usize,
+        max_workspaces: usize,
+        idle_ttl: Duration,
+        unwatched_ttl: Duration,
+    ) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            max_workspaces: max_workspaces.max(1),
+            idle_ttl,
+            unwatched_ttl,
+            inner: Mutex::new(SearchIndexInner::default()),
+            #[cfg(test)]
+            build_count: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn is_snapshot_valid(
+        &self,
+        snapshot: &WorkspaceIndexSnapshot,
+        watch_state: watch::WatchRevisionSnapshot,
+        now: Instant,
+    ) -> bool {
+        if watch_state.active {
+            snapshot.watch_active && snapshot.fs_revision == watch_state.fs_revision
+        } else {
+            !snapshot.watch_active
+                && now.saturating_duration_since(snapshot.built_at) < self.unwatched_ttl
+        }
+    }
+
+    fn sweep_idle_locked(&self, inner: &mut SearchIndexInner, now: Instant) {
+        inner.entries.retain(|_, record| {
+            now.saturating_duration_since(record.last_accessed) < self.idle_ttl
         });
     }
-    let max_results = max_results.unwrap_or(FS_SEARCH_DEFAULT_MAX_RESULTS).max(1);
-    let show_hidden = show_hidden.unwrap_or(false);
-    let normally_visible = show_hidden.then(|| {
-        let mut visible = WalkBuilder::new(workdir);
-        visible
-            .hidden(true)
-            .ignore(true)
-            .git_ignore(true)
-            .git_global(true)
-            .git_exclude(true)
-            .require_git(false)
-            .follow_links(false)
-            .filter_entry(|entry| {
-                !entry.file_type().is_some_and(|ft| ft.is_dir())
-                    || entry
-                        .file_name()
-                        .to_str()
-                        .is_some_and(|name| !FS_SEARCH_SKIP_DIRS.contains(&name))
-            });
-        visible
-            .build()
-            .filter_map(Result::ok)
-            .filter(|entry| {
-                entry.path() != workdir
-                    && rel_to_workdir_str(workdir, entry.path())
-                        .to_lowercase()
-                        .contains(&query)
-            })
-            .map(|entry| entry.into_path())
-            .collect::<HashSet<PathBuf>>()
-    });
 
-    let mut candidates: Vec<DockFsEntry> = Vec::new();
-    let mut truncated = false;
+    fn evict_overflow_locked(&self, inner: &mut SearchIndexInner) {
+        while inner.entries.len() > self.max_workspaces {
+            let oldest = inner
+                .entries
+                .iter()
+                .min_by_key(|(_, record)| record.last_accessed)
+                .map(|(k, _)| k.clone());
+            let Some(oldest) = oldest else {
+                break;
+            };
+            inner.entries.remove(&oldest);
+        }
+    }
+
+    fn get_or_build(
+        &self,
+        workdir: &Path,
+        show_hidden: bool,
+    ) -> Result<Arc<WorkspaceIndexSnapshot>, String> {
+        let key = SearchIndexKey {
+            workdir_key: normalize_path_key(workdir),
+            show_hidden,
+        };
+        loop {
+            let watch_before = watch::watch_snapshot(workdir);
+            let slot_or_leader = {
+                let mut inner = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let now = Instant::now();
+                self.sweep_idle_locked(&mut inner, now);
+                if let Some(record) = inner.entries.get_mut(&key) {
+                    if self.is_snapshot_valid(&record.snapshot, watch_before, now) {
+                        record.last_accessed = now;
+                        return Ok(Arc::clone(&record.snapshot));
+                    }
+                    inner.entries.remove(&key);
+                }
+                if let Some(existing) = inner.inflight.get(&key) {
+                    Err(Arc::clone(existing))
+                } else {
+                    let slot = Arc::new(IndexInFlightSlot::new());
+                    inner.inflight.insert(key.clone(), Arc::clone(&slot));
+                    Ok(slot)
+                }
+            };
+
+            match slot_or_leader {
+                Err(existing_slot) => {
+                    if let Some(result) = existing_slot.wait() {
+                        return result;
+                    }
+                    continue;
+                }
+                Ok(slot) => {
+                    let mut guard = IndexLeaderGuard {
+                        inner: &self.inner,
+                        key: &key,
+                        slot: &slot,
+                        finished: false,
+                    };
+                    #[cfg(test)]
+                    self.build_count.fetch_add(1, Ordering::SeqCst);
+                    let built =
+                        build_workspace_index(workdir, show_hidden, self.max_entries, watch_before);
+                    let watch_after = watch::watch_snapshot(workdir);
+                    let result = built.map(Arc::new);
+                    {
+                        let now = Instant::now();
+                        let mut inner = self
+                            .inner
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if inner
+                            .inflight
+                            .get(&key)
+                            .is_some_and(|existing| Arc::ptr_eq(existing, &slot))
+                        {
+                            inner.inflight.remove(&key);
+                        }
+                        if let Ok(ref snapshot) = result {
+                            let revision_unchanged = !watch_after.active
+                                || (watch_before.active
+                                    && watch_before.fs_revision == watch_after.fs_revision);
+                            if !slot.invalidated.load(Ordering::Acquire) && revision_unchanged {
+                                inner.entries.insert(
+                                    key.clone(),
+                                    WorkspaceIndexRecord {
+                                        snapshot: Arc::clone(snapshot),
+                                        last_accessed: now,
+                                    },
+                                );
+                                self.sweep_idle_locked(&mut inner, now);
+                                self.evict_overflow_locked(&mut inner);
+                            }
+                        }
+                    }
+                    guard.finished = true;
+                    slot.complete(result.clone());
+                    return result;
+                }
+            }
+        }
+    }
+
+    fn invalidate_prefix(&self, workdir_key: &str) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner
+            .entries
+            .retain(|key, _| !is_same_or_child_key(&key.workdir_key, workdir_key));
+        inner.inflight.retain(|key, slot| {
+            if is_same_or_child_key(&key.workdir_key, workdir_key) {
+                slot.invalidated.store(true, Ordering::Release);
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
+
+fn workspace_search_index_cache() -> &'static WorkspaceSearchIndexCache {
+    static CACHE: OnceLock<WorkspaceSearchIndexCache> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        WorkspaceSearchIndexCache::new(
+            WORKSPACE_INDEX_MAX_ENTRIES,
+            WORKSPACE_INDEX_MAX_WORKSPACES,
+            WORKSPACE_INDEX_IDLE_TTL,
+            WORKSPACE_INDEX_UNWATCHED_TTL,
+        )
+    })
+}
+
+fn build_search_walker(workdir: &Path, show_hidden: bool) -> ignore::Walk {
     // 大目录整棵剪枝：文件本身也大概率是构建产物，搜索价值低。
     let mut builder = WalkBuilder::new(workdir);
     builder
@@ -454,7 +718,26 @@ fn fs_search_impl(
                     .to_str()
                     .is_some_and(|name| !FS_SEARCH_SKIP_DIRS.contains(&name))
         });
-    for result in builder.build() {
+    builder.build()
+}
+
+fn build_workspace_index(
+    workdir: &Path,
+    show_hidden: bool,
+    max_entries: usize,
+    watch_state: watch::WatchRevisionSnapshot,
+) -> Result<WorkspaceIndexSnapshot, String> {
+    let normally_visible = show_hidden.then(|| {
+        build_search_walker(workdir, false)
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path() != workdir)
+            .map(|entry| rel_to_workdir_str(workdir, entry.path()))
+            .collect::<HashSet<String>>()
+    });
+
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    for result in build_search_walker(workdir, show_hidden) {
         let entry = match result {
             Ok(entry) => entry,
             Err(_) => continue,
@@ -465,33 +748,122 @@ fn fs_search_impl(
         let Some(file_type) = entry.file_type() else {
             continue;
         };
-        let rel = rel_to_workdir_str(workdir, entry.path());
-        if !rel.to_lowercase().contains(&query) {
-            continue;
-        }
-        if candidates.len() >= FS_SEARCH_CANDIDATE_LIMIT {
+        if entries.len() >= max_entries {
             truncated = true;
             break;
         }
-        candidates.push(DockFsEntry {
+        let rel = rel_to_workdir_str(workdir, entry.path());
+        let hidden = normally_visible
+            .as_ref()
+            .is_some_and(|visible| !visible.contains(&rel));
+        let path_lower = rel.to_lowercase();
+        entries.push(IndexedEntry {
             path: rel,
-            kind: if file_type.is_dir() { "dir" } else { "file" }.to_string(),
-            hidden: normally_visible
-                .as_ref()
-                .is_some_and(|paths| !paths.contains(entry.path())),
+            path_lower,
+            is_dir: file_type.is_dir(),
+            hidden,
         });
     }
 
-    candidates
-        .sort_by(|a, b| search_sort_key(&a.path, &query).cmp(&search_sort_key(&b.path, &query)));
-    if candidates.len() > max_results {
-        truncated = true;
-        candidates.truncate(max_results);
-    }
-    Ok(FsSearchResponse {
-        entries: candidates,
+    Ok(WorkspaceIndexSnapshot {
+        entries,
         truncated,
+        built_at: Instant::now(),
+        watch_active: watch_state.active,
+        fs_revision: watch_state.fs_revision,
     })
+}
+
+fn search_sort_key<'a>(path: &'a str, path_lower: &'a str, query: &str) -> (usize, usize, &'a str) {
+    let name = path_lower.rsplit('/').next().unwrap_or(path_lower);
+    let rank = if name.starts_with(query) {
+        0
+    } else if path_lower.starts_with(query) {
+        1
+    } else if name.contains(query) {
+        2
+    } else {
+        3
+    };
+    (
+        rank,
+        path.bytes().filter(|b| *b == b'/').count(),
+        path_lower,
+    )
+}
+
+fn fs_search_with_cache(
+    cache: &WorkspaceSearchIndexCache,
+    workdir: &Path,
+    query: String,
+    max_results: Option<usize>,
+    show_hidden: Option<bool>,
+) -> Result<FsSearchResponse, String> {
+    let query = query.trim().replace('\\', "/").to_lowercase();
+    if query.is_empty() {
+        return Ok(FsSearchResponse {
+            entries: Vec::new(),
+            truncated: false,
+        });
+    }
+    let max_results = max_results.unwrap_or(FS_SEARCH_DEFAULT_MAX_RESULTS).max(1);
+    let show_hidden = show_hidden.unwrap_or(false);
+    let snapshot = cache.get_or_build(workdir, show_hidden)?;
+
+    let mut matched_indices: Vec<usize> = Vec::new();
+    let mut truncated = snapshot.truncated;
+    for (idx, entry) in snapshot.entries.iter().enumerate() {
+        if !entry.path_lower.contains(&query) {
+            continue;
+        }
+        if matched_indices.len() >= FS_SEARCH_CANDIDATE_LIMIT {
+            truncated = true;
+            break;
+        }
+        matched_indices.push(idx);
+    }
+
+    matched_indices.sort_by(|&a, &b| {
+        let ea = &snapshot.entries[a];
+        let eb = &snapshot.entries[b];
+        search_sort_key(&ea.path, &ea.path_lower, &query).cmp(&search_sort_key(
+            &eb.path,
+            &eb.path_lower,
+            &query,
+        ))
+    });
+    if matched_indices.len() > max_results {
+        truncated = true;
+        matched_indices.truncate(max_results);
+    }
+
+    let entries = matched_indices
+        .into_iter()
+        .map(|idx| {
+            let entry = &snapshot.entries[idx];
+            DockFsEntry {
+                path: entry.path.clone(),
+                kind: if entry.is_dir { "dir" } else { "file" }.to_string(),
+                hidden: entry.hidden,
+            }
+        })
+        .collect();
+    Ok(FsSearchResponse { entries, truncated })
+}
+
+fn fs_search_impl(
+    workdir: &Path,
+    query: String,
+    max_results: Option<usize>,
+    show_hidden: Option<bool>,
+) -> Result<FsSearchResponse, String> {
+    fs_search_with_cache(
+        workspace_search_index_cache(),
+        workdir,
+        query,
+        max_results,
+        show_hidden,
+    )
 }
 
 #[cfg_attr(feature = "desktop", tauri::command)]
@@ -646,11 +1018,113 @@ fn project_icon(workdir: &Path) -> Option<String> {
     None
 }
 
+struct ProjectIconCache {
+    positive_ttl: Duration,
+    negative_ttl: Duration,
+    cache: SingleFlightTtlCache<String, Option<String>>,
+}
+
+impl ProjectIconCache {
+    fn new(
+        capacity: usize,
+        max_bytes: usize,
+        positive_ttl: Duration,
+        negative_ttl: Duration,
+    ) -> Self {
+        Self {
+            positive_ttl,
+            negative_ttl,
+            cache: SingleFlightTtlCache::new(capacity, Some(max_bytes)),
+        }
+    }
+
+    fn get_or_probe<F>(&self, workdir: &Path, mut probe: F) -> Result<Option<String>, String>
+    where
+        F: FnMut() -> Option<String>,
+    {
+        let key = normalize_path_key(workdir);
+        let positive_ttl = self.positive_ttl;
+        let negative_ttl = self.negative_ttl;
+        self.cache.get_or_load(
+            key,
+            || Ok(probe()),
+            |value| {
+                Some(if value.is_some() {
+                    positive_ttl
+                } else {
+                    negative_ttl
+                })
+            },
+            |value| value.as_ref().map_or(0, String::len),
+        )
+    }
+
+    fn invalidate_prefix(&self, workdir_key: &str) {
+        self.cache
+            .invalidate_where(|key| is_same_or_child_key(key, workdir_key));
+    }
+}
+
+fn project_icon_cache() -> &'static ProjectIconCache {
+    static CACHE: OnceLock<ProjectIconCache> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        ProjectIconCache::new(
+            PROJECT_ICON_CACHE_CAPACITY,
+            PROJECT_ICON_CACHE_MAX_BYTES,
+            PROJECT_ICON_POSITIVE_TTL,
+            PROJECT_ICON_NEGATIVE_TTL,
+        )
+    })
+}
+
+fn is_project_icon_relevant_path(rel: &str) -> bool {
+    let normalized = rel.trim().replace('\\', "/");
+    let normalized = normalized.trim_start_matches("./");
+    if normalized.is_empty() || !normalized.contains('/') {
+        return true;
+    }
+    matches!(
+        normalized,
+        "public" | "assets" | "src" | "src/assets" | "src-tauri" | "src-tauri/icons"
+    ) || normalized.starts_with("public/")
+        || normalized.starts_with("assets/")
+        || normalized.starts_with("src/assets/")
+        || normalized.starts_with("src-tauri/icons/")
+}
+
+/// 由 `dock::watch` 在观察到工作区 fs 变更时主动调用，及时使搜索索引与项目图标缓存失效。
+pub(super) fn invalidate_from_watch(workdir_key: &str, changed_paths: &[String], truncated: bool) {
+    workspace_search_index_cache().invalidate_prefix(workdir_key);
+    if truncated
+        || changed_paths.is_empty()
+        || changed_paths
+            .iter()
+            .any(|path| is_project_icon_relevant_path(path))
+    {
+        project_icon_cache().invalidate_prefix(workdir_key);
+    }
+}
+
+fn invalidate_after_fs_mutation(workdir: &Path, paths: &[&str], affects_tree: bool) {
+    let key = normalize_path_key(workdir);
+    if affects_tree {
+        workspace_search_index_cache().invalidate_prefix(&key);
+    }
+    if paths.iter().any(|path| is_project_icon_relevant_path(path)) {
+        project_icon_cache().invalidate_prefix(&key);
+    }
+    super::git::invalidate_dynamic_for_workdir(workdir);
+}
+
+fn project_icon_cached(workdir: &Path) -> Result<Option<String>, String> {
+    project_icon_cache().get_or_probe(workdir, || project_icon(workdir))
+}
+
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_project_icon(workdir: String) -> Result<Option<String>, String> {
     crate::host::async_runtime::spawn_blocking(move || {
         let root = canonicalize_workdir(&workdir)?;
-        Ok(project_icon(&root))
+        project_icon_cached(&root)
     })
     .await
     .map_err(|e| format!("dock_project_icon join: {e}"))?
@@ -665,6 +1139,7 @@ fn fs_write_impl(workdir: &Path, path: String, content: String) -> Result<FsWrit
         return Err(format!("目标不是文件：{logical}"));
     }
     fs::write(&target, content).map_err(|e| format!("保存失败：{e}"))?;
+    invalidate_after_fs_mutation(workdir, &[logical.as_str()], false);
     Ok(FsWriteResponse {
         path: logical,
         kind: "file".to_string(),
@@ -704,6 +1179,7 @@ fn fs_create_impl(workdir: &Path, path: String, kind: String) -> Result<FsWriteR
         }
         other => return Err(format!("kind 只支持 file/dir，收到：{other}")),
     }
+    invalidate_after_fs_mutation(workdir, &[logical.as_str()], true);
     Ok(FsWriteResponse {
         path: logical,
         kind,
@@ -760,6 +1236,8 @@ fn fs_rename_impl(
         Err(e) => return Err(format!("检查目标失败：{e}")),
     }
     fs::rename(&source, &target).map_err(|e| format!("重命名失败：{e}"))?;
+    let from_logical = from_rel.to_string_lossy().replace('\\', "/");
+    invalidate_after_fs_mutation(workdir, &[from_logical.as_str(), to_logical.as_str()], true);
     Ok(FsWriteResponse {
         path: to_logical,
         kind: kind.to_string(),
@@ -829,8 +1307,11 @@ fn fs_move_impl(
         Err(e) => return Err(format!("检查目标失败：{e}")),
     }
     fs::rename(&source, &target).map_err(|e| format!("移动失败：{e}"))?;
+    let from_logical = from_rel.to_string_lossy().replace('\\', "/");
+    let moved_path = rel_to_workdir_str(workdir, &target);
+    invalidate_after_fs_mutation(workdir, &[from_logical.as_str(), moved_path.as_str()], true);
     Ok(FsWriteResponse {
-        path: rel_to_workdir_str(workdir, &target),
+        path: moved_path,
         kind: kind.to_string(),
     })
 }
@@ -869,6 +1350,7 @@ fn fs_delete_impl(workdir: &Path, path: String) -> Result<FsWriteResponse, Strin
     } else {
         return Err("只支持删除常规文件、目录或符号链接。".to_string());
     };
+    invalidate_after_fs_mutation(workdir, &[logical.as_str()], true);
     Ok(FsWriteResponse {
         path: logical,
         kind: kind.to_string(),
@@ -1588,6 +2070,219 @@ mod tests {
             pos_app < pos_notes,
             "basename-prefix should rank first: {paths:?}"
         );
+        fs::remove_dir_all(&workdir).ok();
+    }
+
+    #[test]
+    fn search_index_caches_queries_and_invalidates_on_watch_and_fs_mutations() {
+        let workdir = temp_workdir("search-index-watch");
+        fs::create_dir_all(workdir.join("node_modules/dep")).unwrap();
+        fs::write(workdir.join("node_modules/dep/app.js"), "x").unwrap();
+        fs::create_dir_all(workdir.join("src")).unwrap();
+        fs::write(workdir.join("src/app.ts"), "x").unwrap();
+        fs::write(workdir.join(".gitignore"), "ignored.log\n").unwrap();
+        fs::write(workdir.join("ignored.log"), "x").unwrap();
+
+        watch::set_watched_for_test(&workdir, true);
+        let cache = WorkspaceSearchIndexCache::new(
+            WORKSPACE_INDEX_MAX_ENTRIES,
+            4,
+            Duration::from_secs(60),
+            Duration::from_secs(3),
+        );
+
+        let r1 = fs_search_with_cache(&cache, &workdir, "app".into(), None, Some(false)).unwrap();
+        assert_eq!(r1.entries.len(), 1);
+        assert_eq!(r1.entries[0].path, "src/app.ts");
+        assert_eq!(cache.build_count.load(Ordering::SeqCst), 1);
+
+        // 连续不同查询命中同一份热内存索引，不再重新 WalkBuilder。
+        let r2 = fs_search_with_cache(&cache, &workdir, "src".into(), None, Some(false)).unwrap();
+        assert!(r2.entries.iter().any(|e| e.path == "src/app.ts"));
+        let r3 =
+            fs_search_with_cache(&cache, &workdir, "ignored".into(), None, Some(false)).unwrap();
+        assert!(r3.entries.is_empty());
+        assert_eq!(cache.build_count.load(Ordering::SeqCst), 1);
+
+        // 磁盘新增文件：watch 未通知前继续命中热索引；watch 通知后版本推进，自动重建索引。
+        fs::write(workdir.join("src/app_extra.ts"), "x").unwrap();
+        let cached_before_watch =
+            fs_search_with_cache(&cache, &workdir, "app_extra".into(), None, Some(false)).unwrap();
+        assert!(cached_before_watch.entries.is_empty());
+        assert_eq!(cache.build_count.load(Ordering::SeqCst), 1);
+
+        watch::record_watch_activity(
+            &workdir,
+            true,
+            false,
+            &["src/app_extra.ts".to_string()],
+            false,
+        );
+        let after_watch =
+            fs_search_with_cache(&cache, &workdir, "app_extra".into(), None, Some(false)).unwrap();
+        assert_eq!(after_watch.entries.len(), 1);
+        assert_eq!(after_watch.entries[0].path, "src/app_extra.ts");
+        assert_eq!(cache.build_count.load(Ordering::SeqCst), 2);
+
+        // show_hidden=true 走独立索引并正确标记 hidden。
+        let hidden_res =
+            fs_search_with_cache(&cache, &workdir, "ignored".into(), None, Some(true)).unwrap();
+        assert_eq!(hidden_res.entries.len(), 1);
+        assert!(hidden_res.entries[0].hidden);
+
+        // 全局索引在 Dock 自身创建/删除文件后立刻失效。
+        let _ = fs_search_impl(&workdir, "app".into(), None, Some(false)).unwrap();
+        fs_create_impl(&workdir, "src/created_app.ts".into(), "file".into()).unwrap();
+        let created = fs_search_impl(&workdir, "created_app".into(), None, Some(false)).unwrap();
+        assert_eq!(created.entries.len(), 1);
+        fs_delete_impl(&workdir, "src/created_app.ts".into()).unwrap();
+        let deleted = fs_search_impl(&workdir, "created_app".into(), None, Some(false)).unwrap();
+        assert!(deleted.entries.is_empty());
+
+        watch::set_watched_for_test(&workdir, false);
+        fs::remove_dir_all(&workdir).ok();
+    }
+
+    #[test]
+    fn search_index_handles_unwatched_ttl_idle_eviction_and_entry_cap() {
+        let workdir = temp_workdir("search-index-ttl");
+        for i in 0..6 {
+            fs::write(workdir.join(format!("item_{i}.txt")), "x").unwrap();
+        }
+
+        // 1. 无 watcher 时走短兜底 TTL。
+        let unwatched_cache = WorkspaceSearchIndexCache::new(
+            100,
+            4,
+            Duration::from_secs(60),
+            Duration::from_millis(40),
+        );
+        let _ = fs_search_with_cache(&unwatched_cache, &workdir, "item".into(), None, Some(false))
+            .unwrap();
+        let _ = fs_search_with_cache(&unwatched_cache, &workdir, "item".into(), None, Some(false))
+            .unwrap();
+        assert_eq!(unwatched_cache.build_count.load(Ordering::SeqCst), 1);
+        std::thread::sleep(Duration::from_millis(55));
+        let _ = fs_search_with_cache(&unwatched_cache, &workdir, "item".into(), None, Some(false))
+            .unwrap();
+        assert_eq!(unwatched_cache.build_count.load(Ordering::SeqCst), 2);
+
+        // 2. 有 watcher 但超出空闲淘汰时长时自动释放并重建。
+        watch::set_watched_for_test(&workdir, true);
+        let idle_cache =
+            WorkspaceSearchIndexCache::new(3, 4, Duration::from_millis(40), Duration::from_secs(3));
+        let capped =
+            fs_search_with_cache(&idle_cache, &workdir, "item".into(), None, Some(false)).unwrap();
+        assert!(capped.truncated, "index entry cap must mark truncated");
+        assert!(capped.entries.len() <= 3);
+        assert_eq!(idle_cache.build_count.load(Ordering::SeqCst), 1);
+        std::thread::sleep(Duration::from_millis(55));
+        let _ =
+            fs_search_with_cache(&idle_cache, &workdir, "item".into(), None, Some(false)).unwrap();
+        assert_eq!(idle_cache.build_count.load(Ordering::SeqCst), 2);
+
+        watch::set_watched_for_test(&workdir, false);
+        fs::remove_dir_all(&workdir).ok();
+    }
+
+    #[test]
+    fn search_index_coalesces_concurrent_cold_builds() {
+        let workdir = temp_workdir("search-index-coalesce");
+        for i in 0..32 {
+            fs::write(workdir.join(format!("mod_{i}.rs")), "fn main() {}").unwrap();
+        }
+        watch::set_watched_for_test(&workdir, true);
+        let cache = Arc::new(WorkspaceSearchIndexCache::new(
+            WORKSPACE_INDEX_MAX_ENTRIES,
+            4,
+            Duration::from_secs(60),
+            Duration::from_secs(3),
+        ));
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let cache = Arc::clone(&cache);
+            let workdir = workdir.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                fs_search_with_cache(&cache, &workdir, "mod_1".into(), None, Some(false)).unwrap()
+            }));
+        }
+        for handle in handles {
+            let res = handle.join().unwrap();
+            assert!(!res.entries.is_empty());
+        }
+        assert_eq!(cache.build_count.load(Ordering::SeqCst), 1);
+
+        watch::set_watched_for_test(&workdir, false);
+        fs::remove_dir_all(&workdir).ok();
+    }
+
+    #[test]
+    fn project_icon_cache_positive_negative_ttl_and_watch_invalidation() {
+        let workdir = temp_workdir("icon-cache");
+        let cache = ProjectIconCache::new(
+            16,
+            1024 * 1024,
+            Duration::from_millis(180),
+            Duration::from_millis(40),
+        );
+        let probes = std::sync::atomic::AtomicUsize::new(0);
+        let probe = || {
+            probes.fetch_add(1, Ordering::SeqCst);
+            project_icon(&workdir)
+        };
+
+        // 负缓存命中。
+        assert_eq!(cache.get_or_probe(&workdir, probe).unwrap(), None);
+        assert_eq!(cache.get_or_probe(&workdir, probe).unwrap(), None);
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+
+        // 负缓存过期（40ms）后重扫并写入正缓存。
+        std::thread::sleep(Duration::from_millis(55));
+        let svg1 = b"<svg xmlns='http://www.w3.org/2000/svg'><circle r='1'/></svg>";
+        fs::write(workdir.join("logo.svg"), svg1).unwrap();
+        let first_icon = cache
+            .get_or_probe(&workdir, probe)
+            .unwrap()
+            .expect("svg1 cached");
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+
+        // 超过负 TTL 但仍在正 TTL 内：仍命中正缓存。
+        std::thread::sleep(Duration::from_millis(55));
+        let second_icon = cache
+            .get_or_probe(&workdir, probe)
+            .unwrap()
+            .expect("svg1 still cached");
+        assert_eq!(first_icon, second_icon);
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+
+        // 全局缓存集成：非根/非图标目录变更不失效，根目录变更立刻失效。
+        let _ = project_icon_cached(&workdir).unwrap();
+        let svg2 = b"<svg xmlns='http://www.w3.org/2000/svg'><rect width='4' height='4'/></svg>";
+        fs::write(workdir.join("logo.svg"), svg2).unwrap();
+        watch::record_watch_activity(
+            &workdir,
+            true,
+            false,
+            &["src/components/App.tsx".to_string()],
+            false,
+        );
+        assert_eq!(
+            project_icon_cached(&workdir).unwrap().as_deref(),
+            Some(first_icon.as_str()),
+            "unrelated deep file change should not flush project icon cache"
+        );
+        watch::record_watch_activity(&workdir, true, false, &["logo.svg".to_string()], false);
+        assert_eq!(
+            project_icon_cached(&workdir).unwrap(),
+            Some(format!(
+                "data:image/svg+xml;base64,{}",
+                STANDARD.encode(svg2)
+            ))
+        );
+
         fs::remove_dir_all(&workdir).ok();
     }
 

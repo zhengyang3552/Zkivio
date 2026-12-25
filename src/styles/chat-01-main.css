@@ -38,6 +38,13 @@
   box-shadow: none;
 }
 
+/* Win10（build < 22000）无 DWM 圆角与 DWMWA_BORDER_COLOR，已关掉原生阴影以消除三边系统主题色边框；
+   由前端补上四边统一的 1px 主题边框，最大化时随 .chat-window-host--maximized 收起。 */
+.chat-window-host--win.chat-window-host--win-self-border:not(.chat-window-host--maximized) .chat-window-shell,
+.dark .chat-window-host--win.chat-window-host--win-self-border:not(.chat-window-host--maximized) .chat-window-shell {
+  border: 1px solid var(--theme-surface-border);
+}
+
 .chat-window-host--maximized {
   padding: 0;
 }
@@ -589,6 +596,7 @@
 .chat-composer-command,
 .chat-bot-mention,
 .chat-plugin-mention,
+.chat-conversation-mention,
 .chat-file-mention,
 .chat-inline-entity {
   border-radius: 5px;
@@ -598,7 +606,9 @@
 }
 .chat-composer-command,
 .chat-plugin-mention,
+.chat-conversation-mention,
 .chat-inline-entity[data-entity-kind="plugin"],
+.chat-inline-entity[data-entity-kind="conversation"],
 .chat-inline-entity[data-entity-kind="skill"],
 .chat-inline-entity[data-entity-kind="command"] {
   color: var(--accent);
@@ -614,6 +624,7 @@
 .chat-composer-command > :first-child,
 .chat-bot-mention > :first-child,
 .chat-plugin-mention > :first-child,
+.chat-conversation-mention > :first-child,
 .chat-file-mention > :first-child,
 .chat-inline-entity > :first-child {
   vertical-align: -0.18em;
@@ -652,7 +663,8 @@ button.chat-inline-entity:focus-visible {
   outline: none;
 }
 .chat-file-mention.ProseMirror-selectednode,
-.chat-plugin-mention.ProseMirror-selectednode {
+.chat-plugin-mention.ProseMirror-selectednode,
+.chat-conversation-mention.ProseMirror-selectednode {
   background: color-mix(in srgb, var(--accent) 14%, transparent);
   outline: none;
 }
@@ -2952,9 +2964,15 @@ html[data-focus-source="keyboard"] .kv-context-trigger:focus-visible {
   min-width: 0;
   max-width: 90%;
   justify-content: center;
-  flex-wrap: wrap;
-  overflow-wrap: anywhere;
+  flex-wrap: nowrap;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   text-align: center;
+}
+
+.chat-timeline-divider-content > svg {
+  flex-shrink: 0;
 }
 
 .chat-timeline-divider[role='group'] .chat-timeline-divider-content {
@@ -3221,7 +3239,6 @@ html[data-focus-source="keyboard"] .kv-context-trigger:focus-visible {
 [data-chat-density='compact'] .chat-message-list-inner { padding-inline: 20px; }
 [data-chat-density='compact'] .chat-markdown table { min-width: 0; }
 [data-chat-density='compact'] .chat-markdown :is(th, td) { padding-inline: 8px; }
-[data-chat-density='compact'] .chat-markdown a[href^='#reading-page-'] { white-space: nowrap; }
 
 /* HTML 预览全屏：沿用 kv-modal 外观，只放大尺寸。 */
 .kv-modal.kv-html-preview-full { display: none; flex-direction: column; gap: 6px; width: 92vw; max-width: 92vw; height: 90vh; max-height: 90vh; padding: 8px 12px 12px; }

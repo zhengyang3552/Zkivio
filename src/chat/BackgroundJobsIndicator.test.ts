@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { partitionTasks } from './backgroundTasks'
+import { partitionTasks } from './subagents/backgroundTasks'
 import type { BackgroundTaskInfo } from '../api/tauri'
 
 function task(over: Partial<BackgroundTaskInfo>): BackgroundTaskInfo {

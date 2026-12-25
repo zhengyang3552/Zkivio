@@ -77,6 +77,7 @@ impl LensRuntimeState {
             .cloned()
     }
 
+    #[cfg(test)]
     pub(crate) fn current_image_id(&self) -> Option<String> {
         self.lifecycle
             .lock()

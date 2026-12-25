@@ -42,9 +42,9 @@ import { isMac } from './platform'
 import { ProjectIcon } from './ProjectIcon'
 import { HighlightText } from './searchHighlight'
 import { dayBucket, dayBucketLabel, formatCompactAge, shortModelName } from './sessionLibrary/format'
-import { useDeviceSearch } from './useDeviceSearch'
-import type { DeviceDirectory } from './DeviceWorkbenchData'
-import type { NavigateDevice } from './SidebarDevices'
+import { useDeviceSearch } from './devices/useDeviceSearch'
+import type { DeviceDirectory } from './devices/DeviceWorkbenchData'
+import type { NavigateDevice } from './devices/SidebarDevices'
 import { DeviceEmblem } from '../components/DeviceGlyph'
 import type { ConversationSelectionScope } from './Sidebar'
 import { SwapTitle } from './SwapTitle'
@@ -343,20 +343,53 @@ export function ConversationSearchDialog({
     }
   }, [])
 
+  const activeScopeIds = useMemo(() => {
+    if (scope !== 'active') return ''
+    return [...new Set([...generatingConversationIds, ...(waitingConversations?.keys() ?? [])])].sort().join('\0')
+  }, [generatingConversationIds, scope, waitingConversations])
+
+  const backendScopeKey = useMemo(() => {
+    if (scope === 'all') return 'all'
+    if (scope === 'active') return `active:${activeScopeIds}`
+    if (scope === 'pinned') return 'pinned'
+    if (scope === 'bots') return `bots:${[...botByHomeId.keys()].sort().join('\0')}`
+    if (scope === 'projects') return `projects:${projects.map((project) => project.id).join('\0')}`
+    if (scope === 'sets') return `sets:${sets.map((set) => set.id).join('\0')}`
+    if (scope.startsWith('set:')) return `set:${scope.slice('set:'.length)}`
+    const project = projects.find((item) => item.id === scope.slice('project:'.length))
+    if (project) return `project:${project.id}\0${project.name}`
+    return 'empty'
+  }, [activeScopeIds, botByHomeId, projects, scope, sets])
+
   const backendScope = useMemo((): ConversationSearchScope | undefined => {
-    if (scope === 'all') return undefined
-    if (scope === 'active') {
-      return { kind: 'ids', ids: [...new Set([...generatingConversationIds, ...(waitingConversations?.keys() ?? [])])] }
+    if (backendScopeKey === 'all') return undefined
+    if (backendScopeKey.startsWith('active:')) {
+      const rest = backendScopeKey.slice('active:'.length)
+      return { kind: 'ids', ids: rest ? rest.split('\0') : [] }
     }
-    if (scope === 'pinned') return { kind: 'pinned' }
-    if (scope === 'bots') return { kind: 'bots', home_ids: [...botByHomeId.keys()] }
-    if (scope === 'projects') return { kind: 'projects', project_ids: projects.map(project => project.id) }
-    if (scope === 'sets') return { kind: 'sets', ids: sets.map(set => set.id) }
-    if (scope.startsWith('set:')) return { kind: 'sets', ids: [scope.slice('set:'.length)] }
-    const project = projects.find(project => project.id === scope.slice('project:'.length))
-    if (project) return { kind: 'project', id: project.id, name: project.name }
+    if (backendScopeKey === 'pinned') return { kind: 'pinned' }
+    if (backendScopeKey.startsWith('bots:')) {
+      const rest = backendScopeKey.slice('bots:'.length)
+      return { kind: 'bots', home_ids: rest ? rest.split('\0') : [] }
+    }
+    if (backendScopeKey.startsWith('projects:')) {
+      const rest = backendScopeKey.slice('projects:'.length)
+      return { kind: 'projects', project_ids: rest ? rest.split('\0') : [] }
+    }
+    if (backendScopeKey.startsWith('sets:')) {
+      const rest = backendScopeKey.slice('sets:'.length)
+      return { kind: 'sets', ids: rest ? rest.split('\0') : [] }
+    }
+    if (backendScopeKey.startsWith('set:')) {
+      return { kind: 'sets', ids: [backendScopeKey.slice('set:'.length)] }
+    }
+    if (backendScopeKey.startsWith('project:')) {
+      const rest = backendScopeKey.slice('project:'.length)
+      const sep = rest.indexOf('\0')
+      return { kind: 'project', id: rest.slice(0, sep), name: rest.slice(sep + 1) }
+    }
     return { kind: 'ids', ids: [] }
-  }, [botByHomeId, generatingConversationIds, projects, scope, sets, waitingConversations])
+  }, [backendScopeKey])
 
   useEffect(() => {
     setBackendResult(null)

@@ -173,6 +173,7 @@ type HotkeyErrorPayload = {
     | 'screenshot_replace'
     | 'screenshot_annotate'
     | 'lens'
+    | 'automation'
   hotkey: string
   raw?: string
 }
@@ -186,6 +187,7 @@ const SCOPE_KEY: Record<HotkeyErrorPayload['scope'], keyof typeof i18n.zh> = {
   screenshot_replace: 'hotkeyScopeScreenshotReplace',
   screenshot_annotate: 'annotateHotkeyLabel',
   lens: 'hotkeyScopeLens',
+  automation: 'hotkeyScopeAutomation',
 }
 
 const KIND_KEY: Record<HotkeyErrorPayload['kind'], keyof typeof i18n.zh> = {

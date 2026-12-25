@@ -1,3 +1,10 @@
+mod settings_store;
+#[cfg(feature = "desktop")]
+pub(crate) use settings_store::persist_settings;
+pub(crate) use settings_store::{
+    commit_settings, load_settings, settings_snapshot, update_settings, update_settings_in_memory,
+};
+
 use std::{
     path::PathBuf,
     sync::{
@@ -61,7 +68,6 @@ pub struct AppState {
     provider_runtime: crate::chat::provider_runtime::ProviderRuntimeState,
     /// MCP 会话池与持久化工具 schema 快照的领域句柄；内部索引只由 mcp 模块拥有。
     mcp_runtime: crate::mcp::McpRuntimeState,
-    pub(crate) note_catalog: crate::notes::NoteCatalog,
     /// Token usage ledger directory under app data. Model providers can append records
     /// without needing an AppHandle threaded through every call path.
     pub usage_dir: PathBuf,
@@ -98,6 +104,38 @@ pub struct AppState {
     pub(crate) automation_runs: crate::automation::AutomationRunState,
     /// 旁路提问流式请求的取消注册表。
     side_ask: crate::chat::commands::side_ask::SideAskState,
+}
+
+#[cfg(test)]
+fn install_hosts_for_test() {
+    crate::host_wiring::install_all_hosts();
+}
+
+impl kivio_tools::ShellToolRuntime for AppState {
+    fn playwright_extension_token(&self) -> String {
+        self.settings_read()
+            .chat_tools
+            .playwright_extension_token
+            .clone()
+    }
+
+    fn background_commands(
+        &self,
+    ) -> Arc<crate::native_tools::background_registry::BackgroundCommandRegistry> {
+        self.background_commands_handle()
+    }
+}
+
+impl kivio_tools::ShellToolRuntime for crate::host::State<'_, AppState> {
+    fn playwright_extension_token(&self) -> String {
+        self.inner().playwright_extension_token()
+    }
+
+    fn background_commands(
+        &self,
+    ) -> Arc<crate::native_tools::background_registry::BackgroundCommandRegistry> {
+        self.inner().background_commands()
+    }
 }
 
 impl AppState {
@@ -201,6 +239,8 @@ impl AppState {
         offline_models: std::sync::Arc<OfflineModelManager>,
         rapidocr: std::sync::Arc<RapidOcrClient>,
     ) -> Self {
+        #[cfg(test)]
+        install_hosts_for_test();
         let mcp_runtime = crate::mcp::McpRuntimeState::load(&usage_dir);
         let request_debug = crate::chat::request_debug::RequestDebugState::new(&usage_dir);
         let native_diagnostics = crate::external_agents::diagnostics::NativeDiagnostics::new(
@@ -235,7 +275,6 @@ impl AppState {
             mcp_runtime,
             usage_dir,
             usage_ledger: Default::default(),
-            note_catalog: Default::default(),
             http: http.into(),
             #[cfg(all(feature = "desktop", target_os = "macos"))]
             macos_ocr,
@@ -398,6 +437,7 @@ impl AppState {
         self.sub_agents.forget_conversation(conversation_id);
         for owner in owners {
             self.chat_runtime.forget_conversation(&owner);
+            self.chat_protocol.forget_conversation(&owner);
             self.chat_resources.forget(&owner);
             self.chat_interactions.forget_conversation(&owner);
         }
@@ -522,37 +562,8 @@ impl AppState {
     }
 
     #[cfg(test)]
-    pub(crate) async fn mcp_test_insert_session(
-        &self,
-        server_id: &str,
-        session: Arc<tokio::sync::Mutex<crate::mcp::manager::McpSession>>,
-    ) {
-        self.mcp_runtime
-            .get_or_insert_session(server_id, || session)
-            .await;
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn mcp_test_session(
-        &self,
-        server_id: &str,
-    ) -> Option<Arc<tokio::sync::Mutex<crate::mcp::manager::McpSession>>> {
-        self.mcp_runtime.session(server_id).await
-    }
-
-    #[cfg(test)]
     pub(crate) async fn mcp_test_sessions_empty(&self) -> bool {
         self.mcp_runtime.sessions_empty().await
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn mcp_test_session_count(&self) -> usize {
-        self.mcp_runtime.session_count().await
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn mcp_test_has_session(&self, server_id: &str) -> bool {
-        self.mcp_runtime.has_session(server_id).await
     }
 
     pub fn get_mcp_tool_snapshot(
@@ -595,7 +606,7 @@ impl crate::mcp::McpSettingsPersistence for AppState {
         server: &crate::settings::ChatMcpServer,
     ) {
         let Some(app) = sink else {
-            if let Err(error) = crate::settings::update_settings_in_memory(self, |settings| {
+            if let Err(error) = crate::state::update_settings_in_memory(self, |settings| {
                 crate::mcp::manager::apply_refreshed_auth_to_settings(settings, server);
                 Ok(())
             }) {
@@ -608,7 +619,7 @@ impl crate::mcp::McpSettingsPersistence for AppState {
         if !crate::mcp::manager::apply_refreshed_auth_to_settings(&mut probe, server) {
             return;
         }
-        if let Err(error) = crate::settings::update_settings(app, self, |settings| {
+        if let Err(error) = crate::state::update_settings(app, self, |settings| {
             crate::mcp::manager::apply_refreshed_auth_to_settings(settings, server);
             Ok(())
         }) {

@@ -55,6 +55,7 @@ export function isPlaceholderTitle(title: string | null | undefined): boolean {
 }
 
 const INLINE_IMAGE_REF_RE = /\[(?:图片|Image) #\d+\]/g
+const INLINE_CONVERSATION_MENTION_RE = /@\[([^\r\n\]]+)\]\(chat:[A-Za-z0-9_.:-]+\)/g
 
 /** 与 Rust `strip_inline_image_references` 对齐：去掉输入框插入的 `[图片 #1]` / `[Image #1]` 占位。 */
 export function stripInlineImageReferences(content: string): string {
@@ -68,7 +69,7 @@ export function conversationTitleSource(
   content: string,
   attachmentNames: readonly string[] = [],
 ): string {
-  const cleaned = stripInlineImageReferences(content)
+  const cleaned = stripInlineImageReferences(content).replace(INLINE_CONVERSATION_MENTION_RE, '@$1')
   if (cleaned) return cleaned
   const names = attachmentNames.filter(Boolean).join(', ')
   if (names) return `附件: ${names}`

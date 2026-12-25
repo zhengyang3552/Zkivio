@@ -2,14 +2,16 @@ import { act, cleanup, fireEvent, render, waitFor, within } from '@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import Lens from './Lens'
 import type { LensStreamPayload } from './api/tauri'
-import { i18n } from './components/i18n'
+import { __resetLazyLocalesForTest, ensureLocale, i18n, isLocaleLoaded } from './components/i18n'
 
 const mocks = vi.hoisted(() => ({
   capture: vi.fn(), readImage: vi.fn(), close: vi.fn(), takeSelection: vi.fn(),
   dialog: vi.fn(), saveImage: vi.fn(), ask: vi.fn(), commitImage: vi.fn(),
   streamListener: vi.fn(), handoff: vi.fn(), outerPosition: vi.fn(),
+  getSettings: vi.fn(),
   resetPayload: JSON.stringify({ frame: { x: 0, y: 0, width: 1280, height: 800 } }),
   sendToChatEnabled: false,
+  settingsLanguage: 'zh' as 'zh' | 'en',
 }))
 
 vi.mock('./chat/ChatMarkdown', () => ({ ChatMarkdown: ({ content }: { content: string }) => <div>{content}</div> }))
@@ -23,7 +25,7 @@ vi.mock('./lens/history', async importOriginal => ({
 }))
 vi.mock('@tauri-apps/plugin-dialog', () => ({ save: mocks.dialog }))
 vi.mock('./api/settingsCache', () => ({
-  getSettingsCached: async () => ({ settingsLanguage: 'zh', lens: { sendToChat: mocks.sendToChatEnabled }, screenshotTranslation: {} }),
+  getSettingsCached: () => mocks.getSettings(),
   setTranslateCardSizeCached: vi.fn(),
 }))
 vi.mock('./api/tauri', () => ({
@@ -80,6 +82,12 @@ describe('Lens content lifecycle', () => {
     mocks.ask.mockReset()
     mocks.handoff.mockReset()
     mocks.sendToChatEnabled = false
+    mocks.settingsLanguage = 'zh'
+    mocks.getSettings.mockReset().mockImplementation(async () => ({
+      settingsLanguage: mocks.settingsLanguage,
+      lens: { sendToChat: mocks.sendToChatEnabled },
+      screenshotTranslation: {},
+    }))
     mocks.commitImage.mockReset().mockResolvedValue(undefined)
     mocks.streamListener.mockReset().mockResolvedValue(() => {})
     mocks.outerPosition.mockReset().mockResolvedValue({ x: 0, y: 0 })
@@ -247,5 +255,66 @@ describe('Lens content lifecycle', () => {
       { role: 'user', content: 'question' },
       { role: 'assistant', content: scenario === 'error' ? expect.stringContaining('request failed') : 'streamed answer' },
     ])
+  })
+
+  it('resets surface via flushSync before settings reload completes and localizes multi-turn history label in English', async () => {
+    window.location.hash = '#lens?mode=chat'
+    mocks.settingsLanguage = 'en'
+    localStorage.setItem('kivio:lens-history:v1', JSON.stringify([
+      {
+        id: 'hist-en',
+        imageId: 'hist-en',
+        imagePreview: '',
+        appLabel: 'Docs',
+        messages: [
+          { role: 'user', content: 'First question' },
+          { role: 'assistant', content: 'First answer' },
+          { role: 'user', content: 'Follow up' },
+          { role: 'assistant', content: 'Second answer' },
+        ],
+        capturedFrame: null,
+        timestamp: Date.now(),
+      },
+    ]))
+    const { container } = render(<Lens />)
+    await act(async () => {})
+    await capture(container)
+    await waitFor(() => expect(container.querySelector('img[alt="snap"]')).not.toBeNull())
+
+    // Block settings reload on reopen: enterSelect must STILL synchronously clear the old image preview
+    const slowSettings = deferred<Record<string, unknown>>()
+    mocks.getSettings.mockReturnValueOnce(slowSettings.promise)
+    await act(async () => { window.dispatchEvent(new CustomEvent('lens:reset')) })
+    expect(container.querySelector('img[alt="snap"]')).toBeNull()
+
+    await act(async () => {
+      slowSettings.resolve({
+        settingsLanguage: 'en',
+        lens: { sendToChat: false },
+        screenshotTranslation: {},
+      })
+    })
+    fireEvent.click(within(container).getByRole('button', { name: i18n.en.lensHistory }))
+    expect(await within(container).findByText(/2 turns ·/)).toBeInTheDocument()
+    expect(within(container).queryByText(/2 轮/)).toBeNull()
+  })
+
+  it('loads the lazy English locale in standalone Lens without getting stuck in Chinese', async () => {
+    window.location.hash = '#lens?mode=chat'
+    mocks.settingsLanguage = 'en'
+    __resetLazyLocalesForTest()
+    expect(isLocaleLoaded('en')).toBe(false)
+    try {
+      const { container } = render(<Lens />)
+      await act(async () => {})
+      await capture(container)
+      await waitFor(() => {
+        expect(isLocaleLoaded('en')).toBe(true)
+        expect(within(container).getByRole('button', { name: 'History' })).toBeInTheDocument()
+      })
+      expect(container.querySelector('input')?.getAttribute('placeholder')).toBe('Ask anything...')
+    } finally {
+      await ensureLocale('en')
+    }
   })
 })

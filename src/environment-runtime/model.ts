@@ -1,6 +1,7 @@
 import type {
   DesktopSshEnvironmentTarget,
   ExecutionEnvironmentDescriptor,
+  RemoteSessionTier,
 } from '../api/environmentContracts'
 
 export type EnvironmentId = string
@@ -46,6 +47,7 @@ export type DirectConnectionProfile = {
   readonly label: string
   readonly httpBaseUrl: string
   readonly wsBaseUrl: string
+  readonly tlsFingerprint?: string
   readonly learned?: boolean
   readonly authorization?: 'kivio-link'
   readonly network?: 'tailscale'
@@ -220,6 +222,10 @@ export const DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS = 60_000
 export interface DirectDpopConnection {
   readonly connectionId: string
   readonly httpBaseUrl: string
+  /** Canonical remote HTTPS base URL for signing DPoP `htu` when `httpBaseUrl` points to a local pinned-TLS proxy. */
+  readonly dpopHttpBaseUrl?: string
+  readonly tlsFingerprint?: string
+  readonly pinnedTlsProxyId?: string
 }
 
 export type PreparedHttpAuthorization =
@@ -245,6 +251,10 @@ export interface PreparedConnection {
   readonly environmentId: EnvironmentId
   readonly label: string
   readonly httpBaseUrl: string
+  /** Canonical remote HTTPS base URL for DPoP `htu` signing when `httpBaseUrl` points to a local pinned-TLS proxy. */
+  readonly dpopBaseUrl?: string
+  readonly tlsFingerprint?: string
+  readonly pinnedTlsProxyId?: string
   readonly socketUrl: string
   readonly httpAuthorization: PreparedHttpAuthorization
   readonly target: ConnectionTarget
@@ -313,7 +323,7 @@ export function connectionProjectionPhase(
 /**
  * 3-Bucket Ownership Split:
  * 1. Environment-Owned: conversations, sets, projects, bots, ImGateway channels, scheduled tasks, automations, settings CAS.
- * 2. Host-Physical: Lens, screenshot OCR, replace translation, desktop pet, global shortcuts, native voice helper.
+ * 2. Host-Physical: Lens, screenshot OCR, replace translation, global shortcuts.
  * 3. Client-Local: connection catalog, route order, DPoP keypair, UI theme/font scale, load-balancing weights.
  */
 export type EnvironmentOwnershipBucket = 'environment-owned' | 'host-physical' | 'client-local'
@@ -336,10 +346,26 @@ export function supportsHostPhysicalFeatures(
   return descriptor?.capabilities.hostPhysicalTools !== false
 }
 
-export function supportsNativeVoiceHelper(
-  target: ConnectionTarget | null | undefined,
-  descriptor?: ExecutionEnvironmentDescriptor | null,
-): boolean {
-  if (!target || target.kind !== 'PrimaryLocal') return false
-  return descriptor?.capabilities.nativeVoiceHelper !== false
+/**
+ * Safe fallback tier derived from connection authorization when talking to a
+ * host whose WS `hello` frame omits `sessionTier`.
+ */
+export function deriveFallbackSessionTier(
+  authorization: PreparedHttpAuthorization | null | undefined,
+): RemoteSessionTier {
+  if (!authorization) return 'session_basic'
+  switch (authorization.kind) {
+    case 'LocalDaemon':
+      return 'local_admin'
+    case 'Dpop':
+      return 'owner_full_device'
+    case 'SameOriginCookie':
+      return 'session_basic'
+    case 'Bearer':
+      return 'scoped'
+  }
+}
+
+export function hasFullDeviceAccess(tier: RemoteSessionTier | null | undefined): boolean {
+  return tier === 'local_admin' || tier === 'owner_full_device'
 }

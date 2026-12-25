@@ -31,9 +31,9 @@
 | 批次 | 现有位置 → 目标负责人 | 要删除或停止的行为 | 验收与回退 |
 | --- | --- | --- | --- |
 | 2 · 宿主唯一写入 | [启动入口](../../../src-tauri/src/lib.rs)、[目录所有权](../../../crates/kivio-host-core/src/ownership.rs) → 取得所有权的后端做恢复，客户端只连接 | 复用窗口启动时的任务恢复写入，前端持有的长期管理凭据 | 真实守护进程运行定时任务和编排消息，重开桌面两次，状态不变、调度不重复。验证撤销和失锁。回退时禁用有问题的复用写路径，允许继续使用原宿主 |
-| 3 · 宿主受理和恢复 | [远程入口](../../../src-tauri/src/remote_web/server.rs)、[回执记录](../../../crates/kivio-host-core/src/shell.rs)、[对话仓库](../../../src-tauri/src/chat/repository.rs) → 业务负责人确认是否已产生效果 | 依赖“先查再执行”做唯一去重，客户端盲目超时重放 | 同编号并发发送只产生一份业务结果。故障注入覆盖受理前、落盘后、回执前、返回后。旧端不支持时停止自动重试，保留可查询记录 |
-| 4 · 独立编程任务 | [文件工具](../../../src-tauri/src/native_tools/files.rs)、[Shell](../../../src-tauri/src/native_tools/shell.rs) → 共享文件与执行行为，现有宿主授权 | 依赖完整桌面状态才能执行基础编程任务，以及实验期间产生的第二份工具逻辑 | [独立消费端](../../../tests/fixtures/agent-sdk-consumer/)与桌面完成同一修复，拒绝、取消、重开均正确。按工具逐个迁移，未通过者保留原入口 |
-| 5 · 代理能力和委托 | [适配器注册](../../../src-tauri/src/external_agents/registry.rs)、[编排队列](../../../src-tauri/src/chat/orchestration_queue.rs) → 适配器声明能力，编排层管理任务 | 应用中重复的协议猜测、按名称决定可否操作的散落分支 | 完成 CLI → CLI、内置 → CLI、CLI → 内置三条路径。目标忙、等待审批、引导不支持、中断、重启均可解释。不支持的动作单独关闭，原生会话绑定保留 |
+| 3 · 宿主受理和恢复 | [远程入口](../../../crates/kivio-remote/src/remote_web/server.rs)、[回执记录](../../../crates/kivio-host-core/src/shell.rs)、[对话仓库](../../../src-tauri/src/chat/repository.rs) → 业务负责人确认是否已产生效果 | 依赖“先查再执行”做唯一去重，客户端盲目超时重放 | 同编号并发发送只产生一份业务结果。故障注入覆盖受理前、落盘后、回执前、返回后。旧端不支持时停止自动重试，保留可查询记录 |
+| 4 · 独立编程任务 | [文件工具](../../../crates/kivio-tools/src/native_tools/files.rs)、[Shell](../../../crates/kivio-tools/src/native_tools/shell.rs) → 共享文件与执行行为，现有宿主授权 | 依赖完整桌面状态才能执行基础编程任务，以及实验期间产生的第二份工具逻辑 | [独立消费端](../../../tests/fixtures/agent-sdk-consumer/)与桌面完成同一修复，拒绝、取消、重开均正确。按工具逐个迁移，未通过者保留原入口 |
+| 5 · 代理能力和委托 | [适配器注册](../../../crates/kivio-external-agents/src/registry.rs)、[编排队列](../../../src-tauri/src/chat/orchestration_queue.rs) → 适配器声明能力，编排层管理任务 | 应用中重复的协议猜测、按名称决定可否操作的散落分支 | 完成 CLI → CLI、内置 → CLI、CLI → 内置三条路径。目标忙、等待审批、引导不支持、中断、重启均可解释。不支持的动作单独关闭，原生会话绑定保留 |
 | 6 · 指名跨机 Bot | [已有连接](../../../src-tauri/src/app_mcp/peers.rs)和[私聊](../../../src-tauri/src/bots/direct.rs) → 发送端管原话题，接收端管实际执行 | 用名字定位、把连接成功当作接收、把停止等待当作远程停止等做法均不引入 | 手机直控 B，A 委托 B，断开后恢复同一往来。回退仅关闭新跨机投递，既有本地私聊和待确认记录可查看 |
 | 7 · 云端和桌面解耦 | [独立宿主](standalone-host.md)与桌面复用服务生命周期，桌面只安装自身能力 | 无头启动对 GUI 环境和本机辅助模块的不必要要求 | Linux 无显示服务冷启动，Bot C 完成任务、重启恢复，桌面未启动时仍能访问。保留本机和直连路径，云端停用不影响本地 Bot |
 

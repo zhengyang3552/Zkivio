@@ -1,13 +1,16 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { resetClientCacheDbForTests } from '../utils/clientCacheDb'
 import type { ConnectionCatalogEntry } from './model'
 import type { EnvironmentRpcSession } from './session'
 import { setListScrolling } from './scrollIdle'
 import {
+  createBrowserEnvironmentCacheStorage,
   createBrowserShellCacheStorage,
   EnvironmentShellController,
   SHELL_SYNC_WATCHDOG_TIMEOUT_MS,
   type ShellCacheStorage,
 } from './shellState'
+import { normalizeShellSnapshot } from './shellReducer'
 import { EnvironmentSupervisor } from './supervisor'
 
 const environmentId = 'host'
@@ -65,6 +68,7 @@ function route() {
 const disposals: (() => void)[] = []
 afterEach(() => {
   for (const dispose of disposals.splice(0)) dispose()
+  resetClientCacheDbForTests()
   vi.useRealTimers()
 })
 
@@ -270,19 +274,97 @@ describe('Shell stream recovery on the host protocol', () => {
 
   it('does not persist a queued cache write after disposal', async () => {
     const setItem = vi.fn()
-    vi.stubGlobal('localStorage', { getItem: () => null, setItem })
+    vi.stubGlobal('localStorage', { getItem: () => null, setItem, removeItem: vi.fn() })
     try {
-      const { controller, first } = await setup(createBrowserShellCacheStorage())
+      const cache = createBrowserShellCacheStorage()
+      const { controller, first } = await setup(cache)
       setListScrolling(true)
       first.emit(snapshot(10))
       controller.dispose()
       setListScrolling(false)
       await vi.advanceTimersByTimeAsync(0)
       expect(setItem).not.toHaveBeenCalled()
+      expect(await cache.load(environmentId)).toBeNull()
     } finally {
       setListScrolling(false)
       vi.unstubAllGlobals()
     }
+  })
+
+  it('migrates legacy localStorage shell cache once and removes the legacy key', async () => {
+    const legacy = new Map<string, string>()
+    const legacyOrigin = {
+      serverVersion: '4.0.9',
+      databaseMigration: 12,
+      omitIdleSubagents: true,
+      omitOlderSettled: true,
+      snapshotAt: 1_700_000_000_000,
+    }
+    legacy.set(
+      'kivio:shell-cache:legacy-env',
+      JSON.stringify({
+        schemaVersion: 1,
+        environmentId: 'legacy-env',
+        snapshot: normalizeShellSnapshot({ snapshotSequence: 77, threads: [{ id: 't-legacy', title: 'Legacy' }] }),
+        origin: legacyOrigin,
+      }),
+    )
+    const setItem = vi.fn((key: string, value: string) => {
+      legacy.set(key, value)
+    })
+    const removeItem = vi.fn((key: string) => {
+      legacy.delete(key)
+    })
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => legacy.get(key) ?? null,
+      setItem,
+      removeItem,
+    })
+
+    try {
+      const cache = createBrowserShellCacheStorage()
+      const migrated = await cache.load('legacy-env')
+      expect(migrated?.snapshot.snapshotSequence).toBe(77)
+      expect(migrated?.origin).toEqual(legacyOrigin)
+      expect(removeItem).toHaveBeenCalledWith('kivio:shell-cache:legacy-env')
+      expect(legacy.has('kivio:shell-cache:legacy-env')).toBe(false)
+      expect(setItem).not.toHaveBeenCalled()
+
+      // Second read comes purely from the migrated client cache without touching localStorage again.
+      const second = await cache.load('legacy-env')
+      expect(second?.snapshot.snapshotSequence).toBe(77)
+      expect(setItem).not.toHaveBeenCalled()
+
+      // Saving a new snapshot never writes back to localStorage.
+      await cache.save('legacy-env', normalizeShellSnapshot({ snapshotSequence: 80 }), legacyOrigin)
+      expect(setItem).not.toHaveBeenCalled()
+      expect((await cache.load('legacy-env'))?.snapshot.snapshotSequence).toBe(80)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('persists server-config, thread snapshots, and vcs-refs via browser environment cache storage', async () => {
+    const envCache = createBrowserEnvironmentCacheStorage()
+    await envCache.saveServerConfig('env-x', { serverVersion: '4.1.0' })
+    await envCache.saveThread('env-x', 'thread-1', { id: 'thread-1', title: 'Compact' })
+    await envCache.saveVcsRefs('env-x', '/repo/a', { branches: ['main'] })
+    await envCache.saveVcsRefs('env-x', '/repo/b', { branches: ['dev'] })
+    await envCache.saveVcsRefs('env-y', '/repo/a', { branches: ['other'] })
+
+    expect(await envCache.loadServerConfig('env-x')).toEqual({ serverVersion: '4.1.0' })
+    expect(await envCache.loadThread('env-x', 'thread-1')).toEqual({ id: 'thread-1', title: 'Compact' })
+    expect(await envCache.loadVcsRefs('env-x', '/repo/a')).toEqual({ branches: ['main'] })
+
+    await envCache.clearVcsRefs('env-x')
+    expect(await envCache.loadVcsRefs('env-x', '/repo/a')).toBeNull()
+    expect(await envCache.loadVcsRefs('env-x', '/repo/b')).toBeNull()
+    expect(await envCache.loadVcsRefs('env-y', '/repo/a')).toEqual({ branches: ['other'] })
+    expect(await envCache.loadServerConfig('env-x')).toEqual({ serverVersion: '4.1.0' })
+
+    await envCache.clearEnvironment('env-x')
+    expect(await envCache.loadServerConfig('env-x')).toBeNull()
+    expect(await envCache.loadThread('env-x', 'thread-1')).toBeNull()
   })
 
   it('forgets the saved list before re-pairing and cancels writes still waiting for idle', async () => {

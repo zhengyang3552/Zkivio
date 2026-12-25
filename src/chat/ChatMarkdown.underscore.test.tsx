@@ -1,7 +1,7 @@
 import { render, waitFor } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 import { ChatMarkdown } from './ChatMarkdown'
-import { MarkdownStreamingContext } from './markdownStreaming'
+import { MarkdownStreamingContext } from './markdown/markdownStreaming'
 
 function renderMarkdown(content: string, streaming = false) {
   return render(

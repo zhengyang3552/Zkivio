@@ -284,6 +284,88 @@
   color: var(--text);
 }
 
+/* Collapsed compact Bots dock & lightweight status indicators */
+.kv-bot-dock-avatar {
+  position: relative;
+  display: inline-flex;
+  width: 26px;
+  height: 26px;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  transition:
+    transform var(--kv-dur-fast) var(--kv-ease-spring),
+    background-color var(--kv-dur-fast) var(--kv-ease-out);
+}
+
+.kv-bot-dock-avatar:hover:not(:disabled) {
+  transform: translateY(-1px) scale(1.07);
+  background-color: color-mix(in srgb, var(--text) 5%, transparent);
+  z-index: 6;
+}
+
+.kv-bot-dock-expand-count {
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.kv-bot-dock-expand-count.has-alert {
+  color: var(--warning);
+}
+
+.kv-bot-avatar-badge {
+  position: absolute;
+  top: -2px;
+  right: -2px;
+  z-index: 4;
+  display: inline-flex;
+  min-width: 13px;
+  height: 13px;
+  align-items: center;
+  justify-content: center;
+  padding: 0 3px;
+  border-radius: 999px;
+  border: 1.5px solid var(--theme-surface-soft);
+  background-color: var(--warning);
+  color: var(--text-onaccent, #ffffff);
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+
+.kv-bot-run-dot {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  z-index: 4;
+  box-sizing: content-box;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  border: 1.5px solid var(--theme-surface-soft);
+  background-color: var(--success);
+  pointer-events: none;
+  animation: kv-bot-run-pulse 2s ease-in-out infinite;
+}
+
+.kv-bot-wait-dot {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  z-index: 4;
+  box-sizing: content-box;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  border: 1.5px solid var(--theme-surface-soft);
+  background-color: var(--warning);
+}
+
 .kv-bot-count-pill {
   display: inline-flex;
   min-width: 18px;
@@ -303,14 +385,13 @@
 .kv-bot-row-trailing {
   position: relative;
   display: flex;
-  min-width: 28px;
   height: 24px;
   flex-shrink: 0;
   align-items: center;
   justify-content: center;
 }
 
-.kv-bot-row-meta {
+.kv-bot-row-meta:not(:empty) {
   display: inline-flex;
   min-width: 28px;
   height: 24px;
@@ -441,6 +522,16 @@ button:hover > .kv-bot-avatar-momo .kv-bot-momo-eyes {
 @keyframes kv-bot-spin {
   to {
     transform: rotate(360deg);
+  }
+}
+
+@keyframes kv-bot-run-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--success) 42%, transparent);
+  }
+  55% {
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--success) 0%, transparent);
   }
 }
 
@@ -984,10 +1075,12 @@ button:hover > .kv-bot-avatar-momo .kv-bot-momo-eyes {
   .kv-bot-popover-in,
   .kv-bot-drop-overlay,
   .kv-bot-progress::after,
-  .kv-bot-spin {
+  .kv-bot-spin,
+  .kv-bot-run-dot {
     animation: none !important;
   }
 
+  .kv-bot-dock-avatar,
   .kv-bot-collapse,
   .kv-bot-collapse-body,
   .kv-bot-segment-thumb,

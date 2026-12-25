@@ -87,6 +87,15 @@ impl BotToolScope {
                 |bot| bot.tool_policy,
             )
     }
+
+    pub(crate) fn effective_approval<'a>(&self, fallback: &'a str) -> &'a str {
+        match self.current_policy().approval_policy.as_str() {
+            "auto" => "auto",
+            "readonly_auto_sensitive_confirm" => "readonly_auto_sensitive_confirm",
+            "always_confirm" => "always_confirm",
+            _ => fallback,
+        }
+    }
 }
 
 pub struct ToolExecutionContext<'a> {
@@ -152,6 +161,19 @@ pub trait ApplicationHost: AgentHost {
     }
 
     fn set_auto_compact_failures(&self, _conversation_id: &str, _failures: u32) {}
+
+    fn auto_compact_failures_for_target(&self, conversation_id: &str, _target: &str) -> u32 {
+        self.auto_compact_failures(conversation_id)
+    }
+
+    fn set_auto_compact_failures_for_target(
+        &self,
+        conversation_id: &str,
+        _target: &str,
+        failures: u32,
+    ) {
+        self.set_auto_compact_failures(conversation_id, failures);
+    }
 
     fn tool_execution_hooks_active(&self) -> bool {
         false
@@ -327,11 +349,7 @@ async fn before_tool_call(
         && tool.is_read_only_tool()
     {
         let arguments = &call.arguments;
-        if tool.name == "read"
-            && arguments["path"]
-                .as_str()
-                .is_some_and(|p| p.starts_with("tool://"))
-        {
+        if tool.name == "read" && is_virtual_read_call(arguments) {
             needs_consent = false;
         } else if matches!(tool.name.as_str(), "read" | "ls" | "grep") {
             if let Some(workspace) = dispatcher.read_workspace(ctx).await {
@@ -631,10 +649,41 @@ pub fn validate_tool_arguments(tool: &ChatToolDefinition, arguments: &Value) -> 
     crate::chat::tools::schema::validate_arguments(&tool.input_schema, arguments)
 }
 
-/// Sentinel for tools that enforce their own wait or timeout.
-const NO_OUTER_TOOL_TIMEOUT: u64 = u64::MAX;
+fn is_virtual_read_uri(path: &str) -> bool {
+    let trimmed = path.trim();
+    ["tool://", "agent://", "history://", "mcp://", "proc://"]
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+}
 
-fn effective_tool_timeout_ms(
+fn is_virtual_read_call(arguments: &Value) -> bool {
+    if arguments["artifact_ids"]
+        .as_array()
+        .is_some_and(|ids| !ids.is_empty())
+    {
+        return false;
+    }
+    let single = arguments["path"]
+        .as_str()
+        .filter(|path| !path.trim().is_empty());
+    let mut paths = single
+        .into_iter()
+        .chain(
+            arguments["paths"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|path| !path.trim().is_empty()),
+        )
+        .peekable();
+    paths.peek().is_some() && paths.all(is_virtual_read_uri)
+}
+
+/// Sentinel for tools that enforce their own wait or timeout.
+pub(crate) const NO_OUTER_TOOL_TIMEOUT: u64 = u64::MAX;
+
+pub(crate) fn effective_tool_timeout_ms(
     settings: &Settings,
     tool: &ChatToolDefinition,
     arguments: &Value,
@@ -645,7 +694,7 @@ fn effective_tool_timeout_ms(
 }
 
 /// 超时错误给模型用：含工具名、时限、简短参数摘要与可执行建议（避免只回一句「超时」）。
-fn format_tool_timeout_error(
+pub(crate) fn format_tool_timeout_error(
     tool: &ChatToolDefinition,
     timeout_ms: u64,
     arguments: &Value,

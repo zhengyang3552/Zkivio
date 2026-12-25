@@ -75,6 +75,7 @@ export function AgentSidebar({
           const maintenance = deriveCliMaintenance(agent, getCliInstallInfo(agent.id))
           const job = getCliInstallJob(agent.id)
           const waitLabel = cliInstallWaitLabel(job, agent.name, t)
+          const statusLabel = waitLabel ?? (job.running ? t.externalAgentsInstalling : null)
           const selected = agent.id === selectedId
           const off = disabled || !agent.available
           return (
@@ -97,7 +98,7 @@ export function AgentSidebar({
                       <span className="kv-cli-nav-version">{maintenance.localVersion}</span>
                     )}
                     {job.running ? (
-                      <span className="kv-cli-updating-dot" aria-label={waitLabel ?? t.externalAgentsInstalling} />
+                      <span className="kv-cli-updating-dot" aria-label={statusLabel ?? t.externalAgentsInstalling} />
                     ) : (
                       !off &&
                       maintenance.state === 'outdated' && (
@@ -113,7 +114,9 @@ export function AgentSidebar({
                       )
                     )}
                   </span>
-                  <span className={`kv-cli-nav-sub ${attention ? 'warn' : ''}`}>{waitLabel ?? summary}</span>
+                  <span className={`kv-cli-nav-sub ${!statusLabel && attention ? 'warn' : ''}`}>
+                    {statusLabel ?? summary}
+                  </span>
                 </span>
               </button>
               {agent.available && (

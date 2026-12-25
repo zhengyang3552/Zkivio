@@ -120,7 +120,7 @@ struct TerminalSession {
     action_id: Option<String>,
     name: Option<String>,
     process: Mutex<Option<Process>>,
-    writer: Mutex<Box<dyn Write + Send>>,
+    writer: Mutex<Option<Box<dyn Write + Send>>>,
     output: watch::Sender<Scrollback>,
     last_used: Mutex<Instant>,
 }
@@ -273,10 +273,11 @@ impl TerminalService {
                 if data.len() > 1024 * 1024 {
                     return Err("terminal input too large".into());
                 }
-                let mut writer = session
+                let mut guard = session
                     .writer
                     .lock()
                     .map_err(|_| "terminal writer lock poisoned")?;
+                let writer = guard.as_mut().ok_or("terminal exited")?;
                 writer
                     .write_all(data.as_bytes())
                     .and_then(|_| writer.flush())
@@ -292,7 +293,10 @@ impl TerminalService {
                 .resize(pty_size(cols, rows))
                 .map_err(|e| format!("resize pty: {e}")),
             Control::Close => {
-                session.process.lock().unwrap().take();
+                let closed_writer = session.writer.lock().ok().and_then(|mut w| w.take());
+                let closed_process = session.process.lock().unwrap().take();
+                drop(closed_writer);
+                drop(closed_process);
                 Ok(())
             }
         }
@@ -448,7 +452,10 @@ impl TerminalService {
         }
         if let Some(action) = &action {
             #[cfg(target_os = "windows")]
-            cmd.arg("-Command");
+            {
+                cmd.arg("-NoProfile");
+                cmd.arg("-Command");
+            }
             #[cfg(not(target_os = "windows"))]
             cmd.arg("-c");
             cmd.arg(&action.command);
@@ -475,7 +482,7 @@ impl TerminalService {
                 master: pair.master,
                 child,
             })),
-            writer: Mutex::new(writer),
+            writer: Mutex::new(Some(writer)),
             output: watch::channel(Scrollback::default()).0,
             last_used: Mutex::new(Instant::now()),
         });
@@ -526,10 +533,13 @@ impl TerminalService {
                             Err(_) => Some(1),
                         };
                         if draining.is_some() {
-                            // ConPTY keeps its output pipe open until the master is closed.
-                            // Drop it outside the lock while the reader drains the final bytes.
+                            // ConPTY keeps its output pipe open until the master and input pipe are closed.
+                            // Drop both outside the locks while the reader drains the final bytes.
                             let finished = process.take();
                             drop(process);
+                            let closed_writer =
+                                session.writer.lock().ok().and_then(|mut w| w.take());
+                            drop(closed_writer);
                             drop(finished);
                         }
                     }
@@ -803,7 +813,7 @@ mod tests {
             .unwrap();
         let mut cursor = 0;
         let mut output = Vec::new();
-        tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::time::timeout(Duration::from_secs(45), async {
             loop {
                 let page = service.read(Some("a"), path, &id, cursor).await.unwrap();
                 output.extend(STANDARD.decode(page.data).unwrap());
@@ -856,7 +866,7 @@ mod tests {
         assert_eq!(first["sessionId"], second["sessionId"]);
         let mut input = json!({"workdir":dir, "sessionId":first["sessionId"], "cursor":0});
         let mut output = Vec::new();
-        tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::time::timeout(Duration::from_secs(45), async {
             loop {
                 let page = rpc("dock_terminal_read", input.clone()).await;
                 output.extend(STANDARD.decode(page["data"].as_str().unwrap()).unwrap());

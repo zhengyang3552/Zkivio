@@ -12,6 +12,8 @@ if args == ["--version"]:
 if args == ["models"]:
     print("fixture-model")
     sys.exit(0)
+while len(args) >= 2 and args[0] == "--cli_log_file":
+    args = args[2:]
 assert args and args[0] == "acp", args
 
 root = Path(__file__).parent

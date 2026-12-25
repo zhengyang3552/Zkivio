@@ -40,6 +40,9 @@ pub struct ContextPreparation {
 
 pub trait PolicyProgress: Send + Sync {
     fn compaction(&self, phase: &str, trigger: Option<&str>, boundary: Option<CompactionFact<'_>>);
+    fn compaction_failed(&self, trigger: Option<&str>, _error: Option<&str>) {
+        self.compaction("failed", trigger, None);
+    }
     fn context_reset(&self, window: Option<u64>);
 }
 

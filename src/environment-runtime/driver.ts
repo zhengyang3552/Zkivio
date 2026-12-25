@@ -24,6 +24,7 @@ import {
   credentialConnectionId,
   routeHttpBaseUrl,
   routeKeepsItsHost,
+  routeTlsFingerprint,
   sendsTokenInClear,
   usableRoutes,
 } from './routes'
@@ -283,23 +284,37 @@ export function createConnectionDriver(options: CreateConnectionDriverOptions): 
   const checkTimeoutMs = options.checkTimeoutMs ?? ROUTE_CHECK_TIMEOUT_MS
 
   const checkDescriptor = async (
-    httpBaseUrl: string,
+    canonicalHttpBaseUrl: string,
+    transportHttpBaseUrl: string,
     environmentId: string,
     keepsItsHost: boolean,
+    tlsFingerprint?: string,
+    pinnedTlsProxyId?: string,
     signal?: AbortSignal,
   ): Promise<RouteCheck> => {
     try {
       const descriptor = await fetchEnvironmentDescriptor({
-        httpBaseUrl,
+        httpBaseUrl: transportHttpBaseUrl,
         timeoutMs: checkTimeoutMs,
         fetchImpl: fetchFn,
         signal,
       })
       if (signal?.aborted) return 'silent'
-      auth.rememberCheckedDescriptor(httpBaseUrl, descriptor, keepsItsHost)
+      auth.rememberCheckedDescriptor(canonicalHttpBaseUrl, descriptor, keepsItsHost, tlsFingerprint)
       return descriptor.environmentId === environmentId ? 'answered' : 'silent'
-    } catch {
-      if (!signal?.aborted) auth.rememberCheckedDescriptor(httpBaseUrl, null, keepsItsHost)
+    } catch (err) {
+      if (!signal?.aborted) {
+        auth.rememberCheckedDescriptor(canonicalHttpBaseUrl, null, keepsItsHost, tlsFingerprint)
+        if (
+          tlsFingerprint &&
+          (!(err instanceof ConnectionTransientError) ||
+            err.reason === 'network' ||
+            err.reason === 'transport' ||
+            err.reason === 'timeout')
+        ) {
+          auth.invalidatePinnedTlsProxy(canonicalHttpBaseUrl, tlsFingerprint, pinnedTlsProxyId)
+        }
+      }
       return 'silent'
     }
   }
@@ -311,10 +326,26 @@ export function createConnectionDriver(options: CreateConnectionDriverOptions): 
   ): Promise<RouteCheck> => {
     const httpBaseUrl = routeHttpBaseUrl(route)
     if (httpBaseUrl === null) return 'unchecked'
+    const tlsFingerprint = routeTlsFingerprint(route)
+    let transportHttpBaseUrl = httpBaseUrl
+    let pinnedTlsProxyId: string | undefined
+    if (tlsFingerprint) {
+      try {
+        const proxy = await auth.resolvePinnedTlsProxy(httpBaseUrl, tlsFingerprint)
+        if (signal?.aborted) return 'silent'
+        transportHttpBaseUrl = proxy.localHttpBaseUrl
+        pinnedTlsProxyId = proxy.proxyId
+      } catch {
+        return 'silent'
+      }
+    }
     return checkDescriptor(
       httpBaseUrl,
+      transportHttpBaseUrl,
       entry.target.environmentId,
       routeKeepsItsHost(route),
+      tlsFingerprint,
+      pinnedTlsProxyId,
       signal,
     )
   }
@@ -392,12 +423,22 @@ export function createConnectionDriver(options: CreateConnectionDriverOptions): 
             via: 'direct',
           })
         }
+        const tlsFingerprint = routeTlsFingerprint(route)
         if (route.profile.authorization === 'kivio-link') {
+          if (sendsTokenInClear([], route)) {
+            throw new ConnectionBlockedError({
+              reason: 'configuration',
+              detail: 'Refusing to send Kivio Link credentials over plain HTTP outside Tailscale.',
+              hop: 'device',
+              via: 'direct',
+            })
+          }
           const authorized = await auth.authorizeKivioLinkDpop({
             expectedEnvironmentId: route.target.environmentId,
             directEndpoint: {
               httpBaseUrl: route.profile.httpBaseUrl,
               wsBaseUrl: route.profile.wsBaseUrl,
+              ...(tlsFingerprint ? { tlsFingerprint } : {}),
             },
             signal,
           })
@@ -409,6 +450,7 @@ export function createConnectionDriver(options: CreateConnectionDriverOptions): 
           connectionId: credentialId,
           httpBaseUrl: route.profile.httpBaseUrl,
           wsBaseUrl: route.profile.wsBaseUrl,
+          ...(tlsFingerprint ? { tlsFingerprint } : {}),
           signal,
         })
         return { ...authorized, target: route.target }
@@ -464,9 +506,24 @@ export function createConnectionDriver(options: CreateConnectionDriverOptions): 
           routeSignal.throwIfAborted()
 
           const renewalAbort = new AbortController()
+          const dpopDirectConnection =
+            prepared.httpAuthorization.kind === 'Dpop'
+              ? prepared.httpAuthorization.directConnection
+              : undefined
+          const refreshHttpAuthorization =
+            prepared.httpAuthorization.kind === 'Dpop'
+              ? (rejectedAccessToken?: string, refreshSignal?: AbortSignal) =>
+                  auth.refreshDpopAuthorization({
+                    environmentId: prepared.environmentId,
+                    directConnection: dpopDirectConnection,
+                    rejectedAccessToken,
+                    signal: refreshSignal,
+                  })
+              : undefined
           const session = openEnvironmentRpcSession({
             prepared,
             auth,
+            refreshHttpAuthorization,
             createWebSocket: options.createWebSocket,
             fetchImpl: fetchFn,
             pingIntervalMs: options.pingIntervalMs,
@@ -532,10 +589,14 @@ export function createConnectionDriver(options: CreateConnectionDriverOptions): 
     },
 
     async checkHost(prepared, signal) {
+      const canonicalHttpBaseUrl = prepared.dpopBaseUrl ?? prepared.httpBaseUrl
       return checkDescriptor(
+        canonicalHttpBaseUrl,
         prepared.httpBaseUrl,
         prepared.environmentId,
-        prepared.httpBaseUrl.startsWith('https:'),
+        Boolean(prepared.tlsFingerprint) || canonicalHttpBaseUrl.startsWith('https:'),
+        prepared.tlsFingerprint,
+        prepared.pinnedTlsProxyId,
         signal,
       )
     },

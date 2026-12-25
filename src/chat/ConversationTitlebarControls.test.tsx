@@ -1,19 +1,25 @@
 import { fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { selectEnvironmentView } from '../api/environmentView'
+import { beginConversationTransition, invalidateConversationTransition } from './conversationTransitionStore'
+import { SidebarCatalogContext, type SidebarDirectory } from './devices/useSidebarDevices'
 import { ConversationTitlebarControls } from './ConversationTitlebarControls'
 import { ChatDockTabContext } from './dock/dockPreview'
 import { setBotsSnapshotLocal } from './bots/botsStore'
 import type { BotSummary } from '../api/botContracts'
 import { chatApi } from './api'
 
-vi.mock('./api', () => ({ chatApi: { getBranches: vi.fn() } }))
+vi.mock('./api', () => ({
+  BUILTIN_AGENT_RUNTIME: { kind: 'builtin', externalAgentId: null, externalModel: null, externalReasoning: null },
+  chatApi: { getBranches: vi.fn() },
+}))
 
 vi.mock('./AgentModelPicker', () => ({
   AgentModelPicker: ({ agentRuntime, locked }: { agentRuntime: { kind: string }; locked: boolean }) => (
     <div data-testid="agent-model-picker" data-kind={agentRuntime.kind} data-locked={String(locked)} />
   ),
 }))
-vi.mock('./PermissionPicker', () => ({
+vi.mock('./composer/PermissionPicker', () => ({
   PermissionPicker: () => <div data-testid="permission" />,
 }))
 vi.mock('./ExternalCliAccount', () => ({
@@ -183,5 +189,56 @@ describe('ConversationTitlebarControls', () => {
     const fallbackPill = container.querySelector('[data-bot-titlebar-pill]')
     expect(fallbackPill).toBeTruthy()
     expect(fallbackPill?.textContent).toContain('临时话题')
+  })
+
+  it('uses the shell thread hint during pending loads and aligns workspace visibility with the target runtime', () => {
+    selectEnvironmentView('win', false, {})
+    beginConversationTransition('remote-chat')
+    const catalogValue = {
+      catalog: [{
+        environmentId: 'win',
+        label: 'Windows',
+        online: true,
+        ready: true,
+        snapshot: {
+          snapshotSequence: 1,
+          projects: [],
+          sets: [],
+          bots: [],
+          threads: [{
+            id: 'remote-chat',
+            title: 'Quick chat',
+            runtimeKind: 'chat',
+            providerId: 'openai',
+            model: 'gpt-5',
+            createdAt: 1,
+            updatedAt: 1,
+          }],
+          archivedThreads: [],
+        },
+        pending: [],
+        tasks: [],
+        loading: false,
+        partial: false,
+      }],
+    } as unknown as SidebarDirectory
+    try {
+      const { getByTestId, queryByTestId } = render(
+        <SidebarCatalogContext.Provider value={catalogValue}>
+          <ConversationTitlebarControls
+            {...base}
+            conversation={null}
+            activeAgentRuntime={{ kind: 'builtin' }}
+            usesExternalRuntime={false}
+            usesChatRuntime={false}
+          />
+        </SidebarCatalogContext.Provider>,
+      )
+      expect(getByTestId('agent-model-picker')).toHaveAttribute('data-kind', 'chat')
+      expect(queryByTestId('workspace-panel')).toBeNull()
+    } finally {
+      invalidateConversationTransition()
+      selectEnvironmentView('', true)
+    }
   })
 })

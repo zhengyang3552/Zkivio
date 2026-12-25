@@ -108,7 +108,8 @@ pub(crate) async fn compact_send_view(
             if !env.host.control.active() {
                 return Ok(state.history.context().to_vec());
             }
-            state.history.extend(inputs);
+            state.history.extend(inputs.iter().cloned());
+            state.generated_api_messages.extend(inputs);
             state.compaction_blocked |= blocked;
         }
     }

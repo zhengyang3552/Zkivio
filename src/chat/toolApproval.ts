@@ -1,6 +1,6 @@
 import type { ChatToolConfirmPayload } from '../api/tauri'
 import type { ApprovalAction } from './ApprovalCard'
-import { parseMcpToolCall } from './mcpToolDisplay'
+import { parseMcpToolCall } from './centers/mcpToolDisplay'
 
 const delegatedRuntimeApproval = 'authorize_delegated_runtime'
 
@@ -17,6 +17,8 @@ const TOOL_APPROVAL_VERBS: Record<string, { verb: string; path?: boolean }> = {
   bash: { verb: '执行' },
   shell: { verb: '执行' },
   powershell: { verb: '执行' },
+  pwsh: { verb: '执行' },
+  run_code: { verb: '执行' },
   exec_command: { verb: '执行' },
   commandexecution: { verb: '执行' },
   run_command: { verb: '执行' },

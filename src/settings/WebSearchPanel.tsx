@@ -516,14 +516,32 @@ function TestSearch({ t, config, desc }: { t: I18n; config: WebSearchConfig; des
   const [query, setQuery] = useState('')
   const [imagePath, setImagePath] = useState<string | null>(null)
   const [state, setState] = useState<TestState>({ status: 'idle' })
+  const formGenRef = useRef(0)
+  const configSignature = JSON.stringify(config)
+  const lastConfigSignatureRef = useRef(configSignature)
+
+  useEffect(() => {
+    if (lastConfigSignatureRef.current !== configSignature) {
+      lastConfigSignatureRef.current = configSignature
+      formGenRef.current += 1
+      setState({ status: 'idle' })
+    }
+  }, [configSignature])
+
+  useEffect(() => () => {
+    formGenRef.current += 1
+  }, [])
+
   const running = state.status === 'running'
 
   const run = async () => {
     const q = query.trim()
     if ((!q && !imagePath) || running) return
+    const generation = ++formGenRef.current
     setState({ status: 'running' })
     try {
       const res = await api.testWebSearch(config, q, imagePath ?? undefined)
+      if (formGenRef.current !== generation) return
       if (res.success) {
         const results = res.results ?? []
         setState({ status: 'ok', count: results.length, results: results.slice(0, 5) })
@@ -531,18 +549,22 @@ function TestSearch({ t, config, desc }: { t: I18n; config: WebSearchConfig; des
         setState({ status: 'error', message: res.error || 'Unknown error' })
       }
     } catch (err) {
+      if (formGenRef.current !== generation) return
       setState({ status: 'error', message: err instanceof Error ? err.message : String(err) })
     }
   }
 
   const chooseImage = async () => {
+    const generation = formGenRef.current
     try {
       const selected = await open({ multiple: false, filters: [{ name: t.webSearchChooseImage, extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif'] }] })
+      if (formGenRef.current !== generation) return
       if (selected) {
         setImagePath(selected)
         setState({ status: 'idle' })
       }
     } catch (err) {
+      if (formGenRef.current !== generation) return
       setState({ status: 'error', message: String(err) })
     }
   }

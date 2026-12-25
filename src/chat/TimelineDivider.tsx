@@ -44,16 +44,16 @@ export function AgentHandoffDivider({ handoff, pending, lang }: { handoff: Agent
     const model = agent.model === 'default' ? undefined : agent.model
     return <span className="inline-flex min-w-0 items-center gap-1" title={[name, model].filter(Boolean).join(' · ')}>
       {agent.kind === 'external'
-        ? <AgentIcon id={agent.agent_id} size={13} />
-        : <img src="/logo-mark.png" alt="" width={13} height={13} className="dark:invert" />}
-      <span>{model && handoff.from.model !== handoff.to.model ? model : name}</span>
+        ? <AgentIcon id={agent.agent_id} size={13} className="shrink-0" />
+        : <img src="/logo-mark.png" alt="" width={13} height={13} className="shrink-0 dark:invert" />}
+      <span className="min-w-0 truncate">{model && handoff.from.model !== handoff.to.model ? model : name}</span>
     </span>
   }
   const detail = `${handoffAgentName(handoff.from)} → ${handoffAgentName(handoff.to)}`
   return <TimelineDivider label={`${label} · ${detail}`} title={detail}>
-    <ArrowLeftRight size={13} aria-hidden="true" />
-    <span>{label}</span>
-    {endpoint(handoff.from)}<ArrowRight size={12} aria-hidden="true" />{endpoint(handoff.to)}
+    <ArrowLeftRight size={13} className="shrink-0" aria-hidden="true" />
+    <span className="shrink-0">{label}</span>
+    {endpoint(handoff.from)}<ArrowRight size={12} className="shrink-0" aria-hidden="true" />{endpoint(handoff.to)}
   </TimelineDivider>
 }
 
@@ -76,7 +76,7 @@ export function TurnModelDivider({ turn, lang }: { turn: TurnModel; lang: Lang }
   const change = `${left} → ${right}`
   const label = lang === 'zh' ? `模型设置变更，${change}` : `Model selection changed, ${change}`
   return <TimelineDivider label={label} title={change}>
-    <Icon size={13} aria-hidden="true" />
-    <span>{left}</span><ArrowRight size={12} aria-hidden="true" /><span>{right}</span>
+    <Icon size={13} className="shrink-0" aria-hidden="true" />
+    <span className="min-w-0 truncate">{left}</span><ArrowRight size={12} className="shrink-0" aria-hidden="true" /><span className="min-w-0 truncate">{right}</span>
   </TimelineDivider>
 }

@@ -5,8 +5,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as runtime from '../environment-runtime/public/index'
 import { selectEnvironmentView } from '../api/environmentView'
 import { api } from '../api/tauri'
+import { htmlRenderReferenceFromToolCall, isPresentationToolCall } from './artifactPresentation'
 import { MessageBubble } from './MessageBubble'
-import type { ChatMessage } from './types'
+import type { ChatMessage, ToolCallRecord } from './types'
 
 vi.mock('@tauri-apps/api/core', async (importOriginal) => ({
   ...await importOriginal<typeof TauriCore>(),
@@ -188,5 +189,46 @@ describe('HTML render timeline', () => {
     expect(frame.closest('[aria-label="过程分组"]')).toBeNull()
     unmount()
     expect(release).toHaveBeenCalledWith('mcp-app-1')
+  })
+
+  it('promotes Antigravity MCP Tool tool_call html_render records to inline presentation', () => {
+    const promotedAttachmentId = 'htmlrender-e02172b9-42e0-4e4b-ab40-405229c06abd'
+    const promotedTitle = 'Dsivio × Pi 插件与原生扩展分层架构'
+    const agyHtmlTool: ToolCallRecord = {
+      id: 'agy-html-render',
+      name: 'MCP Tool tool_call',
+      source: 'external_cli',
+      status: 'completed',
+      structured_content: {
+        type: 'html_render',
+        attachmentId: promotedAttachmentId,
+        title: promotedTitle,
+        height: 1360,
+      },
+    }
+    expect(isPresentationToolCall(agyHtmlTool)).toBe(true)
+    expect(htmlRenderReferenceFromToolCall(agyHtmlTool)).toEqual({
+      attachmentId: promotedAttachmentId,
+      title: promotedTitle,
+      height: 1360,
+    })
+
+    const agyMessage: ChatMessage = {
+      id: 'agy-html-delivery',
+      role: 'assistant',
+      timestamp: 3,
+      content: '已生成架构图',
+      stream_outcome: 'completed',
+      tool_calls: [agyHtmlTool],
+      segments: [
+        { id: 'seg-agy-render', kind: 'tool', phase: 'tool_loop', order: 0, tool_call_id: 'agy-html-render' },
+        { id: 'seg-agy-text', kind: 'text', phase: 'plain', order: 1, text: '已生成架构图' },
+      ],
+    }
+    render(<MessageBubble message={agyMessage} conversationId="conv_1" />)
+    const frame = screen.getByTitle(promotedTitle) as HTMLIFrameElement
+    expect(frame.style.height).toBe('1360px')
+    expect(frame.closest('[aria-label="过程分组"]')).toBeNull()
+    expect(convertFileSrc).toHaveBeenCalledWith(`render/conv_1/${promotedAttachmentId}`, 'kivio-preview')
   })
 })

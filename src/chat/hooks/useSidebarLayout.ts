@@ -1,3 +1,4 @@
+import { getCurrentWindow } from '@tauri-apps/api/window'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react'
 import { measureChatSurface } from '../chatPerformanceProbe'
 import { chatWindowMinSize } from '../chatWindowGeometry'
@@ -88,7 +89,6 @@ export function useSidebarLayout() {
     if (!isTauriRuntime() || isMobileViewport) return
     let cancelled = false
     void (async () => {
-      const { getCurrentWindow } = await import('@tauri-apps/api/window')
       const { LogicalSize } = await import('@tauri-apps/api/dpi')
       const min = chatWindowMinSize(desktopCollapsed, width)
       const win = getCurrentWindow()

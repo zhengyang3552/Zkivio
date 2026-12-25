@@ -4,6 +4,7 @@ import { pruneBrowserPush } from './api/browserPush'
 import { ClientStorageError } from './api/environmentContracts'
 import {
   checkRemoteSession,
+  formatRemotePolicyError,
   installRemoteTauriBridge,
   loginRemote,
   logoutRemote,
@@ -113,6 +114,12 @@ function describePairingError(cause: unknown, t: (typeof labels)['en']): string 
   if (cause instanceof PairingInputError) return cause.message
   if (cause instanceof ClientStorageError) return t.storageFailed
   if (cause instanceof RemoteHttpError) {
+    if (cause.code) {
+      return formatRemotePolicyError(
+        { code: cause.code, requiredTier: cause.requiredTier, rawMessage: cause.rawMessage },
+        { lang: t === labels.zh ? 'zh' : 'en' },
+      )
+    }
     return cause.status === 401 ? t.denied : cause.status === 429 ? t.limited : t.unavailable
   }
   if (isConnectionAttemptError(cause) && cause instanceof ConnectionBlockedError) {
@@ -125,7 +132,7 @@ export function RemoteWebGate({
   onAuthenticated,
   children,
 }: {
-  onAuthenticated: () => Promise<void>
+  onAuthenticated: () => Promise<void | (() => void)>
   children: ReactNode
 }) {
   const lang = navigator.language.startsWith('zh') ? 'zh' : 'en'
@@ -248,6 +255,7 @@ export function RemoteWebGate({
   useEffect(() => {
     if (!authenticated) return
     let active = true
+    let teardownAuthenticated: (() => void) | undefined
     const stopBridge = installRemoteTauriBridge({
       onStatusChange: setStatus,
       onRevoked: () => {
@@ -258,8 +266,21 @@ export function RemoteWebGate({
       ...(sessionSource ? { sessionSource } : {}),
     })
     void onAuthenticated().then(
-      () => {
-        if (active) setStage('ready')
+      (teardown) => {
+        if (!active) {
+          if (typeof teardown === 'function') {
+            try {
+              teardown()
+            } catch {
+              // Ignore teardown errors after leaving authenticated stage.
+            }
+          }
+          return
+        }
+        if (typeof teardown === 'function') {
+          teardownAuthenticated = teardown
+        }
+        setStage('ready')
       },
       (cause) => {
         if (!active) return
@@ -273,6 +294,15 @@ export function RemoteWebGate({
     )
     return () => {
       active = false
+      const teardown = teardownAuthenticated
+      teardownAuthenticated = undefined
+      if (teardown) {
+        try {
+          teardown()
+        } catch {
+          // Ignore teardown errors while unmounting.
+        }
+      }
       queueMicrotask(stopBridge)
     }
   }, [authenticated, onAuthenticated, registry, sessionSource, t])

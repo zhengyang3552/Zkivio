@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, isTauriRuntime } from '../../api/tauri'
+import { isRemoteWebSession } from '../../api/remoteBridge'
 import type {
   CreateBoardWorkspaceInput,
   CreateBoardWorkspaceResult,
@@ -146,11 +147,23 @@ export function WorkspaceBoardPanel({
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [retry, setRetry] = useState(0)
+  const mountedRef = useRef(true)
   const loadGenRef = useRef(0)
+  const writeChainRef = useRef<Promise<void>>(Promise.resolve())
+  const inFlightWritesRef = useRef(0)
+  const needsReloadAfterWritesRef = useRef(false)
+  const configWriteSeqRef = useRef(0)
+  const itemWriteCounterRef = useRef(0)
+  const itemWriteSeqRef = useRef(new Map<string, number>())
   const migratedRef = useRef(false)
   const backendUnsupportedRef = useRef(false)
   const fallbackConfigRef = useRef(readFallbackBoardConfig() ?? createDefaultBoardConfig())
   const fallbackItemsRef = useRef<Map<string, WorkspaceBoardItemPatch>>(readFallbackBoardItems())
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
 
   const reload = useCallback(() => setRetry(value => value + 1), [])
 
@@ -290,6 +303,10 @@ export function WorkspaceBoardPanel({
   }, [loadSnapshot])
 
   useEffect(() => {
+    if (isRemoteWebSession()) {
+      setAvailableEditors([])
+      return
+    }
     let cancelled = false
     void dockApi.availableEditors()
       .then(list => { if (!cancelled) setAvailableEditors(list) })
@@ -310,55 +327,146 @@ export function WorkspaceBoardPanel({
     writeFallbackBoardItems(fallbackItemsRef.current)
   }, [])
 
-  const handleUpdateConfig = useCallback(async (patch: WorkspaceBoardConfigPatch) => {
-    let previous: WorkspaceBoardSnapshot | null = null
+  const enqueueBoardWrite = useCallback((task: () => Promise<void>) => {
+    inFlightWritesRef.current += 1
+    const next = writeChainRef.current.then(task, task).finally(() => {
+      inFlightWritesRef.current = Math.max(0, inFlightWritesRef.current - 1)
+      if (inFlightWritesRef.current === 0 && needsReloadAfterWritesRef.current && mountedRef.current) {
+        needsReloadAfterWritesRef.current = false
+        void loadSnapshot()
+      }
+    })
+    writeChainRef.current = next.catch(() => {})
+    return next
+  }, [loadSnapshot])
+
+  const handleUpdateConfig = useCallback((patch: WorkspaceBoardConfigPatch) => {
+    const seq = ++configWriteSeqRef.current
+    let priorConfig: WorkspaceBoardSnapshot['config'] | null = null
+    let priorStatusesById: Map<string, string> | null = null
     let optimisticNext: WorkspaceBoardSnapshot | null = null
     setSnapshot(current => {
-      previous = current
-      optimisticNext = current ? applyOptimisticConfigPatch(current, patch) : current
+      if (!current) return current
+      priorConfig = current.config
+      if (patch.statuses) {
+        priorStatusesById = new Map(current.workspaces.map(ws => [ws.id, ws.status]))
+      }
+      optimisticNext = applyOptimisticConfigPatch(current, patch)
       return optimisticNext
     })
     if (!hasBackendBoardCandidate() || backendUnsupportedRef.current) {
       if (optimisticNext) persistFallbackConfig(optimisticNext)
-      return
+      return Promise.resolve()
     }
-    try {
-      const updatedConfig = await api.workspaceBoardUpdateConfig(patch)
-      setSnapshot(current => current ? { ...current, config: updatedConfig } : current)
-    } catch (err) {
-      if (isMissingWorkspaceBoardCommand(err)) {
-        backendUnsupportedRef.current = true
-        if (optimisticNext) persistFallbackConfig(optimisticNext)
-        return
+    return enqueueBoardWrite(async () => {
+      try {
+        const updatedConfig = await api.workspaceBoardUpdateConfig(patch)
+        if (mountedRef.current && configWriteSeqRef.current === seq) {
+          setSnapshot(current => current ? { ...current, config: updatedConfig } : current)
+        }
+      } catch (err) {
+        if (isMissingWorkspaceBoardCommand(err)) {
+          backendUnsupportedRef.current = true
+          if (optimisticNext) persistFallbackConfig(optimisticNext)
+          return
+        }
+        needsReloadAfterWritesRef.current = true
+        notifyError(`${t.chatWorkspaceBoardSaveFailed}\n${String(err)}`)
+        if (mountedRef.current && configWriteSeqRef.current === seq && priorConfig) {
+          const rollbackConfig = priorConfig
+          const rollbackStatuses = priorStatusesById
+          const activeItemIds = new Set(itemWriteSeqRef.current.keys())
+          setSnapshot(current => {
+            if (!current) return current
+            return {
+              ...current,
+              config: rollbackConfig,
+              workspaces: rollbackStatuses
+                ? current.workspaces.map(ws => {
+                    const prevStatus = rollbackStatuses.get(ws.id)
+                    if (prevStatus === undefined || activeItemIds.has(ws.id)) return ws
+                    return { ...ws, status: prevStatus }
+                  })
+                : current.workspaces,
+            }
+          })
+        }
       }
-      if (previous) setSnapshot(previous)
-      notifyError(`${t.chatWorkspaceBoardSaveFailed}\n${String(err)}`)
-    }
-  }, [persistFallbackConfig, t.chatWorkspaceBoardSaveFailed])
+    })
+  }, [enqueueBoardWrite, persistFallbackConfig, t.chatWorkspaceBoardSaveFailed])
 
-  const handleUpdateItems = useCallback(async (updates: WorkspaceBoardItemPatch[]) => {
-    if (!updates.length) return
-    let previous: WorkspaceBoardSnapshot | null = null
+  const handleUpdateItems = useCallback((updates: WorkspaceBoardItemPatch[]) => {
+    if (!updates.length) return Promise.resolve()
+    const seq = ++itemWriteCounterRef.current
+    const priorById = new Map<string, Pick<
+      WorkspaceBoardEntry,
+      'status' | 'pinned' | 'manualOrder' | 'displayName' | 'comment' | 'archived' | 'lastActivityAt'
+    >>()
     setSnapshot(current => {
-      previous = current
-      return current ? applyOptimisticItemPatches(current, updates) : current
+      if (!current) return current
+      for (const patch of updates) {
+        const found = current.workspaces.find(ws => ws.id === patch.id)
+        if (found) {
+          priorById.set(found.id, {
+            status: found.status,
+            pinned: found.pinned,
+            manualOrder: found.manualOrder,
+            displayName: found.displayName,
+            comment: found.comment,
+            archived: found.archived,
+            lastActivityAt: found.lastActivityAt,
+          })
+        }
+      }
+      return applyOptimisticItemPatches(current, updates)
     })
     if (!hasBackendBoardCandidate() || backendUnsupportedRef.current) {
       persistFallbackItems(updates)
-      return
+      return Promise.resolve()
     }
-    try {
-      await api.workspaceBoardUpdateItems(updates)
-    } catch (err) {
-      if (isMissingWorkspaceBoardCommand(err)) {
-        backendUnsupportedRef.current = true
-        persistFallbackItems(updates)
-        return
+    for (const patch of updates) {
+      itemWriteSeqRef.current.set(patch.id, seq)
+    }
+    return enqueueBoardWrite(async () => {
+      try {
+        await api.workspaceBoardUpdateItems(updates)
+      } catch (err) {
+        if (isMissingWorkspaceBoardCommand(err)) {
+          backendUnsupportedRef.current = true
+          persistFallbackItems(updates)
+          return
+        }
+        needsReloadAfterWritesRef.current = true
+        notifyError(`${t.chatWorkspaceBoardSaveFailed}\n${String(err)}`)
+        if (mountedRef.current) {
+          const rollbackIds = new Set(
+            updates
+              .filter(patch => itemWriteSeqRef.current.get(patch.id) === seq)
+              .map(patch => patch.id),
+          )
+          if (rollbackIds.size > 0) {
+            setSnapshot(current => {
+              if (!current) return current
+              return {
+                ...current,
+                workspaces: current.workspaces.map(ws => {
+                  if (!rollbackIds.has(ws.id)) return ws
+                  const prior = priorById.get(ws.id)
+                  return prior ? { ...ws, ...prior } : ws
+                }),
+              }
+            })
+          }
+        }
+      } finally {
+        for (const patch of updates) {
+          if (itemWriteSeqRef.current.get(patch.id) === seq) {
+            itemWriteSeqRef.current.delete(patch.id)
+          }
+        }
       }
-      if (previous) setSnapshot(previous)
-      notifyError(`${t.chatWorkspaceBoardSaveFailed}\n${String(err)}`)
-    }
-  }, [persistFallbackItems, t.chatWorkspaceBoardSaveFailed])
+    })
+  }, [enqueueBoardWrite, persistFallbackItems, t.chatWorkspaceBoardSaveFailed])
 
   const handleCreateWorkspace = useCallback(async (
     input: CreateBoardWorkspaceInput,

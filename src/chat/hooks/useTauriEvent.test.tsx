@@ -100,4 +100,23 @@ describe('useTauriEvent', () => {
     await act(async () => { rendered!.rerender() })
     expect(subscribe).toHaveBeenCalledTimes(1)
   })
+
+  it('省略 deps 时始终调用最新 handler 且不重复订阅', async () => {
+    let emit: ((p: string) => void) | undefined
+    const subscribe = vi.fn(async (h: (p: string) => void) => { emit = h; return vi.fn() })
+    const seen: string[] = []
+    let label = 'v1'
+
+    let rendered: ReturnType<typeof renderHook> | undefined
+    await act(async () => {
+      rendered = renderHook(() => useTauriEvent(subscribe, (p) => { seen.push(`${label}:${p}`) }))
+    })
+    act(() => { emit?.('first') })
+    label = 'v2'
+    await act(async () => { rendered!.rerender() })
+    act(() => { emit?.('second') })
+
+    expect(subscribe).toHaveBeenCalledTimes(1)
+    expect(seen).toEqual(['v1:first', 'v2:second'])
+  })
 })

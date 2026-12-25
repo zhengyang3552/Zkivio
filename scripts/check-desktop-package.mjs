@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { lstatSync, readFileSync, readdirSync } from 'node:fs'
+import { existsSync, lstatSync, readFileSync, readdirSync } from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
@@ -94,24 +94,51 @@ export function checkResources(root, resourceDirectory) {
   return count
 }
 
+export function checkDistAssets(assetsDirectory) {
+  assert.ok(existsSync(assetsDirectory), `Missing frontend dist assets directory: ${assetsDirectory}`)
+  const jsFiles = readdirSync(assetsDirectory)
+    .filter(name => name.endsWith('.js'))
+    .sort()
+  assert.ok(jsFiles.length > 0, `Frontend dist assets directory has no JS chunks: ${assetsDirectory}`)
+  const katexChunks = jsFiles.filter(name => /^katex(?:[.-].*)?\.js$/i.test(name))
+  assert.ok(
+    katexChunks.length <= 1,
+    `Duplicate KaTeX chunks in dist/assets (${katexChunks.join(', ')}). Check resolve.dedupe in vite.config.ts.`,
+  )
+  const mermaidCoreChunks = jsFiles.filter(name => /^mermaid(?:[.-].*)?\.js$/i.test(name))
+  assert.ok(
+    mermaidCoreChunks.length <= 1,
+    `Duplicate Mermaid core chunks in dist/assets (${mermaidCoreChunks.join(', ')}). Check resolve.dedupe / chunking in vite.config.ts.`,
+  )
+  return { jsCount: jsFiles.length, katexChunks, mermaidCoreChunks }
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
     let resourceDirectory
     let expectedVersion
     let appDirectory
+    let distAssetsDirectory
     const args = process.argv.slice(2)
     while (args.length) {
       const flag = args.shift()
-      assert.ok(['--resources-dir', '--version', '--macos-app'].includes(flag) && args.length, `Invalid argument: ${flag}`)
+      assert.ok(['--resources-dir', '--version', '--macos-app', '--dist-assets'].includes(flag) && args.length, `Invalid argument: ${flag}`)
       const value = args.shift()
       if (flag === '--resources-dir') resourceDirectory = path.resolve(value)
       else if (flag === '--macos-app') appDirectory = path.resolve(value)
+      else if (flag === '--dist-assets') distAssetsDirectory = path.resolve(value)
       else expectedVersion = value
     }
     const config = checkVersions(repoRoot, expectedVersion)
     const count = checkResources(repoRoot, resourceDirectory)
     if (appDirectory) checkMacApp(appDirectory, config.identifier)
-    console.log(`Desktop package checked: v${config.version}, ${count} resource files${resourceDirectory ? ' (packaged contents match)' : ''}.`)
+    const targetDistAssets = distAssetsDirectory ?? path.join(repoRoot, 'dist/assets')
+    let bundleSummary = ''
+    if (distAssetsDirectory || existsSync(targetDistAssets)) {
+      const bundle = checkDistAssets(targetDistAssets)
+      bundleSummary = `, ${bundle.jsCount} UI JS chunks`
+    }
+    console.log(`Desktop package checked: v${config.version}, ${count} resource files${bundleSummary}${resourceDirectory ? ' (packaged contents match)' : ''}.`)
   } catch (error) {
     console.error(error.message)
     process.exitCode = 1

@@ -4,18 +4,18 @@
 
 # Kivio Desktop
 
-**macOS / Windows 本地多 CLI 编排工作台 · 纯 Rust Agent 引擎 · 屏幕级 AI 助手**
+**macOS / Windows 本地多 CLI 编排工作台 · 纯 Rust Agent 引擎 · 数字员工与自动化**
 
 [![Release](https://img.shields.io/github/v/release/ZMGID/kivio?style=flat-square&color=4f46e5&label=release)](https://github.com/ZMGID/kivio/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-64748b?style=flat-square)](https://github.com/ZMGID/kivio/releases/latest)
 [![Engine](https://img.shields.io/badge/engine-Tauri%202%20%2B%20Rust-ea580c?style=flat-square)](https://tauri.app/)
 [![Installer](https://img.shields.io/badge/installer-~33%20MiB-0d9488?style=flat-square)](https://github.com/ZMGID/kivio/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/ZMGID/kivio/total?style=flat-square&color=0ea5e9)](https://github.com/ZMGID/kivio/releases/latest)
-[![License](https://img.shields.io/badge/license-GPL--3.0-2563eb?style=flat-square)](LICENSE)
+[![License](https://img.shields.io/badge/license-MIT-2563eb?style=flat-square)](LICENSE)
 
-**简体中文** · [English](README.en.md) · [发行说明](docs/releases/v4.0.9.md) · [更新日志](https://github.com/ZMGID/kivio/releases)
+**简体中文** · [English](README.en.md) · [发行说明](docs/releases/v4.1.0.md) · [更新日志](https://github.com/ZMGID/kivio/releases)
 
-[下载安装](#下载与安装) · [本地 CLI 编排](#1-本地多-cli-接入与跨代理编排) · [Rust 引擎实测](#2-纯-rust-内置-agent-与轻量控制) · [翻译与 Lens](#3-屏幕级工具翻译ocr-与-lens) · [默认热键](#默认热键) · [开发指南](#本地开发) · QQ 群 **1104450740**
+[下载安装](#下载与安装) · [本地 CLI 编排](#1-本地多-cli-接入与跨代理编排) · [Rust 引擎实测](#2-纯-rust-内置-agent-与轻量控制) · [数字员工与自动化](#3-数字员工消息渠道与自动化工作流) · [屏幕辅助工具](#4-可选桌面辅助工具翻译ocr-与-lens) · [默认热键](#默认热键) · [开发指南](#本地开发) · QQ 群 **1104450740**
 
 <br>
 
@@ -23,7 +23,7 @@
 
 </div>
 
-不必替换本机已装好的 Claude Code、Codex 或 Antigravity——Kivio 用一个 **~33 MiB** 的原生桌面应用，把 **10+ 本地编码 CLI 调度与跨代理派工**、**纯 Rust 内置 Agent 循环**，以及常驻托盘的 **翻译 / 截图 OCR / Lens 视觉问答** 收进同一个工作区。无需注册账号，自带订阅或 API Key，对话与资料均保存在本机。
+不必替换本机已装好的 Claude Code、Codex 或 Antigravity——Kivio 用一个 **~33 MiB** 的原生桌面应用（亦支持无头服务端 `kivio up`），把 **10+ 本地编码 CLI 调度与跨代理派工**、**纯 Rust 内置 Agent 循环**、**数字员工（Bots）与 13 平台消息渠道**、**定时与可视化自动化工作流** 收进同一个工作区，并附带可选的 **翻译 / 截图 OCR / Lens 视觉问答** 桌面辅助工具。无需注册账号，自带订阅或 API Key，对话与资料均保存在本机。
 
 ## ❤️ 赞助
 
@@ -64,7 +64,7 @@
 
 - **支持 10 款外部 CLI 代理** — 自动探测本机 `Claude Code`、`Codex CLI`、`Antigravity`、`Gemini CLI`、`OpenCode`、`Grok CLI`、`Kimi CLI`、`Pi`、`Hermes`、`DeepSeek Harness`；支持导入既有原生会话，绑定原工作目录无缝续聊。
 - **不污染原生配置的独立环境** — 支持从 `cc-switch` 导入或单独指定第三方供应商与环境变量，**仅对 Kivio 拉起的进程生效**，不修改本机原有的 `~/.claude`、`~/.codex` 等配置文件。
-- **跨 CLI 派工与语音编排** — 内置 `Kivio-server` 本机 MCP 服务，可在 Codex 对话中直接让 Antigravity 独立审查代码（子对话自动归组在父对话下）；支持通过实时语音编排跨项目派发任务，以及跨设备配对委派。
+- **跨 CLI 派工与多设备委派** — 内置 `Kivio-server` 本机 MCP 服务，可在 Codex 对话中直接让 Antigravity 独立审查代码（子对话自动归组在父对话下），并支持通过远程网页与多设备工作台跨设备配对委派。
 - **Git Worktree 隔离与右侧审查 Dock** — 支持按项目与独立 Git Worktree 隔离多代理并行修改，每轮回复自动生成变更文件卡片，一键联动右侧文件树、行级 Diff、分支提交与内置终端。
 
 ---
@@ -84,9 +84,22 @@
 
 ---
 
-## 3. 屏幕级工具：翻译、OCR 与 Lens
+## 3. 数字员工、消息渠道与自动化工作流
 
-常驻系统托盘，无需额外安装截图与划词工具，按下全局热键即可处理屏幕任意内容：
+<p align="center">
+  <img src="docs/screenshots/automation-canvas.png" width="920" alt="可视化节点自动化画布">
+</p>
+
+- **数字员工（Bots）与多平台消息渠道（IM）** — 为专项角色创建拥有独立家目录、长期记忆与事项看板的数字员工，并可在「设置 → 消息渠道」一键挂载 **13 大免公网 IP 平台**（飞书 / 企业微信 / 个人微信 / QQ 官方 & OneBot 个人号 / Telegram / 钉钉 / Discord / Slack / KOOK / Mattermost / Matrix / macOS iMessage），支持扫码接入、智能私聊/群聊路由、实时分段气泡、本地文转图、语音转文字、群聊上下文与 IM 侧远程审批（详见 [消息渠道说明](docs/im-channels.md)）。
+- **节点自动化与定时任务** — 侧栏「任务」同时提供类 n8n 的可视化 **自动化** 画布（串联触发器、Bot / Agent 节点、HTTP、命令与条件分支）与按日历 / Cron / 文件变更 / 本机 Webhook 向绑定对话投递消息的 **定时任务**。
+- **远程网页与多设备工作台** — 可按需启用宿主机内置远程网页网关或无头服务 `kivio up`，通过局域网、Tailscale、SSH 隧道或 Kivio Link 在多台电脑与手机端统一管理项目、对话、Bot 与待处理事项。
+- **完整知识与创作组件** — 内置本地知识库、Milkdown 富文本笔记、图像/视频生成媒体站、Skills 与 MCP 插件市场，以及 12 套明暗主题。
+
+---
+
+## 4. 可选桌面辅助工具：翻译、OCR 与 Lens
+
+桌面版默认常驻托盘，按需在「设置 → 快捷键」绑定全局热键后，无需额外安装截图与划词工具即可处理屏幕内容：
 
 <table>
 <tr>
@@ -102,26 +115,6 @@
 - **四重翻译模式** — 支持输入浮层 **快速翻译**、跨应用 **选中翻译**、**截图 OCR 翻译**，以及将译文直接还原绘制回原画面位置的 **替换翻译**。
 - **Lens 屏幕取景与交接** — 热键冻结当前屏幕，框选区域或点选窗口，内置箭头、矩形与马赛克标注；支持当场多轮视觉追问、提取公式代码，并可一键将截图与对话交接回主窗口继续深挖。
 - **系统与离线双 OCR** — 默认零体积调用系统原生识别（macOS Apple Vision / Windows OCR），亦可在设置中一键安装 RapidOCR 离线识别包。
-
----
-
-## 4. 自动化工作流与扩展套件
-
-<table>
-<tr>
-<th width="50%" align="center">可视化节点自动化画布</th>
-<th width="50%" align="center">Kivio Study 学术文献与双语精读</th>
-</tr>
-<tr>
-<td width="50%" align="center"><img src="docs/screenshots/automation-canvas.png" width="100%" alt="自动化工作流画布"></td>
-<td width="50%" align="center"><img src="docs/screenshots/kivio-study.png" width="100%" alt="Kivio Study 文献库"></td>
-</tr>
-</table>
-
-- **数字员工（Bots）与多平台消息渠道（IM）** — 为专项角色创建拥有独立家目录、长期记忆与事项看板的数字员工，并可在「设置 → 消息渠道」一键挂载 **13 大免公网 IP 平台**（飞书 / 企业微信 / 个人微信 / QQ 官方 & OneBot 个人号 / Telegram / 钉钉 / Discord / Slack / KOOK / Mattermost / Matrix / macOS iMessage），支持扫码接入、智能私聊/群聊路由、实时分段气泡、本地文转图、语音转文字、群聊上下文与 IM 侧远程审批（详见 [消息渠道说明](docs/im-channels.md)）。
-- **节点自动化与定时任务** — 侧栏「任务」同时提供类 n8n 的可视化 **自动化** 画布（串联触发器、可插拔槽位 Agent、HTTP、命令与条件分支）与按日历/Cron 向绑定对话投递消息的 **定时任务**。
-- **Kivio Study 论文精读** — 可按需启用的内置扩展，支持多级文献集、DOI 书目检索、自动隔离环境的 **PDF2zh** 论文双语对照翻译、带页码溯源问答与 Pandoc 多格式导出。
-- **完整知识与创作组件** — 内置本地知识库、Milkdown 富文本笔记、图像/视频生成媒体站、Skills 与 MCP 插件市场、12 套明暗主题及进程内原生绘制的墨墨桌宠。
 
 ---
 
@@ -144,22 +137,20 @@
 
 ### 快速开始
 
-1. **选择模型或本地 CLI**：打开应用完成首次引导。本机已装的 CLI 可直接在顶栏选用；内置 Agent 与翻译可在「设置 → 供应商」填写 API Key、[登录供应商账号](docs/provider-oauth.md) 或连接本地推理端口。
+1. **选择模型或本地 CLI**：打开应用完成首次引导。本机已装的 CLI 可直接在顶栏选用；内置 Agent 与辅助工具可在「设置 → 供应商」填写 API Key、[登录供应商账号](docs/provider-oauth.md) 或连接本地推理端口。
 2. **关联项目目录**：按 `⌘⇧K` / `Ctrl+Shift+K` 打开工作台，在侧栏「项目」绑定代码目录以启用 Git Worktree 与右侧审查 Dock。
-3. **热键调用屏幕工具**：在任意界面按 `⌘⇧G` / `Ctrl+Shift+G` 呼出 Lens 框选提问，或按 `⌘⇧A` / `Ctrl+Shift+A` 截图翻译。
+3. **按需启用屏幕辅助热键**：如需使用快速翻译、截图翻译或 Lens 视觉问答，在「设置 → 快捷键」中按习惯绑定热键即可呼出。
 
 ---
 
 ## 默认热键
 
-所有快捷键均可在「设置 → 快捷键」中修改并自动检测冲突：
+默认仅绑定主窗口开关快捷键；屏幕辅助工具（快速翻译、选中翻译、截图翻译、替换翻译、Lens、截图标注）默认留空，可在「设置 → 快捷键」中按需配置并自动检测冲突：
 
-| 功能 | macOS | Windows | 功能 | macOS | Windows |
-| :--- | :---: | :---: | :--- | :---: | :---: |
-| **打开聊天** | `⌘ ⇧ K` | `Ctrl + Shift + K` | **选中翻译** | `⌘ ⇧ T` | `Ctrl + Shift + T` |
-| **关闭聊天窗口** | `⌘ ⇧ W` | `Ctrl + Shift + W` | **截图翻译** | `⌘ ⇧ A` | `Ctrl + Shift + A` |
-| **快速翻译** | `⌘ ⌥ T` | `Ctrl + Alt + T` | **替换翻译** | `⌘ ⇧ R` | `Ctrl + Shift + R` |
-| **Lens 视觉问答** | `⌘ ⇧ G` | `Ctrl + Shift + G` | **截图标注** | `⌘ ⇧ S` | `Ctrl + Shift + S` |
+| 功能 | macOS | Windows |
+| :--- | :---: | :---: |
+| **打开聊天** | `⌘ ⇧ K` | `Ctrl + Shift + K` |
+| **关闭聊天窗口** | `⌘ ⇧ W` | `Ctrl + Shift + W` |
 
 ---
 
@@ -216,4 +207,4 @@ cargo test --manifest-path src-tauri/Cargo.toml   # Windows 用 powershell -File
 
 ## License
 
-[GPL-3.0-or-later](LICENSE) © ZM
+[MIT](LICENSE) © ZM

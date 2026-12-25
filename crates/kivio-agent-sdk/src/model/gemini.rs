@@ -261,8 +261,9 @@ pub fn request_body(request: &GenerateRequest, options: &GeminiOptions) -> Value
     }
     super::apply_body_options(&mut body, &request.options.provider_options, false);
     if request.options.tool_choice == super::ToolChoice::None {
-        body.as_object_mut().unwrap().remove("tools");
-        body["toolConfig"] = serde_json::json!({"functionCallingConfig":{"mode":"NONE"}});
+        let fields = body.as_object_mut().unwrap();
+        fields.remove("tools");
+        fields.remove("toolConfig");
     } else if has_combined_tools(&body) {
         // Normalize final wire tools, including overrides. AUTO is unsupported
         // with tool context circulation; explicit ANY/NONE choices remain intact.
@@ -647,8 +648,11 @@ fn gemini_parts_from_message(
                 source_provider_id,
                 path,
             } => {
-                let same_origin =
-                    source_model == model && source_provider_id.as_deref() == provider_id;
+                let same_origin = source_model == model
+                    && !source_provider_id
+                        .as_deref()
+                        .zip(provider_id)
+                        .is_some_and(|(source, target)| source != target);
                 if same_origin && message.role == ModelRole::Assistant {
                     if path.is_some()
                         && part["inlineData"]["data"]
@@ -1511,7 +1515,7 @@ mod tests {
             },
         );
         assert!(body.get("tools").is_none());
-        assert_eq!(body["toolConfig"]["functionCallingConfig"]["mode"], "NONE");
+        assert!(body.get("toolConfig").is_none());
     }
 
     async fn streamed(

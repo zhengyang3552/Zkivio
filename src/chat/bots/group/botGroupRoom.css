@@ -1,0 +1,307 @@
+/* ===== Kivio Bot Group Chat Surfaces (Chat-Native v2) =====
+   Strictly respects Engineering Standards §1.1:
+   - Never overrides global controls (.kv-btn, .kv-icon-btn, .kv-input, .kv-select, .kv-toggle, .custom-scrollbar).
+   - Never defines scrollbar-width / scrollbar-color.
+   - All motion durations & curves use --kv-dur-* and --kv-ease-*. */
+
+/* ---------- 1. Create / Manage Group Modal (aligned with NewBotModal) ---------- */
+
+.kv-modal.kv-bot-group-modal {
+  display: none;
+  position: relative;
+  overflow: hidden;
+  width: min(516px, calc(100vw - 32px));
+  max-width: 516px;
+  max-height: min(88dvh, 690px);
+  padding: 20px 22px 18px;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.kv-modal.kv-bot-group-modal[open] {
+  display: flex;
+  animation: chat-motion-modal-in var(--kv-dur-normal) var(--kv-ease-standard) backwards;
+}
+
+.kv-modal.kv-bot-group-modal::backdrop {
+  animation: chat-motion-fade var(--kv-dur-fast) var(--kv-ease-out) backwards;
+}
+
+.kv-bot-group-modal-band {
+  pointer-events: none;
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 96px;
+  z-index: 0;
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--group-band, #1d6bf0) 14%, transparent),
+    transparent
+  );
+  transition: background var(--kv-dur-normal) var(--kv-ease-out);
+}
+
+.dark .kv-bot-group-modal-band {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--group-band, #1d6bf0) 20%, transparent),
+    transparent
+  );
+}
+
+.kv-bot-group-roster-shell {
+  border-radius: 12px;
+  border: 1px solid var(--divider);
+  background: color-mix(in srgb, var(--text) 1.5%, var(--theme-surface));
+  overflow: hidden;
+}
+
+.kv-bot-group-member-card {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  width: 100%;
+  padding: 9px 12px;
+  border-bottom: 1px solid color-mix(in srgb, var(--divider) 70%, transparent);
+  background: transparent;
+  text-align: left;
+  transition: background-color var(--kv-dur-fast) var(--kv-ease-out);
+}
+
+.kv-bot-group-member-card:last-child {
+  border-bottom: 0;
+}
+
+.kv-bot-group-member-card:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--text) 4%, transparent);
+}
+
+.kv-bot-group-member-card.is-picked {
+  background: color-mix(in srgb, var(--accent, #1d6bf0) 6%, transparent);
+}
+
+.kv-bot-group-member-card:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* ---------- 2. Minimal Single-Line Chat Header & Topic Pills ---------- */
+
+.kv-bot-group-header {
+  position: relative;
+  z-index: 10;
+  transition: border-color var(--kv-dur-fast) var(--kv-ease-out);
+  border-bottom: 1px solid transparent;
+}
+
+.kv-bot-group-header.is-scrolled,
+.kv-bot-group-header.has-threads {
+  border-bottom-color: color-mix(in srgb, var(--divider) 65%, transparent);
+}
+
+.kv-bot-group-thread-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 25px;
+  padding: 0 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-muted);
+  background: transparent;
+  white-space: nowrap;
+  transition:
+    color var(--kv-dur-fast) var(--kv-ease-out),
+    background-color var(--kv-dur-fast) var(--kv-ease-out);
+}
+
+.kv-bot-group-thread-pill:hover {
+  color: var(--text);
+  background: color-mix(in srgb, var(--text) 5.5%, transparent);
+}
+
+.kv-bot-group-thread-pill.is-active {
+  color: var(--text);
+  font-weight: 600;
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+
+/* ---------- 3. Conversational Chat Stream (No Boxed Turn Cards!) ---------- */
+
+.kv-group-user-bubble {
+  max-width: min(82%, 620px);
+  padding: 10px 16px;
+  border-radius: 20px 20px 5px 20px;
+  background: var(--theme-surface-hover);
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.62;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.kv-group-inline-mention {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 6px;
+  margin: 0 1px;
+  border-radius: 6px;
+  font-weight: 600;
+  font-size: 13px;
+  line-height: 1.45;
+  vertical-align: baseline;
+  color: var(--accent, #1d6bf0);
+  background: color-mix(in srgb, var(--accent, #1d6bf0) 11%, transparent);
+}
+
+.kv-group-event-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 1px 2px 1px 40px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-faint, var(--text-muted));
+  user-select: none;
+}
+
+.kv-group-bot-turn {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 6px 2px;
+}
+
+.kv-group-bot-avatar-slot {
+  position: relative;
+  display: inline-flex;
+  flex-shrink: 0;
+  margin-top: 1px;
+  border-radius: 999px;
+}
+
+.kv-group-bot-avatar-slot.is-running::after {
+  content: '';
+  position: absolute;
+  inset: -3px;
+  border-radius: 999px;
+  border: 1.5px solid color-mix(in srgb, var(--bot-ink, var(--accent, #1d6bf0)) 52%, transparent);
+  animation: kv-group-avatar-pulse 1.6s var(--kv-ease-inout) infinite;
+  pointer-events: none;
+}
+
+@keyframes kv-group-avatar-pulse {
+  0%, 100% {
+    opacity: 0.32;
+    transform: scale(0.97);
+  }
+  50% {
+    opacity: 0.9;
+    transform: scale(1.04);
+  }
+}
+
+.kv-group-turn-actions {
+  opacity: 0;
+  transition: opacity var(--kv-dur-fast) var(--kv-ease-out);
+}
+
+.kv-group-bot-turn:hover .kv-group-turn-actions,
+.kv-group-bot-turn:focus-within .kv-group-turn-actions,
+.kv-group-turn-actions.is-active {
+  opacity: 1;
+}
+
+.kv-group-trace-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  margin-left: -6px;
+  border-radius: 7px;
+  font-size: 12px;
+  color: var(--text-muted);
+  transition:
+    color var(--kv-dur-fast) var(--kv-ease-out),
+    background-color var(--kv-dur-fast) var(--kv-ease-out);
+}
+
+.kv-group-trace-toggle:hover {
+  color: var(--text);
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+}
+
+.kv-group-fuse-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border-radius: 14px;
+  border: 1px solid color-mix(in srgb, var(--warning) 32%, var(--divider));
+  background: color-mix(in srgb, var(--warning) 7%, var(--theme-surface));
+}
+
+/* ---------- 4. Floating Chat Composer ---------- */
+
+.kv-group-composer-card {
+  border-color: rgb(0 0 0 / 8%);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 5%);
+}
+
+.kv-group-composer-card:focus-within {
+  border-color: var(--kv-focus-border, rgb(0 0 0 / 18%));
+}
+
+.dark .kv-group-composer-card {
+  border-color: rgb(255 255 255 / 7%);
+  box-shadow: none;
+}
+
+.dark .kv-group-composer-card:focus-within {
+  border-color: var(--kv-focus-border, rgb(255 255 255 / 16%));
+}
+
+.kv-group-composer-textarea {
+  width: 100%;
+  min-height: 26px;
+  max-height: 176px;
+  resize: none;
+  border: 0 !important;
+  outline: none !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  padding: 0 4px 6px;
+  font-size: 14px;
+  line-height: 1.56;
+  color: var(--text);
+}
+
+.kv-group-composer-textarea::placeholder {
+  color: var(--text-faint, var(--text-muted));
+}
+
+.kv-group-reply-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  max-width: 260px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-muted);
+  background: transparent;
+  transition:
+    color var(--kv-dur-fast) var(--kv-ease-out),
+    background-color var(--kv-dur-fast) var(--kv-ease-out);
+}
+
+.kv-group-reply-pill:hover {
+  color: var(--text);
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+}

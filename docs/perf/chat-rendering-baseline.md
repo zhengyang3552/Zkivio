@@ -83,8 +83,7 @@ runs all four F5 combinations on the already-open production fixture, checks
 the default DOM budget, access to earlier steps, released transform and bottom
 anchoring after a width change, and stores results in `window.chatLongRunReport`.
 It restores full width after each resize assertion so all timing cases use the
-same width. Serial before/after repetitions and remount measurements for the
-segment memo follow-up are in [the follow-up report](chat-streaming-followup-2026-09-30.json).
+same width.
 
 ### Bounded live work and deferred syntax highlighting (2026-10-04)
 
@@ -239,10 +238,7 @@ Local detailed evidence: `node_modules/.cache/chat-native-repair-results.json`.
 - Scroll authority: navigation, TanStack `scrollToIndex`, measurement adjustments and
   bottom pin all use the same programmatic scroll writer.
 
-## Native streaming acceptance (2026-09-30)
-
-Results: [native streaming report](chat-native-streaming-2026-09-30.json) and
-[interpretation, fixes and remaining cancellation issue](../research/zcode-chat-comparison-2026-09-24.md#147-2026-09-30真实模型cli-与文件树实机验收).
+## Native streaming acceptance
 
 Use a debug Tauri window with a local WebView2 CDP port and attach with
 `playwright-cli -s=native attach --cdp=http://localhost:9223`.

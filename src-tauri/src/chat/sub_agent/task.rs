@@ -800,7 +800,10 @@ async fn prepare(
     {
         return Err("The conversation was deleted.".into());
     }
-    let settings = ctx.state.settings_read().clone();
+    let mut settings = ctx.state.settings_read().clone();
+    if super::is_delegated_child_conversation(ctx.app, root) {
+        settings.chat_tools.task_async_enabled = false;
+    }
     let conversation = crate::chat::storage::load_conversation(ctx.app, root)?;
     let cwd = super::lifecycle::cwd_for_run(&ctx.state.sub_agents, &ctx.native_ctx.run_id)
         .map(Ok)
@@ -1053,6 +1056,54 @@ pub(crate) struct SpeculativeRun {
     adopted: bool,
 }
 
+async fn retire_unpublished_speculative_run(
+    app: crate::host::AppHandle,
+    record: registry::AgentRecord,
+    handle: Option<crate::host::async_runtime::JoinHandle<()>>,
+) {
+    let _ = super::lifecycle::kill(&app, &record.root, &record.id, record.generation).await;
+    if let Some(handle) = handle {
+        let _ = handle.await;
+    }
+    if !super::registry::is_accepted(&record.session_file, &record.root, &record.id).unwrap_or(true)
+    {
+        let _ = tokio::fs::remove_file(&record.session_file).await;
+        let _ = tokio::fs::remove_file(&record.output_file).await;
+        let _ = tokio::fs::remove_file(super::lifecycle::tombstone(&record)).await;
+        let state = app.state::<crate::state::AppState>();
+        state
+            .sub_agents
+            .registry
+            .discard_unpublished(&record.root, &record.id, record.generation);
+    }
+}
+
+impl SpeculativeRun {
+    async fn retire_now(&mut self) {
+        if self.adopted {
+            return;
+        }
+        self.adopted = true;
+        let state = self.app.state::<crate::state::AppState>();
+        state
+            .sub_agents
+            .jobs
+            .discard_inline(&self.record.root, &self.job_id);
+        if !state
+            .sub_agents
+            .registry
+            .is_published(&self.record.root, &self.record.id)
+        {
+            retire_unpublished_speculative_run(
+                self.app.clone(),
+                self.record.clone(),
+                self.handle.take(),
+            )
+            .await;
+        }
+    }
+}
+
 impl Drop for SpeculativeRun {
     fn drop(&mut self) {
         if !self.adopted {
@@ -1066,24 +1117,11 @@ impl Drop for SpeculativeRun {
                 .registry
                 .is_published(&self.record.root, &self.record.id)
             {
-                let app = self.app.clone();
-                let record = self.record.clone();
-                let handle = self.handle.take();
-                let retire = async move {
-                    let _ =
-                        super::lifecycle::kill(&app, &record.root, &record.id, record.generation)
-                            .await;
-                    if let Some(handle) = handle {
-                        let _ = handle.await;
-                    }
-                    if !super::registry::is_accepted(&record.session_file, &record.root, &record.id)
-                        .unwrap_or(true)
-                    {
-                        let _ = tokio::fs::remove_file(&record.session_file).await;
-                        let _ = tokio::fs::remove_file(&record.output_file).await;
-                        let _ = tokio::fs::remove_file(super::lifecycle::tombstone(&record)).await;
-                    }
-                };
+                let retire = retire_unpublished_speculative_run(
+                    self.app.clone(),
+                    self.record.clone(),
+                    self.handle.take(),
+                );
                 if let Ok(runtime) = tokio::runtime::Handle::try_current() {
                     runtime.spawn(retire);
                 } else {
@@ -1159,13 +1197,15 @@ fn launch(
     };
     let run_record = record.clone();
     let run_job = job_id.clone();
-    emit_progress(
-        ctx.app,
-        &parent_run_id,
-        &parent_tool_call_id,
-        &record,
-        "pending",
-    );
+    if record.published {
+        emit_progress(
+            ctx.app,
+            &parent_run_id,
+            &parent_tool_call_id,
+            &record,
+            "pending",
+        );
+    }
     let handle = crate::host::async_runtime::spawn(async move {
         let Some(permit) = ticket.wait(&mut cancel_rx).await else {
             let state = app.state::<crate::state::AppState>();
@@ -1184,15 +1224,21 @@ fn launch(
                 .sub_agents
                 .jobs
                 .settle(&run_job, Err("Task cancelled before execution.".into()));
-            if let Err(error) = crate::chat::protocol::emit_run_event_or_live_durable(
-                &app,
-                &run_record.root,
-                &parent_run_id,
-                progress_event(&parent_tool_call_id, &run_record, "aborted"),
-            )
-            .await
+            if state
+                .sub_agents
+                .registry
+                .is_published(&run_record.root, &run_record.id)
             {
-                eprintln!("Could not persist cancelled task progress: {error}");
+                if let Err(error) = crate::chat::protocol::emit_run_event_or_live_durable(
+                    &app,
+                    &run_record.root,
+                    &parent_run_id,
+                    progress_event(&parent_tool_call_id, &run_record, "aborted"),
+                )
+                .await
+                {
+                    eprintln!("Could not persist cancelled task progress: {error}");
+                }
             }
             return;
         };
@@ -1242,7 +1288,11 @@ pub(crate) async fn start_speculative(
     if prefix_args
         .get("tasks")
         .and_then(Value::as_array)
-        .is_some_and(|items| items.iter().any(|item| item.get("taskFile").is_some()))
+        .is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item.get("taskFile").is_some() || item.get("sourceSession").is_some())
+        })
     {
         return None;
     }
@@ -1320,7 +1370,9 @@ fn dispatch_with_mode(
                         .is_none_or(|item| item.policy_key != run.definition_key)
             })
         }) {
-            adopted.clear();
+            for mut run in adopted.drain(..).flatten() {
+                run.retire_now().await;
+            }
         }
         let records = reserve(&ctx, &owner, &planned, &adopted, false)?;
         let mut all = Vec::with_capacity(planned.len());

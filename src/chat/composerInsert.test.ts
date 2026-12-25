@@ -28,14 +28,16 @@ describe('composer insertion across cached pages', () => {
   it('returns quote insertion to the cached chat after the reading composer leaves', () => {
     const chat: string[] = [],
       reading: string[] = []
-    const leaveChat = onComposerInsert((text) => chat.push(text))
-    const leaveReading = onComposerInsert((text) => reading.push(text))
+    const leaveChat = onComposerInsert((text) => chat.push(text), 'chat')
+    const leaveReading = onComposerInsert((text) => reading.push(text), 'reading')
     try {
       insertIntoComposer('selected source')
+      expect(insertIntoComposer('quote from the timeline', undefined, 'chat')).toBe(true)
       leaveReading()
+      expect(insertIntoComposer('stale reading quote', undefined, 'reading')).toBe(false)
       insertIntoComposer('chat quote')
       expect(reading).toEqual(['selected source'])
-      expect(chat).toEqual(['chat quote'])
+      expect(chat).toEqual(['quote from the timeline', 'chat quote'])
     } finally {
       leaveReading()
       leaveChat()

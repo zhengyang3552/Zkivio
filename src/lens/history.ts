@@ -6,7 +6,8 @@ export const HISTORY_THUMB_SIZE = 96
 const HISTORY_STORAGE_KEY = 'kivio:lens-history:v1'
 const HISTORY_STORAGE_KEY_LEGACY = 'keylingo:lens-history:v1'
 
-/** Canvas 缩放截图为小缩略图，避免历史记录把整张原图（几 MB）写进 localStorage */
+/** Canvas 缩放截图为小缩略图，避免历史记录把整张原图（几 MB）写进 localStorage。
+ * 解码或导出失败时返回空串，绝不把已吊销的 blob: URL 或数 MB 原图落盘。 */
 export async function makeThumbnail(dataUrl: string, maxSize: number): Promise<string> {
   if (!dataUrl) return ''
   return new Promise((resolve) => {
@@ -19,12 +20,12 @@ export async function makeThumbnail(dataUrl: string, maxSize: number): Promise<s
       canvas.width = w
       canvas.height = h
       const ctx = canvas.getContext('2d')
-      if (!ctx) { resolve(dataUrl); return }
+      if (!ctx) { resolve(''); return }
       ctx.drawImage(img, 0, 0, w, h)
       try { resolve(canvas.toDataURL('image/jpeg', 0.7)) }
-      catch { resolve(dataUrl) }
+      catch { resolve('') }
     }
-    img.onerror = () => resolve(dataUrl)
+    img.onerror = () => resolve('')
     img.src = dataUrl
   })
 }

@@ -36,10 +36,8 @@ it('refreshes the chat draft from the saved setup before the first conversation'
   const configured = {
     ...initial,
     providers: [makeProvider({ enabledModels: [binding.model], availableModels: [binding.model] })],
-    translatorProviderId: binding.providerId, translatorModel: binding.model,
-    chatProviderId: '', chatModel: '',
-    lens: { ...initial.lens, ...binding },
-    screenshotTranslation: { ...initial.screenshotTranslation, ...binding },
+    defaultModels: { ...initial.defaultModels, chat: binding },
+    chatProviderId: binding.providerId, chatModel: binding.model,
   }
   vi.mocked(getSettingsCached).mockImplementation(async () => cached)
   vi.mocked(getSettingsSnapshotCached).mockResolvedValue({ settings: configured, version: { epoch: 'test', revision: 1 } })

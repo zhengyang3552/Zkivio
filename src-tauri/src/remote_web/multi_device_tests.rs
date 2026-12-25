@@ -45,7 +45,9 @@ use crate::kivio_link::tunnel::{
     KivioLinkHostUpdateInput, TunnelFrame, INITIAL_TUNNEL_STREAM_WINDOW,
 };
 
-use super::backend::{listen_event, ApiResult, EventHandler, RemoteBackend, RpcBody, Unlisten};
+use super::backend::{
+    listen_event, ApiResult, BoxFuture, EventHandler, RemoteBackend, RpcBody, Unlisten,
+};
 use super::server::serve;
 use super::RemoteWebGateway;
 
@@ -76,81 +78,90 @@ impl StatefulTestBackend {
 }
 
 impl RemoteBackend for StatefulTestBackend {
-    async fn rpc(
-        &self,
+    fn rpc<'a>(
+        &'a self,
         cmd: String,
         args: Value,
-        session: &crate::kivio_link::auth::AuthenticatedEnvironmentSession,
+        session: &'a crate::kivio_link::auth::AuthenticatedEnvironmentSession,
         reserved_creation_id: Option<String>,
-    ) -> ApiResult<RpcBody> {
-        let call_no = self.rpc_count.fetch_add(1, Ordering::SeqCst) + 1;
-        if cmd == "chat_send_message" {
-            let release = self.hold_send.lock().take();
-            if let Some(release) = release {
-                assert!(args["userMessageId"].as_str().unwrap().starts_with("msg_"));
-                release.await.unwrap();
-                return Ok(RpcBody::Json(json!({"success": true}).to_string()));
+    ) -> BoxFuture<'a, ApiResult<RpcBody>> {
+        Box::pin(async move {
+            let call_no = self.rpc_count.fetch_add(1, Ordering::SeqCst) + 1;
+            if cmd == "chat_send_message" {
+                let release = self.hold_send.lock().take();
+                if let Some(release) = release {
+                    assert!(args["userMessageId"].as_str().unwrap().starts_with("msg_"));
+                    release.await.unwrap();
+                    return Ok(RpcBody::Json(json!({"success": true}).to_string()));
+                }
             }
-        }
-        if cmd == "chat_create_conversation" {
-            if let Some(id) = reserved_creation_id {
-                tokio::task::yield_now().await;
-                return Ok(RpcBody::Json(json!({"id": id}).to_string()));
+            if cmd == "chat_create_conversation" {
+                if let Some(id) = reserved_creation_id {
+                    tokio::task::yield_now().await;
+                    return Ok(RpcBody::Json(json!({"id": id}).to_string()));
+                }
             }
-        }
-        let out = json!({
-            "cmd": cmd,
-            "args": args,
-            "callNo": call_no,
-            "isLocalAdmin": session.is_local_admin(),
-            "id": format!("conv_{call_no}"),
-        });
-        Ok(RpcBody::Json(out.to_string()))
+            let out = json!({
+                "cmd": cmd,
+                "args": args,
+                "callNo": call_no,
+                "isLocalAdmin": session.is_local_admin(),
+                "id": format!("conv_{call_no}"),
+            });
+            Ok(RpcBody::Json(out.to_string()))
+        })
     }
 
     fn listen(&self, event: &str, handler: EventHandler) -> Unlisten {
         listen_event(&self.app, event, handler)
     }
 
-    async fn build_shell_snapshot(
-        &self,
+    fn build_shell_snapshot<'a>(
+        &'a self,
         snapshot_sequence: u64,
         omit_idle_subagents: bool,
         omit_older_settled: bool,
-    ) -> ApiResult<ShellSnapshot> {
-        let projects = self.projects.lock().clone();
-        let threads = self.threads.lock().clone();
-        Ok(build_trimmed_shell_snapshot(
-            snapshot_sequence,
-            projects,
-            vec![json!({"id": "set_1", "name": "Default Set"})],
-            vec![json!({"id": "bot_1", "name": "Ops Bot"})],
-            threads,
-            omit_idle_subagents,
-            omit_older_settled,
-        ))
+    ) -> BoxFuture<'a, ApiResult<ShellSnapshot>> {
+        Box::pin(async move {
+            let projects = self.projects.lock().clone();
+            let threads = self.threads.lock().clone();
+            Ok(build_trimmed_shell_snapshot(
+                snapshot_sequence,
+                projects,
+                vec![json!({"id": "set_1", "name": "Default Set"})],
+                vec![json!({"id": "bot_1", "name": "Ops Bot"})],
+                threads,
+                omit_idle_subagents,
+                omit_older_settled,
+            ))
+        })
     }
 
-    async fn shell_lineage_rows(&self, _id: &str) -> ApiResult<Vec<ShellConversationRow>> {
-        Ok(self.threads.lock().clone())
+    fn shell_lineage_rows<'a>(
+        &'a self,
+        _id: &'a str,
+    ) -> BoxFuture<'a, ApiResult<Vec<ShellConversationRow>>> {
+        Box::pin(async move { Ok(self.threads.lock().clone()) })
     }
 
-    async fn resolve_shell_change_rows(
-        &self,
-        changes: &[ShellAggregateChange],
-    ) -> ApiResult<Option<Vec<ShellResolvedChangeRow>>> {
-        let rows = self
-            .threads
-            .lock()
-            .iter()
-            .map(|r| {
-                (
-                    (ShellAggregateKind::Conversation, r.id.clone()),
-                    serde_json::to_value(r).unwrap(),
-                )
-            })
-            .collect();
-        super::backend::resolve_changes(changes, rows)
+    fn resolve_shell_change_rows<'a>(
+        &'a self,
+        changes: &'a [ShellAggregateChange],
+    ) -> BoxFuture<'a, ApiResult<Option<Vec<ShellResolvedChangeRow>>>> {
+        Box::pin(async move {
+            let rows = self
+                .threads
+                .lock()
+                .iter()
+                .map(|r| {
+                    (
+                        (ShellAggregateKind::Conversation, r.id.clone()),
+                        serde_json::to_value(r).unwrap(),
+                    )
+                })
+                .collect();
+            super::backend::resolve_changes(changes, rows)
+        })
     }
 }
 
@@ -168,7 +179,8 @@ struct MultiDeviceHarness {
 impl MultiDeviceHarness {
     async fn start() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let gateway = Arc::new(RemoteWebGateway::load(dir.path().join("remote_web")).unwrap());
+        let gateway =
+            Arc::new(RemoteWebGateway::load_isolated(dir.path().join("remote_web")).unwrap());
         let app = AppHandle::new(dir.path().to_owned());
         let backend = StatefulTestBackend::new(app.clone());
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -177,8 +189,7 @@ impl MultiDeviceHarness {
         let task = tokio::spawn(serve(
             listener,
             Arc::clone(&gateway),
-            backend.clone(),
-            None,
+            Arc::new(backend.clone()),
             None,
             shutdown.clone(),
         ));
@@ -285,7 +296,7 @@ async fn descriptor_and_host_resources_over_http_and_local_admin_rpc() {
     assert!(resources["cpuCount"].as_u64().unwrap() >= 1);
     assert!(resources["totalMemoryBytes"].as_u64().unwrap() > 0);
 
-    // 3. Local admin Bearer can invoke local_admin_rpc_allowed commands without Origin/cookie CSRF
+    // 3. Local admin Bearer can invoke LocalAdminOnly RPC commands without Origin/cookie CSRF
     let admin_rpc = h
         .client
         .post(format!("{}/api/v1/rpc", h.base_url()))
@@ -862,7 +873,9 @@ async fn three_tier_shell_stream_wakeup_ancestor_backfill_ack_window_and_command
                 parent_conversation_id: None,
                 is_subagent: false,
                 is_running: false,
+                wait_kind: None,
                 is_pinned: false,
+                archived: false,
                 unread: false,
                 updated_at: 1_000 + idx,
                 created_at: 1_000,
@@ -880,7 +893,9 @@ async fn three_tier_shell_stream_wakeup_ancestor_backfill_ack_window_and_command
             parent_conversation_id: None,
             is_subagent: false,
             is_running: true,
+            wait_kind: None,
             is_pinned: false,
+            archived: false,
             unread: false,
             updated_at: 5_000,
             created_at: 1_000,
@@ -897,7 +912,9 @@ async fn three_tier_shell_stream_wakeup_ancestor_backfill_ack_window_and_command
             parent_conversation_id: Some("root_1".into()),
             is_subagent: true,
             is_running: false,
+            wait_kind: None,
             is_pinned: false,
+            archived: false,
             unread: false,
             updated_at: 5_001,
             created_at: 1_000,
@@ -914,7 +931,9 @@ async fn three_tier_shell_stream_wakeup_ancestor_backfill_ack_window_and_command
             parent_conversation_id: Some("mid_sub".into()),
             is_subagent: true,
             is_running: false,
+            wait_kind: None,
             is_pinned: false,
+            archived: false,
             unread: false,
             updated_at: 5_002,
             created_at: 1_000,
@@ -1707,15 +1726,25 @@ async fn server_owner_lock_persisted_runtime_and_desktop_primary_local_daemon_re
         now,
     );
     assert!(check(&prior, "POST", &rpc_url, "127.0.0.1", now).is_err());
-    assert!(!super::backend::local_admin_rpc_allowed(
-        "remote_web_reveal_master_token"
-    ));
-    assert!(!super::backend::local_admin_rpc_allowed(
-        "remote_web_copy_master_token"
-    ));
-    assert!(!super::backend::local_admin_rpc_allowed(
-        "kivio_primary_local_proof"
-    ));
+    let admin_session = crate::kivio_link::auth::AuthenticatedEnvironmentSession {
+        session_id: Uuid::new_v4(),
+        subject: crate::kivio_link::auth::SUBJECT_ADMIN_BOOTSTRAP.into(),
+        scopes: vec!["environment:full".into(), "access:write".into()],
+        method: crate::kivio_link::auth::AuthSessionMethod::LocalAdminBearer,
+        proof_key_thumbprint: None,
+        expires_at_ms: None,
+    };
+    assert!(
+        super::policy::authorize_rpc_command("remote_web_reveal_master_token", &admin_session,)
+            .is_err()
+    );
+    assert!(
+        super::policy::authorize_rpc_command("remote_web_copy_master_token", &admin_session,)
+            .is_err()
+    );
+    assert!(
+        super::policy::authorize_rpc_command("kivio_primary_local_proof", &admin_session,).is_err()
+    );
 
     let rpc_resp = h
         .client
@@ -1786,7 +1815,7 @@ async fn server_owner_lock_persisted_runtime_and_desktop_primary_local_daemon_re
         );
     }
     // A replacement owner must reject the previous owner's proof on every platform.
-    drop(h.gateway.ownership.lock().take());
+    drop(h.gateway.take_ownership_guard());
     let next = ServerOwnershipGuard::acquire(h.dir.path()).unwrap();
     assert_ne!(next.owner_id(), owner);
     h.gateway.attach_ownership_guard(next, "headless");
@@ -1814,7 +1843,7 @@ async fn daemon_client_startup_in_fresh_processes_leaves_live_work_untouched() {
         ));
         let client = probe_reusable_local_daemon(root).await.unwrap();
         let app = AppHandle::new(root.to_owned());
-        crate::host::lifecycle::install_host_work(&app, root, None).unwrap();
+        crate::host_lifecycle::install_host_work(&app, root, None).unwrap();
         assert!(app.try_state::<ScheduledTasks>().is_none());
         assert!(app.try_state::<OrchestrationQueue>().is_none());
         let url = format!("{}/api/v1/rpc", client.http_base_url);
@@ -1837,7 +1866,7 @@ async fn daemon_client_startup_in_fresh_processes_leaves_live_work_untouched() {
     let h = MultiDeviceHarness::start().await;
     let root = h.dir.path();
     let guard = ServerOwnershipGuard::acquire(root).unwrap();
-    crate::host::lifecycle::install_host_work(&h._app, root, Some(&guard)).unwrap();
+    crate::host_lifecycle::install_host_work(&h._app, root, Some(&guard)).unwrap();
     let tasks = h._app.state::<ScheduledTasks>();
     let queue = h._app.state::<OrchestrationQueue>();
     let (task, run) = scheduled_tasks::tests::start_running_job(&tasks);
@@ -1975,4 +2004,261 @@ async fn disconnect_during_send_preserves_one_inflight_command() {
         json!({"success":true})
     );
     assert_eq!(h.backend.rpc_count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn shell_run_status_preserves_multi_arm_running_mobile_compat_wait_kind_and_woken_row_enrichment(
+) {
+    use kivio_host_core::chat_protocol::{
+        ChatConversationRunSummary, ChatProtocolEvent, ChatProtocolScope, ChatRunEvent,
+        ChatRunEventEnvelope, CHAT_PROTOCOL_VERSION,
+    };
+
+    let h = MultiDeviceHarness::start().await;
+    let now_ms = Utc::now().timestamp_millis();
+    let old_ms = now_ms - 45 * 24 * 3600 * 1000;
+    {
+        let mut guard = h.backend.threads.lock();
+        // Seed 30 active threads so `older_woken` falls into `olderSettled` omission on snapshot!
+        for i in 0..30 {
+            guard.push(ShellConversationRow {
+                id: format!("recent_{i}"),
+                title: format!("Recent {i}"),
+                project_id: Some("proj_1".into()),
+                set_id: None,
+                bot_id: None,
+                parent_conversation_id: None,
+                is_subagent: false,
+                is_running: false,
+                wait_kind: None,
+                is_pinned: false,
+                archived: false,
+                unread: false,
+                updated_at: now_ms - i * 1000,
+                created_at: now_ms - i * 1000,
+                model: None,
+                provider_id: None,
+                extra: None,
+            });
+        }
+        guard.push(ShellConversationRow {
+            id: "older_woken".into(),
+            title: "Older Settled Conversation".into(),
+            project_id: Some("proj_1".into()),
+            set_id: None,
+            bot_id: None,
+            parent_conversation_id: None,
+            is_subagent: false,
+            is_running: false,
+            wait_kind: None,
+            is_pinned: false,
+            archived: false,
+            unread: false,
+            updated_at: old_ms,
+            created_at: old_ms,
+            model: None,
+            provider_id: None,
+            extra: None,
+        });
+    }
+
+    let admin_token = h.gateway.kivio_link().auth().local_admin_token().to_owned();
+    let ticket = h
+        .client
+        .post(format!("{}/api/v1/auth/ws-ticket", h.base_url()))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["ticket"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (mut ws, _) = connect_async(format!("{}/ws/v1?ticket={ticket}", h.ws_base_url()))
+        .await
+        .unwrap();
+    let hello = recv_ws_json(&mut ws).await;
+    assert_eq!(hello["type"], "hello");
+
+    ws.send(WsMessage::Text(
+        json!({
+            "type": "subscribe_shell",
+            "omitIdleSubagents": true,
+            "omitOlderSettled": true,
+            "ackWindow": 16,
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let snap = recv_ws_json(&mut ws).await;
+    assert_eq!(snap["type"], "shell_snapshot");
+    let snap_ids: Vec<&str> = snap["snapshot"]["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["id"].as_str())
+        .collect();
+    assert!(!snap_ids.contains(&"older_woken"));
+
+    let make_run_event = |run_id: &str, seq: u64, event: ChatRunEvent| -> ChatProtocolEvent {
+        ChatProtocolEvent::Run(ChatRunEventEnvelope {
+            protocol_version: CHAT_PROTOCOL_VERSION,
+            scope: ChatProtocolScope::Run,
+            conversation_id: "older_woken".into(),
+            run_id: run_id.into(),
+            message_id: format!("msg_{run_id}"),
+            seq,
+            base_revision: 1,
+            event,
+        })
+    };
+
+    async fn next_shell_event(ws: &mut ClientWs) -> Value {
+        let first = recv_ws_json(ws).await;
+        let second = recv_ws_json(ws).await;
+        if first["type"] == "shell_event" {
+            assert_eq!(second["type"], "chat_protocol");
+            first
+        } else {
+            assert_eq!(first["type"], "chat_protocol");
+            assert_eq!(second["type"], "shell_event");
+            second
+        }
+    }
+
+    // 1. Waking `older_woken` via `RunStarted` enriches the live `shell_event` with full row fields
+    //    so remote clients & kivio-mobile insert the row cleanly instead of throwing `missingPatchTarget`!
+    h.gateway.observe_protocol_with_summary(
+        &make_run_event("arm_1", 1, ChatRunEvent::RunStarted { recovery: None }),
+        Some(ChatConversationRunSummary {
+            is_running: true,
+            wait_kind: None,
+        }),
+    );
+    let started_shell = next_shell_event(&mut ws).await;
+    assert_eq!(
+        started_shell["event"]["eventType"],
+        "conversation.run_started"
+    );
+    assert_eq!(
+        started_shell["event"]["payload"]["title"],
+        "Older Settled Conversation"
+    );
+    assert_eq!(started_shell["event"]["payload"]["isRunning"], true);
+    assert_eq!(started_shell["event"]["payload"]["status"], "running");
+
+    // 2. Tool approval request keeps `status: "running"` (mobile v1.0.11 compatible) while exposing `waitKind: "approval"`.
+    h.gateway.observe_protocol_with_summary(
+        &make_run_event(
+            "arm_1",
+            2,
+            ChatRunEvent::ToolApprovalRequested {
+                interaction_id: "int_1".into(),
+                tool_call_id: "tc_1".into(),
+                name: "run_command".into(),
+                source: "builtin".into(),
+                server_id: None,
+                target: None,
+                arguments_preview: "{}".into(),
+                sensitivity: "high".into(),
+            },
+        ),
+        Some(ChatConversationRunSummary {
+            is_running: true,
+            wait_kind: Some("approval"),
+        }),
+    );
+    let waiting_shell = next_shell_event(&mut ws).await;
+    assert_eq!(
+        waiting_shell["event"]["eventType"],
+        "conversation.approval_requested"
+    );
+    assert_eq!(waiting_shell["event"]["payload"]["status"], "running");
+    assert_eq!(waiting_shell["event"]["payload"]["isRunning"], true);
+    assert_eq!(waiting_shell["event"]["payload"]["waitKind"], "approval");
+
+    // 3. Resolving/withdrawing interaction emits `conversation.interaction_resolved` clearing `waitKind` while still running.
+    h.gateway.observe_protocol_with_summary(
+        &make_run_event(
+            "arm_1",
+            3,
+            ChatRunEvent::ToolApprovalWithdrawn {
+                interaction_id: "int_1".into(),
+            },
+        ),
+        Some(ChatConversationRunSummary {
+            is_running: true,
+            wait_kind: None,
+        }),
+    );
+    let resolved_shell = next_shell_event(&mut ws).await;
+    assert_eq!(
+        resolved_shell["event"]["eventType"],
+        "conversation.interaction_resolved"
+    );
+    assert_eq!(resolved_shell["event"]["payload"]["status"], "running");
+    assert!(resolved_shell["event"]["payload"]["waitKind"].is_null());
+
+    // 4. Multi-arm fan-out: Arm 1 finishes while Arm 2 is still running -> conversation MUST stay `isRunning: true`!
+    h.gateway.observe_protocol_with_summary(
+        &make_run_event(
+            "arm_1",
+            4,
+            ChatRunEvent::RunCompleted {
+                full: "arm 1 done".into(),
+                conversation_revision: 2,
+                withdrawn: Some(false),
+            },
+        ),
+        Some(ChatConversationRunSummary {
+            is_running: true,
+            wait_kind: None,
+        }),
+    );
+    let arm1_done_shell = next_shell_event(&mut ws).await;
+    assert_eq!(arm1_done_shell["event"]["payload"]["isRunning"], true);
+    assert_eq!(arm1_done_shell["event"]["payload"]["status"], "running");
+    assert_eq!(
+        h.gateway
+            .kivio_link()
+            .shell()
+            .stale_running_conversation_ids()
+            .unwrap(),
+        vec!["older_woken".to_owned()]
+    );
+
+    // 5. Final arm finishes -> conversation transitions to `isRunning: false, status: "idle"` and no stale running IDs remain!
+    h.gateway.observe_protocol_with_summary(
+        &make_run_event(
+            "arm_2",
+            5,
+            ChatRunEvent::RunCompleted {
+                full: "arm 2 done".into(),
+                conversation_revision: 3,
+                withdrawn: Some(false),
+            },
+        ),
+        Some(ChatConversationRunSummary {
+            is_running: false,
+            wait_kind: None,
+        }),
+    );
+    let arm2_done_shell = next_shell_event(&mut ws).await;
+    assert_eq!(
+        arm2_done_shell["event"]["eventType"],
+        "conversation.run_completed"
+    );
+    assert_eq!(arm2_done_shell["event"]["payload"]["isRunning"], false);
+    assert_eq!(arm2_done_shell["event"]["payload"]["status"], "idle");
+    assert!(h
+        .gateway
+        .kivio_link()
+        .shell()
+        .stale_running_conversation_ids()
+        .unwrap()
+        .is_empty());
 }

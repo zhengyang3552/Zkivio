@@ -21,7 +21,7 @@ fn bind(
     env: &str,
     key: &Ed25519KeyPair,
 ) -> (String, StoredEnvironmentLink) {
-    let token = state
+    let (token, _) = state
         .db
         .upsert_environment_link_and_credential(
             account,
@@ -34,6 +34,7 @@ fn bind(
             false,
             &json!({}),
             None,
+            false,
         )
         .unwrap()
         .unwrap();

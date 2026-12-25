@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { RefreshCw, Trash2, Download, Copy, Check, ChevronRight, Search, Terminal } from 'lucide-react'
+import { RefreshCw, Trash2, Download, Copy, Check, ChevronRight, Terminal } from 'lucide-react'
 import { FileIcon } from '../components/FileIcon'
 import { api, type RequestDebugRecord } from '../api/tauri'
 import { Button } from '../components/Button'
 import { ErrorNotice } from '../components/AppNotice'
-import { SettingRow, SettingsGroup, Toggle } from './components'
+import { SearchInput, SettingRow, SettingsGroup, Toggle } from './components'
 
 type RequestDebugPanelProps = {
   lang: string
@@ -78,7 +78,7 @@ function sourceAccent(source: string): string {
   if (s.includes('translator')) return 'border-l-amber-500'
   if (s.includes('screenshot')) return 'border-l-violet-500'
   if (s.includes('lens')) return 'border-l-cyan-500'
-  return 'border-l-neutral-300 dark:border-l-neutral-700'
+  return 'border-l-[var(--theme-surface-border-strong)]'
 }
 
 /** 模型徽标配色：按模型家族关键字着色。 */
@@ -672,7 +672,9 @@ export function RequestDebugPanel({ lang, enabled, onToggleEnabled }: RequestDeb
     document.body.appendChild(anchor)
     anchor.click()
     anchor.remove()
-    URL.revokeObjectURL(url)
+    // WKWebView starts reading blob URLs asynchronously after anchor.click();
+    // revoking synchronously aborts the download.
+    window.setTimeout(() => URL.revokeObjectURL(url), 10_000)
   }, [records])
 
   const filtered = useMemo(() => {
@@ -698,7 +700,7 @@ export function RequestDebugPanel({ lang, enabled, onToggleEnabled }: RequestDeb
           description={
             zh
               ? '开启后每次 provider 调用（chat/子agent + 翻译/截图/Lens）的请求与响应被记入内存（脱敏 key，最多 50 条，不落盘）。开关会自动保存生效。'
-              : 'When on, every provider call (chat/sub-agent + translate/screenshot/Lens) is captured in memory (keys masked, up to 50, never written to disk). Save settings to apply.'
+              : 'When on, every provider call (chat/sub-agent + translate/screenshot/Lens) is captured in memory (keys masked, up to 50, never written to disk). Changes save automatically.'
           }
           stack
         >
@@ -742,16 +744,13 @@ export function RequestDebugPanel({ lang, enabled, onToggleEnabled }: RequestDeb
       <div className="grid grid-cols-1 gap-3 lg:grid-cols-[minmax(240px,340px)_1fr]">
         {/* 左列：搜索 + 请求列表。lg 下吸顶 + 撑到接近视口高，避免右列详情很长时左侧留大片空白。 */}
         <div className="flex max-h-[560px] flex-col overflow-hidden rounded-md border border-neutral-200 lg:sticky lg:top-2 lg:max-h-[calc(100vh-140px)] lg:self-start">
-          <div className="flex items-center gap-1.5 border-b border-neutral-200 px-2.5 py-1.5">
-            <Search size={12} className="shrink-0 text-neutral-400" />
-            <input
-              type="text"
+          <div className="border-b border-neutral-200 p-2">
+            <SearchInput
               value={query}
-              onChange={(e) => setQuery(e.target.value)}
+              onChange={setQuery}
               placeholder={zh ? '搜索 operation / 模型 / URL…' : 'Search operation / model / URL…'}
-              className="w-full bg-transparent text-[12px] text-neutral-700 outline-none placeholder:text-neutral-400"
-              data-tauri-drag-region="false"
-              spellCheck={false}
+              aria-label={zh ? '搜索请求记录' : 'Search request records'}
+              clearLabel={zh ? '清空' : 'Clear'}
             />
           </div>
           <div className="custom-scrollbar flex-1 overflow-auto">
@@ -765,7 +764,7 @@ export function RequestDebugPanel({ lang, enabled, onToggleEnabled }: RequestDeb
                       ? '暂无记录。触发一次对话或翻译后刷新。'
                       : 'No records yet. Trigger a chat or translation, then refresh.'
                     : zh
-                      ? '未开启记录。打开上方开关并保存。'
+                      ? '未开启记录。打开上方开关即可自动生效。'
                       : 'Capture is off. Turn on the toggle above (autosaves).'
                   : zh
                     ? '没有匹配的记录。'

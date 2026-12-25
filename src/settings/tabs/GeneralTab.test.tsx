@@ -118,11 +118,22 @@ describe('BehaviorGroup', () => {
     expect(requestPermission).not.toHaveBeenCalled()
   })
 
-  it('对话设置只显示回复完成通知', () => {
+  it('对话设置显示运行中发送按键和回复完成通知', () => {
     renderGroup()
+    expect(screen.getByRole('button', { name: t.chatRunningSubmitMode })).toBeInTheDocument()
     expect(screen.getByRole('switch', { name: t.chatCompletionNotifications })).toBeInTheDocument()
     expect(screen.queryByRole('switch', { name: '自动重试' })).not.toBeInTheDocument()
     expect(screen.queryByText('重试次数')).not.toBeInTheDocument()
+  })
+
+  it('运行中发送按键默认排队，切换后写入 chat.runningSubmitMode', async () => {
+    const onUpdateChat = vi.fn()
+    renderGroup({ onUpdateChat })
+    const trigger = screen.getByRole('button', { name: t.chatRunningSubmitMode })
+    expect(trigger).toHaveTextContent(/Enter 排队/)
+    await userEvent.click(trigger)
+    await userEvent.click(screen.getByRole('option', { name: /^Enter 引导/ }))
+    expect(onUpdateChat).toHaveBeenCalledWith({ runningSubmitMode: 'steer' })
   })
 
   it('开机自启开关写 launchAtStartup', async () => {

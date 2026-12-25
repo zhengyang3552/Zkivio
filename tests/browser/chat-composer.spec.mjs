@@ -1,5 +1,80 @@
 import { expect, test } from '@playwright/test'
 
+test('sends comments with separate quotes and highlights their original text', async ({ page }) => {
+  await page.addInitScript(() => {
+    if (sessionStorage.getItem('seeded-quote-chat')) return
+    sessionStorage.setItem('seeded-quote-chat', 'true')
+    localStorage.setItem('kivio-chat-dev-conversations', JSON.stringify([{
+      id: 'annotated-quotes', title: '引用与批注', model: 'dev-model', provider_id: 'demo',
+      agent_runtime: { kind: 'chat' }, revision: 1, updated_at: 2, created_at: 1,
+      messages: [
+        { id: 'quote-source-1', role: 'assistant', content: '原始内容包含 **Windows 路径** 与 PowerShell。', timestamp: 1 },
+        ...Array.from({ length: 50 }, (_, index) => ({
+          id: `filler-${index}`, role: index % 2 ? 'assistant' : 'user',
+          content: `历史消息 ${index}。这是用于把两段引用隔开的聊天内容。`, timestamp: 2 + index,
+        })),
+        { id: 'quote-source-2', role: 'assistant', content: '请使用原有接口读取结果。', timestamp: 53 },
+      ],
+    }]))
+  })
+  await page.goto('/#chat/annotated-quotes')
+
+  const viewport = page.locator('.chat-scroll-viewport')
+  const quote = async (element, text) => {
+    await expect(element).toBeVisible()
+    await element.evaluate((node, value) => {
+      const start = node.firstChild.textContent.indexOf(value)
+      const range = document.createRange()
+      range.setStart(node.firstChild, start)
+      range.setEnd(node.firstChild, start + value.length)
+      const selection = getSelection()
+      selection.removeAllRanges()
+      selection.addRange(range)
+    }, text)
+    await page.getByRole('toolbar', { name: '选中文字快捷操作' }).getByRole('button', { name: /^引用/ }).click()
+  }
+  const highlight = () => page.evaluate(() => [...(CSS.highlights.get('kivio-chat-quote') ?? [])]
+    .map(range => ({ text: range.toString(), top: range.getBoundingClientRect().top })))
+
+  await quote(page.getByText('请使用原有接口读取结果。'), '原有接口')
+  const cards = page.locator('.kv-quote-chip')
+  await cards.nth(0).getByRole('button', { name: '添加批注' }).click()
+  await cards.nth(0).getByRole('textbox', { name: '批注' }).fill('给一个读接口的例子')
+  await expect.poll(async () => {
+    await viewport.evaluate(element => { element.scrollTop = 0 })
+    return page.locator('[data-message-id="quote-source-1"]').count()
+  }).toBe(1)
+  await quote(page.getByText('Windows 路径', { exact: true }), 'Windows 路径')
+  await cards.nth(1).getByRole('button', { name: '添加批注' }).click()
+  await cards.nth(1).getByRole('textbox', { name: '批注' }).fill('写出反斜杠转义方法')
+  await expect(cards.nth(0).getByRole('textbox')).toHaveValue('给一个读接口的例子')
+
+  await cards.nth(0).getByRole('link', { name: '原有接口' }).press('Enter')
+  await expect.poll(async () => (await highlight()).map(item => item.text)).toEqual(['原有接口'])
+  const editor = page.locator('[contenteditable="true"][role="textbox"]').first()
+  await editor.fill('分别回答这两点。')
+  await editor.press('Enter')
+
+  const sent = page.locator('.chat-user-message-text').filter({ hasText: '分别回答这两点。' })
+  await expect(sent).toContainText(/原有接口[\s\S]*给一个读接口的例子[\s\S]*Windows 路径[\s\S]*写出反斜杠转义方法/)
+  await expect(sent.getByRole('link', { name: '查看原文' })).toHaveCount(2)
+  await page.reload()
+  await expect(page.locator('[data-message-id="quote-source-1"]')).toHaveCount(0)
+  await sent.getByRole('link', { name: '查看原文' }).nth(1).click()
+  await expect.poll(async () => (await highlight()).map(item => item.text)).toEqual(['Windows 路径'])
+  await expect.poll(async () => {
+    const bounds = await viewport.boundingBox()
+    const [range] = await highlight()
+    return Boolean(range && range.top >= bounds.y && range.top < bounds.y + bounds.height)
+  }).toBe(true)
+
+  await page.addInitScript(() => { window.Highlight = undefined })
+  await page.reload()
+  await sent.getByRole('link', { name: '查看原文' }).nth(1).click()
+  await expect.poll(() => page.evaluate(() => getSelection().toString())).toBe('Windows 路径')
+  await expect(page.getByRole('toolbar', { name: '选中文字快捷操作' })).toHaveCount(0)
+})
+
 test('selects an advertised Antigravity command and opens the subagent roster from /agents', async ({ page }) => {
   await page.addInitScript(() => {
     const report = { version: 1, agent: 'antigravity', command: 'agents', output: 'reviewer' }

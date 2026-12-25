@@ -2,15 +2,19 @@
 //! 直接 shell 调用 git 二进制（不引 git2），思路参考 LiveAgent
 //! `commands/workspace/git.rs`，精简为 kivio 的 `Result<T, String>` 模型。
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use wait_timeout::ChildExt;
+
+use super::cache::{is_same_or_child_key, normalize_path_key, SingleFlightTtlCache};
 
 const GIT_DIFF_MAX_BYTES: usize = 512 * 1024;
 const GIT_UNTRACKED_FILE_MAX_BYTES: u64 = 128 * 1024;
@@ -20,6 +24,13 @@ const GIT_TRANSIENT_RETRY_ATTEMPTS: usize = 3;
 const GIT_TRANSIENT_RETRY_DELAY_MS: u64 = 160;
 const GIT_LOG_DEFAULT_LIMIT: usize = 50;
 const GIT_LOG_MAX_LIMIT: usize = 1000;
+/// Git 静态仓库元信息（repo_root / git_common_dir / default_branch / remotes）纯内存缓存 TTL。
+const GIT_STATIC_REPO_PATHS_POSITIVE_TTL: Duration = Duration::from_secs(60);
+const GIT_STATIC_REPO_PATHS_NEGATIVE_TTL: Duration = Duration::from_secs(15);
+const GIT_STATIC_METADATA_TTL: Duration = Duration::from_secs(45);
+/// Git 动态工作区状态（status / snapshot / branches / diff_stat）短 TTL 纯内存缓存（绝不落盘）。
+const GIT_DYNAMIC_CACHE_TTL: Duration = Duration::from_secs(3);
+const GIT_CACHE_CAPACITY: usize = 256;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -129,6 +140,372 @@ pub struct GitOperationResponse {
 pub(super) struct GitOutput {
     pub(super) stdout: String,
     pub(super) stderr: String,
+}
+
+// ---- 内存缓存（纯内存，不落盘） ----
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RepoPaths {
+    repo_root: String,
+    repo_root_key: String,
+    git_common_dir: String,
+    git_common_dir_key: String,
+}
+
+#[derive(Debug, Clone)]
+struct RepoScopeKeys {
+    repo_root_key: String,
+    git_common_dir_key: String,
+}
+
+struct GitCacheStore {
+    static_repo_positive_ttl: Duration,
+    static_repo_negative_ttl: Duration,
+    static_metadata_ttl: Duration,
+    dynamic_ttl: Duration,
+    repo_paths: SingleFlightTtlCache<String, Option<RepoPaths>>,
+    remotes: SingleFlightTtlCache<String, Vec<String>>,
+    default_branch: SingleFlightTtlCache<String, Option<String>>,
+    status: SingleFlightTtlCache<String, GitRepoState>,
+    snapshot: SingleFlightTtlCache<(String, bool), GitSnapshotResponse>,
+    branches: SingleFlightTtlCache<(String, bool), GitBranchesResponse>,
+    diff_stat: SingleFlightTtlCache<String, GitDiffStatResponse>,
+    scopes: Mutex<HashMap<String, RepoScopeKeys>>,
+}
+
+impl GitCacheStore {
+    fn new(
+        capacity: usize,
+        static_repo_positive_ttl: Duration,
+        static_repo_negative_ttl: Duration,
+        static_metadata_ttl: Duration,
+        dynamic_ttl: Duration,
+    ) -> Self {
+        Self {
+            static_repo_positive_ttl,
+            static_repo_negative_ttl,
+            static_metadata_ttl,
+            dynamic_ttl,
+            repo_paths: SingleFlightTtlCache::new(capacity, None),
+            remotes: SingleFlightTtlCache::new(capacity, None),
+            default_branch: SingleFlightTtlCache::new(capacity, None),
+            status: SingleFlightTtlCache::new(capacity, None),
+            snapshot: SingleFlightTtlCache::new(capacity, None),
+            branches: SingleFlightTtlCache::new(capacity, None),
+            diff_stat: SingleFlightTtlCache::new(capacity, None),
+            scopes: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn record_scope(&self, workdir_key: &str, paths: &RepoPaths) {
+        let mut scopes = self
+            .scopes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let scope = RepoScopeKeys {
+            repo_root_key: paths.repo_root_key.clone(),
+            git_common_dir_key: paths.git_common_dir_key.clone(),
+        };
+        scopes.insert(workdir_key.to_string(), scope.clone());
+        scopes.insert(paths.repo_root_key.clone(), scope);
+        if scopes.len() > GIT_CACHE_CAPACITY * 2 {
+            // 保持作用域索引有界，避免长期运行无限增长。
+            scopes.clear();
+        }
+    }
+
+    fn resolve_repo_paths(&self, workdir: &str) -> Result<Option<RepoPaths>, String> {
+        let trimmed = workdir.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let workdir_key = normalize_path_key(Path::new(trimmed));
+        let pos_ttl = self.static_repo_positive_ttl;
+        let neg_ttl = self.static_repo_negative_ttl;
+        let resolved = self.repo_paths.get_or_load(
+            workdir_key.clone(),
+            || discover_repo_paths_uncached(trimmed),
+            |value| Some(if value.is_some() { pos_ttl } else { neg_ttl }),
+            |_| 128,
+        )?;
+        if let Some(ref paths) = resolved {
+            self.record_scope(&workdir_key, paths);
+        }
+        Ok(resolved)
+    }
+
+    fn list_remotes(&self, repo_root: &str) -> Result<Vec<String>, String> {
+        let cache_key = self.common_dir_key_for(repo_root);
+        let ttl = self.static_metadata_ttl;
+        self.remotes.get_or_load(
+            cache_key,
+            || list_remotes_uncached(repo_root),
+            |_| Some(ttl),
+            |remotes| remotes.iter().map(String::len).sum(),
+        )
+    }
+
+    fn origin_default_branch(&self, repo_root: &str) -> Option<String> {
+        let cache_key = self.common_dir_key_for(repo_root);
+        let ttl = self.static_metadata_ttl;
+        self.default_branch
+            .get_or_load(
+                cache_key,
+                || Ok(origin_default_branch_uncached(repo_root)),
+                |_| Some(ttl),
+                |branch| branch.as_ref().map_or(0, String::len),
+            )
+            .ok()
+            .flatten()
+    }
+
+    fn git_status(&self, workdir: &str) -> Result<GitRepoState, String> {
+        let trimmed = workdir.trim();
+        if trimmed.is_empty() {
+            return Ok(not_repo_state(trimmed));
+        }
+        let key = normalize_path_key(Path::new(trimmed));
+        let ttl = self.dynamic_ttl;
+        self.status.get_or_load(
+            key,
+            || git_status_sync(trimmed),
+            |state| (state.status != "error").then_some(ttl),
+            |state| state.entries.len() * 64 + 128,
+        )
+    }
+
+    fn git_snapshot(
+        &self,
+        workdir: &str,
+        include_diff_stat: bool,
+    ) -> Result<GitSnapshotResponse, String> {
+        let trimmed = workdir.trim();
+        let key = (normalize_path_key(Path::new(trimmed)), include_diff_stat);
+        let ttl = self.dynamic_ttl;
+        self.snapshot.get_or_load(
+            key,
+            || git_snapshot_sync(trimmed, include_diff_stat),
+            |snapshot| (snapshot.state.status != "error").then_some(ttl),
+            |snapshot| {
+                snapshot.state.entries.len() * 64
+                    + snapshot
+                        .diff_stat
+                        .as_ref()
+                        .map_or(0, |stat| stat.files.len() * 64)
+                    + 128
+            },
+        )
+    }
+
+    fn git_branch_refs(
+        &self,
+        workdir: &str,
+        worktree_paths: bool,
+    ) -> Result<GitBranchesResponse, String> {
+        let trimmed = workdir.trim();
+        let key = (normalize_path_key(Path::new(trimmed)), worktree_paths);
+        let ttl = self.dynamic_ttl;
+        self.branches.get_or_load(
+            key,
+            || git_branch_refs(trimmed, worktree_paths),
+            |_| Some(ttl),
+            |resp| (resp.branches.len() + resp.remote_branches.len()) * 64 + 128,
+        )
+    }
+
+    fn git_diff_stat(&self, workdir: &str) -> Result<GitDiffStatResponse, String> {
+        let trimmed = workdir.trim();
+        let key = normalize_path_key(Path::new(trimmed));
+        let ttl = self.dynamic_ttl;
+        self.diff_stat.get_or_load(
+            key,
+            || git_diff_stat_sync(trimmed),
+            |_| Some(ttl),
+            |stat| stat.files.len() * 64 + 64,
+        )
+    }
+
+    fn common_dir_key_for(&self, workdir: &str) -> String {
+        let key = normalize_path_key(Path::new(workdir.trim()));
+        if let Some(common) = self
+            .scopes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key)
+            .map(|scope| scope.git_common_dir_key.clone())
+        {
+            return common;
+        }
+        if let Ok(Some(paths)) = self.resolve_repo_paths(workdir) {
+            return paths.git_common_dir_key;
+        }
+        key
+    }
+
+    fn invalidate(&self, target_key: &str, include_static: bool) {
+        if target_key.is_empty() {
+            return;
+        }
+        let mut affected_workdirs: HashSet<String> = HashSet::new();
+        let mut affected_roots: HashSet<String> = HashSet::new();
+        let mut affected_commons: HashSet<String> = HashSet::new();
+        affected_workdirs.insert(target_key.to_string());
+        affected_roots.insert(target_key.to_string());
+        affected_commons.insert(target_key.to_string());
+
+        {
+            let mut scopes = self
+                .scopes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for (wk, scope) in scopes.iter() {
+                let hit = is_same_or_child_key(wk, target_key)
+                    || is_same_or_child_key(target_key, wk)
+                    || is_same_or_child_key(&scope.repo_root_key, target_key)
+                    || is_same_or_child_key(target_key, &scope.repo_root_key)
+                    || scope.git_common_dir_key == target_key;
+                if hit {
+                    affected_workdirs.insert(wk.clone());
+                    affected_roots.insert(scope.repo_root_key.clone());
+                    affected_commons.insert(scope.git_common_dir_key.clone());
+                }
+            }
+            // 同一个 git_common_dir 下的所有 worktree 共享分支与静态元信息；
+            // 若发生静态/分支级变更，也将其它共享该 common_dir 的 worktree 纳入分支失效集合。
+            let mut branch_affected_workdirs = affected_workdirs.clone();
+            for (wk, scope) in scopes.iter() {
+                if affected_roots.contains(&scope.repo_root_key) {
+                    affected_workdirs.insert(wk.clone());
+                    branch_affected_workdirs.insert(wk.clone());
+                } else if affected_commons.contains(&scope.git_common_dir_key) {
+                    branch_affected_workdirs.insert(wk.clone());
+                    if include_static {
+                        affected_workdirs.insert(wk.clone());
+                    }
+                }
+            }
+            if include_static {
+                scopes.retain(|wk, scope| {
+                    !(affected_workdirs.contains(wk)
+                        || affected_roots.contains(&scope.repo_root_key)
+                        || affected_commons.contains(&scope.git_common_dir_key))
+                });
+            }
+            drop(scopes);
+
+            let matches_worktree = |key: &String| -> bool {
+                affected_workdirs.contains(key)
+                    || affected_roots.iter().any(|r| is_same_or_child_key(key, r))
+                    || is_same_or_child_key(key, target_key)
+            };
+            let matches_branch = |key: &String| -> bool {
+                branch_affected_workdirs.contains(key) || matches_worktree(key)
+            };
+
+            self.status.invalidate_where(matches_worktree);
+            self.snapshot
+                .invalidate_where(|(key, _)| matches_worktree(key));
+            self.diff_stat.invalidate_where(matches_worktree);
+            self.branches
+                .invalidate_where(|(key, _)| matches_branch(key));
+
+            if include_static {
+                self.repo_paths.invalidate_where(matches_worktree);
+                self.remotes.invalidate_where(|key| {
+                    affected_commons.contains(key) || matches_worktree(key)
+                });
+                self.default_branch.invalidate_where(|key| {
+                    affected_commons.contains(key) || matches_worktree(key)
+                });
+            }
+        }
+    }
+}
+
+fn git_cache_store() -> &'static GitCacheStore {
+    static STORE: OnceLock<GitCacheStore> = OnceLock::new();
+    STORE.get_or_init(|| {
+        GitCacheStore::new(
+            GIT_CACHE_CAPACITY,
+            GIT_STATIC_REPO_PATHS_POSITIVE_TTL,
+            GIT_STATIC_REPO_PATHS_NEGATIVE_TTL,
+            GIT_STATIC_METADATA_TTL,
+            GIT_DYNAMIC_CACHE_TTL,
+        )
+    })
+}
+
+/// 由 `dock::watch` 在观察到 fs/git 事件时调用，及时失效受影响仓库的内存缓存。
+pub(super) fn invalidate_from_watch(workdir_key: &str, include_static: bool) {
+    git_cache_store().invalidate(workdir_key, include_static);
+}
+
+/// 由 `dock::fs` 写文件/建删改名移动后调用，失效对应工作区的动态 Git 状态缓存。
+pub(super) fn invalidate_dynamic_for_workdir(workdir: &Path) {
+    let key = normalize_path_key(workdir);
+    git_cache_store().invalidate(&key, false);
+}
+
+pub(super) fn invalidate_repo_caches(workdir: &str, include_static: bool) {
+    let trimmed = workdir.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let key = normalize_path_key(Path::new(trimmed));
+    git_cache_store().invalidate(&key, include_static);
+}
+
+/// 返回按 `git_common_dir`（若不可解析则退回规范化工作目录）归一化的仓库作用域键，供 PR 缓存共享失效。
+pub(super) fn repo_scope_key(workdir: &str) -> String {
+    git_cache_store().common_dir_key_for(workdir)
+}
+
+/// 判断一次 `git` 子命令是否会修改仓库状态：`Some(true)` 需失效静态+动态，`Some(false)` 仅失效动态，`None` 为只读命令。
+fn git_mutation_invalidation_level(args: &[&str]) -> Option<bool> {
+    let mut index = 0usize;
+    while index < args.len() {
+        let token = args[index];
+        if token == "--" {
+            return None;
+        }
+        if matches!(
+            token,
+            "-c" | "-C" | "--git-dir" | "--work-tree" | "--namespace"
+        ) {
+            index += 2;
+            continue;
+        }
+        if token.starts_with('-') {
+            index += 1;
+            continue;
+        }
+        let subcommand = token;
+        let next = args.get(index + 1).copied().unwrap_or("");
+        return match subcommand {
+            "add" | "rm" | "restore" | "clean" | "commit" | "reset" | "revert" | "cherry-pick"
+            | "mv" | "apply" => Some(false),
+            "stash" => (!matches!(next, "list" | "show")).then_some(false),
+            "checkout" | "switch" | "push" | "pull" | "fetch" | "merge" | "rebase" | "init" => {
+                Some(true)
+            }
+            "branch" => (!next.is_empty()
+                && !matches!(next, "--list" | "-l" | "-a" | "-r" | "--show-current"))
+            .then_some(true),
+            "remote" => (!next.is_empty()
+                && !matches!(next, "-v" | "--verbose" | "show" | "get-url"))
+            .then_some(true),
+            "worktree" => (!matches!(next, "" | "list")).then_some(true),
+            "tag" => (!next.is_empty() && !matches!(next, "-l" | "--list")).then_some(true),
+            "config" => (!matches!(
+                next,
+                "" | "--get" | "--get-all" | "--get-regexp" | "--list" | "-l" | "--show-origin"
+            ))
+            .then_some(true),
+            "submodule" => (!matches!(next, "" | "status")).then_some(true),
+            _ => None,
+        };
+    }
+    None
 }
 
 // ---- 进程执行 ----
@@ -264,12 +641,16 @@ fn is_transient_git_lock_error(message: &str) -> bool {
 }
 
 fn git_success(workdir: &str, args: &[&str]) -> Result<GitOutput, String> {
+    let mutation_level = git_mutation_invalidation_level(args);
     let mut last_error = String::new();
     for attempt in 0..GIT_TRANSIENT_RETRY_ATTEMPTS {
         let output = run_git(workdir, args)?;
         let stdout = trim_output(&output.stdout);
         let stderr = trim_output(&output.stderr);
         if output.status.success() {
+            if let Some(include_static) = mutation_level {
+                invalidate_repo_caches(workdir, include_static);
+            }
             return Ok(GitOutput { stdout, stderr });
         }
         let message = if stderr.is_empty() { stdout } else { stderr };
@@ -278,21 +659,33 @@ fn git_success(workdir: &str, args: &[&str]) -> Result<GitOutput, String> {
             thread::sleep(Duration::from_millis(GIT_TRANSIENT_RETRY_DELAY_MS));
             continue;
         }
+        if let Some(include_static) = mutation_level {
+            invalidate_repo_caches(workdir, include_static);
+        }
         return Err(message);
+    }
+    if let Some(include_static) = mutation_level {
+        invalidate_repo_caches(workdir, include_static);
     }
     Err(last_error)
 }
 
 // ---- 仓库定位与状态 ----
 
-pub(crate) fn discover_repo(workdir: &str) -> Result<Option<String>, String> {
+fn discover_repo_paths_uncached(workdir: &str) -> Result<Option<RepoPaths>, String> {
     let trimmed = workdir.trim();
     if trimmed.is_empty() {
         return Ok(None);
     }
     let output = run_git(
         trimmed,
-        &["rev-parse", "--show-toplevel", "--is-inside-work-tree"],
+        &[
+            "rev-parse",
+            "--show-toplevel",
+            "--is-inside-work-tree",
+            "--path-format=absolute",
+            "--git-common-dir",
+        ],
     )?;
     if !output.status.success() {
         return Ok(None);
@@ -301,10 +694,37 @@ pub(crate) fn discover_repo(workdir: &str) -> Result<Option<String>, String> {
     let mut lines = stdout.lines();
     let root = lines.next().unwrap_or("").trim().to_string();
     let inside = lines.next().unwrap_or("").trim();
+    let common_raw = lines.next().unwrap_or("").trim();
     if root.is_empty() || inside != "true" {
         return Ok(None);
     }
-    Ok(Some(root))
+    let git_common_dir = if common_raw.is_empty() {
+        Path::new(&root).join(".git").to_string_lossy().into_owned()
+    } else {
+        let common_path = Path::new(common_raw);
+        if common_path.is_absolute() {
+            common_raw.to_string()
+        } else {
+            Path::new(trimmed)
+                .join(common_path)
+                .to_string_lossy()
+                .into_owned()
+        }
+    };
+    let repo_root_key = normalize_path_key(Path::new(&root));
+    let git_common_dir_key = normalize_path_key(Path::new(&git_common_dir));
+    Ok(Some(RepoPaths {
+        repo_root: root,
+        repo_root_key,
+        git_common_dir,
+        git_common_dir_key,
+    }))
+}
+
+pub(crate) fn discover_repo(workdir: &str) -> Result<Option<String>, String> {
+    Ok(git_cache_store()
+        .resolve_repo_paths(workdir)?
+        .map(|paths| paths.repo_root))
 }
 
 fn not_repo_state(_workdir: &str) -> GitRepoState {
@@ -478,6 +898,10 @@ pub(super) fn git_status_sync(workdir: &str) -> Result<GitRepoState, String> {
         status: "ready".to_string(),
         error: None,
     })
+}
+
+pub(super) fn git_status_cached(workdir: &str) -> Result<GitRepoState, String> {
+    git_cache_store().git_status(workdir)
 }
 
 pub(super) fn ensure_ready_state(workdir: &str) -> Result<GitRepoState, String> {
@@ -995,6 +1419,7 @@ fn parse_upstream_track(value: &str) -> (i32, i32) {
     (ahead, behind)
 }
 
+#[cfg(test)]
 fn git_branches_sync(workdir: &str) -> Result<GitBranchesResponse, String> {
     git_branch_refs(workdir, false)
 }
@@ -1069,8 +1494,8 @@ fn git_branch_refs(workdir: &str, worktree_paths: bool) -> Result<GitBranchesRes
     })
 }
 
-fn resolve_default_branch(repo_root: &str, local: &std::collections::HashSet<&str>) -> String {
-    let symbolic = run_git(
+fn origin_default_branch_uncached(repo_root: &str) -> Option<String> {
+    run_git(
         repo_root,
         &[
             "symbolic-ref",
@@ -1081,12 +1506,13 @@ fn resolve_default_branch(repo_root: &str, local: &std::collections::HashSet<&st
     )
     .ok()
     .filter(|output| output.status.success())
-    .map(|output| trim_output(&output.stdout));
-    if let Some(branch) = symbolic
-        .as_deref()
-        .and_then(|value| value.strip_prefix("origin/"))
-    {
-        return branch.to_string();
+    .map(|output| trim_output(&output.stdout))
+    .and_then(|value| value.strip_prefix("origin/").map(str::to_string))
+}
+
+fn resolve_default_branch(repo_root: &str, local: &std::collections::HashSet<&str>) -> String {
+    if let Some(branch) = git_cache_store().origin_default_branch(repo_root) {
+        return branch;
     }
     ["main", "master"]
         .into_iter()
@@ -1095,7 +1521,7 @@ fn resolve_default_branch(repo_root: &str, local: &std::collections::HashSet<&st
         .to_string()
 }
 
-fn list_remotes(repo_root: &str) -> Result<Vec<String>, String> {
+fn list_remotes_uncached(repo_root: &str) -> Result<Vec<String>, String> {
     Ok(git_success(repo_root, &["remote"])?
         .stdout
         .lines()
@@ -1105,27 +1531,36 @@ fn list_remotes(repo_root: &str) -> Result<Vec<String>, String> {
         .collect())
 }
 
+fn list_remotes(repo_root: &str) -> Result<Vec<String>, String> {
+    git_cache_store().list_remotes(repo_root)
+}
+
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_git_branches(workdir: String) -> Result<GitBranchesResponse, String> {
-    crate::host::async_runtime::spawn_blocking(move || git_branches_sync(&workdir))
-        .await
-        .map_err(|e| format!("dock_git_branches join: {e}"))?
+    crate::host::async_runtime::spawn_blocking(move || {
+        git_cache_store().git_branch_refs(&workdir, false)
+    })
+    .await
+    .map_err(|e| format!("dock_git_branches join: {e}"))?
 }
 
 pub(crate) async fn worktree_branch_refs(workdir: String) -> Result<GitBranchesResponse, String> {
-    crate::host::async_runtime::spawn_blocking(move || git_branch_refs(&workdir, true))
-        .await
-        .map_err(|error| format!("list worktree branches: {error}"))?
+    crate::host::async_runtime::spawn_blocking(move || {
+        git_cache_store().git_branch_refs(&workdir, true)
+    })
+    .await
+    .map_err(|error| format!("list worktree branches: {error}"))?
 }
 
 // ---- 变更操作 ----
 
-/// 操作结束后重跑 status，把最新仓库状态一并返回给前端。
+/// 操作结束后先失效缓存再重跑 status，把最新仓库状态一并返回给前端。
 pub(super) fn operation_response(
     workdir: &str,
     result: Result<GitOutput, String>,
     success_message: &str,
 ) -> Result<GitOperationResponse, String> {
+    invalidate_repo_caches(workdir, false);
     let state = git_status_sync(workdir)?;
     match result {
         Ok(output) => Ok(GitOperationResponse {
@@ -1372,6 +1807,10 @@ pub(super) fn git_push_sync(workdir: &str) -> Result<GitOperationResponse, Strin
             None => Err("仓库没有配置远程，无法推送。".to_string()),
         }
     };
+    if result.is_ok() {
+        super::pull_requests::invalidate_repo_scope(&state.repo_root);
+    }
+    invalidate_repo_caches(&state.repo_root, true);
     operation_response(workdir, result, "已推送。")
 }
 
@@ -1590,15 +2029,10 @@ pub(crate) fn primary_repo_for_worktree(
     if !Path::new(worktree_path).is_dir() {
         return Ok(None);
     }
-    let output = run_git(
-        worktree_path,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?;
-    if !output.status.success() {
+    let Some(paths) = git_cache_store().resolve_repo_paths(worktree_path)? else {
         return Ok(None);
-    }
-    let common_stdout = String::from_utf8_lossy(&output.stdout);
-    let common_raw = common_stdout.trim();
+    };
+    let common_raw = paths.git_common_dir.trim();
     if common_raw.is_empty() {
         return Ok(None);
     }
@@ -1633,6 +2067,8 @@ pub(crate) fn primary_repo_for_worktree(
 pub(crate) fn cleanup_managed_worktree(repo_root: &str, worktree_path: &str, branch: &str) {
     let _ = run_git(repo_root, &["worktree", "remove", "--force", worktree_path]);
     let _ = run_git(repo_root, &["branch", "-D", branch]);
+    invalidate_repo_caches(repo_root, true);
+    invalidate_repo_caches(worktree_path, true);
 }
 
 // ---- 提交信息上下文 ----
@@ -1764,6 +2200,7 @@ fn git_publish_sync(
             Err(if stderr.is_empty() { stdout } else { stderr })
         }
     });
+    invalidate_repo_caches(&state.repo_root, true);
     operation_response(workdir, result, "仓库已发布。")
 }
 
@@ -1940,7 +2377,7 @@ fn git_diff_stat_for_state(state: &GitRepoState) -> Result<GitDiffStatResponse, 
 
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_git_diff_stat(workdir: String) -> Result<GitDiffStatResponse, String> {
-    crate::host::async_runtime::spawn_blocking(move || git_diff_stat_sync(&workdir))
+    crate::host::async_runtime::spawn_blocking(move || git_cache_store().git_diff_stat(&workdir))
         .await
         .map_err(|e| format!("dock_git_diff_stat join: {e}"))?
 }
@@ -1972,7 +2409,7 @@ pub async fn dock_git_snapshot(
     include_diff_stat: Option<bool>,
 ) -> Result<GitSnapshotResponse, String> {
     crate::host::async_runtime::spawn_blocking(move || {
-        git_snapshot_sync(&workdir, include_diff_stat.unwrap_or(false))
+        git_cache_store().git_snapshot(&workdir, include_diff_stat.unwrap_or(false))
     })
     .await
     .map_err(|e| format!("dock_git_snapshot join: {e}"))?
@@ -2205,7 +2642,7 @@ pub(crate) fn refresh_worktree_status(worktree: &mut DiscoveredGitWorktree) -> R
 
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_git_status(workdir: String) -> Result<GitRepoState, String> {
-    crate::host::async_runtime::spawn_blocking(move || git_status_sync(&workdir))
+    crate::host::async_runtime::spawn_blocking(move || git_status_cached(&workdir))
         .await
         .map_err(|e| format!("dock_git_status join: {e}"))?
 }
@@ -2913,5 +3350,240 @@ prunable gitdir file points to non-existent location
 u UU N... 100644 100644 100644 100644 a b c conflict.rs
 ";
         assert_eq!(parse_porcelain_v2_counts(status), (2, 1, 3, 2));
+    }
+
+    #[test]
+    fn git_mutation_classifier_distinguishes_reads_from_writes() {
+        assert_eq!(git_mutation_invalidation_level(&["status", "-z"]), None);
+        assert_eq!(
+            git_mutation_invalidation_level(&["diff", "--numstat"]),
+            None
+        );
+        assert_eq!(
+            git_mutation_invalidation_level(&["rev-parse", "--show-toplevel"]),
+            None
+        );
+        assert_eq!(git_mutation_invalidation_level(&["remote"]), None);
+        assert_eq!(
+            git_mutation_invalidation_level(&["worktree", "list", "--porcelain"]),
+            None
+        );
+        assert_eq!(
+            git_mutation_invalidation_level(&["config", "--get", "user.name"]),
+            None
+        );
+        assert_eq!(git_mutation_invalidation_level(&["add", "-A"]), Some(false));
+        assert_eq!(
+            git_mutation_invalidation_level(&["-c", "user.name=T", "commit", "-m", "msg"]),
+            Some(false)
+        );
+        assert_eq!(
+            git_mutation_invalidation_level(&["stash", "push"]),
+            Some(false)
+        );
+        assert_eq!(git_mutation_invalidation_level(&["stash", "list"]), None);
+        assert_eq!(
+            git_mutation_invalidation_level(&["switch", "-c", "feat"]),
+            Some(true)
+        );
+        assert_eq!(
+            git_mutation_invalidation_level(&["remote", "add", "origin", "https://x"]),
+            Some(true)
+        );
+        assert_eq!(git_mutation_invalidation_level(&["push"]), Some(true));
+        assert_eq!(
+            git_mutation_invalidation_level(&["branch", "-D", "old"]),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn git_caches_static_metadata_status_separate_snapshots_and_branches() {
+        let dir = temp_dir("git-cache-hit");
+        let root = dir.to_str().unwrap().to_string();
+        git_init_sync(&root, Some("main".to_string())).expect("init");
+        fs::write(dir.join("a.txt"), "one\ntwo\n").expect("write a");
+        git_success(&root, &["add", "a.txt"]).expect("add");
+        git_success(
+            &root,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ],
+        )
+        .expect("commit");
+        fs::write(dir.join("a.txt"), "one\nTWO\n").expect("edit a");
+
+        // 1. status 缓存命中（第二次零 git 子进程）。
+        invalidate_repo_caches(&root, true);
+        let (first_status, cmds1) = capture_git_commands(|| git_status_cached(&root).unwrap());
+        assert_eq!(first_status.status, "ready");
+        assert!(cmds1.iter().any(|c| c[0] == "rev-parse"));
+        assert_eq!(cmds1.iter().filter(|c| c[0] == "status").count(), 1);
+
+        let (second_status, cmds2) = capture_git_commands(|| git_status_cached(&root).unwrap());
+        assert_eq!(second_status.head, first_status.head);
+        assert!(
+            cmds2.is_empty(),
+            "cached status must spawn zero git calls: {cmds2:?}"
+        );
+
+        // 2. snapshot 区分 include_diff_stat=false 与 true 两个独立键。
+        let (snap_false, cmds_false) =
+            capture_git_commands(|| git_cache_store().git_snapshot(&root, false).unwrap());
+        assert!(snap_false.diff_stat.is_none());
+        assert_eq!(cmds_false.iter().filter(|c| c[0] == "status").count(), 1);
+        assert!(!cmds_false.iter().any(|c| c[0] == "rev-parse"));
+
+        let (_, cmds_false_hit) =
+            capture_git_commands(|| git_cache_store().git_snapshot(&root, false).unwrap());
+        assert!(cmds_false_hit.is_empty());
+
+        let (snap_true, cmds_true) =
+            capture_git_commands(|| git_cache_store().git_snapshot(&root, true).unwrap());
+        assert_eq!(snap_true.diff_stat.as_ref().unwrap().files_changed, 1);
+        assert_eq!(cmds_true.iter().filter(|c| c[0] == "diff").count(), 1);
+        // `diff_stat` 仍会校验 `rev-parse --verify HEAD`，但不应重复探测 `--show-toplevel`。
+        assert!(!cmds_true
+            .iter()
+            .any(|c| c.iter().any(|arg| arg == "--show-toplevel")));
+
+        let (_, cmds_true_hit) =
+            capture_git_commands(|| git_cache_store().git_snapshot(&root, true).unwrap());
+        assert!(cmds_true_hit.is_empty());
+
+        // 3. branches + 静态 remotes/default_branch 缓存命中。
+        let (branches1, cmds_br1) =
+            capture_git_commands(|| git_cache_store().git_branch_refs(&root, false).unwrap());
+        assert_eq!(branches1.default_branch, "main");
+        assert!(cmds_br1.iter().any(|c| c[0] == "for-each-ref"));
+        let (_, cmds_br2) =
+            capture_git_commands(|| git_cache_store().git_branch_refs(&root, false).unwrap());
+        assert!(cmds_br2.is_empty());
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn git_caches_invalidate_on_mutations_and_watch_events() {
+        let dir = temp_dir("git-cache-inv");
+        let root = dir.to_str().unwrap().to_string();
+        git_init_sync(&root, Some("main".to_string())).expect("init");
+        fs::write(dir.join("a.txt"), "hello\n").expect("write a");
+        git_success(&root, &["config", "user.name", "Test"]).expect("set name");
+        git_success(&root, &["config", "user.email", "test@example.com"]).expect("set email");
+
+        // 预热 status 缓存。
+        let before_stage = git_status_cached(&root).unwrap();
+        assert!(before_stage
+            .entries
+            .iter()
+            .any(|e| e.path == "a.txt" && e.untracked));
+
+        // 变更命令（stage -> commit -> create_branch）立即失效缓存。
+        let staged = git_stage_sync(&root, "a.txt".into()).unwrap();
+        assert!(staged.ok);
+        let after_stage = git_status_cached(&root).unwrap();
+        assert!(after_stage
+            .entries
+            .iter()
+            .any(|e| e.path == "a.txt" && e.staged));
+
+        let committed = git_commit_sync(&root, "initial".into()).unwrap();
+        assert!(committed.ok);
+        let after_commit = git_status_cached(&root).unwrap();
+        assert!(after_commit.entries.is_empty());
+
+        let _ = git_cache_store().git_branch_refs(&root, false).unwrap();
+        let created = git_create_branch_sync(&root, "feat/cache".into(), None).unwrap();
+        assert!(created.ok);
+        let branches = git_cache_store().git_branch_refs(&root, false).unwrap();
+        assert!(branches
+            .branches
+            .iter()
+            .any(|b| b.name == "feat/cache" && b.current));
+
+        // 外部写入文件后：短 TTL 内仍命中旧缓存；收到 dock::watch fs 事件立即失效。
+        let _ = git_status_cached(&root).unwrap();
+        fs::write(dir.join("external.txt"), "ext\n").expect("write external");
+        let still_cached = git_status_cached(&root).unwrap();
+        assert!(
+            still_cached.entries.is_empty(),
+            "within dynamic TTL without watch event, status stays cached"
+        );
+
+        super::super::watch::record_watch_activity(
+            &dir,
+            true,
+            false,
+            &["external.txt".to_string()],
+            false,
+        );
+        let after_watch_fs = git_status_cached(&root).unwrap();
+        assert!(
+            after_watch_fs
+                .entries
+                .iter()
+                .any(|e| e.path == "external.txt"),
+            "watch fs event must immediately invalidate git dynamic cache"
+        );
+
+        // 收到 watch git 事件后静态 repo_paths 也失效。
+        super::super::watch::record_watch_activity(
+            &dir,
+            false,
+            true,
+            &[".git/config".to_string()],
+            false,
+        );
+        let (_, cmds) = capture_git_commands(|| discover_repo(&root).unwrap());
+        assert!(
+            cmds.iter().any(|c| c[0] == "rev-parse"),
+            "watch git event must invalidate static repo metadata"
+        );
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn git_cache_coalesces_concurrent_requests() {
+        let dir = temp_dir("git-cache-sf");
+        let root = dir.to_str().unwrap().to_string();
+        git_init_sync(&root, Some("main".to_string())).expect("init");
+        let store = std::sync::Arc::new(GitCacheStore::new(
+            32,
+            Duration::from_secs(60),
+            Duration::from_secs(15),
+            Duration::from_secs(45),
+            Duration::from_secs(3),
+        ));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let store = std::sync::Arc::clone(&store);
+            let root = root.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                capture_git_commands(|| store.git_status(&root).unwrap())
+            }));
+        }
+        let mut total_status_cmds = 0usize;
+        for handle in handles {
+            let (state, cmds) = handle.join().unwrap();
+            assert_eq!(state.status, "ready");
+            total_status_cmds += cmds.iter().filter(|c| c[0] == "status").count();
+        }
+        assert_eq!(
+            total_status_cmds, 1,
+            "concurrent status calls must coalesce into a single git status"
+        );
+        fs::remove_dir_all(&dir).ok();
     }
 }

@@ -12,7 +12,7 @@ import {
 } from './contextPanel'
 import { i18n, type I18n, type Lang } from '../components/i18n'
 import type { ChatMessage, ConversationContextState, ProviderTokenUsage } from './types'
-import { sessionTokenUsage } from './sessionTokenUsage'
+import { sessionTokenUsage } from './centers/sessionTokenUsage'
 import { usePopoverMenu } from './usePopoverMenu'
 import { formatTokens } from '../utils/tokens'
 import { getSettingsCached, peekSettings, subscribeSettings } from '../api/settingsCache'
@@ -166,7 +166,7 @@ export function ContextIndicator({
   const displayMetric = reportedTokens == null && contextWindowTokens == null
     ? '—'
     : `${reportedTokens == null ? '—' : formatTokens(reportedTokens)}/${windowPart}`
-      + (usageRatio == null ? '' : ` (${percentFormat.format(usageRatio)})`)
+      + (usageRatio == null ? '' : ` · ${percentFormat.format(usageRatio)}`)
   const sourceLabel = reportedTokens == null
     ? ''
     : (usesLastRequestUsage ? t.contextSourceCliLastRequest : isExternalContext ? t.contextSourceCliReported : t.contextUsageLastPrompt)
@@ -444,7 +444,7 @@ export function ContextIndicator({
         )}
 
         {error && (
-          <p className="rounded-md bg-[var(--danger-soft)] px-2.5 py-1.5 text-[11px] leading-snug text-danger">
+          <p className="whitespace-pre-line break-words rounded-md bg-[var(--danger-soft)] px-2.5 py-1.5 text-[11px] leading-snug text-danger">
             {error}
           </p>
         )}

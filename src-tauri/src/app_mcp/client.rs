@@ -330,7 +330,7 @@ impl ClientTool {
             }
             Self::Theme => {
                 if edit_settings {
-                    crate::settings::update_settings(app, &state, |settings| {
+                    crate::state::update_settings(app, &state, |settings| {
                         if let Some(appearance) = args["appearance"].as_str() {
                             settings.theme = appearance.into();
                         }
@@ -358,7 +358,7 @@ impl ClientTool {
             }
             Self::Environment => {
                 if edit_settings {
-                    crate::settings::update_settings(app, &state, |settings| {
+                    crate::state::update_settings(app, &state, |settings| {
                         if let Some(scale) = args["ui_scale"].as_f64() {
                             settings.ui_font_scale = scale as f32;
                         }

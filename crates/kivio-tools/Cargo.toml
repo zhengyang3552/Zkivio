@@ -1,0 +1,76 @@
+[package]
+name = "kivio-tools"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+workspace = "../../src-tauri"
+
+[features]
+test-support = ["kivio-host-core/test-support", "kivio-chat-core/test-support"]
+
+[dependencies]
+kivio-host-core = { workspace = true }
+kivio-providers = { workspace = true }
+kivio-chat-core = { workspace = true }
+kivio-agent-sdk = { workspace = true, features = ["skills", "mcp", "coding"] }
+base64 = { workspace = true }
+bytes = { workspace = true }
+chrono = { workspace = true }
+directories = { workspace = true }
+flate2 = "1"
+futures = { workspace = true }
+html-escape = "0.2"
+http = { workspace = true }
+ignore = "0.4"
+image = { workspace = true }
+json5 = "0.4"
+parking_lot = { workspace = true }
+process-wrap = { version = "10.0.1", features = ["tokio1"] }
+regex = { workspace = true }
+reqwest = { workspace = true }
+ring = { workspace = true }
+rmcp = { version = "=3.9.0", default-features = false, features = [
+  "client",
+  "client-side-sse",
+  "reqwest",
+  "transport-child-process",
+  "transport-streamable-http-client",
+  "transport-streamable-http-client-reqwest",
+  "which-command",
+] }
+scraper = "0.23"
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
+serde_yaml = { package = "serde_yaml_ng", version = "0.10" }
+sha2 = { workspace = true }
+tar = { version = "0.4", default-features = false }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+toml = "0.8"
+tree-sitter = "0.26.13"
+tree-sitter-javascript = "0.25.0"
+tree-sitter-python = "0.25.0"
+tree-sitter-rust = "0.24.2"
+tree-sitter-typescript = "0.23.2"
+url = { workspace = true }
+uuid = { workspace = true, features = ["serde"] }
+wait-timeout = "0.2"
+zip = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.61.3", features = [
+  "Win32_Foundation",
+  "Win32_System_Registry",
+  "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+axum = { workspace = true }
+kivio-host-core = { workspace = true, features = ["test-support"] }
+kivio-chat-core = { workspace = true, features = ["test-support"] }
+schemars = { workspace = true }
+tokio = { workspace = true, features = ["test-util", "rt-multi-thread"] }

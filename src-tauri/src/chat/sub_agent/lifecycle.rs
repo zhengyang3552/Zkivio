@@ -480,7 +480,7 @@ async fn discover_in(
         let mut record = record;
         if tokio::fs::try_exists(tombstone(&record))
             .await
-            .unwrap_or(true)
+            .unwrap_or(false)
         {
             record.status = AgentStatus::Aborted;
         }
@@ -637,7 +637,9 @@ pub(crate) async fn restore_interrupted(
     }
     let state = app.state::<AppState>();
     let manager = &state.sub_agents;
-    if !state.settings_read().chat_tools.task_async_enabled {
+    if !state.settings_read().chat_tools.task_async_enabled
+        || super::is_delegated_child_conversation(app, root)
+    {
         return Ok(Vec::new());
     }
     let mut records = discover(app, root).await?;

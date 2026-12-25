@@ -9,7 +9,6 @@ import {
   toolEventToRecord,
   userPromptEventToRecord,
 } from './streamApply'
-import { mergeToolRecord } from './conversationRuns'
 
 export type RunDisplayEvent =
   | { kind: 'tool'; payload: ChatToolProgressPayload }
@@ -41,13 +40,7 @@ export function applyRunDisplayEvent(
     return { accepted: true }
   }
   if (event.kind === 'userPrompt') {
-    const record = userPromptEventToRecord(event.payload)
-    snapshot.streaming = true
-    snapshot.reasoningStreaming = false
-    const index = snapshot.toolCalls.findIndex((item) => item.id === record.id)
-    snapshot.toolCalls = index < 0
-      ? [...snapshot.toolCalls, record]
-      : snapshot.toolCalls.map((item, i) => (i === index ? mergeToolRecord(item, record) : item))
+    applyToolRecordToSnapshot(snapshot, userPromptEventToRecord(event.payload))
     return { accepted: true }
   }
   const record = toolEventToRecord(event.payload)

@@ -47,6 +47,7 @@ mod on_demand_tests;
 #[path = "tool_contract_tests.rs"]
 mod tool_contract_tests;
 
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 struct RecordedDelta {
     delta: String,
@@ -83,6 +84,7 @@ pub(crate) struct TestHost {
     auto_compact_failures: Mutex<u32>,
     /// Compaction phases emitted, in order.
     compaction_phases: Mutex<Vec<String>>,
+    compaction_errors: Mutex<Vec<Option<String>>>,
     capture_compaction: bool,
     fail_compaction_checkpoint: bool,
     fail_finishing_checkpoint: bool,
@@ -335,11 +337,18 @@ impl TestHost {
         phase: &str,
         _trigger: Option<&str>,
         _boundary: Option<&crate::chat::types::CompactionBoundaryRecord>,
+        error: Option<&str>,
     ) {
         self.compaction_phases
             .lock()
             .unwrap()
             .push(phase.to_string());
+        if phase == "failed" {
+            self.compaction_errors
+                .lock()
+                .unwrap()
+                .push(error.map(str::to_owned));
+        }
     }
 
     fn emit_stream_delta(
@@ -963,6 +972,7 @@ struct ToolRoundContext<'a> {
 }
 
 fn test_round_context() -> ToolRoundContext<'static> {
+    crate::host_wiring::install_all_hosts();
     ToolRoundContext {
         conversation_id: "conversation",
         run_id: "run",
@@ -991,6 +1001,7 @@ fn test_round_context() -> ToolRoundContext<'static> {
 }
 
 fn pending_tool_call(id: &str, function_name: &str) -> PendingToolCall {
+    crate::host_wiring::install_all_hosts();
     let arguments = test_tool_arguments(function_name);
     PendingToolCall {
         id: id.to_string(),
@@ -1840,7 +1851,7 @@ async fn stream_request_none_reaches_provider_wire() {
         Some(crate::chat::model::FinishKind::Stop)
     );
     let body: Value = serde_json::from_str(&server.captured_bodies()[0]).unwrap();
-    assert_eq!(body["tool_choice"], "none");
+    assert!(body.get("tool_choice").is_none());
     assert!(body.get("tools").is_none());
 }
 
@@ -2399,7 +2410,7 @@ async fn run_loop_stream_synthesis_failure_preserves_tool_records_with_fallback(
     assert_display_only_failure(&result, &host, "invalid_request");
     assert_eq!(
         result.degraded.unwrap().detail.as_deref(),
-        Some("400 Bad Request - mock synthesis failure (attempt 1/1)"),
+        Some("400 Bad Request - mock synthesis failure"),
         "raw provider error must survive into the card"
     );
 }
@@ -3536,7 +3547,7 @@ async fn run_loop_thought_only_empty_planning_recovers_via_tool_free_synthesis()
     let bodies = server.captured_bodies();
     assert_eq!(bodies.len(), 4);
     let synthesis_body: Value = serde_json::from_str(&bodies[3]).unwrap();
-    assert_eq!(synthesis_body["tool_choice"], "none");
+    assert!(synthesis_body.get("tool_choice").is_none());
     assert!(synthesis_body.get("tools").is_none());
 }
 
@@ -4126,6 +4137,14 @@ async fn run_loop_failed_auto_compaction_still_answers() {
     assert_eq!(
         *host.compaction_phases.lock().unwrap(),
         vec!["started", "failed", "started", "failed"]
+    );
+    let errors = host.compaction_errors.lock().unwrap().clone();
+    assert_eq!(errors.len(), 2);
+    assert!(
+        errors.iter().all(|entry| entry
+            .as_deref()
+            .is_some_and(|msg| msg.contains("摘要模型认证失败"))),
+        "85% compaction failure must emit user-visible error details: {errors:?}"
     );
 }
 
@@ -5510,7 +5529,8 @@ async fn summary_is_isolated_from_live_tools_and_native_messages() {
         ));
         let body: Value = serde_json::from_str(&server.captured_bodies()[0]).unwrap();
         assert!(body.get("tools").is_none());
-        assert_ne!(body["tool_choice"], "auto");
+        assert!(body.get("tool_choice").is_none());
+        assert!(body.get("parallel_tool_calls").is_none());
         let messages = body["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 2);
         assert!(messages[0]["content"]
@@ -6199,17 +6219,12 @@ async fn automatic_compaction_rejects_insufficient_headroom() {
 }
 
 #[tokio::test]
-async fn local_safety_floor_triggers_compaction_despite_small_reported_anchor() {
-    let server = MockModelServer::start(vec![
-        MockResponse::Sse(vec![
-            long_summary_sse_tagged("SAFETY_FLOOR_SUMMARY"),
-            "[DONE]".into(),
-        ]),
-        final_answer_sse("continued after safe compaction"),
-    ]);
+async fn valid_reported_anchor_takes_priority_over_local_estimate_and_zero_anchor_falls_back() {
+    // 1. Valid non-zero provider report below 85% budget strictly wins over bloated local char estimate.
+    let server = MockModelServer::start(vec![final_answer_sse("no spurious compaction")]);
     let state = test_app_state();
     let mut config = over_budget_config(&state, &server.base_url);
-    config.initial_anchor_total_tokens = Some(1);
+    config.initial_anchor_total_tokens = Some(1_000);
     let result = run_agent_loop(
         config,
         &Arc::new(TestHost::default()),
@@ -6217,9 +6232,86 @@ async fn local_safety_floor_triggers_compaction_despite_small_reported_anchor() 
     )
     .await
     .unwrap();
-    assert_eq!(result.content, "continued after safe compaction");
+    assert_eq!(result.content, "no spurious compaction");
+    assert!(result.compacted_history.is_none());
+    assert_eq!(
+        server.captured_bodies().len(),
+        1,
+        "provider-reported usage below threshold must not be overridden by local character estimate"
+    );
+
+    // 2. Missing or zero-placeholder anchor falls back to local character estimate.
+    let server = MockModelServer::start(vec![
+        MockResponse::Sse(vec![
+            long_summary_sse_tagged("SAFETY_FLOOR_SUMMARY"),
+            "[DONE]".into(),
+        ]),
+        final_answer_sse("continued after fallback compaction"),
+    ]);
+    let mut config = over_budget_config(&state, &server.base_url);
+    config.initial_anchor_total_tokens = Some(0);
+    let result = run_agent_loop(
+        config,
+        &Arc::new(TestHost::default()),
+        &Arc::new(RecordingExecutor::default()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.content, "continued after fallback compaction");
     assert!(result.compacted_history.is_some());
     assert!(server.captured_bodies()[1].contains("SAFETY_FLOOR_SUMMARY"));
+}
+
+#[tokio::test]
+async fn transient_85_compaction_failures_do_not_trip_persistent_circuit_breaker_and_unknown_models_fallback_without_effort(
+) {
+    // Part A: Transient 503 during 85% auto-compaction emits error event and answers,
+    // without incrementing the cross-turn circuit breaker.
+    let server = MockModelServer::start(vec![
+        MockResponse::Status(503, r#"{"error":{"message":"upstream overloaded"}}"#.into()),
+        MockResponse::Status(503, r#"{"error":{"message":"upstream overloaded"}}"#.into()),
+        final_answer_sse("answered despite transient 503"),
+    ]);
+    let state = test_app_state();
+    let host = Arc::new(TestHost::default());
+    let config = over_budget_config(&state, &server.base_url);
+    let result = run_agent_loop(config, &host, &Arc::new(RecordingExecutor::default()))
+        .await
+        .unwrap();
+    assert_eq!(result.content, "answered despite transient 503");
+    assert_eq!(
+        *host.auto_compact_failures.lock().unwrap(),
+        0,
+        "transient 503 must not poison cross-turn auto_compact_failures"
+    );
+    assert!(host.compaction_errors.lock().unwrap()[0].is_some());
+
+    // Part B: Unlisted custom non-reasoning model rejecting `reasoning_effort: "low"` with 400
+    // automatically retries once without `reasoning_effort` and completes compaction.
+    let server = MockModelServer::start(vec![
+        MockResponse::Status(
+            400,
+            r#"{"error":{"message":"Extra inputs are not permitted: reasoning_effort"}}"#.into(),
+        ),
+        MockResponse::Sse(vec![
+            long_summary_sse_tagged("UNKNOWN_MODEL_FALLBACK_SUMMARY"),
+            "[DONE]".into(),
+        ]),
+        final_answer_sse("compacted after dropping reasoning_effort"),
+    ]);
+    let config = over_budget_config(&state, &server.base_url);
+    let host = Arc::new(TestHost::default());
+    let result = run_agent_loop(config, &host, &Arc::new(RecordingExecutor::default()))
+        .await
+        .unwrap();
+    assert_eq!(result.content, "compacted after dropping reasoning_effort");
+    assert!(result.compacted_history.is_some());
+    let bodies = server.captured_bodies();
+    assert_eq!(bodies.len(), 3);
+    assert!(bodies[0].contains(r#""reasoning_effort":"low""#));
+    assert!(!bodies[1].contains("reasoning_effort"));
+    assert!(bodies[2].contains("UNKNOWN_MODEL_FALLBACK_SUMMARY"));
+    assert_eq!(*host.auto_compact_failures.lock().unwrap(), 0);
 }
 
 #[tokio::test]
@@ -7454,6 +7546,7 @@ impl AgentEventSink for TestHost {
                 phase,
                 trigger,
                 boundary,
+                error,
             } => self.emit_compaction_status(
                 id.conversation_id,
                 phase,
@@ -7462,6 +7555,7 @@ impl AgentEventSink for TestHost {
                     .as_ref()
                     .map(crate::chat::agent_presentation::project_compaction)
                     .as_ref(),
+                *error,
             ),
             AgentEventKind::ContextUsage {
                 used_tokens,
@@ -8114,4 +8208,134 @@ async fn failed_chat_stream_retains_only_the_final_attempt_as_partial_text() {
     assert!(partial.api_messages.is_empty());
     assert!(executor.events().is_empty());
     assert_eq!(server.captured_bodies().len(), 2);
+}
+
+#[tokio::test]
+async fn compaction_wire_body_omits_bare_tool_choice_and_uses_safe_effort_across_model_families() {
+    let state = test_app_state();
+
+    for (model, expected_effort) in [("gpt-6.3-astra", Some("low")), ("gpt-4o", None)] {
+        let server = MockModelServer::start(vec![MockResponse::Sse(vec![
+            long_summary_sse_tagged("handoff"),
+            "[DONE]".into(),
+        ])]);
+        let mut config = test_run_config(&state, &server.base_url);
+        config.provider.api_format = "openai_chat".into();
+        let outcome = crate::chat::context_policy::summarize_history(
+            &state,
+            &config.provider,
+            model,
+            &tool_round_history(),
+            true,
+            &[],
+            16_384,
+            "conv-compact-wire",
+            "msg-compact-wire",
+            None,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(
+                outcome,
+                crate::chat::context_policy::CompactOutcome::Compacted(..)
+            ),
+            "{model}"
+        );
+        let body: Value = serde_json::from_str(&server.captured_bodies()[0]).unwrap();
+        assert!(body.get("tools").is_none(), "{model}: {body}");
+        assert!(body.get("tool_choice").is_none(), "{model}: {body}");
+        assert!(body.get("parallel_tool_calls").is_none(), "{model}: {body}");
+        assert_eq!(
+            body.get("reasoning_effort").and_then(Value::as_str),
+            expected_effort,
+            "{model}: {body}"
+        );
+    }
+
+    let responses_sse = vec![
+        serde_json::json!({
+            "type": "response.output_text.delta",
+            "delta": "<summary>handoff summary preserving constraints and unfinished steps</summary>"
+        })
+        .to_string(),
+        serde_json::json!({
+            "type": "response.completed",
+            "response": { "status": "completed", "output": [] }
+        })
+        .to_string(),
+    ];
+    let server = MockModelServer::start(vec![MockResponse::Sse(responses_sse)]);
+    let mut config = test_run_config(&state, &server.base_url);
+    config.provider.api_format = "openai_responses".into();
+    config.provider.request.cli_identity = "codex".into();
+    let outcome = crate::chat::context_policy::summarize_history(
+        &state,
+        &config.provider,
+        "gpt-6.2-sol",
+        &tool_round_history(),
+        true,
+        &[],
+        16_384,
+        "conv-compact-responses",
+        "msg-compact-responses",
+        None,
+        None,
+    )
+    .await;
+    assert!(matches!(
+        outcome,
+        crate::chat::context_policy::CompactOutcome::Compacted(..)
+    ));
+    let body: Value = serde_json::from_str(&server.captured_bodies()[0]).unwrap();
+    assert!(body.get("tools").is_none(), "{body}");
+    assert!(body.get("tool_choice").is_none(), "{body}");
+    assert!(body.get("parallel_tool_calls").is_none(), "{body}");
+    assert_eq!(body["reasoning"]["effort"], "low", "{body}");
+}
+
+#[tokio::test]
+async fn reported_overflow_past_hard_limit_compacts_before_send_and_surfaces_summary_error_detail()
+{
+    let server = MockModelServer::start(vec![MockResponse::Status(
+        400,
+        r#"{"error":{"message":"Summary model quota or parameter rejected by upstream"}}"#.into(),
+    )]);
+    let state = test_app_state();
+    let mut config = test_run_config(&state, &server.base_url);
+    config.model = "gpt-6.3-astra".into();
+    config
+        .provider
+        .model_overrides
+        .entry("gpt-6.3-astra".into())
+        .or_default()
+        .context_window = Some(272_000);
+    config.max_output_tokens = 128_000;
+    // Provider-reported anchor is 292.2k / 272.0k (107.4%) while local character
+    // estimate of `runtime_messages` is far below `hard_limit` (267,904).
+    config.initial_anchor_total_tokens = Some(292_200);
+    config.runtime_messages = vec![
+        serde_json::json!({"role":"system","content":"system"}),
+        serde_json::json!({"role":"user","content":"earlier question ".repeat(400),"_ui_message_id":"u1"}),
+        serde_json::json!({"role":"assistant","content":"earlier answer ".repeat(1_200),"_ui_message_id":"a1"}),
+        serde_json::json!({"role":"user","content":"follow-up","_ui_message_id":"u2"}),
+    ];
+    let host = TestHost::default();
+    host.set_auto_compact_failures(&config.conversation_id, 3);
+    let host = Arc::new(host);
+    let executor = Arc::new(RecordingExecutor::default());
+
+    let result = run_agent_loop(config, &host, &executor)
+        .await
+        .expect("blocked summary failure returns degraded result");
+
+    assert_eq!(result.stream_outcome, "compaction_blocked");
+    // Hard pressure from provider-reported 292.2k must block sending the oversized main request.
+    assert_eq!(server.captured_bodies().len(), 1);
+    let degraded = result.degraded.expect("summary failure degraded card");
+    assert_eq!(degraded.kind, "invalid_request");
+    assert_eq!(
+        degraded.detail.as_deref(),
+        Some("400 Bad Request - Summary model quota or parameter rejected by upstream")
+    );
 }

@@ -383,6 +383,7 @@ mod tests {
     }
 
     fn conversation() -> Conversation {
+        crate::host_wiring::install_all_hosts();
         serde_json::from_value(json!({
             "id": "conv_progress", "title": "test", "provider_id": "p", "model": "m",
             "created_at": 1, "updated_at": 1, "messages": []

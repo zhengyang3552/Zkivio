@@ -2,7 +2,8 @@ import { useState } from 'react'
 import { fireEvent, screen, within } from '@testing-library/react'
 import { render } from '../../test/renderWithNotices'
 import userEvent from '@testing-library/user-event'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import * as settingsCache from '../../api/settingsCache'
 import { ThemeTab } from './ThemeTab'
 import { makeSettings } from './testFixtures'
 import { BUILTIN_THEMES } from '../../theme/theme'
@@ -87,5 +88,28 @@ describe('ThemeTab', () => {
     expect(screen.getByRole('alert')).toHaveTextContent('另一套色板')
     await user.click(modes.getByRole('button', { name: /深色/ }))
     expect(screen.getByRole('textbox', { name: 'dark.surface' })).toHaveValue('#bad')
+  })
+
+  it('commits translucentSidebar solely via onCommit without bypassing via updateSettingsCached', async () => {
+    const user = userEvent.setup()
+    const bypassSpy = vi.spyOn(settingsCache, 'updateSettingsCached')
+    try {
+      render(<Harness failFirst />)
+      const toggle = screen.getByRole('switch', { name: '半透明侧边栏' })
+      expect(toggle).toHaveAttribute('aria-checked', 'true')
+
+      // First click fails onCommit: must stay rolled back and NOT call updateSettingsCached
+      await user.click(toggle)
+      expect(await screen.findByRole('alert')).toHaveTextContent('Disk unavailable')
+      expect(toggle).toHaveAttribute('aria-checked', 'true')
+      expect(bypassSpy).not.toHaveBeenCalled()
+
+      // Second click succeeds through onCommit only
+      await user.click(toggle)
+      expect(toggle).toHaveAttribute('aria-checked', 'false')
+      expect(bypassSpy).not.toHaveBeenCalled()
+    } finally {
+      bypassSpy.mockRestore()
+    }
   })
 })

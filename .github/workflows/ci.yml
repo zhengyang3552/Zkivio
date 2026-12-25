@@ -22,6 +22,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   host-core:
     name: Standalone host core
@@ -34,7 +38,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
-            crates/kivio-host-core -> target
+            src-tauri -> target
             crates/kivio-link-server -> target
       - name: Verify that host services run without desktop libraries
         working-directory: crates/kivio-host-core
@@ -45,6 +49,9 @@ jobs:
             exit 1
           fi
           cargo test --locked
+      - name: Verify Link protocol crypto and wire contracts
+        working-directory: crates/kivio-link-proto
+        run: cargo test --locked
       - name: Verify Link authentication, tunnels and mobile notifications
         working-directory: crates/kivio-link-server
         run: cargo test --locked
@@ -64,7 +71,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
-          cache-workspace-crates: false
+          cache-workspace-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Reject desktop dependencies in the server
         working-directory: src-tauri
         run: |
@@ -75,11 +83,16 @@ jobs:
           fi
       - run: npm ci
       - run: npm run build:host
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
       - run: npx --no-install playwright install --with-deps chromium
       - run: env -u DISPLAY -u WAYLAND_DISPLAY npm run test:host -- src-tauri/target/host/kivio --browser
 
   frontend-tests:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
@@ -106,6 +119,11 @@ jobs:
           node-version: '24'
           cache: npm
       - run: npm ci
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
       - run: npx --no-install playwright install --with-deps chromium
       - run: npm run test:browser
 
@@ -128,19 +146,25 @@ jobs:
           components: rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: src-tauri -> target
-          cache-workspace-crates: false
+          workspaces: |
+            src-tauri -> target
+            scripts/native-module-graph -> target
+          cache-workspace-crates: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: npm run build:swift
       - run: npm run lint
       - run: npm run architecture:check
+      - name: Check native module boundaries
+        run: cargo test --locked --manifest-path scripts/native-module-graph/Cargo.toml
       - name: Commit message convention check
         if: ${{ github.event_name == 'pull_request' }}
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
         run: node scripts/check-engineering-invariants.mjs --commit-msg "$PR_TITLE"
       - run: npm run typecheck
-      - run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+      - run: |
+          cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+          cargo fmt --manifest-path scripts/native-module-graph/Cargo.toml --all -- --check
 
   dependency-audit:
     runs-on: ubuntu-latest
@@ -148,9 +172,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.sha || github.sha }}
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo install cargo-audit --locked
-      - run: cargo audit --file src-tauri/Cargo.lock
+      - uses: taiki-e/install-action@cargo-audit
+      - run: |
+          cargo-audit audit --file src-tauri/Cargo.lock
+          cargo-audit audit --file crates/kivio-link-proto/Cargo.lock
+          cargo-audit audit --file crates/kivio-link-server/Cargo.lock
 
   rust:
     name: Rust (${{ matrix.os }})
@@ -160,6 +186,10 @@ jobs:
         os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
+      - name: Exclude workspace and Cargo paths from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Add-MpPreference -ExclusionPath "${{ github.workspace }}", "$env:USERPROFILE\.cargo", "$env:RUNNER_TEMP"
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.sha || github.sha }}
@@ -174,21 +204,22 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
-          cache-workspace-crates: false
+          cache-workspace-crates: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: npm run build:word
       - id: sidecar
         run: npm run build:swift
-      - name: Rust tests
-        run: |
-          cargo test --locked --config profile.dev.package.kivio.debug=1 --config profile.test.package.kivio.debug=1 --manifest-path src-tauri/Cargo.toml --lib
-          cargo test --locked --config profile.dev.package.kivio.debug=1 --config profile.test.package.kivio.debug=1 --manifest-path src-tauri/Cargo.toml --bins --tests
+      - name: Rust workspace crate tests
+        run: cargo test --locked --config profile.dev.package.kivio.debug=1 --config profile.test.package.kivio.debug=1 --manifest-path src-tauri/Cargo.toml -p kivio-providers -p kivio-chat-core -p kivio-tools -p kivio-work -p kivio-im -p kivio-remote -p kivio-external-agents
+      - name: Rust core lib tests
+        run: cargo test --locked --config profile.dev.package.kivio.debug=1 --config profile.test.package.kivio.debug=1 --manifest-path src-tauri/Cargo.toml --lib
+      - name: Rust bin & integration tests
+        run: cargo test --locked --config profile.dev.package.kivio.debug=1 --config profile.test.package.kivio.debug=1 --manifest-path src-tauri/Cargo.toml --bins --test '*'
+      - name: Rust Clippy
+        if: ${{ !cancelled() && steps.sidecar.outcome == 'success' }}
+        run: cargo clippy --locked --config profile.dev.package.kivio.debug=1 --config profile.test.package.kivio.debug=1 --manifest-path src-tauri/Cargo.toml --workspace --all-targets
       - name: Antigravity recovery across desktop restarts
         if: ${{ !cancelled() && runner.os == 'macOS' && steps.sidecar.outcome == 'success' }}
         shell: bash
         run: |
           TAURI_CONFIG="$(cat src-tauri/tauri.test.conf.json)" cargo build --locked --config profile.dev.package.kivio.debug=1 --manifest-path src-tauri/Cargo.toml --features desktop --bin kivio
           python3 scripts/probe-antigravity-recovery.py src-tauri/target/debug/kivio
-      - name: Rust Clippy
-        if: ${{ !cancelled() && steps.sidecar.outcome == 'success' }}
-        run: cargo clippy --locked --config profile.dev.package.kivio.debug=1 --config profile.test.package.kivio.debug=1 --manifest-path src-tauri/Cargo.toml --all-targets

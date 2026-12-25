@@ -1,5 +1,4 @@
-import { useMemo, useState, type ComponentType, type CSSProperties } from 'react'
-import { createPortal } from 'react-dom'
+import { useEffect, useMemo, useRef, useState, type ComponentType, type CSSProperties } from 'react'
 import {
   Eye,
   EyeOff,
@@ -23,8 +22,8 @@ import XiaomiMiMo from '@lobehub/icons/es/XiaomiMiMo/components/Mono'
 import OpenAI from '@lobehub/icons/es/OpenAI/components/Mono'
 import { AgentIcon } from '../components/AgentIcon'
 import { Input, Label, Select, SuggestInput, TextArea, Toggle } from './components'
-import { useModalEscape } from './useModalEscape'
 import { Button, IconButton } from '../components/Button'
+import { Modal } from '../components/Modal'
 import type { SelectOption } from './utils'
 import { externalCliSettingsApi } from '../api/externalCliSettings'
 import { i18n, type Lang } from '../components/i18n'
@@ -309,8 +308,7 @@ export function CliProviderModal({
   // Codex 高级区：默认收起，日常只改 URL / Key / 模型
   const [showCodexAdvanced, setShowCodexAdvanced] = useState(false)
   const [showOpenCodeAdvanced, setShowOpenCodeAdvanced] = useState(false)
-
-  useModalEscape(onClose)
+  const fetchModelsGenRef = useRef(0)
 
   // 丢弃 JSON 直编草稿，同时清掉它的校验错误；只清草稿会让旧错误永久拦住保存
   const clearJsonDraft = () => {
@@ -318,7 +316,13 @@ export function CliProviderModal({
     setJsonError('')
   }
 
+  const invalidateModelFetch = () => {
+    fetchModelsGenRef.current += 1
+    setFetching(false)
+  }
+
   const patchEnv = (key: string, value: string) => {
+    if (key === CLAUDE_BASE_URL) invalidateModelFetch()
     setEnv((prev) => writeEnv(prev, key, value))
     clearJsonDraft()
   }
@@ -433,6 +437,9 @@ export function CliProviderModal({
         key,
         value: String(value ?? ''),
       }))
+      if (readEnv(pairs, CLAUDE_BASE_URL) !== readEnv(env, CLAUDE_BASE_URL)) {
+        invalidateModelFetch()
+      }
       setEnv(pairs)
       setActivePreset(detectClaudePresetId(envPairsToRecord(pairs)))
       setJsonError('')
@@ -452,6 +459,7 @@ export function CliProviderModal({
   }
 
   const applyPreset = (presetId: ClaudePresetId) => {
+    invalidateModelFetch()
     setActivePreset(presetId)
     setFetchedModels([])
     setFetchNote('')
@@ -467,6 +475,7 @@ export function CliProviderModal({
   }
 
   const applyCodexPresetClick = (presetId: CodexPresetId) => {
+    invalidateModelFetch()
     setCodexPreset(presetId)
     setError('')
     setFetchedModels([])
@@ -490,6 +499,7 @@ export function CliProviderModal({
   }
 
   const patchCodexFields = (patch: { baseUrl?: string; model?: string; apiKey?: string }) => {
+    if (patch.baseUrl !== undefined) invalidateModelFetch()
     const next = setCodexStructuredFields(configToml, authJson, patch)
     setConfigToml(next.configToml)
     setAuthJson(next.authJson)
@@ -499,9 +509,11 @@ export function CliProviderModal({
   }
 
   const patchGrokFields = (patch: Partial<GrokProviderFields>) => {
+    if (patch.baseUrl !== undefined) invalidateModelFetch()
     setConfigToml((prev) => setGrokStructuredFields(prev, patch))
   }
   const patchKimiFields = (patch: Partial<KimiProviderFields>) => {
+    if (patch.baseUrl !== undefined) invalidateModelFetch()
     setConfigToml((prev) => setKimiStructuredFields(prev, patch))
   }
 
@@ -520,6 +532,27 @@ export function CliProviderModal({
   const codexApiKey = isCodex ? extractOpenAiApiKey(authJson) : ''
   const grokFields = isGrok ? parseGrokConfigToml(configToml) : null
   const kimiFields = isKimi ? parseKimiConfigToml(configToml) : null
+
+  const currentFetchScope = isCodex
+    ? `codex:${codexPreset}:${codexBaseUrl}`
+    : isGrok
+      ? `grok:${grokFields?.baseUrl ?? ''}`
+      : isKimi
+        ? `kimi:${kimiFields?.baseUrl ?? ''}`
+        : isNative
+          ? `native:${nativeForm.baseUrl}`
+          : `claude:${activePreset}:${baseUrl}`
+  const lastFetchScopeRef = useRef(currentFetchScope)
+  useEffect(() => {
+    if (lastFetchScopeRef.current !== currentFetchScope) {
+      lastFetchScopeRef.current = currentFetchScope
+      fetchModelsGenRef.current += 1
+      setFetching(false)
+    }
+  }, [currentFetchScope])
+  useEffect(() => () => {
+    fetchModelsGenRef.current += 1
+  }, [])
 
   const fetchModels = async () => {
     const url = isCodex
@@ -540,10 +573,12 @@ export function CliProviderModal({
           : isNative
             ? nativeForm.apiKey
             : readClaudeApiKey(env)
+    const generation = ++fetchModelsGenRef.current
     setFetching(true)
     setFetchNote('')
     try {
       const models = await externalCliSettingsApi.externalCliFetchRelayModels(url, key)
+      if (fetchModelsGenRef.current !== generation) return
       setFetchedModels(models)
       if (isNative && models.length > 0 && normalizeNativeModels(nativeForm.models).length === 0) {
         setNativeForm((prev) => ({
@@ -571,10 +606,11 @@ export function CliProviderModal({
           : t.externalAgentsProviderModelsFetched.replace('{count}', String(models.length)),
       )
     } catch (err) {
+      if (fetchModelsGenRef.current !== generation) return
       setFetchedModels([])
       setFetchNote(String(err))
     } finally {
-      setFetching(false)
+      if (fetchModelsGenRef.current === generation) setFetching(false)
     }
   }
 
@@ -2150,20 +2186,15 @@ export function CliProviderModal({
     </div>
   )
 
-  return createPortal(
-    <div
-      className="kv-modal-backdrop kv-modal-backdrop--portal"
-      data-own-escape
-      data-tauri-drag-region="false"
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      closeOnBackdropClick={false}
+      className={`kv-provider-modal ${isClaude || isCodex || isGrok || isKimi || isNative ? 'kv-provider-modal--wide' : ''}`}
+      ariaLabel={title}
     >
-      <div
-        className={`kv kv-modal kv-provider-modal ${isClaude || isCodex || isGrok || isKimi || isNative ? 'kv-provider-modal--wide' : ''}`}
-        role="dialog"
-        aria-modal="true"
-        aria-label={title}
-        data-tauri-drag-region="false"
-      >
-        <div className="kv-provider-modal-head">
+      <div className="kv-provider-modal-head">
           <span className="kv-provider-modal-icon" aria-hidden>
             <AgentIcon id={agentId} size={17} />
           </span>
@@ -2235,8 +2266,6 @@ export function CliProviderModal({
             {saveLabel ?? (initial ? t.save : t.externalAgentsProviderConfirmAdd)}
           </Button>
         </div>
-      </div>
-    </div>,
-    document.body,
+    </Modal>
   )
 }

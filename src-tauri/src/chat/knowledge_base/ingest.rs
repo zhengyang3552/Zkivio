@@ -1,52 +1,19 @@
-//! Document ingest: upload → parse → chunk → embed → store, with background
-//! indexing and `kb-index` progress events. Re-index (e.g. after the embedding
-//! model changes) re-runs the same pipeline from the stored source snapshots.
+//! Thin Tauri commands & background indexing orchestration over
+//! `kivio_chat_core::knowledge_base::ingest`.
 
 use std::fs;
-use std::io::Read;
 use std::path::PathBuf;
 
-use crate::host::{AppHandle, Emitter, Manager};
-use sha2::{Digest, Sha256};
-
 use crate::api::effective_retry_attempts;
+use crate::host::{AppHandle, Emitter, Manager};
 use crate::state::AppState;
 
+pub use kivio_chat_core::knowledge_base::ingest::*;
+
 use super::{
-    chunking, embeddings, parse, refresh_library_counts, sources_dir, DocStatus, KnowledgeChunk,
+    embeddings, parse, refresh_library_counts, sources_dir, DocStatus, KnowledgeChunk,
     KnowledgeDocument,
 };
-
-/// Default embedding-request batch size when a library doesn't override it.
-pub const DEFAULT_EMBED_BATCH: usize = 64;
-static UPLOAD_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-static INDEX_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-
-fn read_source(path: &std::path::Path) -> Result<Vec<u8>, String> {
-    let file = fs::File::open(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let size = file.metadata().map_err(|e| e.to_string())?.len();
-    if size > parse::MAX_DOC_BYTES {
-        return Err(format!(
-            "file too large: {size} bytes (max {})",
-            parse::MAX_DOC_BYTES
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take(parse::MAX_DOC_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > parse::MAX_DOC_BYTES {
-        return Err("file grew beyond the document size limit".into());
-    }
-    Ok(bytes)
-}
-
-/// Lowercase hex SHA256 of `bytes` — content hash used for upload/import dedup.
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
-}
 
 #[derive(serde::Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -82,38 +49,6 @@ fn emit_index(
     );
 }
 
-fn sanitize_filename(name: &str) -> String {
-    let cleaned: String = name
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if cleaned.is_empty() {
-        "file".to_string()
-    } else {
-        cleaned
-    }
-}
-
-pub(super) fn find_source(app: &AppHandle, kb_id: &str, doc_id: &str) -> Result<PathBuf, String> {
-    let dir = sources_dir(app, kb_id)?;
-    let prefix = format!("{doc_id}__");
-    for entry in fs::read_dir(&dir).map_err(|e| format!("read sources dir: {e}"))? {
-        let entry = entry.map_err(|e| format!("read sources entry: {e}"))?;
-        if entry.file_name().to_string_lossy().starts_with(&prefix)
-            && entry.file_type().map_err(|e| e.to_string())?.is_file()
-        {
-            return Ok(entry.path());
-        }
-    }
-    Err(format!("source snapshot missing for {doc_id}"))
-}
-
 /// Prepare the replacement without touching the searchable index.
 async fn build_doc_index(
     app: &AppHandle,
@@ -128,8 +63,6 @@ async fn build_doc_index(
     let state = app.state::<AppState>();
     let state: &AppState = &state;
 
-    // Resolve provider + retry budget + doc-processing config under the lock,
-    // then drop the guard before any await (never hold a std lock across .await).
     let (provider, attempts, doc_cfg, chunk_target) = {
         let settings = state.settings_read();
         let provider = settings
@@ -149,39 +82,11 @@ async fn build_doc_index(
         )
     };
 
-    // Built-in parse (txt/md/html/pdf-text/docx/xlsx), or image → OCR per the config.
     let parsed = super::process::process_document(state, &doc_cfg, &path).await?;
-    let pieces = crate::host::async_runtime::spawn_blocking(move || {
-        let split = |text: &str| {
-            chunking::chunk_with(
-                text,
-                parsed.markdown,
-                chunk_target,
-                chunking::OVERLAP_TOKENS,
-                chunking::MIN_TOKENS,
-            )
-        };
-        if parsed.page_ranges.is_empty() {
-            return split(&parsed.text)
-                .into_iter()
-                .map(|piece| (piece, None))
-                .collect::<Vec<_>>();
-        }
-        let mut pieces = Vec::new();
-        let mut char_offset = 0;
-        for (index, range) in parsed.page_ranges.into_iter().enumerate() {
-            let page = &parsed.text[range];
-            pieces.extend(split(page).into_iter().map(|mut piece| {
-                piece.char_start += char_offset;
-                piece.char_end += char_offset;
-                (piece, Some(index + 1))
-            }));
-            char_offset += page.chars().count() + 1;
-        }
-        pieces
-    })
-    .await
-    .map_err(|e| e.to_string())?;
+    let pieces =
+        crate::host::async_runtime::spawn_blocking(move || chunk_parsed_doc(parsed, chunk_target))
+            .await
+            .map_err(|e| e.to_string())?;
 
     let total = pieces.len();
     emit_index(app, kb_id, doc_id, "indexing", 0, total, None);
@@ -191,9 +96,6 @@ async fn build_doc_index(
     }
 
     let texts: Vec<String> = pieces.iter().map(|(piece, _)| piece.text.clone()).collect();
-
-    // 每次 embedding 请求打包多少片段。每库可调（lib.embed_batch_size），0 = 用默认。
-    // 上限夹到 128：过大易撞 provider 单请求条数/token 上限。
     let batch = if lib.embed_batch_size == 0 {
         DEFAULT_EMBED_BATCH
     } else {
@@ -214,62 +116,7 @@ async fn build_doc_index(
         emit_index(app, kb_id, doc_id, "indexing", vectors.len(), total, None);
     }
 
-    let chunks: Vec<KnowledgeChunk> = pieces
-        .into_iter()
-        .zip(vectors)
-        .enumerate()
-        .map(|(order, ((piece, page), embedding))| KnowledgeChunk {
-            id: super::gen_id("chunk"),
-            doc_id: doc_id.clone(),
-            doc_name: doc.name.clone(),
-            text: piece.text,
-            heading_path: piece.heading_path,
-            page,
-            char_start: piece.char_start,
-            char_end: piece.char_end,
-            order_index: order,
-            embedding,
-        })
-        .collect();
-
-    let dim = chunks[0].embedding.len();
-    if dim == 0
-        || chunks.iter().any(|chunk| {
-            chunk.embedding.len() != dim || chunk.embedding.iter().any(|value| !value.is_finite())
-        })
-    {
-        return Err("Embedding service returned invalid or inconsistent vectors.".into());
-    }
-    Ok(chunks)
-}
-
-/// Serialize operations that change a library's sources or published index.
-fn kb_lock_registry() -> &'static std::sync::Mutex<
-    std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>,
-> {
-    use std::sync::{Mutex, OnceLock};
-    static LOCKS: OnceLock<
-        Mutex<std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
-    > = OnceLock::new();
-    LOCKS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
-}
-
-pub(super) fn kb_lock_for(kb_id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
-    let mut guard = kb_lock_registry().lock().unwrap_or_else(|e| e.into_inner());
-    guard.retain(|_, lock| lock.strong_count() > 0);
-    if let Some(lock) = guard.get(kb_id).and_then(std::sync::Weak::upgrade) {
-        return lock;
-    }
-    let lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
-    guard.insert(kb_id.to_string(), std::sync::Arc::downgrade(&lock));
-    lock
-}
-
-fn prune_kb_locks() {
-    kb_lock_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|_, lock| lock.strong_count() > 0);
+    assemble_embedded_chunks(doc_id, &doc.name, pieces, vectors)
 }
 
 async fn index_document(
@@ -321,7 +168,6 @@ async fn index_document(
     }
 }
 
-/// Imported sources are registered before the background index starts.
 async fn run_index(
     app: AppHandle,
     kb_id: String,
@@ -351,11 +197,6 @@ async fn run_index(
     prune_kb_locks();
 }
 
-// ===== commands =====
-
-/// Import a file into a library. Reads the dropped path, snapshots it under
-/// `sources/`, registers the document as `indexing`, and kicks off background
-/// indexing. Returns the freshly-created (or existing, on hash dedup) document.
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn kb_upload_document(
     app: AppHandle,
@@ -388,7 +229,6 @@ pub(crate) async fn kb_upload_document(
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         super::get_library(&app, &kb_id)?;
-        // Dedup by content hash: re-uploading the same file is a no-op.
         if let Some(existing) = super::doc_by_hash(&app, &kb_id, &hash)? {
             if existing.status == DocStatus::Error {
                 let app2 = app.clone();
@@ -415,8 +255,6 @@ pub(crate) async fn kb_upload_document(
             created_at: chrono::Local::now().timestamp(),
             source_url: None,
         };
-        // Roll back the just-written source snapshot if registration fails, so a
-        // failed upload doesn't leave an unreachable orphan file under sources/.
         if let Err(e) = super::insert_doc(&app, &kb_id, &doc) {
             let _ = fs::remove_file(&dest);
             return Err(e);
@@ -435,7 +273,6 @@ pub(crate) async fn kb_upload_document(
     .map_err(|e| e.to_string())?
 }
 
-/// Import a new URL or replace its current revision after the new one is indexed.
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn kb_import_url(
     app: AppHandle,
@@ -456,8 +293,7 @@ pub(crate) async fn kb_import_url(
     let url = url.to_string();
     let text = fetch_web_text(&app, &url).await?;
     let title = truncate_name(
-        &text
-            .lines()
+        text.lines()
             .find_map(|line| {
                 line.strip_prefix("# ")
                     .map(str::trim)
@@ -556,7 +392,6 @@ pub(crate) async fn kb_import_url(
 }
 
 async fn fetch_web_text(app: &AppHandle, url: &str) -> Result<String, String> {
-    // Fetch + read body (drop the state guard before parsing).
     let (body, is_html) = {
         let state = app.state::<AppState>();
         let resp = crate::api::with_standard_request_timeout(
@@ -601,12 +436,6 @@ async fn fetch_web_text(app: &AppHandle, url: &str) -> Result<String, String> {
     Ok(text)
 }
 
-fn truncate_name(s: &str) -> String {
-    s.trim().chars().take(120).collect()
-}
-
-/// Rebuild each document independently. Its last successful index remains
-/// searchable until its replacement commits.
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn kb_reindex_library(
     app: AppHandle,
@@ -640,8 +469,6 @@ pub(crate) async fn kb_reindex_library(
     }
 }
 
-/// Build a complete index alongside the published one, then publish its model
-/// and database together by switching the library's atomically written pointer.
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn kb_update_embedding(
     app: AppHandle,
@@ -692,8 +519,6 @@ pub(crate) async fn kb_update_embedding(
     next.index_generation = Some(uuid::Uuid::new_v4());
     let path = super::kb_db_path(&root, &next)?;
     let result = async {
-        // Reopen the staged database for short writes so no SQLite handle or
-        // transaction spans a provider request.
         {
             let conn = super::store::open_db(&path)?;
             for (id, url) in web_versions {
@@ -733,22 +558,6 @@ pub(crate) async fn kb_update_embedding(
     result
 }
 
-pub(super) fn remove_index_files(path: &std::path::Path) {
-    for file in [
-        path.to_owned(),
-        path.with_extension("db-wal"),
-        path.with_extension("db-shm"),
-    ] {
-        if let Err(error) = fs::remove_file(&file) {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                eprintln!("Remove index file {}: {error}", file.display());
-            }
-        }
-    }
-}
-
-/// Set a library's embedding-request batch size (0 = use the built-in default).
-/// Only affects future indexing requests — no reindex, existing vectors untouched.
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn kb_set_embed_batch_size(
     app: AppHandle,
@@ -765,80 +574,9 @@ pub(crate) async fn kb_set_embed_batch_size(
             .iter_mut()
             .find(|l| l.id == kb_id)
             .ok_or_else(|| format!("Knowledge base not found: {kb_id}"))?;
-        // 0 = default; otherwise clamp to the same 1..=128 the ingest path enforces.
         lib.embed_batch_size = if size == 0 { 0 } else { size.clamp(1, 128) };
         lib.updated_at = chrono::Local::now().timestamp();
         super::save_libraries(&app, &libs)?;
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn filename_sanitization() {
-        assert_eq!(sanitize_filename("a b/c.txt"), "a_b_c.txt");
-        assert_eq!(sanitize_filename("报告.pdf"), "报告.pdf"); // CJK is alphanumeric
-        assert_eq!(sanitize_filename(""), "file");
-        assert_eq!(sanitize_filename("../etc/passwd"), ".._etc_passwd");
-    }
-
-    #[test]
-    fn kb_lock_registry_reuses_live_lock_and_reclaims_dead_lock() {
-        let kb_id = format!("kb-lock-test-{}", uuid::Uuid::new_v4());
-        let first = kb_lock_for(&kb_id);
-        let first_weak = std::sync::Arc::downgrade(&first);
-        let second = kb_lock_for(&kb_id);
-        assert!(std::sync::Arc::ptr_eq(&first, &second));
-
-        drop(first);
-        drop(second);
-        assert!(first_weak.upgrade().is_none());
-        prune_kb_locks();
-        assert!(!kb_lock_registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&kb_id));
-    }
-
-    #[test]
-    fn concurrent_kb_lock_lookup_returns_one_live_lock() {
-        let kb_id = format!("kb-lock-concurrent-{}", uuid::Uuid::new_v4());
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
-        let threads: Vec<_> = (0..8)
-            .map(|_| {
-                let kb_id = kb_id.clone();
-                let barrier = barrier.clone();
-                std::thread::spawn(move || {
-                    barrier.wait();
-                    kb_lock_for(&kb_id)
-                })
-            })
-            .collect();
-        let locks: Vec<_> = threads
-            .into_iter()
-            .map(|thread| thread.join().unwrap())
-            .collect();
-        assert!(locks
-            .iter()
-            .skip(1)
-            .all(|lock| std::sync::Arc::ptr_eq(&locks[0], lock)));
-        drop(locks);
-        prune_kb_locks();
-    }
-
-    #[tokio::test]
-    async fn different_kb_locks_do_not_block_each_other() {
-        let first = kb_lock_for(&format!("kb-lock-a-{}", uuid::Uuid::new_v4()));
-        let second = kb_lock_for(&format!("kb-lock-b-{}", uuid::Uuid::new_v4()));
-        let _first_guard = first.lock().await;
-
-        let second_guard =
-            tokio::time::timeout(std::time::Duration::from_millis(100), second.lock())
-                .await
-                .expect("different knowledge bases should lock independently");
-        drop(second_guard);
-    }
 }

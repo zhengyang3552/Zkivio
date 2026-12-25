@@ -106,8 +106,8 @@ describe('onboarding validation', () => {
     expect(validateProviderStep(settings).ok).toBe(false)
   })
 
-  it('does not require a Chat default model', () => {
-    const settings = baseSettings({
+  it('requires a Chat default model binding rather than auxiliary screen tool bindings', () => {
+    const withoutChat = baseSettings({
       ...configuredBindings,
       defaultModels: {
         ...configuredBindings.defaultModels,
@@ -116,7 +116,25 @@ describe('onboarding validation', () => {
       chatProviderId: '',
       chatModel: '',
     })
-    expect(canCompleteOnboarding(settings)).toBe(true)
+    expect(canCompleteOnboarding(withoutChat)).toBe(false)
+
+    const withoutScreenTools = baseSettings({
+      ...configuredBindings,
+      screenshotTranslation: {
+        enabled: true,
+        hotkey: '',
+        textHotkey: '',
+        providerId: '',
+        model: '',
+      },
+      lens: {
+        enabled: true,
+        hotkey: '',
+        providerId: '',
+        model: '',
+      },
+    })
+    expect(canCompleteOnboarding(withoutScreenTools)).toBe(true)
   })
 
   it.each([{ apiKeys: [] }, { apiKeys: [''] }, { apiKeys: [' ', '\t'] }])('accepts an anonymous provider with key pool $apiKeys', ({ apiKeys }) => {

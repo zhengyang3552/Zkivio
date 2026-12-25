@@ -44,8 +44,8 @@ export function makeChatToolsFixture(overrides: Partial<ChatToolsConfig> = {}): 
  */
 export function makeSettings(overrides: Partial<SettingsData> = {}): SettingsData {
   return {
-    hotkey: 'CommandOrControl+Shift+K',
-    chatHotkey: 'CommandOrControl+Shift+J',
+    hotkey: '',
+    chatHotkey: 'CommandOrControl+Shift+K',
     closeChatHotkey: 'CommandOrControl+Shift+W',
     theme: 'system',
     themeColor: 'neutral',
@@ -77,18 +77,18 @@ export function makeSettings(overrides: Partial<SettingsData> = {}): SettingsDat
     chatTools: makeChatToolsFixture(),
     screenshotTranslation: {
       enabled: true,
-      hotkey: 'CommandOrControl+Shift+A',
-      textHotkey: 'CommandOrControl+Shift+T',
-      replaceHotkey: 'CommandOrControl+Shift+R',
+      hotkey: '',
+      textHotkey: '',
+      replaceHotkey: '',
       providerId: 'p1',
       model: 'gpt-4o',
     },
     screenshotAnnotate: {
-      hotkey: 'CommandOrControl+Shift+S',
+      hotkey: '',
     },
     lens: {
       enabled: true,
-      hotkey: 'CommandOrControl+Shift+G',
+      hotkey: '',
     },
     ...overrides,
   } as SettingsData

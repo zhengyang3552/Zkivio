@@ -1,4 +1,4 @@
-import { invoke } from './environmentIpc'
+import { invokeEntity as invoke } from './environmentIpc'
 import type { PluginDetails, PluginPackage } from './pluginPackages'
 
 /** 与 src-tauri/src/market.rs 的快照契约保持一致。 */

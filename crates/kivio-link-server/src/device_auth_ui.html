@@ -382,8 +382,8 @@
           .then(function (res) {
             btn.disabled = false;
             if (!res.ok) {
-              var msg = (res.body && res.body.error && res.body.error.message)
-                ? res.body.error.message
+              var msg = (res.body && (res.body.message || res.body.error))
+                ? (res.body.message || res.body.error)
                 : (zh ? '验证码无效或已过期，请在客户端重新发起登录。' : 'Invalid or expired device code.');
               showErr(msg);
               return;

@@ -1,10 +1,12 @@
-import type {
-  DesktopSshEnvironmentTarget,
-  ReportedDirectEndpoint,
+import {
+  normalizeTlsFingerprint,
+  type DesktopSshEnvironmentTarget,
+  type ReportedDirectEndpoint,
 } from '../api/environmentContracts'
 import {
   classifyDirectAddress,
   isLocalLoopbackHost,
+  isTailnetHost,
   normalizeBaseUrl,
   toWebSocketBaseUrl,
 } from './hostClassification'
@@ -111,6 +113,11 @@ export function routeWsBaseUrl(route: ConnectionRoute): string | null {
   return null
 }
 
+export function routeTlsFingerprint(route: ConnectionRoute): string | undefined {
+  if (route.profile?.kind !== 'DirectProfile') return undefined
+  return normalizeTlsFingerprint(route.profile.tlsFingerprint)
+}
+
 function routeHostname(route: ConnectionRoute): string | null {
   const httpBaseUrl = routeHttpBaseUrl(route)
   if (!httpBaseUrl) return null
@@ -145,20 +152,25 @@ export function connectionRouteKind(route: ConnectionRoute): ConnectionRouteKind
  * so descriptor results from them are never cached across checks.
  */
 export function routeKeepsItsHost(route: ConnectionRoute): boolean {
+  if (routeTlsFingerprint(route) !== undefined) return true
   if (routeHttpBaseUrl(route)?.startsWith('https:') === true) return true
   return connectionRouteKind(route) === 'loopback'
 }
 
 export function isDirectUploadConnection(
-  connection: Pick<PreparedConnection, 'target' | 'httpBaseUrl'> | null,
+  connection: Pick<PreparedConnection, 'target' | 'httpBaseUrl' | 'dpopBaseUrl' | 'tlsFingerprint'> | null,
   tailscalePeer = false,
 ): boolean {
   if (!connection) return false
   if (connection.target.kind !== 'PrimaryLocal' && connection.target.kind !== 'Direct') {
     return false
   }
+  if (connection.tlsFingerprint) return true
   try {
-    const kind = classifyDirectAddress(new URL(connection.httpBaseUrl).hostname, tailscalePeer)
+    const kind = classifyDirectAddress(
+      new URL(connection.dpopBaseUrl ?? connection.httpBaseUrl).hostname,
+      tailscalePeer,
+    )
     return kind === 'loopback' || kind === 'tailnet' || kind === 'vpn'
   } catch {
     return false
@@ -232,7 +244,14 @@ export function connectionRouteLabelText(route: ConnectionRoute, zh = false): st
     case 'loopback':
       return zh ? '本机' : 'This device'
     case 'lan':
-      return zh ? '局域网 (LAN)' : 'LAN'
+      return routeHttpBaseUrl(route)?.startsWith('https:') === true ||
+        routeTlsFingerprint(route) !== undefined
+        ? zh
+          ? '局域网 HTTPS'
+          : 'LAN HTTPS'
+        : zh
+          ? '局域网 (LAN)'
+          : 'LAN'
     case 'tailnet':
       return routeHttpBaseUrl(route)?.startsWith('https:') === true
         ? 'Tailscale HTTPS'
@@ -320,22 +339,53 @@ function tokenAllowsPlainHttp(
 }
 
 /**
- * Anti-downgrade guard: prevents a credential paired over HTTPS, Loopback, or Tailscale
- * from ever being sent over a plain `http://` LAN/public learned route.
+ * Kivio Link (`OwnerFullDevice` / `environment:full`) learned direct routes may only use
+ * encrypted TLS (`https:`) or Tailscale WireGuard (`tailnet`), never plain `http:` LAN/public
+ * endpoints or remote-reported loopback addresses.
+ */
+export function isAllowedKivioLinkLearnedEndpoint(
+  httpBaseUrl: string,
+  tailscaleHint = false,
+): boolean {
+  let parsed: URL
+  try {
+    parsed = new URL(normalizeBaseUrl(httpBaseUrl))
+  } catch {
+    return false
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
+  if (isLocalLoopbackHost(parsed.hostname)) return false
+  if (parsed.protocol === 'https:') return true
+  return tailscaleHint || isTailnetHost(parsed.hostname)
+}
+
+/**
+ * Anti-downgrade guard: prevents a credential paired over HTTPS, Loopback, Tailscale,
+ * or Kivio Link (`OwnerFullDevice`) from ever being sent over a plain `http://` LAN/public
+ * learned route.
  */
 export function sendsTokenInClear(
   routes: ReadonlyArray<ConnectionRoute>,
   route: ConnectionRoute,
   tailscale?: boolean,
 ): boolean {
-  if (route.profile?.kind !== 'DirectProfile' || route.profile.authorization === 'kivio-link') {
+  if (route.profile?.kind !== 'DirectProfile') {
     return false
   }
-  if (
+  const hostname = routeHostname(route)
+  const isTailscale =
     (tailscale ?? route.profile.network === 'tailscale') ||
+    (hostname !== null && isTailnetHost(hostname))
+  const isLoopback = hostname !== null && isLocalLoopbackHost(hostname)
+  if (
+    isTailscale ||
+    isLoopback ||
     !route.profile.httpBaseUrl.startsWith('http:')
   ) {
     return false
+  }
+  if (route.profile.authorization === 'kivio-link') {
+    return true
   }
   const routeId = connectionRouteId(route.target)
   const credentialId = credentialConnectionId(routeId)
@@ -352,9 +402,22 @@ export function usableRoutes(entry: ConnectionCatalogEntry): ReadonlyArray<Conne
   return routes.filter((route) => !sendsTokenInClear(routes, route))
 }
 
-function withNetwork(route: ConnectionRoute, tailscale: boolean): ConnectionRoute {
+function withRouteMetadata(
+  route: ConnectionRoute,
+  tailscale: boolean,
+  nextTlsFingerprint: string | undefined,
+  updateTlsFingerprint: boolean,
+): ConnectionRoute {
   if (route.profile?.kind !== 'DirectProfile') return route
-  if ((route.profile.network === 'tailscale') === tailscale) return route
+  const currentTlsFingerprint = normalizeTlsFingerprint(route.profile.tlsFingerprint)
+  const resolvedTlsFingerprint = updateTlsFingerprint ? nextTlsFingerprint : currentTlsFingerprint
+  if (
+    (route.profile.network === 'tailscale') === tailscale &&
+    currentTlsFingerprint === resolvedTlsFingerprint &&
+    route.profile.tlsFingerprint === resolvedTlsFingerprint
+  ) {
+    return route
+  }
   const nextProfile: DirectConnectionProfile = {
     connectionId: route.profile.connectionId,
     kind: 'DirectProfile',
@@ -362,6 +425,7 @@ function withNetwork(route: ConnectionRoute, tailscale: boolean): ConnectionRout
     label: route.profile.label,
     httpBaseUrl: route.profile.httpBaseUrl,
     wsBaseUrl: route.profile.wsBaseUrl,
+    ...(resolvedTlsFingerprint ? { tlsFingerprint: resolvedTlsFingerprint } : {}),
     ...(route.profile.learned ? { learned: true } : {}),
     ...(route.profile.authorization ? { authorization: route.profile.authorization } : {}),
     ...(tailscale ? { network: 'tailscale' } : {}),
@@ -374,6 +438,7 @@ function withNetwork(route: ConnectionRoute, tailscale: boolean): ConnectionRout
  * Merges host-reported `directEndpoints` into an environment's route list:
  * - Rejects remote-reported `loopback` (`127.0.0.1` / `localhost` / `::1`)
  * - Rejects plain `http:` when `allowInsecure` is false (mixed content from HTTPS page)
+ * - Gates self-signed pinned-TLS (`tlsFingerprint`) endpoints behind `allowPinnedTls` (Desktop Tauri proxy only)
  * - Enforces `sendsTokenInClear` anti-downgrade so HTTPS/Tailscale/loopback tokens never leak over plain HTTP!
  */
 export function mergeLearnedRoutes(input: {
@@ -381,8 +446,10 @@ export function mergeLearnedRoutes(input: {
   readonly activeRoute: ConnectionRoute
   readonly reported: ReadonlyArray<ReportedDirectEndpoint>
   readonly allowInsecure: boolean
+  readonly allowPinnedTls?: boolean
 }): ReadonlyArray<ConnectionRoute> | null {
   const { entry } = input
+  const allowPinnedTls = input.allowPinnedTls ?? false
   const active = input.activeRoute.target
   const saved = connectionRoutes(entry)
   if (active.kind !== 'KivioLink' && active.kind !== 'Direct') {
@@ -400,7 +467,10 @@ export function mergeLearnedRoutes(input: {
       : undefined
 
   const trimSlash = (value: string) => value.replace(/\/+$/, '')
-  const reportedMap = new Map<string, { url: URL; wsBaseUrl?: string }>()
+  const reportedMap = new Map<
+    string,
+    { url: URL; wsBaseUrl?: string; tlsFingerprint?: string }
+  >()
   const tailscaleKeys = new Set<string>()
 
   for (const endpoint of input.reported) {
@@ -415,8 +485,21 @@ export function mergeLearnedRoutes(input: {
     // Never trust a remote-reported loopback address (names client itself, not host).
     if (isLocalLoopbackHost(parsed.hostname)) continue
 
+    let tlsFingerprint: string | undefined
+    if (endpoint.tlsFingerprint !== undefined && endpoint.tlsFingerprint !== '') {
+      tlsFingerprint = normalizeTlsFingerprint(endpoint.tlsFingerprint)
+      // Fail closed on malformed fingerprints, non-HTTPS schemes, or browser runtimes without a pinned-TLS proxy.
+      if (!tlsFingerprint || parsed.protocol !== 'https:' || !allowPinnedTls) {
+        continue
+      }
+    }
+
     const key = trimSlash(parsed.toString())
-    reportedMap.set(key, { url: parsed, wsBaseUrl: endpoint.wsBaseUrl })
+    reportedMap.set(key, {
+      url: parsed,
+      wsBaseUrl: endpoint.wsBaseUrl,
+      ...(tlsFingerprint ? { tlsFingerprint } : {}),
+    })
     if (endpoint.kind === 'tailnet') {
       tailscaleKeys.add(key)
     }
@@ -436,23 +519,26 @@ export function mergeLearnedRoutes(input: {
       return [
         key === null || !reportedMap.has(key)
           ? route
-          : withNetwork(route, tailscaleKeys.has(key)),
+          : withRouteMetadata(route, tailscaleKeys.has(key), undefined, false),
       ]
     }
     if (key === null || !reportedMap.has(key) || known.has(key)) return []
     if (sendsTokenInClear(saved, route, tailscaleKeys.has(key))) return []
+    const item = reportedMap.get(key)!
+    if (item.tlsFingerprint && !allowPinnedTls) return []
     known.add(key)
-    return [withNetwork(route, tailscaleKeys.has(key))]
+    return [withRouteMetadata(route, tailscaleKeys.has(key), item.tlsFingerprint, true)]
   })
 
   let next: ReadonlyArray<ConnectionRoute> = kept
   for (const [key, item] of reportedMap) {
     if (known.has(key)) continue
+    const isTailscale = tailscaleKeys.has(key) || isTailnetHost(item.url.hostname)
     if (
       item.url.protocol === 'http:' &&
-      sharedCredential !== undefined &&
-      !tailscaleKeys.has(key) &&
-      !tokenAllowsPlainHttp(saved, sharedCredential)
+      !isTailscale &&
+      (authorization === 'kivio-link' ||
+        (sharedCredential !== undefined && !tokenAllowsPlainHttp(saved, sharedCredential)))
     ) {
       continue
     }
@@ -479,6 +565,7 @@ export function mergeLearnedRoutes(input: {
         label: entry.target.label,
         httpBaseUrl,
         wsBaseUrl,
+        ...(item.tlsFingerprint ? { tlsFingerprint: item.tlsFingerprint } : {}),
         learned: true,
         ...(authorization ? { authorization } : {}),
         ...(tailscaleKeys.has(key) ? { network: 'tailscale' } : {}),
@@ -490,7 +577,7 @@ export function mergeLearnedRoutes(input: {
     routes
       .map(
         (route) =>
-          `${connectionRouteId(route.target)} ${routeHttpBaseUrl(route) ?? ''} ${connectionRouteKind(route)}`,
+          `${connectionRouteId(route.target)} ${routeHttpBaseUrl(route) ?? ''} ${connectionRouteKind(route)} ${routeTlsFingerprint(route) ?? ''}`,
       )
       .join('\n')
 

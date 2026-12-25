@@ -15,12 +15,21 @@ export type RunInteractionEvent =
   | { kind: 'toolRequested'; payload: ChatToolConfirmPayload }
   | { kind: 'toolWithdrawn'; conversationId: string; interactionId: string }
   | { kind: 'consentRequested'; payload: ChatSessionConsentPayload }
+  | { kind: 'consentResolved'; conversationId: string; runId: string }
   | { kind: 'userPromptRequested'; payload: ChatUserPromptPayload }
   | { kind: 'userAnswered'; conversationId: string; runId: string; interactionId: string }
+  | { kind: 'attemptDiscarded'; conversationId: string; runId: string; toolIds: readonly string[] }
   | { kind: 'runStarted' | 'runTerminal'; conversationId: string; runId: string }
   | { kind: 'drop'; conversationId: string }
 
 export type ConversationWaitKind = 'approval' | 'consent' | 'input'
+
+export interface DirectoryPendingInteraction {
+  conversationId: string
+  runId: string
+  interactionId: string
+  kind: ConversationWaitKind
+}
 
 export interface RunInteractionSnapshot {
   activeConversationId: string | null
@@ -78,6 +87,7 @@ export function createRunInteractionInbox(transport: RunInteractionTransport) {
   const withdrawnToolIds = new Set<string>()
   const answeredUsers = new Set<string>()
   const answeredConsents = new Set<string>()
+  const directoryWaiting = new Map<string, DirectoryPendingInteraction[]>()
   const listeners = new Set<() => void>()
   let activeConversationId: string | null = null
   let snapshot: RunInteractionSnapshot = {
@@ -109,22 +119,45 @@ export function createRunInteractionInbox(transport: RunInteractionTransport) {
     return true
   }
 
+  const waitPriority = (kind: ConversationWaitKind): number =>
+    kind === 'approval' ? 3 : kind === 'consent' ? 2 : 1
+
+  const setWaitingPriority = (
+    target: Map<string, ConversationWaitKind>,
+    conversationId: string,
+    kind: ConversationWaitKind,
+  ) => {
+    const existing = target.get(conversationId)
+    if (!existing || waitPriority(kind) > waitPriority(existing)) {
+      target.set(conversationId, kind)
+    }
+  }
+
   const publish = () => {
     const conversationId = activeConversationId
     const tool = conversationId ? tools.get(conversationId)?.[0] ?? null : null
     const consent = conversationId ? consents.get(conversationId) ?? null : null
     const user = conversationId ? users.get(conversationId)?.[0] ?? null : null
-    const pendingToolConversationIds = [...tools.keys()].filter((id) => (tools.get(id)?.length ?? 0) > 0)
+    const pendingToolIdSet = new Set<string>(
+      [...tools.keys()].filter((id) => (tools.get(id)?.length ?? 0) > 0),
+    )
     const computedWaiting = new Map<string, ConversationWaitKind>()
+    for (const [id, entries] of directoryWaiting) {
+      for (const entry of entries) {
+        setWaitingPriority(computedWaiting, id, entry.kind)
+        if (entry.kind === 'approval') pendingToolIdSet.add(id)
+      }
+    }
     for (const [id, list] of users) {
-      if (list.length > 0) computedWaiting.set(id, 'input')
+      if (list.length > 0) setWaitingPriority(computedWaiting, id, 'input')
     }
     for (const id of consents.keys()) {
-      computedWaiting.set(id, 'consent')
+      setWaitingPriority(computedWaiting, id, 'consent')
     }
-    for (const id of pendingToolConversationIds) {
-      computedWaiting.set(id, 'approval')
+    for (const id of pendingToolIdSet) {
+      setWaitingPriority(computedWaiting, id, 'approval')
     }
+    const pendingToolConversationIds = [...pendingToolIdSet]
     const waitingConversations = sameWaitingMap(snapshot.waitingConversations, computedWaiting)
       ? snapshot.waitingConversations
       : computedWaiting
@@ -171,6 +204,9 @@ export function createRunInteractionInbox(transport: RunInteractionTransport) {
     const remainingUsers = (users.get(conversationId) ?? []).filter(({ payload }) => payload.runId !== runId)
     if (remainingUsers.length) users.set(conversationId, remainingUsers)
     else users.delete(conversationId)
+    const remainingDirectory = (directoryWaiting.get(conversationId) ?? []).filter((item) => item.runId !== runId)
+    if (remainingDirectory.length) directoryWaiting.set(conversationId, remainingDirectory)
+    else directoryWaiting.delete(conversationId)
   }
 
   const reconcileRun = (
@@ -201,6 +237,50 @@ export function createRunInteractionInbox(transport: RunInteractionTransport) {
       consents.delete(conversationId)
       consentErrors.delete(runKey(conversationId, runId))
     }
+    const keptOtherRuns = (directoryWaiting.get(conversationId) ?? []).filter((item) => item.runId !== runId)
+    const refreshedRunEntries: DirectoryPendingInteraction[] = pending.map((item) => {
+      if (item.type === 'tool_approval_requested') {
+        return { conversationId, runId, interactionId: item.interactionId, kind: 'approval' }
+      }
+      if (item.type === 'session_consent_requested') {
+        return { conversationId, runId, interactionId: runId, kind: 'consent' }
+      }
+      return { conversationId, runId, interactionId: item.interactionId, kind: 'input' }
+    })
+    const combinedDirectory = [...keptOtherRuns, ...refreshedRunEntries]
+    if (combinedDirectory.length) directoryWaiting.set(conversationId, combinedDirectory)
+    else directoryWaiting.delete(conversationId)
+    publish()
+  }
+
+  const isSuppressedDirectoryItem = (item: DirectoryPendingInteraction): boolean => {
+    const rKey = runKey(item.conversationId, item.runId)
+    if (terminalRuns.has(rKey)) return true
+    if (item.kind === 'approval') {
+      return answeredTools.has(requestKey(item.conversationId, item.runId, item.interactionId))
+        || withdrawnToolIds.has(JSON.stringify([item.conversationId, item.interactionId]))
+    }
+    if (item.kind === 'consent') {
+      return answeredConsents.has(rKey)
+    }
+    return answeredUsers.has(requestKey(item.conversationId, item.runId, item.interactionId))
+  }
+
+  const reconcileDirectoryWaiting = (pending: readonly DirectoryPendingInteraction[]) => {
+    directoryWaiting.clear()
+    for (const item of pending) {
+      if (
+        !item
+        || typeof item.conversationId !== 'string'
+        || typeof item.runId !== 'string'
+        || typeof item.interactionId !== 'string'
+        || (item.kind !== 'approval' && item.kind !== 'consent' && item.kind !== 'input')
+      ) continue
+      if (isSuppressedDirectoryItem(item)) continue
+      const list = directoryWaiting.get(item.conversationId) ?? []
+      list.push(item)
+      directoryWaiting.set(item.conversationId, list)
+    }
     publish()
   }
 
@@ -226,12 +306,27 @@ export function createRunInteractionInbox(transport: RunInteractionTransport) {
       }
       if (rest.length) tools.set(event.conversationId, rest)
       else tools.delete(event.conversationId)
+      const restDir = (directoryWaiting.get(event.conversationId) ?? [])
+        .filter((item) => !(item.kind === 'approval' && item.interactionId === event.interactionId))
+      if (restDir.length) directoryWaiting.set(event.conversationId, restDir)
+      else directoryWaiting.delete(event.conversationId)
     } else if (event.kind === 'consentRequested') {
       const prompt = event.payload
       const key = runKey(prompt.conversationId, prompt.runId)
       if (terminalRuns.has(key) || answeredConsents.has(key) || consents.get(prompt.conversationId)?.runId === prompt.runId) return false
       consents.set(prompt.conversationId, prompt)
       consentErrors.delete(key)
+    } else if (event.kind === 'consentResolved') {
+      const key = runKey(event.conversationId, event.runId)
+      rememberLimited(answeredConsents, key)
+      if (consents.get(event.conversationId)?.runId === event.runId) {
+        consents.delete(event.conversationId)
+      }
+      consentErrors.delete(key)
+      const restDir = (directoryWaiting.get(event.conversationId) ?? [])
+        .filter((item) => !(item.kind === 'consent' && item.runId === event.runId))
+      if (restDir.length) directoryWaiting.set(event.conversationId, restDir)
+      else directoryWaiting.delete(event.conversationId)
     } else if (event.kind === 'userPromptRequested') {
       const prompt = event.payload
       const key = requestKey(prompt.conversationId, prompt.runId, prompt.interactionId)
@@ -248,6 +343,45 @@ export function createRunInteractionInbox(transport: RunInteractionTransport) {
         .filter(({ payload }) => payload.runId !== event.runId || payload.interactionId !== event.interactionId)
       if (rest.length) users.set(event.conversationId, rest)
       else users.delete(event.conversationId)
+      const restDir = (directoryWaiting.get(event.conversationId) ?? [])
+        .filter((item) => !(item.kind === 'input' && item.runId === event.runId && item.interactionId === event.interactionId))
+      if (restDir.length) directoryWaiting.set(event.conversationId, restDir)
+      else directoryWaiting.delete(event.conversationId)
+    } else if (event.kind === 'attemptDiscarded') {
+      if (event.toolIds.length === 0) return false
+      const discarded = new Set(event.toolIds)
+      const withdrawnInteractionIds = new Set<string>(event.toolIds)
+      const previousTools = tools.get(event.conversationId) ?? []
+      const removedTools = previousTools.filter((item) =>
+        item.runId === event.runId && (discarded.has(item.toolCallId) || discarded.has(item.interactionId)))
+      const restTools = previousTools.filter((item) =>
+        !(item.runId === event.runId && (discarded.has(item.toolCallId) || discarded.has(item.interactionId))))
+      for (const item of removedTools) {
+        withdrawnInteractionIds.add(item.interactionId)
+        rememberLimited(withdrawnToolIds, JSON.stringify([item.conversationId, item.interactionId]))
+        const key = requestKey(item.conversationId, item.runId, item.interactionId)
+        rememberLimited(answeredTools, key)
+        toolErrors.delete(key)
+      }
+      if (restTools.length) tools.set(event.conversationId, restTools)
+      else tools.delete(event.conversationId)
+      const previousUsers = users.get(event.conversationId) ?? []
+      const restUsers = previousUsers.filter(({ payload }) => {
+        if (payload.runId !== event.runId || (!discarded.has(payload.toolCallId) && !discarded.has(payload.interactionId))) {
+          return true
+        }
+        withdrawnInteractionIds.add(payload.interactionId)
+        rememberLimited(answeredUsers, requestKey(payload.conversationId, payload.runId, payload.interactionId))
+        return false
+      })
+      if (restUsers.length) users.set(event.conversationId, restUsers)
+      else users.delete(event.conversationId)
+      const restDir = (directoryWaiting.get(event.conversationId) ?? []).filter((item) =>
+        !(item.runId === event.runId
+          && (item.kind === 'approval' || item.kind === 'input')
+          && withdrawnInteractionIds.has(item.interactionId)))
+      if (restDir.length) directoryWaiting.set(event.conversationId, restDir)
+      else directoryWaiting.delete(event.conversationId)
     } else if (event.kind === 'runStarted') {
       const key = runKey(event.conversationId, event.runId)
       if (terminalRuns.has(key) || startedRuns.has(key)) return false
@@ -272,6 +406,7 @@ export function createRunInteractionInbox(transport: RunInteractionTransport) {
       tools.delete(event.conversationId)
       users.delete(event.conversationId)
       consents.delete(event.conversationId)
+      directoryWaiting.delete(event.conversationId)
     }
     publish()
     return true
@@ -310,6 +445,10 @@ export function createRunInteractionInbox(transport: RunInteractionTransport) {
         .filter((item) => item.runId !== prompt.runId || item.interactionId !== prompt.interactionId)
       if (rest.length) tools.set(prompt.conversationId, rest)
       else tools.delete(prompt.conversationId)
+      const restDir = (directoryWaiting.get(prompt.conversationId) ?? [])
+        .filter((item) => !(item.kind === 'approval' && item.runId === prompt.runId && item.interactionId === prompt.interactionId))
+      if (restDir.length) directoryWaiting.set(prompt.conversationId, restDir)
+      else directoryWaiting.delete(prompt.conversationId)
       publish()
       return true
     } catch (error) {
@@ -333,6 +472,10 @@ export function createRunInteractionInbox(transport: RunInteractionTransport) {
       await transport.respondConsent(prompt.conversationId, granted)
       rememberLimited(answeredConsents, key)
       if (consents.get(prompt.conversationId)?.runId === prompt.runId) consents.delete(prompt.conversationId)
+      const restDir = (directoryWaiting.get(prompt.conversationId) ?? [])
+        .filter((item) => !(item.kind === 'consent' && item.runId === prompt.runId))
+      if (restDir.length) directoryWaiting.set(prompt.conversationId, restDir)
+      else directoryWaiting.delete(prompt.conversationId)
       publish()
       return true
     } catch (error) {
@@ -351,6 +494,7 @@ export function createRunInteractionInbox(transport: RunInteractionTransport) {
     activate,
     observe,
     reconcileRun,
+    reconcileDirectoryWaiting,
     respondTool,
     respondConsent,
     getSnapshot: () => snapshot,

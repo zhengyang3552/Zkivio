@@ -104,6 +104,7 @@ pub(crate) fn command_ranges(content: &str) -> Vec<Range<usize>> {
         if line_prefix.starts_with('>')
             || line_prefix.starts_with("[工作会话协同请求 · ")
             || line_prefix.starts_with("[工作会话咨询回执 · ")
+            || line_prefix.starts_with("[跨设备 Bot 协作回执 · ")
             || line_prefix.starts_with("[Kivio: the agent in thread ")
         {
             continue;

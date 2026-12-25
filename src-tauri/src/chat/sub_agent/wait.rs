@@ -185,9 +185,11 @@ async fn coordinated_wait(
             services: super::services::subscribe(app),
             service_ids: super::services::running(app, root, owner)?,
             has_external_wake: || {
-                app.state::<crate::state::AppState>()
-                    .runtime_injections
-                    .has_waking_input(root)
+                owner == super::MAIN_AGENT_ID
+                    && app
+                        .state::<crate::state::AppState>()
+                        .runtime_injections
+                        .has_waking_input(root)
             },
             completed_services: |ids: &[String]| super::services::completed(app, root, owner, ids),
             persist_message: |message| async move { super::irc::persist_message(app, &message).await },
@@ -220,7 +222,7 @@ fn format_stalled_waiters_message(blocking: &[String]) -> String {
     )
 }
 
-fn stalled_waiters_on_main(
+fn stalled_waiters_on_owner(
     manager: &super::SubAgentManager,
     root: &str,
     owner: &str,
@@ -228,31 +230,21 @@ fn stalled_waiters_on_main(
     service_ids: &[String],
     has_external_wake: bool,
 ) -> Vec<String> {
-    if owner != super::MAIN_AGENT_ID
-        || !service_ids.is_empty()
+    if !service_ids.is_empty()
         || has_external_wake
-        || !manager
-            .jobs
-            .undelivered(root, super::MAIN_AGENT_ID)
-            .is_empty()
-        || manager.irc.has_pending_main(root)
-        || jobs.iter().any(|job| {
-            !manager
-                .awaits
-                .blocks_on(root, &job.agent_id, super::MAIN_AGENT_ID, 0)
-        })
+        || !manager.jobs.undelivered(root, owner).is_empty()
+        || manager.irc.has_pending(root, owner)
+        || jobs
+            .iter()
+            .any(|job| !manager.awaits.blocks_on(root, &job.agent_id, owner, 0))
     {
         return Vec::new();
     }
     manager
         .registry
-        .list_visible_to(root, super::MAIN_AGENT_ID)
+        .list_visible_to(root, owner)
         .into_iter()
-        .filter(|agent| {
-            manager
-                .awaits
-                .blocks_on(root, &agent.id, super::MAIN_AGENT_ID, 0)
-        })
+        .filter(|agent| manager.awaits.blocks_on(root, &agent.id, owner, 0))
         .map(|agent| agent.id)
         .collect()
 }
@@ -383,7 +375,7 @@ where
         }
         if asked.is_empty() {
             let running_jobs = manager.jobs.running(root, owner);
-            let blocking = stalled_waiters_on_main(
+            let blocking = stalled_waiters_on_owner(
                 manager,
                 root,
                 owner,
@@ -419,7 +411,7 @@ where
                 let jobs = manager.jobs.running(root, owner);
                 let job_refs: Vec<_> = jobs.iter().collect();
                 let top = format_duration(WAIT_LADDER[WAIT_TOP_RUNG] * 1_000);
-                let blocking = stalled_waiters_on_main(
+                let blocking = stalled_waiters_on_owner(
                     manager,
                     root,
                     owner,

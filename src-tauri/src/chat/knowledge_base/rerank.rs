@@ -1,6 +1,4 @@
-//! Optional rerank adapter (cross-encoder reranking). Cohere / Jina expose a
-//! compatible `POST {base_url}/rerank` shape, so one adapter covers both. Rerank
-//! is global + optional: callers degrade to the pre-rerank order on any error.
+//! Thin HTTP/failover adapter over `kivio_chat_core::knowledge_base::rerank`.
 
 use serde_json::Value;
 
@@ -8,11 +6,8 @@ use crate::api::{send_with_failover, with_standard_request_timeout};
 use crate::settings::ModelProvider;
 use crate::state::AppState;
 
-/// Rerank `documents` against `query`. Returns `(original_index, relevance_score)`
-/// pairs sorted best-first (length ≤ documents.len()). Cohere/Jina return
-/// `results` already sorted by relevance, each with its original `index` and a
-/// `relevance_score` — the score lets callers apply a real relevance threshold
-/// (D5), not just reorder.
+pub use kivio_chat_core::knowledge_base::rerank::parse_rerank_response;
+
 pub async fn rerank(
     state: &AppState,
     provider: &ModelProvider,
@@ -66,31 +61,5 @@ pub async fn rerank(
         .await
         .map_err(|e| format!("rerank response not JSON: {e}"))?;
 
-    let results = value
-        .get("results")
-        .and_then(|r| r.as_array())
-        .ok_or_else(|| {
-            let msg = value
-                .get("error")
-                .and_then(|e| e.get("message").or(Some(e)))
-                .and_then(|m| m.as_str())
-                .unwrap_or("missing `results` array");
-            format!("rerank API error: {msg}")
-        })?;
-
-    let order: Vec<(usize, f32)> = results
-        .iter()
-        .filter_map(|r| {
-            let idx = r.get("index").and_then(|i| i.as_u64())? as usize;
-            if idx >= documents.len() {
-                return None;
-            }
-            let score = r.get("relevance_score")?.as_f64()? as f32;
-            if !score.is_finite() {
-                return None;
-            }
-            Some((idx, score))
-        })
-        .collect();
-    Ok(order)
+    parse_rerank_response(&value, documents.len())
 }

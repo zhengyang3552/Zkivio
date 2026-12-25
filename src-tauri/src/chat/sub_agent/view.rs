@@ -2,132 +2,18 @@ use std::io::SeekFrom;
 use std::path::Path;
 
 use crate::host::{AppHandle, Emitter, Manager};
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
-use ts_rs::TS;
 
-use super::registry::{AgentRecord, AgentStatus};
+use super::registry::AgentRecord;
 use crate::state::AppState;
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(rename_all = "camelCase")]
-pub struct SubagentView {
-    pub id: String,
-    pub parent_id: String,
-    pub generation: u64,
-    pub display_name: String,
-    pub agent_type: String,
-    pub status: AgentStatus,
-    pub depth: u8,
-    pub last_activity: i64,
-    pub activity: Option<String>,
-    pub model: Option<String>,
-    pub progress: Option<Value>,
-    pub revivable: bool,
-    pub revive_error: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(rename_all = "camelCase")]
-pub struct SubagentRoster {
-    pub agents: Vec<SubagentView>,
-    pub running_count: usize,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-#[ts(rename_all = "camelCase")]
-pub struct SubagentTranscriptCursor {
-    pub file_id: String,
-    pub offset: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-#[ts(rename_all = "snake_case")]
-pub enum SubagentTranscriptKind {
-    Message,
-    Compaction,
-    Init,
-    Notice,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(rename_all = "camelCase")]
-pub struct SubagentTranscriptEntry {
-    pub id: String,
-    pub kind: SubagentTranscriptKind,
-    pub role: String,
-    pub content: String,
-    pub timestamp: Option<i64>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(rename_all = "camelCase")]
-pub struct SubagentTranscriptPage {
-    pub id: String,
-    pub generation: u64,
-    pub cursor: SubagentTranscriptCursor,
-    pub reset: bool,
-    pub entries: Vec<SubagentTranscriptEntry>,
-    pub has_more: bool,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, TS, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-#[ts(rename_all = "snake_case")]
-pub enum SubagentActivityKind {
-    Response,
-    Tool,
-    Message,
-    Lifecycle,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(rename_all = "camelCase")]
-pub struct SubagentActivity {
-    pub agent_id: String,
-    pub entry_id: String,
-    pub kind: SubagentActivityKind,
-    pub summary: String,
-    pub timestamp: Option<i64>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(rename_all = "camelCase")]
-pub struct SubagentSendReceipt {
-    pub id: String,
-    pub recipient: String,
-    pub status: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS, PartialEq)]
-#[serde(rename_all = "camelCase")]
-#[ts(rename_all = "camelCase")]
-pub struct SubagentIrcMessage {
-    pub id: String,
-    pub conversation_id: String,
-    pub from_agent: String,
-    pub to_agent: String,
-    pub content: String,
-    pub reply_to: Option<String>,
-    pub progress: bool,
-    pub broadcast: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub wake_relay: Option<bool>,
-    pub observation: bool,
-    pub timestamp: i64,
-}
+pub use kivio_host_core::chat_types::{
+    SubagentActivity, SubagentActivityKind, SubagentIrcMessage, SubagentRoster,
+    SubagentSendReceipt, SubagentTranscriptCursor, SubagentTranscriptEntry, SubagentTranscriptKind,
+    SubagentTranscriptPage, SubagentView,
+};
 
 pub async fn persist_incoming(
     app: &AppHandle,

@@ -3,7 +3,12 @@ import type { ChatMessage, PendingAttachment } from './types'
 /** Accepted-but-not-yet-persisted user messages are per conversation, not per
  * current page. A token makes a late completion unable to clear a newer send. */
 export function createOptimisticUserPresentation() {
-  const pending = new Map<string, { token: number; message: ChatMessage }>()
+  const pending = new Map<string, {
+    token: number
+    message: ChatMessage
+    cachedStored?: ChatMessage[]
+    cachedOverlay?: ChatMessage[]
+  }>()
   const listeners = new Set<() => void>()
   let sequence = 0
   let revision = 0
@@ -42,6 +47,8 @@ export function createOptimisticUserPresentation() {
       const claim = pending.get(conversationId)
       if (!claim || claim.message.id !== messageId) return false
       claim.message = { ...claim.message, turn_model: turnModel }
+      claim.cachedStored = undefined
+      claim.cachedOverlay = undefined
       publish()
       return true
     },
@@ -57,9 +64,15 @@ export function createOptimisticUserPresentation() {
     overlay: (conversationId: string | null | undefined, stored: ChatMessage[]): ChatMessage[] => {
       const claimed = conversationId ? pending.get(conversationId) : null
       if (!claimed) return stored
+      if (claimed.cachedStored === stored && claimed.cachedOverlay) {
+        return claimed.cachedOverlay
+      }
       const { message } = claimed
       const alreadyStored = stored.some((item) => item.id === message.id)
-      return alreadyStored ? stored : [...stored, message]
+      const result = alreadyStored ? stored : [...stored, message]
+      claimed.cachedStored = stored
+      claimed.cachedOverlay = result
+      return result
     },
   }
 }

@@ -7,15 +7,15 @@ import { ErrorNotice } from '../../components/AppNotice'
 import { i18n, type Lang } from '../../components/i18n'
 import { IconButton } from '../../components/Button'
 import { notifyError } from '../../components/appNoticeStore'
-import { formatTaskElapsed, partitionTasks } from '../backgroundTasks'
-import { stopBackgroundTask, updateBackgroundTasks, useBackgroundTasks } from '../useBackgroundTasks'
-import { SubagentTaskList } from '../AgentHub'
-import { useSubagentRoster } from '../useSubagentRoster'
-import { SharedSubagentGroup } from '../SharedSubagentGroup'
-import { useExternalSubagentMembers } from '../useExternalSubagentMembers'
+import { formatTaskElapsed, partitionTasks } from '../subagents/backgroundTasks'
+import { stopBackgroundTask, updateBackgroundTasks, useBackgroundTasks } from '../subagents/useBackgroundTasks'
+import { SubagentTaskList } from '../subagents/AgentHub'
+import { useSubagentRoster } from '../subagents/useSubagentRoster'
+import { SharedSubagentGroup } from '../subagents/SharedSubagentGroup'
+import { useExternalSubagentMembers } from '../subagents/useExternalSubagentMembers'
 import type { ChatMessage } from '../types'
 import { useTauriEvent } from '../hooks/useTauriEvent'
-import { useDelegationProjection } from '../delegation'
+import { useDelegationProjection } from '../subagents/delegation'
 import { BackgroundTaskIcon } from './BackgroundTaskIcon'
 
 function TaskGlyph({ kind }: { kind: string }) {
@@ -70,14 +70,21 @@ function ThreadWorkflowRuns({ runs, lang }: { runs: ThreadWorkflowRun[]; lang: L
   return <section aria-label={title} className="px-1 pb-2">
     <h3 className="py-1.5 text-[12px] font-medium text-neutral-500">{title}</h3>
     <ul className="space-y-1">
-      {runs.map(run => <li key={run.id} className="min-w-0 px-2 py-1.5 text-xs">
-        <div className="flex items-start justify-between gap-2">
-          <span className="min-w-0 break-words" title={run.workflow}>{run.workflow}</span>
-          <span className="shrink-0 text-neutral-500">{status[run.status]}</span>
-        </div>
-        {run.wait && <p className="mt-0.5 whitespace-pre-wrap break-words text-neutral-500">{run.wait.question?.prompt ?? run.wait.name}</p>}
-        {run.error && <p className="mt-0.5 whitespace-pre-wrap break-words text-danger">{run.error}</p>}
-      </li>)}
+      {runs.map(run => {
+        const subtext = run.error || (run.wait ? (run.wait.question?.prompt ?? run.wait.name) : '')
+        return <li key={run.id} className="min-w-0 px-2 py-1.5 text-xs">
+          <div className="flex min-w-0 items-center justify-between gap-2 whitespace-nowrap">
+            <span className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden" title={subtext ? `${run.workflow} · ${subtext}` : run.workflow}>
+              <span className={`truncate${subtext ? ' max-w-[55%] shrink-0' : ' min-w-0'}`}>{run.workflow}</span>
+              {subtext && <>
+                <span aria-hidden="true" className="shrink-0 text-neutral-400">·</span>
+                <span className={`min-w-0 flex-1 truncate ${run.error ? 'text-danger' : 'text-neutral-500'}`}>{subtext}</span>
+              </>}
+            </span>
+            <span className="shrink-0 text-neutral-500">{status[run.status]}</span>
+          </div>
+        </li>
+      })}
     </ul>
   </section>
 }

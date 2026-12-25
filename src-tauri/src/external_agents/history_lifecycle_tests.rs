@@ -42,14 +42,22 @@ fn message(id: &str, role: &str, text: &str) -> ChatMessage {
 }
 
 fn history() -> Vec<crate::external_agents::import_history::ImportedMessage> {
-    vec![
-        message("user_a", "user", "prefix A"),
-        message("answer_a", "assistant", "answer A"),
+    [
+        ("user_a", "user", "prefix A"),
+        ("answer_a", "assistant", "answer A"),
     ]
     .into_iter()
     .map(
-        |message| crate::external_agents::import_history::ImportedMessage {
-            message,
+        |(id, role, content)| crate::external_agents::import_history::ImportedMessage {
+            message: crate::external_agents::import_history::ImportedChatMessage {
+                id: id.into(),
+                role: role.into(),
+                content: content.into(),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                segments: Vec::new(),
+                timestamp: 1,
+            },
             images: vec![],
         },
     )
@@ -204,8 +212,30 @@ fn external_history_publication_and_recovery_on_real_files() {
     let _reset = ResetFailures;
     crate::host::async_runtime::block_on(async {
         let def = get_agent_def("claude").unwrap();
+        let sessions_dir = data.join("external-agent-sessions");
         for label in ["import record", "external agent session", "conversation"] {
-            crate::chat::storage::fail_write_under_for_test(Some((&data, label)));
+            if label == "conversation" {
+                crate::chat::storage::fail_write_under_for_test(Some((&data, label)));
+            } else {
+                if sessions_dir.is_dir() {
+                    std::fs::remove_dir_all(&sessions_dir).unwrap();
+                }
+                std::fs::write(&sessions_dir, b"blocked").unwrap();
+                if label == "external agent session" {
+                    assert!(crate::external_agents::session::save_session(
+                        app,
+                        &crate::external_agents::types::ExternalAgentSession {
+                            conversation_id: "conv_stage_failure".into(),
+                            agent_id: def.id.into(),
+                            session_id: "stage-failure".into(),
+                            stable_prompt_hash: None,
+                            recorded_prompt_hash: None,
+                            model: None,
+                        },
+                    )
+                    .is_err());
+                }
+            }
             assert!(import_prepared(
                 app,
                 "proj_history",
@@ -216,13 +246,15 @@ fn external_history_publication_and_recovery_on_real_files() {
             )
             .await
             .is_err());
-            crate::chat::storage::fail_write_under_for_test(None);
+            if label == "conversation" {
+                crate::chat::storage::fail_write_under_for_test(None);
+            } else {
+                std::fs::remove_file(&sessions_dir).unwrap();
+                std::fs::create_dir_all(&sessions_dir).unwrap();
+            }
             assert!(bound_sessions(app).is_empty());
             assert!(
-                std::fs::read_dir(data.join("external-agent-sessions"))
-                    .unwrap()
-                    .next()
-                    .is_none(),
+                std::fs::read_dir(&sessions_dir).unwrap().next().is_none(),
                 "{label} left staging"
             );
         }

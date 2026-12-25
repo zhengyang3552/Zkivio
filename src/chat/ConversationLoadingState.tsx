@@ -28,12 +28,13 @@ export const ConversationLoadingState = memo(function ConversationLoadingState({
   const loading = zh ? '正在加载对话' : 'Loading conversation'
   const retry = onRetry && <Button size="sm" onClick={onRetry}>{zh ? '重试' : 'Retry'}</Button>
   if (retained) {
+    const syncText = onRetry
+      ? (zh ? '同步中断，可继续编辑草稿' : 'Sync interrupted. You can keep editing your draft.')
+      : (zh ? '正在同步对话，可先编辑草稿' : 'Syncing conversation. You can edit your draft.')
     return (
-      <div role="status" className="chat-content-inset flex min-h-9 shrink-0 items-center justify-center gap-2 px-4 py-1 text-xs text-muted-foreground">
-        <span>{onRetry
-          ? (zh ? '同步中断，可继续编辑草稿' : 'Sync interrupted. You can keep editing your draft.')
-          : (zh ? '正在同步对话，可先编辑草稿' : 'Syncing conversation. You can edit your draft.')}</span>
-        {retry}
+      <div role="status" className="chat-content-inset flex min-h-9 min-w-0 shrink-0 items-center justify-center gap-2 px-4 py-1 text-xs text-muted-foreground">
+        <span className="min-w-0 truncate whitespace-nowrap" title={syncText}>{syncText}</span>
+        {retry && <span className="shrink-0">{retry}</span>}
       </div>
     )
   }
@@ -49,12 +50,16 @@ export const ConversationLoadingState = memo(function ConversationLoadingState({
           {retry}
         </div>
       ) : (
-        <>
+        <div className="relative flex items-center justify-center">
           <StreamDotLogo size={104} />
-          {slow
-            ? <span className="text-xs text-muted-foreground">{zh ? '正在等待设备响应…' : 'Waiting for the device…'}</span>
-            : <span className="sr-only">{loading}…</span>}
-        </>
+          {slow ? (
+            <span className="chat-conversation-loading__hint absolute left-1/2 top-full mt-2 -translate-x-1/2 whitespace-nowrap text-xs text-muted-foreground">
+              {zh ? '正在等待设备响应…' : 'Waiting for the device…'}
+            </span>
+          ) : (
+            <span className="sr-only">{loading}…</span>
+          )}
+        </div>
       )}
     </div>
   )

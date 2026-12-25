@@ -49,6 +49,10 @@ interface NavigationPorts {
   reportClearError: (conversationId: string, message: string) => void
   focusPopout: (conversationId: string) => void
   occupyPopout: (conversationId: string) => void
+  /** Drops main-window display/cache/interaction state when any conversation enters popout ownership. */
+  releasePoppedOut?: (conversationId: string) => void
+  /** Restores live stream/pending-interaction protocol snapshot when a popout returns ownership. */
+  syncReturnedPopout?: (conversationId: string) => Promise<void> | void
   prepareSelection: (focusMessageId: string | null, fresh: boolean, focusReasoning?: boolean) => void
   showHistoryTarget: (conversation: Conversation, messageId: string) => void
   reportHistoryError: (conversationId: string, message: string | null) => void
@@ -65,7 +69,6 @@ interface NavigationPorts {
 }
 
 interface ReloadOptions {
-  embedded?: boolean
   force?: boolean
   transitionRequestId?: number
   loadPoppedOut?: boolean
@@ -192,12 +195,12 @@ export function createChatNavigationController(ports: NavigationPorts) {
 
   // A retained preview has already changed both the route and the composer scope.
   // If its revision cannot be verified, leave that view with its draft still keyed by id.
-  const finishStaleRead = (id: string, requestId?: number, embedded = false) => {
+  const finishStaleRead = (id: string, requestId?: number) => {
     if (requestId !== undefined) cancelConversationTransition(requestId)
     const displayed = ports.currentConversationId()
     const tentative = displayed && ports.isResumingConversation?.(displayed)
     if (tentative) ports.resetConversation()
-    if (!embedded && (tentative || getRouteConversationId() === id)) syncConversationRoute(ports.currentConversationId())
+    if (tentative || getRouteConversationId() === id) syncConversationRoute(ports.currentConversationId())
     ports.reportConversationChanged?.(id)
   }
 
@@ -232,7 +235,7 @@ export function createChatNavigationController(ports: NavigationPorts) {
       // A run appends drafts to its own journal; the stored history a window
       // is cut from is the same whether or not the conversation is running.
       const read = options?.initialWindow
-        ? (id: string) => readInitialWindow(id, options.embedded ? undefined : transitionRequestId)
+        ? (id: string) => readInitialWindow(id, transitionRequestId)
         : ports.readConversation
       const outcome = await readAndShowConversation(conversationId, read, () => {
         const transition = getConversationTransitionSnapshot()
@@ -245,17 +248,13 @@ export function createChatNavigationController(ports: NavigationPorts) {
         if (renderRequestId > 0 && conversation.messages.length === 0) {
           window.requestAnimationFrame(() => completeConversationTransition(conversationId, renderRequestId))
         }
-      }, { retryInterrupted: transitionRequestId !== undefined && !options?.embedded })
+      }, { retryInterrupted: transitionRequestId !== undefined })
       if (outcome === 'changed' && canCommitResult()) {
-        finishStaleRead(conversationId, transitionRequestId, options?.embedded)
+        finishStaleRead(conversationId, transitionRequestId)
       }
     } catch (value) {
       const transition = getConversationTransitionSnapshot()
       if (!canCommitResult() || (transition.loading && transition.targetConversationId !== conversationId)) return
-      if (options?.embedded) {
-        if (transitionRequestId !== undefined) cancelConversationTransition(transitionRequestId)
-        throw asError(value)
-      }
       if (isInterruptedConversationRead(value)) {
         if (transitionRequestId !== undefined) offerConversationRetry(transitionRequestId, conversationId)
         return
@@ -280,11 +279,6 @@ export function createChatNavigationController(ports: NavigationPorts) {
       .finally(() => { if (routeRead?.requestId === requestId) routeRead = undefined })
     routeRead = { requestId, promise }
     return promise
-  }
-
-  const loadEmbeddedConversation = (conversationId: string) => {
-    const requestId = beginConversationTransition(conversationId)
-    return reloadConversation(conversationId, { force: true, transitionRequestId: requestId, initialWindow: true, embedded: true })
   }
 
   const openConversation = (conversationId: string, options?: { reload?: boolean | null }) => {
@@ -376,18 +370,38 @@ export function createChatNavigationController(ports: NavigationPorts) {
   }
 
   const reconcilePopouts = async (previous: ReadonlySet<string>, next: ReadonlySet<string>) => {
+    const entered: string[] = []
+    for (const id of next) {
+      if (!previous.has(id)) entered.push(id)
+    }
+    const exited: string[] = []
+    for (const id of previous) {
+      if (!next.has(id)) exited.push(id)
+    }
+
+    for (const id of entered) {
+      ports.releasePoppedOut?.(id)
+    }
+
     const pending = getConversationTransitionSnapshot()
     const target = pending.targetConversationId
+    const currentId = ports.currentConversationId()
+    let occupiedPendingTarget = false
     if (pending.loading && target && next.has(target) && !previous.has(target)) {
       ports.occupyPopout(target)
-      return
-    }
-    const currentId = ports.currentConversationId()
-    if (!currentId) return
-    if (next.has(currentId) && !previous.has(currentId)) {
+      occupiedPendingTarget = true
+    } else if (currentId && next.has(currentId) && !previous.has(currentId)) {
       ports.occupyPopout(currentId)
-    } else if (previous.has(currentId) && !next.has(currentId)) {
+    }
+
+    if (!occupiedPendingTarget && currentId && previous.has(currentId) && !next.has(currentId)) {
       await reloadConversation(currentId, { force: true, loadPoppedOut: true })
+    }
+
+    for (const id of exited) {
+      if (id === currentId || ports.isConversationInFlight(id)) {
+        await ports.syncReturnedPopout?.(id)
+      }
     }
   }
 
@@ -403,7 +417,6 @@ export function createChatNavigationController(ports: NavigationPorts) {
     clearCurrentChat,
     resetRouteConversation,
     loadRouteConversation,
-    loadEmbeddedConversation,
     openConversation,
     reloadConversation,
     selectConversation,

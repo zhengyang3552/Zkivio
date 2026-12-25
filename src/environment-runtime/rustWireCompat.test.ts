@@ -9,7 +9,11 @@ import { EnvironmentAuthorizationService } from './authorization'
 import type { ConnectionDriver, ConnectionDriverProgress, EnvironmentConnectionLease } from './driver'
 import type { ConnectionCatalogEntry, PreparedConnection } from './model'
 import { openEnvironmentRpcSession, type EnvironmentRpcSession, type WebSocketLike } from './session'
-import { applyShellStreamEventsWithStatus, normalizeShellSnapshot } from './shellReducer'
+import {
+  applyShellStreamEventsWithStatus,
+  normalizeShellSnapshot,
+  normalizeShellStoredEvent,
+} from './shellReducer'
 import { EnvironmentShellController } from './shellState'
 import { EnvironmentSupervisor } from './supervisor'
 
@@ -85,6 +89,12 @@ describe('Rust Host-Core & Peer-Handoff Wire Compatibility Normalizers', () => {
     expect(normalized.config.requireConnectDeviceApproval).toBe(true)
     expect(normalized.config.holdWebhooksWhileOffline).toBe(true)
     expect(normalized.config.relayUrl).toBe('https://link.kivio-desktop.xyz')
+    expect(normalized.config.customLabel).toBeNull()
+    expect(normalized.label).toBe('Studio Mac')
+    expect(
+      normalizeKivioLinkHostSnapshot({ ...flatRustHostSnap, customLabel: 'My Custom Mac' }).config
+        .customLabel,
+    ).toBe('My Custom Mac')
     expect(normalized.tunnelEndpoint?.httpBaseUrl).toContain('/t/env-host-1/')
     expect(normalized.approvedDevices[0]?.proofKeyThumbprint).toBe('tp-approved-1')
     expect(normalized.pendingDevices[0]?.proofKeyThumbprint).toBe('tp-pending-2')
@@ -421,5 +431,38 @@ describe('Rust Host-Core & Peer-Handoff Wire Compatibility Normalizers', () => {
     })
     expect(relaySnap.nextHistoryCursor).toBe('cursor-older-9')
     expect(relaySnap.messages[0]?.createdAt).toBe(1_700_000_000)
+  })
+
+  it('tracks archived conversations in archivedThreads across events and changes without conflating with deletion', () => {
+    const initial = normalizeShellSnapshot({
+      snapshotSequence: 10,
+      projects: [],
+      sets: [],
+      bots: [],
+      threads: [{ id: 'conv_arch', title: 'Active Thread', createdAt: 100, updatedAt: 100 }],
+      archivedThreads: [],
+    })
+    const archivedDelta = normalizeShellStoredEvent({
+      sequence: 11,
+      aggregateKind: 'conversation',
+      aggregateId: 'conv_arch',
+      eventType: 'conversation.updated',
+      payload: { id: 'conv_arch', title: 'Active Thread', archived: true, createdAt: 100, updatedAt: 200 },
+    })!
+    const afterArchive = applyShellStreamEventsWithStatus(initial, [archivedDelta]).snapshot
+    expect(afterArchive.threads).toEqual([])
+    expect(afterArchive.archivedThreads.map((t) => t.id)).toEqual(['conv_arch'])
+
+    // Unarchiving moves it back to active `threads` and clears `archivedThreads`.
+    const unarchivedDelta = normalizeShellStoredEvent({
+      sequence: 12,
+      aggregateKind: 'conversation',
+      aggregateId: 'conv_arch',
+      eventType: 'conversation.updated',
+      payload: { id: 'conv_arch', title: 'Restored Thread', archived: false, createdAt: 100, updatedAt: 300 },
+    })!
+    const afterRestore = applyShellStreamEventsWithStatus(afterArchive, [unarchivedDelta]).snapshot
+    expect(afterRestore.threads.map((t) => t.id)).toEqual(['conv_arch'])
+    expect(afterRestore.archivedThreads).toEqual([])
   })
 })

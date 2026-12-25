@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { CrossDeviceBots } from './crossDeviceBots'
 import {
   deliveryHistory, forwardToBot, hostDeliveryHistory, inspectDelivery, recentBotText, resumeReturn, returnToBot,
-  type Delivery, type DeviceBot,
+  TRANSFER_PREFIX, type Delivery, type DeviceBot,
 } from './crossDeviceDelivery'
 import type { ChatMessage } from '../types'
 
@@ -424,5 +424,29 @@ describe('user-directed Bot transfers', () => {
     fireEvent.click(screen.getByRole('button', { name: 'New transfer' }))
     expect(screen.getByRole('textbox', { name: 'Message' })).toBeTruthy()
     expect(writes()).toHaveLength(2)
+  })
+
+  it('handles corrupt localStorage receipts in stillPending and deliveryHistory without throwing and cleans them up', async () => {
+    const corruptKey = TRANSFER_PREFIX + 'req-corrupt-1'
+    localStorage.setItem(corruptKey, '{not valid json')
+    const item: Delivery = {
+      request: 'req-corrupt-1',
+      response: 'resp-1',
+      from,
+      to,
+      kind: 'question',
+      created: Date.now(),
+      autoReturn: true,
+      pendingReturn: { fingerprint: 'fp-1', zh: false },
+    }
+
+    await expect(resumeReturn(item, to)).resolves.toBeUndefined()
+    expect(localStorage.getItem(corruptKey)).toBeNull()
+    expect(writes()).toHaveLength(0)
+
+    const corruptKey2 = TRANSFER_PREFIX + 'req-corrupt-2'
+    localStorage.setItem(corruptKey2, '{"broken":true}')
+    expect(deliveryHistory()).toEqual([])
+    expect(localStorage.getItem(corruptKey2)).toBeNull()
   })
 })

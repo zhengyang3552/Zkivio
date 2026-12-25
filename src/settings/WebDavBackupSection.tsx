@@ -97,7 +97,7 @@ export function WebDavBackupSection({ controller, lang }: {
       </>}
       {status}
     </BackupDialog>}
-    {browsing && <BackupDialog title={zh ? '恢复云端备份' : 'Restore a cloud backup'} description={zh ? '配置恢复会替换设置。聊天全量恢复会替换备份包含的数据并重启应用。' : 'Configuration restore replaces settings. Full chat restore replaces the data covered by the backup and restarts the app.'} closeLabel={zh ? '关闭' : 'Close'} locked={controller.busy} onClose={() => setBrowsing(false)}>
+    {browsing && <BackupDialog title={zh ? '恢复云端备份' : 'Restore a cloud backup'} description={zh ? '配置恢复会替换设置。聊天全量恢复会替换备份包含的数据并重启应用；聊天备份也支持合并导入以保留本机记录。' : 'Configuration restore replaces settings. Full chat restore replaces the data covered by the backup and restarts the app; chat backups also support merge import to keep local chats.'} closeLabel={zh ? '关闭' : 'Close'} locked={controller.busy} onClose={() => setBrowsing(false)}>
       <div className="backup-row backup-divider">
         <div className="backup-copy"><p className="kv-row-label">{zh ? '从云端恢复' : 'Restore from the cloud'}</p><p className="kv-row-desc">{zh ? '选择一个备份恢复到当前电脑。' : 'Choose a backup to restore on this computer.'}</p></div>
         <Button size="sm" variant="ghost" disabled={disabled || !ready} onClick={() => void run({ type: 'list' })}><RefreshCw size={13} />{zh ? '刷新备份列表' : 'Refresh backups'}</Button>
@@ -115,6 +115,7 @@ export function WebDavBackupSection({ controller, lang }: {
             <p className="kv-row-desc backup-ellipsis" title={backup.name}>{backup.name}</p>
           </div>
           <div className="backup-actions">
+          {backup.kind === 'chat' && <Button size="sm" aria-label={zh ? `合并导入 ${backup.name}` : `Merge ${backup.name}`} disabled={disabled || !ready} onClick={async () => { if (await run({ type: 'merge', backup })) setBrowsing(false) }}><Download size={13} />{zh ? '合并导入' : 'Merge'}</Button>}
           <Button size="sm" aria-label={zh ? `恢复 ${backup.name}` : `Restore ${backup.name}`} disabled={disabled || !ready} onClick={async () => { if (await run({ type: 'restore', backup, trusted })) setBrowsing(false) }}><Download size={13} />{zh ? '恢复' : 'Restore'}</Button>
           <IconButton variant="ghost" label={zh ? `删除 ${backup.name}` : `Delete ${backup.name}`} disabled={disabled || !ready} onClick={() => void run({ type: 'delete', name: backup.name })}><Trash2 size={14} /></IconButton>
           </div>

@@ -1,14 +1,22 @@
+import { Profiler } from 'react'
 import { act, fireEvent, render, screen, within } from '@testing-library/react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { MessageBubble } from './MessageBubble'
 import { ChatMarkdown } from './ChatMarkdown'
 import { MessageList } from './MessageList'
+import { chatApi } from './api'
+import {
+  clearComposerPluginsLocal,
+  composerPluginScopeKey,
+  setComposerPluginsLocal,
+} from './composer/composerPluginsStore'
+import { ExternalSubagentRuntimeContext } from './subagents/externalSubagentMember'
 import { createLongRunningChatFixture } from './performanceFixtures'
 import { createStreamPreviewOwner } from './streamPreviewOwner'
 import type { CitationView } from './citations'
 import * as attachmentPreview from './attachmentPreview'
-import { kivioMcpInvocation } from './kivioMcpTool'
-import { mcpActionReceipt } from './mcpActionReceipts'
+import { kivioMcpInvocation } from './centers/kivioMcpTool'
+import { mcpActionReceipt } from './centers/mcpActionReceipts'
 import type { ChatMessage, ToolCallRecord } from './types'
 
 const markdownRender = vi.hoisted(() => vi.fn())
@@ -350,5 +358,76 @@ describe('live message Markdown render boundary', () => {
     } finally {
       parseSpy.mockRestore()
     }
+  })
+})
+
+describe('UserMessageText mention fast-path and scope isolation', () => {
+  afterEach(() => {
+    clearComposerPluginsLocal()
+    vi.restoreAllMocks()
+  })
+
+  it('skips mention store subscriptions for plain-text user messages while still formatting /command tokens', () => {
+    const onRender = vi.fn()
+    const plainMessage: ChatMessage = {
+      id: 'user-plain',
+      role: 'user',
+      timestamp: 1,
+      content: 'Run /review on this module please',
+    }
+    render(
+      <Profiler id="plain-user-bubble" onRender={onRender}>
+        <MessageBubble message={plainMessage} conversationId="conv-plain" />
+      </Profiler>,
+    )
+    expect(screen.getByTitle('/review')).toHaveAttribute('data-entity-kind', 'command')
+    const commitsAfterMount = onRender.mock.calls.length
+
+    act(() => {
+      setComposerPluginsLocal([
+        { id: 'p-1', name: 'Linear', kind: 'plugin', status: 'connected', settingsTarget: 'plugins' },
+      ], 'builtin')
+    })
+
+    // Plain user bubbles without '@' do not subscribe to plugin/bot/conversation stores.
+    expect(onRender.mock.calls.length).toBe(commitsAfterMount)
+  })
+
+  it('resolves @plugin mentions from explicit scopeKey without mutating activeScopeKey or triggering IPC refresh', () => {
+    const listPluginsSpy = vi.spyOn(chatApi, 'listComposerPlugins').mockResolvedValue([])
+    const claudeScope = composerPluginScopeKey(true, 'claude', 'conv-claude')
+    setComposerPluginsLocal([
+      { id: 'claude-plugin', name: 'ClaudeMcp', kind: 'mcp', status: 'connected', settingsTarget: 'cli' },
+    ], claudeScope)
+    // Switch global activeScopeKey away to builtin with a different plugin set.
+    setComposerPluginsLocal([
+      { id: 'builtin-plugin', name: 'BuiltinTool', kind: 'plugin', status: 'connected', settingsTarget: 'plugins' },
+    ], 'builtin')
+
+    const claudeMessage: ChatMessage = {
+      id: 'user-claude-mention',
+      role: 'user',
+      timestamp: 1,
+      content: 'Use @ClaudeMcp to check issues',
+    }
+    const builtinMessage: ChatMessage = {
+      id: 'user-builtin-mention',
+      role: 'user',
+      timestamp: 1,
+      content: 'Use @BuiltinTool to check issues',
+    }
+
+    render(
+      <>
+        <ExternalSubagentRuntimeContext.Provider value="claude">
+          <MessageBubble message={claudeMessage} conversationId="conv-claude" />
+        </ExternalSubagentRuntimeContext.Provider>
+        <MessageBubble message={builtinMessage} conversationId="conv-builtin" />
+      </>,
+    )
+
+    expect(document.querySelector('[data-plugin-mention="claude-plugin"]')).toBeInTheDocument()
+    expect(document.querySelector('[data-plugin-mention="builtin-plugin"]')).toBeInTheDocument()
+    expect(listPluginsSpy).not.toHaveBeenCalled()
   })
 })

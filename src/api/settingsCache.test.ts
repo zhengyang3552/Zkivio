@@ -25,6 +25,7 @@ vi.mock('./tauri', () => ({
   ),
 }))
 
+import { bindDesktopPreferences } from './clientPreferences'
 import {
   __resetSettingsCacheForTest,
   getSettingsCached,
@@ -35,6 +36,7 @@ import {
   refreshSettings,
   refreshSettingsSnapshot,
   saveSettingsCached,
+  saveSettingsSnapshotCached,
   setFavoriteModelsCached,
   setTranslateCardSizeCached,
   startBackendSettingsSync,
@@ -250,6 +252,115 @@ it('shares a navigation refresh and rejects a late response from a replaced conn
     await expect(initial).rejects.toMatchObject({ name: 'AbortError' })
     expect(peekSettings()).toBe(settingsB)
   } finally {
+    selectEnvironmentView('', true)
+  }
+})
+
+it('preserves baseline across same-environment route upgrade without false versionConflict or split two-phase saves, and reconciles in background', async () => {
+  const remoteBase = {
+    theme: 'dark', themeColor: 'remote', customThemes: [], translucentSidebar: false,
+    settingsLanguage: 'en', uiFontFamily: 'remote', uiFontMono: 'remote', uiFontScale: 1,
+    onboardingStatus: 'completed', autoCheckUpdate: false, seenReleaseHighlights: [],
+    providers: [{ id: 'p-remote' }], chatModel: 'model-v1', favoriteModels: [],
+    chat: { userAvatar: 'r', userDisplayName: 'r', systemPrompt: 'v1' },
+  } as unknown as Settings
+  let localState: SettingsSnapshot = {
+    version: version(5, 'laptop'),
+    settings: {
+      ...remoteBase,
+      theme: 'light', themeColor: 'laptop', uiFontScale: 1.1,
+      chat: { userAvatar: 'l', userDisplayName: 'l', systemPrompt: 'local' },
+    } as unknown as Settings,
+  }
+  const readLocal = vi.fn(async () => localState)
+  const saveLocal = vi.fn(async (settings: Settings) => {
+    localState = { settings, version: version(localState.version.revision + 1, 'laptop') }
+    return localState
+  })
+  const unbind = bindDesktopPreferences(readLocal, saveLocal)
+  try {
+    selectEnvironmentView('studio', false, { conn: 1 })
+    getSettingsMock.mockResolvedValueOnce(snapshot(remoteBase, 10, 'studio'))
+    const loaded = await getSettingsSnapshotCached()
+    expect(loaded.settings.theme).toBe('light')
+    expect(loaded.settings.chatModel).toBe('model-v1')
+
+    // Same-environment route upgrade (only readScope changes, view.revision unchanged):
+    // cache must stay intact AND background reconciliation refreshes with newer host revision.
+    getSettingsMock.mockResolvedValueOnce(snapshot(remoteBase, 10, 'studio'))
+    selectEnvironmentView('studio', false, { conn: 2 })
+    expect(peekSettingsSnapshot()).not.toBeNull()
+    await vi.waitFor(() => expect(getSettingsMock).toHaveBeenCalledTimes(2))
+
+    // Two-phase mixed save (both remote chatModel AND local theme) survives a route hot-switch
+    // occurring mid-save between Phase 1 (remote host) and Phase 2 (local preferences)!
+    let finishRemoteSave!: (value: SettingsSnapshot) => void
+    saveSettingsMock.mockImplementationOnce(
+      () => new Promise<SettingsSnapshot>((resolve) => { finishRemoteSave = resolve }),
+    )
+    getSettingsMock.mockResolvedValueOnce(snapshot(remoteBase, 10, 'studio'))
+
+    const edited = {
+      ...loaded.settings,
+      chatModel: 'model-v2',
+      theme: 'system',
+    } as Settings
+    const saving = saveSettingsSnapshotCached(edited, loaded.version)
+    await vi.waitFor(() => expect(finishRemoteSave).toBeTypeOf('function'))
+
+    // Route upgrades mid-save on the SAME environment!
+    selectEnvironmentView('studio', false, { conn: 3 })
+    finishRemoteSave(snapshot({ ...remoteBase, chatModel: 'model-v2' } as Settings, 11, 'studio'))
+
+    const committed = await saving
+    expect(saveSettingsMock).toHaveBeenCalledTimes(1)
+    expect(saveLocal).toHaveBeenCalledTimes(1)
+    expect(committed.settings.chatModel).toBe('model-v2')
+    expect(committed.settings.theme).toBe('system')
+    expect(committed.version.revision).toBe(11)
+
+    // True environment switch (view.revision changes) MUST still clear cache & abort old version.
+    selectEnvironmentView('other-host', false, { conn: 4 })
+    expect(peekSettingsSnapshot()).toBeNull()
+    await expect(saveSettingsSnapshotCached(committed.settings, committed.version))
+      .rejects.toMatchObject({ name: 'AbortError' })
+  } finally {
+    unbind()
+    selectEnvironmentView('', true)
+  }
+})
+
+it('restores a live device settings snapshot immediately when returning A -> B -> A, notifies subscribers and reconciles in background', async () => {
+  const studioSession = { conn: 'studio-live' }
+  const otherSession = { conn: 'other-live' }
+  const studioV1 = { ...settingsA, chatModel: 'studio-v1' } as Settings
+  const otherV1 = { ...settingsB, chatModel: 'other-v1' } as Settings
+  const studioV2 = { ...settingsA, chatModel: 'studio-v2' } as Settings
+  const listener = vi.fn()
+  const unsubscribe = subscribeSettings(listener)
+  try {
+    selectEnvironmentView('studio', false, studioSession)
+    getSettingsMock.mockResolvedValueOnce(snapshot(studioV1, 1, 'studio'))
+    const first = await getSettingsSnapshotCached()
+    expect(first.settings.chatModel).toBe('studio-v1')
+
+    // Switching to an unseen host clears the cache cleanly and loads the other host's settings.
+    selectEnvironmentView('other', false, otherSession)
+    expect(peekSettingsSnapshot()).toBeNull()
+    getSettingsMock.mockResolvedValueOnce(snapshot(otherV1, 1, 'other'))
+    await refreshSettingsSnapshot()
+    expect(listener).toHaveBeenLastCalledWith(otherV1)
+
+    // Returning to the still-live studio session restores the cached snapshot immediately,
+    // notifies persistent subscribers even before/without a newer revision, and refreshes in background.
+    getSettingsMock.mockResolvedValueOnce(snapshot(studioV2, 2, 'studio'))
+    selectEnvironmentView('studio', false, studioSession)
+    expect(peekSettings()?.chatModel).toBe('studio-v1')
+    expect(listener).toHaveBeenLastCalledWith(studioV1)
+    await vi.waitFor(() => expect(peekSettings()?.chatModel).toBe('studio-v2'))
+    expect(listener).toHaveBeenLastCalledWith(studioV2)
+  } finally {
+    unsubscribe()
     selectEnvironmentView('', true)
   }
 })

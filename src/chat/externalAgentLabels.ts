@@ -2,7 +2,9 @@
 const AGENT_LABELS: Record<string, string> = {
   claude: 'Claude Code',
   codex: 'Codex',
+  gemini: 'Gemini CLI',
   grok: 'Grok',
+  hermes: 'Hermes',
   kimi: 'Kimi Code',
   opencode: 'OpenCode',
   pi: 'Pi',

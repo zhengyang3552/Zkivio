@@ -100,6 +100,16 @@ export function createChatRunSettlement() {
       deferred.delete(conversationId)
       retired.delete(conversationId)
     },
+    hasDeferredTerminal(conversationId: string, token: number): boolean {
+      return deferred.get(conversationId)?.token === token
+    },
+    abandonInvokeWithoutRetiring(conversationId: string, token: number): boolean {
+      const invocation = active.get(conversationId)
+      if (!invocation || invocation.token !== token) return false
+      active.delete(conversationId)
+      if (deferred.get(conversationId)?.token === token) deferred.delete(conversationId)
+      return true
+    },
     async settleInvoke(
       conversationId: string,
       token: number,

@@ -15,7 +15,7 @@ export interface UseSettingsExitOptions {
   settingsRef: RefObject<SettingsShellHandle | null>
   currentConversationIdRef: MutableRefObject<string | null>
   syncConversationRoute: (conversationId: string | null) => void
-  /** 从专家 / 知识库 / 设置（含插件、Skill、MCP）回到会话时刷新技能与工具指示器。 */
+  /** 从插件 / 技能 / MCP / 知识库 / 设置回到会话时刷新技能与工具指示器。 */
   onReturnedToConversation: () => void
 }
 
@@ -66,7 +66,7 @@ export function useSettingsExit({
       pendingAfterSettingsCloseRef.current = null
     }
     if (chatView !== 'conversation' || prev === chatView) return
-    if (prev === 'assistants' || prev === 'knowledge' || prev === 'settings') {
+    if (prev === 'plugins' || prev === 'skill' || prev === 'mcp' || prev === 'knowledge' || prev === 'settings') {
       onReturnedToConversation()
     }
   }, [chatView, onReturnedToConversation])
@@ -79,15 +79,23 @@ export function useSettingsExit({
       action()
       return
     }
-    pendingAfterSettingsCloseRef.current = {
+    const entry: PendingSettingsAction = {
       action,
       restoreCurrentRoute: options?.restoreCurrentRoute ?? true,
     }
+    pendingAfterSettingsCloseRef.current = entry
     // The queued navigation fires only from SettingsShell.onClose after its
-    // canonical draft flush succeeds. On failure, keep settings and the action
-    // in place so the user can repair/retry instead of losing the draft.
-    if (settingsRef.current) settingsRef.current.requestClose()
-    else finishExit()
+    // canonical draft flush succeeds. On failure or user cancel, keep settings
+    // open and clear this entry if nothing newer replaced it.
+    if (settingsRef.current) {
+      void Promise.resolve(settingsRef.current.requestClose()).then((closed) => {
+        if (closed === false && pendingAfterSettingsCloseRef.current === entry) {
+          pendingAfterSettingsCloseRef.current = null
+        }
+      })
+    } else {
+      finishExit()
+    }
   }, [chatView, finishExit, settingsRef])
 
   return { releaseSettings, closeSettings, runAfterLeavingSettings }

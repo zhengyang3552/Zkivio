@@ -5,6 +5,7 @@ import { api, isOpenCodeFree, providerAuthenticationReady, type ModelProvider, t
 import { ErrorNotice } from '../components/AppNotice'
 import { ModelPairSelect, ProviderModelsPicker, useProviderCatalogController } from '../settings/public/modelSelection'
 import { Button, IconButton } from '../components/Button'
+import { Modal } from '../components/Modal'
 import { Input, Label, Select } from '../settings/public/controls'
 import type { I18n, Lang } from '../components/i18n'
 import { PROVIDER_PRESETS, type ProviderPreset } from '../settings/public/modelSelection'
@@ -33,18 +34,6 @@ function isCustomProvider(provider: ModelProvider): boolean {
 }
 
 function resolveActiveProviderId(settings: Settings): string {
-  const screenshotId = settings.screenshotTranslation?.providerId?.trim()
-  if (screenshotId) {
-    const byScreenshot = settings.providers.find((item) => item.id === screenshotId)
-    if (byScreenshot) return byScreenshot.id
-  }
-
-  const lensId = settings.lens?.providerId?.trim()
-  if (lensId) {
-    const byLens = settings.providers.find((item) => item.id === lensId)
-    if (byLens) return byLens.id
-  }
-
   const chatId = settings.defaultModels.chat.providerId.trim()
   if (chatId) {
     const byChat = settings.providers.find((item) => item.id === chatId)
@@ -88,15 +77,21 @@ function freshPresetProvider(preset: ProviderPreset, id: string): ModelProvider 
   }
 }
 
+function isModelBindingEnabled(settings: Settings, providerId?: string, model?: string): boolean {
+  const id = providerId?.trim() ?? ''
+  const modelName = model?.trim() ?? ''
+  if (!id || !modelName) return false
+  const target = settings.providers.find((item) => item.id === id)
+  return Boolean(target && target.enabled !== false && target.enabledModels.includes(modelName))
+}
+
 function maybeAutoBindDefaults(settings: Settings, provider: ModelProvider): Settings {
   if (provider.enabledModels.length === 0) return settings
 
   const primaryModel = provider.enabledModels[0]
   const next: Settings = { ...settings }
 
-  const screenshotEmpty = !next.screenshotTranslation?.providerId?.trim()
-    || !next.screenshotTranslation?.model?.trim()
-  if (screenshotEmpty) {
+  if (!isModelBindingEnabled(next, next.screenshotTranslation?.providerId, next.screenshotTranslation?.model)) {
     next.screenshotTranslation = {
       ...next.screenshotTranslation,
       providerId: provider.id,
@@ -104,15 +99,13 @@ function maybeAutoBindDefaults(settings: Settings, provider: ModelProvider): Set
     }
   }
 
-  const chatEmpty = !next.defaultModels.chat.providerId.trim() || !next.defaultModels.chat.model.trim()
-  if (chatEmpty) {
+  if (!isModelBindingEnabled(next, next.defaultModels.chat.providerId, next.defaultModels.chat.model)) {
     next.defaultModels = { ...next.defaultModels, chat: { providerId: provider.id, model: primaryModel } }
     next.chatProviderId = provider.id
     next.chatModel = primaryModel
   }
 
-  const lensEmpty = !next.lens?.providerId?.trim() || !next.lens?.model?.trim()
-  if (lensEmpty) {
+  if (!isModelBindingEnabled(next, next.lens?.providerId, next.lens?.model)) {
     next.lens = {
       ...next.lens,
       providerId: provider.id,
@@ -177,8 +170,13 @@ export function ProviderSetupPanel({ t, lang, settings, onChange }: ProviderSetu
     apply: (id, patch) => onChange((prev) => updateProviderInSettings(prev, id, patch)),
   })
   const [testing, setTesting] = useState(false)
-  const [testFeedback, setTestFeedback] = useState<{ provider: ModelProvider; ok: boolean; message: string } | null>(null)
+  const [testFeedback, setTestFeedback] = useState<{ providerId: string; ok: boolean; message: string } | null>(null)
   const [confirmDelete, setConfirmDelete] = useState(false)
+  const testGenRef = useRef(0)
+
+  useEffect(() => () => {
+    testGenRef.current += 1
+  }, [])
 
   const provider = useMemo(
     () => settings.providers.find((item) => item.id === activeProviderId),
@@ -201,6 +199,8 @@ export function ProviderSetupPanel({ t, lang, settings, onChange }: ProviderSetu
   }, [activeProviderId, settings])
 
   const selectProvider = useCallback((providerId: string) => {
+    testGenRef.current += 1
+    setTesting(false)
     setActiveProviderId(providerId)
     setTestFeedback(null)
     setConfirmDelete(false)
@@ -220,11 +220,24 @@ export function ProviderSetupPanel({ t, lang, settings, onChange }: ProviderSetu
 
   const updateProvider = useCallback((patch: Partial<ModelProvider>) => {
     if (!provider) return
+    if (
+      patch.baseUrl !== undefined
+      || patch.apiKeys !== undefined
+      || patch.disabledKeyIndices !== undefined
+      || patch.apiFormat !== undefined
+      || patch.request !== undefined
+    ) {
+      testGenRef.current += 1
+      setTesting(false)
+      setTestFeedback(null)
+    }
     onChange(updateProviderInSettings(settings, provider.id, patch))
   }, [onChange, provider, settings])
 
   const handleDeleteProvider = useCallback(() => {
     if (!provider) return
+    testGenRef.current += 1
+    setTesting(false)
     const next = deleteProviderFromSettings(settings, provider.id)
     onChange(next)
     setConfirmDelete(false)
@@ -235,11 +248,13 @@ export function ProviderSetupPanel({ t, lang, settings, onChange }: ProviderSetu
 
   const handleTestConnection = async () => {
     if (!provider || primaryKeyDisabled) return
+    const targetProviderId = provider.id
+    const generation = ++testGenRef.current
     setTesting(true)
     setTestFeedback(null)
     try {
-      const result = await api.testProviderConnection(provider.id, {
-        id: provider.id,
+      const result = await api.testProviderConnection(targetProviderId, {
+        id: targetProviderId,
         baseUrl: provider.baseUrl,
         apiKeys: primaryKey ? [primaryKey] : [],
         disabledKeyIndices: [],
@@ -247,20 +262,22 @@ export function ProviderSetupPanel({ t, lang, settings, onChange }: ProviderSetu
         request: provider.request,
         model: provider.enabledModels[0] ?? provider.availableModels[0],
       })
+      if (testGenRef.current !== generation) return
       if (result.success) {
-        setTestFeedback({ provider, ok: true, message: t.connectionOk })
+        setTestFeedback({ providerId: targetProviderId, ok: true, message: t.connectionOk })
       } else {
         setTestFeedback({
-          provider,
+          providerId: targetProviderId,
           ok: false,
           message: `${t.connectionFailed}${result.error || 'Unknown error'}`,
         })
       }
     } catch (err) {
+      if (testGenRef.current !== generation) return
       const message = err instanceof Error ? err.message : String(err)
-      setTestFeedback({ provider, ok: false, message: `${t.connectionFailed}${message}` })
+      setTestFeedback({ providerId: targetProviderId, ok: false, message: `${t.connectionFailed}${message}` })
     } finally {
-      setTesting(false)
+      if (testGenRef.current === generation) setTesting(false)
     }
   }
 
@@ -442,7 +459,7 @@ export function ProviderSetupPanel({ t, lang, settings, onChange }: ProviderSetu
               {t.onboardingProviderManageModels}
               {provider.enabledModels.length > 0 ? ` · ${provider.enabledModels.length}` : ''}
             </Button>
-            {testFeedback?.provider === provider ? (
+            {testFeedback?.providerId === provider.id ? (
               <span className={`kv-tag ${testFeedback.ok ? 'ok' : 'danger'}`}>{testFeedback.message}</span>
             ) : null}
             <IconButton
@@ -493,79 +510,35 @@ export function ProviderSetupPanel({ t, lang, settings, onChange }: ProviderSetu
               />
               <p className="onboarding-field-hint">{t.onboardingProviderChatHint}</p>
             </div>
-            <div className="onboarding-default-cell">
-              <span className="onboarding-field-label">{t.onboardingProviderQuickTranslateModel}</span>
-              <ModelPairSelect
-                providerId={settings.screenshotTranslation?.providerId || ''}
-                model={settings.screenshotTranslation?.model || ''}
-                providers={settings.providers}
-                className="w-full"
-                onChange={(providerId, model) => {
-                  onChange({
-                    ...settings,
-                    screenshotTranslation: {
-                      ...settings.screenshotTranslation,
-                      providerId,
-                      model,
-                    },
-                  })
-                }}
-              />
-              <p className="onboarding-field-hint">{t.onboardingProviderQuickTranslateHint}</p>
-            </div>
-            <div className="onboarding-default-cell">
-              <span className="onboarding-field-label">{t.onboardingProviderLensModel}</span>
-              <ModelPairSelect
-                providerId={settings.lens?.providerId || ''}
-                model={settings.lens?.model || ''}
-                providers={settings.providers}
-                className="w-full"
-                onChange={(providerId, model) => {
-                  onChange({
-                    ...settings,
-                    lens: {
-                      ...settings.lens,
-                      providerId,
-                      model,
-                    },
-                  })
-                }}
-              />
-              <p className="onboarding-field-hint">{t.onboardingProviderLensHint}</p>
-            </div>
           </div>
         </OnboardingBlock>
       ) : null}
 
-      {confirmDelete && provider ? (
-        <div
-          className="kv-modal-backdrop kv-modal-backdrop--portal"
-          data-tauri-drag-region="false"
-          onMouseDown={(event) => {
-            if (event.target === event.currentTarget) setConfirmDelete(false)
-          }}
-        >
-          <div className="kv-modal space-y-3" data-tauri-drag-region="false">
-            <h3 className="text-[14px] font-semibold">{t.confirmDeleteProvider}</h3>
-            <p className="kv-panel-body">{t.onboardingProviderDeleteDesc}</p>
-            <div className="flex justify-end gap-2 pt-1">
-              <Button
-                onClick={() => setConfirmDelete(false)}
-                data-tauri-drag-region="false"
-              >
-                {t.cancel}
-              </Button>
-              <Button
-                variant="danger"
-                onClick={handleDeleteProvider}
-                data-tauri-drag-region="false"
-              >
-                {t.deleteProvider}
-              </Button>
-            </div>
-          </div>
+      <Modal
+        open={confirmDelete && Boolean(provider)}
+        onClose={() => setConfirmDelete(false)}
+        role="alertdialog"
+        className="space-y-3"
+        ariaLabel={t.confirmDeleteProvider}
+      >
+        <h3 className="text-[14px] font-semibold">{t.confirmDeleteProvider}</h3>
+        <p className="kv-panel-body">{t.onboardingProviderDeleteDesc}</p>
+        <div className="flex justify-end gap-2 pt-1">
+          <Button
+            onClick={() => setConfirmDelete(false)}
+            data-tauri-drag-region="false"
+          >
+            {t.cancel}
+          </Button>
+          <Button
+            variant="danger"
+            onClick={handleDeleteProvider}
+            data-tauri-drag-region="false"
+          >
+            {t.deleteProvider}
+          </Button>
         </div>
-      ) : null}
+      </Modal>
 
       {modelPickerOpen && provider ? (
         <ProviderModelsPicker
@@ -601,8 +574,10 @@ export function ProviderSetupPanel({ t, lang, settings, onChange }: ProviderSetu
             onChange(updateProviderInSettings(settings, provider.id, { enabledModels: merged }))
           }}
           onRemove={(model) => {
-            onChange(updateProviderInSettings(settings, provider.id, {
-              enabledModels: provider.enabledModels.filter((item) => item !== model),
+            onChange(applyProviderDraftIntent(settings, {
+              type: 'remove-model',
+              id: provider.id,
+              model,
             }))
           }}
         />

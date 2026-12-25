@@ -159,11 +159,10 @@ export function useMessageActions({
     if (!content) return false
     try {
       await api.notesCreate(noteTitleFromContent(content), content, '', 'chat')
-      setStreamError('')
       return true
     } catch (err) {
       console.error('Failed to save message to note:', err)
-      setStreamError(err instanceof Error ? err.message : String(err) || tRef.current.chatMessageSaveNoteFailed)
+      notifyError(errorMessage(err, tRef.current.chatMessageSaveNoteFailed))
       return false
     }
   }, [currentConversationRef])

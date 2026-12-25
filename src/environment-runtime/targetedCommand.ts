@@ -44,6 +44,7 @@ export function transferBaseUrl(environmentId: string): string | null {
   const registry = getSharedEnvironmentRegistry()
   const session = registry.getSupervisor(environmentId)?.getSession()
   if (!session || !matchesTarget(environmentId, session) || session.prepared.target?.kind !== 'Direct') return null
+  if (session.prepared.tlsFingerprint) return null
   try {
     const url = new URL(session.prepared.httpBaseUrl)
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password ||

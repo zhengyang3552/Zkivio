@@ -174,6 +174,10 @@ pub struct AuthTokenResponse {
     pub access_token: String,
     pub token_type: String,
     pub expires_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_in: Option<i64>,
 }
 
 pub type AuthSessionResponse = AuthTokenResponse;
@@ -349,6 +353,8 @@ pub struct EnvironmentListItemDto {
     pub endpoint_failure: Option<String>,
     pub generation: i64,
     pub hold_webhooks_while_offline: bool,
+    #[serde(default = "default_true")]
+    pub notifications_enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

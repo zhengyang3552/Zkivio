@@ -13,5 +13,5 @@ it.each([
   const { getByRole } = render(<CompactionDivider boundary={{ afterIndex: 0, record }} />)
   const divider = getByRole('separator', { name: '上下文压缩边界' })
   expect(divider.textContent).toBe(`上下文已压缩${detail}`)
-  expect(divider.title.trim().split(/\n+/)).toEqual(['上下文已压缩 (自动)', ...tooltipLines])
+  expect(divider.title.trim().split(/\n+/)).toEqual(['上下文已压缩 · 自动', ...tooltipLines])
 })

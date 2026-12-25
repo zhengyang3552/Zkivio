@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { FileIcon } from '../components/FileIcon'
 import { ToolBrandIcon } from '../components/ToolBrandIcon'
 import { DefaultPluginIcon, McpIcon } from '../settings/public/icons'
-import type { ComposerPluginItem } from './composerPluginsStore'
+import type { ComposerPluginItem } from './composer/composerPluginsStore'
 import { matchBrandToken } from './segments'
 
 function semanticFileSample(name: string, slug?: string | null): string | null {

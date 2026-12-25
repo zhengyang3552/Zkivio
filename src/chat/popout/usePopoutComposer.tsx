@@ -1,33 +1,30 @@
-import { loadLastWebSearchMode, saveLastWebSearchMode } from '../composerPreferences'
-import { useRefreshContextOnSettingsChange } from '../hooks/useConversationContext'
-import { conversationBotId, isPlainBlankConversation } from '../conversationFields'
-import { refreshBotsSnapshot } from '../bots/botsStore'
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react'
 import {
   api,
   builtinWebSearchSupported,
   isTauriRuntime,
-  type ChatMcpServer,
-  type ChatToolDefinition,
+  resolveProviderWebSearchMode,
 } from '../../api/tauri'
-import { getSettingsCached, refreshSettings, subscribeSettings, updateSettingsCached } from '../../api/settingsCache'
-import { isPluginManagedServer, preservePluginManagedServers } from '../../settings/public/connectors'
 import { i18n, type Lang } from '../../components/i18n'
-import { notifyError, publishNotice } from '../../components/appNoticeStore'
-import { hasEnabledNativeBuiltinTool, hasEnabledSkillRuntime } from '../../api/chatTools'
+import { notifyError } from '../../components/appNoticeStore'
 import { botDirectMessageRef, isBotSyntheticUserMessage } from '../../api/botContracts'
 import { chatApi, type AgentRuntimeConfig } from '../api'
-import { keepNewerContextMeasurement, mergeContextMeasurement, type ContextMeasurementIncoming } from '../contextPanel'
+import { loadLastWebSearchMode } from '../composer/composerPreferences'
+import { isPlainBlankConversation } from '../conversationFields'
 import { ContextIndicator } from '../ContextIndicator'
-import { useTauriEvent } from '../hooks/useTauriEvent'
 import { isPartialConversation, mergeConversationMetadata } from '../conversationHistoryWindow'
+import { useChatToolIndicator } from '../hooks/useChatToolIndicator'
+import { useConversationContext, useRefreshContextOnSettingsChange } from '../hooks/useConversationContext'
+import { useConversationMetaMutations } from '../hooks/useConversationMetaMutations'
+import type { ComposerDraftSetters } from '../hooks/useComposerDraft'
 import type { InputBarProps } from '../InputBar'
 import {
   deriveDshPresetModes,
   derivePermissionModes,
   useDshCustomPresets,
-} from '../permissionModes'
-import { normalizeSkill, resolveSendSkillId, skillRecommendedTools, skillsForExpert } from '../skillSelection'
+} from '../composer/permissionModes'
+import { normalizeSkill, resolveSendSkillId, skillRecommendedTools, skillsForExpert } from '../centers/skillSelection'
+import { setCoarse as setStreamCoarse } from '../streamingStore'
 import { findUnavailableRecommendedTools } from '../toolAvailability'
 import type {
   AdditionalDirectory,
@@ -36,7 +33,6 @@ import type {
   ChatProject,
   ChatSet,
   Conversation,
-  ConversationContextState,
   DetectedExternalAgent,
   ModelRef,
   PendingAttachment,
@@ -50,16 +46,22 @@ function additionalDirectoriesOf(conversation: Conversation | null | undefined):
 
 const EMPTY_STRINGS: string[] = []
 const EMPTY_REPLY_MODELS: ModelRef[] = []
+const EMPTY_MESSAGES: Conversation['messages'] = []
+const noop = () => {}
 
-function applyConversationMeta(
-  setConversation: Dispatch<SetStateAction<Conversation | null>>,
-  updated: Conversation,
-) {
-  setConversation((prev) => {
-    if (!prev || prev.id !== updated.id) return prev
-    if (updated.revision < prev.revision) return prev
-    return mergeConversationMetadata(prev, updated)
-  })
+const NOOP_DRAFT_SETTERS: Pick<
+  ComposerDraftSetters,
+  | 'setProviderModel' | 'setThinkingLevel' | 'setWebSearchMode' | 'setReplyModels'
+  | 'setKnowledgeBaseIds' | 'setForceKnowledgeSearch' | 'setAdditionalDirectories' | 'setAgentRuntime'
+> = {
+  setProviderModel: noop,
+  setThinkingLevel: noop,
+  setWebSearchMode: noop,
+  setReplyModels: noop,
+  setKnowledgeBaseIds: noop,
+  setForceKnowledgeSearch: noop,
+  setAdditionalDirectories: noop,
+  setAgentRuntime: noop,
 }
 
 type UsePopoutComposerArgs = {
@@ -78,10 +80,34 @@ type UsePopoutComposerArgs = {
     attachments: PendingAttachment[],
     options?: Parameters<InputBarProps['onSend']>[2] & { attachmentSkillId?: string | null },
   ) => ReturnType<InputBarProps['onSend']>
+  onSendWhileRunning?: InputBarProps['onSendWhileRunning']
+  runningSubmitMode?: InputBarProps['runningSubmitMode']
+  canSteerWhileRunning?: InputBarProps['canSteerWhileRunning']
   onCancel: () => void
   cancelVisible: boolean
   cancelling: boolean
   disabled: boolean
+}
+
+export type UsePopoutComposerResult = InputBarProps & {
+  contextCompressing: boolean
+  animateClearBoundaryId: string | null
+  projectName: string | null
+  approvalPolicy: string
+  setApprovalPolicy: (policy: string) => Promise<void>
+  savingSelection: boolean
+  changeModel: (providerId: string, model: string) => Promise<void>
+  changeThinkingLevel: (level: import('../types').ThinkingLevel | null) => Promise<void>
+  changeRuntime: (runtime: AgentRuntimeConfig) => Promise<void>
+  changeExternalModel: (model: string, reasoning?: string | null, serviceTier?: string | null) => Promise<void>
+  changeExternalSandbox: (sandbox: string) => Promise<void>
+  persistApprovedExternalSandbox: (conversationId: string, runtime: AgentRuntimeConfig, sandbox: string) => Promise<void>
+  editGoal: (objective: string) => Promise<void>
+  pauseGoal: () => Promise<void>
+  resumeGoal: () => Promise<void>
+  cancelGoal: () => Promise<void>
+  refreshContextStats: (conversationId?: string) => Promise<void>
+  compressConversation: (conversationId: string) => Promise<import('../types').ContextCompactionResult>
 }
 
 export function usePopoutComposer({
@@ -96,35 +122,117 @@ export function usePopoutComposer({
   runtime,
   detectedExternalAgents,
   onSend,
+  onSendWhileRunning,
+  runningSubmitMode,
+  canSteerWhileRunning,
   onCancel,
   cancelVisible,
   cancelling,
   disabled,
-}: UsePopoutComposerArgs): InputBarProps & { contextCompressing: boolean; projectName: string | null } {
-  const conversationIdRef = useRef(conversationId)
+}: UsePopoutComposerArgs): UsePopoutComposerResult {
+  const conversationIdRef = useRef<string | null>(conversationId)
   conversationIdRef.current = conversationId
+  const currentConversationRef = useRef<Conversation | null>(conversation)
+  currentConversationRef.current = conversation
 
   const loadedId = conversation?.id
-  const contextState = loadedId === conversationId ? conversation?.context_state ?? conversation?.contextState ?? null : null
-  // A run can publish before getConversation resolves on a newly opened window.
-  const pendingContext = useRef<{ id: string; updates: ContextMeasurementIncoming[] } | null>(null)
-  const loadedIdRef = useRef(loadedId)
-  const [contextLoading, setContextLoading] = useState(false)
-  const [contextError, setContextError] = useState('')
-  const [contextCompressing, setContextCompressing] = useState(false)
-  const [enabledTools, setEnabledTools] = useState<ChatToolDefinition[]>([])
-  const [toolDiscoveryPending, setToolDiscoveryPending] = useState(true)
-  const [enabledToolCount, setEnabledToolCount] = useState<number | null>(null)
-  const [toolsDisabledReason, setToolsDisabledReason] = useState('')
-  const [toolsRequested, setToolsRequested] = useState(false)
-  const [mcpServers, setMcpServers] = useState<ChatMcpServer[]>([])
-  const [webSearchEnabled, setWebSearchEnabled] = useState(true)
-  const [providerApiFormats, setProviderApiFormats] = useState<Record<string, string>>({})
-  const [providerBaseUrls, setProviderBaseUrls] = useState<Record<string, string>>({})
+  const activeConversation = loadedId === conversationId ? conversation : null
+  const projectId = conversation?.project_id ?? conversation?.projectId ?? null
+  const setId = conversation?.set_id ?? conversation?.setId ?? null
+  const botId = conversation?.bot_id ?? conversation?.botId ?? null
+  const storedActiveSkillId = conversation?.active_skill_id ?? conversation?.activeSkillId ?? null
+
   const [catalog, setCatalog] = useState<{ conversationId: string; skills: SkillMeta[] } | null>(null)
-  const [disabledSkillIds, setDisabledSkillIds] = useState<string[]>([])
   const [boundProject, setBoundProject] = useState<ChatProject | null>(null)
   const [boundSet, setBoundSet] = useState<ChatSet | null>(null)
+
+  const applyConversationMeta = useCallback((updated: Conversation) => {
+    setConversation((prev) => {
+      if (!prev || prev.id !== updated.id || updated.revision < prev.revision) return prev
+      return mergeConversationMetadata(prev, updated)
+    })
+  }, [setConversation])
+
+  const applyConversationIfCurrent = useCallback((expectedId: string, updated: Conversation) => {
+    if (conversationIdRef.current !== expectedId) return false
+    setConversation((prev) => (prev?.id === updated.id && prev.revision > updated.revision ? prev : updated))
+    return true
+  }, [setConversation])
+
+  const setStreamErrorForConversation = useCallback((targetId: string, message: string) => {
+    if (conversationIdRef.current === targetId) {
+      setStreamCoarse({ streamError: message })
+    }
+  }, [])
+
+  const {
+    enabledTools,
+    mcpServers,
+    webSearchEnabled,
+    providerApiFormats,
+    providerOAuthTypes,
+    providerBaseUrls,
+    enabledToolCount,
+    toolDiscoveryPending,
+    toolsDisabledReason,
+    toolsRequested,
+    approvalPolicy,
+    disabledSkillIds,
+    setApprovalPolicy,
+    toggleMcpServer: handleToggleMcpServer,
+  } = useChatToolIndicator({
+    projectId: botId ? null : projectId,
+    onSettingsChange: noop,
+  })
+
+  const {
+    contextState,
+    contextLoading,
+    contextError,
+    compactingConversationIds,
+    animateClearBoundaryId,
+    refreshContextStats,
+    refreshCurrent: handleRefreshContext,
+    compressCurrent: handleCompressContext,
+    compressConversation,
+    clearCurrent: handleClearContext,
+  } = useConversationContext({
+    currentConversation: activeConversation,
+    currentConversationIdRef: conversationIdRef,
+    setCurrentConversation: setConversation,
+    refreshSidebar: noop,
+  })
+  const contextCompressing = compactingConversationIds.has(conversationId)
+
+  useRefreshContextOnSettingsChange(activeConversation, refreshContextStats)
+
+  const {
+    savingSelection,
+    changeModel,
+    changeThinkingLevel,
+    setWebSearchMode: handleSetWebSearchMode,
+    changeReplyModels: handleChangeReplyModels,
+    changeKnowledgeBaseIds: handleChangeKnowledgeBaseIds,
+    changeAdditionalDirectories: handleChangeAdditionalDirectories,
+    toggleForceKnowledgeSearch: handleToggleForceKnowledgeSearch,
+    changeRuntime,
+    changeExternalModel,
+    changeExternalSandbox,
+    changeExternalPreset: handleExternalPresetChange,
+    persistApprovedExternalSandbox,
+    editGoal,
+    pauseGoal,
+    resumeGoal,
+    cancelGoal,
+  } = useConversationMetaMutations({
+    currentConversationRef,
+    activeAgentRuntime: runtime,
+    draft: NOOP_DRAFT_SETTERS,
+    draftForceKnowledgeSearch: false,
+    applyConversationMeta,
+    applyConversationIfCurrent,
+    setStreamErrorForConversation,
+  })
 
   const dshCustomPresets = useDshCustomPresets(runtime)
   const composerModes = useMemo(
@@ -139,142 +247,6 @@ export function usePopoutComposer({
     () => deriveDshPresetModes(runtime, dshCustomPresets),
     [runtime, dshCustomPresets],
   )
-
-  const projectId = conversation?.project_id ?? conversation?.projectId ?? null
-  const setId = conversation?.set_id ?? conversation?.setId ?? null
-  const botId = conversation?.bot_id ?? conversation?.botId ?? null
-  const storedActiveSkillId = conversation?.active_skill_id ?? conversation?.activeSkillId ?? null
-
-  const applyMeasurement = useCallback((id: string, ...updates: ContextMeasurementIncoming[]) => {
-    if (loadedIdRef.current !== id) {
-      const pending = pendingContext.current
-      if (pending?.id === id) pending.updates.push(...updates)
-      else pendingContext.current = { id, updates }
-      return
-    }
-    setConversation(current => {
-      if (current?.id !== id) return current
-      const previous = current.context_state ?? current.contextState
-      let next = previous
-      for (const update of updates) next = mergeContextMeasurement(next, update)
-      return next === previous ? current : { ...current, context_state: next, contextState: next }
-    })
-  }, [setConversation])
-
-  useLayoutEffect(() => {
-    loadedIdRef.current = loadedId
-    const pending = pendingContext.current
-    if (pending && pending.id === loadedId) {
-      pendingContext.current = null
-      applyMeasurement(loadedId, ...pending.updates)
-    }
-  }, [applyMeasurement, loadedId])
-
-  const patchContextState = useCallback((state: ConversationContextState) => {
-    applyMeasurement(conversationIdRef.current, { kind: 'snapshot', state })
-  }, [applyMeasurement])
-
-  const refreshContextStats = useCallback(async () => {
-    const targetId = conversationIdRef.current
-    if (!targetId) return
-    setContextLoading(true)
-    setContextError('')
-    try {
-      const result = await chatApi.getContextStats(targetId)
-      if (conversationIdRef.current === targetId) {
-        patchContextState(result.contextState)
-      }
-    } catch (err) {
-      if (conversationIdRef.current === targetId) {
-        setContextError(typeof err === 'string' ? err : (err as Error).message || '上下文统计失败')
-      }
-    } finally {
-      if (conversationIdRef.current === targetId) {
-        setContextLoading(false)
-      }
-    }
-  }, [patchContextState])
-
-  const refreshToolIndicator = useCallback(async () => {
-    setToolDiscoveryPending(true)
-    setToolsDisabledReason('')
-    setEnabledToolCount(null)
-    if (!isTauriRuntime()) {
-      setToolDiscoveryPending(false)
-      setEnabledTools([])
-      setEnabledToolCount(null)
-      setToolsDisabledReason('')
-      setToolsRequested(false)
-      setMcpServers([])
-      return
-    }
-    try {
-      const settings = await getSettingsCached()
-      const chatTools = settings.chatTools
-      setMcpServers(chatTools?.servers ?? [])
-      setWebSearchEnabled(chatTools?.nativeTools?.webSearch !== false)
-      setProviderApiFormats(
-        Object.fromEntries((settings.providers ?? []).map((provider) => [provider.id, provider.apiFormat ?? ''])),
-      )
-      setProviderBaseUrls(
-        Object.fromEntries((settings.providers ?? []).map((provider) => [provider.id, provider.baseUrl ?? ''])),
-      )
-      const nextDisabledSkillIds = chatTools?.disabledSkillIds ?? []
-      setDisabledSkillIds((prev) =>
-        prev.length === nextDisabledSkillIds.length
-        && prev.every((id, index) => id === nextDisabledSkillIds[index])
-          ? prev
-          : nextDisabledSkillIds,
-      )
-      if (!chatTools) {
-        setToolDiscoveryPending(false)
-        setEnabledTools([])
-        setEnabledToolCount(null)
-        setToolsDisabledReason('')
-        setToolsRequested(false)
-        return
-      }
-      const anyMcpEnabled = chatTools.enabled && chatTools.servers.some((server) => server.enabled)
-      const requested = anyMcpEnabled
-        || hasEnabledNativeBuiltinTool(chatTools.nativeTools)
-        || hasEnabledSkillRuntime(chatTools.nativeTools)
-      setToolsRequested(requested)
-      if (!requested) {
-        setToolDiscoveryPending(false)
-        setEnabledTools([])
-        setEnabledToolCount(null)
-        setToolsDisabledReason('')
-        return
-      }
-      const result = await api.chatMcpListTools(true)
-      const tools = result.success ? result.tools : []
-      const discoveryPending = Boolean(result.discoveryPending)
-      setToolDiscoveryPending(discoveryPending)
-      setEnabledTools(tools)
-      setEnabledToolCount(discoveryPending ? null : tools.length)
-      setToolsDisabledReason(result.success ? '' : result.error || '工具不可用')
-    } catch (err) {
-      setToolDiscoveryPending(false)
-      setEnabledTools([])
-      setToolsRequested(false)
-      setEnabledToolCount(null)
-      setToolsDisabledReason(err instanceof Error ? err.message : String(err))
-    }
-  }, [])
-
-  useEffect(() => {
-    void refreshToolIndicator()
-    return subscribeSettings((next) => {
-      setMcpServers(next.chatTools?.servers ?? [])
-      setWebSearchEnabled(next.chatTools?.nativeTools?.webSearch !== false)
-    })
-  }, [refreshToolIndicator])
-
-  useTauriEvent(api.onMcpServerState, (event) => {
-    if (event.state.kind !== 'connecting') void refreshToolIndicator()
-  }, [refreshToolIndicator])
-
-  useRefreshContextOnSettingsChange(loadedId === conversationId ? conversation : null, refreshContextStats)
 
   useEffect(() => {
     if (!projectId) {
@@ -322,69 +294,11 @@ export function usePopoutComposer({
     }
   }, [conversationId])
 
-  useTauriEvent(api.onChatContext, (payload) => {
-    if (payload.conversationId !== conversationIdRef.current) return
-    if (payload.live) {
-      applyMeasurement(payload.conversationId, { kind: 'live', usage: payload.live })
-      return
-    }
-    if (!payload.contextState) return
-    patchContextState(payload.contextState as ConversationContextState)
-    setContextError('')
-  }, [applyMeasurement, patchContextState])
-
-  useTauriEvent(api.onChatCompaction, (payload) => {
-    if (payload.conversationId !== conversationIdRef.current) return
-    if (payload.trigger !== 'manual') {
-      setContextCompressing(payload.phase === 'started' || payload.phase === 'retrying')
-    }
-  }, [])
-
-  const handleRefreshContext = useCallback(() => {
-    void refreshContextStats()
-  }, [refreshContextStats])
-
   const handleStopCompression = useCallback(() => {
-    void chatApi.cancelStream(conversationId).catch((err) => setContextError(String(err)))
-  }, [conversationId])
-
-  const handleCompressContext = useCallback(async () => {
-    if (contextCompressing) return
-    setContextCompressing(true)
-    setContextError('')
-    try {
-      const result = await chatApi.compressContext(conversationId)
-      if (conversationIdRef.current === conversationId) {
-        if (result.status === 'skipped') {
-          publishNotice({ id: `context-compaction-${conversationId}`, message: result.message, tone: 'info' })
-          return
-        }
-        setConversation(current => keepNewerContextMeasurement(result.conversation, current))
-        patchContextState(result.contextState)
-      }
-    } catch (err) {
-      if (conversationIdRef.current === conversationId) {
-        setContextError(typeof err === 'string' ? err : (err as Error).message || '上下文压缩失败')
-      }
-    } finally {
-      setContextCompressing(false)
-    }
-  }, [contextCompressing, conversationId, patchContextState, setConversation])
-
-  const handleClearContext = useCallback(async () => {
-    setContextError('')
-    try {
-      const result = await chatApi.clearContext(conversationId)
-      if (conversationIdRef.current === conversationId) {
-        setConversation(current => keepNewerContextMeasurement(result.conversation, current))
-        patchContextState(result.contextState)
-      }
-    } catch (err) {
-      if (conversationIdRef.current === conversationId) {
-        setContextError(typeof err === 'string' ? err : (err as Error).message || '清空上下文失败')
-      }
-    }
-  }, [conversationId, patchContextState, setConversation])
+    void chatApi.cancelStream(conversationId).catch((err) => {
+      setStreamErrorForConversation(conversationId, String(err))
+    })
+  }, [conversationId, setStreamErrorForConversation])
 
   const openMainSettings = useCallback(() => {
     void api.openSettingsWindow()
@@ -395,153 +309,43 @@ export function usePopoutComposer({
       const next = await chatApi.updateConversation(conversationId, {
         setId: set?.id ?? null,
       })
-      applyConversationMeta(setConversation, next)
+      if (conversationIdRef.current !== conversationId) return
+      applyConversationMeta(next)
       setBoundSet(set)
     } catch (err) {
       notifyError(err instanceof Error ? err.message : String(err))
     }
-  }, [conversationId, setConversation])
+  }, [applyConversationMeta, conversationId])
 
   const handleSelectAssistant = useCallback(async (assistant: ChatAssistant | null) => {
     try {
       const next = await chatApi.updateConversation(conversationId, {
         assistantId: assistant?.id ?? '',
       })
-      applyConversationMeta(setConversation, next)
-      if (assistant) void refreshContextStats()
+      if (conversationIdRef.current !== conversationId) return
+      applyConversationMeta(next)
+      if (assistant) void refreshContextStats(conversationId)
     } catch (err) {
       notifyError(err instanceof Error ? err.message : String(err))
     }
-  }, [conversationId, refreshContextStats, setConversation])
-
-  const handleChangeKnowledgeBaseIds = useCallback(async (ids: string[]) => {
-    try {
-      const targetBotId = conversationBotId(conversation)
-      if (targetBotId) {
-        await api.botsUpdate(targetBotId, { knowledgeBaseIds: ids })
-        await refreshBotsSnapshot()
-        if ((conversation?.knowledge_base_ids ?? conversation?.knowledgeBaseIds ?? []).length > 0) {
-          const next = await chatApi.updateConversation(conversationId, { knowledgeBaseIds: [] })
-          applyConversationMeta(setConversation, next)
-        }
-        return
-      }
-      const next = await chatApi.updateConversation(conversationId, { knowledgeBaseIds: ids })
-      applyConversationMeta(setConversation, next)
-    } catch (err) {
-      notifyError(err instanceof Error ? err.message : String(err))
-    }
-  }, [conversation, conversationId, setConversation])
-
-  const handleToggleForceKnowledgeSearch = useCallback(async () => {
-    try {
-      const current = conversation?.force_knowledge_search ?? conversation?.forceKnowledgeSearch ?? false
-      const next = await chatApi.updateConversation(conversationId, { forceKnowledgeSearch: !current })
-      applyConversationMeta(setConversation, next)
-    } catch (err) {
-      notifyError(err instanceof Error ? err.message : String(err))
-    }
-  }, [conversation, conversationId, setConversation])
-
-  const handleChangeAdditionalDirectories = useCallback(async (directories: AdditionalDirectory[]) => {
-    try {
-      const next = await chatApi.updateConversation(conversationId, { additionalDirectories: directories })
-      applyConversationMeta(setConversation, next)
-    } catch (err) {
-      notifyError(err instanceof Error ? err.message : String(err))
-    }
-  }, [conversationId, setConversation])
-
-  const handleSetWebSearchMode = useCallback(async (mode: WebSearchMode) => {
-    try {
-      const next = await chatApi.updateConversation(conversationId, { webSearchMode: mode })
-      saveLastWebSearchMode(mode)
-      applyConversationMeta(setConversation, next)
-    } catch (err) {
-      notifyError(err instanceof Error ? err.message : String(err))
-    }
-  }, [conversationId, setConversation])
-
-  const handleChangeReplyModels = useCallback(async (models: ModelRef[]) => {
-    try {
-      const next = await chatApi.updateConversation(conversationId, { replyModels: models })
-      applyConversationMeta(setConversation, next)
-    } catch (err) {
-      notifyError(err instanceof Error ? err.message : String(err))
-    }
-  }, [conversationId, setConversation])
-
-  const handleToggleMcpServer = useCallback(async (serverId: string) => {
-    try {
-      const settings = await refreshSettings()
-      const prevServers = settings.chatTools?.servers ?? []
-      const current = prevServers.find((server) => server.id === serverId)
-      if (current && isPluginManagedServer(current)) return
-      const desiredEnabled = !current?.enabled
-      const servers = preservePluginManagedServers(
-        prevServers,
-        prevServers.map((server) =>
-          server.id === serverId ? { ...server, enabled: !server.enabled } : server,
-        ),
-      )
-      setMcpServers(servers)
-      await updateSettingsCached((fresh) => {
-        const currentServers = fresh.chatTools?.servers ?? []
-        const currentServer = currentServers.find((server) => server.id === serverId)
-        if (!currentServer || isPluginManagedServer(currentServer)) return fresh
-        const nextServers = preservePluginManagedServers(
-          currentServers,
-          currentServers.map((server) => (
-            server.id === serverId ? { ...server, enabled: desiredEnabled } : server
-          )),
-        )
-        return { ...fresh, chatTools: { ...fresh.chatTools, servers: nextServers } }
-      })
-      await refreshToolIndicator()
-    } catch (err) {
-      console.error('Failed to toggle MCP server:', err)
-      notifyError(err instanceof Error ? err.message : String(err))
-      void refreshToolIndicator()
-    }
-  }, [refreshToolIndicator])
+  }, [applyConversationMeta, conversationId, refreshContextStats])
 
   const handleAgentPlanModeChange = useCallback(async (mode: AgentPlanMode) => {
     try {
       const next = await chatApi.setAgentPlanMode(conversationId, mode)
-      applyConversationMeta(setConversation, next)
-      void refreshContextStats()
+      if (conversationIdRef.current !== conversationId) return
+      applyConversationMeta(next)
+      void refreshContextStats(conversationId)
     } catch (err) {
       notifyError(err instanceof Error ? err.message : String(err))
     }
-  }, [conversationId, refreshContextStats, setConversation])
+  }, [applyConversationMeta, conversationId, refreshContextStats])
 
   const handleComposerModeChange = useCallback(async (value: string) => {
     if (usesExternalRuntime) {
-      try {
-        const next = await chatApi.setAgentRuntime(conversationId, {
-          ...runtime,
-          kind: 'external',
-          externalSandbox: value,
-        })
-        applyConversationMeta(setConversation, next)
-      } catch (err) {
-        notifyError(err instanceof Error ? err.message : String(err))
-      }
+      await changeExternalSandbox(value)
     }
-  }, [conversationId, runtime, setConversation, usesExternalRuntime])
-
-  const handleExternalPresetChange = useCallback(async (preset: string) => {
-    try {
-      const next = await chatApi.setAgentRuntime(conversationId, {
-        ...runtime,
-        kind: 'external',
-        externalAgentPreset: preset,
-      })
-      applyConversationMeta(setConversation, next)
-    } catch (err) {
-      notifyError(err instanceof Error ? err.message : String(err))
-    }
-  }, [conversationId, runtime, setConversation])
+  }, [changeExternalSandbox, usesExternalRuntime])
 
   const assistantSnapshot = conversation?.assistant_snapshot ?? conversation?.assistantSnapshot ?? null
   const enabledSkills = useMemo(() => {
@@ -588,13 +392,29 @@ export function usePopoutComposer({
   }, [enabledToolCount, recommendedTools.length, toolsDisabledReason, toolsRequested, unavailableRecommendedTools])
 
   const conversationBlank = isPlainBlankConversation(conversation)
+  const activeProviderId = conversation?.provider_id ?? ''
   const explicitWebSearch = conversation?.webSearchMode ?? conversation?.web_search_mode
-  const webSearchMode: WebSearchMode = explicitWebSearch
+  const requestedWebSearchMode: WebSearchMode = explicitWebSearch
     || loadLastWebSearchMode()
     || (webSearchEnabled ? 'third_party' : 'off')
+  const webSearchMode = resolveProviderWebSearchMode(
+    requestedWebSearchMode,
+    providerOAuthTypes[activeProviderId],
+  )
+  const activeBuiltinWebSearchSupported = useMemo(
+    () => builtinWebSearchSupported(
+      providerApiFormats[activeProviderId],
+      providerBaseUrls[activeProviderId],
+      providerOAuthTypes[activeProviderId],
+    ),
+    [activeProviderId, providerApiFormats, providerBaseUrls, providerOAuthTypes],
+  )
   const currentAssistant = assistantSnapshot
     ? { id: assistantSnapshot.id, name: assistantSnapshot.name }
     : null
+  const storedMessages = conversation?.messages ?? EMPTY_MESSAGES
+  const displayMessageCount = displayMessages.length
+  const lastDisplayMessageId = displayMessages[displayMessageCount - 1]?.id
   const contextSlot = useMemo(
     () => (
       <ContextIndicator
@@ -602,10 +422,10 @@ export function usePopoutComposer({
         providerId={usesExternalRuntime ? undefined : conversation?.provider_id}
         contextState={contextState}
         sessionUsage={conversation?.history_usage}
-        usageMessages={conversation?.messages}
+        usageMessages={storedMessages}
         apiFormats={providerApiFormats}
-        messageCount={displayMessages.length}
-        lastMessageId={displayMessages[displayMessages.length - 1]?.id}
+        messageCount={displayMessageCount}
+        lastMessageId={lastDisplayMessageId}
         loading={contextLoading}
         compressing={contextCompressing}
         generating={streaming}
@@ -623,13 +443,14 @@ export function usePopoutComposer({
       conversation?.model,
       conversation?.provider_id,
       conversation?.history_usage,
-      conversation?.messages,
+      storedMessages,
       runtime.externalModel,
       contextCompressing,
       contextError,
       contextLoading,
       contextState,
-      displayMessages,
+      displayMessageCount,
+      lastDisplayMessageId,
       handleClearContext,
       handleCompressContext,
       handleStopCompression,
@@ -641,7 +462,6 @@ export function usePopoutComposer({
       usesExternalRuntime,
     ],
   )
-
 
   const knowledgeBaseIds = useMemo(
     () => conversation?.knowledge_base_ids ?? conversation?.knowledgeBaseIds ?? EMPTY_STRINGS,
@@ -662,9 +482,28 @@ export function usePopoutComposer({
 
   return {
     contextCompressing,
+    animateClearBoundaryId,
     projectName: projectId ? conversation?.folder ?? boundProject?.name ?? null : null,
+    approvalPolicy,
+    setApprovalPolicy,
+    savingSelection,
+    changeModel,
+    changeThinkingLevel,
+    changeRuntime,
+    changeExternalModel,
+    changeExternalSandbox,
+    persistApprovedExternalSandbox,
+    editGoal,
+    pauseGoal,
+    resumeGoal,
+    cancelGoal,
+    refreshContextStats,
+    compressConversation,
     onSend: send,
-    disabled: disabled || contextCompressing,
+    onSendWhileRunning: savingSelection ? undefined : onSendWhileRunning,
+    runningSubmitMode,
+    canSteerWhileRunning,
+    disabled: disabled || savingSelection || contextCompressing,
     onCancel,
     cancelVisible,
     cancelling,
@@ -696,6 +535,7 @@ export function usePopoutComposer({
     inputHistory,
     onLoadInputHistory: isPartialConversation(conversation) ? async () => {
       const targetId = conversationIdRef.current
+      if (!targetId) return null
       const complete = await chatApi.getConversation(targetId)
       return conversationIdRef.current === targetId
         ? complete.messages
@@ -715,10 +555,7 @@ export function usePopoutComposer({
     onToggleMcpServer: handleToggleMcpServer,
     webSearchMode,
     onSetWebSearchMode: handleSetWebSearchMode,
-    builtinWebSearchSupported: builtinWebSearchSupported(
-      providerApiFormats[conversation?.provider_id ?? ''],
-      providerBaseUrls[conversation?.provider_id ?? ''],
-    ),
+    builtinWebSearchSupported: activeBuiltinWebSearchSupported,
     replyModels,
     onChangeReplyModels: handleChangeReplyModels,
     contextSlot,

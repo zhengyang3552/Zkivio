@@ -1,21 +1,69 @@
 // Real host links and queues. Only the model is scripted. The sender restarts
 // while the receiver is working, with no browser to forward the answer.
-import { randomUUID } from 'node:crypto'
+import { createHash, generateKeyPairSync, randomUUID, sign } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 export async function probeClient(host, check) {
-  const headers = { Origin: host.origin, 'X-Remote-Client': '1', 'Content-Type': 'application/json' }
-  async function post(path, body) {
-    const res = await fetch(host.origin + '/api/v1/' + path, {
-      method: 'POST', headers, body: JSON.stringify(body), redirect: 'error', signal: AbortSignal.timeout(30000),
-    })
-    check(res.ok, (body.cmd ?? path) + ' returned HTTP ' + res.status)
-    return res
+  const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' })
+  const exported = publicKey.export({ format: 'jwk' })
+  const jwk = { kty: 'EC', crv: 'P-256', x: exported.x, y: exported.y }
+  const dpopProof = (method, url, accessToken) => {
+    const target = new URL(url)
+    target.search = ''
+    target.hash = ''
+    const header = Buffer.from(JSON.stringify({ typ: 'dpop+jwt', alg: 'ES256', jwk })).toString('base64url')
+    const claims = {
+      htm: method.toUpperCase(),
+      htu: target.toString(),
+      jti: randomUUID(),
+      iat: Math.floor(Date.now() / 1000),
+      ...(accessToken ? { ath: createHash('sha256').update(accessToken).digest('base64url') } : {}),
+    }
+    const payload = Buffer.from(JSON.stringify(claims)).toString('base64url')
+    const signingInput = `${header}.${payload}`
+    const signature = sign('sha256', Buffer.from(signingInput), { key: privateKey, dsaEncoding: 'ieee-p1363' })
+    return `${signingInput}.${signature.toString('base64url')}`
   }
-  const login = await post('auth/login', { credential: await host.pair(), deviceLabel: 'Bot probe' })
-  headers.Cookie = login.headers.get('set-cookie')?.split(';')[0]
-  check(headers.Cookie, 'missing probe session')
-  return async (cmd, args) => (await post('rpc', { cmd, args, commandId: randomUUID() })).json()
+  const tokenUrl = host.origin + '/oauth/token'
+  const tokenRes = await fetch(tokenUrl, {
+    method: 'POST',
+    headers: {
+      Origin: host.origin,
+      'X-Remote-Client': '1',
+      'Content-Type': 'application/json',
+      DPoP: dpopProof('POST', tokenUrl),
+    },
+    body: JSON.stringify({
+      grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange',
+      subject_token: await host.pair(),
+      subject_token_type: 'urn:kivio:params:oauth:token-type:environment-bootstrap',
+      requested_token_type: 'urn:ietf:params:oauth:token-type:access_token',
+      client_label: 'Bot probe',
+    }),
+    redirect: 'error',
+    signal: AbortSignal.timeout(30000),
+  })
+  check(tokenRes.ok, 'oauth/token returned HTTP ' + tokenRes.status)
+  const { access_token: accessToken } = await tokenRes.json()
+  check(accessToken, 'missing probe access token')
+  const rpcUrl = host.origin + '/api/v1/rpc'
+  return async (cmd, args) => {
+    const res = await fetch(rpcUrl, {
+      method: 'POST',
+      headers: {
+        Origin: host.origin,
+        'X-Remote-Client': '1',
+        'Content-Type': 'application/json',
+        Authorization: 'DPoP ' + accessToken,
+        DPoP: dpopProof('POST', rpcUrl, accessToken),
+      },
+      body: JSON.stringify({ cmd, args, commandId: randomUUID() }),
+      redirect: 'error',
+      signal: AbortSignal.timeout(30000),
+    })
+    check(res.ok, cmd + ' returned HTTP ' + res.status)
+    return res.json()
+  }
 }
 
 export function linkedBotProbe(check, phase) {

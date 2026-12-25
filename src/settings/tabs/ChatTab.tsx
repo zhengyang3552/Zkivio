@@ -5,7 +5,6 @@ import { isRemoteWebSession } from '../../api/remoteBridge'
 import { homeDir, join } from '@tauri-apps/api/path'
 import { Select, Input } from '../public/controls'
 import { SettingRow, SettingsGroup } from '../components'
-import { ModelPairSelect } from '../ModelPairSelect'
 import { Button } from '../../components/Button'
 import { notifyError } from '../../components/appNoticeStore'
 import { PromptField } from '../ScreenshotTranslationSettings'
@@ -26,7 +25,6 @@ function formatTokenCount(tokens?: number): string {
 }
 
 interface ChatTabProps {
-  settings: SettingsData
   t: I18n
   lang: Lang
   chatConfig: NonNullable<SettingsData['chat']>
@@ -37,13 +35,11 @@ interface ChatTabProps {
   chatMaxOutputSourceLabel: string
   chatMaxOutputModelLabel: string
   onUpdateChat: (updates: Partial<NonNullable<SettingsData['chat']>>) => void
-  onUpdateVoice: (updates: Partial<NonNullable<SettingsData['voice']>>) => void
   onUpdateNativeTools: (updates: Partial<NonNullable<ChatToolsConfig['nativeTools']>>) => void
 }
 
-/** Kivio Agent 设置页：个人资料、语音和 Agent 配置。 */
+/** Kivio Agent 设置页：个人资料和 Agent 配置。 */
 export function ChatTab({
-  settings,
   t,
   lang,
   chatConfig,
@@ -53,7 +49,6 @@ export function ChatTab({
   chatMaxOutputSourceLabel,
   chatMaxOutputModelLabel,
   onUpdateChat,
-  onUpdateVoice,
   onUpdateNativeTools,
 }: ChatTabProps) {
   return (
@@ -77,55 +72,6 @@ export function ChatTab({
           />
         </div>
       </SettingsGroup>
-
-      {!isRemoteWebSession() && (
-      <SettingsGroup title={t.voiceTitle}>
-        <SettingRow label={t.voiceChannel}>
-          <Select
-            className="kv-ctl"
-            ariaLabel={t.voiceChannel}
-            value={settings.voice?.channel ?? 'auto'}
-            onChange={(channel) => onUpdateVoice({ channel: channel === 'auto' ? null : channel as 'codex' | 'live' })}
-            options={[
-              { value: 'auto', label: t.voiceChannelAuto },
-              { value: 'codex', label: t.voiceChannelCodex },
-              { value: 'live', label: t.voiceChannelLive },
-            ]}
-          />
-        </SettingRow>
-        <SettingRow label={t.voiceLiveProvider}>
-          <Select
-            className="kv-ctl"
-            ariaLabel={t.voiceLiveProvider}
-            value={settings.voice?.liveProviderId ?? ''}
-            onChange={(liveProviderId) => onUpdateVoice({ liveProviderId: liveProviderId || null })}
-            options={[
-              { value: '', label: t.voiceAutoProvider },
-              ...settings.providers
-                .filter((provider) => {
-                  const oauth = provider.request.oauth?.provider
-                  return provider.id && oauth !== 'chatgpt' && oauth !== 'codex'
-                })
-                .map((provider) => ({ value: provider.id, label: provider.name })),
-            ]}
-          />
-        </SettingRow>
-        <SettingRow label={t.voiceOrchestratorModel}>
-          <ModelPairSelect
-            className="kv-ctl"
-            ariaLabel={t.voiceOrchestratorModel}
-            providerId={settings.voice?.orchestratorProviderId ?? ''}
-            model={settings.voice?.orchestratorModel ?? ''}
-            providers={settings.providers}
-            inheritLabel={t.voiceUseCurrentModel}
-            onChange={(providerId, model) => onUpdateVoice({
-              orchestratorProviderId: providerId || null,
-              orchestratorModel: model || null,
-            })}
-          />
-        </SettingRow>
-      </SettingsGroup>
-      )}
 
       {!isRemoteWebSession() && <LinkedEnvironments zh={lang === 'zh'} />}
 

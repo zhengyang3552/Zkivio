@@ -39,7 +39,7 @@ describe('selected model context capacity', () => {
     render(<ContextIndicator model="context-small" providerId="first" lang="en"
       contextState={{ reported_context_tokens: 32_000, context_window_tokens: 64_000, token_count_source: 'provider_context_reported' }} />)
     fireEvent.click(screen.getByRole('button', { name: 'Context' }))
-    expect(screen.getByText('32.0k/64.0k (50%)')).toBeVisible()
+    expect(screen.getByText('32.0k/64.0k · 50%')).toBeVisible()
   })
 
   it('does not use a Kivio provider override for an external CLI', () => {
@@ -89,7 +89,7 @@ describe('ContextIndicator character share', () => {
       />,
     )
     fireEvent.click(screen.getByLabelText('Context'))
-    expect(screen.getByText('53.0k/1.0m (5.3%)')).toBeTruthy()
+    expect(screen.getByText('53.0k/1.0m · 5.3%')).toBeTruthy()
     expect(screen.getByText('Character share')).toBeTruthy()
     expect(screen.getByText('System prompt')).toBeTruthy()
     expect(screen.getByText('Tools')).toBeTruthy()
@@ -113,7 +113,7 @@ describe('ContextIndicator usage panel', () => {
       contextState: { token_count_source: 'provider_context_reported', reported_context_tokens: 25_000, context_window_tokens: 100_000 },
       sessionUsage: [{ provider_id: null, input_less_cached: 300, input_plus_cache_write: 1000, cached: 700, output: 20 }],
     })
-    expect(screen.getByText('25.0k/100.0k (25%)')).toBeVisible()
+    expect(screen.getByText('25.0k/100.0k · 25%')).toBeVisible()
     expect(screen.getByText('Average cache hit rate')).toBeVisible()
     expect(screen.getByText('70%')).toBeVisible()
   })

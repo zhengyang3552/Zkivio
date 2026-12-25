@@ -40,7 +40,6 @@ impl SummaryOptions {
             window,
             options: GenerateOptions {
                 max_tokens: SUMMARY_OUTPUT_TOKENS,
-                thinking_enabled: false,
                 ..GenerateOptions::default()
             },
             capabilities: None,
@@ -53,9 +52,9 @@ impl SummaryOptions {
     }
 }
 
-/// The budget-aware planner reports a safe, typed failure. No provider payload
-/// or partial summary needs to cross the boundary to the UI.
-pub type SummaryResult = Result<Option<(CompactionPlan, String)>, crate::model::ModelErrorKind>;
+/// The budget-aware planner reports the typed model failure so hosts can surface
+/// sanitized upstream error diagnostics alongside the category.
+pub type SummaryResult = Result<Option<(CompactionPlan, String)>, crate::model::ModelError>;
 
 pub enum CompactOutcome {
     Compacted(CompactionPlan, String),

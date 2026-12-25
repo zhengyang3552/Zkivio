@@ -1,8 +1,12 @@
 import {
   DEFAULT_KIVIO_LINK_PUBLIC_URL,
+  desktopPinnedTlsApi,
   KivioLinkHttpError,
   kivioLinkCloudApi,
+  normalizeTlsFingerprint,
   primaryLocalProof,
+  safeIsTauriRuntime,
+  type DesktopPinnedTlsProxyInfo,
   type ExecutionEnvironmentDescriptor,
 } from '../api/environmentContracts'
 import type { CredentialVault, StoredRelayDpopToken } from './clientStore'
@@ -58,9 +62,40 @@ export interface AuthorizedEndpointResult {
   readonly environmentId: EnvironmentId
   readonly label: string
   readonly httpBaseUrl: string
+  readonly dpopBaseUrl?: string
+  readonly tlsFingerprint?: string
+  readonly pinnedTlsProxyId?: string
   readonly socketUrl: string
   readonly httpAuthorization: PreparedHttpAuthorization
   readonly descriptor: ExecutionEnvironmentDescriptor
+}
+
+export function pinnedTlsProxyCacheKey(
+  remoteHttpBaseUrl: string,
+  tlsFingerprint: string,
+): string | null {
+  const normalizedFp = normalizeTlsFingerprint(tlsFingerprint)
+  if (!normalizedFp) return null
+  try {
+    return `${normalizeBaseUrl(remoteHttpBaseUrl)}#${normalizedFp}`
+  } catch {
+    return null
+  }
+}
+
+function descriptorCacheKey(httpBaseUrl: string, tlsFingerprint?: string): string {
+  const normalized = normalizeBaseUrl(httpBaseUrl)
+  const fp = normalizeTlsFingerprint(tlsFingerprint)
+  return fp ? `${normalized}#${fp}` : normalized
+}
+
+function isLocalProxyTransportFailure(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return false
+  if (error instanceof ConnectionBlockedError) return false
+  if (error instanceof ConnectionTransientError) {
+    return error.reason === 'network' || error.reason === 'transport' || error.reason === 'timeout'
+  }
+  return true
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -261,7 +296,12 @@ function mapHostAuthHttpError(
     })
   }
 
-  if (errorCode === 'session_expired') {
+  if (
+    errorCode === 'session_expired' ||
+    (status === 401 &&
+      (errorCode === 'session_expired_or_revoked' ||
+        errorCode === 'invalid_or_expired_token'))
+  ) {
     return new ConnectionBlockedError({
       reason: 'authentication',
       detail: `Session on ${hostLabel} expired.`,
@@ -270,6 +310,24 @@ function mapHostAuthHttpError(
       hop: 'server',
       via,
       failureCause: 'session_expired',
+    })
+  }
+
+  if (
+    via === 'relay' &&
+    status === 401 &&
+    (errorCode === 'invalid_credential' ||
+      errorCode === 'already_used' ||
+      body.reason === 'invalid_credential' ||
+      body.reason === 'already_used')
+  ) {
+    return new ConnectionTransientError({
+      reason: 'remote-unavailable',
+      detail: `Bootstrap credential for ${hostLabel} was rejected or already used.`,
+      traceId,
+      httpStatus: status,
+      hop: 'server',
+      via,
     })
   }
 
@@ -342,7 +400,12 @@ function mapRelayCloudError(error: unknown): ConnectionAttemptError {
         failureCause: 'dpop_proof_rejected',
       })
     }
-    if (error.status === 404 || error.reason === 'not_linked') {
+    if (
+      error.status === 404 ||
+      error.reason === 'not_linked' ||
+      error.reason === 'environment_link_not_found' ||
+      error.code === 'environment_link_not_found'
+    ) {
       return new ConnectionBlockedError({
         reason: 'permission',
         detail: error.message,
@@ -364,14 +427,21 @@ function mapRelayCloudError(error: unknown): ConnectionAttemptError {
       })
     }
     if (error.status === 502 || error.status === 503 || error.status === 504) {
-      const cause =
-        error.reason === 'tunnel_released' || error.reason === 'tunnel_down'
-          ? 'tunnel_down'
-          : error.reason === 'origin_unreachable'
-            ? 'origin_unreachable'
-            : 'tunnel_down'
+      const isTimeout =
+        error.status === 504 ||
+        error.endpointFailure === 'timeout' ||
+        error.reason === 'timeout'
+      const isOriginUnreachable =
+        error.endpointFailure === 'origin_unreachable' ||
+        error.offlineReason === 'origin_unreachable' ||
+        error.reason === 'origin_unreachable'
+      const cause = isTimeout
+        ? 'timeout'
+        : isOriginUnreachable
+          ? 'origin_unreachable'
+          : 'tunnel_down'
       return new ConnectionTransientError({
-        reason: 'endpoint-unavailable',
+        reason: cause === 'timeout' ? 'timeout' : 'endpoint-unavailable',
         detail: error.message,
         httpStatus: error.status,
         traceId: error.traceId,
@@ -403,6 +473,11 @@ export interface EnvironmentAuthorizationOptions {
   readonly getProofKey?: () => Promise<DpopProofKey>
   readonly authorizeCloud?: <T>(operation: (token: string) => Promise<T>) => Promise<T>
   readonly getCloudSession?: () => CloudSessionIdentity | null
+  readonly connectPinnedTls?: (
+    remoteHttpBaseUrl: string,
+    tlsFingerprint: string,
+  ) => Promise<DesktopPinnedTlsProxyInfo>
+  readonly disconnectPinnedTls?: (proxyId: string) => Promise<void>
   readonly fetchImpl?: typeof fetch
   readonly now?: () => number
   readonly clientLabel?: string
@@ -415,9 +490,15 @@ export class EnvironmentAuthorizationService {
   private readonly getProofKey: () => Promise<DpopProofKey>
   private readonly authorizeCloud: EnvironmentAuthorizationOptions['authorizeCloud']
   private readonly getCloudSession: () => CloudSessionIdentity | null
+  private readonly connectPinnedTls: (
+    remoteHttpBaseUrl: string,
+    tlsFingerprint: string,
+  ) => Promise<DesktopPinnedTlsProxyInfo>
+  private readonly disconnectPinnedTls: (proxyId: string) => Promise<void>
+  private readonly hasCustomPinnedTlsConnector: boolean
   private readonly fetchImpl: typeof fetch
   private readonly now: () => number
-  private readonly clientLabel?: string
+  private clientLabel?: string
   private readonly clientDeviceType?: string
   private readonly clientOs?: string
 
@@ -425,6 +506,8 @@ export class EnvironmentAuthorizationService {
     string,
     { readonly descriptor: ExecutionEnvironmentDescriptor; readonly checkedAtMs: number }
   >()
+  private readonly pinnedTlsProxies = new Map<string, DesktopPinnedTlsProxyInfo>()
+  private readonly pinnedTlsConnectInFlight = new Map<string, Promise<DesktopPinnedTlsProxyInfo>>()
   private readonly directRenewalInFlight = new WeakMap<ConnectionCredential, Promise<Extract<ConnectionCredential, { kind: 'DpopCredential' }>>>()
   private readonly relayMintInFlight = new Map<EnvironmentId, {
     cloud: CloudSessionIdentity
@@ -436,11 +519,110 @@ export class EnvironmentAuthorizationService {
     this.getProofKey = options.getProofKey ?? loadOrCreateDpopProofKey
     this.authorizeCloud = options.authorizeCloud
     this.getCloudSession = options.getCloudSession ?? (() => null)
+    this.hasCustomPinnedTlsConnector = Boolean(options.connectPinnedTls)
+    this.connectPinnedTls = options.connectPinnedTls ?? desktopPinnedTlsApi.connect
+    this.disconnectPinnedTls = options.disconnectPinnedTls ?? desktopPinnedTlsApi.disconnect
     this.fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init))
     this.now = options.now ?? (() => Date.now())
     this.clientLabel = options.clientLabel
     this.clientDeviceType = options.clientDeviceType
     this.clientOs = options.clientOs
+  }
+
+  async resolvePinnedTlsProxy(
+    remoteHttpBaseUrl: string,
+    tlsFingerprint: string,
+  ): Promise<DesktopPinnedTlsProxyInfo> {
+    const normalizedFp = normalizeTlsFingerprint(tlsFingerprint)
+    if (!normalizedFp) {
+      throw new ConnectionBlockedError({
+        reason: 'configuration',
+        detail: 'Invalid TLS certificate fingerprint.',
+        hop: 'device',
+        via: 'direct',
+      })
+    }
+    if (!this.hasCustomPinnedTlsConnector && !safeIsTauriRuntime()) {
+      throw new ConnectionBlockedError({
+        reason: 'configuration',
+        detail: 'Pinned-TLS direct connections require the desktop app.',
+        hop: 'device',
+        via: 'direct',
+      })
+    }
+    const canonicalRemote = normalizeBaseUrl(remoteHttpBaseUrl)
+    const key = `${canonicalRemote}#${normalizedFp}`
+    const cached = this.pinnedTlsProxies.get(key)
+    if (cached) return cached
+    const inFlight = this.pinnedTlsConnectInFlight.get(key)
+    if (inFlight) return inFlight
+
+    const run = (async () => {
+      try {
+        const info = await this.connectPinnedTls(canonicalRemote, normalizedFp)
+        this.pinnedTlsProxies.set(key, info)
+        return info
+      } catch (err) {
+        if (err instanceof ConnectionBlockedError || err instanceof ConnectionTransientError) {
+          throw err
+        }
+        throw new ConnectionTransientError({
+          reason: 'transport',
+          detail: err instanceof Error ? err.message : String(err),
+          hop: 'device',
+          via: 'direct',
+        })
+      }
+    })().finally(() => {
+      if (this.pinnedTlsConnectInFlight.get(key) === run) {
+        this.pinnedTlsConnectInFlight.delete(key)
+      }
+    })
+    this.pinnedTlsConnectInFlight.set(key, run)
+    return run
+  }
+
+  invalidatePinnedTlsProxy(
+    remoteHttpBaseUrl: string,
+    tlsFingerprint: string,
+    failedProxyId?: string,
+  ): void {
+    const key = pinnedTlsProxyCacheKey(remoteHttpBaseUrl, tlsFingerprint)
+    if (!key) return
+    const cached = this.pinnedTlsProxies.get(key)
+    if (cached) {
+      if (failedProxyId && cached.proxyId !== failedProxyId) {
+        void this.disconnectPinnedTls(failedProxyId).catch(() => {})
+        return
+      }
+      this.pinnedTlsProxies.delete(key)
+      void this.disconnectPinnedTls(cached.proxyId).catch(() => {})
+    } else if (failedProxyId) {
+      void this.disconnectPinnedTls(failedProxyId).catch(() => {})
+    }
+  }
+
+  async releaseUnusedPinnedTlsProxies(activeKeys: ReadonlySet<string>): Promise<void> {
+    const toDisconnect: string[] = []
+    for (const [key, info] of this.pinnedTlsProxies) {
+      if (!activeKeys.has(key)) {
+        this.pinnedTlsProxies.delete(key)
+        toDisconnect.push(info.proxyId)
+      }
+    }
+    if (toDisconnect.length === 0) return
+    await Promise.allSettled(
+      toDisconnect.map((proxyId) => this.disconnectPinnedTls(proxyId).catch(() => {})),
+    )
+  }
+
+  async releaseAllPinnedTlsProxies(): Promise<void> {
+    await this.releaseUnusedPinnedTlsProxies(new Set())
+  }
+
+  setClientLabel(label: string): void {
+    const trimmed = label.trim()
+    if (trimmed) this.clientLabel = trimmed
   }
 
   /**
@@ -452,13 +634,14 @@ export class EnvironmentAuthorizationService {
     httpBaseUrl: string,
     descriptor: ExecutionEnvironmentDescriptor | null,
     keepsItsHost: boolean,
+    tlsFingerprint?: string,
   ): void {
-    const normalized = normalizeBaseUrl(httpBaseUrl)
+    const key = descriptorCacheKey(httpBaseUrl, tlsFingerprint)
     if (!keepsItsHost || descriptor === null) {
-      this.checkedDescriptors.delete(normalized)
+      this.checkedDescriptors.delete(key)
       return
     }
-    this.checkedDescriptors.set(normalized, {
+    this.checkedDescriptors.set(key, {
       descriptor,
       checkedAtMs: this.now(),
     })
@@ -467,26 +650,44 @@ export class EnvironmentAuthorizationService {
   async verifyDirectEndpoint(input: {
     readonly expectedEnvironmentId: EnvironmentId
     readonly httpBaseUrl: string
+    readonly transportHttpBaseUrl?: string
+    readonly tlsFingerprint?: string
+    readonly pinnedTlsProxyId?: string
     readonly timeoutMs?: number
     readonly signal?: AbortSignal
   }): Promise<ExecutionEnvironmentDescriptor> {
     const normalized = normalizeBaseUrl(input.httpBaseUrl)
-    const cached = this.checkedDescriptors.get(normalized)
-    this.checkedDescriptors.delete(normalized)
+    const transportBase = input.transportHttpBaseUrl
+      ? normalizeBaseUrl(input.transportHttpBaseUrl)
+      : normalized
+    const key = descriptorCacheKey(normalized, input.tlsFingerprint)
+    const cached = this.checkedDescriptors.get(key)
+    this.checkedDescriptors.delete(key)
 
-    const descriptor =
+    let descriptor: ExecutionEnvironmentDescriptor
+    if (
       cached &&
       cached.descriptor.environmentId === input.expectedEnvironmentId &&
       this.now() - cached.checkedAtMs <= CHECKED_DESCRIPTOR_TTL_MS
-        ? cached.descriptor
-        : await fetchEnvironmentDescriptor({
-            httpBaseUrl: normalized,
-            timeoutMs:
-              input.timeoutMs ??
-              (isNearbyUrl(normalized) ? NEARBY_DESCRIPTOR_TIMEOUT_MS : DEFAULT_HTTP_TIMEOUT_MS),
-            fetchImpl: this.fetchImpl,
-            signal: input.signal,
-          })
+    ) {
+      descriptor = cached.descriptor
+    } else {
+      try {
+        descriptor = await fetchEnvironmentDescriptor({
+          httpBaseUrl: transportBase,
+          timeoutMs:
+            input.timeoutMs ??
+            (isNearbyUrl(normalized) ? NEARBY_DESCRIPTOR_TIMEOUT_MS : DEFAULT_HTTP_TIMEOUT_MS),
+          fetchImpl: this.fetchImpl,
+          signal: input.signal,
+        })
+      } catch (err) {
+        if (input.tlsFingerprint && isLocalProxyTransportFailure(err, input.signal)) {
+          this.invalidatePinnedTlsProxy(normalized, input.tlsFingerprint, input.pinnedTlsProxyId)
+        }
+        throw err
+      }
+    }
 
     if (descriptor.environmentId !== input.expectedEnvironmentId) {
       throw new ConnectionBlockedError({
@@ -506,6 +707,7 @@ export class EnvironmentAuthorizationService {
   async exchangeDirectPairingCode(input: {
     readonly httpBaseUrl: string
     readonly pairingCode: string
+    readonly tlsFingerprint?: string
     readonly clientLabel?: string
     readonly expectedEnvironmentId?: EnvironmentId
     readonly signal?: AbortSignal
@@ -513,13 +715,27 @@ export class EnvironmentAuthorizationService {
     readonly descriptor: ExecutionEnvironmentDescriptor
     readonly credential: Extract<ConnectionCredential, { kind: 'DpopCredential' }>
   }> {
-    const base = normalizeBaseUrl(input.httpBaseUrl)
-    const descriptor = await fetchEnvironmentDescriptor({
-      httpBaseUrl: base,
-      timeoutMs: isNearbyUrl(base) ? NEARBY_DESCRIPTOR_TIMEOUT_MS : DEFAULT_HTTP_TIMEOUT_MS,
-      fetchImpl: this.fetchImpl,
-      signal: input.signal,
-    })
+    const canonicalBase = normalizeBaseUrl(input.httpBaseUrl)
+    const tlsFingerprint = normalizeTlsFingerprint(input.tlsFingerprint)
+    const proxy = tlsFingerprint
+      ? await this.resolvePinnedTlsProxy(canonicalBase, tlsFingerprint)
+      : null
+    const transportBase = proxy ? normalizeBaseUrl(proxy.localHttpBaseUrl) : canonicalBase
+
+    let descriptor: ExecutionEnvironmentDescriptor
+    try {
+      descriptor = await fetchEnvironmentDescriptor({
+        httpBaseUrl: transportBase,
+        timeoutMs: isNearbyUrl(canonicalBase) ? NEARBY_DESCRIPTOR_TIMEOUT_MS : DEFAULT_HTTP_TIMEOUT_MS,
+        fetchImpl: this.fetchImpl,
+        signal: input.signal,
+      })
+    } catch (err) {
+      if (proxy && tlsFingerprint && isLocalProxyTransportFailure(err, input.signal)) {
+        this.invalidatePinnedTlsProxy(canonicalBase, tlsFingerprint, proxy.proxyId)
+      }
+      throw err
+    }
     if (
       input.expectedEnvironmentId &&
       descriptor.environmentId !== input.expectedEnvironmentId
@@ -533,39 +749,48 @@ export class EnvironmentAuthorizationService {
     }
 
     const key = await this.getProofKey()
-    const tokenUrl = joinBaseUrlPath(base, '/oauth/token')
+    const dpopTokenUrl = joinBaseUrlPath(canonicalBase, '/oauth/token')
+    const fetchTokenUrl = joinBaseUrlPath(transportBase, '/oauth/token')
     const proof = await createDpopProof({
       method: 'POST',
-      url: tokenUrl,
+      url: dpopTokenUrl,
       key,
       nowMs: this.now(),
     })
 
     const clientLabel = input.clientLabel?.trim() || this.clientLabel
     const requestedAtMs = this.now()
-    const res = await fetchWithTimeout(
-      tokenUrl,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          DPoP: proof,
-          'X-Remote-Client': '1',
+    let res: Response
+    try {
+      res = await fetchWithTimeout(
+        fetchTokenUrl,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            DPoP: proof,
+            'X-Remote-Client': '1',
+          },
+          body: JSON.stringify({
+            grant_type: OAUTH_TOKEN_EXCHANGE_GRANT,
+            subject_token: input.pairingCode.trim(),
+            subject_token_type: OAUTH_BOOTSTRAP_TOKEN_TYPE,
+            requested_token_type: OAUTH_ACCESS_TOKEN_TYPE,
+            ...(clientLabel ? { client_label: clientLabel } : {}),
+            ...(this.clientDeviceType ? { client_device_type: this.clientDeviceType } : {}),
+            ...(this.clientOs ? { client_os: this.clientOs } : {}),
+          }),
+          signal: input.signal,
         },
-        body: JSON.stringify({
-          grant_type: OAUTH_TOKEN_EXCHANGE_GRANT,
-          subject_token: input.pairingCode.trim(),
-          subject_token_type: OAUTH_BOOTSTRAP_TOKEN_TYPE,
-          requested_token_type: OAUTH_ACCESS_TOKEN_TYPE,
-          ...(clientLabel ? { client_label: clientLabel } : {}),
-          ...(this.clientDeviceType ? { client_device_type: this.clientDeviceType } : {}),
-          ...(this.clientOs ? { client_os: this.clientOs } : {}),
-        }),
-        signal: input.signal,
-      },
-      DEFAULT_HTTP_TIMEOUT_MS,
-      this.fetchImpl,
-    )
+        DEFAULT_HTTP_TIMEOUT_MS,
+        this.fetchImpl,
+      )
+    } catch (err) {
+      if (proxy && tlsFingerprint && isLocalProxyTransportFailure(err, input.signal)) {
+        this.invalidatePinnedTlsProxy(canonicalBase, tlsFingerprint, proxy.proxyId)
+      }
+      throw err
+    }
     const raw: unknown = await res.json().catch(() => null)
     const body = isRecord(raw) ? raw : {}
     const serverTimeMs = parseServerTimeFromResponse(res, body)
@@ -632,35 +857,51 @@ export class EnvironmentAuthorizationService {
 
     const run = (async (): Promise<Extract<ConnectionCredential, { kind: 'DpopCredential' }>> => {
       const key = await this.getProofKey()
-      const tokenUrl = joinBaseUrlPath(connection.httpBaseUrl, '/oauth/token')
+      const dpopTokenUrl = joinBaseUrlPath(
+        connection.dpopHttpBaseUrl ?? connection.httpBaseUrl,
+        '/oauth/token',
+      )
+      const fetchTokenUrl = joinBaseUrlPath(connection.httpBaseUrl, '/oauth/token')
       const proof = await createDpopProof({
         method: 'POST',
-        url: tokenUrl,
+        url: dpopTokenUrl,
         accessToken: stored.accessToken,
         key,
         nowMs: now,
       })
       const requestedAtMs = this.now()
-      const res = await fetchWithTimeout(
-        tokenUrl,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `DPoP ${stored.accessToken}`,
-            DPoP: proof,
-            'X-Remote-Client': '1',
+      let res: Response
+      try {
+        res = await fetchWithTimeout(
+          fetchTokenUrl,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `DPoP ${stored.accessToken}`,
+              DPoP: proof,
+              'X-Remote-Client': '1',
+            },
+            body: JSON.stringify({
+              grant_type: OAUTH_DPOP_RENEWAL_GRANT,
+              subject_token: stored.accessToken,
+              subject_token_type: OAUTH_ACCESS_TOKEN_TYPE,
+              requested_token_type: OAUTH_ACCESS_TOKEN_TYPE,
+            }),
           },
-          body: JSON.stringify({
-            grant_type: OAUTH_DPOP_RENEWAL_GRANT,
-            subject_token: stored.accessToken,
-            subject_token_type: OAUTH_ACCESS_TOKEN_TYPE,
-            requested_token_type: OAUTH_ACCESS_TOKEN_TYPE,
-          }),
-        },
-        DEFAULT_HTTP_TIMEOUT_MS,
-        this.fetchImpl,
-      )
+          DEFAULT_HTTP_TIMEOUT_MS,
+          this.fetchImpl,
+        )
+      } catch (err) {
+        if (connection.tlsFingerprint && connection.dpopHttpBaseUrl && isLocalProxyTransportFailure(err)) {
+          this.invalidatePinnedTlsProxy(
+            connection.dpopHttpBaseUrl,
+            connection.tlsFingerprint,
+            connection.pinnedTlsProxyId,
+          )
+        }
+        throw err
+      }
       const raw: unknown = await res.json().catch(() => null)
       const body = isRecord(raw) ? raw : {}
       const serverTimeMs = parseServerTimeFromResponse(res, body)
@@ -710,6 +951,38 @@ export class EnvironmentAuthorizationService {
    * For `cloud-connect` sessions (`directConnection` undefined), re-mints through Kivio Link
    * instead of self-renewing on the host!
    */
+  async refreshDpopAuthorization(input: {
+    readonly environmentId: EnvironmentId
+    readonly directConnection?: DirectDpopConnection
+    readonly rejectedAccessToken?: string
+    readonly signal?: AbortSignal
+  }): Promise<Extract<PreparedHttpAuthorization, { kind: 'Dpop' }>> {
+    if (input.directConnection) {
+      const renewed = await this.ensureFreshDirectDpopToken(
+        input.directConnection,
+        input.environmentId,
+        input.rejectedAccessToken,
+      )
+      return {
+        kind: 'Dpop',
+        accessToken: renewed.accessToken,
+        expiresAtEpochMs: renewed.expiresAtEpochMs,
+        directConnection: input.directConnection,
+      }
+    }
+    // Cloud-connect session: NEVER self-renew on host; re-request bootstrap from Kivio Link!
+    const minted = await this.obtainOrReuseRelayToken({
+      expectedEnvironmentId: input.environmentId,
+      forceRefresh: true,
+      signal: input.signal,
+    })
+    return {
+      kind: 'Dpop',
+      accessToken: minted.token.accessToken,
+      expiresAtEpochMs: minted.token.expiresAtEpochMs,
+    }
+  }
+
   startPreExpiryRenewalLoop(input: {
     readonly environmentId: EnvironmentId
     readonly initialExpiresAtEpochMs: number
@@ -727,34 +1000,14 @@ export class EnvironmentAuthorizationService {
         void (async () => {
           if (input.signal.aborted) return
           try {
-            if (input.directConnection) {
-              const renewed = await this.ensureFreshDirectDpopToken(
-                input.directConnection,
-                input.environmentId,
-              )
-              if (input.signal.aborted) return
-              nextExpiry = renewed.expiresAtEpochMs
-              input.onRenewed?.({
-                kind: 'Dpop',
-                accessToken: renewed.accessToken,
-                expiresAtEpochMs: renewed.expiresAtEpochMs,
-                directConnection: input.directConnection,
-              })
-            } else {
-              // Cloud-connect session: NEVER self-renew on host; re-request bootstrap from Kivio Link!
-              const minted = await this.obtainOrReuseRelayToken({
-                expectedEnvironmentId: input.environmentId,
-                forceRefresh: true,
-                signal: input.signal,
-              })
-              if (input.signal.aborted) return
-              nextExpiry = minted.token.expiresAtEpochMs
-              input.onRenewed?.({
-                kind: 'Dpop',
-                accessToken: minted.token.accessToken,
-                expiresAtEpochMs: minted.token.expiresAtEpochMs,
-              })
-            }
+            const renewed = await this.refreshDpopAuthorization({
+              environmentId: input.environmentId,
+              directConnection: input.directConnection,
+              signal: input.signal,
+            })
+            if (input.signal.aborted) return
+            nextExpiry = renewed.expiresAtEpochMs
+            input.onRenewed?.(renewed)
             scheduleNext()
           } catch {
             // Retry in 15s if still before expiry and not aborted
@@ -781,6 +1034,10 @@ export class EnvironmentAuthorizationService {
     readonly hostLabel: string
     readonly httpBaseUrl: string
     readonly wsBaseUrl: string
+    readonly dpopHttpBaseUrl?: string
+    readonly dpopWsBaseUrl?: string
+    readonly tlsFingerprint?: string
+    readonly pinnedTlsProxyId?: string
     readonly accessToken: string
     readonly via: 'relay' | 'direct'
     readonly timeoutMs?: number
@@ -788,9 +1045,13 @@ export class EnvironmentAuthorizationService {
   }): Promise<string> {
     const key = await this.getProofKey()
     const ticketUrl = joinBaseUrlPath(input.httpBaseUrl, '/api/v1/auth/ws-ticket')
+    const dpopTicketUrl = joinBaseUrlPath(
+      input.dpopHttpBaseUrl ?? input.httpBaseUrl,
+      '/api/v1/auth/ws-ticket',
+    )
     const ticketProof = await createDpopProof({
       method: 'POST',
-      url: ticketUrl,
+      url: dpopTicketUrl,
       accessToken: input.accessToken,
       key,
       nowMs: this.now(),
@@ -814,6 +1075,13 @@ export class EnvironmentAuthorizationService {
         this.fetchImpl,
       )
     } catch (cause) {
+      if (input.tlsFingerprint && input.dpopHttpBaseUrl && !input.signal?.aborted) {
+        this.invalidatePinnedTlsProxy(
+          input.dpopHttpBaseUrl,
+          input.tlsFingerprint,
+          input.pinnedTlsProxyId,
+        )
+      }
       const isAbort = cause instanceof Error && cause.name === 'AbortError'
       throw new ConnectionTransientError({
         reason: isAbort ? 'timeout' : 'network',
@@ -848,7 +1116,8 @@ export class EnvironmentAuthorizationService {
     }
 
     const wsUrlStr = joinBaseUrlPath(input.wsBaseUrl, '/ws/v1')
-    const upgradeHttpUrl = toHttpOriginUrl(wsUrlStr)
+    const dpopWsUrlStr = joinBaseUrlPath(input.dpopWsBaseUrl ?? input.wsBaseUrl, '/ws/v1')
+    const upgradeHttpUrl = toHttpOriginUrl(dpopWsUrlStr)
     const upgradeProof = await createDpopProof({
       method: 'GET',
       url: upgradeHttpUrl,
@@ -918,20 +1187,42 @@ export class EnvironmentAuthorizationService {
     readonly connectionId: string
     readonly httpBaseUrl: string
     readonly wsBaseUrl?: string
+    readonly tlsFingerprint?: string
     readonly signal?: AbortSignal
   }): Promise<AuthorizedEndpointResult> {
-    const httpBaseUrl = normalizeBaseUrl(input.httpBaseUrl)
-    const wsBaseUrl = input.wsBaseUrl
+    const canonicalHttpBaseUrl = normalizeBaseUrl(input.httpBaseUrl)
+    const canonicalWsBaseUrl = input.wsBaseUrl
       ? normalizeBaseUrl(input.wsBaseUrl)
-      : toWebSocketBaseUrl(httpBaseUrl)
+      : toWebSocketBaseUrl(canonicalHttpBaseUrl)
+    const tlsFingerprint = normalizeTlsFingerprint(input.tlsFingerprint)
+    const proxy = tlsFingerprint
+      ? await this.resolvePinnedTlsProxy(canonicalHttpBaseUrl, tlsFingerprint)
+      : null
+    const transportHttpBaseUrl = proxy
+      ? normalizeBaseUrl(proxy.localHttpBaseUrl)
+      : canonicalHttpBaseUrl
+    const transportWsBaseUrl = proxy
+      ? normalizeBaseUrl(proxy.localWsBaseUrl)
+      : canonicalWsBaseUrl
+
     const descriptor = await this.verifyDirectEndpoint({
       expectedEnvironmentId: input.expectedEnvironmentId,
-      httpBaseUrl,
+      httpBaseUrl: canonicalHttpBaseUrl,
+      transportHttpBaseUrl,
+      tlsFingerprint,
+      pinnedTlsProxyId: proxy?.proxyId,
       signal: input.signal,
     })
     const directConnection: DirectDpopConnection = {
       connectionId: input.connectionId,
-      httpBaseUrl,
+      httpBaseUrl: transportHttpBaseUrl,
+      ...(tlsFingerprint && proxy
+        ? {
+            dpopHttpBaseUrl: canonicalHttpBaseUrl,
+            tlsFingerprint,
+            pinnedTlsProxyId: proxy.proxyId,
+          }
+        : {}),
     }
     let credential = await this.ensureFreshDirectDpopToken(
       directConnection,
@@ -942,8 +1233,16 @@ export class EnvironmentAuthorizationService {
       socketUrl = await this.issueDpopWebSocketUrl({
         environmentId: descriptor.environmentId,
         hostLabel: descriptor.label,
-        httpBaseUrl,
-        wsBaseUrl,
+        httpBaseUrl: transportHttpBaseUrl,
+        wsBaseUrl: transportWsBaseUrl,
+        ...(tlsFingerprint && proxy
+          ? {
+              dpopHttpBaseUrl: canonicalHttpBaseUrl,
+              dpopWsBaseUrl: canonicalWsBaseUrl,
+              tlsFingerprint,
+              pinnedTlsProxyId: proxy.proxyId,
+            }
+          : {}),
         accessToken: credential.accessToken,
         via: 'direct',
         signal: input.signal,
@@ -964,8 +1263,16 @@ export class EnvironmentAuthorizationService {
         socketUrl = await this.issueDpopWebSocketUrl({
           environmentId: descriptor.environmentId,
           hostLabel: descriptor.label,
-          httpBaseUrl,
-          wsBaseUrl,
+          httpBaseUrl: transportHttpBaseUrl,
+          wsBaseUrl: transportWsBaseUrl,
+          ...(tlsFingerprint && proxy
+            ? {
+                dpopHttpBaseUrl: canonicalHttpBaseUrl,
+                dpopWsBaseUrl: canonicalWsBaseUrl,
+                tlsFingerprint,
+                pinnedTlsProxyId: proxy.proxyId,
+              }
+            : {}),
           accessToken: credential.accessToken,
           via: 'direct',
           signal: input.signal,
@@ -978,7 +1285,14 @@ export class EnvironmentAuthorizationService {
     return {
       environmentId: descriptor.environmentId,
       label: descriptor.label,
-      httpBaseUrl,
+      httpBaseUrl: transportHttpBaseUrl,
+      ...(tlsFingerprint && proxy
+        ? {
+            dpopBaseUrl: canonicalHttpBaseUrl,
+            tlsFingerprint,
+            pinnedTlsProxyId: proxy.proxyId,
+          }
+        : {}),
       socketUrl,
       descriptor,
       httpAuthorization: {
@@ -1219,19 +1533,47 @@ export class EnvironmentAuthorizationService {
    */
   async authorizeKivioLinkDpop(input: {
     readonly expectedEnvironmentId: EnvironmentId
-    readonly directEndpoint?: { readonly httpBaseUrl: string; readonly wsBaseUrl: string }
+    readonly directEndpoint?: {
+      readonly httpBaseUrl: string
+      readonly wsBaseUrl: string
+      readonly tlsFingerprint?: string
+    }
     readonly signal?: AbortSignal
   }): Promise<AuthorizedEndpointResult> {
     const via: 'relay' | 'direct' = input.directEndpoint ? 'direct' : 'relay'
     const owner = this.getCloudSession()
     const checkOwner = () => this.assertCloudSession(owner, input.signal)
-    const directDescriptor = input.directEndpoint
-      ? await this.verifyDirectEndpoint({
-          expectedEnvironmentId: input.expectedEnvironmentId,
-          httpBaseUrl: input.directEndpoint.httpBaseUrl,
-          signal: input.signal,
-        })
+    const canonicalDirectHttp = input.directEndpoint
+      ? normalizeBaseUrl(input.directEndpoint.httpBaseUrl)
       : undefined
+    const canonicalDirectWs = input.directEndpoint
+      ? normalizeBaseUrl(input.directEndpoint.wsBaseUrl)
+      : undefined
+    const tlsFingerprint = input.directEndpoint
+      ? normalizeTlsFingerprint(input.directEndpoint.tlsFingerprint)
+      : undefined
+    const proxy =
+      canonicalDirectHttp && tlsFingerprint
+        ? await this.resolvePinnedTlsProxy(canonicalDirectHttp, tlsFingerprint)
+        : null
+    const transportDirectHttp = proxy
+      ? normalizeBaseUrl(proxy.localHttpBaseUrl)
+      : canonicalDirectHttp
+    const transportDirectWs = proxy
+      ? normalizeBaseUrl(proxy.localWsBaseUrl)
+      : canonicalDirectWs
+
+    const directDescriptor =
+      canonicalDirectHttp && transportDirectHttp
+        ? await this.verifyDirectEndpoint({
+            expectedEnvironmentId: input.expectedEnvironmentId,
+            httpBaseUrl: canonicalDirectHttp,
+            transportHttpBaseUrl: transportDirectHttp,
+            tlsFingerprint,
+            pinnedTlsProxyId: proxy?.proxyId,
+            signal: input.signal,
+          })
+        : undefined
 
     if (owner) checkOwner()
     let selected = await this.obtainOrReuseRelayToken({
@@ -1246,10 +1588,10 @@ export class EnvironmentAuthorizationService {
     ): Promise<AuthorizedEndpointResult> => {
       checkOwner()
       const httpBaseUrl = normalizeBaseUrl(
-        input.directEndpoint?.httpBaseUrl ?? token.endpoint.httpBaseUrl,
+        transportDirectHttp ?? token.endpoint.httpBaseUrl,
       )
       const wsBaseUrl = normalizeBaseUrl(
-        input.directEndpoint?.wsBaseUrl ?? token.endpoint.wsBaseUrl,
+        transportDirectWs ?? token.endpoint.wsBaseUrl,
       )
       const descriptorPromise =
         knownDescriptor !== undefined
@@ -1267,6 +1609,14 @@ export class EnvironmentAuthorizationService {
           hostLabel: token.label,
           httpBaseUrl,
           wsBaseUrl,
+          ...(tlsFingerprint && proxy && canonicalDirectHttp && canonicalDirectWs
+            ? {
+                dpopHttpBaseUrl: canonicalDirectHttp,
+                dpopWsBaseUrl: canonicalDirectWs,
+                tlsFingerprint,
+                pinnedTlsProxyId: proxy.proxyId,
+              }
+            : {}),
           accessToken: token.accessToken,
           via,
           timeoutMs,
@@ -1289,6 +1639,13 @@ export class EnvironmentAuthorizationService {
         environmentId: descriptor.environmentId,
         label: descriptor.label,
         httpBaseUrl,
+        ...(tlsFingerprint && proxy && canonicalDirectHttp
+          ? {
+              dpopBaseUrl: canonicalDirectHttp,
+              tlsFingerprint,
+              pinnedTlsProxyId: proxy.proxyId,
+            }
+          : {}),
         socketUrl,
         descriptor,
         httpAuthorization: {

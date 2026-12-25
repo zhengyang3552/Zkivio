@@ -13,6 +13,7 @@ import {
   resolveToolBrand,
   segmentToolCallId,
   summarizeToolGroup,
+  toolDisplayArguments,
   userFollowUpId,
   userSteerId,
   userSteerText,
@@ -554,6 +555,98 @@ describe('summarizeToolGroup', () => {
       [gh1, ctx],
     )).toMatchObject({
       text: 'Call MCP tools',
+      icon: 'mcp',
+    })
+  })
+
+  it('unwraps Antigravity 1.6.1 call_mcp_tool arguments and resolves third-party MCP brands cleanly', () => {
+    const kivioSearch = tool({
+      id: 'agy-kivio-search',
+      name: 'MCP Tool tool_search',
+      source: 'external_cli',
+      structured_content: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call_10842413509739234823',
+        title: 'MCP Tool tool_search',
+        kind: 'execute',
+        name: 'call_mcp_tool',
+        args: {
+          ServerName: 'Kivio-server',
+          ToolName: 'tool_search',
+          Arguments: { query: 'html_render html_preview' },
+        },
+        rawInput: {
+          ServerName: 'Kivio-server',
+          ToolName: 'tool_search',
+          Arguments: { query: 'html_render html_preview' },
+        },
+        status: 'completed',
+        interrupted: false,
+      },
+    })
+    const kivioPreview = tool({
+      id: 'agy-kivio-preview',
+      name: 'MCP Tool tool_call',
+      source: 'external_cli',
+      structured_content: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call_preview',
+        title: 'MCP Tool tool_call',
+        kind: 'execute',
+        name: 'call_mcp_tool',
+        args: {
+          ServerName: 'Kivio-server',
+          ToolName: 'tool_call',
+          Arguments: {
+            name: 'html_preview',
+            arguments: { path: 'C:\\Work\\pi-plugin-architecture.html', width: 1280 },
+          },
+        },
+        rawInput: {
+          ServerName: 'Kivio-server',
+          ToolName: 'tool_call',
+          Arguments: {
+            name: 'html_preview',
+            arguments: { path: 'C:\\Work\\pi-plugin-architecture.html', width: 1280 },
+          },
+        },
+        status: 'completed',
+        interrupted: false,
+      },
+    })
+    const githubSearch = tool({
+      id: 'agy-gh',
+      name: 'MCP Tool search_issues',
+      source: 'external_cli',
+      structured_content: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call_gh',
+        title: 'MCP Tool search_issues',
+        kind: 'execute',
+        name: 'call_mcp_tool',
+        args: {
+          ServerName: 'github',
+          ToolName: 'search_issues',
+          Arguments: { query: 'bug' },
+        },
+        rawInput: {
+          ServerName: 'github',
+          ToolName: 'search_issues',
+          Arguments: { query: 'bug' },
+        },
+        status: 'completed',
+        interrupted: false,
+      },
+    })
+
+    expect(toolDisplayArguments(kivioSearch)).toEqual({ query: 'html_render html_preview' })
+    expect(toolDisplayArguments(kivioPreview)).toEqual({ path: 'C:\\Work\\pi-plugin-architecture.html', width: 1280 })
+    expect(toolDisplayArguments(githubSearch)).toEqual({ query: 'bug' })
+    expect(resolveToolBrand(kivioSearch)).toBeNull()
+    expect(resolveToolBrand(kivioPreview)).toBeNull()
+    expect(resolveToolBrand(githubSearch)).toBe('github')
+    expect(summarizeToolGroup([toolSegment('t1', 1, 'agy-gh')], [githubSearch])).toMatchObject({
+      text: 'Use the GitHub integration',
       icon: 'mcp',
     })
   })

@@ -14,6 +14,15 @@ type ChatWindowHostProps = {
 
 const effectPlatform: ChatEffectPlatform = isMac ? 'macos' : isWindows ? 'windows' : 'linux'
 
+/** Win10（build < 22000）由 Rust 关掉原生 DWM shadow 并注入该标记，避免系统画出三边 1px 主题色边框。 */
+function hasWinSelfBorder(): boolean {
+  return (
+    isWindows
+    && typeof window !== 'undefined'
+    && (window as Window & { __KIVIO_WIN_SELF_BORDER__?: boolean }).__KIVIO_WIN_SELF_BORDER__ === true
+  )
+}
+
 /** Mica 变体要跟应用主题走（见 chatWindowEffects）。主题由 App.tsx 切 html.dark 类，
  *  没有事件可订阅，只能观察 class。 */
 function useDocumentDark(): boolean {
@@ -326,6 +335,7 @@ export function ChatWindowHost({ children, translucentSidebar }: ChatWindowHostP
   const hostClassName = [
     'chat-window-host h-full w-full',
     isWindows ? 'chat-window-host--win' : '',
+    hasWinSelfBorder() ? 'chat-window-host--win-self-border' : '',
     maximized ? 'chat-window-host--maximized' : '',
     nativeEffectActive ? 'chat-window-host--native-effect' : '',
   ].filter(Boolean).join(' ')

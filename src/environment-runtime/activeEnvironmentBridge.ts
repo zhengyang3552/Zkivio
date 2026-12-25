@@ -1,9 +1,11 @@
 import { takeEditorPreload } from './editorPreload'
 import { editorOwner, subscribeEditorOwner } from './navigation'
 import { bindEmbeddedHost } from './embeddedHost'
+import { startPeerLinkAutoSync } from './peerLinkAutoSync'
 import { matchesTarget } from './targetedCommand'
 import { convertFileSrc as nativeConvertFileSrc, invoke as nativeInvoke } from '@tauri-apps/api/core'
 import { listen as nativeListen, type EventCallback, type EventName, type Options } from '@tauri-apps/api/event'
+import { isRemoteSessionTier } from '../api/environmentContracts'
 import { bindDesktopIpc, type DesktopIpc } from '../api/environmentIpc'
 import {
   createEditorEventRelay,
@@ -14,11 +16,22 @@ import {
   type BoundHostSession,
   type EditorSessionSource,
 } from '../api/remoteBridge'
-import { environmentView, requireCurrentView, selectEnvironmentView } from '../api/environmentView'
+import {
+  environmentCapabilities,
+  environmentView,
+  requireCurrentView,
+  selectEnvironmentView,
+  setEnvironmentCapabilities,
+} from '../api/environmentView'
 import { bindDesktopPreferences } from '../api/clientPreferences'
 import { refreshSettingsSnapshot } from '../api/settingsCache'
 import { joinBaseUrlPath } from './hostClassification'
-import { ConnectionBlockedError, isConnectionAttemptError } from './model'
+import {
+  ConnectionBlockedError,
+  deriveFallbackSessionTier,
+  isConnectionAttemptError,
+  supportsHostPhysicalFeatures,
+} from './model'
 import { getSharedEnvironmentRegistry, type EnvironmentRegistry } from './registry'
 import type { EnvironmentRpcSession } from './session'
 
@@ -172,10 +185,18 @@ function wrapRpcSession(
     return shell?.status === 'live' ? shell.snapshot?.projects : undefined
   }
   let projectRead = 0
+  const hostPhysicalTools = supportsHostPhysicalFeatures(
+    session.prepared.target,
+    session.prepared.descriptor,
+  )
   const bound: BoundHostSession = {
     environmentId,
     httpBaseUrl: session.prepared.httpBaseUrl,
     serverVersion: session.prepared.descriptor?.serverVersion,
+    get sessionTier() {
+      return session.getSessionTier?.() ?? deriveFallbackSessionTier(session.prepared.httpAuthorization)
+    },
+    hostPhysicalTools,
     async invokeRpc(cmd, args, options) {
       const list = cmd === 'chat_get_projects' && !options?.commandId && !Object.keys(args).length
       const view = environmentView()
@@ -428,6 +449,7 @@ const PRIMARY_HOST_COMMANDS = new Set([
 ])
 
 const DESKTOP_LOCAL_ONLY_EXACT = new Set([
+  'get_permission_status',
   'open_permission_settings',
   'remote_web_copy_master_token',
   'kivio_client_store_read',
@@ -440,7 +462,13 @@ const DESKTOP_LOCAL_ONLY_EXACT = new Set([
   'kivio_preview_tunnels_list',
   'kivio_preview_tunnel_open',
   'kivio_preview_tunnel_close',
+  'kivio_tailscale_status',
+  'kivio_tailscale_serve_set',
+  'kivio_discover_nearby_devices',
+  'kivio_pinned_tls_connect',
+  'kivio_pinned_tls_disconnect',
   'open_external',
+  'open_html_preview',
   'start_dragging',
   'chat_write_clipboard_text',
   'chat_remember_last_route',
@@ -538,8 +566,22 @@ export function installDesktopMultiEnvironmentBridge(
     const snap = registry.getSnapshot()
     const currentEnvId = editorOwner(registry)
     const isLocal = registry.isEmbeddedPrimaryLocal(currentEnvId)
+    const primaryLocal = snap.primaryLocalEnvironmentId === currentEnvId
     const nextSession = isLocal ? null : sessionSource.getEditorSession()
-    selectEnvironmentView(currentEnvId, snap.primaryLocalEnvironmentId === currentEnvId, isLocal ? registry : nextSession)
+    const sameNonEmbeddedEnv = !isLocal
+      && environmentView().environmentId === currentEnvId
+      && environmentView().primaryLocal === primaryLocal
+    const nextCapabilities = isLocal
+      ? { sessionTier: 'local_admin' as const, hostPhysicalTools: true }
+      : {
+          sessionTier: nextSession?.sessionTier
+            ?? (sameNonEmbeddedEnv
+              ? environmentCapabilities().sessionTier
+              : primaryLocal ? 'local_admin' as const : 'owner_full_device' as const),
+          hostPhysicalTools: nextSession?.hostPhysicalTools
+            ?? (sameNonEmbeddedEnv ? environmentCapabilities().hostPhysicalTools : false),
+        }
+    selectEnvironmentView(currentEnvId, primaryLocal, isLocal ? registry : nextSession, nextCapabilities)
 
     const envChanged = lastEditorOwner !== null && lastEditorOwner !== currentEnvId
     const sessionReady = lastEditorOwner !== null && nextSession !== null && nextSession !== attachedSession
@@ -555,6 +597,14 @@ export function installDesktopMultiEnvironmentBridge(
         unsubFrames = nextSession.subscribeFrames((frame) => {
           if (target !== environmentView() || nextSession !== attachedSession || registry.isEmbeddedPrimaryLocal(editorOwner(registry)) || lifetime.signal.aborted) return
           switch (frame.type) {
+            case 'hello':
+              if (isRemoteSessionTier(frame.sessionTier)) {
+                setEnvironmentCapabilities({
+                  sessionTier: frame.sessionTier,
+                  hostPhysicalTools: nextSession.hostPhysicalTools ?? false,
+                })
+              }
+              break
             case 'tauri_event':
               if (typeof frame.event === 'string' && !isDesktopAlwaysLocalEvent(frame.event)) {
                 dispatchSyntheticEvent(frame.event, frame.payload)
@@ -580,6 +630,10 @@ export function installDesktopMultiEnvironmentBridge(
           }
         })
       }
+    }
+
+    if (envChanged && !isLocal) {
+      void nativeInvoke('chat_report_notification_view', { route: '', viewing: false }).catch(() => {})
     }
 
     if (envChanged || sessionReady) {
@@ -630,10 +684,50 @@ export function installDesktopMultiEnvironmentBridge(
     return unlisten
   }
 
-  const invoke: DesktopIpc['invoke'] = async (cmd, rawArgs, options, owner) => {
+  const invoke: DesktopIpc['invoke'] = async (cmd, rawArgs, options, owner, pinnedOwner) => {
     const args = isRecord(rawArgs) ? rawArgs : {}
 
+    if (cmd === 'chat_report_notification_view') {
+      if (!registry.isEmbeddedPrimaryLocal(editorOwner(registry))) {
+        return nativeInvoke(cmd, { route: '', viewing: false }, options)
+      }
+      return nativeInvoke(cmd, rawArgs, options)
+    }
     if (isDesktopLocalOnlyCommand(cmd)) return nativeInvoke(cmd, rawArgs, options)
+
+    if (pinnedOwner && owner && !PRIMARY_HOST_COMMANDS.has(cmd)) {
+      if (owner.primaryLocal || !owner.environmentId || registry.isEmbeddedPrimaryLocal(owner.environmentId)) {
+        const primary = owner.environmentId || registry.getSnapshot().primaryLocalEnvironmentId
+        if (!primary || registry.isEmbeddedPrimaryLocal(primary)) {
+          return nativeInvoke(cmd, rawArgs, options)
+        }
+        const local = registry.getSupervisor(primary)?.getSession()
+        if (!local || !matchesTarget(primary, local)) {
+          throw new Error('本机后台服务尚未连接，请稍后重试。')
+        }
+        return local.invokeRpc(cmd, args, {
+          ...(isMutatingRpcCommand(cmd, args) ? { commandId: generateRpcCommandId() } : {}),
+          signal: lifetime.signal,
+        })
+      }
+      const entry = registry.getSnapshot().entries.find((item) => item.target.environmentId === owner.environmentId)
+      if (!entry?.enabled || registry.getSnapshot().states[owner.environmentId]?.phase === 'blocked') {
+        throw new Error('目标设备不可用，请重新连接。')
+      }
+      const remoteSession = registry.getSupervisor(owner.environmentId)?.getSession()
+      const bound = remoteSession ? wrapRpcSession(registry, owner.environmentId, remoteSession) : null
+      if (!bound) {
+        throw new Error('目标设备已离线或连接已更换。')
+      }
+      const commandId = isMutatingRpcCommand(cmd, args) ? generateRpcCommandId() : undefined
+      const result = await bound.invokeRpc(cmd, args, {
+        ...(commandId ? { commandId } : {}),
+        signal: lifetime.signal,
+      })
+      await assetCache(bound).prewarmForRpc(cmd, args, result, bound)
+      return result
+    }
+
     // Window operations have no entity owner. Never inherit the open chat's device.
     if (!owner || PRIMARY_HOST_COMMANDS.has(cmd)) {
       const primary = registry.getSnapshot().primaryLocalEnvironmentId
@@ -694,10 +788,12 @@ export function installDesktopMultiEnvironmentBridge(
     isEmbedded: () => registry.isEmbeddedPrimaryLocal(editorOwner(registry)),
     subscribeRemoteChat: (id, receive) => { remoteChannels.set(id, receive) },
   })
+  const stopPeerAutoSync = startPeerLinkAutoSync(registry)
   installed = true
   return () => {
     if (lifetime.signal.aborted) return
     lifetime.abort()
+    stopPeerAutoSync()
     eventRelay.attach(null)
     unsubFrames?.()
     unsubSource()
@@ -706,6 +802,7 @@ export function installDesktopMultiEnvironmentBridge(
     unbindEmbedded()
     unbindIpc()
     remoteChannels.clear()
+    setEnvironmentCapabilities({ sessionTier: 'local_admin', hostPhysicalTools: true })
     installed = false
   }
 }

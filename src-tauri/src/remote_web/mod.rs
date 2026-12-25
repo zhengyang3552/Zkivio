@@ -1,956 +1,54 @@
-pub mod auth;
+//! Thin host assembly for `kivio-remote`'s `remote_web` HTTP/WS gateway and
+//! shell projection observers.
+
 mod backend;
 pub(crate) mod commands;
 pub(crate) mod push;
-mod server;
-pub mod types;
 
-use std::collections::HashMap;
-use std::future::Future;
-use std::net::{IpAddr, SocketAddr};
-use std::path::{Path, PathBuf};
-use std::pin::Pin;
+pub use kivio_remote::remote_web::{
+    auth, policy, server, types, BoxRpcFuture, ExtensionRpcHandler, RemoteWebGateway, CHANGED_EVENT,
+};
+
 use std::sync::Arc;
-use std::time::Duration;
 
-use crate::host::{AppHandle, Emitter, Manager};
-use chrono::{DateTime, Utc};
-use parking_lot::Mutex;
-use serde_json::{json, Value};
-use tokio::net::TcpListener;
-use tokio::sync::{broadcast, watch};
-use tokio_util::sync::CancellationToken;
+use serde_json::json;
 use uuid::Uuid;
 
-use crate::chat::protocol::{ChatConversationEvent, ChatProtocolEvent, ChatRunEvent};
-use crate::kivio_link::environment::{save_uptime_slot, SLOT_MILLIS};
-use crate::kivio_link::ownership::{HostWritePermit, PrimaryLocalBootstrap, ServerOwnershipGuard};
-use crate::kivio_link::shell::{ShellAggregateKind, ShellStateStore};
-use crate::kivio_link::KivioLinkEngine;
+use crate::chat::protocol::ChatProtocolEvent;
+use crate::host::{AppHandle, Emitter, Manager};
+use crate::kivio_link::ownership::ServerOwnershipGuard;
+use crate::kivio_link::shell::ShellAggregateKind;
 
-use self::auth::{AuthError, AuthStore};
-use self::types::{RemoteWebBindMode, RemoteWebConfig, RemoteWebPairingInfo, RemoteWebSnapshot};
-
-const CHANGED_EVENT: &str = "remote-web-changed";
-
-// Durable work follows the session that authorized it, even after the
-// controller closes. Never use an open socket as proof of continued access.
-pub(crate) fn full_session_active(app: &AppHandle, id: Uuid) -> bool {
-    let Some(gateway) = app.try_state::<Arc<RemoteWebGateway>>() else {
-        return false;
-    };
-    let now = Utc::now();
-    if gateway.auth.lock().session_is_valid(id, now) {
-        return true;
-    }
-    gateway
-        .kivio_link
-        .auth()
-        .full_session_is_valid(id, now.timestamp_millis())
-}
-
-pub(crate) type BoxRpcFuture = Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>;
-pub(crate) type ExtensionRpcHandler =
-    Arc<dyn Fn(&AppHandle, &str, &Value) -> Option<BoxRpcFuture> + Send + Sync>;
-
-/// Owns remote access configuration, credentials, multi-device `KivioLinkEngine`,
-/// single-directory ownership lock, and HTTP/WS listener state.
-///
-/// All fields remain strictly private behind domain methods.
-pub struct RemoteWebGateway {
-    root: PathBuf,
-    app_data_dir: PathBuf,
-    auth: Mutex<AuthStore>,
-    /// Serializes durable `auth.json` writes so `auth` is never held across `fsync`.
-    persist_lock: Mutex<()>,
-    config: Mutex<RemoteWebConfig>,
-    lifecycle: tokio::sync::Mutex<()>,
-    runtime: Mutex<GatewayRuntime>,
-    events: broadcast::Sender<Arc<ChatProtocolEvent>>,
-    kivio_link: Arc<KivioLinkEngine>,
-    ownership: Mutex<Option<(ServerOwnershipGuard, &'static str)>>,
-    peer_router: Mutex<Option<axum::Router>>,
-    hooks_router: Mutex<Option<axum::Router>>,
-    extension_rpc: Mutex<Option<ExtensionRpcHandler>>,
-}
-
-#[derive(Default)]
-struct GatewayRuntime {
-    bound_addr: Option<SocketAddr>,
-    last_error: Option<String>,
-    listener: Option<RunningListener>,
-    active_ws_sessions: HashMap<Uuid, ActiveDevice>,
-}
-
-struct RunningListener {
-    shutdown: CancellationToken,
-    task: tokio::task::JoinHandle<()>,
-    _mdns: Option<crate::kivio_link::discovery::LanMdnsAdvertiser>,
-}
-
-struct ActiveDevice {
-    count: usize,
-    revoked: watch::Sender<Option<&'static str>>,
-}
-
-struct Connection {
-    gateway: Arc<RemoteWebGateway>,
-    app: Option<AppHandle>,
-    session: Uuid,
-    revoked: watch::Receiver<Option<&'static str>>,
-}
-
-impl Drop for Connection {
-    fn drop(&mut self) {
-        {
-            let mut runtime = self.gateway.runtime.lock();
-            if let Some(device) = runtime.active_ws_sessions.get_mut(&self.session) {
-                device.count -= 1;
-                if device.count == 0 {
-                    runtime.active_ws_sessions.remove(&self.session);
-                }
-            }
-        }
-        self.gateway.notify_changed(self.app.as_ref());
-    }
-}
-
-fn derive_app_data_dir(root: &Path) -> PathBuf {
-    if root.file_name().is_some_and(|name| name == "remote_web") {
-        if let Some(parent) = root.parent() {
-            return parent.to_path_buf();
-        }
-    }
-    root.to_path_buf()
-}
-
-impl RemoteWebGateway {
-    pub(crate) fn load_owned(
-        owner: ServerOwnershipGuard,
-        mode: &'static str,
-    ) -> Result<Self, AuthError> {
-        let shell = ShellStateStore::open(&owner).map_err(AuthError::Storage)?;
-        let gateway = Self::load_with_shell(owner.state_dir().join("remote_web"), shell)?;
-        owner.write_permit().check().map_err(AuthError::Storage)?;
-        gateway.attach_ownership_guard(owner, mode);
-        Ok(gateway)
-    }
-
-    #[cfg(test)]
-    fn load(root: PathBuf) -> Result<Self, AuthError> {
-        let shell = ShellStateStore::open_isolated(&derive_app_data_dir(&root))
-            .map_err(AuthError::Storage)?;
-        Self::load_with_shell(root, shell)
-    }
-
-    fn load_with_shell(root: PathBuf, shell: ShellStateStore) -> Result<Self, AuthError> {
-        let app_data_dir = derive_app_data_dir(&root);
-        let (auth, config) = AuthStore::load_or_init(&root)?;
-        let default_label = {
-            let host = auth::hostname();
-            let trimmed = host.trim();
-            if trimmed.is_empty() || trimmed == "host" {
-                "Kivio Host".to_owned()
-            } else {
-                trimmed.to_owned()
-            }
-        };
-        let kivio_link = KivioLinkEngine::load(app_data_dir.clone(), default_label, shell)
-            .map_err(AuthError::Storage)?;
-        Ok(Self {
-            root,
-            app_data_dir,
-            auth: Mutex::new(auth),
-            persist_lock: Mutex::new(()),
-            config: Mutex::new(config),
-            lifecycle: tokio::sync::Mutex::default(),
-            runtime: Mutex::default(),
-            events: broadcast::channel(256).0,
-            kivio_link,
-            ownership: Mutex::new(None),
-            peer_router: Mutex::new(None),
-            hooks_router: Mutex::new(None),
-            extension_rpc: Mutex::new(None),
-        })
-    }
-
-    pub fn app_data_dir(&self) -> &Path {
-        &self.app_data_dir
-    }
-
-    pub fn kivio_link(&self) -> &Arc<KivioLinkEngine> {
-        &self.kivio_link
-    }
-
-    fn attach_ownership_guard(&self, guard: ServerOwnershipGuard, mode: &'static str) {
-        self.kivio_link.auth().bind_owner(guard.owner_id());
-        *self.ownership.lock() = Some((guard, mode));
-    }
-
-    fn check_ownership(&self) -> Result<(), String> {
-        let owner = self.ownership.lock();
-        match owner.as_ref() {
-            Some((guard, _)) => guard.write_permit().check(),
-            // Test gateways use an isolated in-memory backend without a Tauri host.
-            #[cfg(test)]
-            None => Ok(()),
-            #[cfg(not(test))]
-            None => Err("The host has released its data directory".into()),
-        }
-    }
-
-    /// Local RPC clients discover this listener through the durable descriptor.
-    /// Bind alone cannot make the daemon ready.
-    fn publish_bound_runtime(&self, addr: SocketAddr) -> Result<HostWritePermit, String> {
-        let owner = self.ownership.lock();
-        let (guard, mode) = owner
-            .as_ref()
-            .ok_or("The host has released its data directory")?;
-        guard.publish_runtime(
-            &addr.ip().to_string(),
-            addr.port(),
-            self.kivio_link.descriptor_service().environment_id(),
-            mode,
-            env!("CARGO_PKG_VERSION"),
-        )?;
-        Ok(guard.write_permit())
-    }
-
-    pub fn bound_addr(&self) -> Option<SocketAddr> {
-        self.runtime.lock().bound_addr
-    }
-
-    pub fn is_running(&self) -> bool {
-        self.runtime.lock().bound_addr.is_some()
-    }
-
-    pub fn should_auto_start(&self) -> bool {
-        let config = self.config.lock();
-        (config.enabled && config.auto_start) || self.kivio_link.connector().snapshot().enabled
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn set_peer_router(&self, router: axum::Router) {
-        *self.peer_router.lock() = Some(router);
-    }
-
-    pub(crate) fn peer_router(&self) -> Option<axum::Router> {
-        self.peer_router.lock().clone()
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn set_hooks_router(&self, router: axum::Router) {
-        *self.hooks_router.lock() = Some(router);
-    }
-
-    pub(crate) fn hooks_router(&self) -> Option<axum::Router> {
-        self.hooks_router.lock().clone()
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn set_extension_rpc_handler(&self, handler: ExtensionRpcHandler) {
-        *self.extension_rpc.lock() = Some(handler);
-    }
-
-    pub(crate) fn try_dispatch_extension_rpc(
-        &self,
-        app: &AppHandle,
-        cmd: &str,
-        args: &Value,
-    ) -> Option<BoxRpcFuture> {
-        let handler = self.extension_rpc.lock().clone()?;
-        handler(app, cmd, args)
-    }
-
-    pub fn snapshot(&self, now: DateTime<Utc>) -> RemoteWebSnapshot {
-        let config = self.config.lock().clone();
-        let auth = self.auth.lock();
-        let (bound_addr, last_error, active_ws_count, mut sessions) = {
-            let runtime = self.runtime.lock();
-            (
-                runtime.bound_addr,
-                runtime.last_error.clone(),
-                runtime
-                    .active_ws_sessions
-                    .values()
-                    .map(|device| device.count)
-                    .sum(),
-                auth.sessions(now, |id| runtime.active_ws_sessions.contains_key(&id)),
-            )
-        };
-        let master_token_masked = auth.master_token_masked();
-        drop(auth);
-
-        let dpop_sessions = {
-            let runtime = self.runtime.lock();
-            self.kivio_link
-                .auth()
-                .dpop_sessions_snapshot(now.timestamp_millis(), |id| {
-                    runtime.active_ws_sessions.contains_key(&id)
-                })
-        };
-        if !dpop_sessions.is_empty() {
-            sessions.extend(dpop_sessions);
-            sessions.sort_by_key(|s| std::cmp::Reverse(s.last_seen_at));
-        }
-
-        let network = auth::detect_network_info(&config, bound_addr.map(|addr| addr.port()));
-        RemoteWebSnapshot {
-            config,
-            running: bound_addr.is_some(),
-            bound_addr: bound_addr.map(|addr| addr.to_string()),
-            last_error,
-            active_ws_count,
-            master_token_masked,
-            sessions,
-            network,
-        }
-    }
-
-    pub fn emit_snapshot(&self, app: &AppHandle) {
-        let _ = self.publish_snapshot(app);
-    }
-
-    fn publish_snapshot(&self, app: &AppHandle) -> RemoteWebSnapshot {
-        let snapshot = self.snapshot(Utc::now());
-        let _ = app.emit(CHANGED_EVENT, &snapshot);
-        snapshot
-    }
-
-    fn notify_changed(&self, app: Option<&AppHandle>) {
-        if let Some(app) = app {
-            self.publish_snapshot(app);
-        }
-    }
-
-    pub async fn primary_local_info(&self) -> PrimaryLocalBootstrap {
-        let bound = self.runtime.lock().bound_addr;
-        let descriptor = self.kivio_link.descriptor_service().descriptor(bound).await;
-        let port = bound.map_or(self.config.lock().port, |addr| addr.port());
-        PrimaryLocalBootstrap {
-            environment_id: descriptor.environment_id.clone(),
-            label: descriptor.label.clone(),
-            http_base_url: format!("http://127.0.0.1:{port}"),
-            ws_base_url: format!("ws://127.0.0.1:{port}"),
-            reused_daemon: false,
-            descriptor: Some(descriptor),
-        }
-    }
-
-    /// Returns the currently bound port if listening, or the configured stable port otherwise.
-    pub fn active_or_configured_port(&self) -> u16 {
-        self.runtime
-            .lock()
-            .bound_addr
-            .map(|a| a.port())
-            .filter(|p| *p != 0)
-            .unwrap_or_else(|| self.config.lock().port)
-    }
-
-    /// Ensures the gateway is actively listening on its configured stable port (default 3773)
-    /// so `tailscale serve --bg http://127.0.0.1:<port>` stays valid across restarts.
-    pub async fn ensure_stable_port_for_tailscale(
-        self: &Arc<Self>,
-        app: &AppHandle,
-    ) -> Result<u16, String> {
-        let mut cfg = self.config.lock().clone();
-        if cfg.port == 0 {
-            cfg.port = 3773;
-        }
-        let current_bound = self.runtime.lock().bound_addr;
-        let already_stable =
-            cfg.enabled && current_bound.is_some_and(|addr| addr.port() == cfg.port);
-        if !already_stable {
-            cfg.enabled = true;
-            cfg.auto_start = true;
-            self.apply_config(app, cfg.clone())
-                .await
-                .map_err(|e| e.to_string())?;
-        }
-        let bound = self.runtime.lock().bound_addr.ok_or_else(|| {
-            self.runtime
-                .lock()
-                .last_error
-                .clone()
-                .unwrap_or_else(|| "Failed to start local Remote Web listener".to_owned())
-        })?;
-        Ok(bound.port())
-    }
-
-    /// Starts an internal loopback HTTP/WS listener on demand (e.g. when Desktop enables
-    /// `Kivio Link` or requests `PrimaryLocal` info) without changing LAN exposure.
-    pub async fn ensure_loopback_started(self: &Arc<Self>, app: &AppHandle) {
-        let _guard = self.lifecycle.lock().await;
-        if self.runtime.lock().bound_addr.is_some() {
-            return;
-        }
-        let mut cfg = self.config.lock().clone();
-        cfg.enabled = true;
-        if cfg.bind_mode != RemoteWebBindMode::Lan {
-            cfg.port = 0;
-        }
-        self.reconcile_listener(app, &cfg).await;
-    }
-
-    /// Starts the gateway explicitly with `config` (used by headless `kivio up`).
-    pub async fn start_with_override_config(
-        self: &Arc<Self>,
-        app: &AppHandle,
-        config: RemoteWebConfig,
-    ) -> Result<SocketAddr, String> {
-        let app_for_kivio_link = app.clone();
-        self.kivio_link
-            .connector()
-            .set_snapshot_listener(Arc::new(move |snap| {
-                crate::kivio_link::commands::emit_kivio_link_snapshot(&app_for_kivio_link, &snap);
-            }));
-        let _guard = self.lifecycle.lock().await;
-        *self.config.lock() = config.clone();
-        self.reconcile_listener(app, &config).await;
-        let runtime = self.runtime.lock();
-        if let Some(addr) = runtime.bound_addr {
-            Ok(addr)
-        } else {
-            Err(runtime
-                .last_error
-                .clone()
-                .unwrap_or_else(|| "Failed to bind Remote Web listener".into()))
-        }
-    }
-
-    async fn start(self: &Arc<Self>, app: &AppHandle) {
-        let _guard = self.lifecycle.lock().await;
-        let mut config = self.config.lock().clone();
-        if (config.enabled && config.auto_start) || self.kivio_link.connector().snapshot().enabled {
-            if !config.enabled {
-                config.enabled = true;
-                config.bind_mode = RemoteWebBindMode::Loopback;
-                config.port = 0;
-            }
-            self.reconcile_listener(app, &config).await;
-            self.notify_changed(Some(app));
-        }
-    }
-
-    async fn apply_config(
-        self: &Arc<Self>,
-        app: &AppHandle,
-        config: RemoteWebConfig,
-    ) -> Result<RemoteWebSnapshot, AuthError> {
-        let _guard = self.lifecycle.lock().await;
-        let root = self.root.clone();
-        let config = tokio::task::spawn_blocking(move || auth::save_config(&root, config))
-            .await
-            .map_err(|error| AuthError::Storage(format!("Save Remote Web config: {error}")))??;
-        *self.config.lock() = config.clone();
-        self.reconcile_listener(app, &config).await;
-        Ok(self.publish_snapshot(app))
-    }
-
-    async fn reconcile_listener(self: &Arc<Self>, app: &AppHandle, config: &RemoteWebConfig) {
-        let addr = SocketAddr::from((config.bind_mode.address(), config.port));
-        if config.enabled && config.port != 0 && self.runtime.lock().bound_addr == Some(addr) {
-            return;
-        }
-        self.stop_listener().await;
-        self.runtime.lock().last_error = None;
-        if !config.enabled {
-            return;
-        }
-
-        let result = async {
-            let listener = TcpListener::bind(addr).await?;
-            let bound_addr = listener.local_addr()?;
-            let permit = self
-                .publish_bound_runtime(bound_addr)
-                .map_err(std::io::Error::other)?;
-            let shutdown = CancellationToken::new();
-
-            // Periodically record 5-minute uptime slots while the server is active.
-            let uptime_dir = self.app_data_dir.clone();
-            let uptime_cancel = shutdown.clone();
-            tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(Duration::from_millis(SLOT_MILLIS as u64));
-                loop {
-                    tokio::select! {
-                        _ = uptime_cancel.cancelled() => break,
-                        _ = ticker.tick() => {
-                            let dir = uptime_dir.clone();
-                            let permit = permit.clone();
-                            let _ = tokio::task::spawn_blocking(move || {
-                                if permit.check().is_ok() {
-                                    let _ = save_uptime_slot(&dir, Utc::now().timestamp_millis());
-                                }
-                            }).await;
-                        }
-                    }
-                }
-            });
-
-            let task = tokio::spawn(server::serve(
-                listener,
-                Arc::clone(self),
-                backend::HostBackend(app.clone()),
-                server::debug_dist(),
-                Some(app.clone()),
-                shutdown.clone(),
-            ));
-            let mdns = if !bound_addr.ip().is_loopback() {
-                let desc = self.kivio_link.descriptor_service();
-                let env_id = desc.environment_id().to_owned();
-                let label = desc.default_label().to_owned();
-                let platform = desc.platform().clone();
-                let port = bound_addr.port();
-                crate::kivio_link::discovery::LanMdnsAdvertiser::start(
-                    &env_id,
-                    &label,
-                    port,
-                    &platform.os,
-                    platform.machine.as_deref(),
-                    None,
-                )
-                .ok()
-            } else {
-                None
-            };
-            let mut runtime = self.runtime.lock();
-            runtime.bound_addr = Some(bound_addr);
-            runtime.listener = Some(RunningListener {
-                shutdown,
-                task,
-                _mdns: mdns,
-            });
-            Ok::<_, std::io::Error>(())
-        }
-        .await;
-        if let Err(error) = result {
-            self.runtime.lock().last_error = Some(format!("Could not listen on {addr}: {error}"));
-        }
-    }
-
-    async fn stop(&self, app: &AppHandle) -> Option<ServerOwnershipGuard> {
-        let _guard = self.lifecycle.lock().await;
-        self.kivio_link.shutdown().await;
-        self.stop_listener().await;
-        let owner = self.ownership.lock().take().map(|(guard, _)| guard);
-        self.notify_changed(Some(app));
-        owner
-    }
-
-    async fn stop_listener(&self) {
-        let listener = {
-            let mut runtime = self.runtime.lock();
-            runtime.bound_addr = None;
-            runtime.listener.take()
-        };
-        if let Some(RunningListener {
-            shutdown,
-            mut task,
-            _mdns,
-        }) = listener
-        {
-            drop(_mdns);
-            shutdown.cancel();
-            if tokio::time::timeout(Duration::from_secs(3), &mut task)
-                .await
-                .is_err()
-            {
-                task.abort();
-                let _ = task.await;
-            }
-        }
-    }
-
-    fn observe_protocol(&self, event: &ChatProtocolEvent) {
-        if self.events.receiver_count() > 0 {
-            let _ = self.events.send(Arc::new(event.clone()));
-        }
-        self.kivio_link
-            .connector()
-            .observe_protocol_for_awareness(event);
-
-        // Record sidebar/shell state transitions (skipping per-token stream deltas).
-        let now_secs = Utc::now().timestamp();
-        match event {
-            ChatProtocolEvent::Run(env) => {
-                let (event_type, is_subagent_created, patch_payload) = match &env.event {
-                    ChatRunEvent::RunStarted { .. } => (
-                        "conversation.run_started",
-                        false,
-                        json!({
-                            "id": env.conversation_id,
-                            "conversationId": env.conversation_id,
-                            "runId": env.run_id,
-                            "isRunning": true,
-                            "status": "running",
-                            "updatedAt": now_secs,
-                        }),
-                    ),
-                    ChatRunEvent::RunCompleted { withdrawn, .. } => {
-                        let mut payload = json!({
-                            "id": env.conversation_id,
-                            "conversationId": env.conversation_id,
-                            "runId": env.run_id,
-                            "isRunning": false,
-                            "status": "idle",
-                        });
-                        if *withdrawn != Some(true) {
-                            payload["updatedAt"] = json!(now_secs);
-                        }
-                        ("conversation.run_completed", false, payload)
-                    }
-                    ChatRunEvent::RunFailed { .. } => (
-                        "conversation.run_failed",
-                        false,
-                        json!({
-                            "id": env.conversation_id,
-                            "conversationId": env.conversation_id,
-                            "runId": env.run_id,
-                            "isRunning": false,
-                            "status": "idle",
-                            "updatedAt": now_secs,
-                        }),
-                    ),
-                    ChatRunEvent::RunCancelled { .. } => (
-                        "conversation.run_cancelled",
-                        false,
-                        json!({
-                            "id": env.conversation_id,
-                            "conversationId": env.conversation_id,
-                            "runId": env.run_id,
-                            "isRunning": false,
-                            "status": "idle",
-                            "updatedAt": now_secs,
-                        }),
-                    ),
-                    ChatRunEvent::ToolApprovalRequested { .. } => (
-                        "conversation.approval_requested",
-                        false,
-                        json!({
-                            "id": env.conversation_id,
-                            "conversationId": env.conversation_id,
-                            "isRunning": true,
-                            "status": "waiting_for_approval",
-                            "updatedAt": now_secs,
-                        }),
-                    ),
-                    ChatRunEvent::SessionConsentRequested => (
-                        "conversation.consent_requested",
-                        false,
-                        json!({
-                            "id": env.conversation_id,
-                            "conversationId": env.conversation_id,
-                            "isRunning": true,
-                            "status": "waiting_for_approval",
-                            "updatedAt": now_secs,
-                        }),
-                    ),
-                    ChatRunEvent::UserPromptRequested { .. } => (
-                        "conversation.input_requested",
-                        false,
-                        json!({
-                            "id": env.conversation_id,
-                            "conversationId": env.conversation_id,
-                            "isRunning": true,
-                            "status": "waiting_for_input",
-                            "updatedAt": now_secs,
-                        }),
-                    ),
-                    ChatRunEvent::SubagentUpdated { status, .. } => (
-                        "conversation.subagent_updated",
-                        status == "started" || status == "running",
-                        json!({
-                            "id": env.conversation_id,
-                            "conversationId": env.conversation_id,
-                            "updatedAt": now_secs,
-                        }),
-                    ),
-                    _ => return,
-                };
-                let _ = self.kivio_link.shell().record_event(
-                    ShellAggregateKind::Conversation,
-                    &env.conversation_id,
-                    event_type,
-                    patch_payload,
-                    false,
-                    is_subagent_created,
-                    false,
-                );
-            }
-            ChatProtocolEvent::Conversation(env) => {
-                let (event_type, is_subagent_transcript, patch_payload) = match &env.event {
-                    ChatConversationEvent::TitleUpdated { title } => (
-                        "conversation.title_updated",
-                        false,
-                        json!({
-                            "id": env.conversation_id,
-                            "conversationId": env.conversation_id,
-                            "title": title,
-                            "revision": env.revision,
-                            "updatedAt": now_secs,
-                        }),
-                    ),
-                    ChatConversationEvent::SubagentActivityAdded => (
-                        "conversation.subagent_activity",
-                        true,
-                        json!({
-                            "id": env.conversation_id,
-                            "conversationId": env.conversation_id,
-                            "revision": env.revision,
-                            "updatedAt": now_secs,
-                        }),
-                    ),
-                    ChatConversationEvent::GoalUpdated { .. } => (
-                        "conversation.goal_updated",
-                        false,
-                        json!({
-                            "id": env.conversation_id,
-                            "conversationId": env.conversation_id,
-                            "revision": env.revision,
-                            "updatedAt": now_secs,
-                        }),
-                    ),
-                    ChatConversationEvent::PlanUpdated { .. } => (
-                        "conversation.plan_updated",
-                        false,
-                        json!({
-                            "id": env.conversation_id,
-                            "conversationId": env.conversation_id,
-                            "revision": env.revision,
-                            "updatedAt": now_secs,
-                        }),
-                    ),
-                    ChatConversationEvent::TodoUpdated { .. } => (
-                        "conversation.todo_updated",
-                        false,
-                        json!({
-                            "id": env.conversation_id,
-                            "conversationId": env.conversation_id,
-                            "revision": env.revision,
-                            "updatedAt": now_secs,
-                        }),
-                    ),
-                    _ => return,
-                };
-                let _ = self.kivio_link.shell().record_event(
-                    ShellAggregateKind::Conversation,
-                    &env.conversation_id,
-                    event_type,
-                    patch_payload,
-                    is_subagent_transcript,
-                    false,
-                    false,
-                );
-            }
-        }
-    }
-
-    fn reveal_master_token(&self) -> String {
-        self.auth.lock().reveal_master_token().to_owned()
-    }
-
-    pub fn resolve_single_dpop_thumbprint(&self) -> Result<String, String> {
-        let now_ms = Utc::now().timestamp_millis();
-        let runtime = self.runtime.lock();
-        self.kivio_link
-            .auth()
-            .single_active_thumbprint(now_ms, |id| runtime.active_ws_sessions.contains_key(&id))
-    }
-
-    pub fn create_pairing(
-        &self,
-        preferred_base_url: Option<&str>,
-    ) -> Result<RemoteWebPairingInfo, String> {
-        self.create_pairing_with_binding(preferred_base_url, None)
-    }
-
-    pub fn create_pairing_with_binding(
-        &self,
-        preferred_base_url: Option<&str>,
-        bound_thumbprint: Option<String>,
-    ) -> Result<RemoteWebPairingInfo, String> {
-        let now = Utc::now();
-        let snapshot = self.snapshot(now);
-        let base = match preferred_base_url {
-            Some(base) => {
-                let url =
-                    url::Url::parse(base.trim()).map_err(|_| "Invalid Remote Web base URL")?;
-                if !matches!(url.scheme(), "http" | "https")
-                    || url.host().is_none()
-                    || !url.username().is_empty()
-                    || url.password().is_some()
-                    || url.query().is_some()
-                    || url.fragment().is_some()
-                {
-                    return Err("Use an HTTP or HTTPS URL for the Remote Web base URL".into());
-                }
-                if url.path() == "/" {
-                    url.origin().ascii_serialization()
-                } else {
-                    format!(
-                        "{}{}",
-                        url.origin().ascii_serialization(),
-                        url.path().trim_end_matches('/')
-                    )
-                }
-            }
-            None if snapshot.config.bind_mode == RemoteWebBindMode::Lan => snapshot
-                .network
-                .lan_urls
-                .into_iter()
-                .next()
-                .unwrap_or(snapshot.network.local_url),
-            None => snapshot.network.local_url,
-        };
-
-        if let Some(bound) = bound_thumbprint {
-            let issued =
-                self.kivio_link
-                    .auth()
-                    .issue_pairing_credential(&base, Some(bound), None, now)?;
-            return Ok(RemoteWebPairingInfo {
-                code: issued.code,
-                expires_at: issued.expires_at,
-                pairing_url: issued.pairing_url,
-                qr_svg: issued.qr_svg,
-                bound_thumbprint: issued.bound_thumbprint,
-            });
-        }
-
-        self.auth
-            .lock()
-            .create_pairing(&base, now)
-            .map_err(|error| error.to_string())
-    }
-
-    pub(super) fn consume_legacy_pairing_or_master(
-        &self,
-        credential: &str,
-        now: DateTime<Utc>,
-    ) -> bool {
-        self.auth.lock().consume_pairing_or_master(credential, now)
-    }
-
-    pub fn disconnect_ws_session(&self, session: Uuid, reason: &'static str) {
-        if let Some(device) = self.runtime.lock().active_ws_sessions.get(&session) {
-            device.revoked.send_replace(Some(reason));
-        }
-    }
-
-    fn verify_session_cookie(&self, raw_token: &str, ip: IpAddr) -> Option<Uuid> {
-        let now = Utc::now();
-        let (session_id, should_flush) = self
-            .auth
-            .lock()
-            .verify_session_cookie_in_memory(raw_token, ip, now);
-        if should_flush {
-            if let Some(_io) = self.persist_lock.try_lock() {
-                let snapshot = self.auth.lock().stored_snapshot();
-                let _ = auth::persist_auth(&self.root, &snapshot);
-            }
-        }
-        session_id
-    }
-
-    fn login(&self, credential: &str, label: &str, ip: IpAddr) -> Result<String, AuthError> {
-        let _io = self.persist_lock.lock();
-        let now = Utc::now();
-        let prepared = self.auth.lock().prepare_login(credential, label, ip, now)?;
-        auth::persist_auth(&self.root, &prepared.candidate)?;
-        let mut auth = self.auth.lock();
-        let (_, token) = auth.commit_login(prepared);
-        // Login can also evict an older device at the session limit.
-        let now_ms = now.timestamp_millis();
-        for (id, device) in &self.runtime.lock().active_ws_sessions {
-            if !auth.session_is_valid(*id, now)
-                && !self.kivio_link.auth().session_is_valid(*id, now_ms)
-            {
-                device.revoked.send_replace(Some("session_expired"));
-            }
-        }
-        Ok(token)
-    }
-
-    fn revoke_session(&self, session: Uuid) -> Result<(), AuthError> {
-        let _ = self
-            .kivio_link
-            .auth()
-            .revoke_dpop_session(session)
-            .map_err(AuthError::Storage)?;
-        let _io = self.persist_lock.lock();
-        let candidate = self.auth.lock().prepare_revoke_session(session);
-        if let Some(candidate) = candidate {
-            auth::persist_auth(&self.root, &candidate)?;
-            let mut auth = self.auth.lock();
-            auth.commit_revoke_session(session);
-        }
-        self.disconnect_ws_session(session, "session_revoked");
-        Ok(())
-    }
-
-    fn reset_master_token(&self) -> Result<(), AuthError> {
-        let _io = self.persist_lock.lock();
-        let candidate = self.auth.lock().prepare_reset_master_token();
-        auth::persist_auth(&self.root, &candidate)?;
-        let mut auth = self.auth.lock();
-        auth.commit_reset_master_token(candidate);
-        let now_ms = Utc::now().timestamp_millis();
-        for (id, device) in &self.runtime.lock().active_ws_sessions {
-            if !self.kivio_link.auth().session_is_valid(*id, now_ms) {
-                device.revoked.send_replace(Some("master_token_reset"));
-            }
-        }
-        Ok(())
-    }
-
-    fn register_connection(
-        self: &Arc<Self>,
-        session: Uuid,
-        app: Option<AppHandle>,
-    ) -> Option<Connection> {
-        let revoked = {
-            let now = Utc::now();
-            let valid_cookie = self.auth.lock().session_is_valid(session, now);
-            let valid_dpop = self
-                .kivio_link
-                .auth()
-                .session_is_valid(session, now.timestamp_millis());
-            if !valid_cookie && !valid_dpop {
-                return None;
-            }
-            let mut runtime = self.runtime.lock();
-            let device = runtime
-                .active_ws_sessions
-                .entry(session)
-                .or_insert_with(|| ActiveDevice {
-                    count: 0,
-                    revoked: watch::channel(None).0,
-                });
-            device.count += 1;
-            device.revoked.subscribe()
-        };
-        self.notify_changed(app.as_ref());
-        Some(Connection {
-            gateway: Arc::clone(self),
-            app,
-            session,
-            revoked,
-        })
-    }
-}
-
-pub(crate) fn install(app: &AppHandle) {
-    let gateway = Arc::clone(app.state::<Arc<RemoteWebGateway>>().inner());
-    let app_for_kivio_link = app.clone();
+/// Attaches the host `RemoteBackend` and snapshot event listeners to `gateway`
+/// so both desktop and headless `kivio up` share one setup.
+pub(crate) fn attach_host_hooks(app: &AppHandle, gateway: &Arc<RemoteWebGateway>) {
+    gateway.set_backend(Arc::new(backend::HostBackend(app.clone())));
+    gateway.install_connector_session_revoker();
+    let app_for_remote = app.clone();
+    gateway.set_snapshot_listener(Arc::new(move |snap| {
+        let _ = app_for_remote.emit(CHANGED_EVENT, snap);
+    }));
+    let app_for_link = app.clone();
     gateway
         .kivio_link()
         .connector()
         .set_snapshot_listener(Arc::new(move |snap| {
-            crate::kivio_link::commands::emit_kivio_link_snapshot(&app_for_kivio_link, &snap);
+            crate::kivio_link::commands::emit_kivio_link_snapshot(&app_for_link, &snap);
         }));
-    let app = app.clone();
+}
+
+// Durable work follows the session that authorized it, even after the
+// controller closes. Never use an open socket as proof of continued access.
+pub(crate) fn full_session_active(app: &AppHandle, id: Uuid) -> bool {
+    app.try_state::<Arc<RemoteWebGateway>>()
+        .is_some_and(|gateway| gateway.full_session_active(id))
+}
+
+pub(crate) fn install(app: &AppHandle) {
+    let gateway = Arc::clone(app.state::<Arc<RemoteWebGateway>>().inner());
+    attach_host_hooks(app, &gateway);
     crate::host::async_runtime::spawn(async move {
-        gateway.start(&app).await;
+        gateway.start().await;
     });
 }
 
@@ -959,15 +57,16 @@ pub(crate) fn shutdown(app: &AppHandle) -> Option<ServerOwnershipGuard> {
         crate::host::async_runtime::block_on(client.shutdown());
     }
     let gateway = app.try_state::<Arc<RemoteWebGateway>>()?;
-    crate::host::async_runtime::block_on(gateway.stop(app))
+    crate::host::async_runtime::block_on(gateway.stop())
 }
 
 pub(crate) fn observe_protocol<R: crate::host::Runtime>(
     app: &AppHandle<R>,
     event: &ChatProtocolEvent,
+    summary: Option<kivio_host_core::chat_protocol::ChatConversationRunSummary>,
 ) {
     if let Some(gateway) = app.try_state::<Arc<RemoteWebGateway>>() {
-        gateway.observe_protocol(event);
+        gateway.observe_protocol_with_summary(event, summary);
     }
 }
 
@@ -979,9 +78,10 @@ fn build_shell_row_for_item(
     let queue = app.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>();
     let parent_conversation_id = queue.as_ref().and_then(|q| q.delegation_owner(&item.id));
     let is_subagent = parent_conversation_id.is_some();
-    let is_running = app
+    let run_summary = app
         .try_state::<crate::state::AppState>()
-        .is_some_and(|st| st.chat_runtime().has_active_reply(&item.id));
+        .map(|st| st.chat_protocol().conversation_run_summary(&item.id))
+        .unwrap_or_default();
     let is_pinned = item.pinned || pinned_group_ids.contains(&item.id);
     let extra = serde_json::to_value(item).ok();
     crate::kivio_link::shell::ShellConversationRow {
@@ -992,8 +92,10 @@ fn build_shell_row_for_item(
         bot_id: item.bot_id.clone(),
         parent_conversation_id,
         is_subagent,
-        is_running,
+        is_running: run_summary.is_running,
+        wait_kind: run_summary.wait_kind.map(str::to_owned),
         is_pinned,
+        archived: item.archived,
         unread: queue.is_some_and(|q| q.is_marked_unread(&item.id)),
         updated_at: item.updated_at,
         created_at: item.created_at,
@@ -1003,26 +105,126 @@ fn build_shell_row_for_item(
     }
 }
 
+/// Reconciles any conversations (`isRunning: true`) or bots (`runningCount > 0`)
+/// left running in `shell_state.sqlite` across an unclean host exit or restart
+/// before new turns begin.
+pub(crate) async fn reconcile_shell_after_startup(
+    app: &AppHandle,
+    gateway: &Arc<RemoteWebGateway>,
+) {
+    match gateway
+        .kivio_link()
+        .shell()
+        .stale_running_conversation_ids()
+    {
+        Ok(stale_ids) if !stale_ids.is_empty() => {
+            let mut wanted = std::collections::HashSet::new();
+            for stale_id in &stale_ids {
+                if kivio_host_core::shell::is_bot_group_seat_conversation_id(stale_id) {
+                    let _ = gateway.kivio_link().shell().record_event(
+                        ShellAggregateKind::Conversation,
+                        stale_id,
+                        "conversation.deleted",
+                        json!({ "id": stale_id, "deleted": true }),
+                        false,
+                        false,
+                        false,
+                    );
+                } else {
+                    wanted.insert(stale_id.clone());
+                }
+            }
+            let existing = if wanted.is_empty() {
+                Vec::new()
+            } else {
+                crate::chat::repository::repository(app)
+                    .list_by_ids(app, wanted)
+                    .await
+                    .unwrap_or_default()
+            };
+            let existing_ids: std::collections::HashSet<String> =
+                existing.iter().map(|item| item.id.clone()).collect();
+            if !existing.is_empty() {
+                record_shell_conversations_upserted(app, &existing);
+            }
+            for missing_id in stale_ids {
+                if kivio_host_core::shell::is_bot_group_seat_conversation_id(&missing_id)
+                    || existing_ids.contains(&missing_id)
+                {
+                    continue;
+                }
+                let _ = gateway.kivio_link().shell().record_event(
+                    ShellAggregateKind::Conversation,
+                    &missing_id,
+                    "conversation.run_cancelled",
+                    json!({
+                        "id": missing_id,
+                        "conversationId": missing_id,
+                        "isRunning": false,
+                        "status": "idle",
+                        "waitKind": null,
+                    }),
+                    false,
+                    false,
+                    false,
+                );
+            }
+        }
+        Ok(_) => {}
+        Err(err) => {
+            eprintln!("Failed to scan stale running shell conversations: {err}");
+        }
+    }
+
+    match gateway.kivio_link().shell().stale_running_bot_ids() {
+        Ok(stale_bot_ids) if !stale_bot_ids.is_empty() => {
+            let Some(bots) = crate::bots::try_service(app) else {
+                return;
+            };
+            let Ok(snapshot) = bots.snapshot() else {
+                return;
+            };
+            let by_id: std::collections::HashMap<&str, &crate::bots::types::BotSummary> = snapshot
+                .bots
+                .iter()
+                .map(|summary| (summary.bot.id.as_str(), summary))
+                .collect();
+            for bot_id in stale_bot_ids {
+                if let Some(summary) = by_id.get(bot_id.as_str()) {
+                    if let Ok(payload) = serde_json::to_value(summary) {
+                        let _ = gateway.kivio_link().shell().record_event(
+                            ShellAggregateKind::Bot,
+                            &bot_id,
+                            "bot.updated",
+                            payload,
+                            false,
+                            false,
+                            true,
+                        );
+                    }
+                } else {
+                    record_shell_bot_deleted(app, &bot_id);
+                }
+            }
+        }
+        Ok(_) => {}
+        Err(err) => {
+            eprintln!("Failed to scan stale running shell bots: {err}");
+        }
+    }
+}
+
 pub(crate) fn record_shell_conversation_upserted(
     app: &AppHandle,
     item: &crate::chat::types::ConversationListItem,
     is_created: bool,
 ) {
+    if kivio_host_core::shell::is_bot_group_seat_conversation_id(&item.id) {
+        return;
+    }
     let Some(gateway) = app.try_state::<Arc<RemoteWebGateway>>() else {
         return;
     };
-    if item.archived {
-        let _ = gateway.kivio_link().shell().record_event(
-            ShellAggregateKind::Conversation,
-            &item.id,
-            "conversation.deleted",
-            json!({ "id": item.id, "deleted": true }),
-            false,
-            false,
-            true,
-        );
-        return;
-    }
     let pinned_group_ids: std::collections::HashSet<String> =
         crate::chat::storage::load_conversation_pins(app)
             .unwrap_or_default()
@@ -1031,7 +233,7 @@ pub(crate) fn record_shell_conversation_upserted(
             .map(|pin| pin.id)
             .collect();
     let row = build_shell_row_for_item(app, item, &pinned_group_ids);
-    let is_subagent_created = is_created && row.is_subagent;
+    let is_subagent_created = is_created && row.is_subagent && !row.archived;
     if let Ok(payload) = serde_json::to_value(&row) {
         let _ = gateway.kivio_link().shell().record_event(
             ShellAggregateKind::Conversation,
@@ -1053,7 +255,11 @@ pub(crate) fn record_shell_conversations_upserted(
     app: &AppHandle,
     items: &[crate::chat::types::ConversationListItem],
 ) {
-    if items.is_empty() {
+    if items.is_empty()
+        || items
+            .iter()
+            .all(|item| kivio_host_core::shell::is_bot_group_seat_conversation_id(&item.id))
+    {
         return;
     }
     let Some(gateway) = app.try_state::<Arc<RemoteWebGateway>>() else {
@@ -1067,34 +273,28 @@ pub(crate) fn record_shell_conversations_upserted(
             .map(|pin| pin.id)
             .collect();
     for item in items {
-        if item.archived {
+        if kivio_host_core::shell::is_bot_group_seat_conversation_id(&item.id) {
+            continue;
+        }
+        let row = build_shell_row_for_item(app, item, &pinned_group_ids);
+        if let Ok(payload) = serde_json::to_value(&row) {
             let _ = gateway.kivio_link().shell().record_event(
                 ShellAggregateKind::Conversation,
-                &item.id,
-                "conversation.deleted",
-                json!({ "id": item.id, "deleted": true }),
+                &row.id,
+                "conversation.updated",
+                payload,
                 false,
                 false,
                 true,
             );
-        } else {
-            let row = build_shell_row_for_item(app, item, &pinned_group_ids);
-            if let Ok(payload) = serde_json::to_value(&row) {
-                let _ = gateway.kivio_link().shell().record_event(
-                    ShellAggregateKind::Conversation,
-                    &row.id,
-                    "conversation.updated",
-                    payload,
-                    false,
-                    false,
-                    true,
-                );
-            }
         }
     }
 }
 
 pub(crate) fn record_shell_conversation_deleted(app: &AppHandle, conversation_id: &str) {
+    if kivio_host_core::shell::is_bot_group_seat_conversation_id(conversation_id) {
+        return;
+    }
     if let Some(gateway) = app.try_state::<Arc<RemoteWebGateway>>() {
         let _ = gateway.kivio_link().shell().record_event(
             ShellAggregateKind::Conversation,
@@ -1114,6 +314,9 @@ pub(crate) fn record_shell_conversation_pins_changed(app: &AppHandle, changed: &
     }
     if let Some(gateway) = app.try_state::<Arc<RemoteWebGateway>>() {
         for (cid, is_pinned) in changed {
+            if kivio_host_core::shell::is_bot_group_seat_conversation_id(cid) {
+                continue;
+            }
             let _ = gateway.kivio_link().shell().record_event(
                 ShellAggregateKind::Conversation,
                 cid,
@@ -1124,6 +327,27 @@ pub(crate) fn record_shell_conversation_pins_changed(app: &AppHandle, changed: &
                 true,
             );
         }
+    }
+}
+
+pub(crate) fn record_shell_conversation_unread_changed(
+    app: &AppHandle,
+    conversation_id: &str,
+    unread: bool,
+) {
+    if kivio_host_core::shell::is_bot_group_seat_conversation_id(conversation_id) {
+        return;
+    }
+    if let Some(gateway) = app.try_state::<Arc<RemoteWebGateway>>() {
+        let _ = gateway.kivio_link().shell().record_event(
+            ShellAggregateKind::Conversation,
+            conversation_id,
+            "conversation.patched",
+            json!({ "id": conversation_id, "unread": unread }),
+            false,
+            false,
+            true,
+        );
     }
 }
 
@@ -1242,90 +466,5 @@ pub(crate) fn record_shell_bot_deleted(app: &AppHandle, bot_id: &str) {
 
 #[cfg(test)]
 mod multi_device_tests;
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::net::{IpAddr, Ipv4Addr};
-
-    #[test]
-    fn listener_requires_a_published_descriptor_and_a_live_owner() {
-        use crate::kivio_link::ownership::{
-            read_persisted_server_runtime, SERVER_RUNTIME_JSON_FILE,
-        };
-
-        let dir = tempfile::tempdir().unwrap();
-        let owner = ServerOwnershipGuard::acquire(dir.path()).unwrap();
-        let gateway = RemoteWebGateway::load_owned(owner, "headless").unwrap();
-        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 3773));
-        let path = dir.path().join(SERVER_RUNTIME_JSON_FILE);
-        std::fs::create_dir(&path).unwrap();
-        assert!(gateway.publish_bound_runtime(addr).is_err());
-        std::fs::remove_dir(&path).unwrap();
-        let permit = gateway.publish_bound_runtime(addr).unwrap();
-        let runtime = read_persisted_server_runtime(dir.path()).unwrap().unwrap();
-        assert_eq!(runtime.port, addr.port());
-        assert_eq!(runtime.mode, "headless");
-        drop(gateway.ownership.lock().take());
-        assert!(permit.check().is_err());
-        assert!(gateway.publish_bound_runtime(addr).is_err());
-        assert!(!path.exists());
-    }
-
-    #[test]
-    fn snapshot_serializes_session_metadata_without_any_credentials() {
-        let dir = tempfile::tempdir().unwrap();
-        let gateway = RemoteWebGateway::load(dir.path().to_owned()).unwrap();
-        let now = Utc::now();
-        let (master, session_id, token) = {
-            let mut auth = gateway.auth.lock();
-            let master = auth.reveal_master_token().to_owned();
-            let (session_id, token) = auth
-                .verify_login(&master, "Phone", IpAddr::V4(Ipv4Addr::LOCALHOST), now)
-                .unwrap();
-            (master, session_id, token)
-        };
-        let snapshot = gateway.snapshot(now);
-        let json = serde_json::to_string(&snapshot).unwrap();
-        assert!(!json.contains(&master));
-        assert!(!json.contains(&token));
-        let fields: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(
-            fields["masterTokenMasked"],
-            format!("kv_****…{}", &master[master.len() - 4..])
-        );
-        assert_eq!(fields["sessions"][0]["sessionId"], session_id.to_string());
-        assert_eq!(fields["sessions"][0]["deviceLabel"], "Phone");
-        assert_eq!(fields["sessions"][0].as_object().unwrap().len(), 7);
-        assert_eq!(fields["running"], false);
-        assert_eq!(fields["config"]["bindMode"], "loopback");
-    }
-
-    #[test]
-    fn snapshot_reports_bound_address_and_multiple_connections_per_device() {
-        let dir = tempfile::tempdir().unwrap();
-        let gateway = RemoteWebGateway::load(dir.path().to_owned()).unwrap();
-        let now = Utc::now();
-        let session_id = {
-            let mut auth = gateway.auth.lock();
-            let master = auth.reveal_master_token().to_owned();
-            auth.verify_login(&master, "Laptop", IpAddr::V4(Ipv4Addr::LOCALHOST), now)
-                .unwrap()
-                .0
-        };
-        {
-            let mut runtime = gateway.runtime.lock();
-            runtime.bound_addr = Some("127.0.0.1:4800".parse().unwrap());
-            let (revoked, _) = watch::channel(None);
-            runtime
-                .active_ws_sessions
-                .insert(session_id, ActiveDevice { count: 2, revoked });
-        }
-        let snapshot = gateway.snapshot(now);
-        assert!(snapshot.running);
-        assert_eq!(snapshot.bound_addr.as_deref(), Some("127.0.0.1:4800"));
-        assert_eq!(snapshot.active_ws_count, 2);
-        assert!(snapshot.sessions[0].online);
-        assert_eq!(snapshot.network.local_url, "http://127.0.0.1:4800");
-    }
-}
+mod policy_matrix_tests;

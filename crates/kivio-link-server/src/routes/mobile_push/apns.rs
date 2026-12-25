@@ -116,14 +116,25 @@ impl Config {
         }
         let token = self.token(cache, now)?;
         let notice = Uuid::parse_str(&event.notice).map_err(|_| invalid())?;
+        let is_dismiss = event.kind == "dismiss";
         Ok(client
             .post(format!("{origin}/3/device/{}", route.endpoint))
             .version(reqwest::Version::HTTP_2)
             .bearer_auth(token)
-            .header("apns-id", notice.to_string())
+            .header(
+                "apns-id",
+                if is_dismiss {
+                    Uuid::new_v4().to_string()
+                } else {
+                    notice.to_string()
+                },
+            )
             .header("apns-topic", &self.bundle_id)
-            .header("apns-push-type", "alert")
-            .header("apns-priority", "10")
+            .header(
+                "apns-push-type",
+                if is_dismiss { "background" } else { "alert" },
+            )
+            .header("apns-priority", if is_dismiss { "5" } else { "10" })
             .header("apns-expiration", (now + ttl).to_string())
             .header("apns-collapse-id", notice.simple().to_string())
             .json(&message(route, event)))
@@ -132,11 +143,19 @@ impl Config {
 
 pub(super) fn valid_device(raw: &str) -> bool {
     (32..=512).contains(&raw.len())
-        && raw.len() % 2 == 0
+        && raw.len().is_multiple_of(2)
         && raw.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn message(route: &Route, event: &Event) -> Value {
+    if event.kind == "dismiss" {
+        return json!({
+            "aps": { "content-available": 1 },
+            "route": route.id,
+            "notice": event.notice,
+            "kind": "dismiss",
+        });
+    }
     let zh = route.zh;
     let body = match event.kind.as_str() {
         "completed" => {

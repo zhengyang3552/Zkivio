@@ -1179,6 +1179,7 @@ test('keeps the target model and effort visible throughout a conversation switch
   await page.addInitScript(() => {
     localStorage.setItem('kivio-chat-dev-conversations', JSON.stringify(['alpha', 'bravo'].map(id => ({
       id, title: id, revision: 1, created_at: 1, updated_at: 2, provider_id: '', model: '',
+      worktree: { path: '/work/' + id },
       agent_runtime: { kind: 'external', externalAgentId: 'codex', externalModel: id, externalReasoning: 'high' },
       messages: [{ id: id + '-question', role: 'user', content: id + ' question', timestamp: 1 }],
     }))))
@@ -1225,11 +1226,10 @@ test('keeps the target model and effort visible throughout a conversation switch
   await expect(page.locator('button[title*="Workspace write"]')).toBeVisible()
   await expect(page.locator('button[title="剩余 75%"]')).toBeVisible()
   await page.evaluate(() => window.finishReplay())
-  await page.waitForFunction(() => window.finishCatalog)
   await expect(pill).toContainText('Model alpha')
   await expect(pill).toContainText('High')
   await expect(pill.locator('.reasoning-shimmer-text')).toHaveCount(0)
-  await page.evaluate(() => { window.finishCatalog(); window.finishDetection() })
+  await page.evaluate(() => { window.finishCatalog?.(); window.finishDetection?.() })
   await expect(pill).toContainText('Model alpha')
 })
 

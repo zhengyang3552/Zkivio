@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, isTauriRuntime, type Settings } from '../../api/tauri'
 import {
   getSettingsCached,
@@ -192,12 +192,21 @@ export function useChatUpdateExperience({
     [allowDevPreview, entries],
   )
 
-  return {
-    activeHighlight: modalState?.entry ?? null,
+  const activeHighlight = modalState?.entry ?? null
+
+  return useMemo(() => ({
+    activeHighlight,
     closeHighlightModal,
     handleHighlightAction,
     markOnboardingFinished,
     resolveReleaseHighlightsLabel,
     openReleaseHighlightsFromAbout,
-  }
+  }), [
+    activeHighlight,
+    closeHighlightModal,
+    handleHighlightAction,
+    markOnboardingFinished,
+    resolveReleaseHighlightsLabel,
+    openReleaseHighlightsFromAbout,
+  ])
 }

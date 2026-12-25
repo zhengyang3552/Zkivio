@@ -19,6 +19,7 @@ enum Mode {
 }
 
 fn catalog(settings: &Settings) -> Vec<ChatToolDefinition> {
+    crate::host_wiring::install_all_hosts();
     let mut tools = crate::mcp::types::list_native_builtin_tool_defs(
         &settings.chat_tools.native_tools,
         crate::mcp::registry::web_search_configured(settings),

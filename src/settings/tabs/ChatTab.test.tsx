@@ -1,6 +1,6 @@
 import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { describe, expect, it, vi, type Mock } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { ChatTab } from './ChatTab'
 
 vi.mock('@tauri-apps/api/path', () => ({
@@ -8,16 +8,14 @@ vi.mock('@tauri-apps/api/path', () => ({
   join: async (...parts: string[]) => parts.join('/'),
 }))
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn() }))
-import { makeSettings, makeProvider } from './testFixtures'
 import { i18n } from '../../components/i18n'
 
 const t = i18n.zh
 
 type Props = Parameters<typeof ChatTab>[0]
 /** 回调字段替换成 vi.fn Mock，测试里才能用 mockClear / mock.calls。 */
-type MockedProps = Omit<Props, 'onUpdateChat' | 'onUpdateVoice' | 'onUpdateNativeTools'> & {
+type MockedProps = Omit<Props, 'onUpdateChat' | 'onUpdateNativeTools'> & {
   onUpdateChat: ReturnType<typeof vi.fn>
-  onUpdateVoice: Mock
   onUpdateNativeTools: ReturnType<typeof vi.fn>
 }
 
@@ -29,7 +27,6 @@ type MockedProps = Omit<Props, 'onUpdateChat' | 'onUpdateVoice' | 'onUpdateNativ
  */
 function renderTab(overrides: Partial<MockedProps> = {}) {
   const props: MockedProps = {
-    settings: makeSettings({ providers: [makeProvider()] }),
     t,
     lang: 'zh',
     chatConfig: {
@@ -47,7 +44,6 @@ function renderTab(overrides: Partial<MockedProps> = {}) {
     chatMaxOutputSourceLabel: '来自模型覆盖',
     chatMaxOutputModelLabel: 'p1 / gpt-4o',
     onUpdateChat: vi.fn(),
-    onUpdateVoice: vi.fn(),
     onUpdateNativeTools: vi.fn(),
     ...overrides,
   }

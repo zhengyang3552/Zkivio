@@ -1,5 +1,5 @@
 import { chatApi } from './api'
-import { kivioMcpInvocation } from './kivioMcpTool'
+import { kivioMcpInvocation } from './centers/kivioMcpTool'
 import { canonicalToolName, isAcpToolCall, toolDisplayArguments, toolRecordRawName } from './segments'
 import { normalizeToolCallStatus } from './toolStatus'
 import type { ChatMessage, ToolCallRecord, TurnDiffFile, TurnDiffSummary } from './types'

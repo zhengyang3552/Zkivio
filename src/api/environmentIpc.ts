@@ -7,7 +7,13 @@ import { listen as nativeListen } from '@tauri-apps/api/event'
 export type { UnlistenFn } from '@tauri-apps/api/event'
 
 export interface DesktopIpc {
-  invoke(cmd: string, args?: InvokeArgs, options?: InvokeOptions, owner?: EnvironmentView): Promise<unknown>
+  invoke(
+    cmd: string,
+    args?: InvokeArgs,
+    options?: InvokeOptions,
+    owner?: EnvironmentView,
+    pinnedOwner?: boolean,
+  ): Promise<unknown>
   isEmbedded: () => boolean
   subscribeRemoteChat: (conversationId: string | null, receive: (payload: unknown) => void) => void
   listen: typeof nativeListen
@@ -25,8 +31,16 @@ export function canUseHostDialogs() {
   return !desktop || desktop.isEmbedded()
 }
 
-export function invoke<T>(...args: Parameters<typeof nativeInvoke>): Promise<T> {
+/**
+ * Explicitly invokes a physical-host or local-admin command on the local desktop host
+ * (never redirected to a remote viewed environment).
+ */
+export function invokeLocalHost<T>(...args: Parameters<typeof nativeInvoke>): Promise<T> {
   return desktop ? desktop.invoke(...args) as Promise<T> : nativeInvoke<T>(...args)
+}
+
+export function invoke<T>(...args: Parameters<typeof nativeInvoke>): Promise<T> {
+  return invokeLocalHost<T>(...args)
 }
 
 // A caller that crosses an await can bind this once before preparing the command.
@@ -42,7 +56,34 @@ export function entityInvokeFor(owner: EnvironmentView): typeof invoke {
   }
 }
 
+export function pinnedEntityInvokeFor(owner: EnvironmentView): typeof invoke {
+  return <T>(...params: Parameters<typeof nativeInvoke>): Promise<T> => {
+    try {
+      return desktop
+        ? (desktop.invoke(params[0], params[1], params[2], owner, true) as Promise<T>)
+        : nativeInvoke<T>(...params)
+    } catch (error) {
+      return Promise.reject(error)
+    }
+  }
+}
+
+let pinnedOwnerStack: EnvironmentView | null = null
+
+export function withPinnedEnvironmentOwner<T>(owner: EnvironmentView, fn: () => T): T {
+  const prev = pinnedOwnerStack
+  pinnedOwnerStack = owner
+  try {
+    return fn()
+  } finally {
+    pinnedOwnerStack = prev
+  }
+}
+
 export function invokeEntity<T>(...args: Parameters<typeof nativeInvoke>): Promise<T> {
+  if (pinnedOwnerStack) {
+    return pinnedEntityInvokeFor(pinnedOwnerStack)<T>(...args)
+  }
   return entityInvokeFor(environmentView())<T>(...args)
 }
 

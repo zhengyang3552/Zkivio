@@ -1,10 +1,10 @@
 import { providerModelLabel } from '../data/modelCatalog'
 import { useModelDatabase } from '../data/useModelDatabase'
 import { useEffect, useMemo, useState } from 'react'
-import { createPortal } from 'react-dom'
 import { ChevronDown, Minus, Plus, RefreshCw, X } from 'lucide-react'
 import type { ModelProvider } from '../api/tauri'
 import { Button, IconButton } from '../components/Button'
+import { Modal } from '../components/Modal'
 import { resolveModelInfo, providerModelDatabaseId } from '../data/modelMatching'
 import { ModelIcon } from '../components/ModelIcon'
 import { Input, SearchInput } from './components'
@@ -110,23 +110,14 @@ export function ProviderModelsPicker({
     setManualOpen(false)
   }
 
-  return createPortal(
-    <div
-      className="kv-modal-backdrop kv-modal-backdrop--portal"
-      data-tauri-drag-region="false"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose()
-      }}
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      className="kv-model-picker"
+      ariaLabelledBy="kv-model-picker-title"
     >
-      <div
-        className="kv kv-modal kv-model-picker"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="kv-model-picker-title"
-        data-tauri-drag-region="false"
-        onMouseDown={(e) => e.stopPropagation()}
-      >
-        <div className="kv-model-picker-header">
+      <div className="kv-model-picker-header">
           <div className="kv-model-picker-title-row">
             <h3 id="kv-model-picker-title" className="kv-model-picker-title">
               {labels.title}
@@ -276,8 +267,6 @@ export function ProviderModelsPicker({
             </ul>
           )}
         </div>
-      </div>
-    </div>,
-    document.body,
+    </Modal>
   )
 }

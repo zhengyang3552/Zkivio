@@ -32,8 +32,8 @@ impl PublicUrlConfig {
     pub fn parse(raw: &str) -> Result<Self, String> {
         ensure_rustls_crypto_provider();
         let normalized = normalize_relay_issuer(raw);
-        let parsed =
-            Url::parse(&normalized).map_err(|e| format!("invalid KIVIO_LINK_PUBLIC_URL '{raw}': {e}"))?;
+        let parsed = Url::parse(&normalized)
+            .map_err(|e| format!("invalid KIVIO_LINK_PUBLIC_URL '{raw}': {e}"))?;
         let scheme = parsed.scheme().to_string();
         let ws_scheme = match scheme.as_str() {
             "https" => "wss".to_string(),
@@ -245,8 +245,8 @@ impl ServerConfig {
             env::var("KIVIO_LINK_SIGNING_KEY_PATH")
                 .unwrap_or_else(|_| "./data/cloud_mint_signing_key.json".to_string()),
         );
-        let public_raw = env::var("KIVIO_LINK_PUBLIC_URL")
-            .unwrap_or_else(|_| format!("http://{bind_addr}"));
+        let public_raw =
+            env::var("KIVIO_LINK_PUBLIC_URL").unwrap_or_else(|_| format!("http://{bind_addr}"));
         let public_url = PublicUrlConfig::parse(&public_raw)?;
 
         let allow_password_auth = parse_bool_env("KIVIO_LINK_ALLOW_PASSWORD_AUTH", false)?;
@@ -254,8 +254,9 @@ impl ServerConfig {
             read_non_empty_env(&["GOOGLE_CLIENT_ID", "KIVIO_LINK_GOOGLE_CLIENT_ID"]);
         let google_client_secret =
             read_non_empty_env(&["GOOGLE_CLIENT_SECRET", "KIVIO_LINK_GOOGLE_CLIENT_SECRET"]);
-        let google_auth_url = read_non_empty_env(&["KIVIO_LINK_GOOGLE_AUTH_URL", "GOOGLE_AUTH_URL"])
-            .unwrap_or_else(|| DEFAULT_GOOGLE_AUTH_URL.to_string());
+        let google_auth_url =
+            read_non_empty_env(&["KIVIO_LINK_GOOGLE_AUTH_URL", "GOOGLE_AUTH_URL"])
+                .unwrap_or_else(|| DEFAULT_GOOGLE_AUTH_URL.to_string());
         let google_token_url =
             read_non_empty_env(&["KIVIO_LINK_GOOGLE_TOKEN_URL", "GOOGLE_TOKEN_URL"])
                 .unwrap_or_else(|| DEFAULT_GOOGLE_TOKEN_URL.to_string());
@@ -267,8 +268,9 @@ impl ServerConfig {
             read_non_empty_env(&["GITHUB_CLIENT_ID", "KIVIO_LINK_GITHUB_CLIENT_ID"]);
         let github_client_secret =
             read_non_empty_env(&["GITHUB_CLIENT_SECRET", "KIVIO_LINK_GITHUB_CLIENT_SECRET"]);
-        let github_auth_url = read_non_empty_env(&["KIVIO_LINK_GITHUB_AUTH_URL", "GITHUB_AUTH_URL"])
-            .unwrap_or_else(|| DEFAULT_GITHUB_AUTH_URL.to_string());
+        let github_auth_url =
+            read_non_empty_env(&["KIVIO_LINK_GITHUB_AUTH_URL", "GITHUB_AUTH_URL"])
+                .unwrap_or_else(|| DEFAULT_GITHUB_AUTH_URL.to_string());
         let github_token_url =
             read_non_empty_env(&["KIVIO_LINK_GITHUB_TOKEN_URL", "GITHUB_TOKEN_URL"])
                 .unwrap_or_else(|| DEFAULT_GITHUB_TOKEN_URL.to_string());

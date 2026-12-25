@@ -340,6 +340,32 @@ pub struct AgentStreamSink<'a> {
     )>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct PendingAttemptDiscard {
+    pub(crate) text_chars: u32,
+    pub(crate) reasoning_chars: u32,
+    pub(crate) segment_ids: Vec<u32>,
+    pub(crate) tool_ids: Vec<String>,
+}
+
+impl PendingAttemptDiscard {
+    pub(crate) fn apply(self, host: &super::context::AgentContext<'_>) {
+        if self.text_chars == 0
+            && self.reasoning_chars == 0
+            && self.segment_ids.is_empty()
+            && self.tool_ids.is_empty()
+        {
+            return;
+        }
+        host.discard_attempt(
+            self.text_chars,
+            self.reasoning_chars,
+            self.segment_ids,
+            self.tool_ids,
+        );
+    }
+}
+
 impl<'a> AgentStreamSink<'a> {
     pub fn new(
         host: &'a super::context::AgentContext<'a>,
@@ -390,12 +416,12 @@ impl<'a> AgentStreamSink<'a> {
         self.host.content(delta, None, self.text_segment.as_ref());
     }
 
-    pub fn discard_attempt(&mut self) {
+    pub(crate) fn take_pending_discard(&mut self) -> PendingAttemptDiscard {
         let mut segment_ids: Vec<u32> = self
             .text_segment
             .iter()
             .chain(self.reasoning_segment.iter())
-            .map(|s| s.id.clone())
+            .map(|s| s.id)
             .collect();
         let mut tool_ids = Vec::new();
         if let Some(tracker) = &self.tool_draft_tracker {
@@ -425,12 +451,16 @@ impl<'a> AgentStreamSink<'a> {
             state.started = false;
         }
         let (_, reasoning) = self.snapshot();
-        self.host.discard_attempt(
-            self.emitted_text_chars,
-            reasoning.chars().count() as u32,
+        PendingAttemptDiscard {
+            text_chars: self.emitted_text_chars,
+            reasoning_chars: reasoning.chars().count() as u32,
             segment_ids,
             tool_ids,
-        );
+        }
+    }
+
+    pub fn discard_attempt(&mut self) {
+        self.take_pending_discard().apply(self.host);
     }
 
     fn handle_text_delta(&mut self, delta: String) {

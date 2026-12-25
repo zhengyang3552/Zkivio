@@ -521,7 +521,7 @@ fn build_chat_prompt_with_segments(
             assistant_snapshot.map_or(&[][..], |assistant| assistant.skill_ids.as_slice());
         let catalog =
             skills::format_catalog_with_preferences(registry, active_skill_id, preferred, |id| {
-                crate::settings::skill_globally_available(chat_tools, id)
+                crate::skills::skill_globally_available(chat_tools, id)
             });
         if !catalog.is_empty() {
             append_context_segment(&mut context, &mut segments, "skills", "Skills", &catalog);
@@ -674,32 +674,6 @@ pub fn merge_context_segments(segments: Vec<ContextUsageSegment>) -> Vec<Context
     merged
 }
 
-/// Count serialized JSON characters without allocating another copy of tool/message content.
-pub(crate) fn context_json_chars(value: &serde_json::Value) -> usize {
-    struct Counter(usize);
-    impl std::io::Write for Counter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            // Count UTF-8 leading bytes; supplementary code points occupy two UTF-16 units.
-            self.0 += bytes
-                .iter()
-                .map(|byte| match byte {
-                    0x00..=0x7f | 0xc0..=0xef => 1,
-                    0xf0..=0xf7 => 2,
-                    _ => 0,
-                })
-                .sum::<usize>();
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut counter = Counter(0);
-    serde_json::to_writer(&mut counter, value)
-        .expect("JSON Value serialization to an infallible character counter");
-    counter.0
-}
-
 pub fn context_segment_color(id: &str) -> Option<&'static str> {
     match id {
         "system_prompt" => Some("#7A7A7A"),
@@ -782,6 +756,7 @@ mod tests {
         mcp_server_ids: Vec<&str>,
         skill_ids: Vec<&str>,
     ) -> ChatAssistantSnapshot {
+        crate::host_wiring::install_all_hosts();
         ChatAssistantSnapshot {
             id: "asst_test".to_string(),
             name: "Test Assistant".to_string(),
@@ -798,6 +773,7 @@ mod tests {
     }
 
     fn test_skill_record(id: &str) -> skills::SkillRecord {
+        crate::host_wiring::install_all_hosts();
         skills::SkillRecord {
             meta: skills::SkillMeta {
                 id: id.to_string(),
@@ -819,6 +795,7 @@ mod tests {
     }
 
     fn test_mcp_tool() -> ChatToolDefinition {
+        crate::host_wiring::install_all_hosts();
         ChatToolDefinition {
             id: "mcp__demo__search".to_string(),
             name: "search".to_string(),
@@ -835,6 +812,7 @@ mod tests {
 
     #[test]
     fn runtime_snapshot_changes_preserve_system_and_replayed_prefix() {
+        crate::host_wiring::install_all_hosts();
         use crate::chat::model::{GenerateOptions, RequestMetadata};
         let registry = skills::SkillRegistry::default();
         let settings = crate::settings::ChatToolsConfig::default();

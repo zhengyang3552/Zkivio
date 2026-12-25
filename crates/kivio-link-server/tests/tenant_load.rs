@@ -43,7 +43,7 @@ fn seed(server: &RunningLinkServer, n: usize) -> Tenant {
         .access_token;
     let id = Uuid::new_v4().to_string();
     let key = Ed25519KeyPair::generate().unwrap();
-    let credential = db
+    let (credential, _) = db
         .upsert_environment_link_and_credential(
             &user.user_id,
             &id,
@@ -55,6 +55,7 @@ fn seed(server: &RunningLinkServer, n: usize) -> Tenant {
             false,
             &json!({"environmentId": id}),
             None,
+            false,
         )
         .unwrap()
         .unwrap();

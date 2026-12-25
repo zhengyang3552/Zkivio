@@ -1,8 +1,11 @@
+[workspace]
+resolver = "2"
+
 [package]
 name = "kivio-agent-sdk"
 version = "0.1.0-alpha.1"
 edition = "2021"
-license = "GPL-3.0-or-later"
+license = "MIT"
 description = "Host-independent agent runtime with Chat, Responses, Anthropic and Gemini providers"
 
 [features]
@@ -22,7 +25,7 @@ chrono = "0.4"
 uuid = { version = "1", features = ["v4"] }
 schemars = "1.2.2"
 jsonschema = { version = "0.60.2", default-features = false }
-reqwest = { version = "0.13", features = ["json", "rustls", "stream"] }
+reqwest = { version = "0.13", features = ["json", "rustls", "stream", "system-proxy"] }
 tokio = { version = "1", features = ["time", "sync", "rt-multi-thread", "macros"] }
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 base64 = { version = "0.22", optional = true }

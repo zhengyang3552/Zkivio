@@ -1,33 +1,25 @@
-import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { X } from 'lucide-react'
 import { getSettingsCached, subscribeSettings } from '../../api/settingsCache'
 import { configureChatProtocolFilter } from '../../api/chatProtocol'
-import { ApprovalCard } from '../ApprovalCard'
-import { AskUserBlock } from '../AskUserBlock'
 import { InputBar } from '../InputBar'
-import { DelegationOrigin } from '../DelegationConversationStatus'
+import { PendingInteractionSlot } from '../PendingInteractionSlot'
+import { DelegationOrigin } from '../subagents/DelegationConversationStatus'
 import { useStreamCoarse } from '../streamingStore'
-import { useBackgroundTaskWait } from '../useBackgroundTaskWait'
-import { SubagentSidebar } from '../AgentHub'
+import { useBackgroundTaskWait } from '../subagents/useBackgroundTaskWait'
+import { SubagentSidebar } from '../subagents/AgentHub'
 import { useDockSubagent } from '../hooks/useDockSubagent'
-import { GoalCard } from '../GoalCard'
-import { composerGoal } from '../goalPresentation'
+import { GoalCard } from '../subagents/GoalCard'
+import { composerGoal } from '../subagents/goalPresentation'
 import { ChatTitlebar } from '../ChatTitlebar'
 import { usesNativeTitlebar } from '../platform'
 import { IconButton } from '../../components/Button'
-import { i18n, LangContext, type Lang } from '../../components/i18n'
-import {
-  isClaudePlanApproval,
-  isCursorPlanApproval,
-  isEnterPlanApproval,
-  ordinaryToolApprovalActions,
-  PLAN_APPROVAL_ACTIONS,
-  toolApprovalTitle,
-} from '../toolApproval'
+import { ensureLocale, isLocaleLoaded, LangContext, useLocale, type Lang } from '../../components/i18n'
 import { getPopoutConversationId } from './popoutRoutes'
 import { PopoutTitlebar } from './PopoutTitlebar'
 import { usePopoutSession } from './usePopoutSession'
 import { AppDialogHost } from '../../components/AppDialog'
+import { AsyncQuestionsContext } from '../asyncQuestionsContext'
 import { BotDirectHistoryProvider, BotDirectHistorySurface } from '../bots/BotDirectHistory'
 
 const popoutConversationId = getPopoutConversationId()
@@ -49,84 +41,6 @@ type ChatPopoutProps = {
   onContentReady?: () => void
 }
 
-function PopoutPendingSlot({
-  session,
-}: {
-  session: ReturnType<typeof usePopoutSession>
-}): ReactNode {
-  const {
-    pendingToolConfirm,
-    pendingSessionConsent,
-    pendingUserPrompt,
-    pendingUserPromptRecord,
-    userPromptDraft,
-    toolConfirmError,
-    sessionConsentError,
-    toolConfirmSubmitting,
-    sessionConsentSubmitting,
-    resolveToolConfirm,
-    resolveSessionConsent,
-    dismissUserPrompt,
-  } = session
-  if (!pendingToolConfirm && !pendingSessionConsent && !pendingUserPrompt) return null
-  return (
-    <div className="shrink-0 px-4">
-      <div className="mx-auto w-full max-w-4xl">
-        {pendingUserPrompt && pendingUserPromptRecord && (
-          <AskUserBlock
-            variant="docked"
-            key={pendingUserPrompt.interactionId}
-            toolCall={pendingUserPromptRecord}
-            draftStorage={userPromptDraft}
-            interactionId={pendingUserPrompt.interactionId}
-            onResolved={dismissUserPrompt}
-          />
-        )}
-        {pendingToolConfirm && (
-          <ApprovalCard
-            key={pendingToolConfirm.interactionId}
-            title={toolApprovalTitle(pendingToolConfirm)}
-            subtitle={`${pendingToolConfirm.source}${pendingToolConfirm.serverId ? ` · ${pendingToolConfirm.serverId}` : ''}`}
-            detail={pendingToolConfirm.argumentsPreview}
-            error={toolConfirmError}
-            actions={isClaudePlanApproval(pendingToolConfirm)
-              ? [
-                { label: '拒绝 / 让它改', disabled: toolConfirmSubmitting, onSelect: () => { void resolveToolConfirm(false) } },
-                ...PLAN_APPROVAL_ACTIONS.map((action, index) => ({
-                  label: action.label,
-                  primary: index === PLAN_APPROVAL_ACTIONS.length - 1,
-                  disabled: toolConfirmSubmitting,
-                  onSelect: () => { void resolveToolConfirm(true, false, action.mode) },
-                })),
-              ]
-              : isCursorPlanApproval(pendingToolConfirm)
-                ? [
-                  { label: '拒绝 / 让它改', disabled: toolConfirmSubmitting, onSelect: () => { void resolveToolConfirm(false) } },
-                  { label: '批准', primary: true, disabled: toolConfirmSubmitting, onSelect: () => { void resolveToolConfirm(true) } },
-                ]
-              : isEnterPlanApproval(pendingToolConfirm)
-                ? [
-                  { label: '不用，直接做', disabled: toolConfirmSubmitting, onSelect: () => { void resolveToolConfirm(false) } },
-                  { label: '进入计划模式', primary: true, disabled: toolConfirmSubmitting, onSelect: () => { void resolveToolConfirm(true) } },
-                ]
-                : ordinaryToolApprovalActions(pendingToolConfirm, toolConfirmSubmitting, resolveToolConfirm)}
-          />
-        )}
-        {pendingSessionConsent && (
-          <ApprovalCard
-            title="允许本次会话使用文件和命令工具？"
-            error={sessionConsentError}
-            actions={[
-              { label: '拒绝', disabled: sessionConsentSubmitting, onSelect: () => { void resolveSessionConsent(false) } },
-              { label: '允许本次会话', primary: true, disabled: sessionConsentSubmitting, onSelect: () => { void resolveSessionConsent(true) } },
-            ]}
-          />
-        )}
-      </div>
-    </div>
-  )
-}
-
 function ChatPopoutBody({
   conversationId,
   lang,
@@ -134,6 +48,7 @@ function ChatPopoutBody({
   conversationId: string
   lang: Lang
 }) {
+  const t = useLocale(lang)
   const session = usePopoutSession(conversationId, lang)
   const { streaming, streamFrozen } = useStreamCoarse()
   const stopBackgroundWait = useBackgroundTaskWait(streaming || streamFrozen || !session.conversation ? null : conversationId, lang)
@@ -178,30 +93,41 @@ function ChatPopoutBody({
           {session.streamError}
         </div>
       )}
-      {session.hookWarning && (
-        <div className="flex items-start gap-2 px-4 pt-2">
-          <div className="flex min-w-0 flex-1 items-start gap-2 rounded-md bg-amber-50 px-2.5 py-1.5 text-[11px] leading-4 text-amber-700 dark:bg-amber-400/10 dark:text-amber-200">
-            <span className="min-w-0 flex-1">
-              {i18n[lang].chatHookFailed
-                .replace('{name}', session.hookWarning.hookName || session.hookWarning.event)
-                .replace('{event}', session.hookWarning.event)}
-              {` — ${session.hookWarning.message}`}
-            </span>
-            <IconButton
-              size="xs"
-              variant="ghost"
-              label={i18n[lang].chatHookDismiss}
-              onClick={session.dismissHookWarning}
-            >
-              <X size={12} />
-            </IconButton>
+      {session.hookWarning && (() => {
+        const hookText = `${t.chatHookFailed
+          .replace('{name}', session.hookWarning.hookName || session.hookWarning.event)
+          .replace('{event}', session.hookWarning.event)} · ${session.hookWarning.message}`
+        return (
+          <div className="flex items-center gap-2 px-4 pt-2">
+            <div className="flex min-w-0 flex-1 items-center gap-2 rounded-md bg-amber-50 px-2.5 py-1.5 text-[11px] leading-4 text-amber-700 dark:bg-amber-400/10 dark:text-amber-200">
+              <span className="min-w-0 flex-1 truncate whitespace-nowrap" title={hookText}>
+                {hookText}
+              </span>
+              <IconButton
+                size="xs"
+                variant="ghost"
+                label={t.chatHookDismiss}
+                onClick={session.dismissHookWarning}
+              >
+                <X size={12} />
+              </IconButton>
+            </div>
           </div>
-        </div>
-      )}
+        )
+      })()}
       <Suspense fallback={<MessageListLoading />}>
         <MessageList key={conversationId} {...session.messageListProps} waitingForBackgroundTasks={Boolean(stopBackgroundWait)} />
       </Suspense>
-      <PopoutPendingSlot session={session} />
+      {!session.cancellingInteractions && (
+        <PendingInteractionSlot
+          snapshot={session.interactionSnapshot}
+          activeAgentRuntime={session.runtime}
+          onResolveToolConfirm={session.resolvePendingToolConfirm}
+          onResolveSessionConsent={session.resolveSessionConsent}
+          onDismissUserPrompt={session.dismissPendingUserPrompt}
+          onPersistApprovedSandbox={session.persistApprovedExternalSandbox}
+        />
+      )}
       <InputBar {...session.inputBarProps} onStopBackgroundWait={stopBackgroundWait}
         goalSlot={visibleGoal && (
           <GoalCard
@@ -216,6 +142,7 @@ function ChatPopoutBody({
   )
 
   return (
+    <AsyncQuestionsContext.Provider value={session.asyncQuestionsValue}>
     <BotDirectHistoryProvider botId={session.conversation?.bot_id ?? session.conversation?.botId ?? null} conversationId={conversationId}
       onOpenTopic={session.messageListProps.onOpenConversation}>
     <div className={`chat-window-shell${usesNativeTitlebar ? ' chat-window-shell--native-titlebar' : ''}`}>
@@ -231,6 +158,7 @@ function ChatPopoutBody({
       </div>
     </div>
     </BotDirectHistoryProvider>
+    </AsyncQuestionsContext.Provider>
   )
 }
 
@@ -249,12 +177,29 @@ export default function ChatPopout({ onContentReady }: ChatPopoutProps) {
   }, [onContentReady])
 
   useEffect(() => {
+    let active = true
+    let gen = 0
+    const applyLang = (nextLang: Lang) => {
+      const current = ++gen
+      if (isLocaleLoaded(nextLang)) {
+        setLang(nextLang)
+        return
+      }
+      void ensureLocale(nextLang).catch(() => {}).then(() => {
+        if (active && current === gen) setLang(nextLang)
+      })
+    }
     void getSettingsCached().then((settings) => {
-      setLang((settings.settingsLanguage as Lang) || 'zh')
+      applyLang((settings.settingsLanguage as Lang) || 'zh')
     }).catch(() => {})
-    return subscribeSettings((next) => {
-      setLang((next.settingsLanguage as Lang) || 'zh')
+    const unsubscribe = subscribeSettings((next) => {
+      applyLang((next.settingsLanguage as Lang) || 'zh')
     })
+    return () => {
+      active = false
+      gen += 1
+      unsubscribe()
+    }
   }, [])
 
   if (!popoutConversationId) {

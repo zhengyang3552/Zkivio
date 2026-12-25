@@ -18,7 +18,7 @@ fn parallel_discovery_during_reconnect() {
         let user = db
             .upsert_oauth_identity_user("github", &id, &format!("{id}@example.invalid"), None, None)
             .unwrap();
-        let cred = db
+        let (cred, _) = db
             .upsert_environment_link_and_credential(
                 &user.user_id,
                 &id,
@@ -30,6 +30,7 @@ fn parallel_discovery_during_reconnect() {
                 false,
                 &descriptor,
                 None,
+                false,
             )
             .unwrap()
             .unwrap();

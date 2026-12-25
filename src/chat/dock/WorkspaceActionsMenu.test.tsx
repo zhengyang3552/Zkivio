@@ -49,11 +49,11 @@ vi.mock('./useGitBadge', () => ({
     return { ...mocks.badge, applyMutationState: mocks.applyMutationState, refresh: mocks.refresh }
   },
 }))
-vi.mock('../useBackgroundTasks', () => ({ useBackgroundTasks: () => mocks.tasks, stopBackgroundTask: mocks.stopBackgroundTask }))
-vi.mock('../useSubagentRoster', () => ({ useSubagentRoster: () => ({ roster: mocks.roster, refresh: vi.fn() }) }))
-vi.mock('../AgentAvatar', () => ({ AgentAvatar: () => null }))
-vi.mock('../AgentProgress', async (importOriginal) => ({
-  ...await importOriginal<typeof import('../AgentProgress')>(),
+vi.mock('../subagents/useBackgroundTasks', () => ({ useBackgroundTasks: () => mocks.tasks, stopBackgroundTask: mocks.stopBackgroundTask }))
+vi.mock('../subagents/useSubagentRoster', () => ({ useSubagentRoster: () => ({ roster: mocks.roster, refresh: vi.fn() }) }))
+vi.mock('../subagents/AgentAvatar', () => ({ AgentAvatar: () => null }))
+vi.mock('../subagents/AgentProgress', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../subagents/AgentProgress')>(),
   AgentStatus: () => null,
 }))
 vi.mock('../api', () => ({ chatApi: { getBranches: mocks.getBranches, generateCommitMessage: mocks.generateCommitMessage } }))

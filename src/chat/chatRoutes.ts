@@ -16,6 +16,7 @@ export { isChatSettingsPath } from './routeCodec'
  * （会破坏 React Fast Refresh，见 settings/memoryLayers.ts 的同类处理）。
  */
 
+/** @deprecated 助手页已迁入设置 → 助手；保留判定用于旧 `#chat/assistants` 重定向。 */
 export function isChatAssistantCenterPath(path: string): boolean {
   return chatRouteKind(path) === 'assistants'
 }
@@ -24,12 +25,10 @@ export function isChatOnboardingRoute(path: string): boolean {
   return chatRouteKind(path) === 'onboarding'
 }
 
-/** @deprecated 技能页已迁入设置 → 插件；保留判定用于旧 `#chat/skill` 重定向。 */
 export function isChatSkillCenterPath(path: string): boolean {
   return chatRouteKind(path) === 'skill'
 }
 
-/** @deprecated 插件市场已迁入设置 → 插件；保留判定用于旧 `#chat/plugins` 与 `#chat/plugins/{id}` 重定向。 */
 export function isChatPluginCenterPath(path: string): boolean {
   return chatRouteKind(path) === 'plugins'
 }
@@ -76,12 +75,41 @@ export function isChatKnowledgeCenterPath(path: string): boolean {
   return chatRouteKind(path) === 'knowledge'
 }
 
+/** 已移除的阅读/扩展页：仅保留旧链接识别，回退到聊天。 */
 export function isChatReadingPath(path: string): boolean {
   return chatRouteKind(path) === 'reading'
 }
 
+export function isChatExtensionsPath(path: string): boolean {
+  return chatRouteKind(path) === 'extensions'
+}
+
 export function isChatNotesPath(path: string): boolean {
   return chatRouteKind(path) === 'notes'
+}
+
+export function isChatBotGroupsPath(path: string): boolean {
+  return chatRouteKind(path) === 'groups'
+}
+
+export function getRouteBotGroup(path = hashPath()): { groupId: string; threadId: string | null } | null {
+  if (!path.startsWith('chat/groups/')) return null
+  const rest = path.slice('chat/groups/'.length)
+  if (!rest) return null
+  const parts = rest.split('/').filter(Boolean)
+  if (parts.length === 0 || parts.length > 2) return null
+  try {
+    const groupId = decodeURIComponent(parts[0])
+    const threadId = parts[1] ? decodeURIComponent(parts[1]) : null
+    return groupId ? { groupId, threadId } : null
+  } catch {
+    return null
+  }
+}
+
+export function botGroupHash(groupId: string, threadId?: string | null): string {
+  const base = `#${encodeChatRouteId('chat/groups/', groupId)}`
+  return threadId ? `${base}/${encodeURIComponent(threadId)}` : base
 }
 
 export function isChatMediaPath(path: string): boolean {
@@ -122,13 +150,14 @@ export function setHash(next: string): void {
 }
 
 /** 扩展中心页导航高亮：只跟当前 view 走，设置页不算。 */
-export type ChatExtensionsNavItem = 'extensions' | `extension:${string}` | 'assistants' | 'skill' | 'mcp' | 'knowledge' | 'notes' | 'reading' | 'tasks' | 'plugins' | 'media'
+export type ChatExtensionsNavItem = 'assistants' | 'skill' | 'mcp' | 'knowledge' | 'notes' | 'tasks' | 'plugins' | 'media'
 
 export function extensionsNavItemForView(chatView: string): ChatExtensionsNavItem | null {
+  if (chatView === 'plugins') return 'plugins'
+  if (chatView === 'skill') return 'skill'
+  if (chatView === 'mcp') return 'mcp'
   if (chatView === 'media') return 'media'
-  if (chatView === 'assistants') return 'assistants'
   if (chatView === 'knowledge') return 'knowledge'
-  if (chatView === 'reading') return 'reading'
   if (chatView === 'notes') return 'notes'
   if (chatView === 'automations' || chatView === 'schedules') return 'tasks'
   return null
@@ -152,4 +181,8 @@ export function scheduleRunsHash(): string {
 
 export function workspaceBoardHash(): string {
   return '#chat/schedules/workspaces'
+}
+
+export function pluginCenterHash(pluginId?: string | null): string {
+  return pluginId ? `#${encodeChatRouteId('chat/plugins/', pluginId)}` : '#chat/plugins'
 }

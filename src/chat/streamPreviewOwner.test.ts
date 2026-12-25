@@ -387,6 +387,84 @@ describe('stream preview owner', () => {
     owner.dispose()
   })
 
+  it('rejects a subagent display event without an active snapshot without creating a ghost streaming snapshot', () => {
+    const owner = createStreamPreviewOwner()
+    owner.activate('a')
+    const result = owner.projectDisplay({
+      kind: 'subagent',
+      payload: {
+        parentConversationId: 'a',
+        parentRunId: 'run-orphan',
+        parentToolCallId: 'tool-missing',
+        taskId: 'task-1',
+        name: 'worker',
+        depth: 1,
+        status: 'running',
+      },
+    })
+    expect(result).toEqual({ accepted: false })
+    expect(owner.summary('a')).toBeNull()
+    expect(owner.isStreaming('a')).toBe(false)
+    owner.activate('a')
+    expect(getCoarse().streaming).toBe(false)
+    owner.dispose()
+  })
+
+  it('routes group status, subagent, and userPrompt events to their column without creating a shadowing single snapshot', () => {
+    const owner = createStreamPreviewOwner()
+    owner.activate('a')
+    beginGroup('a', 'group-a', [{ providerId: 'p1', model: 'm1' }, { providerId: 'p2', model: 'm2' }])
+    owner.begin('a', 100, 'group')
+    owner.receive({ ...packet('a', 'run-1', 'text_delta', 'arm1'), messageId: 'arm-1' })
+
+    const statusOk = owner.projectDisplay({
+      kind: 'status',
+      payload: { conversationId: 'a', runId: 'run-1', note: 'Retrying' },
+    })
+    expect(statusOk).toEqual({ accepted: true })
+    expect(getActiveGroup('a')?.columns[0].statusNote).toBe('Retrying')
+    expect(owner.summary('a')).toBeNull()
+
+    const promptOk = owner.projectDisplay({
+      kind: 'userPrompt',
+      payload: {
+        conversationId: 'a',
+        runId: 'run-1',
+        messageId: 'arm-1',
+        interactionId: 'int-1',
+        toolCallId: 'ask-1',
+        name: 'ask_user',
+        source: 'native',
+        prompt: { question: 'Proceed?' } as never,
+      },
+    })
+    expect(promptOk).toEqual({ accepted: true })
+    expect(getActiveGroup('a')?.columns[0].toolCalls.some((tc) => tc.id === 'ask-1')).toBe(true)
+    expect(owner.summary('a')).toBeNull()
+
+    const unmatchedSubagent = owner.projectDisplay({
+      kind: 'subagent',
+      payload: {
+        parentConversationId: 'a',
+        parentRunId: 'run-unknown',
+        parentToolCallId: 'tool-missing',
+        taskId: 'task-1',
+        name: 'worker',
+        depth: 1,
+        status: 'running',
+      },
+    })
+    expect(unmatchedSubagent).toEqual({ accepted: false })
+    expect(owner.summary('a')).toBeNull()
+
+    // Re-activating must still render the group rather than a stray single snapshot.
+    owner.activate(null)
+    owner.activate('a')
+    expect(getCoarse().streaming).toBe(true)
+    expect(getSnapshot().toolCalls).toHaveLength(0)
+    owner.dispose()
+  })
+
   it('disposal cancels presentation callbacks without ending a backend run', () => {
     const owner = createStreamPreviewOwner()
     owner.activate('a')

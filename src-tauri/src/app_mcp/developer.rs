@@ -17,7 +17,6 @@ use crate::{
     external_agents::{spawn::AgentChild, workspace::resolve_loaded_cwd},
 };
 
-pub(crate) mod device;
 mod github;
 
 macro_rules! developer_tools {
@@ -62,10 +61,6 @@ developer_tools! {
     PullRequestMerge => ("pull_request_merge", true, "Merge a GitHub pull request only if its head matches expectedHeadSha."),
     CiLogs => ("ci_logs", false, "Read the tail of GitHub Actions CI job logs for a GitHub pull request."),
     CiRerun => ("ci_rerun", true, "Rerun GitHub Actions CI jobs for a GitHub pull request."),
-    DeviceList => ("device_list", false, "List local Android devices/emulators and iOS Simulators for the Kivio Device panel."),
-    DeviceOpen => ("device_open", true, "Open a local Android device/emulator or iOS Simulator for this conversation and return its bound control command; prefer device_* over raw adb/xcrun simctl UI steps."),
-    DeviceScreenshot => ("device_screenshot", false, "Capture a PNG from a device opened by this conversation."),
-    DeviceClose => ("device_close", true, "Close this conversation's device selection and optionally shut down its emulator or simulator."),
 }
 
 pub(super) fn definitions(writable: bool, allow_watches: bool) -> impl Iterator<Item = Value> {
@@ -88,18 +83,11 @@ pub(super) fn find(name: &str) -> Option<DeveloperTool> {
 }
 
 impl DeveloperTool {
-    fn is_device(self) -> bool {
-        matches!(
-            self,
-            Self::DeviceList | Self::DeviceOpen | Self::DeviceScreenshot | Self::DeviceClose
-        )
-    }
-
     fn definition(self) -> Value {
         let (name, write, description) = self.metadata();
         json!({
             "name": name, "description": description,
-            "inputSchema": if self.is_device() { device::schema(self) } else { github::schema(self) },
+            "inputSchema": github::schema(self),
             "annotations": {"readOnlyHint": !write, "openWorldHint": true},
         })
     }
@@ -163,22 +151,13 @@ impl DeveloperTool {
             conversation_id,
             project_id: project.as_ref().map(|project| project.id.as_str()),
         };
-        let repo = if self.is_device() {
-            None
-        } else {
-            let repo = github::Repository::resolve(&cwd).await?;
-            repo.validate_scope(arguments, conversation_id, context.project_id)?;
-            Some(repo)
-        };
+        let repo = github::Repository::resolve(&cwd).await?;
+        repo.validate_scope(arguments, conversation_id, context.project_id)?;
         if write {
             let mut details = arguments.clone();
-            if let Some(repo) = &repo {
-                details["repository"] = json!(repo.slug);
-                if let Some(branch) = repo.branch() {
-                    details["branch"] = json!(branch);
-                }
-            } else {
-                details["hostId"] = json!("local");
+            details["repository"] = json!(repo.slug);
+            if let Some(branch) = repo.branch() {
+                details["branch"] = json!(branch);
             }
             details["cwd"] = json!(cwd);
             if context.project_id != source_project_id.as_deref() {
@@ -208,28 +187,21 @@ impl DeveloperTool {
                     return Err("The target project changed during approval".into());
                 }
             }
-            if let Some(repo) = &repo {
-                if github::Repository::resolve(&cwd).await? != *repo {
-                    return Err(
-                        "The GitHub repository or local branch changed during approval".into(),
-                    );
-                }
+            if github::Repository::resolve(&cwd).await? != repo {
+                return Err("The GitHub repository or local branch changed during approval".into());
             }
         }
-        let result = match repo {
-            Some(repo) if matches!(self, Self::PullRequestWatch | Self::PullRequestUnwatch) => {
-                let result =
-                    github::watch::change(app, self, &context, &repo, grant, arguments, None)
-                        .await?;
-                if self == Self::PullRequestWatch {
-                    app.state::<super::KivioServer>().resume_developer(app);
-                }
-                Ok(result.into())
+        let result = if matches!(self, Self::PullRequestWatch | Self::PullRequestUnwatch) {
+            let result =
+                github::watch::change(app, self, &context, &repo, grant, arguments, None).await?;
+            if self == Self::PullRequestWatch {
+                app.state::<super::KivioServer>().resume_developer(app);
             }
-            Some(repo) => github::call(self, &context, &repo, arguments)
+            Ok(result.into())
+        } else {
+            github::call(self, &context, &repo, arguments)
                 .await
-                .map(Into::into),
-            None => device::call(app, self, &context, arguments).await,
+                .map(Into::into)
         };
         if result.is_ok()
             && matches!(

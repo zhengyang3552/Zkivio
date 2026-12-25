@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as nativeDialog from '@tauri-apps/plugin-dialog'
 import { ProjectCreateDialog } from './ProjectCreateDialog'
+import { ProjectDialog } from './ProjectDialog'
 
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn() }))
 
@@ -12,6 +13,7 @@ beforeAll(() => {
 
 beforeEach(() => {
   window.localStorage.clear()
+  delete document.documentElement.dataset.remoteWeb
   vi.mocked(nativeDialog.open).mockReset()
 })
 
@@ -112,5 +114,60 @@ describe('ProjectCreateDialog', () => {
     await user.click(screen.getByRole('button', { name: '返回' }))
     await user.click(screen.getByRole('option', { name: /新建空白文件夹/ }))
     expect(screen.queryByText('项目名称已存在')).not.toBeInTheDocument()
+  })
+
+  it('allows entering host rootPath and parent directory manually in Remote Web without native folder dialog', async () => {
+    document.documentElement.dataset.remoteWeb = '1'
+    const user = userEvent.setup()
+    const onCreate = vi.fn()
+    render(<ProjectCreateDialog onCreate={onCreate} onClose={vi.fn()} />)
+
+    // 1. Choosing "local folder" opens the folder step with a manual host path input
+    await user.click(screen.getByRole('option', { name: /打开本地文件夹/ }))
+    expect(nativeDialog.open).not.toHaveBeenCalled()
+    const folderInput = screen.getByLabelText('项目文件夹')
+    await user.type(folderInput, '/srv/repos/kivio-web')
+    expect(screen.getByLabelText('项目名称')).toHaveValue('kivio-web')
+    await user.click(screen.getByRole('button', { name: '创建项目' }))
+    expect(onCreate).toHaveBeenCalledWith({
+      kind: 'local',
+      name: 'kivio-web',
+      rootPath: '/srv/repos/kivio-web',
+    })
+
+    // 2. Creating a blank folder allows typing parentDir manually
+    await user.click(screen.getByRole('button', { name: '返回' }))
+    await user.click(screen.getByRole('option', { name: /新建空白文件夹/ }))
+    await user.type(screen.getByLabelText('项目名称'), 'demo-app')
+    await user.type(screen.getByLabelText('存放位置'), '/srv/workspaces')
+    await user.click(screen.getByRole('button', { name: '创建项目' }))
+    expect(onCreate).toHaveBeenLastCalledWith({
+      kind: 'local',
+      name: 'demo-app',
+      rootPath: '/srv/workspaces/demo-app',
+      ensureRootDir: true,
+    })
+  })
+})
+
+describe('ProjectDialog', () => {
+  it('allows editing rootPath manually in Remote Web when native folder dialogs are unavailable', async () => {
+    document.documentElement.dataset.remoteWeb = '1'
+    const user = userEvent.setup()
+    const onSave = vi.fn()
+    render(
+      <ProjectDialog
+        project={{ id: 'p1', name: 'Remote Repo', root_path: '/srv/old', created_at: 1, updated_at: 1 }}
+        onSave={onSave}
+        onClose={vi.fn()}
+      />,
+    )
+
+    const rootInput = screen.getByRole('textbox', { name: /项目文件夹/ })
+    expect(rootInput).toHaveValue('/srv/old')
+    await user.clear(rootInput)
+    await user.type(rootInput, '/srv/new-repo')
+    await user.click(screen.getByRole('button', { name: '保存' }))
+    expect(onSave).toHaveBeenCalledWith('Remote Repo', '/srv/new-repo')
   })
 })

@@ -130,6 +130,7 @@ pub enum AgentEventKind<'a> {
         phase: &'a str,
         trigger: Option<&'a str>,
         boundary: Option<CompactionFact<'a>>,
+        error: Option<&'a str>,
     },
     MessageEnded {
         round: u32,

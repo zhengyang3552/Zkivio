@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { BotSummary } from '../api/botContracts'
 import { invokeOnEnvironment } from '../environment-runtime/public/index'
-import type { DeviceDirectory } from './DeviceWorkbenchData'
+import type { DeviceDirectory } from './devices/DeviceWorkbenchData'
 import { chatApi } from './api'
 import { ConversationSearchDialog } from './ConversationSearchDialog'
 import type { ChatProject, ChatSet, ConversationListItem, ConversationSearchHit } from './types'
@@ -315,5 +315,80 @@ describe('ConversationSearchDialog', () => {
     expect(await screen.findByRole('option', { name: /项目记录/ })).toBeInTheDocument()
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     expect(search).toHaveBeenLastCalledWith('编译', 30, { kind: 'projects', project_ids: [projectKivio.id] })
+  })
+
+  it('keeps backend search results stable across generating/waiting churn in non-active scopes and refreshes in active scope', async () => {
+    const user = userEvent.setup()
+    const pinnedConv = makeConversation({ id: 'conv_pinned', title: '置顶会话', pinned: true })
+    const activeConv = makeConversation({ id: 'conv_active_1', title: '活跃会话 1' })
+    const activeConv2 = makeConversation({ id: 'conv_active_2', title: '活跃会话 2' })
+    const pinnedHit: ConversationSearchHit = {
+      ...makeConversation({ id: 'conv_pinned_hit', title: '置顶命中结果', pinned: true }),
+      match_field: 'content',
+      match_snippet: '包含关键词 report',
+    }
+    const activeHit: ConversationSearchHit = {
+      ...makeConversation({ id: 'conv_active_1', title: '活跃命中结果' }),
+      match_field: 'content',
+      match_snippet: '包含关键词 report',
+    }
+    const search = vi.mocked(chatApi.searchConversations).mockImplementation(async (_q, _limit, scope) => {
+      if (scope?.kind === 'pinned') return [pinnedHit]
+      if (scope?.kind === 'ids') return [activeHit]
+      return []
+    })
+
+    const baseProps = {
+      conversations: [pinnedConv, activeConv, activeConv2],
+      projects: [],
+      sets: [],
+      bots: [],
+      onSelectConversation: vi.fn(),
+      onClose: vi.fn(),
+    }
+
+    const { rerender } = render(
+      <ConversationSearchDialog
+        {...baseProps}
+        generatingConversationIds={new Set(['conv_active_1'])}
+        waitingConversations={new Map()}
+      />,
+    )
+
+    await user.click(screen.getByRole('button', { name: /置顶/ }))
+    await user.type(screen.getByRole('combobox'), 'report')
+    expect(await screen.findByText('置顶命中结果')).toBeInTheDocument()
+    expect(search).toHaveBeenCalledTimes(1)
+    expect(search).toHaveBeenLastCalledWith('report', 30, { kind: 'pinned' })
+
+    // Re-rendering with fresh generating/waiting collections while in 'pinned' scope must NOT wipe results or re-search.
+    rerender(
+      <ConversationSearchDialog
+        {...baseProps}
+        generatingConversationIds={new Set(['conv_active_1', 'conv_active_2'])}
+        waitingConversations={new Map([['conv_active_2', 'approval']])}
+      />,
+    )
+    expect(screen.getByText('置顶命中结果')).toBeInTheDocument()
+    await new Promise((resolve) => setTimeout(resolve, 220))
+    expect(search).toHaveBeenCalledTimes(1)
+
+    // Switching to 'active' scope queries the active IDs, and changes to active IDs DO refresh the search.
+    await user.click(screen.getByRole('button', { name: /运行中/ }))
+    expect(await screen.findByRole('option', { name: /活跃会话 1/ })).toBeInTheDocument()
+    expect(search).toHaveBeenCalledTimes(2)
+    expect(search).toHaveBeenLastCalledWith('report', 30, { kind: 'ids', ids: ['conv_active_1', 'conv_active_2'] })
+
+    rerender(
+      <ConversationSearchDialog
+        {...baseProps}
+        generatingConversationIds={new Set(['conv_active_1'])}
+        waitingConversations={new Map()}
+      />,
+    )
+    await waitFor(() => {
+      expect(search).toHaveBeenCalledTimes(3)
+    })
+    expect(search).toHaveBeenLastCalledWith('report', 30, { kind: 'ids', ids: ['conv_active_1'] })
   })
 })

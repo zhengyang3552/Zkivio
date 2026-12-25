@@ -1,6 +1,7 @@
 import { ErrorNotice } from '../components/AppNotice'
 import { Button } from '../components/Button'
 import { chatApi, type ForkConversationOptions } from './api'
+import { readWorkDisclosureChoice, writeWorkDisclosureChoice } from './workDisclosure'
 import { useDockCapabilities } from './dock/useDockCapabilities'
 import { useGitBadge } from './dock/useGitBadge'
 import { ForkWorktreeContext, type ForkWorktreeConfig } from './forkWorktreeContext'
@@ -14,18 +15,18 @@ import {
   observeElementOffset as observeVirtualOffset,
   observeElementRect as observeVirtualRect,
   useVirtualizer,
-  type Range,
+  type Range as VirtualRange,
   type ReactVirtualizerOptions,
   type Virtualizer,
 } from '@tanstack/react-virtual'
 import type { AgentPlanState, ChatMessage, ChatToolArtifact, Conversation, ConversationContextState, DegradedAnswer } from './types'
-import { ExternalSubagentRuntimeContext } from './externalSubagentMember'
+import { ExternalSubagentRuntimeContext } from './subagents/externalSubagentMember'
 import type { QueuedMessage } from './hooks/useMessageQueue'
-import { QueuedMessages } from './QueuedMessages'
+import { QueuedMessages } from './composer/QueuedMessages'
 import { isNativeTaskToolCall, isSubagentTimelineSegment, toolRecordId, userSteerId, userFollowUpId } from './segments'
 import { MessageBubble, type TurnWorkDisclosure } from './MessageBubble'
 import { MessagePromptSenderContext } from './messagePromptSender'
-import { DelegationProjectionContext, isDelegationPending, OpenDelegatedConversation, useDelegationProjection } from './delegation'
+import { DelegationProjectionContext, isDelegationPending, OpenDelegatedConversation, useDelegationProjection } from './subagents/delegation'
 import {
   botDirectMessageRef,
   isRetiredBotRelay,
@@ -35,23 +36,24 @@ import {
   parseBotWorkRequestId,
 } from '../api/botContracts'
 import { hasExplicitOrSubstantiveAnswer, messageBodyText } from './messageBody'
-import { kivioMcpInvocation } from './kivioMcpTool'
+import { kivioMcpInvocation } from './centers/kivioMcpTool'
 import {
   BotDirectReceiptOwners,
   BotDirectReplyTargets,
   BotWorkRequestTargets,
   directMessageReceipt,
   type BotWorkReplyReceiptData,
-} from './mcpActionReceipts'
+} from './centers/mcpActionReceipts'
 import { DegradedAnswerCard } from './DegradedAnswerCard'
 import { MessageGroup } from './MessageGroup'
 import { useMultiAnswerViewMode } from './multiAnswerViewMode'
 import { MessageNavigator } from './ChatMessageNavigator'
-import { ChatHeadingOutline } from './ChatHeadingOutline'
+import { ChatHeadingOutline } from './markdown/ChatHeadingOutline'
 import type { MarkdownOutlineSourceUpdate } from './ChatMarkdown'
-import type { MarkdownHeadingOutlineItem } from './markdownHeadingOutline'
+import type { MarkdownHeadingOutlineItem } from './markdown/markdownHeadingOutline'
 import { MessageContextMenu, type MessageMenuAnchor } from './MessageContextMenu'
 import { AddSelectionToChat } from './AddSelectionToChat'
+import { highlightChatQuoteRange, onChatQuoteSource, resolveChatQuoteRange, type ChatQuoteSource } from './chatQuote'
 import { copyToClipboard } from '../utils/clipboard'
 import { AgentHandoffDivider, TimelineDivider, TurnModelDivider } from './TimelineDivider'
 import { CompactionDivider } from './CompactionDivider'
@@ -60,7 +62,7 @@ import { CompactionSummaryPanel } from './CompactionSummaryPanel'
 import { ContextClearDivider } from './ContextClearDivider'
 import { resolveCompactionBoundaries, type CompactionBoundaryView } from './compactionBoundary'
 import { resolveClearBoundaries, type ContextClearBoundaryView } from './contextClearBoundary'
-import { hasAgentPlanText } from './agentPlan'
+import { hasAgentPlanText } from './subagents/agentPlan'
 import { artifactId } from './artifactPresentation'
 import { assistantTurnSpan, foldMessageGroups, isLastAssistantTurn, occupiedReplyModels } from './messageGroups'
 import {
@@ -276,7 +278,7 @@ type CachedBaseMessageProjection = {
   hasSubagentWorkInHistory: boolean
   botDirectReceiptOwners: Map<string, { messageId: string; toolId: string }>
   botDirectReplyTargets: Map<string, { peerBotId?: string; peerName?: string }>
-  botWorkRequestTargets: Map<string, { sourceConversationId?: string; senderName: string; subject?: string }>
+  botWorkRequestTargets: Map<string, { sourceConversationId?: string; senderName: string; subject?: string; body?: string; createdAt?: number }>
   conversationArtifactsById: Map<string, ChatToolArtifact>
   settledAutoWorkReplies: Map<string, BotWorkReplyReceiptData>
   liveAutoWorkReplies: Map<string, BotWorkReplyReceiptData>
@@ -293,13 +295,15 @@ type SingleMessageBaseFacts = {
   workRequest: {
     reqId: string
     alsoMessageId: boolean
-    target: { sourceConversationId?: string; senderName: string; subject?: string }
+    target: { sourceConversationId?: string; senderName: string; subject?: string; body?: string; createdAt?: number }
     isQuestion: boolean
     sourceConversationId?: string
     senderName: string
+    subject?: string
   } | null
   hasExplicitBotReply: boolean
   hasCompletedNonEmptyAnswer: boolean
+  completedAnswerText?: string
   directReceipts: Array<{ id: string; recipientBotId?: string; peerName?: string; silent: boolean; toolId: string }>
   artifacts: Array<[string, ChatToolArtifact]>
 }
@@ -321,6 +325,7 @@ function getSingleMessageBaseFacts(message: ChatMessage): SingleMessageBaseFacts
   let workRequest: SingleMessageBaseFacts['workRequest'] = null
   let hasExplicitBotReply = false
   let hasCompletedNonEmptyAnswer = false
+  let completedAnswerText: string | undefined
 
   if (message.role === 'user') {
     retiredInBotChat = isRetiredBotRelay(message.content, true)
@@ -346,10 +351,13 @@ function getSingleMessageBaseFacts(message: ChatMessage): SingleMessageBaseFacts
             ...(systemTurn.sourceConversationId ? { sourceConversationId: systemTurn.sourceConversationId } : {}),
             senderName: systemTurn.senderName,
             ...(systemTurn.subject ? { subject: systemTurn.subject } : {}),
+            ...(systemTurn.body ? { body: systemTurn.body } : {}),
+            ...(message.timestamp ? { createdAt: message.timestamp } : {}),
           },
           isQuestion: systemTurn.purpose === 'question',
           sourceConversationId: systemTurn.sourceConversationId,
           senderName: systemTurn.senderName,
+          ...(systemTurn.subject ? { subject: systemTurn.subject } : {}),
         }
       }
     }
@@ -365,6 +373,7 @@ function getSingleMessageBaseFacts(message: ChatMessage): SingleMessageBaseFacts
     if (!outcome || outcome === 'completed') {
       const text = messageBodyText(message).trim()
       hasCompletedNonEmptyAnswer = text.length > 0 && text !== 'NO_REPLY'
+      if (hasCompletedNonEmptyAnswer) completedAnswerText = text
     }
   }
 
@@ -402,6 +411,7 @@ function getSingleMessageBaseFacts(message: ChatMessage): SingleMessageBaseFacts
     workRequest,
     hasExplicitBotReply,
     hasCompletedNonEmptyAnswer,
+    ...(completedAnswerText ? { completedAnswerText } : {}),
     directReceipts,
     artifacts,
   }
@@ -659,7 +669,7 @@ function retainedHtmlIndexes(
   root: HTMLElement | null,
   retention: { layoutKey: string; lastSeen: WeakMap<Element, number> },
   indexByKey: ReadonlyMap<string, number>,
-  range: Range,
+  range: VirtualRange,
 ) {
   if (root?.dataset.chatLayoutKey !== retention.layoutKey) return []
   const frames = root.getElementsByClassName('chat-published-html-frame')
@@ -1122,14 +1132,16 @@ function MessageListBase({
     const seenHistoryGroupIds = new Set<string>()
     const owners = new Map<string, { messageId: string; toolId: string }>()
     const replyTargets = new Map<string, { peerBotId?: string; peerName?: string }>()
-    const workTargets = new Map<string, { sourceConversationId?: string; senderName: string; subject?: string }>()
+    const workTargets = new Map<string, { sourceConversationId?: string; senderName: string; subject?: string; body?: string; createdAt?: number }>()
     const artifacts = new Map(historyArtifacts.map(artifact => [artifactId(artifact), artifact]))
 
     const settledAutoWorkReplies = new Map<string, BotWorkReplyReceiptData>()
     const liveAutoWorkReplies = new Map<string, BotWorkReplyReceiptData>()
-    let activeQuestion: { requestId: string; sourceConversationId?: string; senderName: string } | null = null
+    let activeQuestion: { requestId: string; sourceConversationId?: string; senderName: string; subject?: string } | null = null
     let hasExplicitReply = false
     let lastCompletedAnswerId: string | null = null
+    let lastCompletedAnswerText: string | undefined
+    let lastCompletedAnswerTimestamp: number | undefined
     const flushQuestion = (includeSettledTail: boolean) => {
       if (activeQuestion && !hasExplicitReply && lastCompletedAnswerId) {
         const receipt: BotWorkReplyReceiptData = {
@@ -1137,6 +1149,9 @@ function MessageListBase({
           requestId: activeQuestion.requestId,
           ...(activeQuestion.sourceConversationId ? { targetConversationId: activeQuestion.sourceConversationId } : {}),
           targetConversationTitle: activeQuestion.senderName,
+          ...(activeQuestion.subject ? { subject: activeQuestion.subject } : {}),
+          ...(lastCompletedAnswerText ? { body: lastCompletedAnswerText } : {}),
+          ...(lastCompletedAnswerTimestamp ? { createdAt: lastCompletedAnswerTimestamp } : {}),
         }
         settledAutoWorkReplies.set(lastCompletedAnswerId, receipt)
         if (!includeSettledTail) liveAutoWorkReplies.set(lastCompletedAnswerId, receipt)
@@ -1144,6 +1159,8 @@ function MessageListBase({
       activeQuestion = null
       hasExplicitReply = false
       lastCompletedAnswerId = null
+      lastCompletedAnswerText = undefined
+      lastCompletedAnswerTimestamp = undefined
     }
 
     for (let visibleIndex = 0; visibleIndex < visibleMessages.length; visibleIndex++) {
@@ -1176,12 +1193,17 @@ function MessageListBase({
               requestId: facts.workRequest.reqId,
               sourceConversationId: facts.workRequest.sourceConversationId,
               senderName: facts.workRequest.senderName,
+              ...(facts.workRequest.subject ? { subject: facts.workRequest.subject } : {}),
             }
           }
         }
       } else if (message.role === 'assistant' && activeQuestion) {
         if (facts.hasExplicitBotReply) hasExplicitReply = true
-        if (facts.hasCompletedNonEmptyAnswer) lastCompletedAnswerId = message.id
+        if (facts.hasCompletedNonEmptyAnswer) {
+          lastCompletedAnswerId = message.id
+          lastCompletedAnswerText = facts.completedAnswerText
+          lastCompletedAnswerTimestamp = message.timestamp || undefined
+        }
       }
 
       for (const receipt of facts.directReceipts) {
@@ -1289,13 +1311,14 @@ function MessageListBase({
   const beforeGap = useMemo(() => historyGap
     ? new Set(storedMessages.slice(0, historyGap.start - historyStart).map(message => message.id))
     : null, [historyGap, historyStart, storedMessages])
-  const [turnWorkOverrides, setTurnWorkOverrides] = useState<ReadonlyMap<string, boolean>>(() => new Map())
+  const [turnWorkRevision, setTurnWorkRevision] = useState(0)
   const [temporaryTurnWork, setTemporaryTurnWork] = useState<{ conversationId: typeof conversationId; key: string } | null>(null)
   const [liveTransitionReading, setLiveTransitionReading] = useState<{
     conversationId: typeof conversationId; position: ChatReadingPosition | null
   } | null>(null)
   const liveHasSubagentWork = liveRowActive && !liveGroupId && liveEdges.hasSubagentWork
   const { workByMessageId, liveTurnWork } = useMemo(() => {
+    void turnWorkRevision
     if (!baseProjection.hasSubagentWorkInHistory && !liveHasSubagentWork) {
       return { workByMessageId: EMPTY_WORK_DISCLOSURE_MAP, liveTurnWork: undefined }
     }
@@ -1314,12 +1337,15 @@ function MessageListBase({
         || (!hasSubagentWork && !(includeLive && liveHasSubagentWork))) return
       const key = JSON.stringify([conversationId, userId])
       const active = current && ((streaming && !streamFrozen) || waitingForBackgroundTasks)
-      const choiceKey = includeLive || active ? `${key}:live` : key
-      const open = temporaryTurnWork?.key === key || (turnWorkOverrides.get(choiceKey) ?? (active || rows.some(message =>
-        (message.stream_outcome ?? message.streamOutcome) === 'cancelled')))
+      const choiceId = includeLive || active ? `${userId}:live` : userId
+      const defaultOpen = active || rows.some(message =>
+        (message.stream_outcome ?? message.streamOutcome) === 'cancelled')
+      const open = temporaryTurnWork?.key === key
+        || (readWorkDisclosureChoice(conversationId ?? null, 'turnWork', choiceId) ?? defaultOpen)
       const onOpenChange = (value: boolean) => {
         setTemporaryTurnWork(current => current?.key === key ? null : current)
-        setTurnWorkOverrides(previous => new Map(previous).set(choiceKey, value))
+        writeWorkDisclosureChoice(conversationId ?? null, 'turnWork', choiceId, value, defaultOpen)
+        setTurnWorkRevision(rev => rev + 1)
       }
       const reveal = () => setTemporaryTurnWork({ conversationId, key })
       rows.forEach((message, index) => {
@@ -1368,7 +1394,7 @@ function MessageListBase({
     addTurn(true)
     return { workByMessageId, liveTurnWork }
   }, [baseProjection.hasSubagentWorkInHistory, beforeGap, conversationId, historyMessages, liveGroupId, liveHasSubagentWork, liveRowActive,
-    storedMessages, streamFrozen, streaming, temporaryTurnWork, turnWorkOverrides, waitingForBackgroundTasks])
+    storedMessages, streamFrozen, streaming, temporaryTurnWork, turnWorkRevision, waitingForBackgroundTasks])
 
   // A committed answer adopts its live key for both measurements and React
   // identity. Live and historical rows share a parent in renderTail below.
@@ -1518,6 +1544,7 @@ function MessageListBase({
   const navigatorUnlockRafRef = useRef<number | null>(null)
   const navigatorUnlockGenerationRef = useRef(0)
   const headingNavigationTargetRef = useRef<{ anchorId: string; sourceId: string; targetIndex: number } | null>(null)
+  const clearQuoteHighlightRef = useRef<(() => void) | undefined>(undefined)
 
   // 导航「先渲染再跳」：在当前视口不动的前提下，把目标行附近强制挂进 DOM 测高。
   const [forceMountRenderIndex, setForceMountRenderIndex] = useState<number | null>(null)
@@ -1535,6 +1562,8 @@ function MessageListBase({
     rowOffset: number | null
     readingBlock?: ChatReadingBlock
     focusMessageId?: string
+    quoteSource?: ChatQuoteSource
+    quoteRange?: Range
     frames: number
     stable: number
     jumped: boolean
@@ -2156,7 +2185,7 @@ function MessageListBase({
       }
       return measured
     },
-    rangeExtractor: useCallback((range: Range) => {
+    rangeExtractor: useCallback((range: VirtualRange) => {
       // A fixed row count can mount tens of screens of long answers. Keep up
       // to two viewports on each side, still capped at six rows for short chat.
       const budget = viewportHeight * 2
@@ -2708,8 +2737,26 @@ function MessageListBase({
   ), [contentEl])
 
   const alignViewportToNavigationTarget = useCallback((
-    targetRenderIndex: number | null, rowOffset: number | null = null, readingBlock?: ChatReadingBlock,
+    targetRenderIndex: number | null, rowOffset: number | null = null, readingBlock?: ChatReadingBlock, quoteRange?: Range,
   ) => {
+    if (quoteRange && typeof quoteRange.getBoundingClientRect === 'function') {
+      const el = scrollRef.current
+      const column = quoteRange.startContainer.parentElement?.closest<HTMLElement>('.chat-message-group-col-body')
+      const quoteRect = () => Array.from(quoteRange.getClientRects()).find(rect => rect.width > 0 && rect.height > 0)
+      const rect = quoteRect()
+      if (el && rect) {
+        if (column) {
+          const bounds = column.getBoundingClientRect()
+          if (rect.top < bounds.top || rect.bottom > bounds.bottom) {
+            column.scrollTop += rect.top - bounds.top - HEADING_NAVIGATOR_TOP_INSET_PX
+          }
+        }
+        const top = (quoteRect() ?? rect).top - el.getBoundingClientRect().top
+        const offset = Math.max(0, Math.min(el.scrollHeight - el.clientHeight, el.scrollTop + top - HEADING_NAVIGATOR_TOP_INSET_PX))
+        if (Math.abs(el.scrollTop - offset) > NAVIGATOR_ALIGN_EPSILON_PX) followHandle.scrollToOffset(offset)
+        return true
+      }
+    }
     if (rowOffset !== null) {
       const el = scrollRef.current
       const element = getNavigationRow(targetRenderIndex)
@@ -2793,8 +2840,9 @@ function MessageListBase({
 
   const prepareThenJumpToNavigatorNode = useCallback((
     generation: number,
-    targetRenderIndex: number,
+    targetRenderIndex: number | null,
     focusMessageId?: string,
+    quoteSource?: ChatQuoteSource,
   ) => {
     cancelNavigatorSettle()
     // 准备阶段明确解锁：force-mount 上方行测高需要 shouldAdjust 保住当前画面。
@@ -2816,6 +2864,7 @@ function MessageListBase({
         targetIndex: targetRenderIndex,
         rowOffset: null,
         focusMessageId,
+        quoteSource,
         frames: 0,
         stable: 0,
         jumped: false,
@@ -2831,6 +2880,11 @@ function MessageListBase({
       if (generation !== navigatorSettleGenerationRef.current) return
 
       frames += 1
+
+      if (targetRenderIndex === null) {
+        startHold()
+        return
+      }
 
       const { ready, height } = readNavigatorTargetMetrics(targetRenderIndex)
       if (!ready) {
@@ -2875,8 +2929,7 @@ function MessageListBase({
     }
 
     setNavigationLock(true)
-    alignViewportToNavigationTarget(hold.targetIndex, hold.rowOffset, hold.readingBlock)
-    if (!hold.jumped && hold.focusMessageId) {
+    if (hold.focusMessageId && (!hold.jumped || (hold.quoteSource && !hold.quoteRange))) {
       const target = contentEl?.querySelector<HTMLElement>(
         `[data-message-id="${CSS.escape(hold.focusMessageId)}"]`,
       )
@@ -2889,20 +2942,44 @@ function MessageListBase({
             columns.scrollLeft += column.left - area.left
           }
         }
-        if (target.classList.contains('kv-search-focus-flash')) {
-          target.classList.remove('kv-search-focus-flash')
-          target.getBoundingClientRect()
+        if (hold.quoteSource) {
+          if (!hold.jumped) target.querySelector<HTMLButtonElement>('[data-chat-quote-expand][aria-expanded="false"]')?.click()
+          hold.quoteRange = resolveChatQuoteRange(target, hold.quoteSource)
+          if (hold.quoteRange) {
+            clearQuoteHighlightRef.current?.()
+            clearQuoteHighlightRef.current = highlightChatQuoteRange(hold.quoteRange)
+            if (clearQuoteHighlightRef.current) target.classList.remove('kv-search-focus-flash')
+          }
         }
-        target.classList.add('kv-search-focus-flash')
+        if (!hold.jumped && (!hold.quoteSource || !clearQuoteHighlightRef.current)) {
+          if (target.classList.contains('kv-search-focus-flash')) {
+            target.classList.remove('kv-search-focus-flash')
+            target.getBoundingClientRect()
+          }
+          target.classList.add('kv-search-focus-flash')
+        }
       }
+    }
+    if (!alignViewportToNavigationTarget(hold.targetIndex, hold.rowOffset, hold.readingBlock, hold.quoteRange)
+      && hold.quoteSource && hold.targetIndex === null) {
+      const el = scrollRef.current
+      const target = contentEl?.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(hold.quoteSource.messageId)}"]`)
+      if (el && target) followHandle.scrollToOffset(el.scrollTop + target.getBoundingClientRect().top - el.getBoundingClientRect().top)
     }
     hold.jumped = true
     hold.frames += 1
 
+    if (hold.targetIndex === null) {
+      // Live streaming targets sit outside the virtualized row index; release the
+      // navigation lock immediately once aligned instead of spinning hold frames.
+      endNavigatorSession(hold.generation)
+      return
+    }
+
     const metrics = readNavigatorTargetMetrics(hold.targetIndex, hold.rowOffset, hold.readingBlock)
     const totalSize = virtualizer.getTotalSize()
     const geometryStable = metrics.ready
-      && metrics.offsetPx <= NAVIGATOR_ALIGN_EPSILON_PX
+      && (hold.quoteSource || metrics.offsetPx <= NAVIGATOR_ALIGN_EPSILON_PX)
       && metrics.height === hold.lastHeight
       && totalSize === hold.lastTotalSize
       && hold.lastHeight > 0
@@ -2930,6 +3007,7 @@ function MessageListBase({
     alignViewportToNavigationTarget,
     contentEl,
     endNavigatorSession,
+    followHandle,
     navigatorHoldEpoch,
     readNavigatorTargetMetrics,
     setNavigationLock,
@@ -3004,6 +3082,7 @@ function MessageListBase({
 
   useEffect(() => () => {
     clearNavigatorPrepare()
+    clearQuoteHighlightRef.current?.()
     resetMessageNavigationStore()
   }, [clearNavigatorPrepare])
 
@@ -3011,6 +3090,8 @@ function MessageListBase({
     // 切换会话时清掉上一会话未完成的 settle，避免 eager / force-mount 残留；在 paint 前完成，
     // 新会话首帧不带旧会话的导航高亮、强制挂载行或右键菜单。
     clearNavigatorPrepare()
+    clearQuoteHighlightRef.current?.()
+    clearQuoteHighlightRef.current = undefined
     setTemporaryTurnWork(current => current?.conversationId === conversationId ? current : null)
     resetMessageNavigationStore()
     headingNavigationTargetRef.current = null
@@ -3030,49 +3111,94 @@ function MessageListBase({
     setFocusedGroupAnswer(current => current?.groupId === groupId ? null : current)
     onSetGroupSelection?.(groupId, messageId)
   }, [onSetGroupSelection])
-  const focusedTurnWork = focusMessageId ? workByMessageId.get(focusMessageId) : undefined
-  const focusTargetIndex = useMemo(() => focusMessageId ? historyItems.findIndex(item =>
-    item.key === focusMessageId
-    || (item.kind === 'message' && item.message.id === focusMessageId)
-    || (item.kind === 'group' && item.messages.some(message => message.id === focusMessageId))
-  ) : -1, [focusMessageId, historyItems])
-  const focusWaitingForLive = Boolean(focusMessageId && (
-    (liveItem?.kind === 'streaming' && liveItem.messageId === focusMessageId)
-    || (liveItem?.kind === 'live-group' && liveGroup?.columns.some(column => column.messageId === focusMessageId))
+  const [quoteJump, setQuoteJump] = useState<{
+    conversationId: string; source: ChatQuoteSource; request?: AbortController; loading?: boolean
+  } | null>(null)
+  useEffect(() => {
+    if (!conversationId || !viewportEl) return
+    return onChatQuoteSource(conversationId, source => {
+      if (viewportEl.checkVisibility?.() === false) return false
+      cancelHistoryNavigation()
+      clearNavigatorPrepare()
+      endMessageNavigationHydrate(navigatorSettleGenerationRef.current)
+      pageAnchorRef.current = null
+      clearQuoteHighlightRef.current?.()
+      clearQuoteHighlightRef.current = undefined
+      const loaded = messages.some(message => message.id === source.messageId)
+        || liveMessageId === source.messageId || liveGroup?.columns.some(column => column.messageId === source.messageId)
+      if (!loaded && (historyStart || historyGap) && onFocusHistoryMessage) {
+        const request = new AbortController()
+        historyNavigationRef.current = request
+        setQuoteJump({ conversationId, source, request, loading: true })
+        const finish = () => {
+          if (historyNavigationRef.current === request) historyNavigationRef.current = null
+          setQuoteJump(current => current?.request === request ? { ...current, loading: false } : current)
+        }
+        void Promise.resolve(onFocusHistoryMessage(conversationId, source.messageId, request.signal)).then(finish, finish)
+      } else {
+        setQuoteJump({ conversationId, source })
+      }
+      return true
+    })
+  }, [cancelHistoryNavigation, clearNavigatorPrepare, conversationId, historyGap, historyStart, liveGroup, liveMessageId, messages, onFocusHistoryMessage, viewportEl])
+
+  const currentQuoteJump = quoteJump?.conversationId === conversationId && !quoteJump?.request?.signal.aborted ? quoteJump : null
+  const focusId = currentQuoteJump?.source.messageId ?? focusMessageId
+  const focusedTurnWork = focusId ? workByMessageId.get(focusId) : undefined
+  const focusTargetIndex = useMemo(() => focusId ? historyItems.findIndex(item =>
+    item.key === focusId
+    || (item.kind === 'message' && item.message.id === focusId)
+    || (item.kind === 'group' && item.messages.some(message => message.id === focusId))
+  ) : -1, [focusId, historyItems])
+  const focusWaitingForLive = Boolean(focusId && (
+    (liveItem?.kind === 'streaming' && liveItem.messageId === focusId)
+    || (liveItem?.kind === 'live-group' && liveGroup?.columns.some(column => column.messageId === focusId))
   ))
   useEffect(() => {
-    if (!focusMessageId || !conversationId) {
+    if (!focusId || !conversationId) {
       handledFocusRef.current = null
       return
     }
-    if (handledFocusRef.current?.conversationId === conversationId
-      && handledFocusRef.current.messageId === focusMessageId) return
-    if (focusedTurnWork && (focusReasoning || focusedTurnWork.foldAnswer) && !focusedTurnWork.open) {
+    if (!currentQuoteJump && handledFocusRef.current?.conversationId === conversationId
+      && handledFocusRef.current.messageId === focusId) return
+    const shouldRevealReasoning = !currentQuoteJump && focusReasoning
+    if (focusedTurnWork && (shouldRevealReasoning || focusedTurnWork.foldAnswer) && !focusedTurnWork.open) {
       focusedTurnWork.reveal()
       return
     }
-    if (focusTargetIndex < 0) {
-      if (focusWaitingForLive) return
-      handledFocusRef.current = { conversationId, messageId: focusMessageId }
-      onFocusMessageHandled?.()
+    const quoteLive = currentQuoteJump && focusWaitingForLive && focusTargetIndex < 0
+    if (focusTargetIndex < 0 && !quoteLive) {
+      if (focusWaitingForLive || currentQuoteJump?.loading) return
+      if (currentQuoteJump) {
+        setQuoteJump(null)
+        notifyError(i18n[lang].chatQuoteSourceUnavailable)
+      }
+      if (focusMessageId === focusId) {
+        handledFocusRef.current = { conversationId, messageId: focusId }
+        onFocusMessageHandled?.()
+      }
       return
     }
 
-    handledFocusRef.current = { conversationId, messageId: focusMessageId }
+    if (focusMessageId === focusId) handledFocusRef.current = { conversationId, messageId: focusId }
     const target = historyItems[focusTargetIndex]
-    setFocusedGroupAnswer(target.kind === 'group'
-      ? { conversationId, groupId: target.groupId, messageId: focusMessageId } : null)
+    const groupId = target?.kind === 'group' ? target.groupId : quoteLive ? liveGroup?.groupId : undefined
+    setFocusedGroupAnswer(groupId ? { conversationId, groupId, messageId: focusId } : null)
     followHandle.releaseFollow()
     const generation = beginMessageNavigationHydrate()
     navigatorSettleGenerationRef.current = generation
     clearNavigatorPrepare()
-    if (focusReasoning) setReasoningReveal({ messageId: focusMessageId, generation })
-    setForceMountRenderIndex(focusTargetIndex)
-    prepareThenJumpToNavigatorNode(generation, focusTargetIndex, focusMessageId)
-    onFocusMessageHandled?.()
+    if (shouldRevealReasoning) setReasoningReveal({ messageId: focusId, generation })
+    const targetIndex = quoteLive ? null : focusTargetIndex
+    setForceMountRenderIndex(targetIndex)
+    prepareThenJumpToNavigatorNode(generation, targetIndex, focusId, currentQuoteJump?.source)
+    if (currentQuoteJump) setQuoteJump(null)
+    if (focusMessageId === focusId) onFocusMessageHandled?.()
   }, [
     clearNavigatorPrepare,
     conversationId,
+    currentQuoteJump,
+    focusId,
     focusMessageId,
     focusReasoning,
     focusTargetIndex,
@@ -3080,6 +3206,8 @@ function MessageListBase({
     focusedTurnWork,
     followHandle,
     historyItems,
+    lang,
+    liveGroup?.groupId,
     onFocusMessageHandled,
     prepareThenJumpToNavigatorNode,
   ])
@@ -3361,7 +3489,7 @@ function MessageListBase({
       } else {
         const hold = navigatorHoldRef.current
         if (hold?.jumped) {
-          alignViewportToNavigationTarget(hold.targetIndex, hold.rowOffset, hold.readingBlock)
+          alignViewportToNavigationTarget(hold.targetIndex, hold.rowOffset, hold.readingBlock, hold.quoteRange)
         }
       }
     } else {
@@ -3741,16 +3869,18 @@ function MessageListBase({
           return <AgentHandoffDivider handoff={item.handoff} pending={item.pending} lang={lang} />
         case 'fork-origin': {
           const label = lang === 'zh' ? '分叉自对话' : 'Forked from conversation'
-          return <TimelineDivider label={label} action={onOpenConversation && {
-            label: `${label} · ${item.title}`, open: () => onOpenConversation(item.sourceId),
-          }}><GitFork size={13} aria-hidden="true" />{label} · {item.title}</TimelineDivider>
+          const summary = `${label} · ${item.title}`
+          return <TimelineDivider label={label} title={summary} action={onOpenConversation && {
+            label: summary, open: () => onOpenConversation(item.sourceId),
+          }}><GitFork size={13} className="shrink-0" aria-hidden="true" /><span className="min-w-0 truncate">{summary}</span></TimelineDivider>
         }
         case 'interruption': {
           const label = 'Run interrupted'
           const message = item.message
           const detail = message.degraded?.reason || ((message.group_id ?? message.groupId) && message.model)
-          return <TimelineDivider label={label}><CircleStop size={13} aria-hidden="true" />
-            {label}{detail && <span>· {detail}</span>}
+          const summary = detail ? `${label} · ${detail}` : label
+          return <TimelineDivider label={label} title={summary}><CircleStop size={13} className="shrink-0" aria-hidden="true" />
+            <span className="shrink-0">{label}</span>{detail && <span className="min-w-0 truncate">· {detail}</span>}
           </TimelineDivider>
         }
         case 'message': {
@@ -3847,6 +3977,9 @@ function MessageListBase({
               conversationArtifactsById={conversationArtifactsById}
               groupId={item.groupId}
               messages={[]}
+              focusedMessageId={focusedGroupAnswer?.conversationId === conversationId
+                && focusedGroupAnswer?.groupId === item.groupId ? focusedGroupAnswer.messageId : undefined}
+              onSelectColumn={focusedGroupAnswer ? selectGroupAnswer : undefined}
               animateEntrance={animateLiveEntrance}
               readingAnchor={readingAnchor}
               onSaveMessageToNote={onSaveMessageToNote}
@@ -4110,7 +4243,7 @@ function MessageListBase({
           onClose={closeMsgMenu}
         />
       )}
-      <AddSelectionToChat containerEl={viewportEl} lang={lang} />
+      <AddSelectionToChat containerEl={viewportEl} conversationId={conversationId} lang={lang} />
     </div>
   )
 }

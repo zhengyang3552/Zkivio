@@ -1,3 +1,4 @@
+import { UnconfirmedCommandError } from '../api/environmentContracts'
 import type { EnvironmentId } from './model'
 import type { EnvironmentRpcSession } from './session'
 import { isThreadConfirmedDeletedInShell, type ShellSnapshot } from './shellReducer'
@@ -49,6 +50,7 @@ export function resolveThreadOutboxDeliveryAction(input: {
 }
 
 export function shouldRetryThreadOutboxDelivery(error: unknown): boolean {
+  if (error instanceof UnconfirmedCommandError) return true
   if (typeof error === 'object' && error !== null && '_tag' in error) {
     const tag = (error as { _tag: unknown })._tag
     if (tag === 'ConnectionBlockedError') return false
@@ -89,7 +91,10 @@ function generateCommandId(): string {
 
 export class ThreadOutboxStore {
   private entries: ThreadOutboxEntry[] = []
-  private readonly retryTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly retryTimers = new Map<
+    string,
+    { readonly timer: ReturnType<typeof setTimeout>; readonly session: EnvironmentRpcSession }
+  >()
   private readonly listeners = new Set<() => void>()
 
   subscribe = (listener: () => void): (() => void) => {
@@ -147,9 +152,9 @@ export class ThreadOutboxStore {
   }
 
   remove(commandId: string): void {
-    const timer = this.retryTimers.get(commandId)
-    if (timer !== undefined) {
-      clearTimeout(timer)
+    const scheduled = this.retryTimers.get(commandId)
+    if (scheduled !== undefined) {
+      clearTimeout(scheduled.timer)
       this.retryTimers.delete(commandId)
     }
     const next = this.entries.filter((e) => e.commandId !== commandId)
@@ -228,7 +233,16 @@ export class ThreadOutboxStore {
       if (lookupId && (entry.commandId !== lookupId || !entry.attempts)) continue
       if (entry.environmentId !== input.environmentId || entry.status !== 'queued') continue
       // Another flush or cancellation can overtake this loop while it awaits an earlier entry.
-      if (!this.entries.includes(entry) || this.retryTimers.has(entry.commandId)) continue
+      if (!this.entries.includes(entry)) continue
+      const scheduledRetry = this.retryTimers.get(entry.commandId)
+      if (scheduledRetry) {
+        if (!lookupId && input.session && scheduledRetry.session !== input.session) {
+          clearTimeout(scheduledRetry.timer)
+          this.retryTimers.delete(entry.commandId)
+        } else {
+          continue
+        }
+      }
 
       const inSnapshot =
         input.snapshot?.threads.some((t) => t.id === entry.threadId) === true ||
@@ -308,14 +322,14 @@ export class ThreadOutboxStore {
           shouldRetryThreadOutboxDelivery(err)
         ) {
           const delay = threadOutboxRetryDelayMs(attemptNum)
-          this.retryTimers.set(
-            entry.commandId,
-            setTimeout(() => {
+          const timer = setTimeout(() => {
+            if (this.retryTimers.get(entry.commandId)?.timer === timer) {
               this.retryTimers.delete(entry.commandId)
-              // Do not send a newer command through this old session or snapshot.
-              void this.flushEnvironment(input, entry.commandId)
-            }, delay),
-          )
+            }
+            // Do not send a newer command through this old session or snapshot.
+            void this.flushEnvironment(input, entry.commandId)
+          }, delay)
+          this.retryTimers.set(entry.commandId, { timer, session: activeSession })
           this.updateEntry(entry.commandId, {
             status: 'queued',
             lastError: err instanceof Error ? err.message : String(err),
@@ -338,7 +352,7 @@ export class ThreadOutboxStore {
   }
 
   dispose(): void {
-    for (const timer of this.retryTimers.values()) clearTimeout(timer)
+    for (const scheduled of this.retryTimers.values()) clearTimeout(scheduled.timer)
     this.retryTimers.clear()
     this.entries = []
     this.listeners.clear()

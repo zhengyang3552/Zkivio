@@ -1,8 +1,8 @@
-vi.mock('./ComposerEditor', () => import('./ComposerEditor.testSupport'))
+vi.mock('./composer/ComposerEditor', () => import('./composer/ComposerEditor.testSupport'))
 import { act, fireEvent, render, screen } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { InputBar } from './InputBar'
-import { deriveDshPresetModes, derivePermissionModes } from './permissionModes'
+import { deriveDshPresetModes, derivePermissionModes } from './composer/permissionModes'
 import type { AgentRuntimeConfig } from './types'
 
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn() }))

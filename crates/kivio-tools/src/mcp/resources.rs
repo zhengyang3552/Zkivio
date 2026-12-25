@@ -1,0 +1,93 @@
+//! Runtime-authorized resource access tied to one live MCP connection.
+
+use std::{sync::Arc, time::Duration};
+
+use kivio_agent_sdk::mcp::{McpClient, McpResource, McpResourceContents, McpResourceUpdates};
+
+use kivio_agent_sdk::agent::control::AgentRunHandle;
+
+#[derive(Clone)]
+pub struct McpResourceConnection {
+    server_id: String,
+    client: Arc<McpClient>,
+    timeout: Duration,
+}
+
+impl McpResourceConnection {
+    pub(super) fn new(server_id: String, client: Arc<McpClient>, timeout: Duration) -> Self {
+        Self {
+            server_id,
+            client,
+            timeout,
+        }
+    }
+
+    pub fn server_id(&self) -> &str {
+        &self.server_id
+    }
+
+    pub fn connection_id(&self) -> u64 {
+        self.client.connection_id()
+    }
+
+    /// Reconnect and disconnect close the previous client, invalidating queued notices too.
+    pub fn is_current(&self) -> bool {
+        !self.client.is_closed()
+    }
+
+    pub fn subscribe_updates(&self) -> McpResourceUpdates {
+        self.client.subscribe_resource_updates()
+    }
+
+    pub async fn wait_closed(&self) {
+        self.client.wait_closed().await
+    }
+
+    pub async fn list_resources(
+        &self,
+        control: Option<&AgentRunHandle>,
+    ) -> Result<Vec<McpResource>, String> {
+        self.client
+            .list_resources(self.timeout, wait_cancelled(control))
+            .await
+    }
+
+    /// Callers start their notification listener before this method sends the subscription.
+    /// Subscription is best-effort: servers that support global subscriptions may still reject
+    /// subscribing to static/ephemeral URIs, which must not block reading the resource itself.
+    pub async fn read_resource(
+        &self,
+        uri: &str,
+        control: Option<&AgentRunHandle>,
+    ) -> Result<Vec<McpResourceContents>, String> {
+        if self.client.supports_resource_subscriptions() {
+            if let Err(err) = self
+                .client
+                .subscribe_resource(uri, self.timeout, wait_cancelled(control))
+                .await
+            {
+                eprintln!(
+                    "MCP resource subscribe failed for {} ({uri}): {err}; proceeding with one-shot read",
+                    self.server_id
+                );
+            }
+        }
+        self.client
+            .read_resource(uri, self.timeout, wait_cancelled(control))
+            .await
+    }
+
+    /// Reads one resource snapshot without creating a server subscription (used for `ui://` MCP Apps).
+    pub async fn read_resource_once(&self, uri: &str) -> Result<Vec<McpResourceContents>, String> {
+        self.client
+            .read_resource(uri, self.timeout, std::future::pending())
+            .await
+    }
+}
+
+async fn wait_cancelled(control: Option<&AgentRunHandle>) {
+    match control {
+        Some(control) => control.wait_inactive().await,
+        None => std::future::pending().await,
+    }
+}

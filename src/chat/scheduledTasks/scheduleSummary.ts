@@ -8,7 +8,9 @@ import type {
 import { subscribeEnvironmentView } from '../../api/environmentView'
 import { concreteCliModelId } from '../../api/cliModelId'
 import type { I18n, Lang } from '../../components/i18n'
+import { matchModelExact } from '../../data/modelMatching'
 import { normalizeAgentRuntime } from '../api'
+import { externalAgentLabel } from '../externalAgentLabels'
 import type { Conversation } from '../types'
 
 export interface ScheduledTaskTemplate {
@@ -265,11 +267,60 @@ export function buildScheduledTaskTemplates(t: I18n, lang: Lang): ScheduledTaskT
   ]
 }
 
+const ATTEMPT_SUFFIX_RE = /\s*\(attempt\s+(\d+)\s*\/\s*(\d+)\)\s*$/i
+const HTML_DOC_RE = /(?:\s*[-–—:]\s*)?(?:<!doctype\s+html[^>]*>\s*)?<html\b[\s\S]*?(?:<\/html>|$)/i
+const HTML_TITLE_RE = /<title[^>]*>([\s\S]*?)<\/title>/i
+const HTML_SCRIPT_STYLE_RE = /<(?:script|style)\b[^>]*>[\s\S]*?<\/(?:script|style)>/gi
+const HTML_TAG_RE = /<\/?[a-z][a-z0-9-]*(?:\s+[^>]*)?>/gi
+
+/**
+ * Sanitizes stored or live scheduled-task error messages for single-line/banner display:
+ * strips raw HTML error pages (`404 Not Found - <html>...</html>`) and normalizes
+ * `(attempt 1/N)` (removed) or `(attempt X/N)` (`· retry X/N`).
+ */
+export function formatScheduledErrorForDisplay(
+  raw: string | null | undefined,
+  lang: Lang = 'zh',
+): string {
+  if (!raw) return ''
+  let text = raw.trim()
+  if (!text) return ''
+
+  let retrySuffix = ''
+  const attemptMatch = ATTEMPT_SUFFIX_RE.exec(text)
+  if (attemptMatch) {
+    const attempt = Number(attemptMatch[1])
+    const total = Number(attemptMatch[2])
+    text = text.slice(0, attemptMatch.index).trim()
+    if (Number.isFinite(attempt) && Number.isFinite(total) && attempt > 1) {
+      retrySuffix = lang === 'zh' ? ` · 重试 ${attempt}/${total}` : ` · retry ${attempt}/${total}`
+    }
+  }
+
+  const htmlMatch = HTML_DOC_RE.exec(text)
+  if (htmlMatch) {
+    const beforeHtml = text.slice(0, htmlMatch.index).replace(/[\s\-–—:]+$/, '').trim()
+    if (beforeHtml) {
+      text = beforeHtml
+    } else {
+      const title = HTML_TITLE_RE.exec(htmlMatch[0])?.[1]?.replace(/\s+/g, ' ').trim()
+      text = title || htmlMatch[0].replace(HTML_SCRIPT_STYLE_RE, ' ').replace(HTML_TAG_RE, ' ')
+    }
+  } else if (/<[a-z]/i.test(text)) {
+    text = text.replace(HTML_SCRIPT_STYLE_RE, ' ').replace(HTML_TAG_RE, ' ')
+  }
+
+  text = text.replace(/\s+/g, ' ').replace(/[\s\-–—:]+$/, '').trim()
+  return text ? `${text}${retrySuffix}` : retrySuffix.replace(/^\s*·\s*/, '')
+}
+
 export function scheduledConversationCli(conversation: Pick<Conversation, 'agent_runtime' | 'agentRuntime'>): string {
   const runtime = normalizeAgentRuntime(conversation)
   if (runtime.kind !== 'external' || !runtime.externalAgentId) return ''
+  const agent = externalAgentLabel(runtime.externalAgentId)
   const model = concreteCliModelId(runtime.externalModel)
-  return model ? `${runtime.externalAgentId} · ${model}` : runtime.externalAgentId
+  const modelLabel = model ? (matchModelExact(model)?.displayName ?? model) : ''
+  return modelLabel ? `${agent} · ${modelLabel}` : agent
 }
 
 export function weekdayLabels(t: I18n): string[] {
@@ -305,7 +356,7 @@ export function scheduleSummary(schedule: ScheduleRule, t: I18n, lang: Lang): st
       const target = schedule.path.trim() || '.'
       const patterns = schedule.patterns?.filter(Boolean) ?? []
       const suffix = patterns.length > 0
-        ? ` (${patterns.slice(0, 2).join(', ')}${patterns.length > 2 ? ', …' : ''})`
+        ? ` · ${patterns.slice(0, 2).join(', ')}${patterns.length > 2 ? ', …' : ''}`
         : ''
       return `${t.chatSchedulesFileWatch} · ${target}${suffix}`
     }

@@ -1,5 +1,6 @@
 import { environmentView } from '../../api/environmentView'
 import { useCallback, type Dispatch, type MutableRefObject, type SetStateAction } from 'react'
+import { notifyError } from '../../components/appNoticeStore'
 import { chatApi } from '../api'
 import type { createChatNavigationController } from '../chatNavigationController'
 import type { AssistantStreamStats } from '../MessageList'
@@ -27,7 +28,7 @@ export interface UseAssistantActionsOptions {
   refreshSidebar: () => void
   refreshContextStats: (conversationId: string) => Promise<void>
   applyConversationIfCurrent: (expectedId: string, conversation: Conversation) => boolean
-  setStreamErrorForConversation: (conversationId: string, message: string) => void
+  setStreamErrorForConversation?: (conversationId: string, message: string) => void
   setAssistantStreamStatsByMessageId: Dispatch<SetStateAction<Record<string, AssistantStreamStats>>>
 }
 
@@ -48,7 +49,6 @@ export function useAssistantActions({
   refreshSidebar,
   refreshContextStats,
   applyConversationIfCurrent,
-  setStreamErrorForConversation,
   setAssistantStreamStatsByMessageId,
 }: UseAssistantActionsOptions) {
   const startAssistantChat = useCallback(async (assistant: ChatAssistant) => {
@@ -118,11 +118,11 @@ export function useAssistantActions({
       if (assistantId) void refreshContextStats(updated.id)
     } catch (err) {
       console.error('Failed to update conversation assistant:', err)
-      setStreamErrorForConversation(conversationId, errorMessage(err, '助手切换失败'))
+      notifyError(errorMessage(err, '助手切换失败'))
     }
   }, [
     applyConversationIfCurrent, currentConversationRef, refreshContextStats,
-    refreshSidebar, setStreamErrorForConversation,
+    refreshSidebar,
   ])
 
   // 底栏弹层选择专家：有会话则切换该会话专家，无会话则以该专家开新对话；null=清除。

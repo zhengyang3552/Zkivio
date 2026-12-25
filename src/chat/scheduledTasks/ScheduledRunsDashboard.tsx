@@ -9,6 +9,7 @@ import { SearchInput } from '../../settings/public/controls'
 import {
   formatCostUsd,
   formatRelativeScheduleTime,
+  formatScheduledErrorForDisplay,
   formatScheduleTime,
   formatTokensCompact,
   runListedAt,
@@ -65,13 +66,15 @@ export function ScheduledRunsDashboard({
       if (statusFilter === 'active' && run.status !== 'queued' && run.status !== 'running') return false
       if (statusFilter === 'skipped' && run.status !== 'skipped' && run.status !== 'interrupted') return false
       if (!needle) return true
+      const displayError = formatScheduledErrorForDisplay(run.error, lang)
       return (
         run.taskName.toLowerCase().includes(needle)
+        || displayError.toLowerCase().includes(needle)
         || (run.error?.toLowerCase().includes(needle) ?? false)
         || (run.outputSnapshot?.toLowerCase().includes(needle) ?? false)
       )
     })
-  }, [data, query, statusFilter])
+  }, [data, lang, query, statusFilter])
 
   const counts = data?.counts ?? {
     successful24h: 0, failed24h: 0, skipped24h: 0,
@@ -181,7 +184,7 @@ export function ScheduledRunsDashboard({
                       </span>
                       {(run.error || run.outputSnapshot) && (
                         <span className="kv-schedule-prompt">
-                          {run.error ?? run.outputSnapshot}
+                          {run.error ? formatScheduledErrorForDisplay(run.error, lang) : run.outputSnapshot}
                         </span>
                       )}
                       <span className="kv-task-card-meta">

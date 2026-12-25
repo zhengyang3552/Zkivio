@@ -1,8 +1,13 @@
-import { act, fireEvent, render } from '@testing-library/react'
+import { act, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ChatMarkdown } from './ChatMarkdown'
-import { MarkdownStreamingContext } from './markdownStreaming'
+import { MarkdownStreamingContext } from './markdown/markdownStreaming'
 import { api } from '../api/tauri'
+import { notifyError } from '../components/appNoticeStore'
+
+vi.mock('../components/appNoticeStore', () => ({
+  notifyError: vi.fn(),
+}))
 
 vi.mock('../api/tauri', () => ({ isTauriRuntime: () => false, api: {
   createHtmlPreview: vi.fn(async () => ({ id: 'preview-id', url: 'kivio-preview://localhost/preview-id' })),
@@ -133,5 +138,57 @@ describe('HTML 预览挂载时机', () => {
     render(<ChatMarkdown content={'```html\n' + page + '\n```'} />)
     await act(async () => { await Promise.resolve() })
     expect(create.mock.calls[0][0].trim()).toBe(page)
+  })
+
+  it('sanitizes SVG before opening in browser and reports failures via notifyError', async () => {
+    const createObjectUrl = vi.fn(() => 'blob:svg-preview')
+    const revokeObjectUrl = vi.fn()
+    const origCreate = URL.createObjectURL
+    const origRevoke = URL.revokeObjectURL
+    URL.createObjectURL = createObjectUrl
+    URL.revokeObjectURL = revokeObjectUrl
+    try {
+      vi.mocked(api.openHtmlPreview).mockClear()
+      vi.mocked(notifyError).mockClear()
+      const maliciousSvg = '<svg viewBox="0 0 100 100"><script>alert(1)</script><rect onload="alert(2)" width="50" height="50"/><a href="javascript:alert(3)"><text>x</text></a></svg>'
+      render(<ChatMarkdown content={'```svg\n' + maliciousSvg + '\n```'} />)
+      fireEvent.click(screen.getByRole('button', { name: '在浏览器打开' }))
+      expect(api.openHtmlPreview).toHaveBeenCalledTimes(1)
+      const opened = vi.mocked(api.openHtmlPreview).mock.calls[0][0]
+      expect(opened).not.toContain('<script')
+      expect(opened).not.toContain('onload=')
+      expect(opened).not.toContain('javascript:')
+      expect(opened).toContain('Content-Security-Policy')
+
+      vi.mocked(api.openHtmlPreview).mockRejectedValueOnce(new Error('desktop required'))
+      fireEvent.click(screen.getByRole('button', { name: '在浏览器打开' }))
+      await act(async () => { await Promise.resolve(); await Promise.resolve() })
+      expect(notifyError).toHaveBeenCalledWith(expect.stringContaining('desktop required'))
+    } finally {
+      URL.createObjectURL = origCreate
+      URL.revokeObjectURL = origRevoke
+    }
+  })
+
+  it('hides Open in browser actions for HTML and SVG blocks on Remote Web', async () => {
+    const origCreate = URL.createObjectURL
+    const origRevoke = URL.revokeObjectURL
+    URL.createObjectURL = vi.fn(() => 'blob:svg-remote')
+    URL.revokeObjectURL = vi.fn()
+    document.documentElement.dataset.remoteWeb = '1'
+    try {
+      const htmlView = render(<ChatMarkdown content={block('<p>remote</p>')} />)
+      await act(async () => { await Promise.resolve() })
+      expect(screen.queryByRole('button', { name: '在浏览器打开' })).toBeNull()
+      htmlView.unmount()
+
+      const svgView = render(<ChatMarkdown content={'```svg\n<svg viewBox="0 0 10 10"><rect width="10" height="10"/></svg>\n```'} />)
+      expect(screen.queryByRole('button', { name: '在浏览器打开' })).toBeNull()
+      svgView.unmount()
+    } finally {
+      delete document.documentElement.dataset.remoteWeb
+      URL.createObjectURL = origCreate
+      URL.revokeObjectURL = origRevoke
+    }
   })
 })

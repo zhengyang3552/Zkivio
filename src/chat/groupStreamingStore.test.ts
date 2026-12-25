@@ -232,4 +232,22 @@ describe('groupStreamingStore', () => {
     expect(group?.columns[1].messageId).toBe('msg-b')
     expect(group?.columns.some((column) => column.providerId === 'old-provider')).toBe(false)
   })
+
+  it('cleans up conversationVersions when an inactive group ends or loses its last subscriber', () => {
+    beginGroup('c-clean', 'g1', [{ providerId: 'p1', model: 'm1' }])
+    expect(getGroupVersion('c-clean')).toBeGreaterThan(0)
+    // Without subscribers, ending the group immediately clears the stored version entry.
+    endGroup('c-clean')
+    expect(getGroupVersion('c-clean')).toBe(0)
+
+    // With an active subscriber, version advances on endGroup so subscribers react,
+    // and is cleared once the last subscriber unsubscribes.
+    beginGroup('c-sub', 'g2', [{ providerId: 'p1', model: 'm1' }])
+    const unsub = subscribeGroup('c-sub', vi.fn())
+    const beforeEnd = getGroupVersion('c-sub')
+    endGroup('c-sub')
+    expect(getGroupVersion('c-sub')).toBe(beforeEnd + 1)
+    unsub()
+    expect(getGroupVersion('c-sub')).toBe(0)
+  })
 })

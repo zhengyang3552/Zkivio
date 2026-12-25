@@ -1,12 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
-import { createPortal } from 'react-dom'
 import { X, RefreshCw, Check } from 'lucide-react'
 import { api } from '../api/tauri'
 import type { ProviderRequestConfig } from '../api/tauri'
 import { ModelIcon } from '../components/ModelIcon'
 import { Button, IconButton } from '../components/Button'
+import { Modal } from '../components/Modal'
 import { Checkbox } from './components'
-import { useModalEscape } from './useModalEscape'
 import { MODEL_TEST_CONCURRENCY, runPool } from '../components/providerModelTestPool'
 
 type Lang = 'zh' | 'en'
@@ -47,8 +46,6 @@ export function ProviderModelTestModal({
   useEffect(() => () => {
     runIdRef.current += 1
   }, [])
-
-  useModalEscape(onClose)
 
   const t = {
     title: lang === 'zh' ? '测试模型' : 'Test Models',
@@ -121,22 +118,14 @@ export function ProviderModelTestModal({
     return 'kv-mtest-status'
   }
 
-  return createPortal(
-    <div
-      className="kv-modal-backdrop kv-modal-backdrop--portal"
-      data-own-escape
-      data-tauri-drag-region="false"
-      onMouseDown={(e) => { if (e.target === e.currentTarget) onClose() }}
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      className="kv-model-test-modal"
+      ariaLabelledBy="kv-mtest-title"
     >
-      <div
-        className="kv kv-modal kv-model-test-modal"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="kv-mtest-title"
-        data-tauri-drag-region="false"
-        onMouseDown={(e) => e.stopPropagation()}
-      >
-        <div className="kv-mtest-head">
+      <div className="kv-mtest-head">
           <h3 id="kv-mtest-title" className="kv-mtest-title">{t.title}</h3>
           <IconButton size="xs" onClick={onClose} label={t.close} data-tauri-drag-region="false">
             <X size={14} />
@@ -210,8 +199,6 @@ export function ProviderModelTestModal({
             </Button>
           )}
         </div>
-      </div>
-    </div>,
-    document.body,
+    </Modal>
   )
 }

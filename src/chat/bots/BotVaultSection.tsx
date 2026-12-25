@@ -32,6 +32,7 @@ export function BotVaultSection({
   const zh = lang === 'zh'
   const [secrets, setSecrets] = useState<VaultSecretMeta[]>([])
   const [loading, setLoading] = useState(false)
+  const [loadFailed, setLoadFailed] = useState(false)
   const [copiedId, setCopiedId] = useState<string | null>(null)
   const [formOpen, setFormOpen] = useState(false)
   const [editingId, setEditingId] = useState<string | null>(null)
@@ -44,10 +45,13 @@ export function BotVaultSection({
   const reload = useCallback(async () => {
     if (!isTauriRuntime()) return
     setLoading(true)
+    setLoadFailed(false)
     try {
       const list = await api.botsVaultList()
       setSecrets(list)
+      setLoadFailed(false)
     } catch (err) {
+      setLoadFailed(true)
       notifyError(botErrorMessage(err))
     } finally {
       setLoading(false)
@@ -67,12 +71,21 @@ export function BotVaultSection({
     if (!active || !isTauriRuntime()) return
     let cancelled = false
     setLoading(true)
+    setLoadFailed(false)
     void api
       .botsVaultList()
       .then((list) => {
-        if (!cancelled) setSecrets(list)
+        if (!cancelled) {
+          setSecrets(list)
+          setLoadFailed(false)
+        }
       })
-      .catch(() => {})
+      .catch((err) => {
+        if (!cancelled) {
+          setLoadFailed(true)
+          notifyError(botErrorMessage(err))
+        }
+      })
       .finally(() => {
         if (!cancelled) setLoading(false)
       })
@@ -285,6 +298,13 @@ export function BotVaultSection({
           <p className="px-3 py-3 text-[11.5px] text-[var(--text-muted)]">
             {zh ? '正在读取凭据列表…' : 'Loading vault secrets…'}
           </p>
+        ) : loadFailed && secrets.length === 0 ? (
+          <div className="flex items-center justify-between gap-2 px-3 py-3 text-[11.5px] text-[var(--text-muted)]">
+            <span>{zh ? '读取凭据列表失败，请重试。' : 'Failed to load local secrets.'}</span>
+            <Button size="sm" variant="ghost" onClick={() => void reload()}>
+              {zh ? '重试' : 'Retry'}
+            </Button>
+          </div>
         ) : secrets.length === 0 ? (
           <p className="px-3 py-3 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
             {zh

@@ -2,10 +2,12 @@ import { describe, expect, it } from 'vitest'
 import { i18n } from '../../components/i18n'
 import {
   formatCountdownUntil,
+  formatScheduledErrorForDisplay,
   formatScheduleTime,
   isEventDrivenSchedule,
   runStatusLabel,
   runTriggerLabel,
+  scheduledConversationCli,
   scheduleSummary,
 } from './scheduleSummary'
 
@@ -69,8 +71,8 @@ describe('scheduleSummary', () => {
       recursive: true,
     }
     expect(isEventDrivenSchedule(watchRule)).toBe(true)
-    expect(scheduleSummary(watchRule, i18n.zh, 'zh')).toBe('文件变更 · inbox (*.csv, *.xlsx, …)')
-    expect(scheduleSummary(watchRule, i18n.en, 'en')).toBe('File change · inbox (*.csv, *.xlsx, …)')
+    expect(scheduleSummary(watchRule, i18n.zh, 'zh')).toBe('文件变更 · inbox · *.csv, *.xlsx, …')
+    expect(scheduleSummary(watchRule, i18n.en, 'en')).toBe('File change · inbox · *.csv, *.xlsx, …')
 
     const filteredWebhook = {
       kind: 'webhook' as const,
@@ -84,5 +86,40 @@ describe('scheduleSummary', () => {
     expect(runStatusLabel('skipped', 'filter', i18n.en)).toBe('Filtered out')
     expect(runTriggerLabel('fileWatch', i18n.zh)).toBe('文件变更')
     expect(runTriggerLabel('fileWatch', i18n.en)).toBe('File change')
+  })
+
+  it('sanitizes HTML error pages and attempt counters for display and formats external CLI labels', () => {
+    expect(
+      formatScheduledErrorForDisplay(
+        '404 Not Found - <html><head><title>404 Not Found</title></head><body><h1>404</h1></body></html> (attempt 1/11)',
+        'en',
+      ),
+    ).toBe('404 Not Found')
+    expect(
+      formatScheduledErrorForDisplay(
+        '502 Bad Gateway - <!DOCTYPE html><html><body>Bad Gateway</body></html> (attempt 3/11)',
+        'en',
+      ),
+    ).toBe('502 Bad Gateway · retry 3/11')
+    expect(
+      formatScheduledErrorForDisplay(
+        '502 Bad Gateway - <html><body>Bad Gateway</body></html> (attempt 3/11)',
+        'zh',
+      ),
+    ).toBe('502 Bad Gateway · 重试 3/11')
+    expect(
+      formatScheduledErrorForDisplay('<html><head><title>503 Service Unavailable</title></head></html>', 'zh'),
+    ).toBe('503 Service Unavailable')
+
+    expect(
+      scheduledConversationCli({
+        agent_runtime: { kind: 'external', externalAgentId: 'antigravity', externalModel: 'default' },
+      }),
+    ).toBe('Antigravity CLI')
+    expect(
+      scheduledConversationCli({
+        agent_runtime: { kind: 'external', externalAgentId: 'codex', externalModel: 'gpt-6.2-sol' },
+      }),
+    ).toBe('Codex · GPT-6.2 Sol')
   })
 })

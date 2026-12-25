@@ -147,6 +147,7 @@ mod tests {
     }
 
     fn test_execution_context() -> ToolExecutionContext<'static> {
+        crate::host_wiring::install_all_hosts();
         ToolExecutionContext {
             run_tools: &[],
             conversation_id: "conversation",
@@ -275,6 +276,7 @@ mod tests {
     }
 
     fn named_test_tool(name: &str) -> ChatToolDefinition {
+        crate::host_wiring::install_all_hosts();
         ChatToolDefinition {
             id: format!("native__{name}"),
             name: name.to_string(),

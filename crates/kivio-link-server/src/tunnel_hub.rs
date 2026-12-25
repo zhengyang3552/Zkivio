@@ -12,7 +12,7 @@ use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, VecDeque};
 use std::future::{poll_fn, Future};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{ready, Context, Poll};
 use std::time::Duration;
@@ -165,6 +165,7 @@ pub struct TunnelSession {
     tunnel_slot: Arc<Reservation>,
     // Serialize health reads for this authenticated generation only.
     pub(crate) last_health: tokio::sync::Mutex<Option<Instant>>,
+    last_inbound_ms: AtomicI64,
     outbound_tx: mpsc::Sender<Queued<TunnelFrame>>,
     shutdown_tx: mpsc::Sender<()>,
     next_stream_id: AtomicU32,
@@ -380,6 +381,10 @@ impl ActiveTunnelStream {
 impl TunnelSession {
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn last_inbound_epoch_ms(&self) -> i64 {
+        self.last_inbound_ms.load(Ordering::Acquire)
     }
 
     pub fn open_stream(self: &Arc<Self>) -> Result<ActiveTunnelStream, TunnelDispatchError> {
@@ -646,6 +651,8 @@ impl TunnelSession {
                     Err(_) => false,
                 };
                 if active {
+                    self.last_inbound_ms
+                        .store(now_epoch_ms(), Ordering::Release);
                     deadline.as_mut().reset(Instant::now() + IDLE_TIMEOUT);
                 }
             }
@@ -737,6 +744,28 @@ impl TunnelHub {
         }
     }
 
+    /// Evicts a specific dead `TunnelSession` instance without disturbing any
+    /// concurrent upgrade or newer replacement session that arrived mid-probe.
+    pub(crate) fn evict_dead_session(&self, expected: &Arc<TunnelSession>) -> bool {
+        let removed = {
+            let mut sessions = self.sessions.write();
+            if sessions
+                .get(&expected.environment_id)
+                .is_some_and(|cur| Arc::ptr_eq(cur, expected))
+            {
+                sessions.remove(&expected.environment_id)
+            } else {
+                None
+            }
+        };
+        if let Some(old) = removed {
+            old.close_all_streams();
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn begin_upgrade(
         &self,
         cred: VerifiedEnvironmentCredential,
@@ -803,6 +832,7 @@ impl TunnelHub {
             account: upgrade.account.clone(),
             tunnel_slot: upgrade.tunnel_slot.clone(),
             last_health: Default::default(),
+            last_inbound_ms: AtomicI64::new(now_epoch_ms()),
             outbound_tx,
             shutdown_tx,
             next_stream_id: AtomicU32::new(1),
@@ -830,12 +860,10 @@ impl TunnelHub {
         upgrade: PendingUpgrade,
         ws: WebSocket,
         on_ready: impl FnOnce(Arc<TunnelSession>),
-    ) {
+    ) -> Option<Arc<TunnelSession>> {
         let (outbound_tx, outbound_rx) = mpsc::channel::<Queued<TunnelFrame>>(512);
         let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>(1);
-        let Some(session) = self.activate(&db, upgrade, outbound_tx, shutdown_tx) else {
-            return;
-        };
+        let session = self.activate(&db, upgrade, outbound_tx, shutdown_tx)?;
         on_ready(Arc::clone(&session));
 
         let (ws_sink, ws_stream) = ws.split();
@@ -851,7 +879,7 @@ impl TunnelHub {
             {
                 guard.remove(&session.environment_id);
             } else {
-                return;
+                return None;
             }
         }
         let _ = db.mark_tunnel_disconnected_if_generation(
@@ -859,6 +887,7 @@ impl TunnelHub {
             &session.environment_id,
             session.generation,
         );
+        Some(session)
     }
 
     /// Sends an internal JSON POST request (e.g., `/api/v1/cloud/mint` or `/api/v1/cloud/health`)
@@ -1098,6 +1127,15 @@ pub async fn forward_streaming_http_over_tunnel(
     let mut tunnel_stream = session.open_stream()?;
     let stream_id = tunnel_stream.stream_id;
 
+    let is_long_rpc = path_and_query == "/api/v1/rpc"
+        || path_and_query.starts_with("/api/v1/rpc?")
+        || path_and_query.ends_with("/api/v1/rpc");
+    let header_timeout = if is_long_rpc {
+        Duration::from_secs(30 * 60)
+    } else {
+        Duration::from_secs(60)
+    };
+
     session
         .send_frame(TunnelFrame::HttpRequestStart {
             stream_id,
@@ -1133,7 +1171,7 @@ pub async fn forward_streaming_http_over_tunnel(
         .await?;
 
     // Await HttpResponseStart
-    let start_evt = tokio::time::timeout(Duration::from_secs(60), tunnel_stream.recv())
+    let start_evt = tokio::time::timeout(header_timeout, tunnel_stream.recv())
         .await
         .map_err(|_| ApiError::tunnel_timeout("Timed out waiting for host HTTP response headers."))?
         .ok_or_else(|| {
@@ -1319,7 +1357,7 @@ mod tests {
 
     fn link(db: &LinkDatabase, id: &str) -> VerifiedEnvironmentCredential {
         let url = crate::PublicUrlConfig::parse("http://127.0.0.1:8080").unwrap();
-        let token = db
+        let (token, _) = db
             .upsert_environment_link_and_credential(
                 "user",
                 id,
@@ -1331,6 +1369,7 @@ mod tests {
                 false,
                 &serde_json::json!({"label":id}),
                 None,
+                false,
             )
             .unwrap()
             .unwrap();
@@ -1404,26 +1443,88 @@ mod tests {
         assert!(discovery.as_mut().now_or_never().is_none());
         assert_eq!(out.iter().filter(|rx| !rx.is_empty()).count(), 4);
         db.unlink_environment("user", "a").unwrap();
+        // Keep `b`, `c`, `d` occupying 3 of the 4 probe slots until the 2.5s probe
+        // deadline so `e` and `f` only start at t = 2.5s and are dropped unfinished
+        // at the shared 3.0s discovery budget (preserving their live tunnels), while
+        // silent half-open tunnels `c` and `d` are evicted and reported offline.
         hub.disconnect_environment("a");
         hub.disconnect_environment("b");
+        if let Some(e) = hub.get("e") {
+            *e.last_health.lock().await = Some(Instant::now());
+        }
         tokio::time::advance(Duration::from_secs(3)).await;
         let items = discovery.now_or_never().unwrap().unwrap().environments;
         assert_eq!(items.len(), 5);
         assert!(!items.iter().any(|r| r.environment_id == "a"));
-        assert_eq!(
-            items
-                .iter()
-                .find(|r| r.environment_id == "b")
-                .unwrap()
-                .status,
-            "offline"
-        );
-        assert_eq!(items.iter().filter(|r| r.status == "online").count(), 4);
+        for dead in ["b", "c", "d"] {
+            let row = items.iter().find(|r| r.environment_id == dead).unwrap();
+            assert_eq!(row.status, "offline", "host {dead} should report offline");
+            assert!(
+                hub.get(dead).is_none(),
+                "dead tunnel {dead} must be evicted"
+            );
+        }
+        let c_row = items.iter().find(|r| r.environment_id == "c").unwrap();
+        assert_eq!(c_row.endpoint_failure.as_deref(), Some("timeout"));
+        assert_eq!(c_row.offline_reason.as_deref(), Some("health_timeout"));
+        let e_row = items.iter().find(|r| r.environment_id == "e").unwrap();
+        assert_eq!(e_row.status, "online");
         for item in items {
             assert_eq!(item.descriptor.unwrap()["label"], item.environment_id);
             if let Some(s) = hub.get(&item.environment_id) {
                 assert!(s.streams.lock().is_empty());
             }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unfinished_queued_probes_at_shared_deadline_do_not_evict_unprobed_tunnels() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = crate::ServerConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            temp.path().join("db"),
+            temp.path().join("key"),
+            crate::PublicUrlConfig::parse("http://127.0.0.1:8080").unwrap(),
+        );
+        let db = LinkDatabase::open(&config.db_path).unwrap();
+        let signer = crate::CloudMintSigner::load_or_generate(&config.signing_key_path).unwrap();
+        let state = crate::AppState::new(config, signer, db.clone());
+        let hub = &state.tunnel_hub;
+        let mut _out = Vec::new();
+        for host in ["a", "b", "c", "d", "e", "f"] {
+            let pending = hub.begin_upgrade(link(&db, host), false).unwrap();
+            _out.push(activate(hub, &db, pending).unwrap());
+        }
+        let discovery = crate::routes::discover_environments(&state, "user");
+        tokio::pin!(discovery);
+        assert!(discovery.as_mut().now_or_never().is_none());
+        tokio::time::advance(Duration::from_secs(3)).await;
+        let items = discovery.now_or_never().unwrap().unwrap().environments;
+        // First 4 silent tunnels finished their 2.5s probe and were evicted;
+        // `e` and `f` only ran for 0.5s before the 3.0s shared deadline and stay online.
+        for dead in ["a", "b", "c", "d"] {
+            assert_eq!(
+                items
+                    .iter()
+                    .find(|r| r.environment_id == dead)
+                    .unwrap()
+                    .status,
+                "offline"
+            );
+            assert!(hub.get(dead).is_none());
+        }
+        for unprobed in ["e", "f"] {
+            assert_eq!(
+                items
+                    .iter()
+                    .find(|r| r.environment_id == unprobed)
+                    .unwrap()
+                    .status,
+                "online"
+            );
+            assert!(hub
+                .get(unprobed)
+                .is_some_and(|s| s.streams.lock().is_empty()));
         }
     }
 
@@ -1435,6 +1536,7 @@ mod tests {
             tunnel_slot: Arc::new(account.tunnel().unwrap()),
             account,
             last_health: Default::default(),
+            last_inbound_ms: AtomicI64::new(0),
             environment_id: "test".into(),
             user_id: "test".into(),
             generation: 1,

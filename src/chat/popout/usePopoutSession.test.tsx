@@ -19,6 +19,7 @@ const { handlers, listen } = vi.hoisted(() => {
 })
 
 vi.mock('../../api/tauri', () => ({
+  resolveProviderWebSearchMode: (mode?: unknown) => mode,
   api: {
     onChatStream: listen('stream'),
     onChatTool: listen('tool'),
@@ -28,6 +29,10 @@ vi.mock('../../api/tauri', () => ({
     onChatToolConfirm: listen('toolConfirm'),
     onChatToolConfirmWithdraw: listen('toolConfirmWithdraw'),
     onChatSessionConsent: listen('sessionConsent'),
+    onChatSessionConsentResolved: listen('sessionConsentResolved'),
+    onChatProtocolIssue: listen('protocolIssue'),
+    onChatProtocolReset: listen('protocolReset'),
+    onTurnModelUpdated: listen('turnModelUpdated'),
     onChatUserPrompt: listen('userPrompt'),
     onChatUserPromptResolved: listen('userPromptResolved'),
     onChatHook: listen('hook'),
@@ -37,13 +42,19 @@ vi.mock('../../api/tauri', () => ({
     onChatPlan: listen('plan'),
     onChatGoal: listen('goal'),
     onChatTitle: listen('title'),
+    onChatConversationUpdated: listen('conversationUpdated'),
     chatConfirmToolCall: vi.fn(),
     chatRespondSessionConsent: vi.fn(),
   },
 }))
-vi.mock('../../api/chatProtocol', () => ({ knownChatConversationRevision: () => 0, syncChatProtocol: vi.fn().mockResolvedValue(undefined) }))
+vi.mock('../../api/chatProtocol', () => ({
+  knownChatConversationRevision: () => 0,
+  recordChatConversationRevision: vi.fn(),
+  syncChatProtocol: vi.fn().mockResolvedValue(undefined),
+}))
 vi.mock('../../api/settingsCache', () => ({
   getSettingsCached: vi.fn().mockResolvedValue({}),
+  subscribeSettings: vi.fn(() => () => {}),
   updateSettingsCached: vi.fn(),
 }))
 vi.mock('../api', () => ({
@@ -54,13 +65,18 @@ vi.mock('../api', () => ({
     sendMessage: vi.fn(),
     cancelStream: vi.fn(),
     switchBranch: vi.fn(),
+    setGroupSelection: vi.fn(),
+    setGoalUserQueuePending: vi.fn().mockResolvedValue(undefined),
+    openConversationPopout: vi.fn().mockResolvedValue(undefined),
     detectExternalAgents: vi.fn().mockResolvedValue([]),
   },
   agentRuntimesEqual: () => true,
   normalizeAgentRuntime: () => ({ kind: 'builtin' }),
 }))
 vi.mock('./usePopoutComposer', () => ({
-  usePopoutComposer: ({ onSend, onCancel }: { onSend: unknown; onCancel: unknown }) => ({ onSend, onCancel }),
+  usePopoutComposer: ({ onSend, onSendWhileRunning, onCancel }: { onSend: unknown; onSendWhileRunning?: unknown; onCancel: unknown }) => ({
+    onSend, onSendWhileRunning, onCancel,
+  }),
 }))
 
 const mockGetConversation = vi.mocked(chatApi.getConversation)
@@ -479,6 +495,7 @@ describe('usePopoutSession run settle', () => {
     let sending: Promise<boolean | void> = Promise.resolve(false)
     await act(async () => {
       sending = Promise.resolve(rendered.result.current.inputBarProps.onSend('hello', []))
+      await Promise.resolve()
       emitStream(packet('run_started', 'run-1'))
       emitStream(packet('text_delta', 'run-1', 'answer'))
     })
@@ -640,5 +657,119 @@ describe('usePopoutSession run settle', () => {
     expect(getCoarse()).toMatchObject({ streaming: true, cancelling: false })
     expect(rendered.result.current.streamError).toBe('cancel unavailable')
     report.mockRestore()
+  })
+
+  it('projects onChatUserPrompt onto live preview while in-flight and ignores it when idle', async () => {
+    mockGetConversation.mockResolvedValueOnce(userOnly)
+    const idle = renderHook(() => usePopoutSession(CONVERSATION_ID, 'zh'))
+    await flush()
+    await act(async () => {
+      handlers.get('userPrompt')?.({
+        conversationId: CONVERSATION_ID, runId: 'run-idle', messageId: TWIN_ID,
+        interactionId: 'int-idle', toolCallId: 'ask-idle', id: 'ask-idle',
+        name: 'ask_user', source: 'native', prompt: { questions: [] },
+      })
+    })
+    await flush()
+    expect(idle.result.current.pendingUserPrompt).toBeNull()
+    expect(getSnapshot().toolCalls).toHaveLength(0)
+    idle.unmount()
+
+    const live = await setupStreamedAnswer()
+    await act(async () => {
+      handlers.get('userPrompt')?.({
+        conversationId: CONVERSATION_ID, runId: 'run-1', messageId: TWIN_ID,
+        interactionId: 'int-1', toolCallId: 'ask-1', id: 'ask-1',
+        name: 'ask_user', source: 'native', prompt: { questions: [] },
+      })
+    })
+    await flush()
+    expect(live.result.current.pendingUserPrompt?.interactionId).toBe('int-1')
+    expect(getSnapshot().toolCalls.some((tc) => tc.id === 'ask-1')).toBe(true)
+  })
+
+  it('wires groupSelections, onSetGroupSelection, onSendPrompt, and queue clearing into MessageList', async () => {
+    const grouped = {
+      ...userOnly,
+      group_selections: { g1: 'arm-a' },
+    }
+    mockGetConversation.mockResolvedValueOnce(grouped)
+    vi.mocked(chatApi.setGroupSelection).mockResolvedValueOnce({
+      ...grouped,
+      revision: 2,
+      group_selections: { g1: 'arm-b' },
+    })
+    const rendered = renderHook(() => usePopoutSession(CONVERSATION_ID, 'zh'))
+    await flush()
+
+    expect(rendered.result.current.messageListProps.groupSelections).toEqual({ g1: 'arm-a' })
+    const messagesRefBefore = rendered.result.current.messageListProps.messages
+    rendered.rerender()
+    expect(rendered.result.current.messageListProps.messages).toBe(messagesRefBefore)
+
+    await act(async () => {
+      await rendered.result.current.messageListProps.onSetGroupSelection?.('g1', 'arm-b')
+    })
+    expect(chatApi.setGroupSelection).toHaveBeenCalledWith(CONVERSATION_ID, 'g1', 'arm-b')
+    expect(rendered.result.current.messageListProps.groupSelections).toEqual({ g1: 'arm-b' })
+
+    // HTML sendPrompt sends via the unified send controller.
+    mockSendMessage.mockResolvedValueOnce(withTwin)
+    await act(async () => {
+      rendered.result.current.messageListProps.onSendPrompt?.('from html render')
+    })
+    await flush()
+    expect(mockSendMessage).toHaveBeenCalledWith(
+      CONVERSATION_ID, 'from html render', [], null, undefined, expect.any(String),
+    )
+
+    // Queued messages cleared by external CLI are dequeued so they are not auto-sent on turn end.
+    await act(async () => {
+      rendered.result.current.inputBarProps.onSendWhileRunning?.('queued follow-up', [])
+    })
+    expect(rendered.result.current.messageListProps.pendingInjections).toHaveLength(1)
+    await act(async () => {
+      handlers.get('queuedTexts')?.({ conversationId: CONVERSATION_ID, texts: ['queued follow-up'] })
+    })
+    expect(rendered.result.current.messageListProps.pendingInjections).toHaveLength(0)
+  })
+
+  it('reloads idle body mutations on conversation_updated and external user prompts when run_started advances baseRevision', async () => {
+    mockGetConversation.mockResolvedValueOnce(userOnly)
+    const rendered = renderHook(() => usePopoutSession(CONVERSATION_ID, 'zh'))
+    await flush()
+    expect(rendered.result.current.conversation?.messages).toHaveLength(1)
+
+    // 1. Idle cross-device mutation bumps revision to 2 -> popout reloads display window immediately.
+    const editedIdle: Conversation = {
+      ...userOnly,
+      revision: 2,
+      messages: [{ id: 'user-1', role: 'user', content: 'edited from remote', timestamp: 1 }],
+    }
+    mockGetConversation.mockResolvedValueOnce(editedIdle)
+    await act(async () => {
+      handlers.get('conversationUpdated')?.({ conversationId: CONVERSATION_ID, revision: 2, archived: false })
+    })
+    await flush()
+    expect(rendered.result.current.conversation?.revision).toBe(2)
+    expect(rendered.result.current.conversation?.messages[0]?.content).toBe('edited from remote')
+
+    // 2. External mobile send commits user-2 at revision 3 and emits run_started with baseRevision: 3.
+    const withExternalPrompt: Conversation = {
+      ...editedIdle,
+      revision: 3,
+      messages: [
+        ...editedIdle.messages,
+        { id: 'user-2', role: 'user', content: 'sent from phone', timestamp: 2 },
+      ],
+    }
+    mockGetConversation.mockResolvedValueOnce(withExternalPrompt)
+    await act(async () => {
+      emitStream({ ...packet('run_started', 'run-ext'), baseRevision: 3 } as ChatStreamPayload)
+      emitStream(packet('text_delta', 'run-ext', 'live reply'))
+    })
+    await flush()
+    expect(rendered.result.current.conversation?.messages.map((m) => m.id)).toEqual(['user-1', 'user-2'])
+    expect(getSnapshot().content).toBe('live reply')
   })
 })

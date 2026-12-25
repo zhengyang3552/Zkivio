@@ -389,3 +389,103 @@ test('stream revisions are isolated per agent and duplicate frames are ignored',
   stream({ agent: { session: agent.session }, frame: { ...frame, revision: 1 } })
   assert.deepEqual(sent.map(event => event.sessionId), ['session-1', 'child', 'session-1'])
 })
+
+test('apply resolves root fiber via Context.root on Cordis 4.2+ and awaits loader on initialize', async () => {
+  const rootSym = Symbol('cordis.root')
+  let disposed = false
+  let requestHandler
+  let loaderAwaited = false
+  let initializeSawLoader = false
+  const scope = {
+    Context: { root: rootSym },
+    Schema: { object: () => ({}), boolean: () => ({ default: () => ({}) }) },
+    HarnessSdkJsonRpcServer: class {
+      constructor(ctx, transport) {
+        this.ctx = ctx
+        this.transport = transport
+      }
+      async initialize() {
+        initializeSawLoader = loaderAwaited
+        return { serverInfo: { name: 'base' } }
+      }
+      async handleRequest(method, params) {
+        if (method === 'initialize') return this.initialize(params)
+        if (method === 'shutdown') return {}
+        throw new Error(`unexpected method: ${method}`)
+      }
+      async shutdown() {}
+    },
+    JsonRpcLineTransport: class {
+      onRequest(fn) { requestHandler = fn }
+      start() {}
+      flush() {}
+      close() {}
+    },
+    Buffer,
+    realpath,
+    isAbsolute,
+    McpClient: { Config: value => value },
+    carrierKeyOf: carrier => carrier?.parent,
+    createUserMessage: message => ({ ...message, id: 'message-1' }),
+    process: { platform: process.platform, ppid: 99999, env: {}, chdir: () => {}, exit: () => {} },
+    console,
+    setInterval,
+    clearInterval,
+    setImmediate,
+  }
+  const runnable = source
+    .replace(/^import .*$/gm, '')
+    .replace(/^export (class|const|function) /gm, '$1 ')
+    + '\nglobalThis.applyBridge = apply'
+  vm.runInNewContext(runnable, scope)
+
+  let exitCode
+  const ctx = {
+    [rootSym]: { fiber: { dispose: async () => { disposed = true } } },
+    get root() { throw new Error('cannot get property "root" without inject') },
+    get: name => name === 'loader' ? { await: async () => { loaderAwaited = true } } : undefined,
+    on: () => () => {},
+    effect: fn => { fn() },
+  }
+  const fakeStream = { once: () => {} }
+  scope.applyBridge(ctx, { input: fakeStream, output: fakeStream, exit: code => { exitCode = code } })
+
+  const initResult = await requestHandler('initialize', { cwd: '/tmp' })
+  assert.equal(initResult.serverInfo.name, 'kivio-dsh-sdk-runtime')
+  assert.equal(loaderAwaited, true)
+  assert.equal(initializeSawLoader, true)
+
+  await requestHandler('shutdown', null)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(disposed, true)
+  assert.equal(exitCode, 0)
+})
+
+test('listStoredSessions excludes DSH 0.3.0 side forks while keeping rewind sessions', async () => {
+  const { server } = fixture()
+  const cwd = process.cwd()
+  const records = new Map([
+    ['primary-1', { header: { id: 'primary-1', cwd }, events: [
+      { type: 'user/message', time: '2026-04-01T00:00:00.000Z', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }] } },
+    ] }],
+    ['rewind-1', { header: { id: 'rewind-1', cwd, origin: 'rewind' }, events: [
+      { type: 'user/message', time: '2026-04-01T00:01:00.000Z', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'rewound' }] } },
+    ] }],
+    ['side-1', { header: { id: 'side-1', cwd, origin: 'side' }, events: [
+      { type: 'user/message', time: '2026-04-01T00:02:00.000Z', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'side question' }] } },
+    ] }],
+    ['sub-1', { header: { id: 'sub-1', cwd, origin: 'subagent' }, events: [
+      { type: 'user/message', time: '2026-04-01T00:03:00.000Z', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'child work' }] } },
+    ] }],
+  ])
+  server.ctx.sessionPersistence = {
+    list: async () => [...records.values()].map(({ header }) => ({ header })),
+    open: async id => {
+      const rec = records.get(id)
+      return { header: rec.header, read: async () => ({ events: rec.events }), close: async () => {} }
+    },
+  }
+  const { sessions } = await server.listStoredSessions({ cwd })
+  assert.deepEqual(Array.from(sessions, item => item.sessionId), ['primary-1', 'rewind-1'])
+  await assert.rejects(server.readStoredHistory({ cwd, sessionId: 'side-1' }), /not a primary session/)
+})

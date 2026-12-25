@@ -5,16 +5,18 @@ import { environmentView } from './environmentView'
 // In particular, providers, credentials, model defaults and CLI configuration never do.
 type Presentation = Pick<Settings, 'theme' | 'themeColor' | 'customThemes' | 'translucentSidebar'
   | 'uiFontScale' | 'uiFontFamily' | 'uiFontMono' | 'settingsLanguage' | 'onboardingStatus'
-  | 'autoCheckUpdate' | 'seenReleaseHighlights'> & { chat?: Pick<Settings['chat'], 'userDisplayName' | 'userAvatar'> }
+  | 'autoCheckUpdate' | 'seenReleaseHighlights' | 'sidebarExtensionShortcuts'> & { chat?: Pick<Settings['chat'], 'userDisplayName' | 'userAvatar'> }
 
 export function clientPreferences(settings: Presentation) {
   const {
     theme, themeColor, customThemes, translucentSidebar, uiFontScale, uiFontFamily,
     uiFontMono, settingsLanguage, onboardingStatus, autoCheckUpdate, seenReleaseHighlights,
+    sidebarExtensionShortcuts,
   } = settings
   return {
     theme, themeColor, customThemes, translucentSidebar, uiFontScale, uiFontFamily,
     uiFontMono, settingsLanguage, onboardingStatus, autoCheckUpdate, seenReleaseHighlights,
+    sidebarExtensionShortcuts,
     chat: { userDisplayName: settings.chat?.userDisplayName, userAvatar: settings.chat?.userAvatar },
   }
 }
@@ -64,29 +66,68 @@ export function bindDesktopPreferences(
 }
 
 export const browserPreferencesKey = 'kivio.client.appearance.v1'
+let memoryBrowserSnapshot: { revision: number; preferences: Preferences } | null = null
+
 const browser: PreferencesStore = {
   async read() {
     let stored: { preferences?: Partial<Preferences>; revision?: number } | undefined
+    let raw: string | null = null
     try {
-      const raw = localStorage.getItem(browserPreferencesKey)
-      if (raw) stored = JSON.parse(raw)
+      raw = localStorage.getItem(browserPreferencesKey)
     } catch {
-      // Unavailable or damaged browser storage must not block project access.
+      // Unavailable browser storage must not block project access.
     }
+    if (raw) {
+      try {
+        const parsed: unknown = JSON.parse(raw)
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          stored = parsed as { preferences?: Partial<Preferences>; revision?: number }
+        } else {
+          try {
+            localStorage.removeItem(browserPreferencesKey)
+          } catch {
+            // Ignore cleanup failure in restricted storage modes.
+          }
+        }
+      } catch {
+        try {
+          localStorage.removeItem(browserPreferencesKey)
+        } catch {
+          // Ignore cleanup failure in restricted storage modes.
+        }
+      }
+    }
+    const storedRevision = typeof stored?.revision === 'number' ? stored.revision : 0
+    const useMemory =
+      memoryBrowserSnapshot !== null &&
+      (!stored || memoryBrowserSnapshot.revision > storedRevision)
+    const source = useMemory ? memoryBrowserSnapshot! : stored
+    const revision = useMemory ? memoryBrowserSnapshot!.revision : storedRevision
     const preferences = clientPreferences({
       theme: 'system', themeColor: 'neutral', translucentSidebar: false,
       settingsLanguage: navigator.language.startsWith('zh') ? 'zh' : 'en',
-      onboardingStatus: 'skipped', ...stored?.preferences,
+      onboardingStatus: 'skipped', ...source?.preferences,
     })
-    return { preferences, version: { epoch: browserPreferencesKey, revision: typeof stored?.revision === 'number' ? stored.revision : 0 } }
+    return { preferences, version: { epoch: browserPreferencesKey, revision } }
   },
   async save(preferences, version) {
     const current = await this.read()
     if (!sameVersion(current.version, version)) throw settingsConflict(version, current.version)
     const revision = version.revision + 1
-    localStorage.setItem(browserPreferencesKey, JSON.stringify({ revision, preferences }))
+    try {
+      localStorage.setItem(browserPreferencesKey, JSON.stringify({ revision, preferences }))
+      memoryBrowserSnapshot = null
+    } catch {
+      // Safari private mode / quota errors degrade cleanly to in-memory state.
+      memoryBrowserSnapshot = { revision, preferences }
+    }
     return { preferences, version: { epoch: browserPreferencesKey, revision } }
   },
+}
+
+/** Test-only helper to clear in-memory browser preference fallback state. */
+export function __resetBrowserPreferencesFallbackForTest(): void {
+  memoryBrowserSnapshot = null
 }
 
 export function clientStore(): PreferencesStore | undefined {

@@ -1,0 +1,654 @@
+/* Scale each v4.1.0 illustration as one 480 × 400 composition, matching scenes409 rhythm. */
+.rh410 {
+  --wash: #d3e3ff;
+  container-type: size;
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  color: #202b40;
+  background:
+    radial-gradient(#314b7412 0.8px, transparent 1px) center / 16px 16px,
+    radial-gradient(ellipse at 64% 22%, #ffffffd0, transparent 74%),
+    linear-gradient(155deg, #fafbff, var(--wash));
+}
+
+.rh410-frame {
+  position: relative;
+  font-size: min(3.125cqw, 3.75cqh);
+  width: 32em;
+  height: 26.6667em;
+  line-height: 1.45;
+}
+
+.rh410-frame svg.lucide {
+  width: 1.15em;
+  height: 1.15em;
+  flex: none;
+  stroke-width: 1.85;
+}
+
+.rh410-paper {
+  position: absolute;
+  border-radius: 1.2em;
+  border: 1px solid #22345112;
+  background: #ffffff;
+  box-shadow:
+    0 1em 2.4em #23375518,
+    0 0.2em 0.5em #2337550c;
+}
+
+.rh410-row {
+  display: flex;
+  align-items: center;
+  gap: 0.52em;
+}
+
+.rh410-frame strong {
+  font-weight: 650;
+}
+
+/* ── 1. Bot Group Rooms (shared room thread + @mention relay + bottom approval dock) ── */
+.rh410-groups {
+  --wash: #d5dcff;
+}
+
+.rh410-room-card {
+  top: 1.6em;
+  left: 1.9em;
+  width: 24.8em;
+  padding: 1.12em 1.28em 1.3em;
+}
+
+.rh410-room-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6em;
+  margin-bottom: 0.82em;
+}
+
+.rh410-avatar-stack {
+  display: flex;
+  align-items: center;
+}
+
+.rh410-avatar-chip {
+  width: 2.1em;
+  height: 2.1em;
+  border-radius: 50%;
+  background: #f5f7ff;
+  border: 2px solid #ffffff;
+  box-shadow: 0 0.18em 0.45em #29366a18;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+}
+
+.rh410-avatar-chip + .rh410-avatar-chip {
+  margin-left: -0.45em;
+}
+
+.rh410-hop-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35em;
+  padding: 0.24em 0.68em;
+  border-radius: 2em;
+  background: #ebefff;
+  color: #364fc7;
+  font-size: 0.78em;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.rh410-room-msg {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.65em;
+  padding: 0.62em 0.78em;
+  border-radius: 0.8em;
+  background: #f6f8fd;
+  font-size: 0.88em;
+}
+
+.rh410-room-msg + .rh410-room-msg {
+  margin-top: 0.5em;
+}
+
+.rh410-room-msg.is-reply {
+  background: #edf2ff;
+}
+
+.rh410-room-avatar {
+  width: 2em;
+  height: 2em;
+  flex: none;
+}
+
+.rh410-room-msg strong {
+  display: block;
+  font-size: 0.9em;
+  color: #34447c;
+  margin-bottom: 0.16em;
+}
+
+.rh410-room-msg p {
+  margin: 0;
+  color: #273248;
+  font-size: 0.94em;
+}
+
+.rh410-mention {
+  display: inline-block;
+  padding: 0.04em 0.4em;
+  border-radius: 0.4em;
+  background: #dbe4ff;
+  color: #2b44b8;
+  font-weight: 650;
+}
+
+.rh410-dock-card {
+  top: 17.5em;
+  right: 1.7em;
+  width: 20.4em;
+  padding: 0.92em 1.15em;
+  box-shadow:
+    0 1.3em 2.8em #21306d24,
+    0 0.25em 0.7em #21306d10;
+}
+
+.rh410-dock-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.84em;
+  color: #3b4b75;
+  margin-bottom: 0.55em;
+}
+
+.rh410-dock-cmd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5em;
+  padding: 0.48em 0.72em;
+  border-radius: 0.65em;
+  background: #f5f7fc;
+  font: 600 0.82em/1.35 ui-monospace, monospace;
+  color: #25334e;
+}
+
+.rh410-approve-pill {
+  padding: 0.22em 0.66em;
+  border-radius: 0.5em;
+  background: #3b5bdb;
+  color: #ffffff;
+  font: 600 0.92em/1.35 system-ui, sans-serif;
+  white-space: nowrap;
+}
+
+/* ── 2. LAN Pinned-TLS & Cross-Device Bot DMs ── */
+.rh410-link {
+  --wash: #c7f0e2;
+}
+
+.rh410-route-card {
+  top: 1.7em;
+  left: 1.8em;
+  width: 26.2em;
+  padding: 1.15em 1.28em 1.32em;
+}
+
+.rh410-route-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 0.9em;
+}
+
+.rh410-live-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.42em;
+  padding: 0.28em 0.74em;
+  border-radius: 2em;
+  background: #e6fcf5;
+  color: #0b6e53;
+  font-size: 0.8em;
+  font-weight: 650;
+}
+
+.rh410-live-badge i {
+  width: 0.52em;
+  height: 0.52em;
+  border-radius: 50%;
+  background: #10b981;
+  box-shadow: 0 0 0 0.22em #d1fae5;
+}
+
+.rh410-device-bridge {
+  display: grid;
+  grid-template-columns: auto auto auto;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.55em;
+  padding: 0.72em 0.85em;
+  border-radius: 0.9em;
+  background: #f4fbf8;
+  border: 1px solid #0f766e14;
+}
+
+.rh410-node {
+  display: flex;
+  align-items: center;
+  gap: 0.48em;
+  font-size: 0.86em;
+  font-weight: 600;
+  color: #164e3f;
+  white-space: nowrap;
+}
+
+.rh410-node-sub {
+  display: block;
+  font-size: 0.8em;
+  font-weight: 500;
+  color: #4f7a6d;
+}
+
+.rh410-fp-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.32em;
+  padding: 0.28em 0.62em;
+  border-radius: 2em;
+  background: #ffffff;
+  border: 1px solid #0f766e22;
+  color: #0f6e55;
+  font: 600 0.76em/1.3 ui-monospace, monospace;
+  box-shadow: 0 0.22em 0.6em #0f5c4714;
+  white-space: nowrap;
+}
+
+.rh410-route-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.42em;
+  margin-top: 0.78em;
+}
+
+.rh410-mini-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3em;
+  padding: 0.24em 0.62em;
+  border-radius: 0.55em;
+  background: #ecfdf5;
+  color: #0e634c;
+  font-size: 0.78em;
+  font-weight: 600;
+}
+
+.rh410-peer-dm-card {
+  top: 15.6em;
+  right: 1.8em;
+  width: 21.8em;
+  padding: 0.98em 1.2em;
+  transform: rotate(2.2deg);
+}
+
+.rh410-peer-dm-head {
+  display: flex;
+  align-items: center;
+  gap: 0.55em;
+  margin-bottom: 0.42em;
+  color: #0f674e;
+  font-size: 0.86em;
+  font-weight: 650;
+}
+
+.rh410-peer-dm-card p {
+  margin: 0;
+  font-size: 0.9em;
+  color: #253835;
+}
+
+.rh410-peer-dm-meta {
+  display: flex;
+  align-items: center;
+  gap: 0.36em;
+  margin-top: 0.48em;
+  font-size: 0.78em;
+  font-weight: 600;
+  color: #15803d;
+}
+
+/* ── 3. Inline Quote Annotations & @Conversation Context ── */
+.rh410-quotes {
+  --wash: #cde4ff;
+}
+
+.rh410-doc-card {
+  top: 1.7em;
+  left: 1.9em;
+  width: 23.8em;
+  padding: 1.15em 1.3em 1.35em;
+  transform: rotate(-2.5deg);
+}
+
+.rh410-doc-card > strong {
+  display: block;
+  font-size: 1.04em;
+  margin-bottom: 0.58em;
+}
+
+.rh410-doc-line {
+  font-size: 0.88em;
+  color: #53647f;
+  margin: 0 0 0.45em;
+}
+
+.rh410-highlight-block {
+  position: relative;
+  padding: 0.54em 0.72em;
+  border-radius: 0.65em;
+  background: #e5f0ff;
+  border-left: 3px solid #2563eb;
+  color: #1c3a7a;
+  font-size: 0.88em;
+  font-weight: 550;
+}
+
+.rh410-note-pop {
+  top: 9.8em;
+  right: 1.6em;
+  width: 18.6em;
+  padding: 0.88em 1.05em;
+  box-shadow:
+    0 1.25em 2.7em #1d3c7824,
+    0 0.25em 0.65em #1d3c7810;
+}
+
+.rh410-note-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35em;
+  color: #1d4ed8;
+  font-size: 0.8em;
+  font-weight: 650;
+  margin-bottom: 0.34em;
+}
+
+.rh410-note-pop p {
+  margin: 0;
+  font-size: 0.88em;
+  color: #202d45;
+}
+
+.rh410-composer-card {
+  top: 17.6em;
+  left: 2.4em;
+  width: 25.2em;
+  padding: 0.88em 1.08em;
+}
+
+.rh410-composer-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.42em;
+  margin-bottom: 0.48em;
+}
+
+.rh410-ref-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3em;
+  padding: 0.22em 0.6em;
+  border-radius: 0.55em;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  color: #1e40af;
+  font-size: 0.8em;
+  font-weight: 650;
+}
+
+.rh410-ref-pill.is-sideask {
+  background: #f5f3ff;
+  border-color: #ddd6fe;
+  color: #5b21b6;
+}
+
+.rh410-composer-input {
+  font-size: 0.88em;
+  color: #31425f;
+}
+
+/* ── 4. Custom Sidebar Centers & Mergeable Full Backup ── */
+.rh410-workbench {
+  --wash: #ffe3bc;
+}
+
+.rh410-sidebar-card {
+  top: 1.7em;
+  left: 2.1em;
+  width: 15.8em;
+  padding: 1.15em 1.15em 1.3em;
+  transform: rotate(-4deg);
+}
+
+.rh410-sidebar-card > strong {
+  display: block;
+  font-size: 1.02em;
+  margin-bottom: 0.68em;
+  color: #6b340c;
+}
+
+.rh410-center-row {
+  display: flex;
+  align-items: center;
+  gap: 0.58em;
+  padding: 0.48em 0.68em;
+  border-radius: 0.65em;
+  background: #fff7eb;
+  color: #7c3a0d;
+  font-size: 0.88em;
+  font-weight: 600;
+}
+
+.rh410-center-row + .rh410-center-row {
+  margin-top: 0.42em;
+}
+
+.rh410-center-row.is-active {
+  background: #ffedd5;
+  color: #9a3412;
+}
+
+.rh410-center-badge {
+  margin-left: auto;
+  padding: 0.08em 0.46em;
+  border-radius: 2em;
+  background: #ffffff;
+  color: #9a5824;
+  font-size: 0.78em;
+  font-weight: 650;
+}
+
+.rh410-backup-card {
+  top: 9.8em;
+  right: 1.7em;
+  width: 18.8em;
+  padding: 1.05em 1.2em;
+  transform: rotate(2.6deg);
+  box-shadow:
+    0 1.25em 2.8em #7c3a0d22,
+    0 0.25em 0.7em #7c3a0d10;
+}
+
+.rh410-backup-head {
+  display: flex;
+  align-items: center;
+  gap: 0.48em;
+  color: #9a3412;
+  font-size: 0.94em;
+  font-weight: 650;
+  margin-bottom: 0.55em;
+}
+
+.rh410-merge-stat {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.48em 0.72em;
+  border-radius: 0.65em;
+  background: #fff7ed;
+  font-size: 0.84em;
+  font-weight: 600;
+  color: #7c3a0d;
+}
+
+.rh410-merge-stat + .rh410-merge-stat {
+  margin-top: 0.42em;
+}
+
+.rh410-cache-pill {
+  top: 20.6em;
+  left: 3.2em;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.42em;
+  padding: 0.46em 0.92em;
+  border-radius: 2em;
+  color: #7c3a0d;
+  font-size: 0.84em;
+  font-weight: 650;
+}
+
+/* ── 5. IM In-Turn Files & Refreshed CLI Adapters ── */
+.rh410-im-cli {
+  --wash: #dfd4ff;
+}
+
+.rh410-im-row {
+  padding-top: 1.85em;
+  display: flex;
+  justify-content: center;
+  gap: 0.66em;
+}
+
+.rh410-tile {
+  display: grid;
+  place-items: center;
+  width: 3.4em;
+  height: 3.4em;
+  border-radius: 0.95em;
+  border: 1px solid #22345110;
+  background: #ffffff;
+  box-shadow: 0 0.4em 0.9em #33226814;
+}
+
+.rh410-deliver-card {
+  top: 7.1em;
+  left: 1.8em;
+  width: 25.8em;
+  padding: 1em 1.22em 1.12em;
+}
+
+.rh410-deliver-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5em;
+  margin-bottom: 0.68em;
+}
+
+.rh410-deliver-title {
+  display: flex;
+  align-items: center;
+  gap: 0.48em;
+  color: #4c35b5;
+  font-size: 0.9em;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.rh410-deliver-avatar {
+  width: 1.9em;
+  height: 1.9em;
+  border-radius: 50%;
+  background: #ecfdf5;
+  display: grid;
+  place-items: center;
+  flex: none;
+  overflow: hidden;
+}
+
+.rh410-deliver-avatar svg {
+  width: 1.45em;
+  height: 1.45em;
+}
+
+.rh410-sent-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3em;
+  padding: 0.2em 0.62em;
+  border-radius: 2em;
+  background: #ecfdf5;
+  color: #0f766e;
+  font-size: 0.76em;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.rh410-file-row {
+  display: flex;
+  gap: 0.52em;
+}
+
+.rh410-file-chip {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 0.45em;
+  padding: 0.5em 0.72em;
+  border-radius: 0.68em;
+  background: #f5f3ff;
+  color: #4c1d95;
+  font-size: 0.84em;
+  font-weight: 600;
+}
+
+.rh410-cli-card {
+  top: 16.9em;
+  right: 1.8em;
+  width: 25.8em;
+  padding: 0.94em 1.18em;
+}
+
+.rh410-cli-head {
+  display: flex;
+  align-items: center;
+  gap: 0.45em;
+  color: #3f2d9c;
+  font-size: 0.84em;
+  font-weight: 650;
+  margin-bottom: 0.55em;
+}
+
+.rh410-cli-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.42em;
+}
+
+.rh410-cli-pill {
+  padding: 0.24em 0.66em;
+  border-radius: 0.55em;
+  background: #f3f0ff;
+  border: 1px solid #d8ccff;
+  color: #4328a8;
+  font-size: 0.8em;
+  font-weight: 650;
+}

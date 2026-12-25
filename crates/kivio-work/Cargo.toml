@@ -1,0 +1,55 @@
+[package]
+name = "kivio-work"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+workspace = "../../src-tauri"
+
+[features]
+test-support = [
+  "kivio-host-core/test-support",
+  "kivio-chat-core/test-support",
+  "kivio-remote/test-support",
+]
+
+[dependencies]
+kivio-host-core = { workspace = true }
+kivio-chat-core = { workspace = true }
+kivio-external-agents = { workspace = true }
+kivio-remote = { workspace = true }
+axum = { workspace = true }
+base64 = { workspace = true }
+bytes = { workspace = true }
+chrono = { workspace = true }
+croner = "4"
+directories = { workspace = true }
+futures = { workspace = true }
+http = { workspace = true }
+notify = "7"
+parking_lot = { workspace = true }
+percent-encoding = { workspace = true }
+rand = { workspace = true }
+regex = { workspace = true }
+reqwest = { workspace = true }
+ring = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tokio-util = { workspace = true }
+unicode-normalization = "0.1"
+url = { workspace = true }
+uuid = { workspace = true, features = ["serde"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[dev-dependencies]
+kivio-host-core = { workspace = true, features = ["test-support"] }
+kivio-chat-core = { workspace = true, features = ["test-support"] }
+kivio-remote = { workspace = true, features = ["test-support"] }
+chrono-tz = "0.10"
+tokio = { workspace = true, features = ["test-util", "rt-multi-thread"] }

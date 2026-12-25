@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
 import { render } from '@testing-library/react'
-import { readSettledBlock } from './settledMarkdownBlocks'
+import { readSettledBlock } from './markdown/settledMarkdownBlocks'
 import { ChatMarkdown } from './ChatMarkdown'
-import { MarkdownStreamingContext } from './markdownStreaming'
+import { MarkdownStreamingContext } from './markdown/markdownStreaming'
 
 describe('表格', () => {
   it('renders dense tables without retaining oversized cell arrays in the block cache', () => {

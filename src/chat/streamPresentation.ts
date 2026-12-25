@@ -51,6 +51,11 @@ export function applyConversationStreamEvent(
       delete snapshot.reasoningStartedAtBySegmentId[id]
       delete snapshot.reasoningDurationMsBySegmentId[id]
     }
+    const remainingDurations = Object.values(snapshot.reasoningDurationMsBySegmentId)
+    snapshot.reasoningStartedAt = null
+    snapshot.reasoningDurationMs = remainingDurations.length > 0
+      ? remainingDurations.reduce((sum, ms) => sum + ms, 0)
+      : null
     snapshot.reasoningStreaming = false
     return true
   }

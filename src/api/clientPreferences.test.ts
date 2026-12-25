@@ -1,7 +1,11 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { api, type Settings, type SettingsSnapshot } from './tauri'
-import { bindDesktopPreferences } from './clientPreferences'
+import {
+  __resetBrowserPreferencesFallbackForTest,
+  bindDesktopPreferences,
+  browserPreferencesKey,
+} from './clientPreferences'
 import { selectEnvironmentView } from './environmentView'
 import {
   __resetSettingsCacheForTest, getSettingsSnapshotCached, getWindowPreferences, peekSettings,
@@ -16,6 +20,7 @@ function snapshot(local: boolean, revision: number): SettingsSnapshot {
       theme: local ? 'light' : 'dark', themeColor: id, customThemes: [], translucentSidebar: local,
       settingsLanguage: local ? 'zh' : 'en', uiFontFamily: id, uiFontMono: id, uiFontScale: local ? 1.1 : 0.8,
       onboardingStatus: local ? 'completed' : 'pending', autoCheckUpdate: local, seenReleaseHighlights: [id],
+      sidebarExtensionShortcuts: local ? ['plugins', 'knowledge', 'media', 'notes'] : ['assistants'],
       providers: [{ id }], chatModel: id, favoriteModels: [],
       chat: { userAvatar: id, userDisplayName: id, systemPrompt: id, maxOutputTokens: 1024 },
     } as unknown as Settings,
@@ -28,6 +33,7 @@ afterEach(() => {
   unbind = undefined
   delete document.documentElement.dataset.remoteWeb
   localStorage.clear()
+  __resetBrowserPreferencesFallbackForTest()
   selectEnvironmentView('', true)
   __resetSettingsCacheForTest()
   vi.restoreAllMocks()
@@ -125,5 +131,50 @@ describe('client preferences across project navigation', () => {
     expect(settings).toMatchObject({ uiFontFamily: 'Local font', theme: 'light' })
     expect(save).not.toHaveBeenCalled()
     expect(JSON.stringify(localStorage)).not.toMatch(/studio|providers|systemPrompt/)
+  })
+
+  it('degrades gracefully to in-memory browser preferences when localStorage.setItem or removeItem throws', async () => {
+    document.documentElement.dataset.remoteWeb = '1'
+    selectEnvironmentView('studio')
+    vi.spyOn(api, 'getSettings').mockResolvedValue(snapshot(false, 3))
+    vi.spyOn(api, 'saveSettings').mockImplementation(async settings => ({
+      settings, version: { epoch: 'studio', revision: 4 },
+    }))
+
+    // Corrupt localStorage value with failing removeItem & setItem (e.g. Safari private mode / full quota)
+    // must still read defaults cleanly and degrade saves to in-memory state.
+    const removeSpy = vi.fn(() => {
+      throw new DOMException('Blocked', 'SecurityError')
+    })
+    const setSpy = vi.fn(() => {
+      throw new DOMException('Quota exceeded', 'QuotaExceededError')
+    })
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => (key === browserPreferencesKey ? '{corrupt-json' : null),
+      setItem: setSpy,
+      removeItem: removeSpy,
+      clear: vi.fn(),
+      key: () => null,
+      length: 1,
+    })
+    try {
+      const saved1 = await updateSettingsCached(current => ({
+        ...current, theme: 'light', uiFontScale: 1.2,
+      }))
+      expect(saved1.theme).toBe('light')
+      expect(saved1.uiFontScale).toBe(1.2)
+      expect(removeSpy).toHaveBeenCalledWith(browserPreferencesKey)
+      expect(setSpy).toHaveBeenCalled()
+
+      // Subsequent read and CAS save stay coherent via in-memory fallback without versionConflict.
+      expect(await getWindowPreferences()).toMatchObject({ theme: 'light', uiFontScale: 1.2 })
+      const saved2 = await updateSettingsCached(current => ({
+        ...current, theme: 'dark',
+      }))
+      expect(saved2.theme).toBe('dark')
+      expect(saved2.uiFontScale).toBe(1.2)
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })

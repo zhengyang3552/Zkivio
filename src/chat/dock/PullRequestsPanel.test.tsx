@@ -1,7 +1,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { PullRequestsPanel } from './PullRequestsPanel'
-import { cacheKey, resetPullRequestCache, writeCache } from './pullRequestCache'
+import * as pullRequestCache from './pullRequestCache'
+import { cacheKey, detailCacheKey, resetPullRequestCache, writeCache, writeDetailCache } from './pullRequestCache'
 import type { PullRequestDetail, PullRequestItem, PullRequestList } from '../../api/dockContracts'
 
 const mocks = vi.hoisted(() => ({
@@ -287,4 +288,77 @@ it('hides the branch card on the default branch without a pull request', async (
   render(<PullRequestsPanel workdir={nextWorkdir()} active lang="en" />)
   expect(await screen.findByText('Someone else')).toBeInTheDocument()
   expect(screen.queryByText('Current branch')).toBeNull()
+})
+
+it('renders persisted PR detail immediately as a placeholder while live detail refreshes and persists', async () => {
+  const workdir = nextWorkdir()
+  const item = pr({ number: 70, title: 'feat: Cached detail' })
+  writeDetailCache(detailCacheKey(workdir, 70), {
+    ...detail,
+    body: 'Cached PR body from IndexedDB',
+  })
+  resetPullRequestCache({ keepStorage: true })
+
+  const liveDetail = deferred<PullRequestDetail>()
+  mocks.pullRequests.mockResolvedValue(list({ totalCount: 1, items: [item] }))
+  mocks.pullRequestDetail.mockReturnValueOnce(liveDetail.promise)
+
+  render(<PullRequestsPanel workdir={workdir} active lang="en" />)
+  fireEvent.click(await screen.findByRole('button', { name: /feat: Cached detail/ }))
+
+  // Cached detail appears immediately before live request resolves
+  expect(screen.getByText('Cached PR body from IndexedDB')).toBeInTheDocument()
+  expect(mocks.pullRequestDetail).toHaveBeenCalledWith(workdir, 70)
+
+  // Live response replaces cached placeholder and persists to detail cache
+  await act(async () => {
+    liveDetail.resolve({ ...detail, body: 'Fresh live PR body' })
+  })
+  expect(await screen.findByText('Fresh live PR body')).toBeInTheDocument()
+  expect(screen.queryByText('Cached PR body from IndexedDB')).not.toBeInTheDocument()
+
+  resetPullRequestCache({ keepStorage: true })
+  await pullRequestCache.hydratePullRequestCache()
+  expect(pullRequestCache.readDetailCache(detailCacheKey(workdir, 70))?.data.body).toBe('Fresh live PR body')
+})
+
+it('never overwrites live PR detail when async hydration resolves after the live fetch', async () => {
+  const workdir = nextWorkdir()
+  const item = pr({ number: 71, title: 'feat: Race-safe detail', url: 'https://github.com/o/r/pull/71' })
+  const delayedHydration = deferred<void>()
+  const liveDetail = deferred<PullRequestDetail>()
+
+  const readSpy = vi.spyOn(pullRequestCache, 'readDetailCache')
+  const hydrateSpy = vi.spyOn(pullRequestCache, 'hydratePullRequestCache').mockReturnValue(delayedHydration.promise)
+  // First render sees no sync cache hit, triggering async hydration
+  readSpy.mockReturnValue(undefined)
+
+  mocks.pullRequests.mockResolvedValue(list({ totalCount: 1, items: [item] }))
+  mocks.pullRequestDetail.mockReturnValueOnce(liveDetail.promise)
+
+  try {
+    render(<PullRequestsPanel workdir={workdir} active lang="en" />)
+    fireEvent.click(await screen.findByRole('button', { name: /feat: Race-safe detail/ }))
+
+    // Live fetch finishes first
+    await act(async () => {
+      liveDetail.resolve({ ...detail, number: 71, body: 'Newer live body' })
+    })
+    expect(await screen.findByText('Newer live body')).toBeInTheDocument()
+
+    // Delayed hydration resolves later with older cached data — must NOT overwrite live state
+    readSpy.mockReturnValue({
+      data: { ...detail, number: 71, body: 'Older hydrated body' },
+      at: Date.now() - 60_000,
+    })
+    await act(async () => {
+      delayedHydration.resolve()
+    })
+
+    expect(screen.getByText('Newer live body')).toBeInTheDocument()
+    expect(screen.queryByText('Older hydrated body')).not.toBeInTheDocument()
+  } finally {
+    readSpy.mockRestore()
+    hydrateSpy.mockRestore()
+  }
 })

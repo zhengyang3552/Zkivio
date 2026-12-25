@@ -236,7 +236,9 @@ impl Pools {
         }
         object.entry("agent").or_insert_with(|| json!("task"));
         let state = context.app.state::<AppState>();
-        if !state.settings_read().chat_tools.task_async_enabled {
+        if !state.settings_read().chat_tools.task_async_enabled
+            || super::is_delegated_child_conversation(&context.app, &context.root)
+        {
             return Err("workpool() requires async jobs".into());
         }
         let fresh = state

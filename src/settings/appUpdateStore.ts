@@ -80,6 +80,7 @@ export function createAppUpdateStore(port: SettingsUpdatePort = api): AppUpdateS
   let live = true
   let checkSequence = 0
   let downloadFlight = false
+  let downloadDismissed = false
   let downloadSequence = 0
   let upToDateTimer: ReturnType<typeof setTimeout> | null = null
   let eventDispose: (() => void) | null = null
@@ -288,6 +289,7 @@ export function createAppUpdateStore(port: SettingsUpdatePort = api): AppUpdateS
     const version = state.info?.version
     if (!version || downloadFlight || state.downloadState === 'installing') return
     downloadFlight = true
+    downloadDismissed = false
     const sequence = ++downloadSequence
     patch({
       downloadState: 'downloading',
@@ -300,7 +302,7 @@ export function createAppUpdateStore(port: SettingsUpdatePort = api): AppUpdateS
     let unlisten: (() => void) | undefined
     try {
       unlisten = await port.onUpdateDownloadProgress((progress) => {
-        if (live && sequence === downloadSequence) {
+        if (live && sequence === downloadSequence && !downloadDismissed) {
           patch({
             downloadPercent: Math.max(0, Math.min(100, Math.round(progress.percent))),
           })
@@ -308,19 +310,38 @@ export function createAppUpdateStore(port: SettingsUpdatePort = api): AppUpdateS
       })
       const path = await port.downloadUpdate(version)
       if (!live || sequence !== downloadSequence) return
+      if (downloadDismissed) {
+        patch({
+          status: 'idle',
+          downloadState: 'idle',
+          downloadPercent: 0,
+          downloadError: '',
+        })
+        return
+      }
       await installPath(path)
     } catch (error) {
       console.error('Download update failed:', error)
       if (live && sequence === downloadSequence) {
-        patch({
-          downloadError: error instanceof Error ? error.message : String(error),
-          downloadState: 'failed',
-          cardCollapsed: false,
-        })
+        if (downloadDismissed) {
+          patch({
+            status: 'idle',
+            downloadState: 'idle',
+            downloadPercent: 0,
+            downloadError: '',
+          })
+        } else {
+          patch({
+            downloadError: error instanceof Error ? error.message : String(error),
+            downloadState: 'failed',
+            cardCollapsed: false,
+          })
+        }
       }
     } finally {
       unlisten?.()
       downloadFlight = false
+      downloadDismissed = false
     }
   }
 
@@ -331,6 +352,16 @@ export function createAppUpdateStore(port: SettingsUpdatePort = api): AppUpdateS
 
   const dismiss = () => {
     if (state.downloadState === 'installing') return
+    if (downloadFlight || state.downloadState === 'downloading') {
+      // Keep download state truthful while a download is still in flight; hide the
+      // card and mark dismissed so it will not auto-install when the flight ends.
+      downloadDismissed = true
+      patch({
+        cardCollapsed: true,
+        cardDismissedForSession: true,
+      })
+      return
+    }
     checkSequence += 1
     downloadSequence += 1
     if (upToDateTimer) clearTimeout(upToDateTimer)

@@ -284,10 +284,16 @@ describe('ProvidersTab 详情', () => {
     expect(props.onOpenModelPicker).toHaveBeenCalledWith('p1')
   })
 
-  it('点击已启用模型打开抽屉，带 providerId + model', async () => {
+  it('点击已启用模型打开抽屉，带 providerId + model，并支持键盘 Enter/Space 触发', async () => {
     const { props } = await renderDetail()
     await userEvent.click(screen.getByTitle('gpt-4o'))
     expect(props.onOpenModelDrawer).toHaveBeenCalledWith({ providerId: 'p1', model: 'gpt-4o' })
+
+    const row = screen.getByTitle('gpt-4o').closest('li')!
+    expect(row).toHaveAttribute('tabindex', '0')
+    fireEvent.keyDown(row, { key: 'Enter' })
+    fireEvent.keyDown(row, { key: ' ' })
+    expect(props.onOpenModelDrawer).toHaveBeenCalledTimes(3)
   })
 
   it('移除模型不冒泡触发抽屉', async () => {

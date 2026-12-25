@@ -67,11 +67,11 @@ describe('HotkeysTab', () => {
     const props = renderTab()
     const buttons = screen.getAllByRole('button', { name: t.hotkeyRecord })
     await userEvent.click(buttons[0])
-    expect(props.onToggleRecording).toHaveBeenCalledWith('main')
-    await userEvent.click(buttons[1])
     expect(props.onToggleRecording).toHaveBeenCalledWith('chat')
-    await userEvent.click(buttons[2])
+    await userEvent.click(buttons[1])
     expect(props.onToggleRecording).toHaveBeenCalledWith('closeChat')
+    await userEvent.click(buttons[2])
+    expect(props.onToggleRecording).toHaveBeenCalledWith('main')
     // 第 4-6 个是截图翻译系列，第 7 个标注，第 8 个 Lens
     await userEvent.click(buttons[7])
     expect(props.onToggleRecording).toHaveBeenCalledWith('lens')
@@ -82,13 +82,13 @@ describe('HotkeysTab', () => {
     const clears = screen.getAllByRole('button', { name: t.hotkeyClear })
 
     await userEvent.click(clears[0])
-    expect(props.onUpdateSettings).toHaveBeenCalledWith({ hotkey: '' })
-
-    await userEvent.click(clears[1])
     expect(props.onUpdateSettings).toHaveBeenCalledWith({ chatHotkey: '' })
 
-    await userEvent.click(clears[2])
+    await userEvent.click(clears[1])
     expect(props.onUpdateSettings).toHaveBeenCalledWith({ closeChatHotkey: '' })
+
+    await userEvent.click(clears[2])
+    expect(props.onUpdateSettings).toHaveBeenCalledWith({ hotkey: '' })
 
     await userEvent.click(clears[3])
     expect(props.onUpdateScreenshotTranslation).toHaveBeenCalledWith({ hotkey: '' })
@@ -128,20 +128,20 @@ describe('HotkeysTab', () => {
     const props = renderTab()
     await userEvent.click(screen.getByRole('button', { name: t.hotkeyRestoreDefaults }))
     expect(props.onUpdateSettings).toHaveBeenCalledWith({
-      hotkey: 'CommandOrControl+Alt+T',
+      hotkey: '',
       chatHotkey: 'CommandOrControl+Shift+K',
       closeChatHotkey: 'CommandOrControl+Shift+W',
     })
     expect(props.onUpdateScreenshotTranslation).toHaveBeenCalledWith({
-      hotkey: 'CommandOrControl+Shift+A',
-      textHotkey: 'CommandOrControl+Shift+T',
-      replaceHotkey: 'CommandOrControl+Shift+R',
+      hotkey: '',
+      textHotkey: '',
+      replaceHotkey: '',
     })
     expect(props.onUpdateScreenshotAnnotate).toHaveBeenCalledWith({
-      hotkey: 'CommandOrControl+Shift+S',
+      hotkey: '',
     })
     expect(props.onUpdateLens).toHaveBeenCalledWith({
-      hotkey: 'CommandOrControl+Shift+G',
+      hotkey: '',
     })
     expect(screen.getByText(t.hotkeyRestoreDone)).toBeTruthy()
   })
@@ -166,8 +166,8 @@ describe('HotkeysTab', () => {
     expect(
       screen.getByText(
         t.hotkeyCheckPair
-          .replace('{a}', t.tabTranslate)
-          .replace('{b}', t.chatHotkeyLabel)
+          .replace('{a}', t.chatHotkeyLabel)
+          .replace('{b}', t.tabTranslate)
           .replace('{hotkey}', 'Alt+1'),
       ),
     ).toBeTruthy()

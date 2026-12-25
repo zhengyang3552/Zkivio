@@ -112,7 +112,7 @@ fn live_on_demand_catalog_then_automation_list() {
     app.manage(test_app_state());
     crate::host::async_runtime::block_on(async {
         let state = app.state::<AppState>();
-        crate::settings::update_settings_in_memory(&state, |settings| {
+        crate::state::update_settings_in_memory(&state, |settings| {
             settings.chat_tools.native_tools.working_directory =
                 directory.path().to_string_lossy().into_owned();
             Ok(())

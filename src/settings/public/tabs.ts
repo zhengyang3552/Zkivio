@@ -1,6 +1,6 @@
 const settingsTabs = [
   'general', 'themes', 'hotkeys', 'translate', 'lens', 'chat', 'memory', 'mixer', 'externalAgents', 'im', 'remote',
-  'computerControl', 'hooks', 'plugins', 'webSearch', 'sessions', 'usage', 'providers', 'backup', 'about',
+  'computerControl', 'hooks', 'assistants', 'webSearch', 'sessions', 'usage', 'providers', 'backup', 'about',
 ] as const
 
 export type SettingsTab = typeof settingsTabs[number]

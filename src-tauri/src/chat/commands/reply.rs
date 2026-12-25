@@ -40,8 +40,8 @@ use super::resolve_thinking;
 use super::tooling::{
     allowed_mcp_server_ids, append_agent_ask_user_tools, append_agent_todo_tools,
     append_goal_tools, apply_agent_plan_tool_filter, apply_chat_mode_tool_filter,
-    apply_inline_code_request_tool_filter, apply_web_search_mode_tool_filter,
-    await_chat_tool_discovery, list_tools_for_chat, resolve_request_skill,
+    apply_web_search_mode_tool_filter, await_chat_tool_discovery, list_tools_for_chat,
+    resolve_request_skill,
 };
 
 #[derive(Clone, Copy, Default)]
@@ -213,33 +213,27 @@ pub(super) async fn complete_assistant_reply(
     options: ReplyOptions<'_>,
 ) -> Result<Option<String>, String> {
     crate::chat::draft_journal::ensure_run_can_start(app, &conversation.id)?;
-    let _bot_activity = conversation
-        .bot_id
-        .as_deref()
-        .map(|bot_id| {
-            crate::bots::service(app)
-                .inner()
-                .begin_activity(bot_id, &conversation.id)
-        })
-        .transpose()?;
-    let bot_turn_meta = conversation
+    let trimmed_bot_id = conversation
         .bot_id
         .as_deref()
         .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(|bot_id| {
-            let last_user = conversation
-                .messages
-                .iter()
-                .rev()
-                .find(|m| m.role == "user");
-            (
-                bot_id.to_string(),
-                conversation.id.clone(),
-                last_user.map(|m| m.id.clone()),
-                last_user.map(|m| m.content.clone()),
-            )
-        });
+        .filter(|id| !id.is_empty());
+    let mut bot_activity = trimmed_bot_id
+        .map(|bot_id| crate::bots::begin_activity(app, bot_id, &conversation.id))
+        .transpose()?;
+    let bot_turn_meta = trimmed_bot_id.map(|bot_id| {
+        let last_user = conversation
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "user");
+        (
+            bot_id.to_string(),
+            conversation.id.clone(),
+            last_user.map(|m| m.id.clone()),
+            last_user.map(|m| m.content.clone()),
+        )
+    });
     if let Some((ref bot_id, ref conv_id, _, _)) = bot_turn_meta {
         crate::bots::runtime::on_bot_turn_started(app, bot_id, conv_id);
     }
@@ -368,6 +362,9 @@ pub(super) async fn complete_assistant_reply(
         {
             *terminal.bot_finish.lock() = Some(finish);
         } else {
+            if let Some(activity) = bot_activity.take() {
+                activity.release_for_emit();
+            }
             finish.finish(app, false);
         }
     }
@@ -851,7 +848,7 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
         if let Some(record) = requested_skill.and_then(|id| skill_registry.find(id)) {
             selected.push(record.meta.id.clone());
         }
-        selected.retain(|id| crate::settings::skill_globally_available(&effective_chat_tools, id));
+        selected.retain(|id| crate::skills::skill_globally_available(&effective_chat_tools, id));
         selected.sort();
         selected.dedup();
         let request_registry = if selected.is_empty() {
@@ -889,11 +886,10 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
         if let Some(warning) = memory_warning.as_ref() {
             conversation.context_state.warning = Some(warning.clone());
         }
-        let is_brain = crate::chat::voice_orchestrator::is_brain_conversation(conversation);
         let tools_capable = agent_prepare::chat_tools_capable(
             &effective_chat_tools,
             settings.chat_memory.enabled,
-            crate::settings::chat_image_generation_enabled_for_session(
+            crate::chat::model_metadata::chat_image_generation_enabled_for_session(
                 &settings,
                 Some(session_model_for_conversation(conversation)),
             ),
@@ -977,7 +973,6 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             tools.clear();
             tools.push(crate::mcp::types::native_save_assistant_tool());
         }
-        apply_inline_code_request_tool_filter(&mut tools, last_user_api_content);
         let blocked_tool_calls = if chat_mode {
             apply_chat_mode_tool_filter(&mut tools, true, &settings.chat.chat_mode)
         } else {
@@ -995,9 +990,8 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
                 .unwrap_or_default();
             apply_web_search_mode_tool_filter(&mut tools, web_search_mode, &settings, attachments);
         }
-        append_voice_orchestration_tools(&mut tools, is_brain);
         crate::chat::plan_document::append_tools(&mut tools, plan_mode && !builder_mode);
-        let user_tools_available = (tools_capable || is_brain) && !tools.is_empty();
+        let user_tools_available = tools_capable && !tools.is_empty();
         agent_prepare::apply_skill_fallback_when_tools_unavailable(
             &mut effective_chat_tools,
             skill_id.as_deref(),
@@ -1008,9 +1002,18 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             append_agent_todo_tools(&mut tools);
         }
         let project_prompt_context = project_prompt_context_for(app, conversation);
+        let is_delegated_child =
+            crate::chat::sub_agent::is_delegated_child_conversation(app, &conversation.id);
+        if is_delegated_child {
+            effective_chat_tools.task_async_enabled = false;
+        }
+        let mut subagent_settings = (*settings).clone();
+        if is_delegated_child {
+            subagent_settings.chat_tools.task_async_enabled = false;
+        }
         append_main_subagent_tools(
             &mut tools,
-            &settings,
+            &subagent_settings,
             &resources.agents,
             chat_mode,
             builder_mode,
@@ -1020,7 +1023,6 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             && !chat_mode
             && !plan_mode
             && !builder_mode
-            && !is_brain
             && arm.is_none()
         {
             crate::chat::orchestration::append_native_tools(
@@ -1028,7 +1030,7 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
                 Some(&conversation.id),
                 &mut tools,
             );
-        } else if !chat_mode && !plan_mode && !builder_mode && !is_brain && arm.is_none() {
+        } else if !chat_mode && !plan_mode && !builder_mode && arm.is_none() {
             // Even when shell execution is disabled, a delegated child turn must still be able
             // to submit its requested structured output.
             if app
@@ -1046,7 +1048,6 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             crate::scheduled_tasks::tools::append_tools(app, &conversation.id, &mut tools);
         }
         if !builder_mode
-            && !is_brain
             && arm.is_none()
             && !(conversation.bot_id.is_some()
                 && (chat_mode
@@ -1075,7 +1076,7 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             tool.source == "native" && tool.name == crate::chat::sub_agent::TASK_TOOL_NAME
         });
         let agent_ask_user_prompt = crate::chat::ask_user::format_prompt(ask_user_tools_available);
-        let delegation = task_available.then(|| {
+        let delegation = (task_available && !is_delegated_child).then(|| {
             crate::chat::sub_agent::task::delegation_prompt(&resolved_model, &effective_chat_tools)
         });
         let runtime_prompts = agent_prepare::resolve_runtime_prompt_sources(
@@ -1099,7 +1100,8 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
         let prepared_bot_prompts = crate::bots::prepare_bot_turn_prompts(
             app,
             conversation,
-            last_user_api_content,
+            last_user_api_content
+                .map(crate::chat::conversation_mentions::strip_referenced_conversations_block),
             memory_prompt.as_deref(),
         );
         let effective_set_or_bot_prompt = match (&prepared_bot_prompts, &set_system_prompt) {
@@ -1173,9 +1175,12 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             .iter()
             .any(|tool| tool.source == "native" && tool.name == crate::bots::tools::BOT_SEND_TOOL)
         {
-            if let Some(bots_roster_ctx) =
-                crate::bots::ordinary_chat_bots_context(app, conversation, last_user_api_content)
-            {
+            if let Some(bots_roster_ctx) = crate::bots::ordinary_chat_bots_context(
+                app,
+                conversation,
+                last_user_api_content
+                    .map(crate::chat::conversation_mentions::strip_referenced_conversations_block),
+            ) {
                 conversation_context.push_str(&format!("\n\n{bots_roster_ctx}"));
             }
         }
@@ -1184,10 +1189,6 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             "\n\nResponse language: answer in {} unless the user explicitly asks for another language; this setting overrides matching the user's language.",
             crate::utils::language_name(&language)
         ));
-        }
-        // Study sources are reference material, not set instructions.
-        if let Some(source) = crate::reading::chat::source_prompt(app, &conversation.id)? {
-            conversation_context.push_str(&format!("\n\n{source}"));
         }
         if let Some(note) =
             crate::mcp::registry::unavailable_mcp_servers_note(&unavailable_mcp_servers)
@@ -1817,18 +1818,6 @@ fn finish_prepared_reply<'a, 'state: 'a>(
     })
 }
 
-fn append_voice_orchestration_tools(
-    tools: &mut Vec<crate::mcp::types::ChatToolDefinition>,
-    is_brain: bool,
-) {
-    if is_brain {
-        tools.extend(
-            [crate::app_mcp::TOOL_SEARCH, crate::app_mcp::TOOL_CALL]
-                .map(crate::app_mcp::native_voice_gateway),
-        );
-    }
-}
-
 /// Preparation cancellation and agent-loop failures share the same terminal
 /// protocol and latest persisted conversation, including a concurrently paused Goal.
 async fn finish_reply_failure(
@@ -1968,6 +1957,7 @@ mod tests {
 
     #[test]
     fn plan_delegation_respects_chat_builder_and_depth_gates() {
+        crate::host_wiring::install_all_hosts();
         let plan = crate::chat::types::AgentPlanState {
             mode: crate::chat::types::AgentPlanMode::Plan,
             ..Default::default()
@@ -2014,44 +2004,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn orchestration_tools_are_appended_only_for_the_brain() {
-        let mut conversation: Conversation = serde_json::from_value(serde_json::json!({
-            "id": "test", "title": "test", "provider_id": "provider", "model": "model",
-            "messages": [], "created_at": 1, "updated_at": 1
-        }))
-        .unwrap();
-        let mut tools = vec![crate::mcp::types::native_web_fetch_tool()];
-        append_voice_orchestration_tools(
-            &mut tools,
-            crate::chat::voice_orchestrator::is_brain_conversation(&conversation),
-        );
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0].name, "web_fetch");
-
-        conversation.assistant_snapshot = Some(
-            serde_json::from_value(serde_json::json!({
-                "id": "asst_voice_orchestrator", "name": "Voice"
-            }))
-            .unwrap(),
-        );
-        append_voice_orchestration_tools(
-            &mut tools,
-            crate::chat::voice_orchestrator::is_brain_conversation(&conversation),
-        );
-        assert_eq!(
-            tools
-                .iter()
-                .map(|tool| tool.name.as_str())
-                .collect::<Vec<_>>(),
-            ["web_fetch", "tool_search", "tool_call",]
-        );
-    }
-
     /// 任务 07-24：Gemini 原生出图 → assistant 消息级 artifacts。转换产出 data_url 前缀 +
     /// size_bytes，穿过 build_assistant_message 后落在 ChatMessage.artifacts。
     #[test]
     fn native_image_becomes_assistant_message_artifact() {
+        crate::host_wiring::install_all_hosts();
         let images = vec![GeneratedImageData {
             mime_type: "image/png".to_string(),
             // base64("hello") = "aGVsbG8=" → 解码 5 字节。

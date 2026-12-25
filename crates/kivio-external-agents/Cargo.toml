@@ -1,0 +1,55 @@
+[package]
+name = "kivio-external-agents"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+workspace = "../../src-tauri"
+
+[dependencies]
+kivio-host-core = { workspace = true }
+kivio-agent-sdk = { workspace = true, features = ["skills", "coding"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { package = "serde_yaml_ng", version = "0.10" }
+yaml-edit = { version = "0.3.6", default-features = false }
+json5 = "0.4"
+jsonc-parser = { version = "0.34", features = ["cst"] }
+toml = "0.8"
+ts-rs = { workspace = true }
+chrono = { workspace = true }
+parking_lot = { workspace = true }
+reqwest = { workspace = true }
+tokio = { workspace = true, features = ["process", "io-std", "io-util", "net", "rt-multi-thread", "fs", "signal"] }
+tokio-util = { workspace = true, features = ["codec", "io"] }
+futures = { workspace = true }
+regex = { workspace = true }
+tempfile = { workspace = true }
+directories = { workspace = true }
+base64 = { workspace = true }
+uuid = { workspace = true, features = ["serde"] }
+sha2 = { workspace = true }
+url = { workspace = true }
+rusqlite = { workspace = true }
+process-wrap = { version = "10.0.1", features = ["tokio1"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+portable-pty = "0.8"
+windows = { version = "0.61.3", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_JobObjects",
+  "Win32_System_Threading",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+axum = { workspace = true }
+tokio = { workspace = true, features = ["test-util", "rt-multi-thread"] }

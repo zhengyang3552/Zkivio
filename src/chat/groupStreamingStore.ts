@@ -249,8 +249,12 @@ export function flushGroups(conversationId?: string): void {
 /** 结束并清掉某会话的活跃组（sendMessage 返回 / 错误 / 取消时调用）。 */
 export function endGroup(conversationId: string): void {
   flushGroups(conversationId)
+  pendingConversationIds.delete(conversationId)
   if (activeGroups.delete(conversationId)) {
     emit(conversationId)
+  }
+  if (!conversationSubs.has(conversationId)) {
+    conversationVersions.delete(conversationId)
   }
 }
 
@@ -261,9 +265,11 @@ export function resetGroups(): void {
     groupFlushRaf = null
   }
   groupFlushPending = false
-  if (activeGroups.size > 0) {
-    activeGroups.clear()
-    pendingConversationIds.clear()
+  pendingConversationIds.clear()
+  const hadAny = activeGroups.size > 0 || conversationVersions.size > 0
+  activeGroups.clear()
+  conversationVersions.clear()
+  if (hadAny) {
     emit()
   }
 }
@@ -282,7 +288,12 @@ export function subscribeGroup(conversationId: string, cb: () => void): () => vo
   conversationSubs.set(conversationId, listeners)
   return () => {
     listeners.delete(cb)
-    if (listeners.size === 0) conversationSubs.delete(conversationId)
+    if (listeners.size === 0) {
+      conversationSubs.delete(conversationId)
+      if (!activeGroups.has(conversationId)) {
+        conversationVersions.delete(conversationId)
+      }
+    }
   }
 }
 

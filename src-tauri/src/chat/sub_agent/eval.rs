@@ -109,7 +109,6 @@ impl Drop for EvalOperation {
 
 pub(crate) struct Kernel {
     pub(crate) id: String,
-    language: Language,
     cwd: PathBuf,
     stdin: tokio::sync::Mutex<ChildStdin>,
     child: tokio::sync::Mutex<Box<dyn process_wrap::tokio::ChildWrapper>>,
@@ -264,7 +263,6 @@ impl Kernel {
             .ok_or("Eval kernel output unavailable")?;
         let kernel = Arc::new(Self {
             id: uuid::Uuid::new_v4().to_string(),
-            language,
             cwd,
             stdin: tokio::sync::Mutex::new(stdin),
             child: tokio::sync::Mutex::new(child),
@@ -510,26 +508,64 @@ impl Kernels {
         reset: bool,
     ) -> Result<Arc<Kernel>, String> {
         let key = (context.root.clone(), context.owner.clone(), language);
-        let mut kernels = self.kernels.lock().await;
-        if reset {
-            if let Some(old) = kernels.remove(&key) {
-                old.stop().await;
+        let old_to_stop = {
+            let mut kernels = self.kernels.lock().await;
+            let removed = if reset { kernels.remove(&key) } else { None };
+            if removed.is_none() {
+                if let Some(kernel) = kernels
+                    .get(&key)
+                    .filter(|kernel| kernel.alive.load(Ordering::Acquire))
+                {
+                    if kernel.cwd != context.cwd {
+                        return Err(
+                            "Eval working directory changed. Reset this kernel before continuing."
+                                .into(),
+                        );
+                    }
+                    return Ok(kernel.clone());
+                }
             }
+            removed
+        };
+        if let Some(old) = old_to_stop {
+            old.stop().await;
         }
-        if let Some(kernel) = kernels
-            .get(&key)
-            .filter(|kernel| kernel.alive.load(Ordering::Acquire))
-        {
-            if kernel.cwd != context.cwd {
-                return Err(
-                    "Eval working directory changed. Reset this kernel before continuing.".into(),
-                );
+        let started = Kernel::start(language, context.cwd.clone()).await?;
+        let duplicate = {
+            let mut kernels = self.kernels.lock().await;
+            if !reset {
+                if let Some(existing) = kernels
+                    .get(&key)
+                    .filter(|kernel| kernel.alive.load(Ordering::Acquire))
+                    .cloned()
+                {
+                    if existing.cwd != context.cwd {
+                        drop(kernels);
+                        started.stop().await;
+                        return Err(
+                            "Eval working directory changed. Reset this kernel before continuing."
+                                .into(),
+                        );
+                    }
+                    Some(existing)
+                } else {
+                    kernels.insert(key, started.clone());
+                    None
+                }
+            } else {
+                let replaced = kernels.insert(key, started.clone());
+                drop(kernels);
+                if let Some(replaced) = replaced {
+                    replaced.stop().await;
+                }
+                return Ok(started);
             }
-            return Ok(kernel.clone());
+        };
+        if let Some(existing) = duplicate {
+            started.stop().await;
+            return Ok(existing);
         }
-        let kernel = Kernel::start(language, context.cwd.clone()).await?;
-        kernels.insert(key, kernel.clone());
-        Ok(kernel)
+        Ok(started)
     }
 
     pub(crate) async fn close_owner(&self, root: &str, owner: &str) {
@@ -738,7 +774,7 @@ pub fn dispatch(ctx: SubAgentCallCtx<'_>) -> crate::mcp::native_registry::Native
             return Err("Invalid eval timeout".into());
         }
         let timeout = if seconds == 0.0 {
-            Duration::from_secs(365 * 24 * 3600)
+            Duration::from_secs(3600)
         } else {
             Duration::from_secs_f64(seconds.clamp(1.0, 3600.0))
         };

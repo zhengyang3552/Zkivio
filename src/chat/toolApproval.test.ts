@@ -126,6 +126,8 @@ describe('buildToolApprovalActions', () => {
       serverId: 'context7',
     })).toBe('允许使用 Context7 集成调用 query_docs？')
     expect(toolApprovalTitle({ ...payload('shell'), target: 'npm test' })).toBe('允许执行 npm test？')
+    expect(toolApprovalTitle({ ...payload('pwsh'), target: 'pnpm test' })).toBe('允许执行 pnpm test？')
+    expect(toolApprovalTitle({ ...payload('run_code'), target: 'Build project artifacts' })).toBe('允许执行 Build project artifacts？')
     expect(toolApprovalTitle({ ...payload('apply_patch'), target: 'src/app.ts' })).toBe('允许应用补丁到 app.ts？')
     expect(toolApprovalTitle({ ...payload('MCP tool approval'), target: 'Notion' })).toBe('允许 MCP 工具 Notion？')
     expect(toolApprovalTitle(payload('plan_exit'))).toBe('批准这份计划，开始执行？')

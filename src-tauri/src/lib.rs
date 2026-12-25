@@ -2,7 +2,13 @@
 
 mod daemon;
 pub mod host;
+#[cfg(feature = "desktop")]
+mod host_ipc;
+mod host_lifecycle;
+mod host_wiring;
 pub use daemon::run_headless_daemon;
+#[doc(hidden)]
+pub use host_wiring::install_all_hosts;
 
 pub mod agents;
 pub mod api;
@@ -13,18 +19,14 @@ pub use app_mcp::stdio::{run_stdio_mcp_bridge, STDIO_MCP_BRIDGE_ARG};
 pub mod automation;
 pub mod backup;
 pub mod bots;
+pub mod cache_management;
 #[cfg(feature = "desktop")]
 pub mod capture_geometry;
 pub mod chat;
 pub mod commands;
 mod computer_control;
 pub mod connectors;
-#[cfg(feature = "desktop")]
-pub mod desktop_pet;
 pub mod dock;
-#[path = "../../extensions/sdk/native.rs"]
-mod extension_sdk;
-mod extensions;
 pub mod external_agents;
 pub mod fonts;
 mod host_startup;
@@ -57,8 +59,6 @@ pub mod prompts;
 pub mod provider_oauth;
 pub mod provider_request;
 pub mod rapidocr;
-#[path = "../../extensions/study/native/mod.rs"]
-pub mod reading;
 pub mod remote_web;
 #[cfg(feature = "desktop")]
 pub mod replace_translation;
@@ -76,10 +76,6 @@ pub mod state;
 pub mod updates;
 pub mod usage;
 pub mod utils;
-#[cfg(feature = "desktop")]
-mod voice_codex;
-#[cfg(feature = "desktop")]
-mod voice_live;
 pub mod web_search;
 #[cfg(all(feature = "desktop", any(test, target_os = "macos")))]
 pub(crate) mod window_focus;
@@ -95,8 +91,6 @@ use std::time::Duration;
 use plugin_link::PluginLink;
 #[cfg(feature = "desktop")]
 use tauri::Manager;
-#[cfg(feature = "desktop")]
-use tauri::State;
 #[cfg(all(feature = "desktop", target_os = "macos"))]
 use tauri_plugin_autostart::MacosLauncher;
 #[cfg(feature = "desktop")]
@@ -169,19 +163,23 @@ fn disable_process_power_throttling() {
 // The identity regression test must use the same context as the application.
 #[cfg(feature = "desktop")]
 fn app_context() -> tauri::Context<tauri::Wry> {
+    host_wiring::install_all_hosts();
     tauri::generate_context!()
 }
 
 #[cfg(feature = "desktop")]
-use host::lifecycle::{
-    ensure_async_runtime, install_host_services, install_host_work, install_runtime,
-    load_runtime_settings, shutdown_host_workers, start_host_workers,
+use host::ensure_async_runtime;
+#[cfg(feature = "desktop")]
+use host_lifecycle::{
+    install_host_services, install_host_work, install_runtime, load_runtime_settings,
+    shutdown_host_workers, start_host_workers,
 };
 
 /// 应用入口函数
 /// 初始化 Tauri Builder，加载插件，配置窗口事件处理，设置全局状态、热键和托盘
 #[cfg(feature = "desktop")]
 pub fn run() {
+    host_wiring::install_all_hosts();
     tauri::async_runtime::set(ensure_async_runtime().handle().clone());
     let context = app_context();
     assert_eq!(
@@ -254,13 +252,6 @@ pub fn run() {
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(autostart_plugin)
-        .on_page_load(|webview, payload| {
-            if webview.label() == "chat" && payload.event() == tauri::webview::PageLoadEvent::Started {
-                if let Some(voice) = webview.app_handle().try_state::<voice_codex::VoiceCodexService>() {
-                    voice.cancel();
-                }
-            }
-        })
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::CloseRequested { api, .. } => {
                 if window.label() == "chat" {
@@ -286,18 +277,9 @@ pub fn run() {
                 }
                 if window.label() == "lens" || window.label() == "translate" {
                     api.prevent_close();
-                    // Windows：原生关闭（Alt+F4 等 WM_CLOSE）也要走完整清理 + destroy，回收内存，
-                    // 不留隐藏僵尸 overlay（active_overlay_window 只认可见窗，hide 掉的再也销毁不到）。
-                    #[cfg(target_os = "windows")]
-                    {
-                        let _ = lens_commands::lens_close(window.app_handle().clone());
-                    }
-                    // macOS：换回原类后可安全 destroy（见 windows::destroy_overlay_window），
-                    // 原生关闭也走完整清理 + destroy 回收内存，不留隐藏僵尸 overlay。
-                    #[cfg(not(target_os = "windows"))]
-                    {
-                        let _ = lens_commands::lens_close(window.app_handle().clone());
-                    }
+                    // 原生关闭（Alt+F4 / WM_CLOSE / macOS Close）走完整清理 + destroy 回收内存，
+                    // 不留隐藏僵尸 overlay（active_overlay_window 只认可见窗）。
+                    let _ = lens_commands::lens_close(window.app_handle().clone());
                     return;
                 }
                 // 翻译浮层若仍收到默认 CloseRequested，必须拦截并走安全销毁：先恢复
@@ -337,7 +319,6 @@ pub fn run() {
                 if crate::chat::popout::is_popout_label(label) {
                     crate::chat::popout::on_popout_destroyed(window.app_handle(), label);
                 } else if label == "chat" {
-                    window.app_handle().state::<voice_codex::VoiceCodexService>().cancel();
                     crate::chat::protocol::unsubscribe_label(
                         &window.app_handle().state::<AppState>(),
                         "chat",
@@ -375,9 +356,9 @@ pub fn run() {
             let reusing_local_daemon = reused_daemon_bootstrap.is_some();
 
             host_startup::recover_data(&app_data_dir, desktop_ownership_guard.as_ref())?;
+            crate::native_tools::mark_desktop_runtime();
             if !reusing_local_daemon {
                 provider_oauth::enable_desktop_legacy_migration(app.handle());
-                extensions::resume(host.clone());
             }
             let launched_from_autostart = std::env::args().any(|arg| arg == AUTOSTART_ARG);
 
@@ -403,7 +384,6 @@ pub fn run() {
                     cleanup_orphan_temp_files();
                     cleanup_stale_sandbox_exports();
                 }
-                chat::gc::sweep_conversation_side_artifacts(&host);
             }
 
             let mut settings = load_runtime_settings(&host, desktop_ownership_guard.as_ref())?;
@@ -429,7 +409,9 @@ pub fn run() {
             });
 
             install_runtime(&host, settings, usage_dir);
-            app.manage(voice_codex::VoiceCodexService::default());
+            if !reusing_local_daemon {
+                chat::gc::sweep_conversation_side_artifacts(&host);
+            }
             install_host_work(&host, &app_data_dir, desktop_ownership_guard.as_ref())?;
             if let Some(guard) = desktop_ownership_guard {
                 install_host_services(&host, &app_data_dir, guard, "desktop")?;
@@ -445,9 +427,6 @@ pub fn run() {
                     "Failed to register hotkeys: {}",
                     display_hotkey_errors(&err)
                 );
-            }
-            if let Err(err) = desktop_pet::initialize(&app.handle()) {
-                eprintln!("Failed to initialize desktop pet: {err}");
             }
             if !reusing_local_daemon {
                 start_host_workers(&host);
@@ -521,16 +500,9 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(|invoke| {
-            if extensions::owns_command(invoke.message.command()) {
-                return extensions::invoke(invoke);
-            }
             let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
-            extensions::extensions_list,
-            extensions::extensions_set_enabled,
             html_preview::create_html_preview,
             html_preview::release_html_preview,
-            desktop_pet::desktop_pet_get_enabled,
-            desktop_pet::desktop_pet_set_enabled,
             provider_oauth::provider_oauth_start,
             provider_oauth::provider_oauth_poll,
             provider_oauth::provider_oauth_cancel,
@@ -546,12 +518,6 @@ pub fn run() {
             chat::media_station::media_station_read,
             chat::media_station::media_station_export,
             chat::media_station::media_station_reference,
-            voice_live::voice_live_start,
-            voice_live::voice_delegate,
-            voice_codex::voice_codex_reserve,
-            voice_codex::voice_codex_start,
-            voice_codex::voice_codex_stop,
-            voice_codex::voice_codex_mute,
             commands::get_settings,
             windows::chat_window_apply_mica,
             windows::chat_window_set_material_appearance,
@@ -576,7 +542,10 @@ pub fn run() {
             backup::webdav::webdav_delete,
             commands::export_settings,
             backup::export_chat_backup,
+            backup::merge_chat_backup,
             backup::restore_chat_backup,
+            cache_management::get_cache_storage_summary,
+            cache_management::clear_app_caches,
             commands::import_settings,
             commands::open_settings_window,
             commands::close_translator_window,
@@ -658,6 +627,7 @@ pub fn run() {
             chat::orchestration::chat_get_pending_delegation_parents,
             chat::orchestration::chat_cancel_delegated_task,
             chat::commands::catalog::chat_get_conversation_window,
+            chat::commands::catalog::chat_mark_conversation_viewed,
             chat::commands::catalog::chat_get_conversation_directory,
             chat::commands::catalog::chat_get_conversation_page,
             chat::commands::history_tool_results::chat_get_tool_result,
@@ -760,49 +730,49 @@ pub fn run() {
             chat::commands::mutations::chat_regenerate_message,
             chat::commands::mutations::chat_rewind_to_message,
             chat::commands::mutations::chat_fork_conversation,
-            external_agents::commands::chat_detect_external_agents,
-            external_agents::commands::chat_detect_external_agent_models,
-            external_agents::commands::chat_external_cli_account,
-            external_agents::commands::chat_external_cli_redeem_codex_reset_credit,
-            external_agents::commands::chat_list_external_cli_slash_commands,
-            external_agents::composer_plugins::chat_list_composer_plugins,
-            external_agents::commands::chat_external_cli_pi_agent_dir,
-            external_agents::commands::chat_external_cli_scan_cc_switch,
-            external_agents::commands::chat_external_cli_import_cc_switch,
-            external_agents::commands::chat_external_cli_fetch_relay_models,
-            external_agents::installer::chat_external_cli_install_info,
-            external_agents::installer::chat_external_cli_install,
-            external_agents::installer::chat_external_cli_cancel_install_wait,
-            external_agents::installer::chat_external_cli_open_config_dir,
-            external_agents::pi_extensions::chat_pi_extensions_inventory,
-            external_agents::pi_extensions::chat_pi_extension_set_enabled,
-            external_agents::pi_extensions::chat_pi_extension_install,
-            external_agents::pi_extensions::chat_pi_extension_update,
-            external_agents::pi_extensions::chat_pi_extension_remove,
-            external_agents::pi_extensions::chat_pi_extension_open,
-            external_agents::pi_extensions::chat_pi_extensions_open_dir,
-            external_agents::pi_skills::chat_pi_skills_inventory,
-            external_agents::pi_skills::chat_pi_skill_set_enabled,
-            external_agents::pi_skills::chat_pi_skill_commands_set_enabled,
-            external_agents::pi_skills::chat_pi_skill_add_path,
-            external_agents::pi_skills::chat_pi_skill_remove_path,
-            external_agents::pi_skills::chat_pi_skill_remove,
-            external_agents::pi_skills::chat_pi_skill_open,
-            external_agents::pi_skills::chat_pi_skills_open_dir,
-            external_agents::dsh_plugins::chat_dsh_plugin_settings_get,
-            external_agents::dsh_plugins::chat_dsh_plugin_settings_save,
-            external_agents::dsh_plugins::chat_dsh_plugin_inventory,
-            external_agents::dsh_plugins::chat_dsh_open_settings_file,
-            external_agents::dsh_plugins::chat_dsh_official_credential_status,
-            external_agents::dsh_plugins::chat_dsh_official_credential_save,
-            external_agents::dsh_plugins::chat_dsh_native_provider_get,
-            external_agents::dsh_plugins::chat_dsh_native_provider_delete,
-            external_agents::dsh_profile::chat_dsh_list_agent_presets,
-            external_agents::commands::chat_set_agent_runtime,
-            external_agents::commands::chat_list_importable_cli_sessions,
-            external_agents::commands::chat_import_cli_sessions,
-            external_agents::commands::chat_imported_history_stale,
-            external_agents::commands::chat_external_native_session_id,
+            host_ipc::chat_detect_external_agents,
+            host_ipc::chat_detect_external_agent_models,
+            host_ipc::chat_external_cli_account,
+            host_ipc::chat_external_cli_redeem_codex_reset_credit,
+            host_ipc::chat_list_external_cli_slash_commands,
+            host_ipc::chat_list_composer_plugins,
+            host_ipc::chat_external_cli_pi_agent_dir,
+            host_ipc::chat_external_cli_scan_cc_switch,
+            host_ipc::chat_external_cli_import_cc_switch,
+            host_ipc::chat_external_cli_fetch_relay_models,
+            host_ipc::chat_external_cli_install_info,
+            host_ipc::chat_external_cli_install,
+            host_ipc::chat_external_cli_cancel_install_wait,
+            host_ipc::chat_external_cli_open_config_dir,
+            host_ipc::chat_pi_extensions_inventory,
+            host_ipc::chat_pi_extension_set_enabled,
+            host_ipc::chat_pi_extension_install,
+            host_ipc::chat_pi_extension_update,
+            host_ipc::chat_pi_extension_remove,
+            host_ipc::chat_pi_extension_open,
+            host_ipc::chat_pi_extensions_open_dir,
+            host_ipc::chat_pi_skills_inventory,
+            host_ipc::chat_pi_skill_set_enabled,
+            host_ipc::chat_pi_skill_commands_set_enabled,
+            host_ipc::chat_pi_skill_add_path,
+            host_ipc::chat_pi_skill_remove_path,
+            host_ipc::chat_pi_skill_remove,
+            host_ipc::chat_pi_skill_open,
+            host_ipc::chat_pi_skills_open_dir,
+            host_ipc::chat_dsh_plugin_settings_get,
+            host_ipc::chat_dsh_plugin_settings_save,
+            host_ipc::chat_dsh_plugin_inventory,
+            host_ipc::chat_dsh_open_settings_file,
+            host_ipc::chat_dsh_official_credential_status,
+            host_ipc::chat_dsh_official_credential_save,
+            host_ipc::chat_dsh_native_provider_get,
+            host_ipc::chat_dsh_native_provider_delete,
+            host_ipc::chat_dsh_list_agent_presets,
+            host_ipc::chat_set_agent_runtime,
+            host_ipc::chat_list_importable_cli_sessions,
+            host_ipc::chat_import_cli_sessions,
+            host_ipc::chat_imported_history_stale,
+            host_ipc::chat_external_native_session_id,
             chat::memory::chat_memory_get,
             chat::memory::chat_memory_save,
             chat::memory::chat_memory_open_folder,
@@ -952,7 +922,6 @@ pub fn run() {
             dock::pull_requests::dock_pr_detail,
             dock::pull_requests::dock_pr_checkout,
             dock::pull_requests::dock_pr_create,
-            app_mcp::device::dock_device_control,
             html_render::live::dock_preview_control,
             dock::watch::dock_workspace_watch_set,
             dock::terminal::dock_terminal_create,
@@ -998,46 +967,60 @@ pub fn run() {
             bots::commands::bots_list_memory_history,
             bots::commands::bots_undo_memory_change,
             bots::commands::bots_run_tidy_up_now,
-            im::commands::im_snapshot,
-            im::commands::im_create_channel,
-            im::commands::im_update_channel,
-            im::commands::im_delete_channel,
-            im::commands::im_reconnect_channel,
-            im::commands::im_test_channel,
-            im::commands::im_approve_pairing,
-            im::commands::im_reject_pairing,
-            im::commands::im_remove_allowed_sender,
-            im::commands::im_start_wechat_qr,
-            im::commands::im_poll_wechat_qr,
-            im::commands::im_start_feishu_qr,
-            im::commands::im_poll_feishu_qr,
-            im::commands::im_start_qq_qr,
-            im::commands::im_poll_qq_qr,
-            remote_web::commands::remote_web_snapshot,
-            remote_web::commands::remote_web_update_config,
-            remote_web::commands::remote_web_create_pairing,
-            remote_web::commands::remote_web_copy_master_token,
-            remote_web::commands::remote_web_revoke_session,
-            remote_web::commands::remote_web_reset_master_token,
-            kivio_link::commands::kivio_client_store_read,
-            kivio_link::commands::kivio_client_store_write,
-            kivio_link::commands::kivio_primary_local_info,
-            kivio_link::commands::kivio_primary_local_proof,
-            kivio_link::commands::kivio_link_host_snapshot,
-            kivio_link::commands::kivio_link_host_update,
-            kivio_link::commands::kivio_link_approve_device,
-            kivio_link::commands::kivio_link_revoke_device,
-            kivio_link::commands::kivio_ssh_environments_list,
-            kivio_link::commands::kivio_ssh_environment_connect,
-            kivio_link::commands::kivio_ssh_environment_disconnect,
-            kivio_link::commands::kivio_preview_tunnels_list,
-            kivio_link::commands::kivio_preview_tunnel_open,
-            kivio_link::commands::kivio_preview_tunnel_close,
-            kivio_link::commands::kivio_tailscale_status,
-            kivio_link::commands::kivio_tailscale_serve_set,
-            kivio_link::commands::kivio_discover_nearby_devices,
-            kivio_link::commands::host_resources_snapshot,
-            kivio_link::commands::remote_sign_asset_url,
+            bots::commands::bot_group_rooms_list,
+            bots::commands::bot_group_room_page,
+            bots::commands::bot_group_room_create,
+            bots::commands::bot_group_room_update,
+            bots::commands::bot_group_rooms_reorder,
+            bots::commands::bot_group_room_delete,
+            bots::commands::bot_group_room_send,
+            bots::commands::bot_group_room_stop,
+            bots::commands::bot_group_room_continue,
+            bots::commands::bot_group_thread_create,
+            bots::commands::bot_group_thread_rename,
+            bots::commands::bot_group_thread_delete,
+            host_ipc::im_snapshot,
+            host_ipc::im_create_channel,
+            host_ipc::im_update_channel,
+            host_ipc::im_delete_channel,
+            host_ipc::im_reconnect_channel,
+            host_ipc::im_test_channel,
+            host_ipc::im_approve_pairing,
+            host_ipc::im_reject_pairing,
+            host_ipc::im_remove_allowed_sender,
+            host_ipc::im_start_wechat_qr,
+            host_ipc::im_poll_wechat_qr,
+            host_ipc::im_start_feishu_qr,
+            host_ipc::im_poll_feishu_qr,
+            host_ipc::im_start_qq_qr,
+            host_ipc::im_poll_qq_qr,
+            host_ipc::remote_web_snapshot,
+            host_ipc::remote_web_update_config,
+            host_ipc::remote_web_create_pairing,
+            host_ipc::remote_web_copy_master_token,
+            host_ipc::remote_web_revoke_session,
+            host_ipc::remote_web_reset_master_token,
+            host_ipc::kivio_client_store_read,
+            host_ipc::kivio_client_store_write,
+            host_ipc::kivio_primary_local_info,
+            host_ipc::kivio_primary_local_proof,
+            host_ipc::kivio_link_host_snapshot,
+            host_ipc::kivio_link_host_update,
+            host_ipc::kivio_link_approve_device,
+            host_ipc::kivio_link_revoke_device,
+            host_ipc::kivio_ssh_environments_list,
+            host_ipc::kivio_ssh_environment_connect,
+            host_ipc::kivio_ssh_environment_disconnect,
+            host_ipc::kivio_preview_tunnels_list,
+            host_ipc::kivio_preview_tunnel_open,
+            host_ipc::kivio_preview_tunnel_close,
+            host_ipc::kivio_pinned_tls_connect,
+            host_ipc::kivio_pinned_tls_disconnect,
+            host_ipc::kivio_tailscale_status,
+            host_ipc::kivio_tailscale_serve_set,
+            host_ipc::kivio_discover_nearby_devices,
+            host_ipc::host_resources_snapshot,
+            host_ipc::remote_sign_asset_url,
         ];
             handler(invoke)
         })
@@ -1056,26 +1039,21 @@ pub fn run() {
                 if code.is_none() {
                     api.prevent_exit();
                 } else {
+                    let host = host::AppHandle::from(app_handle.clone());
+                    // 先关闭网络与 IM 入口，并持有目录所有权租约直至所有后台任务/子进程排干。
+                    let _owner = crate::remote_web::shutdown(&host);
+                    crate::im::shutdown(&host);
                     // 真正退出：同步排干 MCP 连接池，杀掉所有持久子进程，避免孤儿进程。
-                    let voice: State<voice_codex::VoiceCodexService> = app_handle.state();
-                    if tauri::async_runtime::block_on(voice.shutdown()).is_err() {
-                        eprintln!("Voice cleanup has not completed; keeping the application alive.");
-                        api.prevent_exit();
-                        return;
-                    }
-                    shutdown_host_workers(&app_handle.clone().into());
+                    shutdown_host_workers(&host);
                     #[cfg(target_os = "macos")]
                     app_handle.state::<AppState>().macos_ocr.shutdown();
                     crate::plugins::stop_all_previews();
                 }
             }
-            // 桌宠只在最终退出时拆掉。ExitRequested 在用户关窗（code 为空）
-            // 和子进程清理未完成时都会 prevent_exit，那种路径进程还活着。
             tauri::RunEvent::Exit => {
                 let host = host::AppHandle::from(app_handle.clone());
                 crate::im::shutdown(&host);
                 drop(crate::remote_web::shutdown(&host));
-                desktop_pet::shutdown(app_handle);
             }
             #[cfg(target_os = "macos")]
             tauri::RunEvent::Reopen {

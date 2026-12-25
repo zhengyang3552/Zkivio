@@ -19,7 +19,7 @@ export const ChatSidebarPane = memo(function ChatSidebarPane({ onRender, ...prop
     <Profiler id="Sidebar" onRender={onRender}>
       <Sidebar
         {...props}
-        currentConversationId={transition.targetConversationId ?? props.currentConversationId}
+        transitionConversationId={transition.targetConversationId ?? undefined}
       />
     </Profiler>
   )

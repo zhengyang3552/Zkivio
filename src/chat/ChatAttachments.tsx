@@ -6,7 +6,7 @@ import { loadAttachmentDataUrl, openAttachment, type DisplayAttachment } from '.
 import { FileChip } from './fileChip'
 import { fileLocationAction } from './fileLocation'
 import { openChatImageViewer } from './imageViewer'
-import { PastedTextEditorModal } from './PastedTextEditorModal'
+import { PastedTextEditorModal } from './composer/PastedTextEditorModal'
 import { useT } from '../components/i18n'
 
 import { AttachmentPresentationContext, imageAttachmentNumbers } from './attachmentPresentation'

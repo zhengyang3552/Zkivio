@@ -42,8 +42,12 @@ function info(patch: Partial<ExternalCliInstallInfo> = {}): ExternalCliInstallIn
   }
 }
 
-function entry(value: ExternalCliInstallInfo | null, failed = false): CliInstallInfoEntry {
-  return { info: value, checking: false, checkedAt: 1, failed }
+function entry(
+  value: ExternalCliInstallInfo | null,
+  failed = false,
+  error: string | null = null,
+): CliInstallInfoEntry {
+  return { info: value, checking: false, checkedAt: 1, failed, error }
 }
 
 describe('isCliVersionOutdated', () => {
@@ -135,11 +139,39 @@ describe('install info store', () => {
   it('retries a failed check instead of caching the failure', async () => {
     mockInfo.mockRejectedValueOnce(new Error('offline'))
     await checkCliInstallInfo('claude')
-    expect(getCliInstallInfo('claude')).toMatchObject({ info: null, failed: true })
+    expect(getCliInstallInfo('claude')).toMatchObject({ info: null, failed: true, error: 'offline' })
 
     await checkCliInstallInfo('claude')
-    expect(getCliInstallInfo('claude')).toMatchObject({ failed: false })
+    expect(getCliInstallInfo('claude')).toMatchObject({ failed: false, error: null })
     expect(getCliInstallInfo('claude').info?.planId).toBe('plan-1')
+  })
+
+  it('does not cache an unresolved latestVersion for 5 minutes', async () => {
+    mockInfo.mockResolvedValueOnce(
+      info({
+        agentId: 'dsh',
+        localVersion: null,
+        latestVersion: null,
+        updateAvailable: false,
+        planId: null,
+        manualReason: '无法确定准确目标版本，请刷新后重试',
+      }),
+    )
+    await checkCliInstallInfo('dsh')
+    expect(getCliInstallInfo('dsh').info?.latestVersion).toBeNull()
+
+    mockInfo.mockResolvedValueOnce(
+      info({
+        agentId: 'dsh',
+        localVersion: null,
+        latestVersion: '0.3.0-rc.4',
+        planId: 'dsh-plan',
+        manualReason: null,
+      }),
+    )
+    await checkCliInstallInfo('dsh')
+    expect(mockInfo).toHaveBeenCalledTimes(2)
+    expect(getCliInstallInfo('dsh').info?.planId).toBe('dsh-plan')
   })
 
   it('checks every requested CLI in a batch', async () => {
@@ -158,7 +190,7 @@ describe('install info store', () => {
     await runCliInstall('claude', reload)
 
     expect(mockInstall).toHaveBeenCalledWith('claude', 'plan-2')
-    expect(reload).toHaveBeenCalledWith(true)
+    expect(reload).toHaveBeenCalledWith(false)
   })
 
   it('does not submit a plan while a concurrent preview may replace it', async () => {
@@ -194,7 +226,7 @@ describe('install info store', () => {
     await checkCliInstallInfo('claude', true)
     const previewCountWhileInstalling = mockInfo.mock.calls.length
     finishInstall()
-    await vi.waitFor(() => expect(reload).toHaveBeenCalledWith(true))
+    await vi.waitFor(() => expect(reload).toHaveBeenCalledWith(false))
     const previewCountWhileRescanning = mockInfo.mock.calls.length
     mockInfo.mockResolvedValue(info({ localVersion: '1.1.0', updateAvailable: false, planId: null }))
     finishRescan()

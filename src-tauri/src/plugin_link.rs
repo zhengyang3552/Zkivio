@@ -28,7 +28,7 @@ impl PluginLink {
     }
 
     pub(crate) fn route(&self) -> String {
-        format!("chat/settings?tab=plugins&pluginId={}", self.0)
+        format!("chat/plugins/{}", self.0)
     }
 }
 
@@ -44,7 +44,7 @@ mod tests {
         ];
         assert_eq!(
             PluginLink::from_args(&args).unwrap().route(),
-            "chat/settings?tab=plugins&pluginId=github-2"
+            "chat/plugins/github-2"
         );
         let limit = format!("kivio://plugins/{}", "p".repeat(64));
         assert!(PluginLink::parse(&limit).is_some());

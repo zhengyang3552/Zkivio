@@ -1,8 +1,8 @@
 import { Download, Pencil, RefreshCw, X } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
-import { createPortal } from 'react-dom'
+import { useEffect, useState } from 'react'
 import { type DefaultPromptTemplates, type OfflineModelProgress, type RapidOcrStatus, type RapidOcrTier, type ReplaceTranslationPackStatus, type Settings } from '../api/tauri'
 import { Button, IconButton } from '../components/Button'
+import { Modal } from '../components/Modal'
 import { formatBytes } from '../utils/formatBytes'
 import { ModelEffortSelect, ModelPairSelect } from './ModelPairSelect'
 import {
@@ -464,51 +464,16 @@ function PromptEditorModal({
   onClose: () => void
 }) {
   const [draft, setDraft] = useState(initial)
-  const modalRef = useRef<HTMLDivElement>(null)
 
-  useEffect(() => {
-    const previous = document.activeElement
-    modalRef.current?.querySelector('textarea')?.focus()
-    return () => { if (previous instanceof HTMLElement) previous.focus() }
-  }, [])
-
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
-      if (e.key === 'Tab') {
-        const controls = modalRef.current?.querySelectorAll<HTMLElement>('button:not(:disabled), textarea')
-        const first = controls?.[0]
-        const last = controls?.[controls.length - 1]
-        if (first && last && ((e.shiftKey && document.activeElement === first) || (!e.shiftKey && document.activeElement === last))) {
-          e.preventDefault()
-          const target = e.shiftKey ? last : first
-          target.focus()
-        }
-      }
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [onClose])
-
-  return createPortal(
-    <div
-      className="kv-modal-backdrop kv-modal-backdrop--portal"
-      data-tauri-drag-region="false"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose()
-      }}
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      className="kv-prompt-editor outline-none"
+      ariaLabel={label}
+      initialFocusSelector="textarea"
     >
-      <div
-        className="kv kv-modal kv-prompt-editor outline-none"
-        ref={modalRef}
-        role="dialog"
-        aria-modal="true"
-        aria-label={label}
-        data-own-escape
-        tabIndex={-1}
-        data-tauri-drag-region="false"
-      >
-        <div className="flex items-start gap-2">
+      <div className="flex items-start gap-2">
           <div className="min-w-0 flex-1">
             <h3 className="text-[14px] font-semibold">{label}</h3>
             {description && <p className="kv-row-desc">{description}</p>}
@@ -540,9 +505,7 @@ function PromptEditorModal({
             </Button>
           </div>
         </div>
-      </div>
-    </div>,
-    document.body,
+    </Modal>
   )
 }
 

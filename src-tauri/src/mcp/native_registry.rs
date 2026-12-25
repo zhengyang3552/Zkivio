@@ -362,34 +362,6 @@ pub static NATIVE_TOOLS: &[NativeToolEntry] = &[
     },
     NativeToolEntry {
         load_mode: ToolLoadMode::Essential,
-        name: crate::app_mcp::TOOL_SEARCH,
-        def: || crate::app_mcp::native_voice_gateway(crate::app_mcp::TOOL_SEARCH),
-        enabled: |_, _, _| false,
-        parallel_safe: false,
-        timeout: ToolTimeout::Default,
-        arguments: ArgumentPolicy::Schema,
-        bypasses_approval: true,
-        read_only: true,
-        read_only_actions: &[],
-        requires_session_consent: false,
-        call: NativeToolCall::Async(|ctx| call_voice_gateway(ctx, crate::app_mcp::TOOL_SEARCH)),
-    },
-    NativeToolEntry {
-        load_mode: ToolLoadMode::Essential,
-        name: crate::app_mcp::TOOL_CALL,
-        def: || crate::app_mcp::native_voice_gateway(crate::app_mcp::TOOL_CALL),
-        enabled: |_, _, _| false,
-        parallel_safe: false,
-        timeout: ToolTimeout::Default,
-        arguments: ArgumentPolicy::Schema,
-        bypasses_approval: true,
-        read_only: false,
-        read_only_actions: &[],
-        requires_session_consent: false,
-        call: NativeToolCall::Async(|ctx| call_voice_gateway(ctx, crate::app_mcp::TOOL_CALL)),
-    },
-    NativeToolEntry {
-        load_mode: ToolLoadMode::Essential,
         name: "present_artifacts",
         def: native_present_artifacts_tool,
         enabled: |_, _, _| true,
@@ -1649,6 +1621,17 @@ fn call_advisor(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
             .and_then(|nc| nc.tool_call_id.clone())
             .unwrap_or_default();
 
+        let (thinking_enabled, thinking_level) =
+            crate::chat::commands::reasoning::resolve_thinking(
+                None,
+                ctx.settings.chat.thinking_enabled,
+                Some(&provider),
+                &model,
+            )
+            .unwrap_or_else(|_| {
+                crate::chat::model_metadata::lightweight_thinking_for_model(Some(&provider), &model)
+            });
+
         let output = crate::chat::model::generate_via_stream_collect(
             ctx.state,
             &provider,
@@ -1658,7 +1641,8 @@ fn call_advisor(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
                 messages,
                 None,
                 crate::chat::model::GenerateOptions {
-                    thinking_enabled: false,
+                    thinking_enabled,
+                    thinking_level,
                     max_tokens: max_output_tokens,
                     ..Default::default()
                 },
@@ -1803,23 +1787,6 @@ fn call_save_assistant(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
     Box::pin(async move {
         let content = crate::chat::commands::create_assistant_via_builder(ctx.app, ctx.arguments)?;
         Ok(text_tool_result(content))
-    })
-}
-
-fn call_voice_gateway<'a>(ctx: NativeCallCtx<'a>, name: &'static str) -> NativeToolFuture<'a> {
-    Box::pin(async move {
-        let native = ctx
-            .native_ctx
-            .filter(|context| context.depth == 0)
-            .ok_or("Voice orchestration requires a top-level voice conversation")?;
-        crate::app_mcp::call_native_voice_gateway(
-            ctx.app,
-            &native.conversation_id,
-            name,
-            ctx.arguments,
-        )
-        .await
-        .map(text_tool_result)
     })
 }
 
@@ -2076,6 +2043,7 @@ mod tests {
 
     #[test]
     fn adr_0008_load_modes_are_explicit() {
+        crate::host_wiring::install_all_hosts();
         let essential = [
             "web_search",
             "web_fetch",
@@ -2086,8 +2054,6 @@ mod tests {
             "edit",
             "bash",
             "save_assistant",
-            "tool_search",
-            "tool_call",
             "present_artifacts",
             "save_plan",
             "todo_write",
@@ -2427,8 +2393,6 @@ mod tests {
         "bash_output",
         "kill_background",
         "save_assistant",
-        "tool_search",
-        "tool_call",
         "present_artifacts",
         "html_render",
         "html_preview",
@@ -2523,8 +2487,6 @@ mod tests {
             bypass,
             [
                 "advisor",
-                "tool_search",
-                "tool_call",
                 "present_artifacts",
                 "html_render",
                 "html_preview",
@@ -2572,7 +2534,6 @@ mod tests {
                 "grep",
                 "glob",
                 "bash_output",
-                "tool_search",
                 "present_artifacts",
                 "html_render",
                 "html_preview",
@@ -2622,19 +2583,6 @@ mod tests {
                     entry.name
                 );
             }
-        }
-    }
-
-    #[test]
-    fn voice_orchestration_tools_are_brain_only_and_bypass_approval() {
-        let native = ChatNativeToolsConfig::default();
-        for name in ["tool_search", "tool_call"] {
-            let entry = find_entry(name).unwrap();
-            assert!(!(entry.enabled)(&native, true, true), "{name}");
-            assert!(!(entry.enabled)(&native, false, false), "{name}");
-            assert!(entry.bypasses_approval, "{name}");
-            assert!(!entry.requires_session_consent, "{name}");
-            assert!(matches!(entry.call, NativeToolCall::Async(_)), "{name}");
         }
     }
 

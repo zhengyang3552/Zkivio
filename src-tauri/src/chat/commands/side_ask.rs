@@ -12,11 +12,12 @@ use crate::chat::model::{
 };
 use crate::chat::model_metadata::{
     chat_max_output_tokens_on_wire, model_can_generate_images_directly,
-    thinking_capabilities_for_model, ThinkingOffMode,
 };
 use crate::chat::{ChatMessage, Conversation};
 use crate::settings::{ModelProvider, SessionModel, Settings};
 use crate::state::AppState;
+
+use super::resolve_thinking;
 
 pub(crate) const SIDE_ASK_STREAM_EVENT: &str = "chat-side-ask-stream";
 
@@ -130,6 +131,8 @@ pub(crate) struct SideAskStreamRequest {
     pub provider_id: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub thinking_level: Option<String>,
     pub messages: Vec<SideAskTurnInput>,
 }
 
@@ -212,11 +215,14 @@ fn resolve_side_ask_model(
             Some((provider.clone(), mid.to_string()))
         };
 
-    // 显式指定的模型保留认证报错反馈，不静默替换成别的模型。
-    if let (Some(pid), Some(mid)) = (explicit_provider_id, explicit_model) {
-        if let Some(found) = try_pair(pid, mid, false) {
-            return Some(found);
-        }
+    if let (Some(pid), Some(mid)) = (
+        explicit_provider_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        explicit_model.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        // Keep the request on the displayed model, including authentication errors.
+        return try_pair(pid, mid, false);
     }
 
     // 自动回退链先找已启用且认证就绪的模型，避免命中未配 Key 的启用服务商而阻断后续可用服务商。
@@ -604,6 +610,7 @@ async fn run_side_ask_stream_with_emitter<F>(
     conversation_context: &str,
     explicit_provider_id: Option<&str>,
     explicit_model: Option<&str>,
+    requested_thinking_level: Option<&str>,
     turns: &[SideAskTurnInput],
     existing_cancel: Option<SideAskCancelHandle>,
     mut emit_event: F,
@@ -684,18 +691,17 @@ where
     };
 
     let cancel_token = cancel_handle.token.clone();
-    // 复用主聊天模型元数据：按模型真实输出上限下发，支持思考强度旋钮的模型优先取 low/最低档以兼顾速度与完整度。
-    let thinking_caps = thinking_capabilities_for_model(Some(&provider), &model);
-    let thinking_level = (thinking_caps.off_mode != ThinkingOffMode::NotApplicable)
-        .then(|| {
-            thinking_caps
-                .levels
-                .iter()
-                .find(|level| *level == "low")
-                .or_else(|| thinking_caps.levels.first())
-                .cloned()
-        })
-        .flatten();
+    let resolve = |level| {
+        resolve_thinking(
+            level,
+            settings.chat.thinking_enabled,
+            Some(&provider),
+            &model,
+        )
+    };
+    // A remembered effort can have become unavailable after a model or provider update.
+    let (thinking_enabled, thinking_level) =
+        resolve(requested_thinking_level).or_else(|_| resolve(None))?;
     let max_tokens =
         chat_max_output_tokens_on_wire(Some(&provider), &model, settings.chat.max_output_tokens);
     let request = generate_request_from_openai_messages(
@@ -703,7 +709,7 @@ where
         openai_messages,
         None,
         GenerateOptions {
-            thinking_enabled: true,
+            thinking_enabled,
             thinking_level,
             max_tokens,
             ..Default::default()
@@ -844,7 +850,7 @@ pub(crate) async fn chat_side_ask_stream(
                 res = repo.get(&app, id) => res.ok(),
             };
             if let Some(snapshot) = snapshot_res {
-                if crate::chat::voice_orchestrator::is_brain_conversation(&snapshot) {
+                if crate::chat::orchestration::threads::is_legacy_voice_conversation(&snapshot) {
                     return Err(localize(
                         &language,
                         "语音编排对话不支持旁路提问读取",
@@ -889,6 +895,7 @@ pub(crate) async fn chat_side_ask_stream(
         &conversation_context,
         request.provider_id.as_deref(),
         request.model.as_deref(),
+        request.thinking_level.as_deref(),
         &request.messages,
         Some(cancel_handle),
         |event| {
@@ -907,10 +914,11 @@ pub(crate) fn chat_side_ask_cancel(state: State<'_, AppState>, request_id: Strin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
 
     fn test_message(id: &str, role: &str, content: &str) -> ChatMessage {
+        crate::host_wiring::install_all_hosts();
         ChatMessage {
             turn_model: None,
             turn_diff: None,
@@ -993,8 +1001,20 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept");
-            let mut buf = [0u8; 4096];
-            let _ = stream.read(&mut buf);
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .expect("set read timeout");
+            let mut reader = BufReader::new(&mut stream);
+            let mut content_length = None;
+            let mut line = String::new();
+            while reader.read_line(&mut line).expect("read header") > 0 && line != "\r\n" {
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_length = Some(value.trim().parse().expect("valid content length"));
+                }
+                line.clear();
+            }
+            let mut request = vec![0; content_length.expect("content length")];
+            reader.read_exact(&mut request).expect("read request body");
             let body = concat!(
                 "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think \"}}]}\n\n",
                 "data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n",
@@ -1008,6 +1028,7 @@ mod tests {
                 body
             );
             stream.write_all(response.as_bytes()).expect("write sse");
+            serde_json::from_slice::<serde_json::Value>(&request).expect("JSON request body")
         });
 
         let mut settings = Settings::default();
@@ -1018,10 +1039,16 @@ mod tests {
             api_key_legacy: None,
             base_url: format!("http://{addr}/v1"),
             available_models: vec!["mock-model".to_string()],
-            enabled_models: vec!["mock-model".to_string()],
+            enabled_models: vec!["mock-model".to_string(), "side-model".to_string()],
             api_format: "openai".to_string(),
             enabled: true,
-            model_overrides: HashMap::new(),
+            model_overrides: HashMap::from([(
+                "side-model".into(),
+                crate::settings::ModelInfo {
+                    reasoning_efforts: Some(vec!["low".into(), "medium".into(), "high".into()]),
+                    ..Default::default()
+                },
+            )]),
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
@@ -1048,8 +1075,9 @@ mod tests {
             "conv-1",
             None,
             "助手：以上目录本身均已保留空文件夹结构。",
-            None,
-            None,
+            Some("mock-p"),
+            Some("side-model"),
+            Some("medium"),
             &turns,
             None,
             |ev| events.push(ev),
@@ -1057,10 +1085,12 @@ mod tests {
         .await
         .expect("stream should succeed");
 
-        server.join().expect("server thread");
+        let request = server.join().expect("server thread");
         let _ = std::fs::remove_dir_all(&tmp);
 
         assert_eq!(result.reason, "done");
+        assert_eq!(request["model"], "side-model");
+        assert_eq!(request["reasoning_effort"], "medium");
         assert_eq!(result.content, "Hello side ask!");
         assert_eq!(result.reasoning, "think ");
         assert!(events
@@ -1179,7 +1209,12 @@ mod tests {
             disabled_key_indices: Vec::new(),
         });
 
-        let resolved = resolve_side_ask_model(&settings, Some("disabled-p"), Some("m1"), None)
+        assert!(resolve_side_ask_model(&settings, Some("disabled-p"), Some("m1"), None).is_none());
+        let session = SessionModel {
+            provider_id: "disabled-p",
+            model: "m1",
+        };
+        let resolved = resolve_side_ask_model(&settings, None, None, Some(session))
             .expect("should fall back to enabled provider");
         assert_eq!(resolved.0.id, "enabled-p");
         assert_eq!(resolved.1, "m2");
@@ -1408,6 +1443,7 @@ mod tests {
             "conv-1",
             None,
             "",
+            None,
             None,
             None,
             &turns,

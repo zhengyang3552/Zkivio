@@ -1,12 +1,14 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { selectEnvironmentView } from '../../api/environmentView'
 import { api } from '../../api/tauri'
 import type { BotDirectMessage, BotDirectMessagePage, BotSummary } from '../../api/botContracts'
 import { LangContext } from '../../components/i18n'
+import { chatApi } from '../api'
 import { draftKey, getComposerDraft, setComposerDraft } from '../composerDraft'
 import { BotChatsPanel } from './BotChatsPanel'
 import { BotDirectHistoryProvider, BotDirectHistorySurface, BotDirectReceipt } from './BotDirectHistory'
-import { setBotsSnapshotLocal } from './botsStore'
+import { setBotsSnapshotLocal, useBotsSnapshot } from './botsStore'
 
 let tauriActive = true
 
@@ -22,6 +24,8 @@ vi.mock('../../api/tauri', () => ({
     onChatConversationsChanged: vi.fn(async () => () => {}),
     botsOpenHomeChat: vi.fn(),
     botsCreateTopicChat: vi.fn(),
+    botsGetSnapshot: vi.fn(async () => ({ bots: [] })),
+    onBotsChanged: vi.fn(async () => () => {}),
   },
 }))
 
@@ -238,7 +242,7 @@ describe('BotDirectHistory & BotChatsPanel', () => {
     )
 
     const contactBtn = await screen.findByRole('button', { name: '邮件管家' })
-    expect(screen.getByText('私聊联系人 (1)')).toBeVisible()
+    expect(screen.getByText('私聊联系人 · 1')).toBeVisible()
     fireEvent.click(contactBtn)
 
     const privateChat = await screen.findByRole('region', { name: '首席日常助理 ⇄ 邮件管家' })
@@ -330,5 +334,107 @@ describe('BotDirectHistory & BotChatsPanel', () => {
     fireEvent.click(within(privateChat).getByRole('button', { name: '重试' }))
     await waitFor(() => expect(api.botDirectRetry).toHaveBeenCalledWith(chiefBot.id, 'msg_turn_err'))
     await waitFor(() => expect(within(privateChat).getByText('已送达，尚无答复')).toBeVisible())
+  })
+
+  it('renders cross-device contacts with remote avatars, hides local-only recovery controls, and preserves placeholder topic titles', async () => {
+    vi.mocked(api.botDirectContacts).mockResolvedValue([
+      {
+        botId: 'remote:env-b:bot_sre',
+        name: 'Host-B · 值班 SRE 巡检员',
+        remote: true,
+        environmentId: 'env-b',
+        environmentLabel: 'Host-B',
+        peerAvatar: { kind: 'emoji', emoji: '🚨' },
+        peerColor: '#d94e34',
+      },
+    ])
+    vi.mocked(api.botDirectPage).mockResolvedValue({
+      messages: [
+        makeMessage({
+          messageId: 'msg_remote_1',
+          threadId: 'msg_remote_1',
+          senderBotId: chiefBot.id,
+          recipientBotId: 'remote:env-b:bot_sre',
+          sequence: 1,
+          body: '请回报 Host-B 磁盘水位',
+          deliveryState: 'needs_topic',
+          targetConversationId: 'remote_bot:abc',
+          remote: true,
+          environmentId: 'env-b',
+          environmentLabel: 'Host-B',
+        }),
+      ],
+      hasEarlier: false,
+      hasLater: false,
+    })
+    vi.mocked(chatApi.getBotConversations).mockResolvedValue([
+      {
+        id: 'conv_topic_placeholder',
+        title: '新对话',
+        preview: '',
+        revision: 0,
+        provider_id: '',
+        model: '',
+        message_count: 0,
+        created_at: 1,
+        updated_at: 1,
+      },
+    ])
+
+    render(
+      <LangContext.Provider value="zh">
+        <BotDirectHistoryProvider botId={chiefBot.id} conversationId="conv_chief_home" onOpenTopic={vi.fn()}>
+          <BotDirectHistorySurface>
+            <BotChatsPanel botId={chiefBot.id} active currentConversationId="conv_chief_home" lang="zh" />
+          </BotDirectHistorySurface>
+        </BotDirectHistoryProvider>
+      </LangContext.Provider>,
+    )
+
+    // Placeholder topic title must remain "新对话", never "zh"
+    expect(await screen.findByText('新对话')).toBeVisible()
+    expect(screen.queryByText('zh')).toBeNull()
+
+    // Cross-device contact displays stripped Bot name + emoji avatar and opens unified [Bot A ⇆ Bot B] view
+    const remoteContactBtn = await screen.findByRole('button', { name: /值班 SRE 巡检员/ })
+    expect(remoteContactBtn).toHaveTextContent('🚨')
+    expect(remoteContactBtn).toHaveAttribute('title', expect.stringContaining('Host-B'))
+    fireEvent.click(remoteContactBtn)
+
+    const privateChat = await screen.findByRole('region', { name: '首席日常助理 ⇄ 值班 SRE 巡检员' })
+    expect(await within(privateChat).findByText('请回报 Host-B 磁盘水位')).toBeVisible()
+    // Local-only recovery and receiving-topic actions are hidden for cross-device messages
+    expect(within(privateChat).queryByRole('button', { name: '选择接收话题' })).toBeNull()
+    expect(within(privateChat).queryByRole('button', { name: '打开接收话题' })).toBeNull()
+  })
+
+  it('fetches bots snapshot immediately when switching to an uncached remote environment view', async () => {
+    const remoteBot: BotSummary = {
+      ...chiefBot,
+      id: 'bot_remote_fresh',
+      name: '远端新同步助手',
+    }
+    vi.mocked(api.botsGetSnapshot).mockResolvedValue({ bots: [remoteBot] })
+
+    function Probe() {
+      const { bots } = useBotsSnapshot()
+      return <div data-testid="bot-names">{bots.map((b) => b.name).join(',')}</div>
+    }
+
+    render(<Probe />)
+    expect(screen.getByTestId('bot-names')).toHaveTextContent('首席日常助理')
+
+    act(() => {
+      selectEnvironmentView('env-uncached-remote', false, {})
+    })
+
+    await waitFor(() => {
+      expect(api.botsGetSnapshot).toHaveBeenCalled()
+      expect(screen.getByTestId('bot-names')).toHaveTextContent('远端新同步助手')
+    })
+
+    act(() => {
+      selectEnvironmentView('', true, null)
+    })
   })
 })

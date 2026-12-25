@@ -10,8 +10,14 @@ import { displayConversationTitle } from '../conversationTitle'
 import { useTauriEvent } from '../hooks/useTauriEvent'
 import type { ConversationListItem } from '../types'
 import { BotAvatar } from './BotAvatar'
-import { botErrorMessage, findBotById, useBotsSnapshot } from './botsStore'
+import { botErrorMessage, findBotById } from './botsStore'
 import { BotDirectHistoryContext } from './botDirectHistoryContext'
+import {
+  isRemotePeerBotId,
+  resolvePeerBotVisual,
+  stripRemotePeerLabelPrefix,
+  usePeerBotSources,
+} from './peerBotResolution'
 
 export function BotChatsPanel({
   botId,
@@ -27,7 +33,7 @@ export function BotChatsPanel({
   onOpenConversation?: (id: string) => void
 }) {
   const zh = lang === 'zh'
-  const { bots } = useBotsSnapshot()
+  const { bots, catalog } = usePeerBotSources()
   const bot = useMemo(() => findBotById(bots, botId), [bots, botId])
   const [conversations, setConversations] = useState<ConversationListItem[]>([])
   const [creating, setCreating] = useState(false)
@@ -160,30 +166,51 @@ export function BotChatsPanel({
           <section>
             <div className="kv-bot-section-head">
               <span className="kv-bot-section-title">
-                {zh ? `私聊联系人 (${contacts.length})` : `Private chat contacts (${contacts.length})`}
+                {zh ? `私聊联系人 · ${contacts.length}` : `Private chat contacts · ${contacts.length}`}
               </span>
             </div>
             <div className="kv-bot-panel-card kv-bot-panel-divide">
               {contacts.map(contact => {
-                const peer = findBotById(bots, contact.botId)
-                const peerLabel = peer?.name ?? contact.name
+                const localPeer = findBotById(bots, contact.botId)
+                const isRemote = Boolean(contact.remote || contact.environmentId || isRemotePeerBotId(contact.botId))
+                const peerVisual = resolvePeerBotVisual(bots, catalog, {
+                  id: contact.botId,
+                  name: contact.name,
+                  environmentId: contact.environmentId,
+                  remoteHint: isRemote,
+                })
+                const peerLabel = peerVisual?.name
+                  ?? (isRemote ? stripRemotePeerLabelPrefix(contact.name).botName : contact.name)
+                const peerAvatar = peerVisual?.avatar ?? contact.peerAvatar
+                const peerColor = peerVisual?.color ?? contact.peerColor
+                const titleHint = contact.environmentLabel
+                  ? `${peerLabel} · ${contact.environmentLabel}`
+                  : peerLabel
                 return (
                   <button
                     key={contact.botId}
                     type="button"
-                    title={zh ? `查看与「${peerLabel}」的私聊记录` : `Open private chat with ${peerLabel}`}
+                    title={zh ? `查看与「${titleHint}」的私聊记录` : `Open private chat with ${titleHint}`}
                     className="kv-bot-panel-row kv-bot-panel-row--interactive"
-                    onClick={event => history.open({ botId, peerBotId: contact.botId, peerName: peerLabel }, event.currentTarget)}
+                    onClick={event => history.open({
+                      botId,
+                      peerBotId: contact.botId,
+                      peerName: peerLabel,
+                      ...(peerAvatar ? { peerAvatar } : {}),
+                      ...(peerColor ? { peerColor } : {}),
+                      ...(contact.environmentId ? { environmentId: contact.environmentId } : {}),
+                      ...(contact.environmentLabel ? { environmentLabel: contact.environmentLabel } : {}),
+                    }, event.currentTarget)}
                   >
                     <div className="flex min-w-0 flex-1 items-center gap-2.5">
                       <span className="inline-flex shrink-0 items-center" aria-hidden="true">
-                        {peer
-                          ? <BotAvatar avatar={peer.avatar} color={peer.color} size={20} paused={peer.paused} />
+                        {peerAvatar
+                          ? <BotAvatar avatar={peerAvatar} color={peerColor} size={20} paused={localPeer?.paused} />
                           : <MessagesSquare size={14} strokeWidth={1.75} className="text-[var(--text-muted)]" />}
                       </span>
                       <span className="min-w-0 flex-1 truncate text-[12.5px] text-[var(--text)]">{peerLabel}</span>
                     </div>
-                    {peer && <MessagesSquare size={13} strokeWidth={1.75} className="shrink-0 text-[var(--text-faint)]" aria-hidden="true" />}
+                    {peerAvatar && <MessagesSquare size={13} strokeWidth={1.75} className="shrink-0 text-[var(--text-faint)]" aria-hidden="true" />}
                   </button>
                 )
               })}
@@ -195,7 +222,7 @@ export function BotChatsPanel({
           <div className="kv-bot-section-head">
             <span className="kv-bot-section-title">
               {topicChats.length > 0
-                ? zh ? `子话题 (${topicChats.length})` : `Topics (${topicChats.length})`
+                ? zh ? `子话题 · ${topicChats.length}` : `Topics · ${topicChats.length}`
                 : zh ? '子话题' : 'Topics'}
             </span>
           </div>
@@ -204,7 +231,7 @@ export function BotChatsPanel({
               {topicChats.map((conv) => {
                 const selected = currentConversationId === conv.id
                 const title =
-                  displayConversationTitle(conv.title, lang) || (zh ? '新对话' : 'New chat')
+                  displayConversationTitle(conv.title, conv.preview) || (zh ? '新对话' : 'New chat')
                 return (
                   <button
                     key={conv.id}

@@ -6,7 +6,7 @@ import { api, type LensStreamPayload, type LensTranslateStreamPayload, type Lens
 import { getSettingsCached, setTranslateCardSizeCached } from './api/settingsCache'
 import { Button } from './components/Button'
 import { notifyError } from './components/appNoticeStore'
-import { i18n, type Lang } from './components/i18n'
+import { ensureLocale, isLocaleLoaded, useLocale, type Lang } from './components/i18n'
 import { isWebSearchConfigured } from './settings/public/webSearch'
 import { copyToClipboard } from './utils/clipboard'
 
@@ -323,7 +323,7 @@ export default function Lens() {
   const fullscreenMetricsRef = useRef<Metrics | null>(null)
   const requestWindowFocus = useWindowInteractionFocus()
 
-  const t = i18n[lang]
+  const t = useLocale(lang)
   stageRef.current = stage
   modeRef.current = mode
   historyOpenRef.current = historyOpen
@@ -348,10 +348,19 @@ export default function Lens() {
     return selectionText.split(/\r?\n/).length
   }, [selectionText, mode])
 
-  const loadLensSettings = useCallback(async (curMode: Mode = readModeFromHash()) => {
+  const loadLensSettings = useCallback(async (
+    curMode: Mode = readModeFromHash(),
+    isCurrent?: () => boolean,
+  ) => {
     try {
       const settings = await getSettingsCached()
-      setLang((settings.settingsLanguage as Lang) || 'zh')
+      if (isCurrent && !isCurrent()) return
+      const nextLang = (settings.settingsLanguage as Lang) || 'zh'
+      if (!isLocaleLoaded(nextLang)) {
+        await ensureLocale(nextLang).catch(() => {})
+        if (isCurrent && !isCurrent()) return
+      }
+      setLang(nextLang)
       setMessageOrder(settings.lens?.messageOrder === 'desc' ? 'desc' : 'asc')
       const webSearch = settings.lens?.webSearch
       const canUseWebSearch = webSearch?.enabled === true && isWebSearchConfigured(webSearch)
@@ -362,8 +371,11 @@ export default function Lens() {
       setKeepFullscreen(keepFullscreenForMode(curMode, screenshotKeepFullscreenRef.current))
       captureHintEnabledRef.current = settings.lens?.showCaptureHint !== false
       sendToChatRef.current = settings.lens?.sendToChat === true
+      if (stageRef.current === 'select' && selectRevealedRef.current) {
+        showHint(captureHintEnabledRef.current)
+      }
     } catch (err) { console.error('Failed to load settings', err) }
-  }, [])
+  }, [showHint])
 
   // 加载设置：普通 Lens 截图后固定保持全屏覆盖；截图翻译仍读自己的保留全屏配置。
   useEffect(() => {
@@ -422,8 +434,6 @@ export default function Lens() {
     const opening = requestedOpening ?? beginOpening()
     const { first: firstEntry } = opening
     const curMode = readModeFromHash()
-    await loadLensSettings(curMode)
-    if (!isInitializationCurrent(initializationSeq)) return
     const resetFrame = resetPayload.frame
     const resetFreezeFrameImageId = resetPayload.freezeFrameImageId ?? ''
     const openingWidth = resetFrame?.width ?? window.innerWidth
@@ -456,19 +466,10 @@ export default function Lens() {
     focusLensSurface([0, 40, 120])
     // 重新加载设置：用户在设置面板修改后关闭再打开 Lens，需要读到最新值。
     // 必须放在 reset DOM 之后，避免 await 期间 Rust 已 show 导致旧 ready/answering surface 露出首帧。
-    void (async () => {
-      try {
-        const settings = await getSettingsCached()
-        if (motionSeq !== motionSeqRef.current) return
-        screenshotKeepFullscreenRef.current = settings.screenshotTranslation?.keepFullscreenAfterCapture !== false
-        cardWidthRef.current = settings.screenshotTranslation?.cardWidth ?? 480
-        setKeepFullscreen(keepFullscreenForMode(curMode, screenshotKeepFullscreenRef.current))
-        captureHintEnabledRef.current = settings.lens?.showCaptureHint !== false
-        if (stageRef.current === 'select' && selectRevealedRef.current) {
-          showHint(captureHintEnabledRef.current)
-        }
-      } catch (err) { console.error('Failed to reload settings', err) }
-    })()
+    void loadLensSettings(
+      curMode,
+      () => isInitializationCurrent(initializationSeq) && motionSeq === motionSeqRef.current,
+    )
     // 异步 take 走 Rust 端在 lens_request_internal 中暂存的选中文本。
     // token 防御：take 期间用户再开一次 Lens / 关闭，老 promise 落地时 myReq 已过期，丢弃。
     // 仅 chat 模式注入；> 200KB 直接丢弃避免上下文爆炸；trim 后非空才 setSelectionText。
@@ -2229,8 +2230,8 @@ export default function Lens() {
                                   {firstUserQ}
                                 </div>
                               )}
-                              <div className="text-[10px] text-neutral-400 dark:text-neutral-500 mt-0.5 truncate leading-tight">
-                                {item.appLabel ? `${item.appLabel} · ` : ''}{turns > 1 ? `${turns} 轮 · ` : ''}{relTime(item.timestamp)}
+                              <div className="text-[10px] text-[var(--text-faint)] mt-0.5 truncate leading-tight">
+                                {item.appLabel ? `${item.appLabel} · ` : ''}{turns > 1 ? (lang === 'zh' ? `${turns} 轮 · ` : `${turns} turns · `) : ''}{relTime(item.timestamp)}
                               </div>
                             </div>
                           </button>
@@ -2529,7 +2530,7 @@ export default function Lens() {
             onPointerCancel={endTranslateCardResize}
             onLostPointerCapture={endTranslateCardResize}
           >
-            <svg viewBox="0 0 16 16" className="w-full h-full text-neutral-300 dark:text-neutral-600" aria-hidden>
+            <svg viewBox="0 0 16 16" className="w-full h-full text-[var(--text-faint)] opacity-70" aria-hidden>
               <path d="M14 8 8 14M14 12l-2 2" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" fill="none" />
             </svg>
           </div>

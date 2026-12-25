@@ -125,6 +125,7 @@ mod tests {
 
     #[test]
     fn final_set_controls_catalog_schema_and_execution_lookup() {
+        crate::host_wiring::install_all_hosts();
         let mut tools = vec![
             native_read_file_tool(),
             native_write_file_tool(),
@@ -149,6 +150,7 @@ mod tests {
 
     #[test]
     fn toggle_and_missing_transports_keep_tools_declared_and_non_native_sources_unchanged() {
+        crate::host_wiring::install_all_hosts();
         for (enabled, missing) in [(false, ""), (true, "read"), (true, "write")] {
             let mut tools = vec![
                 native_read_file_tool(),
@@ -181,6 +183,7 @@ mod tests {
 
     #[test]
     fn prompt_refresh_drops_unavailable_tools_and_preserves_other_context() {
+        crate::host_wiring::install_all_hosts();
         let mut tools = vec![
             native_read_file_tool(),
             native_write_file_tool(),

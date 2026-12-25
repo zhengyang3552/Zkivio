@@ -299,18 +299,29 @@ fn classify(status: Option<u16>, message: &str) -> ModelErrorKind {
     if is_invalid_image_error(trimmed) {
         return ModelErrorKind::InvalidImage;
     }
+    let has_word = |word: &str| {
+        lower.match_indices(word).any(|(idx, _)| {
+            let prev = idx.checked_sub(1).and_then(|i| lower.as_bytes().get(i));
+            let next = lower.as_bytes().get(idx + word.len());
+            let is_ident = |b: Option<&u8>| {
+                b.is_some_and(|c| c.is_ascii_alphanumeric() || matches!(*c, b'_' | b'-'))
+            };
+            !is_ident(prev) && !is_ident(next)
+        })
+    };
     if has(&[
         "content exists risk",
         "content policy",
         "content_policy",
         "content filter",
+        "content_filter",
         "moderation",
-        "safety",
-        "sensitive",
         "审核",
         "违规",
         "敏感",
-    ]) {
+    ]) || has_word("safety")
+        || has_word("sensitive")
+    {
         return ModelErrorKind::ContentModeration;
     }
     if is_context_overflow(&lower) {
@@ -741,6 +752,14 @@ mod tests {
         );
         assert_eq!(
             classify_http(400, "safety: prompt too long"),
+            ModelErrorKind::ContentModeration
+        );
+        assert_ne!(
+            classify_http(400, "unknown parameter: safety_identifier"),
+            ModelErrorKind::ContentModeration
+        );
+        assert_ne!(
+            classify_http(400, "header match is case-sensitive"),
             ModelErrorKind::ContentModeration
         );
         assert_eq!(

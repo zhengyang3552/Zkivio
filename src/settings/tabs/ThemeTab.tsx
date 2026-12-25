@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState, type CSSProperties } from 'react'
 import { Check, Copy, Download, Upload } from 'lucide-react'
 import { Button } from '../../components/Button'
+import { Modal } from '../../components/Modal'
 import { ErrorNotice } from '../../components/AppNotice'
 import { confirmDialog } from '../../components/dialogQueue'
 import { Input, Select, TextArea, Toggle } from '../public/controls'
@@ -8,7 +9,6 @@ import { SettingRow, SettingsGroup } from '../components'
 import type { Settings } from '../../api/tauri'
 import type { Lang } from '../../components/i18n'
 import { copyToClipboard } from '../../utils/clipboard'
-import { updateSettingsCached } from '../../api/settingsCache'
 import { BUILTIN_THEMES, exportThemeJson, paletteVariables, parseThemeJson, resolveTheme } from '../../theme/theme'
 import { THEME_FIELDS, type ThemeDefinition, type ThemePalette } from '../../theme/types'
 import { themeDisplayName } from '../themeLabels'
@@ -74,7 +74,6 @@ export function ThemeTab({ settings, lang, draft, onDraftChange, onCommit }: {
   const flight = useRef(false)
   const cardRefs = useRef<(HTMLButtonElement | null)[]>([])
   const editorRef = useRef<HTMLElement | null>(null)
-  const dialogRef = useRef<HTMLDialogElement | null>(null)
   const inputId = useId()
   const editing = Boolean(draft)
   const themes = [...BUILTIN_THEMES, ...(settings.customThemes ?? [])]
@@ -90,19 +89,6 @@ export function ThemeTab({ settings, lang, draft, onDraftChange, onCommit }: {
   useEffect(() => {
     if (editing) editorRef.current?.scrollIntoView?.({ block: 'start', behavior: 'instant' })
   }, [editing])
-
-  useEffect(() => {
-    if (!jsonMode) return
-    const dialog = dialogRef.current
-    if (!dialog) return
-    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
-    dialog.showModal()
-    dialog.querySelector('textarea')?.focus()
-    return () => {
-      dialog.close()
-      if (previousFocus?.isConnected) previousFocus.focus()
-    }
-  }, [jsonMode])
 
   const run = async (kind: NonNullable<typeof busy>, action: () => Promise<void>) => {
     if (flight.current) return
@@ -156,17 +142,7 @@ export function ThemeTab({ settings, lang, draft, onDraftChange, onCommit }: {
         </SettingRow>
         <SettingRow label={zh ? '半透明侧边栏' : 'Translucent sidebar'} description={zh ? '侧边栏透出桌面背景。' : 'Lets the desktop show through the sidebar.'}>
           <Toggle checked={settings.translucentSidebar} disabled={Boolean(busy)} ariaLabel={zh ? '半透明侧边栏' : 'Translucent sidebar'}
-            // 两步写：① 让主题编辑器把新值纳入草稿并 flush（它同时是最主要的写盘通道）；
-            // ② 再用 updateSettingsCached 兜一次——编辑器 flush 失败时会把
-            // theme/themeColor/customThemes/translucentSidebar 一起回滚成旧值，
-            // 那正是「打开后半透明闪一下又恢复、settings.json 里仍是 false」的来源。
-            onChange={value => void run('settings', async () => {
-              try {
-                await onCommit(current => ({ ...current, translucentSidebar: value }))
-              } finally {
-                await updateSettingsCached(current => ({ ...current, translucentSidebar: value })).catch(() => {})
-              }
-            })} />
+            onChange={value => void run('settings', () => onCommit(current => ({ ...current, translucentSidebar: value })))} />
         </SettingRow>
       </SettingsGroup>}
 
@@ -280,8 +256,16 @@ export function ThemeTab({ settings, lang, draft, onDraftChange, onCommit }: {
         </footer>}
       </section>
 
-      {jsonMode && <dialog ref={dialogRef} className="kv-modal theme-json-dialog" aria-labelledby={`${inputId}-json-title`} aria-describedby={`${inputId}-json-help`}
-        onKeyDown={event => event.stopPropagation()} onCancel={event => { event.preventDefault(); if (!busy) setJsonMode(null) }}>
+      {jsonMode && <Modal
+        open
+        onClose={() => { if (!busy) setJsonMode(null) }}
+        closeOnEscape={!busy}
+        closeOnBackdropClick={!busy}
+        className="theme-json-dialog"
+        ariaLabelledBy={`${inputId}-json-title`}
+        ariaDescribedBy={`${inputId}-json-help`}
+        initialFocusSelector="textarea"
+      >
         <h3 id={`${inputId}-json-title`}>{jsonMode === 'import' ? (zh ? '导入主题 JSON' : 'Import theme JSON') : (zh ? '导出主题 JSON' : 'Export theme JSON')}</h3>
         <p id={`${inputId}-json-help`}>{jsonMode === 'import' ? (zh ? '粘贴完整主题 JSON。读取后进入草稿预览，不会覆盖已有主题。' : 'Paste a complete theme document. Import opens an independent draft without replacing existing themes.') : (zh ? '复制下方 JSON，即可分享主题的浅色与深色色板。' : 'Copy this JSON to share both palettes.')}</p>
         <div className="theme-json-body custom-scrollbar"><TextArea aria-label={zh ? '主题 JSON' : 'Theme JSON'} value={json} onChange={setJson} readOnly={jsonMode === 'export'} rows={12} mono />
@@ -296,7 +280,7 @@ export function ThemeTab({ settings, lang, draft, onDraftChange, onCommit }: {
             setNotice(zh ? 'JSON 已复制。' : 'JSON copied.')
           })}>{zh ? '复制 JSON' : 'Copy JSON'}</Button>}
         </div>
-      </dialog>}
+      </Modal>}
     </div>
   )
 }

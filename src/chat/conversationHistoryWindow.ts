@@ -1,5 +1,5 @@
 import { keepNewerContextMeasurement } from './contextPanel'
-import { keepNewerTodoState } from './agentTodoState'
+import { keepNewerTodoState } from './subagents/agentTodoState'
 import { keepNewerConversationTitle } from './conversationTitle'
 import type { ChatMessage, ChatToolArtifact, Conversation } from './types'
 import { referencedArtifactIds } from './artifactReferences'

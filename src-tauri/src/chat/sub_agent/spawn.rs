@@ -117,8 +117,14 @@ pub(crate) fn read_task_source(
                 .filter(|s| !s.trim().is_empty())
                 .ok_or("`taskFile` must be a non-empty string.")?;
             let path = task_file_path(raw, cwd)?;
+            if crate::native_tools::credential_path(&path) {
+                return Err("Private application credentials are unavailable to file tools".into());
+            }
             let path = std::fs::canonicalize(&path)
                 .map_err(|e| format!("Cannot resolve task file {}: {e}", path.display()))?;
+            if crate::native_tools::credential_path(&path) {
+                return Err("Private application credentials are unavailable to file tools".into());
+            }
             let mut open = std::fs::OpenOptions::new();
             open.read(true);
             #[cfg(unix)]

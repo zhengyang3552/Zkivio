@@ -1,4 +1,4 @@
-import { summarizeBotSystemTurnPreview } from '../api/botContracts'
+import { isDelegationCompletionMessage, summarizeBotSystemTurnPreview } from '../api/botContracts'
 import type { CompactionBoundaryView } from './compactionBoundary'
 import type { ContextClearBoundaryView } from './contextClearBoundary'
 import { compactionRecordTokens } from './compactionBoundary'
@@ -114,7 +114,7 @@ export function buildMessageNavigatorNodes({
 
   for (const item of folded) {
     if (item.type === 'message' && item.message.role === 'user') {
-      if (item.message.delegation_task_id) continue
+      if (item.message.delegation_task_id || isDelegationCompletionMessage(item.message.content)) continue
       const completed = finishTurn(turn)
       if (completed) nodes.push(completed)
       const targetRenderIndex = renderIndexByKey.get(item.message.id)

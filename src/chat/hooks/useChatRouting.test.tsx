@@ -67,14 +67,15 @@ describe('useChatRouting 挂载即解析', () => {
   })
 
   it('opens the marketplace detail on cold launch and when another plugin link arrives', () => {
-    const { result, onLoadConversation, onViewChange } = setup('#chat/settings?tab=plugins&pluginId=github')
-    expect(result.current.routing.settingsRoute).toEqual({ tab: 'plugins', pluginId: 'github' })
+    const { onLoadConversation, onViewChange } = setup('#chat/plugins/github')
+    expect(onViewChange).toHaveBeenCalledWith('plugins')
+    expect(window.location.hash).toBe('#chat/plugins/github')
     act(() => {
-      window.location.hash = '#chat/settings?tab=plugins&pluginId=google-workspace'
+      window.location.hash = '#chat/plugins/google-workspace'
       window.dispatchEvent(new HashChangeEvent('hashchange'))
     })
-    expect(result.current.routing.settingsRoute).toEqual({ tab: 'plugins', pluginId: 'google-workspace' })
-    expect(onViewChange).toHaveBeenLastCalledWith('settings')
+    expect(window.location.hash).toBe('#chat/plugins/google-workspace')
+    expect(onViewChange).toHaveBeenLastCalledWith('plugins')
     expect(onLoadConversation).not.toHaveBeenCalled()
   })
 
@@ -96,15 +97,16 @@ describe('useChatRouting 分支顺序', () => {
   // 关键：中心页判定必须早于会话解析。若顺序反了，这些路由会被当作会话 id 去加载。
   const centerRoutes: Array<[string, string]> = [
     ['#chat/settings', 'settings'],
-    ['#chat/assistants', 'assistants'],
+    ['#chat/plugins', 'plugins'],
+    ['#chat/plugins/github', 'plugins'],
+    ['#chat/skill', 'skill'],
+    ['#chat/mcp', 'mcp'],
     ['#chat/knowledge', 'knowledge'],
     ['#chat/notes', 'notes'],
     ['#chat/media', 'media'],
     ['#chat/automations', 'automations'],
     ['#chat/automations/a%2Fb', 'automations'],
     ['#chat/schedules', 'schedules'],
-    ['#chat/extensions/study', 'extensions'],
-    ['#chat/reading', 'extensions'],
     ['#chat/onboarding', 'onboarding'],
   ]
 
@@ -117,9 +119,19 @@ describe('useChatRouting 分支顺序', () => {
     })
   }
 
-  it.each(['#chat/artifacts', '#chat/artifacts/old-item?tab=files'])('removed Works route %s returns to an empty chat', (hash) => {
+  it.each([
+    '#chat/artifacts',
+    '#chat/artifacts/old-item?tab=files',
+    '#chat/reading',
+    '#chat/extensions',
+    '#chat/extensions/study',
+  ])('removed route %s replaces history with #chat without misparsing as a conversation', (hash) => {
+    window.history.replaceState({ preserved: true }, '', hash)
+    const entries = window.history.length
     const { onViewChange, onLoadConversation, onResetConversation } = setup(hash)
     expect(window.location.hash).toBe('#chat')
+    expect(window.history.length).toBe(entries)
+    expect(window.history.state).toEqual({ preserved: true })
     expect(onViewChange).toHaveBeenCalledWith('conversation')
     expect(onResetConversation).toHaveBeenCalledOnce()
     expect(onLoadConversation).not.toHaveBeenCalled()
@@ -132,12 +144,8 @@ describe('useChatRouting 分支顺序', () => {
   })
 
   it.each([
-    ['#chat/plugins', '#chat/settings?tab=plugins', { tab: 'plugins', pluginId: null }],
-    ['#chat/plugins/market%2Fone', '#chat/settings?tab=plugins&pluginId=market%2Fone', { tab: 'plugins', pluginId: 'market/one' }],
-    ['#chat/skill', '#chat/settings?tab=plugins&section=skill', { tab: 'plugins', section: 'skill' }],
-    ['#chat/mcp', '#chat/settings?tab=plugins&section=mcp', { tab: 'plugins', section: 'mcp' }],
-    ['#chat/extensions', '#chat/settings?tab=plugins&section=extensions', { tab: 'plugins', section: 'extensions' }],
     ['#chat/sessions', '#chat/settings?tab=sessions', { tab: 'sessions' }],
+    ['#chat/assistants', '#chat/settings?tab=assistants', { tab: 'assistants' }],
   ] as const)('replaces %s in history and restores its selection on remount', (legacy, canonical, selection) => {
     window.history.replaceState({ retained: true }, '', legacy)
     const entries = window.history.length
@@ -152,6 +160,23 @@ describe('useChatRouting 分支顺序', () => {
     expect(setup(canonical).result.current.routing.settingsRoute).toEqual(selection)
   })
 
+  it.each([
+    ['#chat/settings?tab=plugins', '#chat/plugins', 'plugins'],
+    ['#chat/settings/plugins', '#chat/plugins', 'plugins'],
+    ['#chat/settings?tab=plugins&pluginId=market%2Fone', '#chat/plugins/market%2Fone', 'plugins'],
+    ['#chat/settings?tab=plugins&section=skill', '#chat/skill', 'skill'],
+    ['#chat/settings?tab=plugins&section=mcp', '#chat/mcp', 'mcp'],
+  ] as const)('redirects legacy settings plugins route %s to standalone %s center', (legacy, canonical, view) => {
+    window.history.replaceState({ retained: true }, '', legacy)
+    const entries = window.history.length
+    const first = setup(legacy)
+    expect(window.location.hash).toBe(canonical)
+    expect(window.history.length).toBe(entries)
+    expect(window.history.state).toEqual({ retained: true })
+    expect(first.onViewChange).toHaveBeenCalledWith(view)
+    expect(first.onLoadConversation).not.toHaveBeenCalled()
+  })
+
 })
 
 describe('useChatRouting hashchange', () => {
@@ -161,12 +186,13 @@ describe('useChatRouting hashchange', () => {
   })
 
   it('hash 变化后重新解析', () => {
-    const { result } = setup('#chat')
+    const { onViewChange } = setup('#chat')
     act(() => {
       window.location.hash = '#chat/skill'
       window.dispatchEvent(new HashChangeEvent('hashchange'))
     })
-    expect(result.current.routing.settingsRoute).toEqual({ tab: 'plugins', section: 'skill' })
+    expect(onViewChange).toHaveBeenLastCalledWith('skill')
+    expect(window.location.hash).toBe('#chat/skill')
   })
 
   it('卸载后不再响应 hash 变化', () => {
@@ -320,13 +346,13 @@ describe('useChatRouting hashchange', () => {
     })
 
     act(() => {
-      window.location.hash = '#chat/plugins'
+      window.location.hash = '#chat/settings?tab=plugins'
       window.dispatchEvent(new HashChangeEvent('hashchange'))
     })
     await act(async () => { fail?.(new Error('not found')); await Promise.resolve() })
 
     expect(publishError).not.toHaveBeenCalled()
-    expect(window.location.hash).toBe('#chat/settings?tab=plugins')
+    expect(window.location.hash).toBe('#chat/plugins')
   })
 })
 
@@ -340,7 +366,6 @@ describe('useChatRouting sync*Route', () => {
     const r = result.current.routing
     const cases: Array<[() => void, string]> = [
       [r.syncOnboardingRoute, '#chat/onboarding'],
-      [r.syncAssistantCenterRoute, '#chat/assistants'],
       [r.syncKnowledgeCenterRoute, '#chat/knowledge'],
       [r.syncNotesRoute, '#chat/notes'],
     ]
@@ -360,16 +385,22 @@ describe('useChatRouting center openers', () => {
     window.location.hash = '#chat'
   })
 
-  it('opens settings tabs and plugin sections with one history entry per selection', () => {
-    const { result } = setup('#chat')
+  it('opens settings tabs and standalone plugin sections with one history entry per selection', () => {
+    const { result, onViewChange } = setup('#chat')
     const entries = window.history.length
     act(() => { result.current.routing.openEmbeddedSettings('usage') })
     expect(window.location.hash).toBe('#chat/settings?tab=usage')
+    act(() => { result.current.routing.openExtensionsItem('plugins') })
+    expect(window.location.hash).toBe('#chat/plugins')
+    expect(onViewChange).toHaveBeenLastCalledWith('plugins')
     act(() => { result.current.routing.openExtensionsItem('mcp') })
-    expect(window.location.hash).toBe('#chat/settings?tab=plugins&section=mcp')
+    expect(window.location.hash).toBe('#chat/mcp')
+    expect(onViewChange).toHaveBeenLastCalledWith('mcp')
+    act(() => { result.current.routing.openExtensionsItem('assistants') })
+    expect(window.location.hash).toBe('#chat/settings?tab=assistants')
     act(() => { result.current.routing.openChatSettings() })
     expect(window.location.hash).toBe('#chat/settings')
-    expect(window.history.length).toBe(entries + 3)
+    expect(window.history.length).toBe(entries + 5)
   })
 
   it('opens Tasks on scheduled tasks when no tab has been used', () => {

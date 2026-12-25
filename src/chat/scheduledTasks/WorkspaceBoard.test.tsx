@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { api } from '../../api/tauri'
+import * as remoteBridge from '../../api/remoteBridge'
 import type { WorkspaceBoardSnapshot } from '../../api/workspaceBoardContracts'
 import { dismissNotice, getNotices } from '../../components/appNoticeStore'
 import { chatApi } from '../api'
@@ -474,5 +475,137 @@ describe('WorkspaceBoardPanel & WorkspaceBoard', () => {
     fireEvent.contextMenu(card)
     fireEvent.click(within(await screen.findByRole('menu')).getByRole('menuitemradio', { name: '待办' }))
     expect(window.localStorage.getItem('kivio.workspace-board.v2.items')).toContain('"status":"todo"')
+  })
+
+  it('performs targeted rollback and authoritative reload on item failure without clobbering concurrent mutations', async () => {
+    const initial = makeSnapshot()
+    const wsA = initial.workspaces[0]
+    const wsB = initial.workspaces[1]
+    const updatedServerSnapshot: WorkspaceBoardSnapshot = {
+      ...initial,
+      workspaces: [
+        wsA,
+        { ...wsB, status: 'todo' },
+      ],
+    }
+
+    vi.spyOn(api, 'onWorkspaceBoardChanged').mockResolvedValue(() => {})
+    const snapSpy = vi.spyOn(api, 'workspaceBoardSnapshot')
+      .mockResolvedValueOnce(initial)
+      .mockResolvedValue(updatedServerSnapshot)
+    vi.spyOn(api, 'workspaceBoardProjectGit').mockResolvedValue([])
+    vi.spyOn(dockApi, 'availableEditors').mockResolvedValue([])
+
+    const firstWrite = deferred<void>()
+    const secondWrite = deferred<void>()
+    let callIdx = 0
+    vi.spyOn(api, 'workspaceBoardUpdateItems').mockImplementation(() => {
+      callIdx += 1
+      if (callIdx === 1) return firstWrite.promise.then(() => { throw new Error('disk write failed') })
+      return secondWrite.promise
+    })
+
+    render(
+      <WorkspaceBoardPanel
+        refreshKey={0}
+        activeConversationIds={new Set()}
+        onOpenConversation={vi.fn()}
+        onNewProjectChat={vi.fn()}
+      />,
+    )
+
+    const cardA = await screen.findByRole('article', { name: 'Kivio' })
+    const cardB = screen.getByRole('article', { name: 'feat/board-dnd' })
+
+    // Queue write 1 on wsA (will fail), then write 2 on wsB (held in flight)
+    fireEvent.contextMenu(cardA)
+    fireEvent.click(within(await screen.findByRole('menu')).getByRole('menuitemradio', { name: '待办' }))
+    fireEvent.contextMenu(cardB)
+    fireEvent.click(within(await screen.findByRole('menu')).getByRole('menuitemradio', { name: '待办' }))
+
+    // Reject write 1 while write 2 is still in flight: wsA must roll back immediately
+    // BEFORE write 2 or loadSnapshot() runs, while wsB stays optimistically in 'todo'.
+    await act(async () => { firstWrite.resolve() })
+    await waitFor(() => expect(getNotices().some((n) => n.message.includes('disk write failed'))).toBe(true))
+    expect(snapSpy).toHaveBeenCalledTimes(1)
+    const todoLane = screen.getByRole('region', { name: /待办/ })
+    const inProgressLane = screen.getByRole('region', { name: /进行中/ })
+    expect(within(inProgressLane).getByRole('article', { name: 'Kivio' })).toBeInTheDocument()
+    expect(within(todoLane).queryByRole('article', { name: 'Kivio' })).toBeNull()
+    expect(within(todoLane).getByRole('article', { name: 'feat/board-dnd' })).toBeInTheDocument()
+
+    // Completing write 2 drains the write queue and triggers authoritative reload
+    await act(async () => { secondWrite.resolve() })
+    await waitFor(() => expect(snapSpy.mock.calls.length).toBeGreaterThanOrEqual(2))
+    expect(within(todoLane).getByRole('article', { name: 'feat/board-dnd' })).toBeInTheDocument()
+    expect(within(todoLane).queryByRole('article', { name: 'Kivio' })).toBeNull()
+  })
+
+  it('hides local open folder and open in editor actions in remote web sessions', async () => {
+    const remoteSpy = vi.spyOn(remoteBridge, 'isRemoteWebSession').mockReturnValue(true)
+    const editorsSpy = vi.spyOn(dockApi, 'availableEditors').mockResolvedValue(['vscode'])
+    try {
+      vi.spyOn(api, 'onWorkspaceBoardChanged').mockResolvedValue(() => {})
+      vi.spyOn(api, 'workspaceBoardSnapshot').mockResolvedValue(makeSnapshot())
+      vi.spyOn(api, 'workspaceBoardProjectGit').mockResolvedValue([])
+
+      render(
+        <WorkspaceBoardPanel
+          refreshKey={0}
+          activeConversationIds={new Set()}
+          onOpenConversation={vi.fn()}
+          onNewProjectChat={vi.fn()}
+        />,
+      )
+
+      const card = await screen.findByRole('article', { name: 'Kivio' })
+      expect(editorsSpy).not.toHaveBeenCalled()
+      fireEvent.contextMenu(card)
+      const menu = await screen.findByRole('menu')
+      expect(within(menu).queryByRole('menuitem', { name: /打开文件夹|在访达中显示|资源管理器/ })).toBeNull()
+      expect(within(menu).queryByRole('menuitem', { name: /VS Code/ })).toBeNull()
+    } finally {
+      remoteSpy.mockRestore()
+    }
+  })
+
+  it('renders EditWorkspaceDialog and CreateWorkspaceDialog as native <dialog class="kv-modal"> elements', async () => {
+    vi.spyOn(api, 'onWorkspaceBoardChanged').mockResolvedValue(() => {})
+    vi.spyOn(api, 'workspaceBoardSnapshot').mockResolvedValue(makeSnapshot())
+    vi.spyOn(api, 'workspaceBoardProjectGit').mockResolvedValue([])
+    vi.spyOn(dockApi, 'availableEditors').mockResolvedValue([])
+    vi.spyOn(dockApi, 'gitBranches').mockResolvedValue({
+      branches: [],
+      remotes: [],
+      remoteBranches: [],
+      defaultBranch: 'main',
+    })
+
+    render(
+      <WorkspaceBoardPanel
+        refreshKey={0}
+        activeConversationIds={new Set()}
+        onOpenConversation={vi.fn()}
+        onNewProjectChat={vi.fn()}
+      />,
+    )
+
+    // Open EditWorkspaceDialog from card menu
+    const card = await screen.findByRole('article', { name: 'Kivio' })
+    fireEvent.contextMenu(card)
+    fireEvent.click(within(await screen.findByRole('menu')).getByRole('menuitem', { name: /编辑/ }))
+    const editDialog = document.body.querySelector('dialog.kv-modal.kv-workspace-dialog')
+    expect(editDialog).not.toBeNull()
+    expect(editDialog).toHaveAttribute('open')
+    act(() => {
+      editDialog!.dispatchEvent(new Event('cancel', { bubbles: false, cancelable: true }))
+    })
+    expect(document.body.querySelector('dialog.kv-modal.kv-workspace-dialog')).toBeNull()
+
+    // Open CreateWorkspaceDialog from top action button
+    fireEvent.click(screen.getAllByRole('button', { name: /新建工作区/ })[0])
+    const createDialog = document.body.querySelector('dialog.kv-modal.kv-workspace-dialog--create')
+    expect(createDialog).not.toBeNull()
+    expect(createDialog).toHaveAttribute('open')
   })
 })

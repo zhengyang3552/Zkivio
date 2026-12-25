@@ -340,4 +340,68 @@ describe('RemoteAccessTab', () => {
       serveSpy.mockRestore()
     }
   })
+
+  it('defaults pairing QR address to Tailscale HTTPS on load when available unless manually overridden', async () => {
+    const user = userEvent.setup()
+    const statusSpy = vi
+      .spyOn(desktopDirectDiscoveryApi, 'tailscaleStatus')
+      .mockResolvedValue({
+        installed: true,
+        running: true,
+        backendState: 'Running',
+        selfDnsName: 'studio.tail9999.ts.net',
+        tailscaleIps: ['100.64.0.22'],
+        httpsUrl: 'https://studio.tail9999.ts.net',
+        serveActive: true,
+        serveCommand: 'tailscale serve --bg http://127.0.0.1:3773',
+      })
+    vi.mocked(remoteWebCreatePairing).mockResolvedValue({
+      code: 'TS-AUTO',
+      expiresAt: Date.now() + 300_000,
+      pairingUrl: 'https://studio.tail9999.ts.net/#pair=TS-AUTO',
+      qrSvg: '<svg></svg>',
+    })
+
+    try {
+      showWebAccess('en')
+      expect(await screen.findByText('HTTPS ready')).toBeInTheDocument()
+      await user.click(screen.getByRole('button', { name: /Generate Pairing QR/i }))
+      expect(remoteWebCreatePairing).toHaveBeenCalledWith('https://studio.tail9999.ts.net')
+
+      // Manual selection overrides the Tailscale default
+      await user.click(screen.getByRole('button', { name: 'Pairing address' }))
+      await user.click(screen.getByRole('option', { name: 'Browser · Automatic address' }))
+      await user.click(screen.getByRole('button', { name: /Generate Pairing QR/i }))
+      expect(remoteWebCreatePairing).toHaveBeenLastCalledWith(undefined)
+    } finally {
+      statusSpy.mockRestore()
+    }
+  })
+
+  it('defaults pairing QR address to LAN HTTPS when Tailscale HTTPS is absent and lists LAN HTTPS in the selector', async () => {
+    const user = userEvent.setup()
+    const lanTlsUrl = 'https://192.168.1.2:3774'
+    const fp = `sha256:${'abcd1234'.repeat(8)}`
+    vi.mocked(remoteWebSnapshot).mockResolvedValue({
+      ...sample,
+      network: {
+        ...sample.network,
+        lanTlsUrls: [lanTlsUrl],
+        tlsFingerprint: fp,
+      },
+    })
+    vi.mocked(remoteWebCreatePairing).mockResolvedValue({
+      code: 'LAN-TLS-1',
+      expiresAt: Date.now() + 300_000,
+      pairingUrl: `${lanTlsUrl}/#pair=LAN-TLS-1&fp=${fp}`,
+      qrSvg: '<svg></svg>',
+    })
+
+    showWebAccess('en')
+    const pairingSelect = await screen.findByRole('button', { name: 'Pairing address' })
+    expect(pairingSelect).toHaveTextContent(`LAN HTTPS (Mobile & Desktop) · ${lanTlsUrl}`)
+
+    await user.click(screen.getByRole('button', { name: /Generate Pairing QR/i }))
+    expect(remoteWebCreatePairing).toHaveBeenCalledWith(lanTlsUrl)
+  })
 })

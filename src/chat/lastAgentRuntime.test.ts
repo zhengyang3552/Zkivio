@@ -104,4 +104,23 @@ describe('lastRuntimeForAgentFromStore', () => {
       externalAgentPreset: null,
     })
   })
+
+  it('不将 Codex 的 persistent 推理档跨新对话自动粘滞', () => {
+    const store = {
+      kind: 'external',
+      externalAgentId: 'codex',
+      externalModel: 'gpt-6.3-astra',
+      externalReasoning: 'persistent',
+      byAgent: {
+        codex: { externalModel: 'gpt-6.3-astra', externalReasoning: 'Persistent' },
+      },
+    }
+    expect(parseLastAgentRuntime(store)?.externalReasoning).toBeNull()
+    expect(lastRuntimeForAgentFromStore(store, 'codex')).toEqual({
+      externalModel: 'gpt-6.3-astra',
+      externalReasoning: null,
+      externalSandbox: null,
+      externalAgentPreset: null,
+    })
+  })
 })

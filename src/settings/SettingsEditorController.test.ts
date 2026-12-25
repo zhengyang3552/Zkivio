@@ -485,4 +485,64 @@ describe('T5 two windows share one CAS store', () => {
     windowA.dispose()
     windowB.dispose()
   })
+
+  it('resolves local-delete vs remote-edit conflict by adopting remote and unblocking close', async () => {
+    const provider = { id: 'p1', name: 'Original', apiKeys: ['k'] } as Settings['providers'][number]
+    const store = createCasStore(snapshot({ ...settings(), providers: [provider] }, 1))
+    const windowA = new SettingsEditorController(store.connect())
+    const windowB = new SettingsEditorController(store.connect())
+    windowA.start()
+    windowB.start()
+
+    // B deletes p1 locally while A edits p1 remotely
+    windowB.edit((draft) => ({ ...draft, providers: [] }))
+    windowA.edit((draft) => ({ ...draft, providers: [{ ...provider, name: 'Remote Edited' }] }))
+    expect(await windowA.flush()).toBe(true)
+
+    expect(windowB.snapshot.conflicts.map((c) => c.path)).toEqual(['providers.p1'])
+    const closed = vi.fn()
+    await windowB.requestClose(closed)
+    expect(closed).not.toHaveBeenCalled()
+
+    // Adopting remote restores the remotely edited provider, clears conflicts, and allows closing
+    windowB.resolveConflictsWithRemote()
+    expect(windowB.snapshot.conflicts).toEqual([])
+    expect(windowB.snapshot.saveError).toBe('')
+    expect(windowB.snapshot.hasUnsavedChanges).toBe(false)
+    expect(windowB.snapshot.settings?.providers).toEqual([{ ...provider, name: 'Remote Edited' }])
+
+    await windowB.requestClose(closed)
+    expect(closed).toHaveBeenCalledOnce()
+    windowA.dispose()
+    windowB.dispose()
+  })
+
+  it('resolves local-delete vs remote-edit conflict by overwriting with local draft and re-saving', async () => {
+    const provider = { id: 'p1', name: 'Original', apiKeys: ['k'] } as Settings['providers'][number]
+    const store = createCasStore(snapshot({ ...settings(), providers: [provider] }, 1))
+    const windowA = new SettingsEditorController(store.connect())
+    const windowB = new SettingsEditorController(store.connect())
+    windowA.start()
+    windowB.start()
+
+    // B deletes p1 locally while A edits p1 remotely
+    windowB.edit((draft) => ({ ...draft, providers: [] }))
+    windowA.edit((draft) => ({ ...draft, providers: [{ ...provider, name: 'Remote Edited' }] }))
+    expect(await windowA.flush()).toBe(true)
+    expect(windowB.snapshot.conflicts.map((c) => c.path)).toEqual(['providers.p1'])
+
+    // Overwriting with local rebases onto rev 2, persists deletion as rev 3, and unblocks close
+    expect(await windowB.overwriteConflictsWithLocal()).toBe(true)
+    expect(windowB.snapshot.conflicts).toEqual([])
+    expect(windowB.snapshot.saveError).toBe('')
+    expect(windowB.snapshot.hasUnsavedChanges).toBe(false)
+    expect(store.persist().settings.providers).toEqual([])
+    expect(store.persist().version.revision).toBe(3)
+
+    const closed = vi.fn()
+    await windowB.requestClose(closed)
+    expect(closed).toHaveBeenCalledOnce()
+    windowA.dispose()
+    windowB.dispose()
+  })
 })

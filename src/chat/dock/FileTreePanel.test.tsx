@@ -1,17 +1,34 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { FileTreePanel } from './FileTreePanel'
 import { selectEnvironmentView } from '../../api/environmentView'
+import { notifyError } from '../../components/appNoticeStore'
+import { confirmDialog } from '../../components/dialogQueue'
 import { dockApi } from './api'
+
+vi.mock('../../components/appNoticeStore', () => ({ notifyError: vi.fn() }))
+vi.mock('../../components/dialogQueue', () => ({ confirmDialog: vi.fn(async () => true) }))
 
 vi.mock('./api', () => {
   const entries = ['README.md', 'App.tsx', 'package.json'].map(path => ({ path, kind: 'file', hidden: false }))
   return { dockApi: {
     fsList: (_workdir: string, path: string) => Promise.resolve({ entries: path ? [] : [{ path: 'src', kind: 'dir', hidden: false }, ...entries], hasMore: false }),
     fsSearch: vi.fn(() => Promise.resolve({ entries, truncated: false })),
+    fsOpenPath: vi.fn(() => Promise.resolve()),
+    fsDelete: vi.fn(() => Promise.resolve()),
+    fsMove: vi.fn(() => Promise.resolve({ path: 'src/README.md' })),
   } }
 })
 vi.mock('./workspaceActivity', () => ({ workspaceActivity: { isAvailable: () => true, subscribe: () => () => {} } }))
+
+afterEach(() => {
+  vi.mocked(notifyError).mockClear()
+  vi.mocked(confirmDialog).mockReset().mockResolvedValue(true)
+  vi.mocked(dockApi.fsOpenPath).mockClear()
+  vi.mocked(dockApi.fsDelete).mockClear()
+  vi.mocked(dockApi.fsMove).mockClear()
+  selectEnvironmentView('', true)
+})
 
 it('distinguishes denied access from an empty or temporarily unreachable remote directory', async () => {
   selectEnvironmentView('win', false, {})
@@ -116,5 +133,74 @@ it('distinguishes directory resolution and retry from a confirmed empty folder',
     expect(await screen.findByText('此目录为空')).toBeVisible()
   } finally {
     list.mockRestore()
+  }
+})
+
+it('guards search result double-click against directories and non-local sessions', async () => {
+  vi.mocked(dockApi.fsSearch).mockResolvedValueOnce({
+    entries: [
+      { path: 'src', kind: 'dir', hidden: false },
+      { path: 'README.md', kind: 'file', hidden: false },
+    ],
+    truncated: false,
+  })
+  // Remote environment (not embedded local): double-clicking a search file must NOT call fsOpenPath
+  selectEnvironmentView('remote-mac', false, {})
+  const remoteView = render(<FileTreePanel workdir="/project" active lang="zh" expandedPaths={[]} onExpandedChange={() => {}} />)
+  await screen.findByText('README.md')
+  fireEvent.change(screen.getByRole('textbox'), { target: { value: 'r' } })
+  await waitFor(() => expect(dockApi.fsSearch).toHaveBeenCalled())
+  fireEvent.doubleClick(screen.getByText('README.md').closest('[role="button"]')!)
+  fireEvent.doubleClick(screen.getByText('src').closest('[role="button"]')!)
+  expect(dockApi.fsOpenPath).not.toHaveBeenCalled()
+  remoteView.unmount()
+
+  // Local embedded session: double-clicking a dir is ignored, double-clicking a file opens it
+  vi.mocked(dockApi.fsSearch).mockResolvedValueOnce({
+    entries: [
+      { path: 'src', kind: 'dir', hidden: false },
+      { path: 'README.md', kind: 'file', hidden: false },
+    ],
+    truncated: false,
+  })
+  selectEnvironmentView('', true)
+  render(<FileTreePanel workdir="/project" active lang="zh" expandedPaths={[]} onExpandedChange={() => {}} />)
+  await screen.findByText('README.md')
+  fireEvent.change(screen.getByRole('textbox'), { target: { value: 'r' } })
+  await waitFor(() => expect(dockApi.fsSearch).toHaveBeenCalledTimes(2))
+  fireEvent.doubleClick(screen.getByText('src').closest('[role="button"]')!)
+  expect(dockApi.fsOpenPath).not.toHaveBeenCalled()
+  fireEvent.doubleClick(screen.getByText('README.md').closest('[role="button"]')!)
+  expect(dockApi.fsOpenPath).toHaveBeenCalledWith('/project', 'README.md', 'open')
+})
+
+it('uses global confirmDialog for file deletion and notifies drag-drop move errors via notifyError', async () => {
+  vi.mocked(confirmDialog).mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+  render(<FileTreePanel workdir="/project" active lang="zh" expandedPaths={[]} onExpandedChange={() => {}} />)
+  const readmeRow = (await screen.findByText('README.md')).closest('[role="button"]')!
+
+  // Cancelled delete via global confirmDialog does not invoke fsDelete
+  fireEvent.contextMenu(readmeRow)
+  fireEvent.click(await screen.findByRole('menuitem', { name: '删除' }))
+  await waitFor(() => expect(confirmDialog).toHaveBeenCalledTimes(1))
+  expect(dockApi.fsDelete).not.toHaveBeenCalled()
+
+  // Confirmed delete invokes fsDelete
+  fireEvent.contextMenu(readmeRow)
+  fireEvent.click(await screen.findByRole('menuitem', { name: '删除' }))
+  await waitFor(() => expect(dockApi.fsDelete).toHaveBeenCalledWith('/project', 'README.md'))
+
+  // Drag-and-drop move failure surfaces error via notifyError instead of swallowing
+  vi.mocked(dockApi.fsMove).mockRejectedValueOnce(new Error('Target already exists'))
+  const srcRow = screen.getByText('src').closest('[role="button"]') as HTMLElement
+  const origFromPoint = document.elementFromPoint
+  document.elementFromPoint = vi.fn(() => srcRow)
+  try {
+    fireEvent.mouseDown(readmeRow, { button: 0, clientX: 10, clientY: 10 })
+    fireEvent.mouseMove(window, { clientX: 30, clientY: 30 })
+    fireEvent.mouseUp(window)
+    await waitFor(() => expect(notifyError).toHaveBeenCalledWith('Target already exists'))
+  } finally {
+    document.elementFromPoint = origFromPoint
   }
 })

@@ -1,20 +1,20 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="800" height="280" viewBox="0 0 800 280" role="img" aria-label="ZMGID/kivio star history">
-  <title>ZMGID/kivio · 680 stars</title>
+  <title>ZMGID/kivio · 693 stars</title>
   <rect width="100%" height="100%" fill="#fff"/>
   <line x1="48" y1="240.0" x2="776" y2="240.0" stroke="#e5e7eb"/>
   <text x="40" y="244.0" text-anchor="end" font-size="11" fill="#6b7280" font-family="ui-sans-serif,system-ui,sans-serif">0</text>
-  <line x1="48" y1="187.0" x2="776" y2="187.0" stroke="#e5e7eb"/>
-  <text x="40" y="191.0" text-anchor="end" font-size="11" fill="#6b7280" font-family="ui-sans-serif,system-ui,sans-serif">170</text>
-  <line x1="48" y1="134.0" x2="776" y2="134.0" stroke="#e5e7eb"/>
-  <text x="40" y="138.0" text-anchor="end" font-size="11" fill="#6b7280" font-family="ui-sans-serif,system-ui,sans-serif">340</text>
-  <line x1="48" y1="81.0" x2="776" y2="81.0" stroke="#e5e7eb"/>
-  <text x="40" y="85.0" text-anchor="end" font-size="11" fill="#6b7280" font-family="ui-sans-serif,system-ui,sans-serif">510</text>
+  <line x1="48" y1="187.1" x2="776" y2="187.1" stroke="#e5e7eb"/>
+  <text x="40" y="191.1" text-anchor="end" font-size="11" fill="#6b7280" font-family="ui-sans-serif,system-ui,sans-serif">173</text>
+  <line x1="48" y1="133.8" x2="776" y2="133.8" stroke="#e5e7eb"/>
+  <text x="40" y="137.8" text-anchor="end" font-size="11" fill="#6b7280" font-family="ui-sans-serif,system-ui,sans-serif">347</text>
+  <line x1="48" y1="80.9" x2="776" y2="80.9" stroke="#e5e7eb"/>
+  <text x="40" y="84.9" text-anchor="end" font-size="11" fill="#6b7280" font-family="ui-sans-serif,system-ui,sans-serif">520</text>
   <line x1="48" y1="28.0" x2="776" y2="28.0" stroke="#e5e7eb"/>
-  <text x="40" y="32.0" text-anchor="end" font-size="11" fill="#6b7280" font-family="ui-sans-serif,system-ui,sans-serif">680</text>
-  <path d="M48.0,239.7 L242.3,239.4 L244.6,231.6 L247.0,226.9 L249.3,221.6 L251.7,217.9 L254.0,217.2 L256.3,212.9 L258.7,209.4 L261.0,208.5 L263.4,206.0 L265.7,202.9 L268.0,202.3 L275.1,202.0 L284.4,201.7 L291.4,201.0 L293.8,199.2 L300.8,198.8 L307.8,198.5 L319.5,197.3 L324.2,196.7 L328.9,196.0 L331.2,195.1 L347.6,194.8 L359.3,194.5 L361.7,189.5 L364.0,179.5 L366.4,171.7 L368.7,161.7 L371.0,160.8 L373.4,158.9 L375.7,158.3 L385.1,157.7 L387.4,156.8 L389.8,156.4 L392.1,155.2 L394.4,154.6 L396.8,152.7 L399.1,151.8 L401.5,151.1 L403.8,150.8 L410.8,150.5 L420.2,149.0 L422.5,143.4 L424.9,137.1 L427.2,130.6 L429.6,124.3 L431.9,120.9 L434.2,120.3 L436.6,120.0 L438.9,118.4 L441.3,116.2 L443.6,115.0 L445.9,114.4 L448.3,113.1 L450.6,112.8 L453.0,109.7 L455.3,108.4 L457.6,106.3 L460.0,105.6 L462.3,104.7 L464.7,103.8 L467.0,102.8 L469.4,102.2 L471.7,101.3 L474.0,99.7 L476.4,98.1 L478.7,96.6 L481.1,95.3 L483.4,94.1 L485.7,92.8 L488.1,91.9 L490.4,89.1 L492.8,88.5 L495.1,84.7 L497.4,81.9 L499.8,79.4 L502.1,78.5 L504.5,77.6 L506.8,76.0 L509.1,74.8 L511.5,73.2 L513.8,71.6 L516.2,70.7 L520.8,70.1 L523.2,69.8 L532.6,69.5 L534.9,68.8 L539.6,68.2 L541.9,67.6 L544.3,67.3 L548.9,66.7 L560.6,66.3 L563.0,65.4 L565.3,65.1 L570.0,64.8 L572.3,64.5 L581.7,63.9 L584.1,63.5 L591.1,63.2 L598.1,62.9 L600.4,62.6 L609.8,62.3 L614.5,62.0 L621.5,61.4 L630.9,60.7 L644.9,60.4 L659.0,60.1 L698.8,59.8 L708.1,59.5 L733.9,59.2 L747.9,58.6 L750.3,56.7 L752.6,55.1 L754.9,51.4 L757.3,50.4 L759.6,48.0 L762.0,44.5 L764.3,40.5 L766.6,39.5 L769.0,38.3 L771.3,35.5 L773.7,31.4 L776.0,28.0" fill="none" stroke="#4f46e5" stroke-width="2.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <text x="40" y="32.0" text-anchor="end" font-size="11" fill="#6b7280" font-family="ui-sans-serif,system-ui,sans-serif">693</text>
+  <path d="M48.0,239.7 L238.6,239.4 L240.9,231.7 L243.2,227.2 L245.5,222.0 L247.8,218.3 L250.1,217.7 L252.4,213.4 L254.7,210.0 L257.0,209.1 L259.3,206.7 L261.6,203.6 L263.9,203.0 L270.8,202.7 L279.9,202.4 L286.8,201.8 L289.1,199.9 L296.0,199.6 L302.9,199.3 L314.4,198.1 L319.0,197.5 L323.6,196.9 L325.9,195.9 L342.0,195.6 L353.4,195.3 L355.7,190.4 L358.0,180.7 L360.3,173.0 L362.6,163.2 L364.9,162.3 L367.2,160.5 L369.5,159.8 L378.7,159.2 L381.0,158.6 L383.3,158.3 L385.6,157.1 L387.9,156.5 L390.2,154.6 L392.5,153.7 L394.8,153.1 L397.1,152.8 L404.0,152.5 L413.1,151.0 L415.4,145.5 L417.7,139.4 L420.0,132.9 L422.3,127.1 L424.6,123.8 L426.9,123.1 L429.2,122.8 L431.5,121.3 L433.8,119.2 L436.1,117.9 L438.4,117.3 L440.7,116.1 L443.0,115.8 L445.3,112.7 L447.6,111.5 L449.9,109.4 L452.2,108.8 L454.5,107.8 L456.8,106.9 L459.1,106.0 L461.4,105.4 L463.7,104.5 L466.0,102.9 L468.3,101.4 L470.6,99.9 L472.9,98.7 L475.2,97.4 L477.5,96.2 L479.7,95.3 L482.0,92.5 L484.3,91.9 L486.6,88.3 L488.9,85.5 L491.2,83.1 L493.5,82.1 L495.8,81.5 L498.1,80.0 L500.4,78.8 L502.7,77.3 L505.0,75.7 L507.3,74.8 L511.9,74.2 L514.2,73.9 L523.4,73.6 L525.7,73.0 L530.3,72.4 L532.6,71.7 L534.9,71.4 L539.5,70.8 L550.9,70.5 L553.2,69.6 L555.5,69.3 L560.1,69.0 L562.4,68.7 L571.6,68.1 L573.9,67.8 L580.8,67.5 L587.7,67.2 L590.0,66.9 L599.2,66.5 L603.8,66.2 L610.6,65.6 L619.8,65.0 L633.6,64.7 L647.4,64.4 L686.4,64.1 L695.6,63.8 L720.9,63.5 L734.7,62.9 L737.0,61.0 L739.3,59.8 L741.6,56.5 L743.8,55.5 L746.1,53.4 L748.4,50.0 L750.7,46.7 L753.0,46.0 L755.3,44.8 L757.6,42.4 L759.9,39.0 L762.2,35.0 L764.5,32.0 L766.8,29.2 L769.1,28.6 L771.4,28.3 L776.0,28.0" fill="none" stroke="#4f46e5" stroke-width="2.25" stroke-linejoin="round" stroke-linecap="round"/>
   <text x="48" y="268" text-anchor="start" font-size="11" fill="#6b7280" font-family="ui-sans-serif,system-ui,sans-serif">2026-02-06</text>
-  <text x="400" y="268" text-anchor="middle" font-size="11" fill="#6b7280" font-family="ui-sans-serif,system-ui,sans-serif">2026-08-04</text>
-  <text x="776" y="268" text-anchor="end" font-size="11" fill="#6b7280" font-family="ui-sans-serif,system-ui,sans-serif">2026-12-14</text>
-  <text x="48" y="18" font-size="13" fill="#111827" font-family="ui-sans-serif,system-ui,sans-serif" font-weight="600">ZMGID/kivio · 680 stars</text>
+  <text x="400" y="268" text-anchor="middle" font-size="11" fill="#6b7280" font-family="ui-sans-serif,system-ui,sans-serif">2026-08-06</text>
+  <text x="776" y="268" text-anchor="end" font-size="11" fill="#6b7280" font-family="ui-sans-serif,system-ui,sans-serif">2026-12-20</text>
+  <text x="48" y="18" font-size="13" fill="#111827" font-family="ui-sans-serif,system-ui,sans-serif" font-weight="600">ZMGID/kivio · 693 stars</text>
 </svg>

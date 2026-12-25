@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -16,6 +17,7 @@ use tokio::sync::broadcast;
 use ts_rs::TS;
 
 use super::ownership::{HostWritePermit, ServerOwnershipGuard};
+use super::sqlite::{open_owned_rw, OwnedSqliteOptions, Synchronous};
 use super::storage::{ensure_private_dir, kivio_link_dir};
 
 pub const SHELL_DB_FILE: &str = "shell_state.sqlite";
@@ -23,8 +25,17 @@ pub const SHELL_RESUME_MAX_GAP: u64 = 1_000;
 pub const SHELL_REPLAY_PAYLOAD_BUDGET_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_CHANGED_AGGREGATES: usize = 50;
 pub const NEWEST_SETTLED_PER_GROUP: usize = 25;
+pub const MAX_ARCHIVED_SNAPSHOT_THREADS: usize = 200;
+pub const BOT_GROUP_SEAT_CONV_PREFIX: &str = "conv_bgs_";
 const MAX_STORED_EVENTS: u64 = 5_000;
 const MAX_STORED_RECEIPTS: usize = 10_000;
+
+/// Hidden per-member seat conversations backing Bot Group Rooms (`conv_bgs_*`).
+/// Never expose these internal conversations in `ShellStream`, multi-device directories,
+/// inbox notifications, or cloud activity feeds.
+pub fn is_bot_group_seat_conversation_id(id: &str) -> bool {
+    id.trim().starts_with(BOT_GROUP_SEAT_CONV_PREFIX)
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -235,8 +246,13 @@ pub struct ShellConversationRow {
     pub is_subagent: bool,
     #[serde(default)]
     pub is_running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub wait_kind: Option<String>,
     #[serde(default)]
     pub is_pinned: bool,
+    #[serde(default)]
+    pub archived: bool,
     #[serde(default)]
     pub unread: bool,
     pub updated_at: i64,
@@ -466,15 +482,31 @@ pub fn build_trimmed_shell_snapshot(
     omit_idle_subagents: bool,
     omit_older_settled: bool,
 ) -> ShellSnapshot {
-    let kept_chain_ids = active_subagent_and_ancestor_ids(&all_threads);
+    let (mut archived_threads, active_threads): (
+        Vec<ShellConversationRow>,
+        Vec<ShellConversationRow>,
+    ) = all_threads
+        .into_iter()
+        .filter(|row| !is_bot_group_seat_conversation_id(&row.id))
+        .partition(|row| row.archived);
+    archived_threads.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    if omit_older_settled && archived_threads.len() > MAX_ARCHIVED_SNAPSHOT_THREADS {
+        archived_threads.truncate(MAX_ARCHIVED_SNAPSHOT_THREADS);
+    }
+
+    let kept_chain_ids = active_subagent_and_ancestor_ids(&active_threads);
 
     let after_subagent_trim: Vec<ShellConversationRow> = if omit_idle_subagents {
-        all_threads
+        active_threads
             .into_iter()
             .filter(|row| !row.is_subagent || kept_chain_ids.contains(&row.id))
             .collect()
     } else {
-        all_threads
+        active_threads
     };
 
     if !omit_older_settled {
@@ -484,7 +516,7 @@ pub fn build_trimmed_shell_snapshot(
             sets,
             bots,
             threads: after_subagent_trim,
-            archived_threads: Vec::new(),
+            archived_threads,
             older_settled: OlderSettledSummary {
                 before_updated_at: 0,
                 as_of_sequence: snapshot_sequence,
@@ -555,7 +587,7 @@ pub fn build_trimmed_shell_snapshot(
         sets,
         bots,
         threads,
-        archived_threads: Vec::new(),
+        archived_threads,
         older_settled: OlderSettledSummary {
             before_updated_at: if global_oldest_kept_ts == i64::MAX {
                 0
@@ -633,18 +665,15 @@ impl ShellStateStore {
         let dir = kivio_link_dir(app_data_dir);
         ensure_private_dir(&dir)?;
         let db_path = dir.join(SHELL_DB_FILE);
-        let conn =
-            Connection::open(&db_path).map_err(|e| format!("open shell_state.sqlite: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600));
-        }
+        let conn = open_owned_rw(
+            &db_path,
+            OwnedSqliteOptions::wal()
+                .synchronous(Synchronous::Full)
+                .busy_timeout(Duration::from_secs(2)),
+        )
+        .map_err(|e| format!("open shell_state.sqlite: {e}"))?;
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = FULL;
-             PRAGMA busy_timeout = 2000;
-             CREATE TABLE IF NOT EXISTS shell_meta (
+            "CREATE TABLE IF NOT EXISTS shell_meta (
                  key TEXT PRIMARY KEY,
                  int_value INTEGER NOT NULL
              );
@@ -739,6 +768,132 @@ impl ShellStateStore {
 
     pub fn latest_sequence(&self) -> u64 {
         self.inner.lock().latest_sequence
+    }
+
+    /// Scans retained `shell_events` in chronological order and returns any conversation IDs
+    /// whose latest persisted shell projection still reports `isRunning: true` (or a running/waiting status),
+    /// allowing host startup to append authoritative `idle` reset events after a crash or unclean exit.
+    pub fn stale_running_conversation_ids(&self) -> Result<Vec<String>, String> {
+        let guard = self.inner.lock();
+        let mut stmt = guard
+            .conn
+            .prepare(
+                "SELECT aggregate_id, event_type, payload_json
+                 FROM shell_events
+                 WHERE aggregate_kind = 'conversation'
+                 ORDER BY sequence ASC",
+            )
+            .map_err(|e| format!("prepare stale running shell scan: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| format!("query stale running shell events: {e}"))?;
+
+        let mut running = HashSet::new();
+        for item in rows {
+            let (id, event_type, payload_json) =
+                item.map_err(|e| format!("read stale running row: {e}"))?;
+            if id.is_empty() {
+                continue;
+            }
+            let lower = event_type.to_ascii_lowercase();
+            let payload: Value = serde_json::from_str(&payload_json).unwrap_or(Value::Null);
+            if lower.ends_with("deleted")
+                || lower.ends_with("removed")
+                || payload.get("deleted").and_then(Value::as_bool) == Some(true)
+            {
+                running.remove(&id);
+                continue;
+            }
+            let row_obj = payload
+                .get("row")
+                .filter(|v| v.is_object())
+                .unwrap_or(&payload);
+            let explicit_running = row_obj
+                .get("isRunning")
+                .or_else(|| row_obj.get("is_running"))
+                .and_then(Value::as_bool);
+            let status_str = row_obj.get("status").and_then(Value::as_str);
+            match (explicit_running, status_str) {
+                (Some(true), _)
+                | (None, Some("running" | "waiting_for_approval" | "waiting_for_input")) => {
+                    running.insert(id);
+                }
+                (Some(false), _) | (None, Some("idle")) => {
+                    running.remove(&id);
+                }
+                _ => {}
+            }
+        }
+        let mut out: Vec<String> = running.into_iter().collect();
+        out.sort_unstable();
+        Ok(out)
+    }
+
+    /// Scans retained `shell_events` in chronological order and returns any bot IDs
+    /// whose latest persisted shell projection still reports `runningCount > 0`,
+    /// allowing host startup to append authoritative idle `bot.updated` events.
+    pub fn stale_running_bot_ids(&self) -> Result<Vec<String>, String> {
+        let guard = self.inner.lock();
+        let mut stmt = guard
+            .conn
+            .prepare(
+                "SELECT aggregate_id, event_type, payload_json
+                 FROM shell_events
+                 WHERE aggregate_kind = 'bot'
+                 ORDER BY sequence ASC",
+            )
+            .map_err(|e| format!("prepare stale running shell bot scan: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| format!("query stale running shell bot events: {e}"))?;
+
+        let mut running = HashSet::new();
+        for item in rows {
+            let (id, event_type, payload_json) =
+                item.map_err(|e| format!("read stale running bot row: {e}"))?;
+            if id.is_empty() {
+                continue;
+            }
+            let lower = event_type.to_ascii_lowercase();
+            let payload: Value = serde_json::from_str(&payload_json).unwrap_or(Value::Null);
+            if lower.ends_with("deleted")
+                || lower.ends_with("removed")
+                || payload.get("deleted").and_then(Value::as_bool) == Some(true)
+            {
+                running.remove(&id);
+                continue;
+            }
+            let row_obj = payload
+                .get("bot")
+                .filter(|v| v.is_object())
+                .unwrap_or(&payload);
+            if let Some(count) = row_obj
+                .get("runningCount")
+                .or_else(|| row_obj.get("running_count"))
+                .and_then(Value::as_u64)
+            {
+                if count > 0 {
+                    running.insert(id);
+                } else {
+                    running.remove(&id);
+                }
+            }
+        }
+        let mut out: Vec<String> = running.into_iter().collect();
+        out.sort_unstable();
+        Ok(out)
     }
 
     pub fn subscribe_live(&self) -> broadcast::Receiver<Arc<ShellStoredEvent>> {
@@ -1229,7 +1384,9 @@ mod tests {
                 parent_conversation_id: None,
                 is_subagent: false,
                 is_running: false,
+                wait_kind: None,
                 is_pinned: false,
+                archived: false,
                 unread: false,
                 updated_at: i * 1000,
                 created_at: i * 1000,
@@ -1248,7 +1405,9 @@ mod tests {
             parent_conversation_id: None,
             is_subagent: false,
             is_running: false,
+            wait_kind: None,
             is_pinned: true,
+            archived: false,
             unread: false,
             updated_at: 100,
             created_at: 100,
@@ -1266,7 +1425,9 @@ mod tests {
             parent_conversation_id: None,
             is_subagent: false,
             is_running: false,
+            wait_kind: None,
             is_pinned: false,
+            archived: false,
             unread: false,
             updated_at: 50,
             created_at: 50,
@@ -1283,7 +1444,9 @@ mod tests {
             parent_conversation_id: Some("root_old".into()),
             is_subagent: true,
             is_running: false,
+            wait_kind: None,
             is_pinned: false,
+            archived: false,
             unread: false,
             updated_at: 60,
             created_at: 60,
@@ -1300,10 +1463,50 @@ mod tests {
             parent_conversation_id: Some("sub_mid".into()),
             is_subagent: true,
             is_running: false,
+            wait_kind: None,
             is_pinned: false,
+            archived: false,
             unread: false,
             updated_at: 70,
             created_at: 70,
+            model: None,
+            provider_id: None,
+            extra: None,
+        });
+        rows.push(ShellConversationRow {
+            id: "arch_old".into(),
+            title: "Archived Old".into(),
+            project_id: Some("p1".into()),
+            set_id: None,
+            bot_id: None,
+            parent_conversation_id: None,
+            is_subagent: false,
+            is_running: false,
+            wait_kind: None,
+            is_pinned: false,
+            archived: true,
+            unread: false,
+            updated_at: 200,
+            created_at: 200,
+            model: None,
+            provider_id: None,
+            extra: None,
+        });
+        rows.push(ShellConversationRow {
+            id: "arch_new".into(),
+            title: "Archived New".into(),
+            project_id: Some("p1".into()),
+            set_id: None,
+            bot_id: None,
+            parent_conversation_id: None,
+            is_subagent: false,
+            is_running: false,
+            wait_kind: None,
+            is_pinned: true,
+            archived: true,
+            unread: false,
+            updated_at: 99_000,
+            created_at: 99_000,
             model: None,
             provider_id: None,
             extra: None,
@@ -1318,6 +1521,15 @@ mod tests {
         assert!(!kept_ids.contains("settled_5"));
         assert!(!kept_ids.contains("sub_mid"));
         assert!(!kept_ids.contains("sub_leaf"));
+        assert!(!kept_ids.contains("arch_old"));
+        assert!(!kept_ids.contains("arch_new"));
+        assert_eq!(
+            snap.archived_threads
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["arch_new", "arch_old"]
+        );
         assert!(!kept_ids.contains("root_old"));
         // 5 settled_1..5 + root_old = 6 older settled in p1!
         assert_eq!(snap.older_settled.counts[0].count, 6);
@@ -1455,5 +1667,139 @@ mod tests {
         assert_eq!(loaded.status, CommandReceiptStatus::Accepted);
         assert_eq!(loaded.response_json.as_deref(), Some(r#"{"id":"conv-99"}"#));
         assert_eq!(reopened.latest_sequence(), loaded.result_sequence);
+    }
+
+    #[test]
+    fn stale_running_conversation_ids_detects_crash_leftovers_and_clears_after_reconcile() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ShellStateStore::open_isolated(dir.path()).unwrap();
+        store
+            .record_event(
+                ShellAggregateKind::Conversation,
+                "conv_stuck",
+                "conversation.run_started",
+                serde_json::json!({ "isRunning": true, "status": "running" }),
+                false,
+                false,
+                false,
+            )
+            .unwrap();
+        store
+            .record_event(
+                ShellAggregateKind::Conversation,
+                "conv_settled",
+                "conversation.run_started",
+                serde_json::json!({ "isRunning": true, "status": "running" }),
+                false,
+                false,
+                false,
+            )
+            .unwrap();
+        store
+            .record_event(
+                ShellAggregateKind::Conversation,
+                "conv_settled",
+                "conversation.run_completed",
+                serde_json::json!({ "isRunning": false, "status": "idle" }),
+                false,
+                false,
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            store.stale_running_conversation_ids().unwrap(),
+            vec!["conv_stuck".to_owned()]
+        );
+
+        store
+            .record_event(
+                ShellAggregateKind::Conversation,
+                "conv_stuck",
+                "conversation.updated",
+                serde_json::json!({ "isRunning": false, "status": "idle", "waitKind": null }),
+                false,
+                false,
+                true,
+            )
+            .unwrap();
+        assert!(store.stale_running_conversation_ids().unwrap().is_empty());
+    }
+
+    #[test]
+    fn stale_running_bot_ids_detects_leftovers_and_clears_after_reconcile() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ShellStateStore::open_isolated(dir.path()).unwrap();
+        store
+            .record_event(
+                ShellAggregateKind::Bot,
+                "bot_stuck",
+                "bot.updated",
+                serde_json::json!({ "id": "bot_stuck", "runningCount": 1 }),
+                false,
+                false,
+                true,
+            )
+            .unwrap();
+        store
+            .record_event(
+                ShellAggregateKind::Bot,
+                "bot_idle",
+                "bot.updated",
+                serde_json::json!({ "id": "bot_idle", "runningCount": 1 }),
+                false,
+                false,
+                true,
+            )
+            .unwrap();
+        store
+            .record_event(
+                ShellAggregateKind::Bot,
+                "bot_idle",
+                "bot.updated",
+                serde_json::json!({ "id": "bot_idle", "runningCount": 0 }),
+                false,
+                false,
+                true,
+            )
+            .unwrap();
+        store
+            .record_event(
+                ShellAggregateKind::Bot,
+                "bot_deleted",
+                "bot.updated",
+                serde_json::json!({ "id": "bot_deleted", "runningCount": 1 }),
+                false,
+                false,
+                true,
+            )
+            .unwrap();
+        store
+            .record_event(
+                ShellAggregateKind::Bot,
+                "bot_deleted",
+                "bot.deleted",
+                serde_json::json!({ "id": "bot_deleted", "deleted": true }),
+                false,
+                false,
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            store.stale_running_bot_ids().unwrap(),
+            vec!["bot_stuck".to_owned()]
+        );
+
+        store
+            .record_event(
+                ShellAggregateKind::Bot,
+                "bot_stuck",
+                "bot.updated",
+                serde_json::json!({ "id": "bot_stuck", "runningCount": 0 }),
+                false,
+                false,
+                true,
+            )
+            .unwrap();
+        assert!(store.stale_running_bot_ids().unwrap().is_empty());
     }
 }

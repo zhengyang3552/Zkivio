@@ -30,13 +30,18 @@ pub fn anchor_total_tokens(usage: &ModelUsage, api_format: &str) -> Option<u64> 
                 .saturating_add(usage.cached_input_tokens.unwrap_or(0))
                 .saturating_add(usage.cache_creation_input_tokens.unwrap_or(0)),
         )
+        .filter(|total| *total > 0)
     } else {
         // Some OpenAI-compatible relays emit zero even with both counts populated.
-        usage.total_tokens.filter(|total| *total > 0).or_else(|| {
-            usage
-                .input_tokens
-                .map(|input| input.saturating_add(usage.output_tokens.unwrap_or(0)))
-        })
+        usage
+            .total_tokens
+            .filter(|total| *total > 0)
+            .or_else(|| {
+                usage
+                    .input_tokens
+                    .map(|input| input.saturating_add(usage.output_tokens.unwrap_or(0)))
+            })
+            .filter(|total| *total > 0)
     }
 }
 
@@ -81,7 +86,7 @@ pub fn effective_context_tokens(
     trailing_estimate: usize,
     estimate_full: usize,
 ) -> (usize, bool) {
-    match anchor_total {
+    match anchor_total.filter(|&total| total > 0) {
         Some(total) => (
             usize::try_from(total)
                 .unwrap_or(usize::MAX)
@@ -227,6 +232,23 @@ mod tests {
     #[test]
     fn effective_no_anchor_uses_estimate() {
         assert_eq!(effective_context_tokens(None, 0, 42_000), (42_000, false));
+        assert_eq!(
+            effective_context_tokens(Some(0), 500, 42_000),
+            (42_000, false)
+        );
+    }
+
+    #[test]
+    fn zero_placeholder_usage_yields_no_anchor() {
+        let zero = ModelUsage {
+            input_tokens: Some(0),
+            output_tokens: Some(0),
+            total_tokens: Some(0),
+            ..ModelUsage::default()
+        };
+        assert_eq!(anchor_total_tokens(&zero, "openai_chat"), None);
+        assert_eq!(anchor_total_tokens(&zero, "openai_responses"), None);
+        assert_eq!(anchor_total_tokens(&zero, "anthropic_messages"), None);
     }
 
     #[test]

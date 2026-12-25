@@ -34,6 +34,7 @@ pub struct AuthenticatedUserSession {
     pub user: AuthUserDto,
     pub dpop_thumbprint: Option<String>,
     pub scope: String,
+    pub expires_at_epoch: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -1077,7 +1078,7 @@ impl LinkDatabase {
         let token_hash = sha256_b64url(access_token);
         let conn = self.conn.lock();
         conn.query_row(
-            "SELECT s.session_id, s.dpop_thumbprint, s.scope,
+            "SELECT s.session_id, s.dpop_thumbprint, s.scope, s.expires_at_epoch,
                     u.user_id, u.email, u.display_name, u.avatar_url, u.auth_provider, u.email_verified, u.created_at
              FROM link_auth_sessions s
              JOIN link_users u ON u.user_id = s.user_id
@@ -1090,14 +1091,15 @@ impl LinkDatabase {
                     session_id: r.get(0)?,
                     dpop_thumbprint: r.get(1)?,
                     scope: r.get(2)?,
+                    expires_at_epoch: r.get(3)?,
                     user: AuthUserDto::with_profile(
-                        r.get(3)?,
                         r.get(4)?,
                         r.get(5)?,
                         r.get(6)?,
                         r.get(7)?,
-                        r.get::<_, i64>(8)? != 0,
-                        r.get(9)?,
+                        r.get(8)?,
+                        r.get::<_, i64>(9)? != 0,
+                        r.get(10)?,
                     ),
                 })
             },
@@ -1386,25 +1388,131 @@ impl LinkDatabase {
         hold_webhooks_while_offline: bool,
         descriptor: &serde_json::Value,
         device_id: Option<&str>,
-    ) -> Result<Result<String, &'static str>, String> {
+        has_challenge: bool,
+    ) -> Result<Result<(String, Option<String>), &'static str>, String> {
+        self.upsert_environment_link_and_credential_inner(
+            user_id,
+            environment_id,
+            label,
+            environment_public_key,
+            endpoint,
+            notifications_enabled,
+            managed_tunnels_enabled,
+            hold_webhooks_while_offline,
+            descriptor,
+            device_id,
+            has_challenge,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim_host_request_and_upsert_environment_link(
+        &self,
+        request_id: &str,
+        host_key_thumbprint: &str,
+        now_epoch: i64,
+        user_id: &str,
+        environment_id: &str,
+        label: &str,
+        environment_public_key: &str,
+        endpoint: &ManagedEndpointDto,
+        notifications_enabled: bool,
+        managed_tunnels_enabled: bool,
+        hold_webhooks_while_offline: bool,
+        descriptor: &serde_json::Value,
+        device_id: Option<&str>,
+    ) -> Result<Result<(String, Option<String>), &'static str>, String> {
+        self.upsert_environment_link_and_credential_inner(
+            user_id,
+            environment_id,
+            label,
+            environment_public_key,
+            endpoint,
+            notifications_enabled,
+            managed_tunnels_enabled,
+            hold_webhooks_while_offline,
+            descriptor,
+            device_id,
+            true,
+            Some((request_id, host_key_thumbprint, now_epoch)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_environment_link_and_credential_inner(
+        &self,
+        user_id: &str,
+        environment_id: &str,
+        label: &str,
+        environment_public_key: &str,
+        endpoint: &ManagedEndpointDto,
+        notifications_enabled: bool,
+        managed_tunnels_enabled: bool,
+        hold_webhooks_while_offline: bool,
+        descriptor: &serde_json::Value,
+        device_id: Option<&str>,
+        has_challenge: bool,
+        claim_host_request: Option<(&str, &str, i64)>,
+    ) -> Result<Result<(String, Option<String>), &'static str>, String> {
         let mut conn = self.conn.lock();
         let tx = conn
             .transaction()
             .map_err(|e| format!("begin link upsert tx: {e}"))?;
 
+        let now = now_iso();
+        let now_epoch = now_epoch_secs();
+
         // Check if another user actively owns this environment_id.
-        let other_owner: Option<String> = tx
+        let other_owner: Option<(String, String)> = tx
             .query_row(
-                "SELECT user_id FROM link_environment_links
+                "SELECT user_id, environment_public_key FROM link_environment_links
                  WHERE environment_id = ?1 AND user_id != ?2 AND revoked_at IS NULL LIMIT 1",
                 params![environment_id, user_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
             .map_err(|e| format!("check other environment owner: {e}"))?;
-        if other_owner.is_some() {
-            return Ok(Err("account_mismatch"));
-        }
+        let previous_owner_user_id = if let Some((old_user_id, old_pub_key)) = other_owner {
+            if !has_challenge || old_pub_key.trim() != environment_public_key.trim() {
+                return Ok(Err("account_mismatch"));
+            }
+            // Cryptographic ownership transfer: the physical host signed a fresh proof
+            // bound to the new user_id using its Ed25519 environment_signing_key.
+            tx.execute(
+                "UPDATE link_environment_links
+                 SET revoked_at = ?1, updated_at = ?1
+                 WHERE environment_id = ?2 AND user_id != ?3 AND revoked_at IS NULL",
+                params![now, environment_id, user_id],
+            )
+            .map_err(|e| format!("revoke previous owner environment link: {e}"))?;
+            tx.execute(
+                "UPDATE link_environment_credentials
+                 SET revoked_at = ?1, updated_at = ?1
+                 WHERE environment_id = ?2 AND revoked_at IS NULL",
+                params![now, environment_id],
+            )
+            .map_err(|e| format!("revoke previous owner credentials: {e}"))?;
+            tx.execute(
+                "DELETE FROM link_managed_endpoint_allocations
+                 WHERE user_id != ?1 AND environment_id = ?2",
+                params![user_id, environment_id],
+            )
+            .map_err(|e| format!("delete previous owner endpoint allocation: {e}"))?;
+            tx.execute(
+                "DELETE FROM link_agent_activity_rows WHERE environment_id = ?1",
+                params![environment_id],
+            )
+            .map_err(|e| format!("delete previous owner activity rows: {e}"))?;
+            tx.execute(
+                "DELETE FROM link_held_webhooks WHERE environment_id = ?1",
+                params![environment_id],
+            )
+            .map_err(|e| format!("delete previous owner held webhooks: {e}"))?;
+            Some(old_user_id)
+        } else {
+            None
+        };
 
         // Check if same user has an active link with a different key.
         let existing_key: Option<String> = tx
@@ -1422,8 +1530,34 @@ impl LinkDatabase {
             }
         }
 
-        let now = now_iso();
-        let now_epoch = now_epoch_secs();
+        // If this link is claiming an approved host request, spend it atomically inside
+        // the same transaction so a failed link never permanently burns the approval.
+        if let Some((request_id, host_key_thumbprint, claim_now_epoch)) = claim_host_request {
+            let updated = tx
+                .execute(
+                    "UPDATE link_host_requests
+                     SET status = 'linked', last_seen_at = ?1
+                     WHERE request_id = ?2
+                       AND environment_id = ?3
+                       AND host_key_thumbprint = ?4
+                       AND status = 'approved'
+                       AND approver_user_id = ?5
+                       AND expires_at_epoch > ?6",
+                    params![
+                        now,
+                        request_id,
+                        environment_id,
+                        host_key_thumbprint,
+                        user_id,
+                        claim_now_epoch
+                    ],
+                )
+                .map_err(|e| format!("spend approved host request: {e}"))?;
+            if updated == 0 {
+                return Ok(Err("host_request_already_consumed"));
+            }
+        }
+
         let descriptor_json =
             serde_json::to_string(descriptor).map_err(|e| format!("serialize descriptor: {e}"))?;
 
@@ -1507,7 +1641,7 @@ impl LinkDatabase {
 
         tx.commit()
             .map_err(|e| format!("commit link upsert: {e}"))?;
-        Ok(Ok(raw_credential))
+        Ok(Ok((raw_credential, previous_owner_user_id)))
     }
 
     pub fn verify_environment_credential(
@@ -1649,19 +1783,27 @@ impl LinkDatabase {
     ) -> Result<(), String> {
         let encoded =
             serde_json::to_string(descriptor).map_err(|e| format!("encode descriptor: {e}"))?;
+        let descriptor_label = descriptor
+            .get("label")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let now = now_iso();
         let conn = self.conn.lock();
         conn.execute(
             "UPDATE link_environment_links
-             SET cached_descriptor_json = ?1, updated_at = ?2
-             WHERE environment_id = ?3 AND user_id = ?4 AND environment_public_key = ?5
+             SET cached_descriptor_json = ?1,
+                 environment_label = COALESCE(?2, environment_label),
+                 updated_at = ?3
+             WHERE environment_id = ?4 AND user_id = ?5 AND environment_public_key = ?6
                AND revoked_at IS NULL AND EXISTS (
                  SELECT 1 FROM link_managed_endpoint_allocations
-                 WHERE environment_id = ?3 AND user_id = ?4 AND generation = ?6
-                   AND ready_at = ?7 AND disconnected_at IS NULL
+                 WHERE environment_id = ?4 AND user_id = ?5 AND generation = ?7
+                   AND ready_at = ?8 AND disconnected_at IS NULL
              )",
             params![
                 encoded,
+                descriptor_label,
                 now,
                 link.environment_id,
                 link.user_id,
@@ -1686,49 +1828,84 @@ impl LinkDatabase {
         let tx = conn
             .transaction()
             .map_err(|e| format!("begin prefs tx: {e}"))?;
-        let current: Option<(String, i64, i64, String)> = if let Some(uid) = user_id {
+        let current: Option<(String, i64, i64, String, Option<String>)> = if let Some(uid) = user_id
+        {
             tx.query_row(
-                "SELECT user_id, hold_webhooks_while_offline, notifications_enabled, environment_label
+                "SELECT user_id, hold_webhooks_while_offline, notifications_enabled, environment_label, cached_descriptor_json
                  FROM link_environment_links
                  WHERE user_id = ?1 AND environment_id = ?2 AND revoked_at IS NULL",
                 params![uid, environment_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()
             .map_err(|e| format!("read link prefs: {e}"))?
         } else {
             tx.query_row(
-                "SELECT user_id, hold_webhooks_while_offline, notifications_enabled, environment_label
+                "SELECT user_id, hold_webhooks_while_offline, notifications_enabled, environment_label, cached_descriptor_json
                  FROM link_environment_links
                  WHERE environment_id = ?1 AND revoked_at IS NULL LIMIT 1",
                 params![environment_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()
             .map_err(|e| format!("read link prefs: {e}"))?
         };
-        let Some((uid, cur_hold, cur_notif, cur_label)) = current else {
+        let Some((uid, cur_hold, cur_notif, cur_label, cached_descriptor_json)) = current else {
             return Ok(None);
         };
         let next_hold = hold_webhooks.unwrap_or(cur_hold != 0);
         let next_notif = notifications.unwrap_or(cur_notif != 0);
-        let next_label = label
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .unwrap_or(cur_label);
+        let next_label = match label {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    trimmed.to_owned()
+                } else {
+                    cached_descriptor_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                        .and_then(|v| {
+                            v.get("label")
+                                .and_then(|l| l.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned)
+                        })
+                        .unwrap_or_else(|| cur_label.clone())
+                }
+            }
+            None => cur_label.clone(),
+        };
+        let next_descriptor_json = if next_label != cur_label {
+            cached_descriptor_json.as_deref().and_then(|raw| {
+                let mut val: serde_json::Value = serde_json::from_str(raw).ok()?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert(
+                        "label".to_string(),
+                        serde_json::Value::String(next_label.clone()),
+                    );
+                    serde_json::to_string(&val).ok()
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
         let now = now_iso();
         tx.execute(
             "UPDATE link_environment_links
              SET hold_webhooks_while_offline = ?1,
                  notifications_enabled = ?2,
                  environment_label = ?3,
-                 updated_at = ?4
-             WHERE user_id = ?5 AND environment_id = ?6",
+                 cached_descriptor_json = COALESCE(?4, cached_descriptor_json),
+                 updated_at = ?5
+             WHERE user_id = ?6 AND environment_id = ?7",
             params![
                 i64::from(next_hold),
                 i64::from(next_notif),
                 next_label,
+                next_descriptor_json,
                 now,
                 uid,
                 environment_id
@@ -1739,12 +1916,12 @@ impl LinkDatabase {
         Ok(Some((next_hold, next_notif, next_label)))
     }
 
-    pub fn unlink_environment(&self, user_id: &str, environment_id: &str) -> Result<bool, String> {
-        let mut conn = self.conn.lock();
-        let tx = conn
-            .transaction()
-            .map_err(|e| format!("begin unlink tx: {e}"))?;
-        let now = now_iso();
+    fn unlink_environment_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        user_id: &str,
+        environment_id: &str,
+        now: &str,
+    ) -> Result<bool, String> {
         let changed = tx
             .execute(
                 "UPDATE link_environment_links
@@ -1778,8 +1955,54 @@ impl LinkDatabase {
             )
             .map_err(|e| format!("delete held webhooks: {e}"))?;
         }
-        tx.commit().map_err(|e| format!("commit unlink: {e}"))?;
         Ok(changed > 0)
+    }
+
+    pub fn unlink_environment(&self, user_id: &str, environment_id: &str) -> Result<bool, String> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("begin unlink tx: {e}"))?;
+        let now = now_iso();
+        let changed = Self::unlink_environment_in_tx(&tx, user_id, environment_id, &now)?;
+        tx.commit().map_err(|e| format!("commit unlink: {e}"))?;
+        Ok(changed)
+    }
+
+    pub fn unlink_environment_by_host(
+        &self,
+        environment_id: &str,
+        credential_id: &str,
+    ) -> Result<Option<String>, String> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("begin host self-unlink tx: {e}"))?;
+        let owner: Option<String> = tx
+            .query_row(
+                "SELECT l.user_id
+                 FROM link_environment_links l
+                 JOIN link_environment_credentials c
+                   ON c.environment_id = l.environment_id
+                  AND c.environment_public_key = l.environment_public_key
+                 WHERE l.environment_id = ?1
+                   AND l.revoked_at IS NULL
+                   AND c.credential_id = ?2
+                   AND c.revoked_at IS NULL
+                 LIMIT 1",
+                params![environment_id, credential_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("lookup active environment owner: {e}"))?;
+        let Some(user_id) = owner else {
+            return Ok(None);
+        };
+        let now = now_iso();
+        let changed = Self::unlink_environment_in_tx(&tx, &user_id, environment_id, &now)?;
+        tx.commit()
+            .map_err(|e| format!("commit host self-unlink: {e}"))?;
+        Ok(changed.then_some(user_id))
     }
 
     /// After WebSocket upgrade, atomically recheck the exact authorization and
@@ -2777,6 +3000,7 @@ mod tests {
                 false,
                 &serde_json::json!({"label": id}),
                 None,
+                false,
             )
             .unwrap()
             .unwrap();
@@ -2890,5 +3114,244 @@ mod tests {
         assert_eq!(count("link_oauth_codes"), 1);
         assert_eq!(count("link_auth_sessions"), 2);
         assert_eq!(count("link_host_requests"), 1);
+    }
+
+    #[test]
+    fn ownership_transfer_allows_same_host_key_rejects_spoof_and_host_self_unlinks() {
+        let db = LinkDatabase::open(Path::new(":memory:")).unwrap();
+        let url = crate::PublicUrlConfig::parse("http://127.0.0.1:8080").unwrap();
+        let ep = url.environment_endpoint("env-1");
+
+        // User A links env-1 with host_key_1.
+        let (cred_a, prev_a) = db
+            .upsert_environment_link_and_credential(
+                "user-a",
+                "env-1",
+                "Host A",
+                "host-key-1",
+                &ep,
+                true,
+                true,
+                true,
+                &serde_json::json!({"label": "Host A"}),
+                None,
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(prev_a, None);
+        let verified_a = db.verify_environment_credential(&cred_a).unwrap().unwrap();
+
+        // Seed held webhook & activity row under User A to verify cleanup on transfer.
+        {
+            let conn = db.conn.lock();
+            conn.execute(
+                "INSERT INTO link_agent_activity_rows
+                    (environment_id, environment_public_key, thread_id, state_json, updated_at, created_at)
+                 VALUES ('env-1', 'host-key-1', 't1', '{}', 't', 't')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO link_held_webhooks
+                    (delivery_id, environment_id, hook_id, subpath, query, method, headers_json, body, body_bytes, received_at, expires_at_epoch)
+                 VALUES ('d1', 'env-1', 'h1', '/', '', 'POST', '[]', X'00', 1, 't', 9999999999)",
+                [],
+            )
+            .unwrap();
+        }
+
+        // User B tries to spoof env-1 with a DIFFERENT public key -> rejected!
+        let spoof = db
+            .upsert_environment_link_and_credential(
+                "user-b",
+                "env-1",
+                "Spoof",
+                "host-key-spoof",
+                &ep,
+                true,
+                true,
+                false,
+                &serde_json::json!({}),
+                None,
+                true,
+            )
+            .unwrap();
+        assert_eq!(spoof, Err("account_mismatch"));
+
+        // User B tries to transfer env-1 with the SAME host_key_1 but WITHOUT a user-bound challenge -> rejected!
+        let unchallenged = db
+            .upsert_environment_link_and_credential(
+                "user-b",
+                "env-1",
+                "Host B",
+                "host-key-1",
+                &ep,
+                true,
+                true,
+                false,
+                &serde_json::json!({"label": "Host B"}),
+                None,
+                false,
+            )
+            .unwrap();
+        assert_eq!(unchallenged, Err("account_mismatch"));
+        // User A's credential and link remain intact.
+        assert!(db.verify_environment_credential(&cred_a).unwrap().is_some());
+        assert_eq!(db.list_environments_for_user("user-a").unwrap().len(), 1);
+
+        // User B links env-1 with the EXACT SAME host_key_1 AND a verified challenge -> atomic ownership transfer!
+        let (cred_b, prev_b) = db
+            .upsert_environment_link_and_credential(
+                "user-b",
+                "env-1",
+                "Host B",
+                "host-key-1",
+                &ep,
+                true,
+                true,
+                false,
+                &serde_json::json!({"label": "Host B"}),
+                None,
+                true,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(prev_b.as_deref(), Some("user-a"));
+        assert_ne!(cred_a, cred_b);
+        assert!(db.verify_environment_credential(&cred_a).unwrap().is_none());
+        let verified_b = db.verify_environment_credential(&cred_b).unwrap().unwrap();
+        assert_eq!(verified_b.user_id, "user-b");
+        assert!(db.list_environments_for_user("user-a").unwrap().is_empty());
+        assert_eq!(db.list_environments_for_user("user-b").unwrap().len(), 1);
+        {
+            let conn = db.conn.lock();
+            let act_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM link_agent_activity_rows WHERE environment_id = 'env-1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let hook_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM link_held_webhooks WHERE environment_id = 'env-1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let alloc_users: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM link_managed_endpoint_allocations WHERE environment_id = 'env-1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(act_count, 0);
+            assert_eq!(hook_count, 0);
+            assert_eq!(alloc_users, 1);
+        }
+
+        // Revoked credential_id from User A MUST NOT unlink User B's active environment (TOCTOU guard).
+        assert_eq!(
+            db.unlink_environment_by_host("env-1", &verified_a.credential_id)
+                .unwrap(),
+            None
+        );
+        assert_eq!(db.list_environments_for_user("user-b").unwrap().len(), 1);
+
+        // Updating preferences label patches cached_descriptor_json["label"] in-place.
+        let (_, _, updated_label) = db
+            .update_environment_preferences("env-1", Some("user-b"), None, None, Some("Studio B"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated_label, "Studio B");
+        let after_pref = db
+            .get_environment_link_for_user("user-b", "env-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_pref.label, "Studio B");
+        assert_eq!(
+            after_pref
+                .cached_descriptor
+                .as_ref()
+                .and_then(|d| d.get("label"))
+                .and_then(|v| v.as_str()),
+            Some("Studio B")
+        );
+
+        // Host self-unlinks env-1 with its active credential_id without a user session.
+        let unlinked_uid = db
+            .unlink_environment_by_host("env-1", &verified_b.credential_id)
+            .unwrap();
+        assert_eq!(unlinked_uid.as_deref(), Some("user-b"));
+        assert!(db.verify_environment_credential(&cred_b).unwrap().is_none());
+        assert!(db.list_environments_for_user("user-b").unwrap().is_empty());
+        assert_eq!(
+            db.unlink_environment_by_host("env-1", &verified_b.credential_id)
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn failed_host_request_claim_does_not_burn_approval() {
+        let db = LinkDatabase::open(Path::new(":memory:")).unwrap();
+        let url = crate::PublicUrlConfig::parse("http://127.0.0.1:8080").unwrap();
+        let ep = url.environment_endpoint("env-atomic");
+        let now = now_epoch_secs();
+
+        // Existing owner has env-atomic with key-A.
+        db.upsert_environment_link_and_credential(
+            "owner-a",
+            "env-atomic",
+            "Owner A",
+            "key-a",
+            &ep,
+            true,
+            true,
+            false,
+            &serde_json::json!({}),
+            None,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+
+        // Insert an approved host request for owner-b with a conflicting key-b.
+        {
+            let conn = db.conn.lock();
+            conn.execute(
+                "INSERT INTO link_host_requests
+                    (request_id, environment_id, environment_public_key, host_key_thumbprint, address_digest,
+                     managed_tunnels_enabled, reported_json, status, approver_user_id, created_at, last_seen_at, expires_at, expires_at_epoch)
+                 VALUES ('hr-atomic', 'env-atomic', 'key-b', 'tp-b', 'digest-b', 1, '{}', 'approved', 'owner-b', 't', 't', 't', ?1)",
+                params![now + 600],
+            )
+            .unwrap();
+        }
+
+        let res = db
+            .claim_host_request_and_upsert_environment_link(
+                "hr-atomic",
+                "tp-b",
+                now,
+                "owner-b",
+                "env-atomic",
+                "Owner B",
+                "key-b",
+                &ep,
+                true,
+                true,
+                false,
+                &serde_json::json!({}),
+                None,
+            )
+            .unwrap();
+        assert_eq!(res, Err("account_mismatch"));
+
+        // Host request MUST still be 'approved', NOT permanently burned to 'linked'!
+        let row = db.get_host_request("hr-atomic").unwrap().unwrap();
+        assert_eq!(row.status, "approved");
     }
 }

@@ -13,7 +13,7 @@ import { useLang, useT } from '../components/i18n'
 import { chatTitlebarPillButtonClass } from './platform'
 import { usePopoverMenu } from './usePopoverMenu'
 import { initialExternalRuntime } from './lastAgentRuntime'
-import { useThinkingLevel } from './useThinkingLevel'
+import { useThinkingLevel } from './composer/useThinkingLevel'
 import {
   formatEffortLabel,
   formatServiceTierLabel,
@@ -125,6 +125,10 @@ function pickerPosition(trigger: HTMLButtonElement) {
 export interface AgentModelPickerProps {
   agentRuntime: AgentRuntimeConfig
   conversationId?: string | null
+  /** 已加载/已知会话所属项目；用于同设备同工作区跨对话共享外部 CLI 模型目录缓存。 */
+  conversationProjectId?: string | null
+  /** 会话独立 worktree 路径；不同 worktree 隔离模型目录缓存。 */
+  conversationWorktreePath?: string | null
   draftProjectId?: string | null
   deviceLabel?: string
   deviceEnvironmentId?: string
@@ -153,6 +157,8 @@ export interface AgentModelPickerProps {
 function AgentModelPickerBase({
   agentRuntime,
   conversationId,
+  conversationProjectId,
+  conversationWorktreePath,
   draftProjectId,
   deviceLabel,
   deviceEnvironmentId,
@@ -179,6 +185,9 @@ function AgentModelPickerBase({
   useLayoutEffect(() => {
     if (readOnly) close()
   }, [readOnly, close])
+  useLayoutEffect(() => {
+    close()
+  }, [conversationId, close])
   usePopoverMenu(open, close, menuRef)
   useLayoutEffect(() => {
     const trigger = triggerRef.current
@@ -205,12 +214,18 @@ function AgentModelPickerBase({
   const usesChat = agentRuntime.kind === 'chat'
   const usesBuiltinAgent = !usesExternal && !usesChat
 
-  const { agents, availableAgents, status: agentStatus } = useExternalAgents(conversationId, !readOnly)
+  const { agents, availableAgents, status: agentStatus } = useExternalAgents(
+    conversationId,
+    !readOnly,
+    usesExternal ? agentRuntime.externalAgentId : null,
+  )
   const builtinCatalog = useBuiltinModelCatalog(providerId)
   const external = useExternalModelCatalog({
     agentRuntime,
     conversationId,
     projectId: conversationId ? null : draftProjectId,
+    conversationProjectId,
+    worktreePath: conversationWorktreePath,
     readOnly,
     onModelChange: onExternalModelChange,
   })
@@ -336,6 +351,19 @@ function AgentModelPickerBase({
     )
     : null
   const searchPlaceholder = t.chatSearchAgentModels.replace('{agent}', agentLabel)
+  const railAgents = useMemo(() => {
+    if (!usesExternal || !agentRuntime.externalAgentId) return availableAgents
+    const activeId = agentRuntime.externalAgentId
+    if (availableAgents.some((agent) => agent.id === activeId)) return availableAgents
+    return [
+      ...availableAgents,
+      {
+        id: activeId,
+        name: agentLabel,
+        version: currentAgent?.version ?? null,
+      },
+    ]
+  }, [agentLabel, agentRuntime.externalAgentId, availableAgents, currentAgent?.version, usesExternal])
   // 档位落点：CLI 的 default 不占轨道位置；未显式选择时滑杆显示 CLI 实际在用的档。
   const effortSteps: EffortStep[] = usesExternal
     ? external.reasoningOptions
@@ -437,8 +465,8 @@ function AgentModelPickerBase({
                     disabled={(locked || busy) && !usesChat}
                     onSelect={() => switchRuntime(CHAT, usesChat)}
                   />
-                  {availableAgents.length > 0 && <span className="kv-agent-picker__rail-sep" aria-hidden="true" />}
-                  {availableAgents.map((agent) => {
+                  {railAgents.length > 0 && <span className="kv-agent-picker__rail-sep" aria-hidden="true" />}
+                  {railAgents.map((agent) => {
                     const active = usesExternal && agentRuntime.externalAgentId === agent.id
                     return (
                       <AgentOption

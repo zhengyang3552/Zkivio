@@ -12,7 +12,7 @@ npm run build:host
 ./src-tauri/target/host/kivio up --data-dir "$HOME/.kivio-server" --port 3773
 ```
 
-Windows 使用对应的 `kivio.exe`。复制到同平台的其他机器时保留可执行文件旁的 `skills`、`plugins`、`licenses` 和 `word` 目录。网页在编译时嵌入。运行时无需前端开发服务器，也不从当前工作目录加载网页。
+Windows 使用对应的 `kivio.exe`。复制到同平台的其他机器时保留可执行文件旁的 `skills`、`plugins` 和 `licenses` 目录。网页在编译时嵌入。运行时无需前端开发服务器，也不从当前工作目录加载网页。
 
 另开终端查看状态和生成临时配对码。使用网页时打开 `http://127.0.0.1:3773`。默认只绑定回环地址，显式传入 `--lan` 才监听局域网。
 
@@ -36,10 +36,10 @@ cargo build --manifest-path src-tauri/Cargo.toml --locked --profile host --no-de
 
 ## 代码边界与验收
 
-[命令行入口](../../../src-tauri/src/main.rs)在桌面初始化之前识别 `up`，交给[后台入口](../../../src-tauri/src/daemon.rs)管理 Tokio 运行时和退出信号。[宿主接口](../../../src-tauri/src/host/runtime.rs)提供服务注册、事件订阅和数据目录。[共享生命周期](../../../src-tauri/src/host/lifecycle.rs)负责运行服务。[核心库](../../../crates/kivio-host-core/README.md)负责目录锁、命令受理和轮次等状态。
+[命令行入口](../../../src-tauri/src/main.rs)在桌面初始化之前识别 `up`，交给[后台入口](../../../src-tauri/src/daemon.rs)管理 Tokio 运行时和退出信号。[宿主接口](../../../src-tauri/src/host/runtime.rs)提供服务注册、事件订阅和数据目录。[共享生命周期](../../../src-tauri/src/host_lifecycle.rs)负责运行服务。[核心库](../../../crates/kivio-host-core/README.md)负责目录锁、命令受理和轮次等状态。
 
 - 桌面安装包只携带一份业务代码和网页。正常启动时使用 Tauri 窗口和原生 IPC。运行同一程序的 `kivio up` 时直接启动后台，复用内嵌网页，不创建 Tauri 应用、窗口或托盘。这个程序仍链接桌面框架。
-- 无图形环境使用 `npm run build:host` 生成的独立程序。它关闭默认的 `desktop` 特性，完全移除 Tauri 依赖。构建时[逐文件压缩网页](../../../src-tauri/src/remote_web/embed.rs)，运行时只解压当前请求的文件。两个构建的输出目录互相独立。
+- 无图形环境使用 `npm run build:host` 生成的独立程序。它关闭默认的 `desktop` 特性，完全移除 Tauri 依赖。构建时[逐文件压缩网页](../../../crates/kivio-remote/src/embed.rs)，运行时只解压当前请求的文件。两个构建的输出目录互相独立。
 
 ```sh
 cargo tree --manifest-path src-tauri/Cargo.toml --locked --no-default-features --edges normal,build --prefix none

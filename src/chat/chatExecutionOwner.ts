@@ -9,7 +9,8 @@ import type { Conversation, PendingAttachment } from './types'
 
 type Reservation = NonNullable<ReturnType<ReturnType<typeof createChatSendReservations>['claim']>>
 type SettlementPorts = Parameters<ReturnType<typeof createChatRunSettlement>['settleInvoke']>[3]
-type SendPort = Pick<typeof chatApi, 'sendMessage'> & Partial<Pick<typeof chatApi, 'getConversationWindow'>>
+type SendPort = Pick<typeof chatApi, 'sendMessage'>
+  & Partial<Pick<typeof chatApi, 'getConversationWindow' | 'syncConversation'>>
 declare const sendClaimBrand: unique symbol
 export type SendClaim = { readonly [sendClaimBrand]: true }
 
@@ -110,8 +111,9 @@ export function createChatExecutionOwner(
   let externalSequence = 0
   const cancellations = new Map<string, { permit: CancellationPermit; runId: string | null; groupId: string | null }>()
   const turnEpochs = new Map<string, number>()
+  let nextTurnEpoch = 0
   const advanceTurn = (conversationId: string) => {
-    turnEpochs.set(conversationId, (turnEpochs.get(conversationId) ?? 0) + 1)
+    turnEpochs.set(conversationId, ++nextTurnEpoch)
   }
   const listeners = new Set<() => void>()
   let revision = 0
@@ -313,15 +315,16 @@ export function createChatExecutionOwner(
         cancellations.delete(id)
       }
       if (event.kind === 'drop') {
-        advanceTurn(id)
         const invocation = active.get(id)
         if (invocation?.claim) abandonSend(invocation.claim)
         if (invocation?.optimisticToken != null) optimistic.settle(id, invocation.optimisticToken)
-        if (invocation?.groupId) groups.end(id)
+        if (invocation?.groupId || externalRuns.get(id)?.groupId) groups.end(id)
         active.delete(id)
         external.delete(id)
-        retireExternal(id)
+        externalRuns.delete(id)
+        retiredExternalRunIds.delete(id)
         cancellations.delete(id)
+        turnEpochs.delete(id)
         settlement.clearConversation(id)
         optimistic.clear(id)
       }
@@ -379,6 +382,83 @@ export function createChatExecutionOwner(
       publish()
       return true
     },
+    /** Reconciles sidebar/catalog authoritative running IDs against local external runs.
+     * Conversations that disappeared while holding observed `externalRuns` are returned
+     * so the caller can run `syncConversation` to replay the terminal frame or `missingRunIds`. */
+    reconcileRunningConversations(runningConversationIds: Iterable<string>): string[] {
+      const runningSet = new Set<string>()
+      for (const id of runningConversationIds) {
+        if (id) runningSet.add(id)
+      }
+      let changed = false
+      const toSync: string[] = []
+      for (const id of runningSet) {
+        if (!active.has(id) && !external.has(id)) {
+          advanceTurn(id)
+          external.add(id)
+          changed = true
+        }
+      }
+      for (const id of [...external]) {
+        if (runningSet.has(id) || active.has(id)) continue
+        if (externalRuns.has(id)) {
+          toSync.push(id)
+        } else {
+          external.delete(id)
+          cancellations.delete(id)
+          changed = true
+        }
+      }
+      if (changed) publish()
+      return toSync
+    },
+    /** Retires protocol runs evicted by the host (`missingRunIds` or abandoned gap retry).
+     * Returns `true` when the conversation has no remaining active or external execution. */
+    retireMissingRuns(conversationId: string, missingRunIds: readonly string[]): boolean {
+      if (missingRunIds.length === 0) {
+        return !active.has(conversationId) && !external.has(conversationId)
+      }
+      let changed = false
+      const retired = retiredExternalRunIds.get(conversationId) ?? new Set<string>()
+      for (const runId of missingRunIds) {
+        if (!runId) continue
+        retired.add(runId)
+        const invocation = active.get(conversationId)
+        if (invocation?.runIds.delete(runId)) changed = true
+      }
+      while (retired.size > 32) retired.delete(retired.values().next().value!)
+      retiredExternalRunIds.set(conversationId, retired)
+
+      const ext = externalRuns.get(conversationId)
+      if (ext) {
+        let removed = 0
+        for (const runId of missingRunIds) {
+          if (ext.runIds.delete(runId)) {
+            ext.terminalReasons.delete(runId)
+            removed += 1
+          }
+        }
+        if (removed > 0) {
+          changed = true
+          ext.expectedArms = Math.max(ext.runIds.size, ext.expectedArms - removed)
+          if (ext.runIds.size === 0 || ext.terminalReasons.size >= ext.expectedArms) {
+            if (ext.groupId && !ext.groupEnded) {
+              groups.end(conversationId)
+              ext.groupEnded = true
+            }
+            retireExternal(conversationId)
+            external.delete(conversationId)
+            cancellations.delete(conversationId)
+          }
+        }
+      } else if (!active.has(conversationId) && external.has(conversationId)) {
+        external.delete(conversationId)
+        cancellations.delete(conversationId)
+        changed = true
+      }
+      if (changed) publish()
+      return !active.has(conversationId) && !external.has(conversationId)
+    },
     async finish(lease: ExecutionLease, persisted: Conversation | null, ports: SettlementPorts): Promise<void> {
       const id = lease.conversationId
       const invocation = active.get(id)
@@ -404,6 +484,7 @@ export function createChatExecutionOwner(
       }
       let outcome: PreparedRunOutcome
       let persistedForSettlement: Conversation | null = null
+      let handoffStillRunning = false
       const view = environmentView()
       const { conversationId } = intent.lease
       const messageId = active.get(conversationId)?.userMessageId ?? undefined
@@ -437,6 +518,25 @@ export function createChatExecutionOwner(
           // without replaying the model turn or guessing by message text.
           const found = messageId && sendPort.getConversationWindow
             ? await verifySend(view, conversationId, messageId, sendPort.getConversationWindow) : null
+          if (found) {
+            try {
+              await sendPort.syncConversation?.(conversationId)
+            } catch {
+              // Live socket frames may already have registered `invocation.runIds`.
+            }
+            const currentInvocation = active.get(conversationId)
+            const lastPersisted = found.messages.at(-1)
+            const assistantAlreadyCommitted = lastPersisted?.role === 'assistant' && lastPersisted.id !== messageId
+            if (
+              currentInvocation
+              && currentInvocation.lease.token === intent.lease.token
+              && currentInvocation.runIds.size > 0
+              && !settlement.hasDeferredTerminal(conversationId, intent.lease.token)
+              && !assistantAlreadyCommitted
+            ) {
+              handoffStillRunning = true
+            }
+          }
           persistedForSettlement = found
           outcome = found ? { kind: 'persisted', conversation: found } : { kind: 'unconfirmed', error }
         } else {
@@ -452,7 +552,28 @@ export function createChatExecutionOwner(
         // a message that was already persisted; settlement still applies it.
         console.error('Failed to present Chat run outcome:', error)
       } finally {
-        await this.finish(intent.lease, persistedForSettlement, effects)
+        if (handoffStillRunning) {
+          const invocation = active.get(conversationId)
+          if (invocation && invocation.lease.token === intent.lease.token) {
+            active.delete(conversationId)
+            if (invocation.optimisticToken != null) optimistic.settle(conversationId, invocation.optimisticToken)
+            if (invocation.claim) abandonSend(invocation.claim)
+            settlement.abandonInvokeWithoutRetiring(conversationId, intent.lease.token)
+            externalRuns.set(conversationId, {
+              token: ++externalSequence,
+              groupId: invocation.groupId,
+              expectedArms: Math.max(1, invocation.runIds.size),
+              runIds: new Set(invocation.runIds),
+              terminalReasons: new Map(),
+              ready: false,
+              groupEnded: false,
+            })
+            external.add(conversationId)
+            publish()
+          }
+        } else {
+          await this.finish(intent.lease, persistedForSettlement, effects)
+        }
       }
       return outcome
     },

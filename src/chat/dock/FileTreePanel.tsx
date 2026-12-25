@@ -9,8 +9,8 @@ import { AtSign, Copy, ExternalLink, Eye, EyeOff, FilePlus2, FolderPlus, Loader2
 import { i18n, type Lang } from '../../components/i18n'
 import { Button, IconButton } from '../../components/Button'
 import { notifyError } from '../../components/appNoticeStore'
+import { confirmDialog } from '../../components/dialogQueue'
 import { SearchInput } from '../../settings/public/controls'
-import { ConfirmDialog } from './ConfirmDialog'
 import { DockContextMenu, type DockMenuAnchor, type DockMenuItem } from './DockContextMenu'
 import {
   addExpanded,
@@ -114,8 +114,9 @@ export function FileTreePanel({
   const [marqueeRect, setMarqueeRect] = useState<{ left: number; top: number; width: number; height: number } | null>(null)
   const treeAreaRef = useRef<HTMLDivElement>(null)
   const [menu, setMenu] = useState<{ anchor: DockMenuAnchor; path: string | null } | null>(null)
-  const [deleteTarget, setDeleteTarget] = useState<FileTreeNode[] | null>(null)
   const [deleting, setDeleting] = useState(false)
+  const workdirRef = useRef(workdir)
+  workdirRef.current = workdir
   const vlistRef = useRef<FixedVirtualListHandle>(null)
   const editInputRef = useRef<HTMLInputElement>(null)
   // 提交/取消要读「最新」编辑态：Enter→blur、Escape→blur 这类连发事件里，闭包里的
@@ -137,7 +138,6 @@ export function FileTreePanel({
     selectionAnchorRef.current = null
     setEditing(null)
     setMenu(null)
-    setDeleteTarget(null)
     setViewer(null)
     setDropTarget(null)
     dropTargetRef.current = null
@@ -305,9 +305,20 @@ export function FileTreePanel({
     else setEditing(null)
   }
 
-  const handleDeleteConfirm = async () => {
-    const targets = deleteTarget
-    if (!fileWrite || !targets?.length) return
+  const handleDeleteTargets = async (targets: FileTreeNode[]) => {
+    if (!fileWrite || !targets.length || deleting) return
+    const startWorkdir = workdir
+    const confirmed = await confirmDialog({
+      title: targets.length > 1
+        ? t.dockDeleteMany.replace('{n}', String(targets.length))
+        : t.dockDeleteTitle,
+      message: targets.length > 1
+        ? `${targets.slice(0, 5).map((node) => node.path).join('、')}${targets.length > 5 ? '…' : ''}`
+        : targets[0].path,
+      confirmLabel: t.dockDeleteConfirm,
+      danger: true,
+    })
+    if (!confirmed || workdirRef.current !== startWorkdir) return
     setDeleting(true)
     try {
       for (const target of targets) {
@@ -322,7 +333,6 @@ export function FileTreePanel({
       }
       const removed = new Set(targets.map((target) => target.path))
       setSelected((prev) => new Set([...prev].filter((path) => !removed.has(path))))
-      setDeleteTarget(null)
     } catch (err) {
       if (!(err instanceof DOMException && err.name === 'AbortError')) notifyError(err instanceof Error ? err.message : String(err))
     } finally {
@@ -433,6 +443,7 @@ export function FileTreePanel({
 
   const handleDropPaths = async (targetDir: string, paths: string[]) => {
     const moved: string[] = []
+    const errors: string[] = []
     for (const src of paths) {
       // 守卫：移动到原目录 / 自身 / 自身后代都跳过。
       if (!src || src === targetDir || parentDirOf(src) === targetDir) continue
@@ -441,12 +452,16 @@ export function FileTreePanel({
         moved.push(await tree.moveEntry(src, targetDir))
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') return
-        // 单项失败（如目标重名）跳过，其余继续；树刷新呈现实际结果。
+        // 单项失败（如目标重名）记录错误并继续处理其余项；树刷新呈现实际结果。
+        errors.push(err instanceof Error ? err.message : String(err))
       }
     }
     if (moved.length) {
       setSelected(new Set(moved))
       selectionAnchorRef.current = moved[moved.length - 1]
+    }
+    if (errors.length) {
+      notifyError(errors.length === 1 ? errors[0] : `${errors[0]} (+${errors.length - 1})`)
     }
   }
 
@@ -570,7 +585,7 @@ export function FileTreePanel({
             selected.has(node.path) && selected.size > 1
               ? [...selected].map((p) => tree.nodes[p]).filter((n): n is FileTreeNode => Boolean(n))
               : [node]
-          setDeleteTarget(nodes)
+          void handleDeleteTargets(nodes)
         },
       })
     }
@@ -798,7 +813,9 @@ export function FileTreePanel({
                     selectionAnchorRef.current = entry.path
                     if (entry.kind !== 'dir') setViewer({ kind: 'file', workdir, path: entry.path })
                   }}
-                  onDoubleClick={() => handleOpenEntry(entry.path, 'open')}
+                  onDoubleClick={() => {
+                    if (entry.kind !== 'dir' && local) handleOpenEntry(entry.path, 'open')
+                  }}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') {
                       setSelected(new Set([entry.path]))
@@ -932,25 +949,6 @@ export function FileTreePanel({
             <ChatMarkdown content={viewer.text} />
           </div>
         </div>
-      )}
-      {deleteTarget && (
-        <ConfirmDialog
-          lang={lang}
-          title={
-            deleteTarget.length > 1
-              ? t.dockDeleteMany.replace('{n}', String(deleteTarget.length))
-              : t.dockDeleteTitle
-          }
-          message={
-            deleteTarget.length > 1
-              ? `${deleteTarget.slice(0, 5).map((node) => node.path).join('、')}${deleteTarget.length > 5 ? '…' : ''}`
-              : deleteTarget[0].path
-          }
-          confirmLabel={t.dockDeleteConfirm}
-          busy={deleting}
-          onConfirm={() => void handleDeleteConfirm()}
-          onCancel={() => setDeleteTarget(null)}
-        />
       )}
     </div>
   )

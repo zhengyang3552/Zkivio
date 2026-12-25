@@ -33,6 +33,7 @@ fn main() -> ExitCode {
                         // SAFETY: the constant selects the invoking process, with no pointers.
                         let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
                     }
+                    kivio::install_all_hosts();
                     return kivio::kivio_link::cli::run_headless_command(cmd);
                 }
                 #[cfg(feature = "desktop")]
@@ -57,6 +58,7 @@ fn main() -> ExitCode {
     }
     #[cfg(not(feature = "desktop"))]
     {
+        kivio::install_all_hosts();
         kivio::kivio_link::cli::run_headless_command(
             kivio::kivio_link::cli::HeadlessCliCommand::Help,
         )

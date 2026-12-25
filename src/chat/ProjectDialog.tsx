@@ -1,6 +1,8 @@
 import { FolderIcon } from '../components/FileIcon'
 import { useEffect, useId, useRef, useState } from 'react'
 import { open } from '../api/environmentDialog'
+import { canUseHostDialogs } from '../api/environmentIpc'
+import { isRemoteWebSession } from '../api/remoteBridge'
 import { FolderPlus, X } from 'lucide-react'
 import { Button, IconButton } from '../components/Button'
 import { FieldBlock, Input } from '../settings/public/controls'
@@ -29,6 +31,7 @@ export function ProjectDialog({
 }: ProjectDialogProps) {
   const [name, setName] = useState(project.name)
   const [rootPath, setRootPath] = useState(project.root_path ?? project.rootPath ?? '')
+  const hostDialogsAvailable = canUseHostDialogs() && !isRemoteWebSession()
   const dialogRef = useRef<HTMLDialogElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
   // 在对话框内按下、拖到遮罩上松开（例如选中文字）不算点遮罩。
@@ -133,12 +136,33 @@ export function ProjectDialog({
           </FieldBlock>
 
           <FieldBlock
+            htmlFor={hostDialogsAvailable ? undefined : `${nameId}-root-path`}
             label={<>
               项目文件夹
               <span className="ml-1.5 font-normal text-neutral-400">可选</span>
             </>}
           >
-            {rootPath ? (
+            {!hostDialogsAvailable ? (
+              <div className="flex min-w-0 items-center gap-1.5">
+                <div className="min-w-0 flex-1">
+                  <Input
+                    id={`${nameId}-root-path`}
+                    value={rootPath}
+                    mono
+                    onChange={setRootPath}
+                    placeholder="/path/to/project"
+                    disabled={saving}
+                    spellCheck={false}
+                    autoComplete="off"
+                  />
+                </div>
+                {rootPath && (
+                  <IconButton label="清除项目文件夹" variant="ghost" onClick={() => setRootPath('')} disabled={saving}>
+                    <X size={14} strokeWidth={1.75} />
+                  </IconButton>
+                )}
+              </div>
+            ) : rootPath ? (
               <div className="flex min-w-0 items-center gap-2.5 rounded-[10px] border border-[var(--border)] bg-[var(--bg-input-subtle)] py-2 pl-2.5 pr-1.5">
                 <div className="grid size-8 shrink-0 place-items-center rounded-lg bg-[var(--bg)] shadow-[var(--shadow-sm)]" aria-hidden="true">
                   <FolderIcon open size={15} />

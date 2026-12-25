@@ -6,7 +6,7 @@ import { isAskUserToolName } from './askUserTools'
 import { antigravitySchedule, externalBackgroundWaitLabel, isNativeWaitToolCall } from './segments'
 import { useStatusQuip } from './blobQuips'
 import { useConversationTransition } from './conversationTransitionStore'
-import { IrcStatus } from './IrcStatus'
+import { IrcStatus } from './subagents/IrcStatus'
 import { i18n, type Lang } from '../components/i18n'
 import type { ChatRetryStatusPayload } from '../generated/chatProtocol'
 import { BotAvatar } from './bots/BotAvatar'
@@ -182,6 +182,40 @@ function readLiveStats(now: number): LiveStats {
  * 读一次，token 从已流出的正文 + 思维链估算 —— 任何运行时（内置 / 外部 CLI）都有数，
  * 且和 Claude 一样随输出平滑上涨；后端的 live 用量事件太稀（每 planning 轮一次）不用。
  */
+const GENERIC_RETRY_REASONS = new Set([
+  'connection interrupted',
+  'stream interrupted',
+  'retrying',
+  'upstream retry',
+  '上游重试中',
+  '连接中断',
+])
+
+function formatStatusNote(note: string): string {
+  return note
+    .replace(/\s+/g, ' ')
+    .replace(/\s*[（(]\s*(\d+\/\d+)\s*[)）]/g, ' $1')
+    .trim()
+}
+
+function formatRetryStatus(retry: ChatRetryStatusPayload, now: number, lang: Lang): string {
+  const seconds = Math.max(0, Math.ceil((retry.retryAtMs - now) / 1000))
+  const reason = retry.reason
+    .replace(/\s*[·•-]\s*retry\s+\d+\/\d+\s*$/i, '')
+    .replace(/\s*[（(]\s*\d+\/\d+\s*[)）]\s*$/, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  const count = `${retry.attempt}/${retry.maxRetries}`
+  const countdown = seconds > 0 ? `${seconds}s` : null
+  const isGeneric = !reason || GENERIC_RETRY_REASONS.has(reason.toLowerCase())
+  if (isGeneric) {
+    const head = lang === 'zh' ? `重试 ${count}` : `Retrying ${count}`
+    return countdown ? `${head} · ${countdown}` : head
+  }
+  const retryPart = lang === 'zh' ? `重试 ${count}` : `retry ${count}`
+  return countdown ? `${reason} · ${retryPart} · ${countdown}` : `${reason} · ${retryPart}`
+}
+
 export const StreamStatusLine = memo(function StreamStatusLine({ active, conversationId, botId, backgroundWait, lang = 'en' }: StreamStatusLineProps) {
   const { loading } = useConversationTransition()
   const hasStreamError = Boolean(useStreamCoarse().streamError)
@@ -227,11 +261,11 @@ export const StreamStatusLine = memo(function StreamStatusLine({ active, convers
     if (liveStats.tokens > 0) parts.push(`${formatTokens(liveStats.tokens)} tokens`)
     if (liveStats.running > 0) parts.push(`${liveStats.running} running`)
     if (liveStats.retryStatus) {
-      const retry = liveStats.retryStatus
-      const seconds = Math.max(0, Math.ceil((retry.retryAtMs - liveStats.now) / 1000))
-      parts.push(`${retry.reason} · retry ${retry.attempt}/${retry.maxRetries} · ${seconds > 0 ? `in ${seconds}s` : 'Retrying…'}`)
-    } else if (liveStats.statusNote) parts.push(liveStats.statusNote)
-    else if (liveStats.waitingForWake) parts.push(i18n[lang].chatWaitingForScheduledWake)
+      parts.push(formatRetryStatus(liveStats.retryStatus, liveStats.now, lang))
+    } else if (liveStats.statusNote) {
+      const note = formatStatusNote(liveStats.statusNote)
+      if (note) parts.push(note)
+    } else if (liveStats.waitingForWake) parts.push(i18n[lang].chatWaitingForScheduledWake)
     else if (liveStats.waitingForSwarmBoard) parts.push(i18n[lang].chatWaitingForSwarmBoard)
     else if (liveStats.backgroundCommandSummary) {
       parts.push(`${i18n[lang].chatWaitingForBackgroundCommand} · ${liveStats.backgroundCommandSummary}`)
@@ -246,14 +280,14 @@ export const StreamStatusLine = memo(function StreamStatusLine({ active, convers
     && !liveStats?.waitingForWake
     && !liveStats?.waitingForSwarmBoard
     && !liveStats?.backgroundCommandSummary
+  const statusSummary = [...parts, ...(showQuip ? [quip] : [])].join(' · ')
 
   return (
     // 常驻行切入生成态时不叠 chat-motion-fade-up：已可见节点置 0 透明度再上移 8px 会每次闪烁。
     <div
-      className={`flex items-center gap-2.5 py-2${active ? '' : ' kv-stream-status-idle'}`}
+      className={`flex min-w-0 items-center gap-2.5 py-2${active ? '' : ' kv-stream-status-idle'}`}
     >
-      {/* 贴行底：状态说明换成多行时墨墨不随行高居中而上下移动（生成中它固定在底部槽位）。 */}
-      <span className="flex self-end">
+      <span className="flex shrink-0 items-center">
         <StreamStatusLogo
           mood={backgroundWait || (active && (liveStats?.waitingForWake || liveStats?.waitingForSwarmBoard) && liveStats.running === 0) ? 'wait' : mood}
           paused={loading}
@@ -268,7 +302,10 @@ export const StreamStatusLine = memo(function StreamStatusLine({ active, convers
         </span>
       )}
       {(parts.length > 0 || showQuip) && (
-        <span className="min-w-0 break-words text-xs tabular-nums text-neutral-500">
+        <span
+          className="min-w-0 flex-1 truncate whitespace-nowrap text-xs tabular-nums text-neutral-500"
+          title={statusSummary || undefined}
+        >
           {parts.join(' · ')}
           {showQuip && (
             <span key={quip} className="kv-blob-quip">

@@ -11,8 +11,8 @@ use crate::chat::model::{
     generate_request_from_openai_messages, GenerateOptions, GenerateRequestContext,
 };
 use crate::chat::model_metadata::{
-    chat_max_output_tokens_on_wire, model_can_generate_images_directly,
-    thinking_capabilities_for_model, ThinkingOffMode,
+    chat_max_output_tokens_on_wire, lightweight_thinking_for_model,
+    model_can_generate_images_directly,
 };
 use crate::chat::repository::ConversationMetadataMutation;
 use crate::chat::{ChatMessage, Conversation};
@@ -511,20 +511,8 @@ async fn generate_title_with_model_outcome(
     } else {
         1
     };
-    // `low`, or the model's lowest level when it has no `low`. Models without an
-    // effort knob get no reasoning field, like a normal reply.
-    let capabilities = thinking_capabilities_for_model(Some(&provider), &model);
-    let thinking_level = (capabilities.off_mode != ThinkingOffMode::NotApplicable)
-        .then(|| {
-            capabilities
-                .levels
-                .iter()
-                .find(|level| *level == "low")
-                .or_else(|| capabilities.levels.first())
-                .cloned()
-        })
-        .flatten();
-    let thinking_enabled = true;
+    let (thinking_enabled, thinking_level) =
+        lightweight_thinking_for_model(Some(&provider), &model);
     let request = generate_request_from_openai_messages(
         &model,
         title_summary_messages(user_content, assistant_content, &language),

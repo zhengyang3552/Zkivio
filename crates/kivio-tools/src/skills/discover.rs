@@ -1,0 +1,479 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use super::{
+    parse::parse_skill_record,
+    types::{SkillRecord, SkillRegistry},
+};
+
+const MAX_PROJECT_WALK: usize = 24;
+
+use kivio_agent_sdk::skills::SkillSource as SkillScanRoot;
+
+/// 共享 Agent Skills 目录：`~/.agents/skills`（Codex / OpenCode / Pi 等共用）。
+/// 只扫描，Kivio 不往这里写、也不从这里删。
+pub fn home_agents_skills_dir() -> Option<PathBuf> {
+    directories::BaseDirs::new().map(|base| base.home_dir().join(".agents").join("skills"))
+}
+
+/// Legacy Cua Driver installs placed the official Skill here. Keep it as the
+/// lowest-priority fallback so upgrades remain usable until the user refreshes
+/// the tool into `~/.kivio/skills`.
+fn legacy_cua_skills_dir() -> Option<PathBuf> {
+    directories::BaseDirs::new().map(|base| base.home_dir().join(".cua-driver").join("skills"))
+}
+
+/// Kivio 自己的个人技能目录：`~/.kivio/skills`（对齐 `~/.claude/skills` / `~/.codex/skills`）。
+pub fn kivio_skills_dir() -> Option<PathBuf> {
+    directories::BaseDirs::new().map(|base| {
+        base.home_dir()
+            .join(kivio_host_core::user_home_name())
+            .join("skills")
+    })
+}
+
+/// 旧版个人目录：`{app_data}/skills`。只扫已有内容，不再写入。
+pub fn legacy_app_data_skills_dir() -> Option<PathBuf> {
+    kivio_host_core::app_data_dir().map(|dir| dir.join("skills"))
+}
+
+/// 个人 Skill 写入目录（导入 / 打开文件夹）：`~/.kivio/skills`。
+pub fn user_skills_dir() -> Result<PathBuf, String> {
+    let dir = kivio_skills_dir().ok_or_else(|| "home directory unavailable".to_string())?;
+    fs::create_dir_all(&dir).map_err(|err| format!("create skills dir failed: {err}"))?;
+    Ok(dir)
+}
+
+/// 从 `cwd` 向上收集项目技能目录（近的在前）。碰到 `.git` 或家目录停止。
+/// 每一层先 `.kivio/skills`（Kivio 自己的，对齐 `.claude/skills`），再 `.agents/skills`（共享）。
+/// 跳过全局 `~/.kivio/skills` 与 `~/.agents/skills`，避免把家目录当成项目。
+pub fn project_skill_dirs(cwd: &Path) -> Vec<PathBuf> {
+    let production_home_skills =
+        directories::BaseDirs::new().map(|base| base.home_dir().join(".kivio/skills"));
+    let skip: Vec<PathBuf> = [
+        kivio_skills_dir(),
+        home_agents_skills_dir(),
+        production_home_skills,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    project_skill_dirs_inner(cwd, &skip)
+}
+
+fn project_skill_dirs_inner(cwd: &Path, skip: &[PathBuf]) -> Vec<PathBuf> {
+    let home = directories::BaseDirs::new().map(|base| base.home_dir().to_path_buf());
+    let mut out = Vec::new();
+    let mut current = cwd.to_path_buf();
+    for _ in 0..MAX_PROJECT_WALK {
+        if current.join("bot.json").is_file() {
+            let bot_skills = current.join("skills");
+            if bot_skills
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.is_dir())
+                && !is_skipped(&bot_skills, skip)
+            {
+                out.push(bot_skills);
+            }
+        }
+        for rel in [".kivio", ".agents"] {
+            let skills = current.join(rel).join("skills");
+            if skills.is_dir() && !is_skipped(&skills, skip) {
+                out.push(skills);
+            }
+        }
+        if current.join(".git").exists() {
+            break;
+        }
+        if home
+            .as_ref()
+            .is_some_and(|home| paths_eq(&current, Some(home)))
+        {
+            break;
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if parent == current.as_path() {
+            break;
+        }
+        current = parent.to_path_buf();
+    }
+    out
+}
+
+fn is_skipped(path: &Path, skip: &[PathBuf]) -> bool {
+    skip.iter().any(|other| paths_eq(path, Some(other)))
+}
+
+fn paths_eq(path: &Path, other: Option<&Path>) -> bool {
+    let Some(other) = other else {
+        return false;
+    };
+    let left = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let right = fs::canonicalize(other).unwrap_or_else(|_| other.to_path_buf());
+    left == right
+}
+
+fn bundled_skills_dir(override_dir: Option<&Path>) -> Option<PathBuf> {
+    override_dir
+        .map(Path::to_path_buf)
+        .or_else(|| crate::host::host().bundled_skills_dir())
+        .filter(|dir| dir.is_dir())
+}
+
+fn scan_root_entries(
+    extra_paths: &[String],
+    project_cwd: Option<&Path>,
+    bundled_dir: Option<PathBuf>,
+) -> Result<Vec<SkillScanRoot>, String> {
+    let mut roots = Vec::new();
+    // 项目优先于全局（同 id 近处覆盖远处）：`.kivio/skills` 再 `.agents/skills`，cwd → git 根。
+    if let Some(cwd) = project_cwd {
+        for path in project_skill_dirs(cwd) {
+            push_root(&mut roots, path, "project");
+        }
+    }
+    // 仅「已启用」插件的附属 Skill 进入扫描；关闭插件后立刻从 registry 消失。
+    for path in crate::plugins::enabled_skill_roots() {
+        push_root(&mut roots, path, "plugin");
+    }
+    if let Some(path) = kivio_skills_dir() {
+        push_root(&mut roots, path, "user");
+    }
+    if let Some(path) = legacy_app_data_skills_dir() {
+        push_root(&mut roots, path, "user");
+    }
+    if let Some(path) = home_agents_skills_dir() {
+        push_root(&mut roots, path, "agents");
+    }
+    if let Some(path) = legacy_cua_skills_dir() {
+        push_root(&mut roots, path, "legacy-cua");
+    }
+    append_external_roots(&mut roots, extra_paths);
+    if let Some(path) = bundled_dir {
+        push_root(&mut roots, path, "builtin");
+    }
+    Ok(roots)
+}
+
+fn push_root(roots: &mut Vec<SkillScanRoot>, path: PathBuf, source: &'static str) {
+    if !path.is_dir() {
+        return;
+    }
+    if roots.iter().any(|root| root.path == path) {
+        return;
+    }
+    roots.push(SkillScanRoot {
+        path,
+        source: source.into(),
+    });
+}
+
+fn append_external_roots(roots: &mut Vec<SkillScanRoot>, extra_paths: &[String]) {
+    for raw in extra_paths {
+        push_root(roots, PathBuf::from(raw), "external");
+    }
+}
+
+pub fn build_registry(
+    extra_paths: &[String],
+    bundled_dir: Option<&Path>,
+) -> Result<SkillRegistry, String> {
+    build_registry_in(extra_paths, None, bundled_dir)
+}
+
+pub fn build_registry_in(
+    extra_paths: &[String],
+    project_cwd: Option<&Path>,
+    bundled_dir: Option<&Path>,
+) -> Result<SkillRegistry, String> {
+    build_registry_with_plugins(
+        extra_paths,
+        project_cwd,
+        bundled_dir,
+        &crate::plugins::packages::active(),
+    )
+}
+
+pub fn build_registry_with_plugins(
+    extra_paths: &[String],
+    project_cwd: Option<&Path>,
+    bundled_dir: Option<&Path>,
+    plugins: &[crate::plugins::packages::Resolved],
+) -> Result<SkillRegistry, String> {
+    let roots = scan_root_entries(extra_paths, project_cwd, bundled_skills_dir(bundled_dir))?;
+    let mut registry = build_registry_from_roots(roots);
+    for plugin in plugins {
+        let mut bundled = SkillRegistry::default();
+        for path in &plugin.skills {
+            match load_skill_at(path, "plugin") {
+                Ok(record) => bundled.records.push(record),
+                Err(error) => {
+                    registry.scan_failed = true;
+                    registry.warnings.push(error);
+                }
+            }
+        }
+        for path in &plugin.commands {
+            match load_plugin_command(path) {
+                Ok(record) => bundled.records.push(record),
+                Err(error) => {
+                    registry.scan_failed = true;
+                    registry.warnings.push(error);
+                }
+            }
+        }
+        for mut record in bundled.records {
+            record.body.clear();
+            let original = record.meta.id.clone();
+            record.meta.id = format!("pkg-{}-{original}", plugin.package.id);
+            record.meta.name = format!("{}:{}", plugin.package.name, record.meta.name);
+            record.meta.triggers = vec![format!("/{}:{original}", plugin.package.name)];
+            registry.records.push(record);
+        }
+        registry.scan_failed |= bundled.scan_failed;
+        registry.warnings.extend(bundled.warnings);
+    }
+    Ok(registry)
+}
+
+fn load_plugin_command(path: &Path) -> Result<super::types::SkillRecord, String> {
+    let raw = crate::plugins::packages::component_markdown(path)?;
+    super::parse::parse_skill_record(path, &raw, "plugin", vec![], &mut vec![])
+}
+
+fn build_registry_from_roots(roots: Vec<SkillScanRoot>) -> SkillRegistry {
+    SkillRegistry::discover_with_reader(&roots, read_raw)
+}
+
+pub fn ensure_skill_source(path: &Path) -> Result<(), String> {
+    if !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+        return Err(format!(
+            "Skill {} is no longer a regular file",
+            path.display()
+        ));
+    }
+    let Some(parent) = path
+        .parent()
+        .filter(|dir| dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()))
+    else {
+        return Err("Skill directory must not be a symbolic link".into());
+    };
+    if let Some(bot_skills) = parent.ancestors().find(|directory| {
+        directory.file_name().is_some_and(|name| name == "skills")
+            && directory
+                .parent()
+                .is_some_and(|home| home.join("bot.json").is_file())
+    }) {
+        if parent
+            .ancestors()
+            .take_while(|part| *part != bot_skills)
+            .chain(std::iter::once(bot_skills))
+            .any(|part| !part.symlink_metadata().is_ok_and(|meta| meta.is_dir()))
+        {
+            return Err("Bot skill must stay in its original directory".into());
+        }
+    }
+    Ok(())
+}
+
+fn read_raw(path: &Path, source: &str) -> Result<String, String> {
+    if source == "plugin" {
+        crate::plugins::packages::component_markdown(path)
+    } else {
+        ensure_skill_source(path)?;
+        fs::read_to_string(path)
+            .map_err(|error| format!("Read skill {} failed: {error}", path.display()))
+    }
+}
+
+fn load_skill_at(skill_md_path: &Path, source: &str) -> Result<super::types::SkillRecord, String> {
+    let raw = read_raw(skill_md_path, source)?;
+    let mut warnings = Vec::new();
+    parse_skill_record(skill_md_path, &raw, source, Vec::new(), &mut warnings)
+}
+
+/// Load only the known skill file. The session's identity and metadata stay stable
+/// until /reload; instruction edits take effect on the next explicit use.
+pub fn read_skill_record(record: &SkillRecord) -> Result<SkillRecord, String> {
+    let raw = read_raw(&record.location, &record.meta.source)?;
+    let mut loaded = kivio_agent_sdk::skills::read_skill_record_with(record, &raw)?;
+    if record.meta.source == "plugin" && record.meta.id.starts_with("pkg-") {
+        loaded.body = crate::plugins::packages::expand_skill_body(
+            &record.meta.id,
+            &record.location,
+            &loaded.body,
+        )?;
+    }
+    Ok(loaded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn discovered_skills_defer_body_reads_until_explicit_activation() {
+        let root = tempfile::tempdir().unwrap();
+        let skill = root.path().join("demo");
+        write_skill(&skill, "demo");
+        let path = skill.join("SKILL.md");
+        let first = build_registry_from_roots(vec![SkillScanRoot {
+            path: root.path().to_path_buf(),
+            source: "user".into(),
+        }]);
+        assert!(first.find("demo").unwrap().body.is_empty());
+        fs::write(
+            &path,
+            "---\nname: demo\ndescription: Changed\n---\nUPDATED BODY",
+        )
+        .unwrap();
+        write_skill(&root.path().join("new-skill"), "new-skill");
+        let loaded = read_skill_record(first.find("demo").unwrap()).unwrap();
+        assert!(super::super::activate_skill(&loaded).contains("UPDATED BODY"));
+        let reloaded = build_registry_from_roots(vec![SkillScanRoot {
+            path: root.path().to_path_buf(),
+            source: "user".into(),
+        }]);
+        assert!(reloaded.find("new-skill").is_some());
+        assert_eq!(reloaded.find("demo").unwrap().meta.description, "Changed");
+        fs::remove_file(&path).unwrap();
+        assert!(read_skill_record(first.find("demo").unwrap()).is_err());
+        let after_delete = build_registry_from_roots(vec![SkillScanRoot {
+            path: root.path().to_path_buf(),
+            source: "user".into(),
+        }]);
+        assert!(after_delete.find("demo").is_none());
+    }
+
+    fn write_skill(dir: &Path, id: &str) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {id}\ndescription: {id}\n---\n"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn project_walk_prefers_nearest_and_stops_at_git() {
+        let base = std::env::temp_dir().join(format!("kivio-agents-walk-{}", uuid::Uuid::new_v4()));
+        let root = base.join("repo");
+        let nested = root.join("packages").join("app");
+        write_skill(
+            &root.join(".agents").join("skills").join("root-skill"),
+            "root-skill",
+        );
+        write_skill(
+            &nested.join(".agents").join("skills").join("nested-skill"),
+            "nested-skill",
+        );
+        write_skill(
+            &base.join(".agents").join("skills").join("outside"),
+            "outside",
+        );
+        fs::create_dir_all(root.join(".git")).unwrap();
+
+        let dirs = project_skill_dirs_inner(&nested, &[]);
+        assert_eq!(dirs.len(), 2);
+        assert!(dirs[0].ends_with(Path::new(".agents").join("skills")));
+        assert!(dirs[0].starts_with(&nested));
+        assert!(dirs[1].starts_with(&root));
+        assert!(!dirs.iter().any(|d| d.starts_with(&base.join(".agents"))));
+
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn project_walk_skips_global_home_agents() {
+        let base = std::env::temp_dir().join(format!("kivio-agents-skip-{}", uuid::Uuid::new_v4()));
+        let global = base.join(".agents").join("skills");
+        write_skill(&global.join("shared"), "shared");
+        fs::create_dir_all(base.join(".git")).unwrap();
+        let dirs = project_skill_dirs_inner(&base, &[global]);
+        assert!(dirs.is_empty());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn bundled_skills_are_defaults_that_project_and_installed_skills_can_override() {
+        let base = tempfile::tempdir().unwrap();
+        let project = base.path().join("project");
+        let installed = base.path().join("installed");
+        let bundled = base.path().join("bundled");
+        fs::create_dir_all(project.join(".git")).unwrap();
+        write_skill(&project.join(".kivio/skills/shared"), "shared");
+        write_skill(&installed.join("shared"), "shared");
+        write_skill(&installed.join("installed-only"), "installed-only");
+        for id in ["shared", "installed-only", "bundled-only"] {
+            write_skill(&bundled.join(id), id);
+        }
+        let roots = scan_root_entries(
+            &[installed.display().to_string()],
+            Some(&project),
+            Some(bundled),
+        )
+        .unwrap()
+        .into_iter()
+        .filter(|root| root.path.starts_with(base.path()))
+        .collect();
+        let registry = build_registry_from_roots(roots);
+        assert_eq!(registry.records.len(), 3);
+        assert_eq!(registry.find("shared").unwrap().meta.source, "project");
+        assert_eq!(
+            registry.find("installed-only").unwrap().meta.source,
+            "external"
+        );
+        let default = read_skill_record(registry.find("bundled-only").unwrap()).unwrap();
+        assert_eq!(default.meta.source, "builtin");
+        assert_eq!(default.meta.id, "bundled-only");
+        assert!(registry.warnings.is_empty());
+    }
+
+    #[test]
+    fn project_walk_kivio_before_agents_at_same_level() {
+        let base = std::env::temp_dir().join(format!("kivio-proj-both-{}", uuid::Uuid::new_v4()));
+        let root = base.join("repo");
+        write_skill(
+            &root.join(".kivio").join("skills").join("kivio-one"),
+            "kivio-one",
+        );
+        write_skill(
+            &root.join(".agents").join("skills").join("agents-one"),
+            "agents-one",
+        );
+        fs::create_dir_all(root.join(".git")).unwrap();
+
+        let dirs = project_skill_dirs_inner(&root, &[]);
+        assert_eq!(dirs.len(), 2);
+        assert!(dirs[0].ends_with(Path::new(".kivio").join("skills")));
+        assert!(dirs[1].ends_with(Path::new(".agents").join("skills")));
+
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn project_walk_skips_global_home_kivio() {
+        let base = std::env::temp_dir().join(format!("kivio-home-skip-{}", uuid::Uuid::new_v4()));
+        let global = base.join(".kivio").join("skills");
+        write_skill(&global.join("shared"), "shared");
+        fs::create_dir_all(base.join(".git")).unwrap();
+        let dirs = project_skill_dirs_inner(&base, &[global]);
+        assert!(dirs.is_empty());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn legacy_cua_skills_dir_keeps_the_previous_official_location() {
+        let dir = legacy_cua_skills_dir().expect("home directory");
+        assert!(
+            dir.ends_with(Path::new(".cua-driver").join("skills")),
+            "expected ~/.cua-driver/skills, got {}",
+            dir.display()
+        );
+    }
+}

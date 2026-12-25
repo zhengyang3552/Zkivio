@@ -12,7 +12,7 @@ import { recordChatConversationRevision } from '../api/chatProtocol'
 import Chat from './Chat'
 import { openChatImageViewer } from './imageViewer'
 import { LAST_AGENT_RUNTIME_KEY } from './lastAgentRuntime'
-import { draftKey, updateComposerDraft } from './composerDraft'
+import { draftKey, getComposerDraft, setComposerDraft, updateComposerDraft } from './composerDraft'
 import { getSnapshot, reset } from './streamingStore'
 import type { Conversation } from './types'
 
@@ -575,6 +575,146 @@ it('closes the image preview when switching conversations or starting a new chat
     fireEvent.keyDown(window, { key: 'n', metaKey: true })
     await waitFor(() => expect(window.location.hash).toBe('#chat'))
     expect(screen.queryByRole('region', { name: '图片查看' })).toBeNull()
+  } finally {
+    view.unmount()
+  }
+})
+
+it('restores queued texts to the target conversation draft and gates status notes by inFlight and popout ownership', async () => {
+  mockConversationPair()
+  let queuedRestored!: (payload: { conversationId: string; texts: string[] }) => void
+  let statusNote!: (payload: { conversationId: string; runId: string; note: string | null }) => void
+  let popoutsChanged!: (payload: { conversationIds: string[] }) => void
+  let streamEvent!: (payload: ChatStreamPayload) => void
+  vi.spyOn(api, 'onChatQueuedTextsRestored').mockImplementation(async (handler) => {
+    queuedRestored = handler
+    return () => {}
+  })
+  vi.spyOn(api, 'onChatStatusNote').mockImplementation(async (handler) => {
+    statusNote = handler
+    return () => {}
+  })
+  vi.spyOn(api, 'onConversationPopoutsChanged').mockImplementation(async (handler) => {
+    popoutsChanged = handler
+    return () => {}
+  })
+  vi.spyOn(api, 'onChatStream').mockImplementation(async (handler) => {
+    streamEvent = handler
+    return () => {}
+  })
+  vi.spyOn(chatApi, 'listConversationPopouts').mockResolvedValue([])
+
+  window.history.replaceState(null, '', '#chat/switch-a')
+  setComposerDraft(draftKey('switch-a'), { input: '', quotes: [], attachments: [] })
+  setComposerDraft(draftKey('switch-b'), { input: '', quotes: [], attachments: [] })
+
+  const view = render(<Chat onSettingsChange={() => {}} />)
+  try {
+    await act(async () => { await vi.dynamicImportSettled() })
+    await screen.findByText('switch-a question')
+
+    // 1. Background conversation queued texts restore into switch-b's draft without polluting switch-a's live composer.
+    await act(async () => {
+      queuedRestored({ conversationId: 'switch-b', texts: ['follow up 1', 'follow up 2'] })
+    })
+    expect(getComposerDraft(draftKey('switch-b'))?.input).toBe('follow up 1\n\nfollow up 2')
+    expect(getComposerDraft(draftKey('switch-a'))?.input ?? '').toBe('')
+
+    // 2. Popped-out conversation ignores queued-text restoration.
+    await act(async () => {
+      popoutsChanged({ conversationIds: ['switch-b'] })
+    })
+    await act(async () => {
+      queuedRestored({ conversationId: 'switch-b', texts: ['ignored while popped out'] })
+    })
+    expect(getComposerDraft(draftKey('switch-b'))?.input).toBe('follow up 1\n\nfollow up 2')
+
+    // 3. Status note is ignored when conversation is idle (not inFlight).
+    await act(async () => {
+      statusNote({ conversationId: 'switch-a', runId: 'run-a', note: 'Should be ignored while idle' })
+    })
+    expect(getSnapshot().statusNote).toBeNull()
+
+    // 4. Once switch-a is inFlight, status note is accepted.
+    await act(async () => {
+      streamEvent({
+        protocolVersion: CHAT_PROTOCOL_VERSION,
+        scope: 'run',
+        conversationId: 'switch-a',
+        runId: 'run-a',
+        messageId: 'switch-a-reply',
+        seq: 1,
+        baseRevision: 1,
+        type: 'run_started',
+        recovery: null,
+      })
+    })
+    await act(async () => {
+      statusNote({ conversationId: 'switch-a', runId: 'run-a', note: 'Retrying upstream...' })
+    })
+    await waitFor(() => {
+      expect(getSnapshot().statusNote).toBe('Retrying upstream...')
+    })
+  } finally {
+    setComposerDraft(draftKey('switch-a'), { input: '', quotes: [], attachments: [] })
+    setComposerDraft(draftKey('switch-b'), { input: '', quotes: [], attachments: [] })
+    view.unmount()
+  }
+})
+
+it('keeps the model bar and bottom composer visible while scoping the loading overlay to the message area', async () => {
+  const { conversations, windowReads } = mockConversationPair()
+  conversations[0] = {
+    ...conversations[0],
+    id: 'load-a',
+    title: 'load-a',
+    agent_runtime: { kind: 'external', externalAgentId: 'codex', externalModel: 'gpt-first' },
+    messages: [{ id: 'load-a-q', role: 'user', content: 'load-a question', timestamp: 1 }],
+  }
+  conversations[1] = {
+    ...conversations[1],
+    id: 'load-b',
+    title: 'load-b',
+    agent_runtime: { kind: 'external', externalAgentId: 'claude', externalModel: 'sonnet' },
+    messages: [{ id: 'load-b-q', role: 'user', content: 'load-b question', timestamp: 1 }],
+  }
+  vi.mocked(chatApi.getConversations).mockResolvedValue(conversations.map((conversation) => ({
+    id: conversation.id,
+    title: conversation.title,
+    preview: '',
+    provider_id: conversation.provider_id,
+    model: conversation.model,
+    agent_runtime: conversation.agent_runtime,
+    message_count: 1,
+    created_at: 1,
+    updated_at: 1,
+  })))
+  window.history.replaceState(null, '', '#chat/load-a')
+  const view = render(<Chat onSettingsChange={() => {}} />)
+  try {
+    await act(async () => { await vi.dynamicImportSettled() })
+    await screen.findByText('load-a question')
+    let finishSecond: (() => void) | undefined
+    windowReads.mockImplementationOnce(() => new Promise(resolve => { finishSecond = () => resolve(conversations[1]) }))
+    fireEvent.click(await screen.findByRole('button', { name: 'load-b' }))
+    await waitFor(() => expect(finishSecond).toBeTypeOf('function'))
+
+    // Model selector shows the target conversation's runtime instead of collapsing into a blank placeholder,
+    // and the bottom composer stays mounted and interactive for drafting (never inside [inert]).
+    const model = await screen.findByRole('button', { name: /claude.*sonnet/i })
+    expect(model).toBeVisible()
+    expect(model).toBeDisabled()
+    expect(screen.queryByLabelText('正在加载会话模型')).toBeNull()
+    const editor = screen.getByRole('textbox')
+    expect(editor).toBeVisible()
+    expect(editor.closest('[inert]')).toBeNull()
+    expect(editor.closest('.chat-conversation-loading')).toBeNull()
+    expect(screen.getByRole('button', { name: /^(Send|发送)$/ })).toBeDisabled()
+
+    await act(async () => finishSecond?.())
+    await screen.findByText('load-b question')
+    expect(screen.getByRole('button', { name: /claude.*sonnet/i })).toBeEnabled()
+    expect(screen.getByRole('textbox')).toBeVisible()
   } finally {
     view.unmount()
   }

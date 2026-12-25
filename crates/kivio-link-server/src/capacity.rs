@@ -325,12 +325,7 @@ impl AuthRateLimiter {
         self.check_at(client_key, bucket, Instant::now())
     }
 
-    fn check_at(
-        &self,
-        client_key: &str,
-        bucket: AuthLimitBucket,
-        now: Instant,
-    ) -> Result<(), u64> {
+    fn check_at(&self, client_key: &str, bucket: AuthLimitBucket, now: Instant) -> Result<(), u64> {
         let policy = self.policy(bucket);
         let mut guard = self.state.lock();
 
@@ -474,15 +469,21 @@ mod tests {
             2,
         );
         let t0 = Instant::now();
-        assert!(limiter.check_at("198.51.100.1", AuthLimitBucket::AuthWrite, t0).is_ok());
-        assert!(limiter.check_at("198.51.100.1", AuthLimitBucket::AuthWrite, t0).is_ok());
+        assert!(limiter
+            .check_at("198.51.100.1", AuthLimitBucket::AuthWrite, t0)
+            .is_ok());
+        assert!(limiter
+            .check_at("198.51.100.1", AuthLimitBucket::AuthWrite, t0)
+            .is_ok());
         let retry = limiter
             .check_at("198.51.100.1", AuthLimitBucket::AuthWrite, t0)
             .unwrap_err();
         assert!((1..=60).contains(&retry));
 
         // Second IP fits inside global budget (count 3/3), third IP hits global limit.
-        assert!(limiter.check_at("198.51.100.2", AuthLimitBucket::AuthWrite, t0).is_ok());
+        assert!(limiter
+            .check_at("198.51.100.2", AuthLimitBucket::AuthWrite, t0)
+            .is_ok());
         assert!(limiter
             .check_at("198.51.100.3", AuthLimitBucket::AuthWrite, t0)
             .is_err());
@@ -494,6 +495,8 @@ mod tests {
         let t1 = t0 + Duration::from_secs(61);
         limiter.prune_at(t1);
         assert!(limiter.state.lock().per_ip.is_empty());
-        assert!(limiter.check_at("198.51.100.1", AuthLimitBucket::AuthWrite, t1).is_ok());
+        assert!(limiter
+            .check_at("198.51.100.1", AuthLimitBucket::AuthWrite, t1)
+            .is_ok());
     }
 }

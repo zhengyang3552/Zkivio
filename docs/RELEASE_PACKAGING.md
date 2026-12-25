@@ -95,9 +95,9 @@ Kivio supports an optional, curated two-column spotlight modal (`src/chat/releas
 `src-tauri/tauri.conf.json` controls app resources.
 
 After Tauri copies resources, `src-tauri/build.rs` prunes files no longer present
-in the source from the profile's `skills/`, `word/` and `licenses/` directories. Keep
+in the source from the profile's `skills/`, `plugins/` and `licenses/` directories. Keep
 these directory mappings aligned with `bundle.resources`; this prevents retired
-skills from surviving incremental builds. Resource roots are watched for additions
+skills or plugins from surviving incremental builds. Resource roots are watched for additions
 and removals. The cleanup does not touch user-installed skills or app data.
 
 From the repository root, validate this behavior with `cargo test --manifest-path src-tauri/Cargo.toml --test bundled-resources` (on Windows,
@@ -110,7 +110,6 @@ they need no separate installation or per-skill registration. Keep these mapping
 "resources": {
   "resources/skills": "skills",
   "resources/plugins": "plugins",
-  "resources/word": "word",
   "../docs/licenses": "licenses"
 }
 ```
@@ -142,24 +141,21 @@ whose embedded product version differs from the requested ZIP version.
 
 ## Release Verification
 
-### Windows desktop baseline (2026-09-18 audit)
+### Windows desktop checklist
 
-This is a source/configuration audit, not a completed interactive certification.
-The icon work and packaging/autostart fixes are not installed on the user's PC yet.
+Before signing off a Windows installer release, verify these platform areas on a target machine:
 
-| Area | Evidence / status | Required interactive check |
+| Area | Baseline behavior | Required interactive check |
 | --- | --- | --- |
-| Identity and version | Stable `com.zmair.kivio`; debug EXE reports Kivio Desktop / 2.9.9. Removed stale MSI 2.8.2 override; version checks run before builds. | Installed Apps, EXE properties, shortcut target after upgrade. |
+| Identity and version | Stable `com.zmair.kivio`; `package:check` verifies all 5 version files and no stale MSI override. | Installed Apps, EXE properties, shortcut target after upgrade. |
 | Installation scope | NSIS uses `currentUser`; portable creates no Start Menu or uninstall entry. | Clean user install, upgrade and uninstall using CI artifacts; preserve user data. |
-| Resources | Installer and portable mappings include skills and licenses; full-content verification replaces presence-only confidence. | Inspect final ZIP as well as staged files. |
-| Startup | Windows now reads the OS startup state on launch; unrelated settings saves and rollback do not re-enable a Task Manager-disabled entry. Explicit preference changes still apply. | Enable, disable in Task Manager, reopen app and save an unrelated setting; entry must remain disabled. |
+| Resources | Installer and portable mappings include `skills/`, `plugins/` and `licenses/`; full SHA-256 verification runs in CI. | Inspect final ZIP as well as staged files. |
+| Startup | Windows reads the OS startup state on launch; unrelated settings saves do not re-enable a Task Manager-disabled entry. | Enable, disable in Task Manager, reopen app and save an unrelated setting; entry must remain disabled. |
 | Single instance / tray | Activation restores the existing visible window without replacing its route; tray has Open/Settings/Quit and a tooltip. | Second launch while minimized, hidden, editing Settings and using an overlay; Quit actually exits. |
 | Taskbar / window controls | Chat is resizable, not always-on-top and appears in the taskbar. Min/max/restore/close buttons and native maximized-state synchronization exist. | Alt+Tab, Alt+F4, Win+Arrow, title-bar drag/double-click; verify close-to-tray behavior matches preference. |
-| DPI | Tao initializes Per-Monitor V2 awareness, with older-OS fallbacks. This does not prove every custom overlay scales correctly. | 100/150/200% scaling, mixed-DPI monitors, unplug/reconnect a monitor, no inaccessible windows. |
-| Windows 11 Snap hover | **Remaining gap:** custom maximize button has no native `WM_NCHITTEST` / `HTMAXBUTTON` integration. | Implement and verify the native hover menu; do not infer support from Win+Arrow alone. |
-| Update mode | **Remaining gap:** portable uses the NSIS updater and becomes an installed edition. Portable README now states this and explains manual ZIP replacement. | Separate portable update UX; interrupted download, installer failure and rollback. |
-| Update trust | Windows publishes a SHA-256 companion file alongside the NSIS installer. The updater checks that digest from the matching GitHub release and locks the verified file through launch. Windows publisher signing is still pending. | Verify rejection of a modified package. Test Windows publisher trust separately once code-signing credentials are available. |
-| Accessibility / appearance | Button labels and keyboard-focus styling exist; reduced-motion rules exist. Not a full accessibility pass. | Narrator, keyboard-only use, Windows contrast themes, light/dark mode and text scaling. |
+| DPI | Per-Monitor V2 awareness initialized by Tao. | 100/150/200% scaling, mixed-DPI monitors, unplug/reconnect a monitor. |
+| Windows 11 Snap hover | Custom maximize button has no native `WM_NCHITTEST` / `HTMAXBUTTON` integration yet. | If implemented, verify the native hover menu directly on Windows 11. |
+| Update mode & trust | Windows publishes a SHA-256 companion file alongside the NSIS installer; the updater verifies the digest before launch. Portable upgrades via manual ZIP replacement or NSIS installer. | Verify rejection of a modified package; test Windows publisher trust separately once code-signing credentials are available. |
 
 Microsoft's [Snap layout guidance](https://learn.microsoft.com/en-us/windows/apps/desktop/modernize/ui/apply-snap-layout-menu)
 requires native hit testing for a custom maximize button. Implement that with a
@@ -238,33 +234,29 @@ Keep `README.md` and `README.en.md` in lockstep. A release bump that edits one m
 
 ### Section order (do not reorder)
 
-1. Centered header: `public/icon.png`, title, one-line tagline, badges (release / platform / Tauri / downloads / license), language switcher, download + 功能/帮助 + QQ **1104450740**, QQ group image.
-2. Two-paragraph pitch (tray / agent / bring-your-own-key). No LINUX DO or other 友链.
-3. **❤️ 赞助 / Sponsor** — `<details open>`. Table: logo 150px in the left cell (`docs/sponsors/…`), sponsor-provided copy in the right cell. Copy is the sponsor's; do not append in-app setup steps (“设置 → 供应商 → 添加驱动…”). Contact line stays GitHub Issues + QQ.
-4. 为什么用 Kivio / Why Kivio
-5. 截图 / Screenshots (`docs/screenshots/`)
-6. 功能 / Features — link [Releases](https://github.com/ZMGID/kivio/releases) **and** `docs/releases/vX.Y.Z.md`. **This version pointer is the only README line a release should change.** Do not paste the changelog into README.
-7. 热键 / Hotkeys
-8. 下载安装 / Download
-9. 帮助 / Help — Releases + Issues + QQ only. **Do not** list PRDs, architecture drafts, Chat Probe, packaging checklists, perf baselines, `CLAUDE.md`, or the model-adapter contract. Those stay in the repo for contributors (see 开发).
-10. 快速开始 / Quick start
-11. 常见问题 / FAQ (`<details>`)
-12. 开发 / Development (`<details>`)
-13. 贡献 / Contributing
-14. **Star History** at the end — embed the committed chart `docs/star-history.svg` (refreshed by `.github/workflows/star-history.yml`). Do not use `api.star-history.com`; GitHub locked the public stargazers API and that URL now renders a “restricted access” placeholder. Then License.
+1. Centered header: `public/icon.png`, title, one-line tagline, badges (release / platform / Tauri / installer / downloads / license), language switcher + release notes link (`docs/releases/vX.Y.Z.md`) + changelog link, quick navigation bar + QQ **1104450740**, and hero screenshot (`docs/screenshots/chat-client.png`).
+2. Short pitch paragraph.
+3. **❤️ 赞助 / Sponsor** — `<details open>`. Table with logo (`docs/sponsors/…`) in the left cell and sponsor-provided copy in the right cell. Contact line stays GitHub Issues + QQ.
+4. Feature sections (`1.` Local Multi-CLI Orchestration → `2.` Pure Rust Built-in Agent & Benchmarks → `3.` Resident Bots, IM Channels & Automations → `4.` Optional Desktop Auxiliary Tools).
+5. 下载与安装 / Download & Installation + 快速开始 / Quick Start.
+6. 默认热键 / Default Hotkeys.
+7. 独立运行 Kivio / Standalone server (`kivio up`).
+8. 本地开发 / Development (with collapsible `<details>` for Dev isolation, architecture links, and FAQ).
+9. 社区与贡献 / Community & Contributing (Issues + PRs + QQ group card).
+10. **Star History** at the end — embed the committed chart `docs/star-history.svg` (refreshed by `.github/workflows/star-history.yml`). Do not use `api.star-history.com`; GitHub locked the public stargazers API and that URL renders a restricted placeholder. Then License.
 
 ### Release bump (example)
 
-In `README.md` 功能:
+In the centered header of `README.md`:
 
 ```markdown
-完整记录见 [Releases](https://github.com/ZMGID/kivio/releases) · 当前版本说明：[vX.Y.Z](docs/releases/vX.Y.Z.md)
+**简体中文** · [English](README.en.md) · [发行说明](docs/releases/vX.Y.Z.md) · [更新日志](https://github.com/ZMGID/kivio/releases)
 ```
 
-In `README.en.md` Features:
+In the centered header of `README.en.md`:
 
 ```markdown
-Full history: [Releases](https://github.com/ZMGID/kivio/releases) · current notes: [vX.Y.Z](docs/releases/vX.Y.Z.md)
+[简体中文](README.md) · **English** · [Release Notes](docs/releases/vX.Y.Z.md) · [Changelog](https://github.com/ZMGID/kivio/releases)
 ```
 
 Badges already resolve to `releases/latest`; do not hard-code the version in badge URLs.

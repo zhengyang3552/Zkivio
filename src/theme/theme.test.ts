@@ -225,7 +225,7 @@ describe('theme refresh startup', () => {
     expect(document.documentElement.classList.contains('dark')).toBe(false)
   })
 
-  it.each(['#lens', '#translator', '#desktop-pet'])('preserves the transparent canvas for %s', route => {
+  it.each(['#lens', '#translator'])('preserves the transparent canvas for %s', route => {
     applyThemeSettings({ theme: 'dark', themeColor: 'nord' })
     window.history.replaceState(null, '', route)
     reloadThemeDocument()

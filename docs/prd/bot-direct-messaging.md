@@ -32,9 +32,9 @@ Grok Bot 截图只作为前端参考，能观察到主聊天里的收发提示�
 | 一条消息 | `messageId`、`threadId`、`replyTo?`、发送方、意图、原文、顺序。回复引用本次往来的具体消息。存储分配稳定顺序，同一事务内校验双方身份。 | Bot 消息存储 |
 | 投递 | 以消息 ID 和收件执行会话为键。区分待投递、已交给接收会话、失败。运行是否开始或结束由现有聊天队列记录。 | Bot 存储负责待投递和重试，聊天队列负责执行 |
 
-私聊窗口从 `bots.sqlite` 查询双方显式发送的原话。私聊消息有独立的持久记录和待投递表。联系人可按排序后的双方 ID 查询，首版无需再维护一份联系人历史。聊天队列只负责实际运行。[现有存储](../../src-tauri/src/bots/store.rs) · [队列保留上限](../../src-tauri/src/chat/orchestration_queue.rs)
+私聊窗口从 `bots.sqlite` 查询双方显式发送的原话。私聊消息有独立的持久记录和待投递表。联系人可按排序后的双方 ID 查询，首版无需再维护一份联系人历史。聊天队列只负责实际运行。[现有存储](../../crates/kivio-work/src/bots/store.rs) · [队列保留上限](../../src-tauri/src/chat/orchestration_queue.rs)
 
-发送侧沿用工具回执，发送和回复都带上本条消息 ID。接收侧沿用正常聊天入口，保存相同 ID、带真实提示正文的用户角色消息，并附上结构化私聊引用。这里的角色供模型协议使用，界面显示真实的 Bot 作者。这样外部 CLI 恢复旧会话时仍有完整输入。对于未返回工具结果的 ACP 客户端，以宿主保存的发送回执关联原调用。禁止凭相同正文或最近时间猜测是哪一条。收发提示和私聊窗口都用该引用定位。用户打开历史不会扩大 Bot 的授权。[接收消息写入](../../src-tauri/src/chat/commands/send.rs) · [CLI 历史恢复](../../src-tauri/src/external_agents/run.rs) · [回执展示](../../src/chat/mcpActionReceipts.ts)
+发送侧沿用工具回执，发送和回复都带上本条消息 ID。接收侧沿用正常聊天入口，保存相同 ID、带真实提示正文的用户角色消息，并附上结构化私聊引用。这里的角色供模型协议使用，界面显示真实的 Bot 作者。这样外部 CLI 恢复旧会话时仍有完整输入。对于未返回工具结果的 ACP 客户端，以宿主保存的发送回执关联原调用。禁止凭相同正文或最近时间猜测是哪一条。收发提示和私聊窗口都用该引用定位。用户打开历史不会扩大 Bot 的授权。[接收消息写入](../../src-tauri/src/chat/commands/send.rs) · [CLI 历史恢复](../../src-tauri/src/external_agents/run.rs) · [回执展示](../../src/chat/centers/mcpActionReceipts.ts)
 
 ## Bot 如何发消息
 
@@ -60,7 +60,7 @@ Grok Bot 截图只作为前端参考，能观察到主聊天里的收发提示�
 
 ## 与现有代码衔接
 
-[普通工作会话咨询](../../src-tauri/src/bots/peer.rs) 限制原收件会话才能回复，也会把简单提问的当轮输出自动回传。[Bot 数据库](../../src-tauri/src/bots/store.rs) 已有请求记录和待投递邮件，[聊天队列](../../src-tauri/src/chat/orchestration_queue.rs) 已有执行与恢复流程，优先复用这些能力。[聊天展示契约](../../src/api/botContracts.ts) 目前从文字标题和正文标签识别部分收发事件。新事件直接携带结构化消息引用。
+[普通工作会话咨询](../../src-tauri/src/bots/peer.rs) 限制原收件会话才能回复，也会把简单提问的当轮输出自动回传。[Bot 数据库](../../crates/kivio-work/src/bots/store.rs) 已有请求记录和待投递邮件，[聊天队列](../../src-tauri/src/chat/orchestration_queue.rs) 已有执行与恢复流程，优先复用这些能力。[聊天展示契约](../../src/api/botContracts.ts) 目前从文字标题和正文标签识别部分收发事件。新事件直接携带结构化消息引用。
 
 所有发送和回复在执行入口核对实际调用身份、当前会话写权限以及此次往来的参与方。子代理继承的父会话 ID 单独不足以代表父 Bot 发信。无头工作流须同时具备可验证的 Bot 授权和可实际接收回信的绑定，方可接入新的私聊路径；既有自动化移交继续使用其现有入口。实施时分别核对内置和 CLI 身份，不能靠放行全部归档会话解决自动化鉴权。
 
@@ -70,7 +70,7 @@ Grok Bot 截图只作为前端参考，能观察到主聊天里的收发提示�
 
 ### P1　让一条原话只有一个身份
 
-- [x] 从当前工作基线开始。修改 [store.rs](../../src-tauri/src/bots/store.rs) 与 [peer.rs](../../src-tauri/src/bots/peer.rs)，落地双方唯一约束、往来、稳定消息 ID、幂等键。
+- [x] 从当前工作基线开始。修改 [store.rs](../../crates/kivio-work/src/bots/store.rs) 与 [peer.rs](../../src-tauri/src/bots/peer.rs)，落地双方唯一约束、往来、稳定消息 ID、幂等键。
 - [x] 用同一对 Bot 正反向并发开两件事。重开实际 SQLite 数据库后得到一个私聊、两次往来。同一操作键重放十次仍只有一条消息。同文不同键保留两条。
 - [x] 分别删除发送方和接收方，在重新打开数据库后检查私聊记录、待投递消息和外键完整性。
 
@@ -83,7 +83,7 @@ Grok Bot 截图只作为前端参考，能观察到主聊天里的收发提示�
 
 ### P3　从主对话回到原话
 
-- [x] 依赖 P2。修改 [Bot 查询命令](../../src-tauri/src/bots/commands.rs)、[API 契约](../../src/api/botContracts.ts)、[聊天回执](../../src/chat/McpActionReceipt.tsx)、[消息展示](../../src/chat/MessageBubble.tsx) 与 [Bot 聊天面板](../../src/chat/bots/BotChatsPanel.tsx)。以消息 ID 查询视图，分页加载历史。
+- [x] 依赖 P2。修改 [Bot 查询命令](../../src-tauri/src/bots/commands.rs)、[API 契约](../../src/api/botContracts.ts)、[聊天回执](../../src/chat/centers/McpActionReceipt.tsx)、[消息展示](../../src/chat/MessageBubble.tsx) 与 [Bot 聊天面板](../../src/chat/bots/BotChatsPanel.tsx)。以消息 ID 查询视图，分页加载历史。
 - [x] 在实际桌面分别点击发出与收到的提示，核对定位的是两条不同原话。切换双方全部往来，再返回主聊天，草稿和滚动位置应保留。用内置运行时和外部 CLI 各走一遍。
 - [x] 用 Antigravity ACP 发两条相同正文的独立消息，重开后在续聊中回复。即使客户端缺失工具结果，宿主记录也应使每个回执定位到自己的原话。另测复用同一个操作键的重试只产生一次发送。
 - [x] 用空历史与长历史记录首次打开的查询次数、返回行数和首屏耗时。每次只取目标消息附近的一页，返回超过约定页大小或出现全量历史读取即失败。用 [现有浏览器用例](../../tests/browser/bot-automation-integration.spec.mjs) 覆盖定位、返回和失败重试，再评审桌面交互。

@@ -1,3 +1,4 @@
+import { getCurrentWindow } from '@tauri-apps/api/window'
 import { invokeEntity as invoke, listen, subscribeChatChannel } from './environmentIpc'
 import { environmentView, subscribeEnvironmentView } from './environmentView'
 import { validateEvent, validateSync } from 'virtual:chat-protocol-validators'
@@ -43,7 +44,13 @@ function pruneTerminalRuns() {
 }
 
 const subscribers = new Set<Subscriber>()
-const issueSubscribers = new Set<(issue: ChatProtocolIssue, conversationId?: string) => void>()
+type IssueSubscriber = (
+  issue: ChatProtocolIssue,
+  conversationId?: string,
+  missingRunIds?: readonly string[],
+) => void
+const issueSubscribers = new Set<IssueSubscriber>()
+const resetSubscribers = new Set<() => void>()
 const runs = new Map<string, RunState>()
 export type ChatSyncCheckpoint = Pick<ChatSyncResult, 'conversationRevision' | 'historyReplay'>
 const syncing = new Map<string, { after?: ChatHistoryCursor; replay: Promise<ChatSyncCheckpoint | undefined> }>()
@@ -57,6 +64,7 @@ let nativeListener: Promise<void> | null = null
 let subscribeConversationId: string | null = null
 let subscribeGeneration = 0
 let channelResetHooked = false
+let channelResetPromise: Promise<void> | null = null
 
 const CHAT_PROTOCOL_CHANNEL_RESET_EVENT = 'chat-protocol-channel-reset'
 
@@ -96,8 +104,15 @@ export function recordChatConversationRevision(conversationId: string, revision:
   conversationRevisions.set(conversationId, Math.max(knownChatConversationRevision(conversationId), revision))
 }
 
-function reportIssue(issue: ChatProtocolIssue, conversationId?: string) {
-  for (const subscriber of issueSubscribers) subscriber(issue, conversationId)
+function reportIssue(
+  issue: ChatProtocolIssue,
+  conversationId?: string,
+  missingRunIds?: readonly string[],
+) {
+  for (const subscriber of issueSubscribers) {
+    if (missingRunIds && missingRunIds.length > 0) subscriber(issue, conversationId, missingRunIds)
+    else subscriber(issue, conversationId)
+  }
 }
 
 function dispatch(event: ChatProtocolEvent, delivery: ChatProtocolDelivery = { source: 'live' }) {
@@ -139,6 +154,7 @@ function isExclusiveSparseLifecycle(type: ChatRunEventEnvelope['type']): boolean
     || type === 'run_failed'
     || type === 'run_cancelled'
     || type === 'session_consent_requested'
+    || type === 'session_consent_resolved'
     || type === 'tool_approval_requested'
     || type === 'tool_approval_withdrawn'
     || type === 'user_prompt_requested'
@@ -167,11 +183,15 @@ function retrySync(conversationId: string) {
   }
   // 放弃补洞时得把该会话的 run 状态一起丢掉，否则前端 reload 也带不走缺口，
   // 下次 sync 还是带着老 cursor 去要补丁。丢掉后后端会回快照。
+  const droppedRunIds: string[] = []
   for (const [runId, state] of runs) {
-    if (state.conversationId === conversationId) runs.delete(runId)
+    if (state.conversationId === conversationId) {
+      runs.delete(runId)
+      if (!state.terminal) droppedRunIds.push(runId)
+    }
   }
   syncRetryAttempts.delete(conversationId)
-  reportIssue('resync_required', conversationId)
+  reportIssue('resync_required', conversationId, droppedRunIds)
 }
 
 function applyRunEvent(event: ChatRunEventEnvelope) {
@@ -392,39 +412,81 @@ function applySnapshot(snapshot: ChatRunSnapshot) {
   if (snapshot.terminal) dispatch(syntheticEnvelope(snapshot, snapshot.terminal), restored)
 }
 
+function hasValidLiveEventShape(payload: Record<string, unknown>): payload is ChatProtocolEvent {
+  if (typeof payload.conversationId !== 'string' || typeof payload.type !== 'string') {
+    return false
+  }
+  if (payload.scope === 'conversation') {
+    return (
+      typeof payload.revision === 'number'
+      && Number.isSafeInteger(payload.revision)
+      && payload.revision >= 0
+    )
+  }
+  if (payload.scope === 'run') {
+    if (typeof payload.runId !== 'string') return false
+    const seq = payload.seq
+    if (typeof seq !== 'number' || !Number.isSafeInteger(seq)) return false
+    if (payload.type === 'subagent_updated' || payload.type === 'hook_failed') {
+      return seq >= 0
+    }
+    return seq >= 1
+  }
+  return false
+}
+
 function handleLiveEvent(payload: unknown) {
   if (typeof payload !== 'object' || payload === null) {
     reportIssue('invalid_event')
     return
   }
-  const version = (payload as { protocolVersion?: unknown }).protocolVersion
+  const record = payload as Record<string, unknown>
+  const version = record.protocolVersion
   if (version !== CHAT_PROTOCOL_VERSION) {
     reportIssue('version_mismatch')
     return
   }
-  // Ajv 全量校验只在 dev 跑：事件与 sync 快照均由同进程 Rust 端生成（protocol.rs 是唯一源），
-  // 生产环境只做顶层结构与语义不变量校验，避免超大快照在主线程上耗费数十毫秒跑递归 schema 校验。
-  if (import.meta.env.DEV && !validateEvent(payload)) {
-    console.error('Rejected invalid chat protocol event', validateEvent.errors, payload)
-    const conversationId = (payload as { conversationId?: unknown }).conversationId
+  // 生产路径保留轻量结构与 seq 正整数校验，防止异常或被篡改的远端 WS 帧污染序列状态；
+  // Ajv 全量递归校验仅在 dev 运行，避免超大帧在主线程带来额外开销。
+  if (!hasValidLiveEventShape(record) || (import.meta.env.DEV && !validateEvent(payload))) {
+    if (import.meta.env.DEV) {
+      console.error('Rejected invalid chat protocol event', validateEvent.errors, payload)
+    }
+    const conversationId = record.conversationId
     reportIssue('invalid_event', typeof conversationId === 'string' ? conversationId : undefined)
     if (typeof conversationId === 'string') void syncChatProtocol(conversationId)
     return
   }
-  applyEvent(payload as ChatProtocolEvent)
+  applyEvent(record)
 }
 
-function hookChannelResetListener() {
-  if (channelResetHooked) return
-  channelResetHooked = true
+function hookChannelResetListener(): Promise<void> {
+  if (channelResetHooked) return Promise.resolve()
+  if (channelResetPromise) return channelResetPromise
   // 必须绑当前 WebView：全局 listen 会收到其它窗口的 emit_to（见 App.tsx chat-open-request）。
-  void import('@tauri-apps/api/window').then(({ getCurrentWindow }) => (
-    listen(CHAT_PROTOCOL_CHANNEL_RESET_EVENT, () => {
+  // 无原生窗口上下文（如 Remote Web / 单测）时回退为无 target 的 listen，确保桌面切远程设备同步派发的
+  // chat-protocol-channel-reset 在首次订阅发起前就能挂入 synthetic subscribers。
+  let options: Parameters<typeof listen>[2]
+  try {
+    const label = getCurrentWindow().label
+    if (label) options = { target: { kind: 'Window', label } }
+  } catch {
+    options = undefined
+  }
+  let pending: Promise<void> | null = null
+  pending = Promise.resolve()
+    .then(() => listen(CHAT_PROTOCOL_CHANNEL_RESET_EVENT, () => {
       void resubscribeChatProtocol()
-    }, { target: { kind: 'Window', label: getCurrentWindow().label } })
-  )).catch(() => {
-    channelResetHooked = false
-  })
+    }, options))
+    .then(
+      () => { channelResetHooked = true },
+      () => { channelResetHooked = false },
+    )
+    .finally(() => {
+      if (channelResetPromise === pending) channelResetPromise = null
+    })
+  channelResetPromise = pending
+  return pending
 }
 
 function conversationIdsToResync(): string[] {
@@ -440,11 +502,12 @@ function conversationIdsToResync(): string[] {
 
 async function startListener() {
   const generation = ++subscribeGeneration
+  await hookChannelResetListener()
+  if (generation !== subscribeGeneration) return
   await subscribeChatChannel(subscribeConversationId, (payload) => {
     if (generation !== subscribeGeneration) return
     handleLiveEvent(payload)
   })
-  hookChannelResetListener()
   if (generation !== subscribeGeneration) return
 }
 
@@ -477,6 +540,13 @@ export async function resubscribeChatProtocol() {
       nativeListener = null
       await ensureListener()
       await Promise.all(conversationIdsToResync().map((id) => syncChatProtocol(id)))
+      for (const subscriber of resetSubscribers) {
+        try {
+          subscriber()
+        } catch (error) {
+          console.error('Chat protocol reset subscriber threw', error)
+        }
+      }
     } while (resubscribePending)
   } finally {
     resubscribeInFlight = false
@@ -484,16 +554,27 @@ export async function resubscribeChatProtocol() {
 }
 
 export async function subscribeChatProtocol(subscriber: Subscriber) {
+  const added = !subscribers.has(subscriber)
   subscribers.add(subscriber)
-  await ensureListener()
+  try {
+    await ensureListener()
+  } catch (error) {
+    if (added) subscribers.delete(subscriber)
+    throw error
+  }
   return () => subscribers.delete(subscriber)
 }
 
 export function subscribeChatProtocolIssues(
-  subscriber: (issue: ChatProtocolIssue, conversationId?: string) => void,
+  subscriber: IssueSubscriber,
 ) {
   issueSubscribers.add(subscriber)
   return () => issueSubscribers.delete(subscriber)
+}
+
+export function subscribeChatProtocolReset(subscriber: () => void) {
+  resetSubscribers.add(subscriber)
+  return () => resetSubscribers.delete(subscriber)
 }
 
 /** Concurrent gap recovery and navigation share a replay and its durable watermark. */
@@ -590,7 +671,7 @@ async function replayChatProtocol(conversationId: string, after?: ChatHistoryCur
     }
     if (validated.missingRunIds.length > 0) {
       for (const runId of validated.missingRunIds) runs.delete(runId)
-      reportIssue('resync_required', conversationId)
+      reportIssue('resync_required', conversationId, validated.missingRunIds)
     }
     for (const run of validated.runs) {
       if (run.kind === 'snapshot') {
@@ -653,8 +734,11 @@ export const chatProtocolTesting = {
     resetEnvironmentCursors()
     subscribers.clear()
     issueSubscribers.clear()
+    resetSubscribers.clear()
     subscribeConversationId = null
     resubscribeInFlight = false
+    channelResetHooked = false
+    channelResetPromise = null
   },
   resetNativeListener() {
     nativeListener = null
@@ -667,6 +751,10 @@ export const chatProtocolTesting = {
   ingest(event: ChatProtocolEvent) {
     applyEvent(event)
   },
+  receiveLive(payload: unknown) {
+    handleLiveEvent(payload)
+  },
+  hasValidLiveEventShape,
   applySnapshot(snapshot: ChatRunSnapshot) {
     applySnapshot(snapshot)
   },

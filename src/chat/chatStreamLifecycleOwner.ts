@@ -32,7 +32,11 @@ function asError(value: unknown, fallback = '会话回载失败，请重试'): E
 /** Translates accepted protocol packets into display projection and execution
  * settlement decisions. Run and group identities remain in executionOwner;
  * this Module keeps no second registry of recovered run IDs. */
-export function createChatStreamLifecycleOwner(executionOwner: ExecutionOwner, previewOwner: PreviewOwner) {
+export function createChatStreamLifecycleOwner(
+  executionOwner: ExecutionOwner,
+  previewOwner: PreviewOwner,
+  onUnknownActiveRun?: (conversationId: string) => void,
+) {
   const classifyTerminal = (terminal: ChatRunTerminal, target: 'single' | 'group'): StreamLifecycleResult => {
     const decision = executionOwner.observeTerminal(terminal, target)
     if (decision.kind === 'ignored') return { kind: 'ignored' }
@@ -92,10 +96,16 @@ export function createChatStreamLifecycleOwner(executionOwner: ExecutionOwner, p
       }
       if (!started && !previewOwner.summary(id) && !getActiveGroup(id)
         && !executionOwner.snapshot(id).inFlight) {
-        return terminalPayload ? classifyTerminal(terminalPayload, 'single') : { kind: 'ignored' }
+        if (terminalPayload) return classifyTerminal(terminalPayload, 'single')
+        onUnknownActiveRun?.(id)
+        return { kind: 'ignored' }
       }
       const projection = previewOwner.receive(payload)
-      if (!projection.accepted) return { kind: 'ignored' }
+      if (!projection.accepted) {
+        return terminalPayload
+          ? classifyTerminal(terminalPayload, projection.target)
+          : { kind: 'ignored' }
+      }
       if (started) {
         return { kind: 'started', conversationId: id, runId: payload.runId, external: !wasInFlight }
       }

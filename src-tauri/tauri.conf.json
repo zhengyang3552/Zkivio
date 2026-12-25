@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Kivio Desktop",
-  "version": "4.0.9",
+  "version": "4.1.0",
   "identifier": "com.zmair.kivio",
   "build": {
     "beforeDevCommand": "npm run dev:ui",
@@ -13,8 +13,8 @@
     "windows": [],
     "macOSPrivateApi": true,
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost https: data: blob:; font-src 'self' data:; media-src 'self' asset: http://asset.localhost https: data: blob:; worker-src 'self' blob:; connect-src 'self' ipc: http://ipc.localhost http://*:*/api/v1/ http://*:*/oauth/token http://*:*/oauth/device http://*:*/t/ http://*:*/kivio-link/ ws://*:*/ws/v1 ws://*:*/t/ ws://*:*/kivio-link/ wss://*:*/ws/v1 wss://*:*/t/ wss://*:*/kivio-link/ https://clawhub.ai https://registry.modelcontextprotocol.io https://api.smithery.ai https://glama.ai; frame-src kivio-preview: http://kivio-preview.localhost https://kivio-preview.localhost; object-src 'none'; base-uri 'none'; form-action 'none'",
-      "devCsp": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost https: data: blob:; font-src 'self' data:; media-src 'self' asset: http://asset.localhost https: data: blob:; worker-src 'self' blob:; connect-src 'self' ipc: http://ipc.localhost http://*:*/api/v1/ http://*:*/oauth/token http://*:*/oauth/device http://*:*/t/ http://*:*/kivio-link/ ws://*:*/ws/v1 ws://*:*/t/ ws://*:*/kivio-link/ wss://*:*/ws/v1 wss://*:*/t/ wss://*:*/kivio-link/ https://clawhub.ai https://registry.modelcontextprotocol.io https://api.smithery.ai https://glama.ai ws://localhost:5713; frame-src kivio-preview: http://kivio-preview.localhost https://kivio-preview.localhost; object-src 'none'; base-uri 'none'; form-action 'none'"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost http://*:*/api/v1/asset https://*:*/api/v1/asset http://*:*/api/v1/assets/ https://*:*/api/v1/assets/ http://*:*/api/v1/preview https://*:*/api/v1/preview http://*:*/api/v1/preview/ https://*:*/api/v1/preview/ http://*:*/t/ https://*:*/t/ http://*:*/kivio-link/ https://*:*/kivio-link/ https: data: blob:; font-src 'self' data:; media-src 'self' asset: http://asset.localhost http://*:*/api/v1/asset https://*:*/api/v1/asset http://*:*/api/v1/assets/ https://*:*/api/v1/assets/ http://*:*/api/v1/preview https://*:*/api/v1/preview http://*:*/api/v1/preview/ https://*:*/api/v1/preview/ http://*:*/t/ https://*:*/t/ http://*:*/kivio-link/ https://*:*/kivio-link/ https: data: blob:; worker-src 'self' blob:; connect-src 'self' ipc: http://ipc.localhost http://*:*/api/v1/ http://*:*/oauth/token http://*:*/oauth/device http://*:*/t/ http://*:*/kivio-link/ ws://*:*/ws/v1 ws://*:*/t/ ws://*:*/kivio-link/ wss://*:*/ws/v1 wss://*:*/t/ wss://*:*/kivio-link/ https://clawhub.ai https://registry.modelcontextprotocol.io https://api.smithery.ai https://glama.ai; frame-src kivio-preview: http://kivio-preview.localhost https://kivio-preview.localhost http://*:*/api/v1/assets/ https://*:*/api/v1/assets/ http://*:*/api/v1/preview https://*:*/api/v1/preview http://*:*/api/v1/preview/ https://*:*/api/v1/preview/ http://*:*/t/ https://*:*/t/ http://*:*/kivio-link/ https://*:*/kivio-link/; object-src 'none'; base-uri 'none'; form-action 'none'",
+      "devCsp": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost http://*:*/api/v1/asset https://*:*/api/v1/asset http://*:*/api/v1/assets/ https://*:*/api/v1/assets/ http://*:*/api/v1/preview https://*:*/api/v1/preview http://*:*/api/v1/preview/ https://*:*/api/v1/preview/ http://*:*/t/ https://*:*/t/ http://*:*/kivio-link/ https://*:*/kivio-link/ https: data: blob:; font-src 'self' data:; media-src 'self' asset: http://asset.localhost http://*:*/api/v1/asset https://*:*/api/v1/asset http://*:*/api/v1/assets/ https://*:*/api/v1/assets/ http://*:*/api/v1/preview https://*:*/api/v1/preview http://*:*/api/v1/preview/ https://*:*/api/v1/preview/ http://*:*/t/ https://*:*/t/ http://*:*/kivio-link/ https://*:*/kivio-link/ https: data: blob:; worker-src 'self' blob:; connect-src 'self' ipc: http://ipc.localhost http://*:*/api/v1/ http://*:*/oauth/token http://*:*/oauth/device http://*:*/t/ http://*:*/kivio-link/ ws://*:*/ws/v1 ws://*:*/t/ ws://*:*/kivio-link/ wss://*:*/ws/v1 wss://*:*/t/ wss://*:*/kivio-link/ https://clawhub.ai https://registry.modelcontextprotocol.io https://api.smithery.ai https://glama.ai ws://localhost:5713; frame-src kivio-preview: http://kivio-preview.localhost https://kivio-preview.localhost http://*:*/api/v1/assets/ https://*:*/api/v1/assets/ http://*:*/api/v1/preview https://*:*/api/v1/preview http://*:*/api/v1/preview/ https://*:*/api/v1/preview/ http://*:*/t/ https://*:*/t/ http://*:*/kivio-link/ https://*:*/kivio-link/; object-src 'none'; base-uri 'none'; form-action 'none'"
     }
   },
   "plugins": {
@@ -35,8 +35,7 @@
     "resources": {
       "resources/skills": "skills",
       "resources/plugins": "plugins",
-      "../docs/licenses": "licenses",
-      "resources/word": "word"
+      "../docs/licenses": "licenses"
     },
     "windows": {
       "nsis": {

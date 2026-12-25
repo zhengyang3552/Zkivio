@@ -53,17 +53,19 @@ export function ExternalAgentsSettings({ lang, settings, updateChat }: ExternalA
     [overrides],
   )
 
-  const loadAgents = useCallback(async (force = false) => {
+  const loadAgents = useCallback(async (force = false): Promise<DetectedExternalAgent[]> => {
     setScanning(true)
     try {
       const list = await externalCliSettingsApi.detectExternalAgents(force)
       setAgents(list)
       setScanFailed(false)
       setSelectedId((prev) => prev ?? list.find((a) => a.available)?.id ?? list[0]?.id ?? null)
+      return list
     } catch (err) {
       // 保留上一次的列表：一次扫描失败不该把用户正在看的 CLI 清空。
       console.error('[ExternalAgentsSettings] detect failed:', err)
       setScanFailed(true)
+      return []
     } finally {
       setScanning(false)
     }
@@ -134,11 +136,17 @@ export function ExternalAgentsSettings({ lang, settings, updateChat }: ExternalA
     .map((agent) => agent.id)
 
   const rescan = async () => {
-    await loadAgents(true)
-    await checkCliInstallInfoBatch(activeIds, true)
+    const fresh = await loadAgents(true)
+    const ids = fresh.length > 0
+      ? fresh.filter((agent) => agent.available && !isDisabled(agent)).map((agent) => agent.id)
+      : activeIds
+    await checkCliInstallInfoBatch(ids, true)
   }
+  const reloadAgents = useCallback(async (force = false) => {
+    await loadAgents(force)
+  }, [loadAgents])
   const updateAll = async () => {
-    await Promise.all(updatableIds.map(id => runCliInstall(id, loadAgents)))
+    await Promise.all(updatableIds.map(id => runCliInstall(id, reloadAgents)))
   }
 
   const patchOverride = useCallback(
@@ -190,7 +198,7 @@ export function ExternalAgentsSettings({ lang, settings, updateChat }: ExternalA
                 onChange: (antigravityQuotaEnabled) => updateChat({ antigravityQuotaEnabled }),
               } : undefined}
               onPatch={(patch) => patchOverride(selected.id, patch)}
-              reloadAgents={loadAgents}
+              reloadAgents={reloadAgents}
               onOpenPiExtensions={() => setSubpage('pi-extensions')}
               onOpenPiSkills={() => setSubpage('pi-skills')}
             />

@@ -13,7 +13,7 @@ use super::commands::send::{
     send_automation_with_inputs, validate_automation_prompt, AutomationTurnOutcome,
 };
 use super::orchestration::inputs::DeliveryInputs;
-use super::orchestration::VOICE_OWNER;
+use super::orchestration::{HOST_OWNER, LEGACY_VOICE_OWNER};
 use super::storage::atomic_write;
 
 const FILE_NAME: &str = "orchestration-queue.json";
@@ -354,7 +354,7 @@ impl ThreadQueue {
 
     fn oldest_finished(&self, snapshot: &Snapshot) -> Option<(usize, Option<i64>)> {
         // The first delegation is the thread's receipt. The thread quota bounds these receipts.
-        let retained = (self.owner != VOICE_OWNER)
+        let retained = (self.owner != HOST_OWNER)
             .then(|| self.delegation())
             .flatten()
             .map(|message| message.id.as_str());
@@ -528,17 +528,39 @@ impl ContextTransfer {
 }
 
 impl Snapshot {
+    fn upgrade_legacy_owners(&mut self) {
+        let upgrade = |owner: &mut String| {
+            if owner == LEGACY_VOICE_OWNER {
+                *owner = HOST_OWNER.to_owned();
+            }
+        };
+        for thread in self.threads.values_mut() {
+            upgrade(&mut thread.owner);
+            for message in &mut thread.messages {
+                upgrade(&mut message.owner);
+            }
+        }
+        for child in self.child_admissions.values_mut() {
+            upgrade(&mut child.owner);
+            if let Some(task) = &mut child.task {
+                upgrade(&mut task.owner);
+            }
+        }
+        for batch in &mut self.batches {
+            upgrade(&mut batch.owner);
+        }
+    }
     fn delegation_owner(&self, id: &str) -> Option<&str> {
         self.child_admissions
             .get(id)
             .filter(|a| {
-                a.owner != VOICE_OWNER && a.task.as_ref().is_some_and(QueuedMessage::is_delegation)
+                a.owner != HOST_OWNER && a.task.as_ref().is_some_and(QueuedMessage::is_delegation)
             })
             .map(|a| a.owner.as_str())
             .or_else(|| {
                 self.threads
                     .get(id)
-                    .filter(|t| t.owner != VOICE_OWNER && t.delegation().is_some())
+                    .filter(|t| t.owner != HOST_OWNER && t.delegation().is_some())
                     .map(|t| t.owner.as_str())
             })
     }
@@ -588,7 +610,7 @@ impl Snapshot {
         let mut ancestors = Vec::new();
         let mut visited = HashSet::new();
         while let Some(queue) = self.threads.get(current) {
-            if queue.owner == VOICE_OWNER {
+            if queue.owner == HOST_OWNER {
                 break;
             }
             if !visited.insert(current) {
@@ -610,7 +632,7 @@ impl Snapshot {
     fn check_thread_capacity(&self, parent: &str) -> Result<(), String> {
         let root = self.root(parent)?;
         if self.threads.len() + self.child_admissions.len() >= MAX_THREADS
-            || (parent != VOICE_OWNER
+            || (parent != HOST_OWNER
                 && self
                     .threads
                     .keys()
@@ -1048,8 +1070,12 @@ impl OrchestrationQueue {
 
     fn read_snapshot(path: &Path) -> Result<Snapshot, String> {
         match fs::read(path) {
-            Ok(raw) => serde_json::from_slice(&raw)
-                .map_err(|error| format!("Decode orchestration queue: {error}")),
+            Ok(raw) => {
+                let mut snapshot: Snapshot = serde_json::from_slice(&raw)
+                    .map_err(|error| format!("Decode orchestration queue: {error}"))?;
+                snapshot.upgrade_legacy_owners();
+                Ok(snapshot)
+            }
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(Snapshot::default()),
             Err(error) => Err(format!("Read orchestration queue: {error}")),
         }
@@ -1071,6 +1097,7 @@ impl OrchestrationQueue {
                 return Ok(());
             }
         };
+        snapshot.upgrade_legacy_owners();
         let mut changed = false;
         for thread in snapshot.threads.values_mut() {
             let old_len = thread.messages.len();
@@ -1621,6 +1648,24 @@ impl OrchestrationQueue {
         })
     }
 
+    pub(super) fn pending_delegated_task_ids_for_owner(&self, owner: &str) -> Vec<String> {
+        let state = self.state.lock().unwrap();
+        let snapshot = &state.snapshot;
+        let waiting = snapshot.pending_child_parents().collect::<HashSet<_>>();
+        let mut ids = Vec::new();
+        for thread in snapshot.threads.values().filter(|t| t.owner == owner) {
+            for message in &thread.messages {
+                if message.owner == owner
+                    && message.is_delegation()
+                    && (message.status.is_pending() || waiting.contains(message.id.as_str()))
+                {
+                    ids.push(message.id.clone());
+                }
+            }
+        }
+        ids
+    }
+
     pub(super) fn pending_delegation_parents(&self) -> BTreeSet<String> {
         let state = self.state.lock().unwrap();
         let snapshot = &state.snapshot;
@@ -1629,7 +1674,7 @@ impl OrchestrationQueue {
             .threads
             .values()
             .filter(|thread| {
-                thread.owner != VOICE_OWNER
+                thread.owner != HOST_OWNER
                     && thread
                         .delegation_turns(&waiting)
                         .is_some_and(|(_, task)| task.projected_status(&waiting).is_pending())
@@ -1647,7 +1692,7 @@ impl OrchestrationQueue {
         let parent = snapshot
             .threads
             .get(conversation)
-            .filter(|thread| thread.owner != VOICE_OWNER)
+            .filter(|thread| thread.owner != HOST_OWNER)
             .map(|thread| DelegationOrigin {
                 thread_id: thread.owner.clone(),
                 agent_id: thread
@@ -1788,7 +1833,7 @@ impl OrchestrationQueue {
             .snapshot
             .child_admissions
             .get(thread)
-            .filter(|child| child.owner != VOICE_OWNER)
+            .filter(|child| child.owner != HOST_OWNER)
             .map(|child| child.owner.clone())
     }
 
@@ -1799,7 +1844,7 @@ impl OrchestrationQueue {
             .snapshot
             .threads
             .get(thread)
-            .filter(|queue| queue.owner != VOICE_OWNER)
+            .filter(|queue| queue.owner != HOST_OWNER)
             .map(|queue| queue.owner.clone())
     }
 
@@ -1938,7 +1983,7 @@ impl OrchestrationQueue {
         let queue = if voice_scope.is_some() {
             let queue = state.snapshot.threads.get(thread);
             if queue.is_none() {
-                state.snapshot.check_thread_capacity(VOICE_OWNER)?;
+                state.snapshot.check_thread_capacity(HOST_OWNER)?;
             }
             queue
         } else {
@@ -1997,7 +2042,7 @@ impl OrchestrationQueue {
                 .threads
                 .entry(thread.into())
                 .or_insert_with(|| ThreadQueue {
-                    owner: VOICE_OWNER.into(),
+                    owner: HOST_OWNER.into(),
                     scope: String::new(),
                     target_scope: None,
                     messages: Vec::new(),
@@ -2034,7 +2079,7 @@ impl OrchestrationQueue {
 
     pub(crate) fn list(&self, owner: &str, thread: &str) -> Result<Vec<QueuedMessage>, String> {
         let state = self.state.lock().unwrap();
-        let queue = if owner == VOICE_OWNER {
+        let queue = if owner == HOST_OWNER {
             state.snapshot.threads.get(thread)
         } else {
             Some(state.snapshot.thread(owner, thread)?)
@@ -2490,7 +2535,7 @@ impl OrchestrationQueue {
                 let _ = app_for_projection.emit("chat-delegation-changed", parents);
             }
         });
-        let (threads, interrupted_direct) = {
+        let (threads, interrupted_direct, interrupted_group_ops) = {
             let state = self.state.lock().unwrap();
             let queues = &state.snapshot.threads;
             let threads: Vec<_> = queues.keys().cloned().collect();
@@ -2504,7 +2549,17 @@ impl OrchestrationQueue {
                 })
                 .cloned()
                 .collect();
-            (threads, interrupted_direct)
+            let interrupted_group_ops: Vec<String> = queues
+                .values()
+                .flat_map(|q| &q.messages)
+                .filter(|job| {
+                    job.owner == super::orchestration::BOT_EVENT_OWNER
+                        && crate::bots::group_mentions::is_bot_group_operation_id(&job.id)
+                        && job.status == QueueStatus::Interrupted
+                })
+                .map(|job| job.id.clone())
+                .collect();
+            (threads, interrupted_direct, interrupted_group_ops)
         };
         if let Some(bots) = crate::bots::try_service(app) {
             for job in interrupted_direct {
@@ -2512,6 +2567,9 @@ impl OrchestrationQueue {
                     eprintln!("[bots] recover direct round: {error}");
                 }
             }
+        }
+        for op_id in interrupted_group_ops {
+            crate::bots::groups::on_queue_settled(app, &op_id);
         }
         for thread in threads {
             self.start_worker(app, &thread);
@@ -2547,7 +2605,7 @@ impl OrchestrationQueue {
                 .snapshot
                 .threads
                 .get(child_thread_id)
-                .filter(|q| q.owner != VOICE_OWNER)
+                .filter(|q| q.owner != HOST_OWNER)
             else {
                 return;
             };
@@ -2642,7 +2700,7 @@ impl OrchestrationQueue {
             return Ok(());
         }
         if !self.contains_thread(parent) {
-            self.reclaim_thread_capacity(app, VOICE_OWNER).await?;
+            self.reclaim_thread_capacity(app, HOST_OWNER).await?;
         }
         let request = format!("question-wake:{parent}:{interaction_id}");
         let scope =
@@ -2663,7 +2721,14 @@ impl OrchestrationQueue {
         Ok(())
     }
 
-    pub(crate) fn on_child_question_resolved(&self, _app: &AppHandle, interaction_id: &str) {
+    pub(crate) fn on_child_question_resolved(&self, app: &AppHandle, interaction_id: &str) {
+        if let Some(app_state) = app.try_state::<crate::state::AppState>() {
+            app_state
+                .chat_runtime()
+                .retract_steering_matching(|conv_id, message| {
+                    message.id == question_wake_message_id(conv_id, interaction_id)
+                });
+        }
         let mut state = self.state.lock().unwrap();
         let has_match = state
             .snapshot
@@ -3247,6 +3312,7 @@ impl OrchestrationQueue {
                 }
             }
             let mut rejected_direct = None;
+            let mut rejected_group_op = None;
             let sent = send_automation_with_inputs(
                 app,
                 thread,
@@ -3261,8 +3327,12 @@ impl OrchestrationQueue {
                     let Some(id) = id else { return Ok(None) };
                     let authorized = super::storage::load_conversation(app, thread)
                         .and_then(|target| self.check_delivery(app, &id, &target));
-                    if authorized.is_err() && id.starts_with(crate::bots::direct::PREFIX) {
-                        rejected_direct = Some(id.clone());
+                    if authorized.is_err() {
+                        if id.starts_with(crate::bots::direct::PREFIX) {
+                            rejected_direct = Some(id.clone());
+                        } else if crate::bots::group_mentions::is_bot_group_operation_id(&id) {
+                            rejected_group_op = Some(id.clone());
+                        }
                     }
                     self.claim_for_reservation(
                         thread,
@@ -3302,6 +3372,8 @@ impl OrchestrationQueue {
             } else if let Some(id) = rejected_direct {
                 let _admission = crate::bots::direct::admission_lock(app).await;
                 crate::bots::direct::finish_round(app, &id);
+            } else if let Some(id) = rejected_group_op {
+                crate::bots::groups::on_queue_settled(app, &id);
             }
             self.wake_parents(app);
         }
@@ -3335,7 +3407,7 @@ impl OrchestrationQueue {
                         .find(|job| job.status == QueueStatus::Running && job.id == message.id)
                 })
                 .map(|job| {
-                    job.owner != VOICE_OWNER
+                    job.owner != HOST_OWNER
                         && (job.owner != QUESTION_WAKE_OWNER || !ancestors.is_empty())
                 });
             let workspace_only = queued_by_chat == Some(true)
@@ -3687,14 +3759,7 @@ const COMPLETION_SUFFIX: &str = " has ended. Read task_status for the result.";
 
 /// Older wakes have no source field, but their persisted message ID is derived from the task.
 pub(super) fn local_completion_task_id<'a>(id: &str, content: &'a str) -> Option<&'a str> {
-    let line = content
-        .strip_prefix(LOCAL_COMPLETION_PREFIX)?
-        .lines()
-        .next()?;
-    let task = line
-        .strip_suffix(COMPLETION_SUFFIX)
-        .or_else(|| line.strip_suffix(" has ended."))?;
-    (completion_message_id(task) == id).then_some(task)
+    kivio_chat_core::util::local_completion_task_id(id, content)
 }
 
 fn validate_text(text: &str) -> Result<(), String> {
@@ -3730,6 +3795,7 @@ pub(crate) mod tests {
 
     #[test]
     fn only_host_remote_mail_can_carry_a_large_original_and_reply() {
+        crate::host_wiring::install_all_hosts();
         let remote = "msg_peer_12345678-1234-8234-9234-123456789abc";
         let local = "msg_peer_12345678-1234-4234-9234-123456789abc";
         let body = "文".repeat(16 * 1024);
@@ -3743,6 +3809,7 @@ pub(crate) mod tests {
 
     #[test]
     fn child_admission_resumes_with_one_identity_and_publishes_its_task_atomically() {
+        crate::host_wiring::install_all_hosts();
         let dir = tempfile::tempdir().unwrap();
         let queue = OrchestrationQueue::load(dir.path()).unwrap();
         let task = |options: &str, message_id: &str| ChildTask {
@@ -4378,7 +4445,7 @@ pub(crate) mod tests {
             .unwrap();
         let (voice, _) = queue
             .save_submission(
-                VOICE_OWNER,
+                HOST_OWNER,
                 "child",
                 "different issuer",
                 None,
@@ -4409,7 +4476,7 @@ pub(crate) mod tests {
             QueueStatus::Queued
         );
         assert_eq!(
-            queue.get(VOICE_OWNER, &voice.id).unwrap().status,
+            queue.get(HOST_OWNER, &voice.id).unwrap().status,
             QueueStatus::Queued
         );
         assert!(queue
@@ -4572,13 +4639,13 @@ pub(crate) mod tests {
         let directory = root.path().join("orchestration");
         let guard = ServerOwnershipGuard::acquire(root.path()).unwrap();
         let owner = crate::host::AppHandle::new(root.path().to_owned());
-        crate::host::lifecycle::install_host_work(&owner, root.path(), Some(&guard)).unwrap();
+        crate::host_lifecycle::install_host_work(&owner, root.path(), Some(&guard)).unwrap();
         let queue = owner.state::<OrchestrationQueue>();
         let message = start_claimed_message(&queue);
         let before = fs::read(directory.join(FILE_NAME)).unwrap();
         for _ in 0..2 {
             let desktop = crate::host::AppHandle::new(root.path().to_owned());
-            crate::host::lifecycle::install_host_work(&desktop, root.path(), None).unwrap();
+            crate::host_lifecycle::install_host_work(&desktop, root.path(), None).unwrap();
             assert!(desktop.try_state::<OrchestrationQueue>().is_none());
             assert_eq!(before, fs::read(directory.join(FILE_NAME)).unwrap());
         }
@@ -5056,7 +5123,7 @@ pub(crate) mod tests {
             .unwrap();
         let voice = queue
             .admit_child(
-                VOICE_OWNER,
+                HOST_OWNER,
                 "",
                 None,
                 Some(ChildTask {
@@ -5543,6 +5610,158 @@ pub(crate) mod tests {
             .unwrap();
         assert!(settled.is_delegation());
         assert!(settled.wakes_parent());
+    }
+
+    #[tokio::test]
+    async fn resolved_child_question_retracts_pending_mailbox_steer_and_queued_wake() {
+        use crate::chat::agent::SteeringMessage;
+        use crate::host::{AppHandle, Manager};
+
+        let dir = tempfile::tempdir().unwrap();
+        let app = AppHandle::new(dir.path().to_path_buf());
+        let state = crate::state::test_app_state();
+        let queue = OrchestrationQueue::load(dir.path()).unwrap();
+        app.manage(state);
+        app.manage(queue);
+
+        let app_state = app.state::<crate::state::AppState>();
+        let queue = app.state::<OrchestrationQueue>();
+
+        // 1. Start an active generation on parent and inject both a child-question mailbox steer
+        //    and an unrelated user steer.
+        let (generation, run_id) = app_state
+            .chat_runtime()
+            .admit_reply("parent_conv", |_| "run_parent".into())
+            .unwrap();
+        let interaction_id = "ask_42";
+        let q_steer_id = question_wake_message_id("parent_conv", interaction_id);
+        assert!(app_state.chat_runtime().push_steering(
+            "parent_conv",
+            SteeringMessage::new(q_steer_id.clone(), "Child asked a question").unwrap(),
+        ));
+        assert!(app_state.chat_runtime().push_steering(
+            "parent_conv",
+            SteeringMessage::new("user_steer_1".into(), "Keep working").unwrap(),
+        ));
+
+        // 2. Also queue a fallback question wake in OrchestrationQueue for the same interaction.
+        let scope = format!("{QUESTION_SCOPE_PREFIX}grant_1:child_1:task_1:{interaction_id}");
+        let (queued_wake, _) = queue
+            .save_submission(
+                QUESTION_WAKE_OWNER,
+                "parent_conv",
+                "Child asked a question",
+                Some("question-wake:parent_conv:ask_42"),
+                Some(scope),
+                QueueStatus::Queued,
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(queued_wake.status, QueueStatus::Queued);
+
+        // 3. User answers the child's question directly -> on_child_question_resolved must retract
+        //    the stale question mailbox steer (preserving unrelated steers) AND cancel the queued wake.
+        queue.on_child_question_resolved(&app, interaction_id);
+
+        let remaining = app_state
+            .chat_runtime()
+            .take_steering_for_generation("parent_conv", generation);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "user_steer_1");
+
+        let wake_after = queue.get(QUESTION_WAKE_OWNER, &queued_wake.id).unwrap();
+        assert_eq!(wake_after.status, QueueStatus::Cancelled);
+
+        app_state
+            .chat_runtime()
+            .finish_reply_generation("parent_conv", &run_id, generation);
+    }
+
+    #[tokio::test]
+    async fn parent_stop_cascades_cancellation_to_active_orchestration_children() {
+        use crate::chat::repository::{repository, ConversationRepository};
+        use crate::host::{AppHandle, Manager};
+
+        let dir = tempfile::tempdir().unwrap();
+        let app = AppHandle::new(dir.path().to_path_buf());
+        let state = crate::state::test_app_state();
+        let queue = OrchestrationQueue::load(dir.path()).unwrap();
+        app.manage(state);
+        app.manage(queue);
+        app.manage(ConversationRepository::default());
+
+        let parent = serde_json::from_value(serde_json::json!({
+            "id": "conv_parent_stop",
+            "title": "Parent",
+            "provider_id": "",
+            "model": "",
+            "messages": [],
+            "created_at": 1,
+            "updated_at": 1
+        }))
+        .unwrap();
+        repository(&app).create(&app, parent).await.unwrap();
+
+        let queue = app.state::<OrchestrationQueue>();
+        let admitted = queue
+            .admit_child(
+                "conv_parent_stop",
+                "scope_1",
+                None,
+                Some(ChildTask {
+                    text: "Run slow analysis".into(),
+                    request_id: Some("req_child_1".into()),
+                    options: "{}".into(),
+                    wake_grant: Some("grant_parent".into()),
+                    inputs: Default::default(),
+                    dispatch: None,
+                }),
+            )
+            .unwrap();
+        let child = serde_json::from_value(serde_json::json!({
+            "id": admitted.id,
+            "title": "Child",
+            "provider_id": "",
+            "model": "",
+            "messages": [],
+            "created_at": 1,
+            "updated_at": 1
+        }))
+        .unwrap();
+        repository(&app).create(&app, child).await.unwrap();
+        let published = queue
+            .publish_child(&admitted, None, None)
+            .unwrap()
+            .expect("published child task");
+
+        let app_state = app.state::<crate::state::AppState>();
+        let (child_gen, child_run_id) = app_state
+            .chat_runtime()
+            .admit_reply(&admitted.id, |_| "run_child".into())
+            .unwrap();
+        let pending_before = queue.pending_delegated_task_ids_for_owner("conv_parent_stop");
+        assert_eq!(pending_before, vec![published.id.clone()]);
+
+        // User cancels the parent conversation -> must cascade cancel to delegated child task!
+        crate::chat::commands::interaction::chat_cancel_stream(
+            app.clone(),
+            "conv_parent_stop".into(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let child_task = queue.get("conv_parent_stop", &published.id).unwrap();
+        assert_eq!(child_task.status, QueueStatus::Cancelled);
+        assert!(child_task.wake_grant.is_none());
+        assert!(queue
+            .pending_delegated_task_ids_for_owner("conv_parent_stop")
+            .is_empty());
+
+        app_state
+            .chat_runtime()
+            .finish_reply_generation(&admitted.id, &child_run_id, child_gen);
     }
 }
 

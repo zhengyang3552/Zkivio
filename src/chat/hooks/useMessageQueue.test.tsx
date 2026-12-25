@@ -3,6 +3,8 @@ import { renderHook, act } from '@testing-library/react'
 import { describe, expect, it, vi, beforeEach } from 'vitest'
 import { useMessageQueue } from './useMessageQueue'
 import { chatApi } from '../api'
+import { draftKey, getComposerDraft, resetComposerDraftsForTests, setComposerDraft } from '../composerDraft'
+import { hasActiveComposerForDraft, mergeTextIntoComposerDraft, onComposerTextInsert } from '../composerInsert'
 import type { Conversation, PendingAttachment } from '../types'
 
 vi.mock('../api', async (importOriginal) => ({
@@ -133,6 +135,38 @@ describe('useMessageQueue', () => {
     await act(async () => { await result.current.settleAfterRun('conv-1', conversation) })
     expect(onSendMessage).not.toHaveBeenCalled()
     expect(result.current.queued['conv-1']).toBeUndefined()
+  })
+
+  it('sendWhileRunning respects mode=steer when steering is available and falls back to queue otherwise', async () => {
+    const { result } = setup()
+    await act(async () => {
+      result.current.commands.sendWhileRunning(conversation, '立刻改方向', [], undefined, {
+        mode: 'steer',
+        canSteer: true,
+      })
+    })
+    expect(mockSteer).toHaveBeenCalledTimes(1)
+    expect(mockSteer).toHaveBeenCalledWith('conv-1', result.current.queued['conv-1'][0].id, '立刻改方向', [])
+    expect(result.current.queued['conv-1'][0].steering).toBe(true)
+
+    mockSteer.mockClear()
+    await act(async () => {
+      result.current.commands.sendWhileRunning(conversation, '不支持引导时排队', [], undefined, {
+        mode: 'steer',
+        canSteer: false,
+      })
+    })
+    expect(mockSteer).not.toHaveBeenCalled()
+    expect(result.current.queued['conv-1'][1]).toMatchObject({ content: '不支持引导时排队', steering: false })
+
+    await act(async () => {
+      result.current.commands.sendWhileRunning(conversation, '明确排队', [], undefined, {
+        mode: 'queue',
+        canSteer: true,
+      })
+    })
+    expect(mockSteer).not.toHaveBeenCalled()
+    expect(result.current.queued['conv-1'][2]).toMatchObject({ content: '明确排队', steering: false })
   })
 
   it.each(['steer', 'followUp'] as const)('deferred skill %s preserves the original task and attachments for normal sending', async (kind) => {
@@ -646,4 +680,49 @@ it('consumes a cancelled compact without requeuing or automatically sending late
   await act(async () => { await result.current.drain(conversation) })
   expect(onSendMessage).not.toHaveBeenCalled()
   expect(result.current.queued[conversation.id].map((m) => m.content)).toEqual(['later work'])
+})
+
+it('attaches conversationId on restoreClearedQueue and restores background conversation drafts without polluting active composer', () => {
+  resetComposerDraftsForTests()
+  const activeListener = vi.fn()
+  const unsub = onComposerTextInsert(activeListener, draftKey('conv-active'))
+  setComposerDraft(draftKey('conv-active'), { input: 'active draft', quotes: [], attachments: [] })
+  setComposerDraft(draftKey('conv-bg'), { input: 'existing bg', quotes: [], attachments: [] })
+  try {
+    let currentConversationId = 'conv-active'
+    const { result } = renderHook(() => useMessageQueue({
+      onSendMessage: vi.fn().mockResolvedValue(true),
+      onRestoreToComposer: (message) => {
+        const targetId = message.conversationId
+        if (targetId && (targetId !== currentConversationId || !hasActiveComposerForDraft(draftKey(targetId)))) {
+          mergeTextIntoComposerDraft(draftKey(targetId), message.content, message.attachments, message.botDirectReply)
+        }
+      },
+    }))
+
+    act(() => {
+      result.current.enqueue('conv-bg', 'queued follow-up', [])
+      result.current.restoreClearedQueue('conv-bg', ['queued follow-up'])
+    })
+
+    expect(result.current.queued['conv-bg']).toBeUndefined()
+    expect(activeListener).not.toHaveBeenCalled()
+    expect(getComposerDraft(draftKey('conv-active'))?.input).toBe('active draft')
+    expect(getComposerDraft(draftKey('conv-bg'))?.input).toBe('existing bg queued follow-up')
+
+    // Also verify restoreToComposer carries conversationId when restoring while viewing another conversation.
+    currentConversationId = 'conv-other'
+    let queuedId = ''
+    act(() => {
+      queuedId = result.current.enqueue('conv-bg', 'manual restore', [])!.id
+    })
+    act(() => {
+      result.current.restoreToComposer('conv-bg', queuedId)
+    })
+    expect(getComposerDraft(draftKey('conv-bg'))?.input).toBe('existing bg queued follow-up manual restore')
+    expect(getComposerDraft(draftKey('conv-other'))).toBeUndefined()
+  } finally {
+    unsub()
+    resetComposerDraftsForTests()
+  }
 })

@@ -1,0 +1,48 @@
+[package]
+name = "kivio-im"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+workspace = "../../src-tauri"
+
+[dependencies]
+kivio-host-core = { workspace = true }
+kivio-agent-sdk = { workspace = true }
+aes = { workspace = true }
+aes-gcm = { workspace = true }
+base64 = { workspace = true }
+bytes = { workspace = true }
+chrono = { workspace = true }
+futures = { workspace = true }
+image = { workspace = true }
+mime_guess = { workspace = true }
+parking_lot = { workspace = true }
+percent-encoding = { workspace = true }
+prost = { workspace = true }
+qrcode = { workspace = true }
+rand = { workspace = true }
+regex = { workspace = true }
+reqwest = { workspace = true }
+ring = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util", "net", "process"] }
+tokio-tungstenite = { workspace = true }
+tokio-util = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }
+axum-server = { workspace = true }
+http = { workspace = true }
+rcgen = { workspace = true }
+tokio = { workspace = true, features = ["test-util", "rt-multi-thread"] }
+zip = { workspace = true }

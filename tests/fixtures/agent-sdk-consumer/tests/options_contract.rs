@@ -120,7 +120,7 @@ async fn planning_keeps_all_options_and_the_callers_tool_choice() {
         assert_eq!(bodies[0]["vendor"], json!({"effort": "call"}));
         if choice == ToolChoice::None {
             assert!(bodies[0].get("tools").is_none());
-            assert_eq!(bodies[0]["tool_choice"], "none");
+            assert!(bodies[0].get("tool_choice").is_none());
         } else {
             assert_eq!(bodies[0]["tools"], json!([{"type": "web_search"}]));
         }
@@ -152,7 +152,7 @@ async fn plain_answer_preserves_the_callers_tool_prohibition() {
     assert!(calls[0].tools.is_empty());
     let bodies = model.bodies.lock().unwrap();
     assert!(bodies[0].get("tools").is_none());
-    assert_eq!(bodies[0]["tool_choice"], "none");
+    assert!(bodies[0].get("tool_choice").is_none());
 }
 
 #[tokio::test]
@@ -237,7 +237,7 @@ async fn recovery_forces_no_tools_and_retains_options_after_completed_tool_work(
     assert!(calls[2].tools.is_empty());
     let bodies = model.bodies.lock().unwrap();
     assert!(bodies[2].get("tools").is_none());
-    assert_eq!(bodies[2]["tool_choice"], "none");
+    assert!(bodies[2].get("tool_choice").is_none());
 }
 
 #[tokio::test]
@@ -376,5 +376,5 @@ async fn tool_prohibition_disables_native_search_even_when_capabilities_are_fals
     assert_eq!(calls.len(), 1);
     let bodies = model.bodies.lock().unwrap();
     assert!(bodies[0].get("tools").is_none());
-    assert_eq!(bodies[0]["tool_choice"], "none");
+    assert!(bodies[0].get("tool_choice").is_none());
 }

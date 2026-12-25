@@ -1,5 +1,6 @@
+import { environmentCapabilities, subscribeEnvironmentCapabilities } from '../../api/environmentView'
 import { isRemoteWebSession } from '../../api/remoteBridge'
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type MouseEvent, type MutableRefObject, type ReactNode } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type MouseEvent, type MutableRefObject, type ReactNode } from 'react'
 import {
   CheckCircle2,
   ChevronDown,
@@ -30,6 +31,12 @@ import {
   type ImTestResult,
 } from '../../api/imContracts'
 import { Button, IconButton } from '../../components/Button'
+import {
+  consumeEscapeConsumedFlag,
+  consumeTopEscape,
+  hasActiveEscapeOverlay,
+  pushDialogEscape,
+} from '../../components/escapeStack'
 import type { Lang } from '../../components/i18n'
 import { Input, Select, TextArea, Toggle } from '../public/controls'
 import { getPlatform } from '../utils'
@@ -205,6 +212,11 @@ export function ImChannelModal({
 }) {
   const zh = lang === 'zh'
   const remoteWeb = isRemoteWebSession()
+  const envCapabilities = useSyncExternalStore(
+    subscribeEnvironmentCapabilities,
+    environmentCapabilities,
+    environmentCapabilities,
+  )
   const isEditing = Boolean(editing)
   const editingId = editing?.id
   const editingRef = useRef(editing)
@@ -274,6 +286,15 @@ export function ImChannelModal({
     formGenRef.current++
   }, [])
 
+  const invalidateConnectionTest = useCallback(() => {
+    formGenRef.current++
+    setTesting(false)
+    setTestResult(null)
+  }, [])
+
+  const dialogOrderRef = useRef(0)
+  const handleCloseRef = useRef<() => void>(() => {})
+
   const resetQr = () => {
     stopQrPolling(qrGenRef, qrTimerRef)
     setQr({ status: 'idle' })
@@ -284,11 +305,24 @@ export function ImChannelModal({
     const node = dialogRef.current
     if (!open || !node) return
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null
-    if (!node.open) node.showModal()
+    if (!node.open) {
+      if (typeof node.showModal === 'function') node.showModal()
+      else node.setAttribute('open', '')
+    }
+    const { order, dispose } = pushDialogEscape(() => {
+      if (node.querySelector('[data-own-escape]')) return false
+      handleCloseRef.current()
+      return true
+    })
+    dialogOrderRef.current = order
     return () => {
+      dispose()
       stopQrPolling(qrGenRef, qrTimerRef)
       invalidateForm()
-      if (node.open) node.close()
+      if (node.open) {
+        if (typeof node.close === 'function') node.close()
+        else node.removeAttribute('open')
+      }
       if (previous?.isConnected) previous.focus()
     }
   }, [open, invalidateForm])
@@ -369,6 +403,7 @@ export function ImChannelModal({
     formGenRef.current++
     onClose()
   }
+  handleCloseRef.current = handleClose
 
   const addSenderTokens = (raw: string) => {
     if (!raw.trim()) return
@@ -404,9 +439,9 @@ export function ImChannelModal({
               : await api.imPollFeishuQr(started.sessionId)
           if (qrGenRef.current !== generation) return
           if (polled.status === 'confirmed') {
+            invalidateConnectionTest()
             setQr({ status: 'confirmed' })
             setFormError(null)
-            setTestResult(null)
             if (platform === 'wechat' && polled.secrets) {
               setWechatSecrets(polled.secrets)
               if (polled.platformOptions) setWechatOptions(polled.platformOptions)
@@ -460,7 +495,7 @@ export function ImChannelModal({
   if (!open) return null
 
   const meta = getImPlatformMeta(platform)
-  const macUnavailable = meta.macOnly && (remoteWeb || !isTauriRuntime() || getPlatform() !== 'macos')
+  const macUnavailable = meta.macOnly && (remoteWeb || !envCapabilities.hostPhysicalTools || !isTauriRuntime() || getPlatform() !== 'macos')
   const guide = macUnavailable
     ? (zh ? '请在 Mac 本机的 Kivio Desktop 中配置 iMessage 并申请权限。' : 'Set up iMessage and request access in Kivio Desktop on your Mac.')
     : (zh ? meta.zhGuide : meta.enGuide)
@@ -689,6 +724,15 @@ export function ImChannelModal({
       aria-label={isEditing ? (zh ? '编辑消息渠道' : 'Edit IM Channel') : zh ? '接入外部消息渠道' : 'Connect IM Channel'}
       onCancel={(e) => {
         e.preventDefault()
+        if (consumeEscapeConsumedFlag()) return
+        if (
+          e.currentTarget.querySelector('[data-own-escape]') ||
+          hasActiveEscapeOverlay(dialogOrderRef.current)
+        ) {
+          consumeTopEscape(dialogOrderRef.current)
+          consumeEscapeConsumedFlag()
+          return
+        }
         handleClose()
       }}
       onPointerDown={(event) => {
@@ -699,7 +743,6 @@ export function ImChannelModal({
         backdropPointerDownRef.current = false
       }}
       onKeyDown={(e) => {
-        e.stopPropagation()
         if (!e.defaultPrevented && (e.metaKey || e.ctrlKey) && e.key === 'Enter') {
           e.preventDefault()
           void handleSave()
@@ -837,6 +880,7 @@ export function ImChannelModal({
                     onChange={(value) => {
                     const domain = value === 'lark' ? 'lark' : 'feishu'
                     if (domain === feishuDomain) return
+                    invalidateConnectionTest()
                     setFeishuDomain(domain)
                     resetQr()
                   }}
@@ -862,14 +906,14 @@ export function ImChannelModal({
                   id={fieldId + '-app-id'}
                   label="App ID"
                   value={appId}
-                  onChange={setAppId}
+                  onChange={(value) => { invalidateConnectionTest(); setAppId(value) }}
                   placeholder={savedPlaceholder ?? 'App ID (cli_...)'}
                 />
                 <CredentialInput
                   id={fieldId + '-app-secret'}
                   label="App Secret"
                   value={appSecret}
-                  onChange={setAppSecret}
+                  onChange={(value) => { invalidateConnectionTest(); setAppSecret(value) }}
                   placeholder={savedPlaceholder ?? 'App Secret'}
                   secret
                 />
@@ -883,14 +927,14 @@ export function ImChannelModal({
                 id={fieldId + '-wecom-bot-id'}
                 label="Bot ID"
                 value={wecomBotId}
-                onChange={setWecomBotId}
+                onChange={(value) => { invalidateConnectionTest(); setWecomBotId(value) }}
                 placeholder={savedPlaceholder ?? 'Bot ID (aibv...)'}
               />
               <CredentialInput
                 id={fieldId + '-wecom-secret'}
                 label="Secret"
                 value={wecomSecret}
-                onChange={setWecomSecret}
+                onChange={(value) => { invalidateConnectionTest(); setWecomSecret(value) }}
                 placeholder={savedPlaceholder ?? 'Secret'}
                 secret
               />
@@ -955,14 +999,14 @@ export function ImChannelModal({
                   id={fieldId + '-app-id'}
                   label="App ID"
                   value={appId}
-                  onChange={setAppId}
+                  onChange={(value) => { invalidateConnectionTest(); setAppId(value) }}
                   placeholder={savedPlaceholder ?? 'QQ Bot App ID'}
                 />
                 <CredentialInput
                   id={fieldId + '-app-secret'}
                   label="App Secret"
                   value={appSecret}
-                  onChange={setAppSecret}
+                  onChange={(value) => { invalidateConnectionTest(); setAppSecret(value) }}
                   placeholder={savedPlaceholder ?? 'App Secret'}
                   secret
                 />
@@ -974,7 +1018,7 @@ export function ImChannelModal({
                 <Toggle
                   ariaLabel={zh ? '使用沙箱环境' : 'Sandbox mode'}
                   checked={qqSandbox}
-                  onChange={setQqSandbox}
+                  onChange={(value) => { invalidateConnectionTest(); setQqSandbox(value) }}
                 />
               </SettingRow>
             </div>
@@ -986,14 +1030,14 @@ export function ImChannelModal({
                 id={fieldId + '-app-id'}
                 label="Client ID (AppKey)"
                 value={appId}
-                onChange={setAppId}
+                onChange={(value) => { invalidateConnectionTest(); setAppId(value) }}
                 placeholder={savedPlaceholder ?? 'Client ID'}
               />
               <CredentialInput
                 id={fieldId + '-app-secret'}
                 label="Client Secret (AppSecret)"
                 value={appSecret}
-                onChange={setAppSecret}
+                onChange={(value) => { invalidateConnectionTest(); setAppSecret(value) }}
                 placeholder={savedPlaceholder ?? 'Client Secret'}
                 secret
               />
@@ -1005,7 +1049,7 @@ export function ImChannelModal({
               id={fieldId + '-server-url'}
               label={zh ? serverField.zhLabel : serverField.enLabel}
               value={serverUrl}
-              onChange={setServerUrl}
+              onChange={(value) => { invalidateConnectionTest(); setServerUrl(value) }}
               placeholder={serverField.placeholder}
               required
             />
@@ -1016,7 +1060,7 @@ export function ImChannelModal({
               id={fieldId + '-bot-token'}
               label={botTokenLabel}
               value={botToken}
-              onChange={setBotToken}
+              onChange={(value) => { invalidateConnectionTest(); setBotToken(value) }}
               placeholder={botTokenPlaceholder}
               required={requiresNewToken}
               secret
@@ -1028,7 +1072,7 @@ export function ImChannelModal({
               id={fieldId + '-app-token'}
               label={appTokenLabel}
               value={appToken}
-              onChange={setAppToken}
+              onChange={(value) => { invalidateConnectionTest(); setAppToken(value) }}
               placeholder={savedPlaceholder ?? 'xapp-...'}
               required={requiresNewToken}
               secret
@@ -1043,7 +1087,10 @@ export function ImChannelModal({
                   ariaLabel={zh ? '发送服务' : 'Send Service'}
                   value={imessageService}
                   onChange={(value) => {
-                    if (value === 'iMessage' || value === 'SMS') setImessageService(value)
+                    if (value === 'iMessage' || value === 'SMS') {
+                      invalidateConnectionTest()
+                      setImessageService(value)
+                    }
                   }}
                   options={[
                     { value: 'iMessage', label: 'iMessage' },
@@ -1275,12 +1322,16 @@ export function ImChannelModal({
               <div className="flex items-center justify-between gap-3">
                 <div>
                   <div className="font-medium text-[var(--text)]">
-                    {zh ? '主动推送定时任务与待拍板事项' : 'Proactive Push (Schedules & NeedsYou)'}
+                    {zh ? '主动推送' : 'Proactive Push'}
                   </div>
                   <p className="m-0 mt-0.5 text-[11px] text-[var(--text-muted)]">
-                    {zh
-                      ? '当 Bot 的定时任务完成或有事项需要你拍板时，主动推送到此 IM。'
-                      : 'Pushes completed schedules and NeedsYou items to this IM channel.'}
+                    {platform === 'qq'
+                      ? (zh
+                        ? '推送 Bot 协作唤醒后发给你的消息、定时任务结果和待拍板事项。'
+                        : 'Pushes user-facing messages from Bot collaboration, scheduled results and NeedsYou items.')
+                      : (zh
+                        ? '推送定时任务结果和待拍板事项。'
+                        : 'Pushes scheduled results and NeedsYou items.')}
                   </p>
                 </div>
                 <Toggle

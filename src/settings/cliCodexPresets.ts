@@ -5,7 +5,7 @@
  */
 
 export const CODEX_CUSTOM_PRESET_ID = 'custom' as const
-export const CODEX_CUSTOM_PRESET_MODEL = 'gpt-6.2-astra'
+export const CODEX_CUSTOM_PRESET_MODEL = 'gpt-6.3-astra'
 
 export type CodexPresetId =
   | typeof CODEX_CUSTOM_PRESET_ID

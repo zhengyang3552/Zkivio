@@ -45,8 +45,14 @@ pub(crate) async fn run_tool_round(
     state.generated_api_messages.push(assistant_message);
     let mut task_records = planned.tool_calls.iter().filter_map(|call| {
         let tool = match_tool_call(&state.tools, &call.function_name)?;
-        (tool.checkpoint_before_dispatch && call.arguments_parse_error.is_none())
-            .then(|| pending_tool_record(tool, call, round))
+        if call.arguments_parse_error.is_some() {
+            return None;
+        }
+        let (resolved_tool, resolved_call) =
+            env.executor.resolve_tool_call(tool, call.clone()).ok()?;
+        resolved_tool
+            .checkpoint_before_dispatch
+            .then(|| pending_tool_record(&resolved_tool, &resolved_call, round))
     });
     if let Some(first) = task_records
         .next()
@@ -166,9 +172,9 @@ impl ToolMessages {
     }
 }
 
-struct ExecutableToolCall<'a> {
+struct ExecutableToolCall {
     call: PendingToolCall,
-    tool: &'a ToolDefinition,
+    tool: ToolDefinition,
 }
 
 pub fn visible_tool_segment_calls(
@@ -217,12 +223,12 @@ pub async fn execute_tool_round(
 
     let mut response_messages = ToolMessages::default();
     let mut tool_records = Vec::new();
-    let mut parallel_batch: Vec<ExecutableToolCall<'_>> = Vec::new();
+    let mut parallel_batch: Vec<ExecutableToolCall> = Vec::new();
     let mut stopped = false;
 
     let mut tool_calls = tool_calls.into_iter();
     while let Some(tool_call) = tool_calls.next() {
-        let Some(tool) = match_tool_call(tools, &tool_call.function_name) else {
+        let Some(declared_tool) = match_tool_call(tools, &tool_call.function_name) else {
             if flush_parallel_batch(
                 &mut parallel_batch,
                 &mut response_messages,
@@ -294,15 +300,24 @@ pub async fn execute_tool_round(
                 );
                 break;
             }
-            let result = invalid_tool_arguments_result(host, &ctx, &tool_call, tool, error);
+            let result =
+                invalid_tool_arguments_result(host, &ctx, &tool_call, declared_tool, error);
             push_tool_execution_result(result, &mut response_messages, &mut tool_records);
             continue;
         }
 
-        if tool.parallel_safe {
+        // Resolve virtual tool protocols (e.g. `write tool://<name>`) before batching so
+        // `parallel_safe` follows the target tool's metadata rather than the transport's.
+        let (resolved_tool, resolved_call) =
+            match executor.resolve_tool_call(declared_tool, tool_call.clone()) {
+                Ok(pair) => pair,
+                Err(_) => (declared_tool.clone(), tool_call),
+            };
+
+        if resolved_tool.parallel_safe {
             parallel_batch.push(ExecutableToolCall {
-                call: tool_call,
-                tool,
+                call: resolved_call,
+                tool: resolved_tool,
             });
             if parallel_batch.len() >= MAX_PARALLEL_TOOL_CALLS_PER_ROUND {
                 if flush_parallel_batch(
@@ -345,7 +360,7 @@ pub async fn execute_tool_round(
                 host,
                 &ctx,
                 tools,
-                tool_call,
+                resolved_call,
                 &mut response_messages,
                 &mut tool_records,
             );
@@ -359,7 +374,8 @@ pub async fn execute_tool_round(
             );
             break;
         }
-        let result = execute_serial_tool_call(host, executor, &ctx, tool, tool_call).await;
+        let result =
+            execute_serial_tool_call(host, executor, &ctx, &resolved_tool, resolved_call).await;
         if push_tool_execution_result(result, &mut response_messages, &mut tool_records) {
             stopped = true;
             push_cancelled_tool_calls(
@@ -416,7 +432,7 @@ fn push_tool_execution_result(
 }
 
 async fn flush_parallel_batch(
-    batch: &mut Vec<ExecutableToolCall<'_>>,
+    batch: &mut Vec<ExecutableToolCall>,
     response_messages: &mut ToolMessages,
     tool_records: &mut Vec<AgentToolCall>,
     host: &super::context::AgentContext<'_>,
@@ -441,7 +457,7 @@ async fn flush_parallel_batch(
                     host,
                     ctx,
                     &item.call,
-                    Some(item.tool),
+                    Some(&item.tool),
                     response_messages.failure.as_ref(),
                 );
                 push_tool_execution_result(result, response_messages, tool_records);
@@ -456,7 +472,7 @@ async fn execute_parallel_chunk(
     host: &super::context::AgentContext<'_>,
     executor: &Arc<dyn ToolExecutor>,
     ctx: &ToolRoundContext<'_>,
-    chunk: &mut [ExecutableToolCall<'_>],
+    chunk: &mut [ExecutableToolCall],
 ) -> Vec<ToolExecutionResult> {
     // join_all preserves input order and drives the whole chunk concurrently,
     // so the batch width can be anything up to MAX_PARALLEL_TOOL_CALLS_PER_ROUND
@@ -473,9 +489,9 @@ async fn execute_parallel_tool_call(
     host: &super::context::AgentContext<'_>,
     executor: &Arc<dyn ToolExecutor>,
     ctx: &ToolRoundContext<'_>,
-    item: &ExecutableToolCall<'_>,
+    item: &ExecutableToolCall,
 ) -> ToolExecutionResult {
-    execute_tool_call_result(host, executor, ctx, item.tool, item.call.clone()).await
+    execute_tool_call_result(host, executor, ctx, &item.tool, item.call.clone()).await
 }
 
 async fn execute_serial_tool_call(

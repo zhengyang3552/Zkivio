@@ -25,9 +25,12 @@ use serde::{Deserialize, Serialize};
 use tauri_plugin_shell::ShellExt;
 use uuid::Uuid;
 
-use crate::{
-    chat::storage::atomic_write, skills::parse::split_frontmatter, utils::rename_no_replace,
-};
+use crate::utils::rename_no_replace;
+use kivio_agent_sdk::skills::parse::split_frontmatter;
+
+fn atomic_write(path: &Path, content: &str, label: &str) -> Result<(), String> {
+    kivio_host_core::storage::atomic_write_file(path, content.as_bytes(), label)
+}
 
 // Preserve serialized note/folder writes after moving IPC work off the UI thread.
 static NOTE_WRITES: Mutex<()> = Mutex::new(());
@@ -645,16 +648,19 @@ fn write_folders(app: &AppHandle, folders: &[String]) -> Result<(), String> {
     atomic_write(&path, &json, "note folders")
 }
 
+fn note_catalog(app: &AppHandle) -> crate::host::State<'_, NoteCatalog> {
+    if app.try_state::<NoteCatalog>().is_none() {
+        app.manage(NoteCatalog::default());
+    }
+    app.state::<NoteCatalog>()
+}
+
 fn list_notes(app: AppHandle) -> Result<Vec<NoteMeta>, String> {
-    app.state::<crate::state::AppState>()
-        .note_catalog
-        .list(&notes_dir(&app)?)
+    note_catalog(&app).list(&notes_dir(&app)?)
 }
 
 fn read_note(app: &AppHandle, id: &str) -> Result<(PathBuf, NoteFile), String> {
-    app.state::<crate::state::AppState>()
-        .note_catalog
-        .read(&notes_dir(app)?, id)
+    note_catalog(app).read(&notes_dir(app)?, id)
 }
 
 /// 文件夹清单：folders.json 顺序在前，追加被笔记引用但清单里没有的（容错）。
@@ -1029,9 +1035,7 @@ pub async fn notes_restore(app: AppHandle, id: String) -> Result<(), String> {
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn notes_search(app: AppHandle, query: String) -> Result<Vec<NoteMeta>, String> {
     crate::host::async_runtime::spawn_blocking(move || {
-        app.state::<crate::state::AppState>()
-            .note_catalog
-            .search(&notes_dir(&app)?, &query)
+        note_catalog(&app).search(&notes_dir(&app)?, &query)
     })
     .await
     .map_err(|err| err.to_string())?

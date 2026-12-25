@@ -7,7 +7,7 @@ use crate::agent::{
     provider_runtime::{DiscardModelSink, ModelCall, ModelDelivery, ModelRuntime},
     session::{CompactionPlan, PolicyFuture, PolicyProgress},
 };
-use crate::model::{FinishKind, ModelErrorKind, ModelRole, ModelTool};
+use crate::model::{FinishKind, ModelError, ModelErrorKind, ModelRole, ModelTool};
 use serde_json::{json, Value};
 pub const PERSISTED_SUMMARY_PREFIX: &str = "Previous conversation summary:";
 const SUMMARY_MARKER_PREFIX: &str = "[context summary]";
@@ -95,17 +95,24 @@ fn message_groups<'a>(messages: impl Iterator<Item = (usize, &'a Value)>) -> (us
         // Older desktop sessions bound each tool follow-up to its assistant UI message.
         let tool_follow_up =
             message["_tool_follow_up"] == true || (tool_owner.is_some() && owner == tool_owner);
+        let is_turn_input = matches!(role, Some("user" | "developer"));
         if groups.is_empty()
             || role == Some("assistant")
-            || (after_assistant && role == Some("user") && !tool_follow_up)
+            || (after_assistant && is_turn_input && !tool_follow_up)
         {
             groups.push(index);
         }
         if role == Some("tool") {
             after_assistant = true;
             tool_owner = owner;
-        } else if role == Some("assistant") || !tool_follow_up {
-            after_assistant = role == Some("assistant");
+        } else if role == Some("assistant") {
+            after_assistant = true;
+            tool_owner = None;
+        } else if role == Some("user") && !tool_follow_up {
+            after_assistant = false;
+            tool_owner = None;
+        } else if !tool_follow_up && role != Some("developer") {
+            after_assistant = false;
             tool_owner = None;
         }
     }
@@ -283,8 +290,10 @@ pub fn has_compactable_history(messages: &[RuntimeMessage]) -> bool {
     for message in body {
         let role = message.role();
         if role == Some(ModelRole::Assistant)
-            || (matches!(previous, Some(ModelRole::Tool | ModelRole::Assistant))
-                && role == Some(ModelRole::User))
+            || (matches!(
+                previous,
+                Some(ModelRole::Tool | ModelRole::Assistant | ModelRole::Developer)
+            ) && matches!(role, Some(ModelRole::User | ModelRole::Developer)))
         {
             return true;
         }
@@ -307,7 +316,7 @@ pub async fn summarize_history(
     {
         Ok(Some((plan, text))) => CompactOutcome::Compacted(plan, text),
         Ok(None) => CompactOutcome::Skipped,
-        Err(ModelErrorKind::Cancelled) => CompactOutcome::Cancelled,
+        Err(error) if error.is_cancelled() => CompactOutcome::Cancelled,
         Err(_) => CompactOutcome::Failed,
     }
 }
@@ -420,7 +429,9 @@ pub async fn summarize_history_with_budget(
             let follow_ups = history[runtime_end..]
                 .iter()
                 .rev()
-                .take_while(|message| message.role() == Some(ModelRole::User))
+                .take_while(|message| {
+                    matches!(message.role(), Some(ModelRole::User | ModelRole::Developer))
+                })
                 .count();
             runtime_end = history.len() - follow_ups;
         }
@@ -447,7 +458,7 @@ pub async fn summarize_history_with_budget(
         return Ok(None);
     }
     let no_reduction = if automatic {
-        Err(ModelErrorKind::Other)
+        Err(ModelError::with_kind(String::new(), ModelErrorKind::Other))
     } else {
         Ok(None)
     };
@@ -499,19 +510,28 @@ pub async fn summarize_history_with_budget(
             let fixed_input = estimator(&make_request(covered, ""));
             carry_capacity = batch_budget.saturating_sub(fixed_input) / 2;
             if carry_capacity == 0 {
-                return Err(ModelErrorKind::ContextOverflow);
+                return Err(ModelError::with_kind(
+                    String::new(),
+                    ModelErrorKind::ContextOverflow,
+                ));
             }
             if estimate_tokens(&carried_summary) > carry_capacity {
                 // A gateway may shrink the allowance after earlier batches.
                 // Reprocess from the original source with a smaller output cap;
                 // never truncate the carry or commit partial coverage.
                 if fold_restarts >= MAX_SUMMARY_ATTEMPTS {
-                    return Err(ModelErrorKind::ContextOverflow);
+                    return Err(ModelError::with_kind(
+                        String::new(),
+                        ModelErrorKind::ContextOverflow,
+                    ));
                 }
                 fold_restarts += 1;
                 fold_output_ceiling = fold_output_ceiling.min(carry_capacity as u32) / 2;
                 if fold_output_ceiling == 0 {
-                    return Err(ModelErrorKind::ContextOverflow);
+                    return Err(ModelError::with_kind(
+                        String::new(),
+                        ModelErrorKind::ContextOverflow,
+                    ));
                 }
                 covered = 0;
                 carried_summary.clear();
@@ -535,7 +555,10 @@ pub async fn summarize_history_with_budget(
                 }
             }
             if low == covered {
-                return Err(ModelErrorKind::ContextOverflow);
+                return Err(ModelError::with_kind(
+                    String::new(),
+                    ModelErrorKind::ContextOverflow,
+                ));
             }
             batch_end = if low < text.len() {
                 text[covered..low]
@@ -554,9 +577,18 @@ pub async fn summarize_history_with_budget(
         let mut generate_options = options.options.clone();
         // Responses does not accept a sub-16 token output cap.
         if (request_max_output as usize) < MIN_SUMMARY_OUTPUT_TOKENS {
-            return Err(ModelErrorKind::ContextOverflow);
+            return Err(ModelError::with_kind(
+                String::new(),
+                ModelErrorKind::ContextOverflow,
+            ));
         }
         generate_options.max_tokens = request_max_output;
+        generate_options.temperature = None;
+        if let Some(extra) = generate_options.provider_options.as_object_mut() {
+            for sampling_key in ["temperature", "top_p", "top_k"] {
+                extra.remove(sampling_key);
+            }
+        }
         generate_options.tool_choice = crate::model::ToolChoice::None;
         generate_options.builtin_web_search = false;
         let call = ModelCall {
@@ -572,14 +604,20 @@ pub async fn summarize_history_with_budget(
         let mut sink = DiscardModelSink;
         let call = runtime.generate(call, &mut sink);
         let result = if let Some(ref mut cancellation) = cancel {
-            tokio::select! { result = call => result, _ = cancellation.as_mut() => return Err(ModelErrorKind::Cancelled) }
+            tokio::select! {
+                result = call => result,
+                _ = cancellation.as_mut() => return Err(ModelError::with_kind(String::new(), ModelErrorKind::Cancelled)),
+            }
         } else {
             call.await
         };
-        let kind = match result {
+        let error = match result {
             Ok(output) => {
                 if output.cancelled {
-                    return Err(ModelErrorKind::Cancelled);
+                    return Err(ModelError::with_kind(
+                        String::new(),
+                        ModelErrorKind::Cancelled,
+                    ));
                 }
                 let reason = output.finish_reason.as_ref();
                 let finish = reason.map(|reason| reason.kind);
@@ -593,7 +631,7 @@ pub async fn summarize_history_with_budget(
                             && reason.detail.is_none()
                     });
                 if finish == Some(FinishKind::ContextOverflow) || empty_length {
-                    ModelErrorKind::ContextOverflow
+                    ModelError::with_kind(String::new(), ModelErrorKind::ContextOverflow)
                 } else if matches!(
                     finish,
                     Some(
@@ -605,24 +643,33 @@ pub async fn summarize_history_with_budget(
                     )
                 ) || !output.tool_calls.is_empty()
                 {
-                    return Err(match finish {
-                        Some(FinishKind::Length) => ModelErrorKind::OutputTruncated,
-                        Some(FinishKind::Cancelled) => ModelErrorKind::Cancelled,
-                        Some(FinishKind::ContentFilter) => ModelErrorKind::ContentModeration,
-                        _ => ModelErrorKind::InvalidRequest,
-                    });
+                    return Err(ModelError::with_kind(
+                        String::new(),
+                        match finish {
+                            Some(FinishKind::Length) => ModelErrorKind::OutputTruncated,
+                            Some(FinishKind::Cancelled) => ModelErrorKind::Cancelled,
+                            Some(FinishKind::ContentFilter) => ModelErrorKind::ContentModeration,
+                            _ => ModelErrorKind::InvalidRequest,
+                        },
+                    ));
                 } else if let Some(text) = summary_text(raw) {
                     if batch_end < transcript.len() {
                         if estimate_tokens(&text) > carry_capacity {
                             // Provider tokenization can differ from our local
                             // estimate even on a complete normal-stop response.
                             if fold_restarts >= MAX_SUMMARY_ATTEMPTS {
-                                return Err(ModelErrorKind::ContextOverflow);
+                                return Err(ModelError::with_kind(
+                                    String::new(),
+                                    ModelErrorKind::ContextOverflow,
+                                ));
                             }
                             fold_restarts += 1;
                             fold_output_ceiling = request_max_output / 2;
                             if fold_output_ceiling == 0 {
-                                return Err(ModelErrorKind::ContextOverflow);
+                                return Err(ModelError::with_kind(
+                                    String::new(),
+                                    ModelErrorKind::ContextOverflow,
+                                ));
                             }
                             covered = 0;
                             carried_summary.clear();
@@ -673,32 +720,35 @@ pub async fn summarize_history_with_budget(
                         text,
                     )));
                 } else {
-                    ModelErrorKind::EmptyResponse
+                    ModelError::with_kind(String::new(), ModelErrorKind::EmptyResponse)
                 }
             }
-            Err(error) => error.kind,
+            Err(error) => error,
         };
-        match kind {
+        match error.kind {
             ModelErrorKind::ContextOverflow => {
                 overflow_attempts += 1;
                 if overflow_attempts >= MAX_SUMMARY_ATTEMPTS {
-                    return Err(ModelErrorKind::ContextOverflow);
+                    return Err(error);
                 }
                 batch_budget = batch_budget.min(sent_input_tokens) / 2;
             }
             ModelErrorKind::EmptyResponse if automatic => {
                 failures += 1;
                 if failures >= MAX_SUMMARY_ATTEMPTS {
-                    return Err(kind);
+                    return Err(error);
                 }
             }
-            _ => return Err(kind),
+            _ => return Err(error),
         }
         if let Some(host) = host {
             host.compaction("retrying", Some("agent_loop"), None);
         }
     }
-    Err(ModelErrorKind::ContextOverflow)
+    Err(ModelError::with_kind(
+        String::new(),
+        ModelErrorKind::ContextOverflow,
+    ))
 }
 
 /// Bound image bytes like a normal turn and drop images for a model known to lack vision.
@@ -1248,5 +1298,39 @@ mod tests {
         history.splice(plan.covered, plan.replacement);
         assert!(history.ends_with(&[retained, correction]));
         assert_eq!(original.len(), 7);
+    }
+
+    #[tokio::test]
+    async fn developer_notice_after_large_assistant_turn_does_not_fuse_next_user_turn() {
+        let history = vec![
+            RuntimeMessage::system("system"),
+            RuntimeMessage::from("first task"),
+            RuntimeMessage::text(ModelRole::Assistant, "large answer ".repeat(1_200)),
+            RuntimeMessage::text(
+                ModelRole::Developer,
+                "<subagent-result>done</subagent-result>",
+            ),
+            RuntimeMessage::from("next user question"),
+        ];
+        let mut options = SummaryOptions::new("summary-provider", "model", 8_000);
+        options.automatic = true;
+        options.options.max_tokens = 1_024;
+        let budget = HistoryBudget::new(6_976, 6_000, 0, &|messages| {
+            estimate_request_tokens(messages, "model")
+        });
+        let result = summarize_history_with_budget(
+            &Summary,
+            &options,
+            &history,
+            None,
+            None,
+            None,
+            Some(budget),
+        )
+        .await
+        .expect("compaction succeeds");
+        let (plan, _) = result.expect("history must be compactable across developer notice");
+        assert!(plan.covered.end <= 4);
+        assert_eq!(history.last().unwrap().text_content(), "next user question");
     }
 }

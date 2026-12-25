@@ -12,7 +12,7 @@ import { api } from '../../api/tauri'
 import { environmentView } from '../../api/environmentView'
 import { createBotOnEnvironment } from '../../environment-runtime/public/index'
 import { deviceLabels } from '../../components/deviceLabels'
-import type { SidebarDirectory } from '../useSidebarDevices'
+import type { SidebarDirectory } from '../devices/useSidebarDevices'
 import type { SidebarBotRow } from './sidebarBotRows'
 import type {
   BotAvatar as BotAvatarType,
@@ -23,7 +23,7 @@ import type {
 import { Button, IconButton } from '../../components/Button'
 import { KeyBadge, Select, TextArea, Toggle } from '../../settings/public/controls'
 import { notifyError } from '../../components/appNoticeStore'
-import { kbListLibraries, type KnowledgeLibrary } from '../knowledgeBase'
+import { kbListLibraries, type KnowledgeLibrary } from '../knowledge/public/api'
 import { BotAvatarEditor } from './BotAvatar'
 import { readAvatarImageFile } from './botAvatarUtils'
 import { BotRuntimeFields } from './BotRuntimeFields'

@@ -47,7 +47,8 @@ src-tauri/swift/kivio-ocr-helper/.build/
 .codegraph/
 
 # AI agent 工具脚手架（各 CLI / Trellis 生成的本地配置与依赖产物，不入库）
-.agents/
+.agents/*
+!.agents/environment.json
 .claude/
 .codex/
 .cursor/
@@ -77,6 +78,3 @@ MEMORY.md
 
 # Local models:sync provenance (CI retains its copy as an artifact)
 src/data/modelDatabase.json.source.json
-
-# Built Word task pane (npm run build:word)
-/src-tauri/resources/word/

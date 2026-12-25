@@ -2,7 +2,7 @@ import { environmentView } from '../api/environmentView'
 import { chatApi } from './api'
 import { createChatExecutionOwner, type ExecutionLease, type PreparedRunOutcome } from './chatExecutionOwner'
 import { prepareConversationForSend, type SendPreparationIntent } from './prepareConversationForSend'
-import { readQueuedSendSkillPolicy } from './skillSelection'
+import { readQueuedSendSkillPolicy } from './centers/skillSelection'
 import { createStreamPreviewOwner } from './streamPreviewOwner'
 import type { Conversation, PendingAttachment } from './types'
 

@@ -6,9 +6,11 @@ import { open } from '@tauri-apps/plugin-dialog'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
-  checkRemoteSession, installRemoteTauriBridge, isRemoteWebDocument, isRemoteWebSession,
-  loginRemote, logoutRemote, takeRemotePairingCode,
+  checkRemoteSession, extractRemotePolicyError, formatRemotePolicyError,
+  installRemoteTauriBridge, isMutatingRpcCommand, isRemoteWebDocument, isRemoteWebSession,
+  loginRemote, logoutRemote, onRemoteBridgeTeardown, parseRemotePolicyError, RemoteHttpError,
 } from './remoteBridge'
+import { environmentCapabilities } from './environmentView'
 
 function json(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
@@ -84,16 +86,9 @@ async function startBridge() {
 }
 
 describe('Remote Web Tauri bridge', () => {
-  it('detects the gateway document and removes a pairing code before making requests', async () => {
-    window.history.replaceState(null, '', '/?language=en#pair=code%2B123')
+  it('detects the remote gateway document from meta tag and window globals', async () => {
     expect(isRemoteWebDocument()).toBe(true)
-    expect(takeRemotePairingCode()).toBe('code+123')
-    expect(window.location.pathname + window.location.search + window.location.hash).toBe('/?language=en')
     expect(fetchMock).not.toHaveBeenCalled()
-    expect(takeRemotePairingCode()).toBeNull()
-    window.history.replaceState(null, '', '/#chat/settings?tab=remote')
-    expect(takeRemotePairingCode()).toBeNull()
-    expect(window.location.hash).toBe('#chat/settings?tab=remote')
     document.querySelector('meta[name="kivio-remote-web"]')?.remove()
     expect(isRemoteWebDocument()).toBe(false)
   })
@@ -488,6 +483,291 @@ describe('Remote Web Tauri bridge', () => {
       ])
     } finally {
       clickSpy.mockRestore()
+    }
+  })
+
+  it('parses structured 403 policy errors with actionable guidance while preserving legacy 403 compatibility', async () => {
+    const { socket } = await startBridge()
+    socket.open()
+    fetchMock
+      .mockResolvedValueOnce(json({
+        ok: false,
+        error: 'Desktop only',
+        code: 'local_only',
+        message: 'Desktop only',
+        requiredTier: 'local_physical_only',
+      }, 403))
+      .mockResolvedValueOnce(json({
+        ok: false,
+        error: 'Local admin required',
+        code: 'local_admin_only',
+        message: 'Local admin required',
+        requiredTier: 'local_admin_only',
+      }, 403))
+      .mockResolvedValueOnce(json({
+        ok: false,
+        error: 'DPoP full device required',
+        code: 'requires_full_device',
+        message: 'DPoP full device required',
+        requiredTier: 'owner_full_device',
+      }, 403))
+      .mockResolvedValueOnce(json({
+        ok: false,
+        error: 'rootPath cannot point inside app_data_dir',
+        code: 'policy_denied',
+        message: 'rootPath cannot point inside app_data_dir',
+      }, 403))
+      .mockResolvedValueOnce(json({ ok: false, error: 'Unavailable' }, 403))
+
+    const localOnly = await invoke('lens_capture').catch(e => e)
+    expect(localOnly).toBeInstanceOf(RemoteHttpError)
+    const localOnlyErr = localOnly as RemoteHttpError
+    expect(localOnlyErr).toMatchObject({
+      status: 403,
+      code: 'local_only',
+      requiredTier: 'local_physical_only',
+    })
+    expect(localOnlyErr.message).toContain('本机桌面窗口')
+    expect(extractRemotePolicyError(localOnlyErr)).toEqual({
+      code: 'local_only',
+      requiredTier: 'local_physical_only',
+      rawMessage: 'Desktop only',
+    })
+
+    const localAdmin = await invoke('remote_web_reset_master_token').catch(e => e)
+    expect(localAdmin).toBeInstanceOf(RemoteHttpError)
+    const localAdminErr = localAdmin as RemoteHttpError
+    expect(localAdminErr).toMatchObject({
+      status: 403,
+      code: 'local_admin_only',
+      requiredTier: 'local_admin_only',
+    })
+    expect(localAdminErr.message).toContain('宿主机本机管理端')
+
+    const fullDevice = await invoke('save_settings', {}).catch(e => e)
+    expect(fullDevice).toBeInstanceOf(RemoteHttpError)
+    const fullDeviceErr = fullDevice as RemoteHttpError
+    expect(fullDeviceErr).toMatchObject({
+      status: 403,
+      code: 'requires_full_device',
+      requiredTier: 'owner_full_device',
+    })
+    expect(fullDeviceErr.message).toContain('Cookie')
+    expect(fullDeviceErr.message).toContain('DPoP')
+    expect(fullDeviceErr.message).toContain('Kivio Link')
+    expect(formatRemotePolicyError(extractRemotePolicyError(fullDeviceErr)!, { lang: 'en' })).toContain('DPoP')
+
+    const policyDenied = await invoke('chat_create_project', { rootPath: '/app_data' }).catch(e => e)
+    expect(policyDenied).toBeInstanceOf(RemoteHttpError)
+    const policyDeniedErr = policyDenied as RemoteHttpError
+    expect(policyDeniedErr).toMatchObject({
+      status: 403,
+      code: 'policy_denied',
+    })
+    expect(policyDeniedErr.requiredTier).toBeUndefined()
+    expect(policyDeniedErr.message).toContain('rootPath cannot point inside app_data_dir')
+
+    // Legacy unstructured 403 without `code` remains backward compatible.
+    expect(parseRemotePolicyError({ ok: false, error: 'Unavailable' })).toBeNull()
+    await expect(invoke('dock_fs_list')).rejects.toBe('Unavailable')
+  })
+
+  it('tracks sessionTier from WS hello and falls back to session_basic on same-origin Cookie bridge', async () => {
+    const { socket } = await startBridge()
+    expect(environmentCapabilities()).toEqual({
+      sessionTier: 'session_basic',
+      hostPhysicalTools: false,
+    })
+    socket.readyState = TestSocket.OPEN
+    socket.onopen?.()
+    socket.deliver({ type: 'hello', protocolVersion: 1, sessionTier: 'scoped' })
+    expect(environmentCapabilities()).toEqual({
+      sessionTier: 'scoped',
+      hostPhysicalTools: false,
+    })
+    dispose?.()
+    dispose = undefined
+    expect(environmentCapabilities()).toEqual({
+      sessionTier: 'local_admin',
+      hostPhysicalTools: true,
+    })
+  })
+
+  it('preserves restricted sessionTier across WebSocket reconnects on sessionSource bridge', () => {
+    const onStatusChange = vi.fn()
+    const onRevoked = vi.fn()
+    const listeners = new Set<() => void>()
+    const frameListeners = new Set<(frame: Record<string, unknown>) => void>()
+    let currentSession: {
+      environmentId: string
+      httpBaseUrl: string
+      sessionTier: 'scoped'
+      hostPhysicalTools: boolean
+      invokeRpc: ReturnType<typeof vi.fn>
+      sendFrame: ReturnType<typeof vi.fn>
+      subscribeFrames: (fn: (frame: Record<string, unknown>) => void) => () => void
+    } | null = {
+      environmentId: 'env-scoped',
+      httpBaseUrl: 'https://example.test',
+      sessionTier: 'scoped',
+      hostPhysicalTools: false,
+      invokeRpc: vi.fn(),
+      sendFrame: vi.fn(),
+      subscribeFrames(fn) {
+        frameListeners.add(fn)
+        return () => { frameListeners.delete(fn) }
+      },
+    }
+    const notify = () => { for (const fn of listeners) fn() }
+
+    dispose = installRemoteTauriBridge({
+      onStatusChange,
+      onRevoked,
+      sessionSource: {
+        getEditorOwner: () => 'env-scoped',
+        getEditorSession: () => currentSession,
+        waitForEditorSession: async () => currentSession!,
+        subscribeEditorSession(fn) {
+          listeners.add(fn)
+          return () => { listeners.delete(fn) }
+        },
+        resolveAssetUrl: () => null,
+      },
+    })
+
+    expect(environmentCapabilities()).toEqual({
+      sessionTier: 'scoped',
+      hostPhysicalTools: false,
+    })
+
+    // Simulate transient WS drop (reconnecting) on the same environment:
+    // tier must stay 'scoped' instead of temporarily escalating to 'owner_full_device'.
+    currentSession = null
+    notify()
+    expect(onStatusChange).toHaveBeenLastCalledWith('reconnecting')
+    expect(environmentCapabilities()).toEqual({
+      sessionTier: 'scoped',
+      hostPhysicalTools: false,
+    })
+  })
+
+  it('defaults unconnected remote environments to conservative session_basic before hello arrives', () => {
+    const onStatusChange = vi.fn()
+    const onRevoked = vi.fn()
+    dispose = installRemoteTauriBridge({
+      onStatusChange,
+      onRevoked,
+      sessionSource: {
+        getEditorOwner: () => 'env-initial-unconnected',
+        getEditorSession: () => null,
+        waitForEditorSession: async () => {
+          throw new Error('offline')
+        },
+        subscribeEditorSession: () => () => {},
+        resolveAssetUrl: () => null,
+      },
+    })
+    expect(environmentCapabilities()).toEqual({
+      sessionTier: 'session_basic',
+      hostPhysicalTools: false,
+    })
+  })
+
+  it('keeps read-only RPC commands free of mutation command IDs while preserving write receipts', () => {
+    for (const cmd of [
+      'dock_fs_page',
+      'dock_fs_list',
+      'automation_list',
+      'automation_get',
+      'automation_validate',
+      'automation_runs_list',
+      'automation_run_get',
+      'automation_active_run',
+      'workspace_board_snapshot',
+      'notes_list',
+      'notes_read',
+      'kb_list_libraries',
+      'device_notifications',
+      'device_push_key',
+      'bot_groups',
+      'bots_open_page_preview',
+      'media_station_reference',
+      'kivio_command_status',
+      'plugins_list',
+      'dock_terminal_write',
+      'dock_terminal_resize',
+    ]) {
+      expect(isMutatingRpcCommand(cmd), cmd).toBe(false)
+    }
+    for (const cmd of [
+      'chat_send_message',
+      'chat_stop_run',
+      'chat_consent_run',
+      'bot_group_post',
+      'automation_save',
+      'automation_cancel_run',
+      'market_install',
+      'dock_fs_write',
+      'dock_git_commit',
+      'save_settings',
+    ]) {
+      expect(isMutatingRpcCommand(cmd), cmd).toBe(true)
+    }
+  })
+
+  it('guards stop() against deleting newer __TAURI_INTERNALS__ or resetting sessionTier on overlapping remounts and notifies teardown listeners', async () => {
+    const teardowns = vi.fn()
+    const offTeardown = onRemoteBridgeTeardown(teardowns)
+    try {
+      const stopFirst = installRemoteTauriBridge({
+        onStatusChange: vi.fn(),
+        onRevoked: vi.fn(),
+      })
+      await vi.waitFor(() => expect(TestSocket.instances).toHaveLength(1))
+      const firstInternals = (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+      const firstEventInternals = (window as unknown as Record<string, unknown>).__TAURI_EVENT_PLUGIN_INTERNALS__
+      expect(teardowns).toHaveBeenCalledTimes(0)
+
+      // Second bridge installs before the first bridge's deferred microtask stop() runs.
+      const stopSecond = installRemoteTauriBridge({
+        onStatusChange: vi.fn(),
+        onRevoked: vi.fn(),
+        authorizeHeaders: async () => ({ Authorization: 'DPoP tok' }),
+      })
+      await vi.waitFor(() => expect(TestSocket.instances).toHaveLength(2))
+      const secondInternals = (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+      const secondEventInternals = (window as unknown as Record<string, unknown>).__TAURI_EVENT_PLUGIN_INTERNALS__
+      expect(secondInternals).not.toBe(firstInternals)
+      expect(secondEventInternals).not.toBe(firstEventInternals)
+      expect(teardowns).toHaveBeenCalledTimes(1)
+      expect(environmentCapabilities()).toEqual({
+        sessionTier: 'owner_full_device',
+        hostPhysicalTools: false,
+      })
+
+      // Late stopFirst() must NOT delete the second bridge's globals or reset its tier/dataset!
+      stopFirst()
+      expect((window as unknown as Record<string, unknown>).__TAURI_INTERNALS__).toBe(secondInternals)
+      expect((window as unknown as Record<string, unknown>).__TAURI_EVENT_PLUGIN_INTERNALS__).toBe(secondEventInternals)
+      expect(document.documentElement.dataset.remoteWeb).toBe('1')
+      expect(environmentCapabilities()).toEqual({
+        sessionTier: 'owner_full_device',
+        hostPhysicalTools: false,
+      })
+      expect(teardowns).toHaveBeenCalledTimes(1)
+
+      // Stopping the active second bridge DOES clean up globals, reset capabilities, and notify teardown.
+      stopSecond()
+      expect('__TAURI_INTERNALS__' in window).toBe(false)
+      expect('__TAURI_EVENT_PLUGIN_INTERNALS__' in window).toBe(false)
+      expect(document.documentElement.dataset.remoteWeb).toBeUndefined()
+      expect(environmentCapabilities()).toEqual({
+        sessionTier: 'local_admin',
+        hostPhysicalTools: true,
+      })
+      expect(teardowns).toHaveBeenCalledTimes(2)
+    } finally {
+      offTeardown()
     }
   })
 })

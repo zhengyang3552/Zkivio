@@ -779,6 +779,7 @@ export interface ConversationListItem {
   updated_at: number
   pinned?: boolean
   archived?: boolean
+  isRunning?: boolean
   folder?: string
   project_id?: string | null
   projectId?: string | null

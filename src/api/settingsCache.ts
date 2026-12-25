@@ -10,7 +10,12 @@ import {
   browserPreferencesKey, clientPreferences, clientStore, sameVersion, settingsConflict, withPreferences,
   type ClientSnapshot, type ViewVersion,
 } from './clientPreferences'
-import { environmentView, requireCurrentView, subscribeReadScope } from './environmentView'
+import {
+  environmentReadScope,
+  environmentView,
+  requireCurrentView,
+  subscribeReadScope,
+} from './environmentView'
 
 /**
  * Keep canonical host settings separate from the client-facing projection.
@@ -21,18 +26,67 @@ import { environmentView, requireCurrentView, subscribeReadScope } from './envir
  */
 let host: SettingsSnapshot | null = null
 let client: ClientSnapshot | null = null
+let lastClientSnapshot: ClientSnapshot | null = null
 let cached: SettingsSnapshot | null = null
 let inflight: Promise<SettingsSnapshot> | null = null
 let nextRequestSequence = 0
 let lastAcceptedRequestSequence = 0
 let firstViewRequestSequence = 0
+let firstReadScopeRequestSequence = 0
+let lastViewRevision = environmentView().revision
+const MAX_SESSION_SETTINGS_CACHE = 8
+const sessionHostSnapshots = new Map<number, SettingsSnapshot>()
+
+function rememberSessionHostSnapshot(session: number, snapshot: SettingsSnapshot): void {
+  if (session <= 0) return
+  sessionHostSnapshots.delete(session)
+  sessionHostSnapshots.set(session, snapshot)
+  if (sessionHostSnapshots.size > MAX_SESSION_SETTINGS_CACHE) {
+    sessionHostSnapshots.delete(sessionHostSnapshots.keys().next().value!)
+  }
+}
 
 subscribeReadScope(() => {
-  host = null
-  client = null
-  cached = null
+  const currentViewRevision = environmentView().revision
+  if (currentViewRevision !== lastViewRevision) {
+    lastViewRevision = currentViewRevision
+    inflight = null
+    firstViewRequestSequence = nextRequestSequence + 1
+    firstReadScopeRequestSequence = nextRequestSequence + 1
+    const nextSession = environmentReadScope()
+    const rememberedHost = nextSession > 0 ? sessionHostSnapshots.get(nextSession) ?? null : null
+    const store = clientStore()
+    if (rememberedHost && (!store || lastClientSnapshot)) {
+      host = rememberedHost
+      client = store ? lastClientSnapshot : null
+      if (client) {
+        const version: ViewVersion = {
+          ...host.version,
+          client: client.version,
+          viewRevision: currentViewRevision,
+        }
+        cached = { settings: withPreferences(host.settings, client.preferences), version }
+      } else {
+        cached = host
+      }
+      notifySettingsUpdated(cached)
+      void refreshSettingsSnapshot().catch(() => {})
+      return
+    }
+    host = null
+    client = null
+    cached = null
+    return
+  }
+  // Same-environment reconnect or route upgrade: keep host/client/cached and
+  // firstViewRequestSequence intact so active editors and in-flight two-phase saves
+  // do not hit false versionConflict or split writes; reject only stale reads from
+  // the retired connection and reconcile in the background when a live session attaches.
   inflight = null
-  firstViewRequestSequence = nextRequestSequence + 1
+  firstReadScopeRequestSequence = nextRequestSequence + 1
+  if (cached && environmentReadScope() > 0) {
+    void refreshSettingsSnapshot().catch(() => {})
+  }
 })
 
 type SettingsListener = (settings: Settings) => void
@@ -73,8 +127,12 @@ function acceptSnapshot(
   requestSequence: number,
   notify: boolean,
   local?: ClientSnapshot,
+  isRead = false,
 ): SettingsSnapshot {
-  if (requestSequence < firstViewRequestSequence) {
+  const minSequence = isRead
+    ? Math.max(firstViewRequestSequence, firstReadScopeRequestSequence)
+    : firstViewRequestSequence
+  if (requestSequence < minSequence) {
     throw new DOMException('Settings target changed', 'AbortError')
   }
   const newer = (next: SettingsVersion, current?: SettingsVersion) => !current ||
@@ -82,7 +140,11 @@ function acceptSnapshot(
   const changedHost = newer(incoming.version, host?.version)
   const changedClient = local && newer(local.version, client?.version)
   if (changedHost || !host) host = incoming
-  if (changedClient) client = local
+  rememberSessionHostSnapshot(environmentReadScope(), host)
+  if (changedClient) {
+    client = local
+    lastClientSnapshot = local
+  }
   if (sameVersion(host.version, incoming.version)) {
     lastAcceptedRequestSequence = Math.max(lastAcceptedRequestSequence, requestSequence)
   }
@@ -98,7 +160,7 @@ function acceptSnapshot(
 
 async function readSnapshot(requestSequence: number, notify: boolean) {
   const [snapshot, local] = await Promise.all([api.getSettings(), clientStore()?.read()])
-  return acceptSnapshot(snapshot, requestSequence, notify, local)
+  return acceptSnapshot(snapshot, requestSequence, notify, local, true)
 }
 
 // The window can paint immediately, even if a remote conversation is offline.
@@ -340,9 +402,13 @@ export async function setTranslateCardSizeCached(width: number): Promise<void> {
 export function __resetSettingsCacheForTest(): void {
   host = null
   client = null
+  lastClientSnapshot = null
   cached = null
   inflight = null
+  sessionHostSnapshots.clear()
   firstViewRequestSequence = 0
+  firstReadScopeRequestSequence = 0
+  lastViewRevision = environmentView().revision
   nextRequestSequence = 0
   lastAcceptedRequestSequence = 0
   listeners.clear()

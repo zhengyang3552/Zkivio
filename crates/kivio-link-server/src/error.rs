@@ -47,7 +47,11 @@ impl ApiError {
         Self::new(StatusCode::BAD_REQUEST, c.clone(), c, message)
     }
 
-    pub fn oauth_error(status: StatusCode, oauth_error: &str, description: impl Into<String>) -> Self {
+    pub fn oauth_error(
+        status: StatusCode,
+        oauth_error: &str,
+        description: impl Into<String>,
+    ) -> Self {
         Self::new(status, oauth_error, oauth_error, description)
     }
 
@@ -75,11 +79,7 @@ impl ApiError {
         Self::new(StatusCode::TOO_MANY_REQUESTS, code, code, message)
     }
 
-    pub fn rate_limited(
-        code: &str,
-        message: impl Into<String>,
-        retry_after_secs: u64,
-    ) -> Self {
+    pub fn rate_limited(code: &str, message: impl Into<String>, retry_after_secs: u64) -> Self {
         let mut err = Self::too_many_requests(code, message);
         err.retry_after_secs = Some(retry_after_secs.max(1));
         err

@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { chatApi } from './api'
+import * as conversationTitleModule from './conversationTitle'
 import { dockApi } from './dock/api'
 import { cacheKey, resetPullRequestCache, writeCache } from './dock/pullRequestCache'
 import { ConversationList } from './ConversationList'
@@ -642,5 +643,46 @@ describe('ConversationList forked conversation tree', () => {
 
     expect(container.querySelector('.kv-fork-collapse')).toBeNull()
     expect(screen.queryByRole('button', { name: '展开分支对话' })).not.toBeInTheDocument()
+  })
+})
+
+describe('ConversationList row memoization', () => {
+  it('skips re-rendering unchanged sibling rows when generating or active state changes on one row', () => {
+    const convA: ConversationListItem = { ...conversation, id: 'conv-a', title: '对话 Alpha' }
+    const convB: ConversationListItem = { ...conversation, id: 'conv-b', title: '对话 Beta' }
+    const convC: ConversationListItem = { ...conversation, id: 'conv-c', title: '对话 Gamma' }
+    const items = [convA, convB, convC]
+    const spy = vi.spyOn(conversationTitleModule, 'displayConversationTitle')
+
+    const { rerender } = render(
+      <ConversationList
+        {...listProps}
+        conversations={items}
+        currentConversationId="conv-a"
+      />,
+    )
+    spy.mockClear()
+
+    rerender(
+      <ConversationList
+        {...listProps}
+        conversations={items}
+        currentConversationId="conv-a"
+        generatingConversationIds={new Set(['conv-a'])}
+      />,
+    )
+    expect(spy.mock.calls.map(([title]) => title)).toEqual(['对话 Alpha'])
+
+    spy.mockClear()
+    rerender(
+      <ConversationList
+        {...listProps}
+        conversations={items}
+        currentConversationId="conv-b"
+        generatingConversationIds={new Set(['conv-a'])}
+      />,
+    )
+    // Only the previously-active row (Alpha) and newly-active row (Beta) re-render; Gamma is untouched.
+    expect(spy.mock.calls.map(([title]) => title)).toEqual(['对话 Alpha', '对话 Beta'])
   })
 })

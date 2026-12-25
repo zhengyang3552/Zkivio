@@ -217,4 +217,39 @@ describe('environment connection lifetime', () => {
     expect(host.getSession()).toBe(live.session)
     host.dispose()
   })
+
+  it('never marks a portable laptop as quietOffline while awaiting device approval', async () => {
+    const { ConnectionTransientError } = await import('./model')
+    const connect = vi.fn<ConnectionDriver['connect']>().mockRejectedValue(
+      new ConnectionTransientError({
+        reason: 'approval-pending',
+        detail: 'Approve this device',
+        verificationCode: 'ABCD-EFGH',
+        hop: 'server',
+        via: 'relay',
+        failureCause: 'approval_pending',
+      }),
+    )
+    const host = new EnvironmentSupervisor({
+      entry: { ...relay, enabled: true, alwaysOn: false },
+      hasOtherAvailableEnvironments: () => true,
+      driver: {
+        connect,
+        preflight: async () => 'silent',
+        checkHost: async () => 'silent',
+      },
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(host.getState().phase).toBe('backoff')
+    expect(host.getState().quietOffline).toBe(false)
+    expect(host.getState().lastFailure?.reason).toBe('approval-pending')
+
+    // On the 4s approval retry tick, quietOffline must remain false during connecting too
+    const nextAttempt = deferred<EnvironmentConnectionLease>()
+    connect.mockReturnValueOnce(nextAttempt.promise)
+    await vi.advanceTimersByTimeAsync(4_000)
+    expect(host.getState().phase).toBe('connecting')
+    expect(host.getState().quietOffline).toBe(false)
+    host.dispose()
+  })
 })

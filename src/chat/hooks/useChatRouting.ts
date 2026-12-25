@@ -4,16 +4,20 @@ import {
   getRouteConversationId,
   getScheduleRoute,
   hashPath,
-  isChatAssistantCenterPath,
   isChatAutomationsPath,
   isChatSchedulesPath,
   isChatKnowledgeCenterPath,
+  isChatMcpCenterPath,
   isChatNotesPath,
+  isChatBotGroupsPath,
+  isChatPluginCenterPath,
   isChatReadingPath,
+  isChatExtensionsPath,
   isChatArtifactsPath,
   isChatMediaPath,
   isChatOnboardingRoute,
   isChatSettingsPath,
+  isChatSkillCenterPath,
   setHash,
   type ChatExtensionsNavItem,
 } from '../chatRoutes'
@@ -21,7 +25,12 @@ import { getRememberedTasksTab, rememberTasksTab } from '../persistence'
 
 import type { ChatView } from '../routeCodec'
 import { pathFromHash } from '../routeCodec'
-import { chatSettingsHash, getChatSettingsRoute, type ChatSettingsRoute } from '../chatSettingsRoute'
+import {
+  chatSettingsHash,
+  getChatSettingsRoute,
+  getLegacyPluginCenterRedirect,
+  type ChatSettingsRoute,
+} from '../chatSettingsRoute'
 import type { SettingsTab } from '../../settings/public/tabs'
 import type { PluginSection } from '../market/PluginCenterHeading'
 
@@ -69,7 +78,6 @@ export function useChatRouting({
     setHash(hash)
   }, [onLeaveConversation])
   const syncOnboardingRoute = useCallback(() => syncNonConversationRoute('#chat/onboarding'), [syncNonConversationRoute])
-  const syncAssistantCenterRoute = useCallback(() => syncNonConversationRoute('#chat/assistants'), [syncNonConversationRoute])
   const syncKnowledgeCenterRoute = useCallback(() => syncNonConversationRoute('#chat/knowledge'), [syncNonConversationRoute])
   const syncNotesRoute = useCallback(() => syncNonConversationRoute('#chat/notes'), [syncNonConversationRoute])
 
@@ -84,6 +92,14 @@ export function useChatRouting({
         onViewChange('onboarding')
         return
       }
+      const legacyPlugin = getLegacyPluginCenterRedirect(window.location.hash)
+      if (legacyPlugin) {
+        window.history.replaceState(window.history.state, '', legacyPlugin.hash)
+        acceptedHashRef.current = window.location.hash
+        onLeaveConversation()
+        onViewChange(legacyPlugin.view)
+        return
+      }
       const settings = getChatSettingsRoute(window.location.hash)
       if (settings) {
         if (!isChatSettingsPath(path)) {
@@ -95,9 +111,19 @@ export function useChatRouting({
         onViewChange('settings')
         return
       }
-      if (isChatAssistantCenterPath(path)) {
+      if (isChatPluginCenterPath(path)) {
         onLeaveConversation()
-        onViewChange('assistants')
+        onViewChange('plugins')
+        return
+      }
+      if (isChatSkillCenterPath(path)) {
+        onLeaveConversation()
+        onViewChange('skill')
+        return
+      }
+      if (isChatMcpCenterPath(path)) {
+        onLeaveConversation()
+        onViewChange('mcp')
         return
       }
       if (isChatKnowledgeCenterPath(path)) {
@@ -105,14 +131,14 @@ export function useChatRouting({
         onViewChange('knowledge')
         return
       }
-      if (isChatReadingPath(path) || path.startsWith('chat/extensions/')) {
-        onLeaveConversation()
-        onViewChange('extensions')
-        return
-      }
       if (isChatNotesPath(path)) {
         onLeaveConversation()
         onViewChange('notes')
+        return
+      }
+      if (isChatBotGroupsPath(path)) {
+        onLeaveConversation()
+        onViewChange('groups')
         return
       }
       if (isChatMediaPath(path)) {
@@ -137,7 +163,10 @@ export function useChatRouting({
         onLeaveConversation()
         onViewChange('conversation')
         onResetConversation()
-        if (isChatArtifactsPath(path)) setHash('#chat')
+        if (isChatArtifactsPath(path) || isChatReadingPath(path) || isChatExtensionsPath(path)) {
+          window.history.replaceState(window.history.state, '', '#chat')
+          acceptedHashRef.current = window.location.hash
+        }
         return
       }
       onViewChange('conversation')
@@ -212,26 +241,26 @@ export function useChatRouting({
     openSettingsRoute({ tab })
   }, [openSettingsRoute])
 
-  const openPluginsSettings = useCallback((section: PluginSection) => {
-    openSettingsRoute({ tab: 'plugins', section })
-  }, [openSettingsRoute])
+  const openPluginSection = useCallback((section: PluginSection) => {
+    onViewChange(section)
+    syncNonConversationRoute(section === 'plugins' ? '#chat/plugins' : `#chat/${section}`)
+  }, [onViewChange, syncNonConversationRoute])
 
   const openChatSettings = useCallback(() => {
     openEmbeddedSettings('chat')
   }, [openEmbeddedSettings])
 
   const openAssistantCenter = useCallback(() => {
-    onViewChange('assistants')
-    syncAssistantCenterRoute()
-  }, [onViewChange, syncAssistantCenterRoute])
+    openEmbeddedSettings('assistants')
+  }, [openEmbeddedSettings])
 
   const openSkillCenter = useCallback(() => {
-    openPluginsSettings('skill')
-  }, [openPluginsSettings])
+    openPluginSection('skill')
+  }, [openPluginSection])
 
   const openMcpCenter = useCallback(() => {
-    openPluginsSettings('mcp')
-  }, [openPluginsSettings])
+    openPluginSection('mcp')
+  }, [openPluginSection])
 
   const openKnowledgeCenter = useCallback(() => {
     onViewChange('knowledge')
@@ -254,27 +283,13 @@ export function useChatRouting({
       openTasksCenter()
       return
     }
-    if (item === 'extensions') {
-      openPluginsSettings('extensions')
-      return
-    }
-    if (item.startsWith('extension:')) {
-      onViewChange('extensions')
-      syncNonConversationRoute(`#chat/extensions/${item.slice('extension:'.length)}`)
-      return
-    }
-    if (item === 'reading') {
-      onViewChange('extensions')
-      syncNonConversationRoute('#chat/reading')
-      return
-    }
     if (item === 'media') {
       onViewChange('media')
       syncNonConversationRoute('#chat/media')
       return
     }
     if (item === 'plugins') {
-      openPluginsSettings('plugins')
+      openPluginSection('plugins')
       return
     }
     if (item === 'assistants') {
@@ -299,16 +314,15 @@ export function useChatRouting({
     }
   }, [
     openAssistantCenter, openSkillCenter, openMcpCenter, openKnowledgeCenter,
-    openNotesCenter, openTasksCenter, openPluginsSettings, onViewChange, syncNonConversationRoute,
+    openNotesCenter, openTasksCenter, openPluginSection, onViewChange, syncNonConversationRoute,
   ])
 
   return {
     settingsRoute,
     openSettingsRoute,
-    openPluginsSettings,
+    openPluginSection,
     syncConversationRoute,
     syncOnboardingRoute,
-    syncAssistantCenterRoute,
     syncKnowledgeCenterRoute,
     syncNotesRoute,
     openEmbeddedSettings,

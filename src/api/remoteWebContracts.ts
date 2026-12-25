@@ -1,4 +1,4 @@
-import { invoke, listen } from './environmentIpc'
+import { invokeLocalHost as invoke, listen } from './environmentIpc'
 
 export type RemoteWebBindMode = 'loopback' | 'lan'
 
@@ -29,6 +29,8 @@ export interface RemoteWebNetworkInfo {
   sshCommand: string
   localUrl: string
   lanUrls: string[]
+  lanTlsUrls?: string[]
+  tlsFingerprint?: string | null
 }
 
 export interface RemoteWebPairingInfo {
@@ -37,31 +39,7 @@ export interface RemoteWebPairingInfo {
   expiresAt: number
   pairingUrl: string
   qrSvg: string
-  boundToSessionKey?: boolean
-}
-
-export interface RemoteConnectDeviceClientMeta {
-  label?: string
-  ipAddress?: string
-  userAgent?: string
-  deviceType?: string
-  os?: string
-  browser?: string
-}
-
-export interface RemotePendingDeviceApproval {
-  proofKeyThumbprint: string
-  verificationCode: string
-  requestedAt?: number
-  expiresAt?: number
-  client?: RemoteConnectDeviceClientMeta
-}
-
-export interface RemoteApprovedConnectDevice {
-  proofKeyThumbprint: string
-  verificationCode: string
-  approvedAt: number
-  client?: RemoteConnectDeviceClientMeta
+  boundThumbprint?: string
 }
 
 export interface RemoteWebSnapshot {
@@ -74,9 +52,6 @@ export interface RemoteWebSnapshot {
   sessions: RemoteWebDeviceSession[]
   network: RemoteWebNetworkInfo
   environmentId?: string
-  requireConnectDeviceApproval?: boolean
-  pendingDeviceApprovals?: RemotePendingDeviceApproval[]
-  approvedConnectDevices?: RemoteApprovedConnectDevice[]
 }
 
 export function remoteWebSnapshot() {

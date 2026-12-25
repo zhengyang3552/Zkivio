@@ -245,36 +245,6 @@ fn bind_reply_sibling(message: &mut ChatMessage, group_id: &str, provider_id: &s
     message.model = Some(model);
 }
 
-/// A first alternative can be interrupted before its original answer receives a group ID.
-/// Restrict recovery to the same contiguous siblings validated when the run began.
-pub(crate) fn restore_added_model_group(
-    messages: &mut [ChatMessage],
-    group: &crate::chat::protocol::ChatRunRecoveryMetadata,
-    provider_id: &str,
-    model: &str,
-) -> Option<usize> {
-    let end = messages
-        .iter()
-        .rposition(|message| !is_subagent_report(message))?
-        + 1;
-    let start = end.checked_sub(group.arm_index as usize)?;
-    let siblings = &mut messages[start..end];
-    if siblings.iter().any(|message| {
-        message.role != "assistant"
-            || is_subagent_report(message)
-            || message
-                .group_id
-                .as_deref()
-                .is_some_and(|id| !id.is_empty() && id != group.group_id)
-    }) {
-        return None;
-    }
-    for sibling in siblings {
-        bind_reply_sibling(sibling, &group.group_id, provider_id, model);
-    }
-    Some(end)
-}
-
 pub(super) fn apply_reply_with_model_result(
     conversation: &mut Conversation,
     prep: &ReplyWithModelPrep,
@@ -579,6 +549,12 @@ pub(crate) async fn chat_regenerate_message(
         if !text_attachments.is_empty() {
             api_content = compose_text_attachments_for_api(&api_content, &text_attachments);
         }
+        api_content = crate::chat::conversation_mentions::compose_conversation_mentions_for_api(
+            &app,
+            &conversation_id,
+            &api_content,
+            &message.content,
+        );
         api_content
     });
     let last_user_image_paths = last_turn_user(&conversation.messages)
@@ -1061,7 +1037,6 @@ pub(crate) async fn fork_conversation_snapshot(
         // 深拷被复制消息引用的附件、artifact 和 HTML render 文件到新对话目录。
         // Missing attachment files are warnings rather than fork blockers. Workbench outputs are not copied when forking.
         copy_forked_conversation_files(app, &conversation_id, &new_id, &messages);
-        crate::reading::chat::fork_sources(app, &conversation_id, &new_id, &messages)?;
 
         // 清理 group_selections：仅保留其选中 message_id 仍存在于新 messages、且该消息仍带 group_id 的条目。
         let existing_groups: std::collections::HashMap<&str, &str> = messages
@@ -2001,7 +1976,7 @@ pub(crate) async fn chat_update_conversation(
                 conversation.force_knowledge_search = force;
             }
             if let Some(entries) = additional_directories {
-                let settings = crate::settings::load_settings(&app);
+                let settings = crate::state::load_settings(&app);
                 let primary = resolve_conversation_working_directory(
                     &app,
                     conversation,
@@ -2502,6 +2477,13 @@ pub(crate) async fn chat_reply_with_model(
         last_user_api_content =
             compose_text_attachments_for_api(&last_user_api_content, &text_attachments);
     }
+    last_user_api_content =
+        crate::chat::conversation_mentions::compose_conversation_mentions_for_api(
+            &app,
+            &conversation_id,
+            &last_user_api_content,
+            &user_message.content,
+        );
     let last_user_image_paths =
         stored_image_paths_for_attachments(&app, &conversation_id, &user_message.attachments)?;
     if !state
@@ -2555,21 +2537,15 @@ pub(crate) async fn chat_reply_with_model(
     let _arm_guard = arm.register(&app, &arm_conversation)?;
     let _preview_streak = super::reply::PreviewStreakGuard::begin(&conversation_id);
     let run_entry = agent_run_entry_label(crate::chat::agent::AgentRunEntry::Send);
-    let _bot_activity = arm_conversation
-        .bot_id
-        .as_deref()
-        .map(|bot_id| {
-            crate::bots::service(&app)
-                .inner()
-                .begin_activity(bot_id, &conversation_id)
-        })
-        .transpose()?;
-    let bot_guard = arm_conversation
+    let trimmed_bot_id = arm_conversation
         .bot_id
         .as_deref()
         .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(|id| (id.to_string(), conversation_id.clone()));
+        .filter(|id| !id.is_empty());
+    let mut bot_activity = trimmed_bot_id
+        .map(|bot_id| crate::bots::begin_activity(&app, bot_id, &conversation_id))
+        .transpose()?;
+    let bot_guard = trimmed_bot_id.map(|id| (id.to_string(), conversation_id.clone()));
     if let Some((ref bot_id, ref conv_id)) = bot_guard {
         crate::bots::runtime::on_bot_turn_started(&app, bot_id, conv_id);
     }
@@ -2589,6 +2565,9 @@ pub(crate) async fn chat_reply_with_model(
     )
     .await;
     if let Some((bot_id, conv_id)) = bot_guard {
+        if let Some(activity) = bot_activity.take() {
+            activity.release_for_emit();
+        }
         let ok = outcome.as_ref().is_ok_and(|r| r.error.is_none());
         crate::bots::runtime::on_bot_turn_finished(&app, &bot_id, &conv_id, None, ok);
     }

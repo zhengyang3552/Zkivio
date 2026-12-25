@@ -1,23 +1,85 @@
-// 拉取请求列表缓存：键为「设备 + 工作目录 + 状态」。负责内存缓存、本地持久化（重启后先显示上次列表）、
-// 同键并发请求合并，以及在没有该状态缓存时由其他状态的缓存拼出占位列表。
+// 拉取请求列表与详情缓存：键为「设备 + 工作目录 + 状态/编号」。
+// 渲染读取始终走同步内存 Map，持久化异步落盘到统一有界 IndexedDB（`pull-request` 表），
+// 并在首次读取时一次性迁移并清理旧版 localStorage 键，释放 localStorage 配额。
 import { environmentView } from '../../api/environmentView'
 import { dockApi } from './api'
 import { isTauriRuntime } from '../utils'
-import type { PullRequestItem, PullRequestList, PullRequestStateFilter } from '../../api/dockContracts'
+import type {
+  PullRequestDetail,
+  PullRequestItem,
+  PullRequestList,
+  PullRequestStateFilter,
+} from '../../api/dockContracts'
+import {
+  clearClientCacheStore,
+  isClientCacheIndexedDbAvailable,
+  listClientCache,
+  listClientCacheFallbackSync,
+  writeClientCache,
+} from '../../utils/clientCacheDb'
 
 export type CachedList = { data: PullRequestList; at: number }
+export type CachedDetail = { data: PullRequestDetail; at: number }
 
-const STORAGE_KEY = 'kivio-dock-pr-cache-v2'
-/** 持久化的键数上限（按最近写入保留）。每键约 30 条 PR，体积在几十 KB 内。 */
-const MAX_KEYS = 12
+const LEGACY_STORAGE_KEY = 'kivio-dock-pr-cache-v2'
+const PR_CACHE_SCHEMA_VERSION = 1
+const LIST_STORAGE_PREFIX = 'list:'
+const DETAIL_STORAGE_PREFIX = 'detail:'
 const SIDEBAR_WARM_STALE_MS = 5 * 60_000
 export const PR_STATES: PullRequestStateFilter[] = ['open', 'merged', 'closed', 'all']
 
+type PersistedPullRequestEntry =
+  | { readonly kind: 'list'; readonly key: string; readonly data: PullRequestList; readonly at: number }
+  | { readonly kind: 'detail'; readonly key: string; readonly data: PullRequestDetail; readonly at: number }
+
 let memory: Map<string, CachedList> | null = null
+let detailMemory: Map<string, CachedDetail> | null = null
+const freshDetailMemory = new Map<string, PullRequestDetail>()
+let hydrationPromise: Promise<void> | null = null
+let resetGeneration = 0
+const modifiedListKeys = new Set<string>()
+const modifiedDetailKeys = new Set<string>()
+
 const inflight = new Map<string, Promise<PullRequestList>>()
 const warmAttemptedAt = new Map<string, number>()
 const listeners = new Set<() => void>()
 let cacheVersion = 0
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isPersistedPullRequestEntry(value: unknown): value is PersistedPullRequestEntry {
+  if (!isRecord(value)) return false
+  if (typeof value.key !== 'string' || typeof value.at !== 'number' || !Number.isFinite(value.at)) {
+    return false
+  }
+  if (value.kind === 'list') {
+    return isRecord(value.data) && Array.isArray(value.data.items) && typeof value.data.status === 'string'
+  }
+  if (value.kind === 'detail') {
+    return (
+      isRecord(value.data) &&
+      typeof value.data.number === 'number' &&
+      Array.isArray(value.data.checks) &&
+      Array.isArray(value.data.reviews) &&
+      Array.isArray(value.data.files)
+    )
+  }
+  return false
+}
+
+function extractEnvironmentId(key: string): string {
+  if (key.startsWith('[')) {
+    try {
+      const parsed: unknown = JSON.parse(key)
+      if (Array.isArray(parsed) && typeof parsed[0] === 'string') return parsed[0]
+    } catch {
+      // Fall through to empty environment scope.
+    }
+  }
+  return ''
+}
 
 function notifyCacheListeners() {
   cacheVersion += 1
@@ -26,7 +88,9 @@ function notifyCacheListeners() {
 
 export function subscribePullRequestCache(listener: () => void): () => void {
   listeners.add(listener)
-  return () => { listeners.delete(listener) }
+  return () => {
+    listeners.delete(listener)
+  }
 }
 
 export function getPullRequestCacheVersion(): number {
@@ -37,32 +101,119 @@ export function cacheKey(workdir: string, state: PullRequestStateFilter) {
   return JSON.stringify([environmentView().environmentId, workdir, state])
 }
 
-function store(): Map<string, CachedList> {
-  if (memory) return memory
-  memory = new Map()
+export function detailCacheKey(workdir: string, number: number, fingerprint = '') {
+  return JSON.stringify([environmentView().environmentId, workdir, number, fingerprint])
+}
+
+function migrateLegacyLocalStorage(target: Map<string, CachedList>): Promise<void>[] {
+  const migrations: Promise<void>[] = []
   try {
-    const raw = JSON.parse(window.localStorage?.getItem(STORAGE_KEY) ?? '[]') as unknown
-    if (Array.isArray(raw)) {
-      for (const entry of raw) {
-        if (Array.isArray(entry) && typeof entry[0] === 'string' && entry[1]?.data?.items) memory.set(entry[0], entry[1] as CachedList)
+    if (typeof window === 'undefined' || !window.localStorage) return migrations
+    const rawText = window.localStorage.getItem(LEGACY_STORAGE_KEY)
+    if (rawText === null) return migrations
+    // Reclaim localStorage quota immediately even if the legacy payload is malformed.
+    window.localStorage.removeItem(LEGACY_STORAGE_KEY)
+    const raw: unknown = JSON.parse(rawText)
+    if (!Array.isArray(raw)) return migrations
+    for (const entry of raw) {
+      if (!Array.isArray(entry) || typeof entry[0] !== 'string' || !isRecord(entry[1])) continue
+      const candidate = entry[1]
+      if (!isRecord(candidate.data) || !Array.isArray(candidate.data.items)) continue
+      const at = typeof candidate.at === 'number' && Number.isFinite(candidate.at) ? candidate.at : Date.now()
+      const list = candidate.data as unknown as PullRequestList
+      target.set(entry[0], { data: list, at })
+      if (list.status === 'ready') {
+        const persisted: PersistedPullRequestEntry = { kind: 'list', key: entry[0], data: list, at }
+        migrations.push(
+          writeClientCache('pull-request', `${LIST_STORAGE_PREFIX}${entry[0]}`, persisted, {
+            schemaVersion: PR_CACHE_SCHEMA_VERSION,
+            environmentId: extractEnvironmentId(entry[0]),
+            updatedAt: at,
+          }).then(() => {}, () => {}),
+        )
       }
     }
   } catch {
     // 损坏或不可用的存储只影响首屏速度，不影响读取。
   }
-  return memory
+  return migrations
 }
 
-function persist() {
-  try {
-    const entries = [...store().entries()]
-      .filter(([, value]) => value.data.status === 'ready')
-      .sort((a, b) => b[1].at - a[1].at)
-      .slice(0, MAX_KEYS)
-    window.localStorage?.setItem(STORAGE_KEY, JSON.stringify(entries))
-  } catch {
-    // 配额不足或存储不可用：保留内存缓存即可。
+function applyPersistedEntries(
+  rows: ReadonlyArray<{ key: string; entry: { payload: PersistedPullRequestEntry } }>,
+  listMap: Map<string, CachedList>,
+  detailMap: Map<string, CachedDetail>,
+): boolean {
+  let changed = false
+  for (const { entry } of rows) {
+    const item = entry.payload
+    if (item.kind === 'list') {
+      if (modifiedListKeys.has(item.key)) continue
+      const existing = listMap.get(item.key)
+      if (!existing || item.at > existing.at) {
+        listMap.set(item.key, { data: item.data, at: item.at })
+        changed = true
+      }
+    } else if (item.kind === 'detail') {
+      if (modifiedDetailKeys.has(item.key)) continue
+      const existing = detailMap.get(item.key)
+      if (!existing || item.at > existing.at) {
+        detailMap.set(item.key, { data: item.data, at: item.at })
+        changed = true
+      }
+    }
   }
+  return changed
+}
+
+function ensureStores(): { lists: Map<string, CachedList>; details: Map<string, CachedDetail> } {
+  if (memory && detailMemory) return { lists: memory, details: detailMemory }
+  const lists = new Map<string, CachedList>()
+  const details = new Map<string, CachedDetail>()
+  memory = lists
+  detailMemory = details
+
+  const migrations = migrateLegacyLocalStorage(lists)
+
+  if (!isClientCacheIndexedDbAvailable()) {
+    const fallbackRows = listClientCacheFallbackSync<PersistedPullRequestEntry>('pull-request', {
+      schemaVersion: PR_CACHE_SCHEMA_VERSION,
+      validate: isPersistedPullRequestEntry,
+    })
+    applyPersistedEntries(fallbackRows, lists, details)
+    return { lists, details }
+  }
+
+  const generation = resetGeneration
+  hydrationPromise = (async () => {
+    if (migrations.length > 0) await Promise.all(migrations)
+    const rows = await listClientCache<PersistedPullRequestEntry>('pull-request', {
+      schemaVersion: PR_CACHE_SCHEMA_VERSION,
+      validate: isPersistedPullRequestEntry,
+    })
+    if (generation !== resetGeneration || memory !== lists || detailMemory !== details) return
+    if (applyPersistedEntries(rows, lists, details)) {
+      notifyCacheListeners()
+    }
+  })().catch(() => {
+    // Unavailable IndexedDB degrades cleanly to in-memory caching.
+  })
+
+  return { lists, details }
+}
+
+function store(): Map<string, CachedList> {
+  return ensureStores().lists
+}
+
+function detailStore(): Map<string, CachedDetail> {
+  return ensureStores().details
+}
+
+/** Triggers and awaits IndexedDB hydration (and any one-time legacy localStorage migration). */
+export async function hydratePullRequestCache(): Promise<void> {
+  ensureStores()
+  if (hydrationPromise) await hydrationPromise
 }
 
 export function readCache(key: string): CachedList | undefined {
@@ -71,7 +222,39 @@ export function readCache(key: string): CachedList | undefined {
 
 export function writeCache(key: string, data: PullRequestList, at = Date.now()) {
   store().set(key, { data, at })
-  persist()
+  modifiedListKeys.add(key)
+  if (data.status === 'ready') {
+    const payload: PersistedPullRequestEntry = { kind: 'list', key, data, at }
+    void writeClientCache('pull-request', `${LIST_STORAGE_PREFIX}${key}`, payload, {
+      schemaVersion: PR_CACHE_SCHEMA_VERSION,
+      environmentId: extractEnvironmentId(key),
+      updatedAt: at,
+    })
+  }
+  notifyCacheListeners()
+}
+
+export function readDetailCache(key: string): CachedDetail | undefined {
+  return detailStore().get(key)
+}
+
+export function readFreshDetailCache(key: string): PullRequestDetail | undefined {
+  return freshDetailMemory.get(key)
+}
+
+export function writeFreshDetailCache(key: string, data: PullRequestDetail) {
+  freshDetailMemory.set(key, data)
+}
+
+export function writeDetailCache(key: string, data: PullRequestDetail, at = Date.now()) {
+  detailStore().set(key, { data, at })
+  modifiedDetailKeys.add(key)
+  const payload: PersistedPullRequestEntry = { kind: 'detail', key, data, at }
+  void writeClientCache('pull-request', `${DETAIL_STORAGE_PREFIX}${key}`, payload, {
+    schemaVersion: PR_CACHE_SCHEMA_VERSION,
+    environmentId: extractEnvironmentId(key),
+    updatedAt: at,
+  })
   notifyCacheListeners()
 }
 
@@ -114,7 +297,8 @@ export function fetchFirstPage(workdir: string, state: PullRequestStateFilter): 
   const key = cacheKey(workdir, state)
   const pending = inflight.get(key)
   if (pending) return pending
-  const request = dockApi.pullRequests(workdir, state)
+  const request = dockApi
+    .pullRequests(workdir, state)
     .then((data) => {
       writeCache(key, data)
       return data
@@ -139,9 +323,9 @@ function matchesState(item: PullRequestItem, state: PullRequestStateFilter) {
  * 没有任何可用缓存时返回 null。
  */
 export function placeholderList(workdir: string, state: PullRequestStateFilter): PullRequestList | null {
-  const sources = PR_STATES
-    .map((other) => readCache(cacheKey(workdir, other))?.data)
-    .filter((data): data is PullRequestList => Boolean(data && data.status === 'ready'))
+  const sources = PR_STATES.map((other) => readCache(cacheKey(workdir, other))?.data).filter(
+    (data): data is PullRequestList => Boolean(data && data.status === 'ready'),
+  )
   if (!sources.length) return null
   const seen = new Set<number>()
   const items: PullRequestItem[] = []
@@ -158,12 +342,19 @@ export function placeholderList(workdir: string, state: PullRequestStateFilter):
 
 /** 测试用：清空内存缓存；不保留存储时一并清除持久化内容（保留存储可模拟重启）。 */
 export function resetPullRequestCache({ keepStorage = false } = {}) {
+  resetGeneration += 1
   memory = null
+  detailMemory = null
+  freshDetailMemory.clear()
+  hydrationPromise = null
+  modifiedListKeys.clear()
+  modifiedDetailKeys.clear()
   inflight.clear()
   warmAttemptedAt.clear()
   if (!keepStorage) {
+    void clearClientCacheStore('pull-request')
     try {
-      window.localStorage?.removeItem(STORAGE_KEY)
+      window.localStorage?.removeItem(LEGACY_STORAGE_KEY)
     } catch {
       // ignore
     }
