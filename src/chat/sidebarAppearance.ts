@@ -17,14 +17,16 @@ export const DEFAULT_SIDEBAR_BLUR = 18
 const MAX_BLUR = 40
 
 /**
- * 亚克力模板的薄底浓度（浅色 / 暗色）。
+ * 亚克力模板叠在系统材质上的那一层薄底（浅色 / 暗色）。
  *
- * 材质自己负责糊，这层只压对比度。它跟侧栏是**同一档**（CSS 里 .chat-window-host--sb-acrylic
- * 写的就是这两个数）：侧栏一直是这一档、看着正常，正文区如果另听「底色不透明度」滑块，
- * 拖到 0% 就会一边是磨砂玻璃、一边是生糊的桌面。所以正文区直接取同一个值，不再单独调。
- * 暗色更薄：深底材质本身偏暗，压厚了会读成「没开亚克力」。
+ * 它跟侧栏是**同一档**（CSS 里 .chat-window-host--sb-acrylic 写的就是这两个数，逐字对应）：
+ * 侧栏和正文区共用一个数字，滑块不参与，接缝两边永远一样深。
+ *
+ * 比早期那一版（暗 48 / 浅 72）薄：那时底下是 legacy accent acrylic，几乎不染色；现在底下是
+ * Win11 自己的 DWM 亚克力（DWMSBT_TRANSIENTWINDOW），系统已经在后面压了一层不轻的底色，
+ * 再叠 48% 就成了一眼看不出材质的深灰板。
  */
-export const ACRYLIC_SURFACE_OPACITY = { light: 72, dark: 48 } as const
+export const ACRYLIC_SURFACE_OPACITY = { light: 60, dark: 28 } as const
 
 /** settings.json 可手改、旧快照也可能没有该键：只认白名单里的值。 */
 export function normalizeSurfacePreset(value: unknown): SurfacePreset {

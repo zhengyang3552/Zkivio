@@ -55,7 +55,7 @@ function useDocumentDark(): boolean {
 /**
  * Chat 专用窗口外壳：Windows 自绘圆角边缘，最大化时收起圆角；
  * macOS 全屏时系统隐藏交通灯，撤掉顶栏为灯预留的左缩进（否则空一大块）；
- * 并驱动系统窗口材质（macOS Menu / Windows Mica）的开关。
+ * 并驱动系统窗口材质（macOS Menu / Windows DWM 亚克力）的开关。
  */
 export function ChatWindowHost({ children, sidebar, background }: ChatWindowHostProps) {
   const backgroundImage = background?.image?.trim() ?? ''
@@ -69,6 +69,15 @@ export function ChatWindowHost({ children, sidebar, background }: ChatWindowHost
     windowTransparent: isMac || isWindows,
   })
   const cssTransparent = presetUsesCssTransparency(preset)
+  // 要不要系统材质：
+  // - 亚克力模板本来就要；
+  // - Windows 上「模糊 / 自定义(带半径)」且**没有背景图**时也要 —— CSS 的 backdrop-filter
+  //   只能糊页面内的背景图，糊不了窗口背后的桌面；没图时如果不给 DWM 材质，透出来的就是
+  //   一张生桌面（标题照样压在壁纸上）。
+  // - 「纯透」不给：那个模板的语义就是直接看桌面。
+  const wantsSystemMaterial = preset === 'acrylic'
+    || (isWindows && !hasBackground
+      && (preset === 'blur' || (preset === 'custom' && (background?.blur ?? 0) > 0)))
   // 亚克力的薄底浓度跟明暗走（跟侧栏同一档），所以要先拿到当前明暗。
   const dark = useDocumentDark()
   const surfaceModifiers = surfaceHostModifiers({
@@ -291,8 +300,9 @@ export function ChatWindowHost({ children, sidebar, background }: ChatWindowHost
     }
   }, [])
 
-  // 系统窗口材质的输入采集：物理尺寸 + 焦点。桌面材质（Mica / Acrylic）在失焦时都会
-  // 退回实色；Windows 下必须在失焦帧撤掉透明 CSS 外壳，重新聚焦后再应用一次主题变体。
+  // 系统窗口材质的输入采集：物理尺寸 + 焦点。系统材质在失焦时由 DWM 自己换成实色
+  // （Win11 所有应用都这样，颜色跟着 DWMWA_USE_IMMERSIVE_DARK_MODE），所以不需要在失焦帧
+  // 撤掉透明 CSS 外壳 —— 那会让整个窗口在切换瞬间闪一下不透明。
   useEffect(() => {
     if (!isTauriRuntime() || effectPlatform === 'linux') return
 
@@ -320,15 +330,12 @@ export function ChatWindowHost({ children, sidebar, background }: ChatWindowHost
         cancelled ? stop() : stops.push(stop)
 
         if (effectPlatform === 'windows') {
-          // 移动窗口不需要重设 DWM：Mica 是 per-HWND 属性，跨屏由 DWM 自己重绘；
+          // 移动窗口不需要重设 DWM：亚克力是 per-HWND 属性，跨屏由 DWM 自己重绘；
           // 跨屏 DPI 变化会带来 WM_SIZE，走上面的 onResized 就够了。
 
           let focusEventSeen = false
           const stopFocus = await win.onFocusChanged(({ payload }) => {
             focusEventSeen = true
-            // Fail closed in the same event turn; waiting for IPC would expose the
-            // system's light inactive fallback through the transparent title bar.
-            if (!payload) setNativeEffectActive(false)
             push({ focused: payload })
           })
           cancelled ? stopFocus() : stops.push(stopFocus)
@@ -339,7 +346,7 @@ export function ChatWindowHost({ children, sidebar, background }: ChatWindowHost
           // 监听器一旦报过值，它就是更新的事实 —— 这次补读只可能是过期快照，丢掉。
           const latestFocused = await win.isFocused()
           if (cancelled || focusEventSeen) return
-          if (!latestFocused) setNativeEffectActive(false)
+          if (!latestFocused) push({ focused: false })
           push({ focused: latestFocused })
         }
       } catch {
@@ -373,8 +380,8 @@ export function ChatWindowHost({ children, sidebar, background }: ChatWindowHost
         const active = await syncChatWindowEffect(
           getCurrentWindow(),
           effectPlatform,
-          // 只有 acrylic 模式才要系统材质；其它模式靠 CSS 自己透。
-          preset === 'acrylic',
+          // 只有要材质的模板才申请；其它模式靠 CSS 自己透。
+          wantsSystemMaterial,
           effectInput.focused,
           effectInput.size,
           dark,
@@ -392,7 +399,7 @@ export function ChatWindowHost({ children, sidebar, background }: ChatWindowHost
     return () => {
       cancelled = true
     }
-  }, [preset, cssTransparent, hasBackground, effectInput, dark])
+  }, [wantsSystemMaterial, cssTransparent, hasBackground, effectInput, dark])
 
   const transparentShellClass = shellTransparent ? ' chat-window-host--transparent-shell' : ''
   // 有背景图时额外标记（仅用于区分「有没有壁纸」；铺底色的规则已经改挂 --transparent-shell，

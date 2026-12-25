@@ -89,16 +89,16 @@ describe('surfaceHostModifiers', () => {
     })
   })
 
-  // 侧栏写死 48%（暗）/ 72%（浅），正文区如果另听滑块，拖到 0% 就是一边磨砂、一边生糊。
-  // 现在正文区直接取侧栏那一档，不看滑块。
+  // 侧栏和正文区取同一档（28% 暗 / 60% 浅），不跟滑块走。
+  // 否则拖到 0% 就是一边磨砂、一边生糊。
   it('亚克力的薄底取侧栏那一档，不跟滑块走', () => {
     const dark = surfaceHostModifiers({ preset: 'acrylic', sidebarPreset: 'acrylic', surfaceOpacity: 0, dark: true })
-    expect(dark.style).toMatchObject({ '--kv-surface-scrim': '48%' })
+    expect(dark.style).toMatchObject({ '--kv-surface-scrim': '28%' })
 
     const light = surfaceHostModifiers({ preset: 'acrylic', sidebarPreset: 'acrylic', surfaceOpacity: 0, dark: false })
-    expect(light.style).toMatchObject({ '--kv-surface-scrim': '72%' })
+    expect(light.style).toMatchObject({ '--kv-surface-scrim': '60%' })
 
     const ignored = surfaceHostModifiers({ preset: 'acrylic', sidebarPreset: 'acrylic', surfaceOpacity: 90, dark: true })
-    expect(ignored.style).toMatchObject({ '--kv-surface-scrim': '48%' })
+    expect(ignored.style).toMatchObject({ '--kv-surface-scrim': '28%' })
   })
 })

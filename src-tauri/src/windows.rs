@@ -343,16 +343,17 @@ pub fn chat_window_clear_material(window: WebviewWindow) -> bool {
 }
 
 /// 给 chat 窗口上系统材质，返回**实际生效的材质**：
-/// `"accent"`（旧版 accent acrylic，失焦仍保留模糊）/ `"acrylic"`（DWM 系统背景）/
+/// `"acrylic"`（DWM 系统背景，Win11 的真实亚克力）/ `"accent"`（旧版 accent acrylic，兜底）/
 /// `"mica"`（acrylic 被拒时的退路）/ 空串(没上)。
 ///
-/// 返回材质种类而不是 bool：Mica 在窗口失活时会退回**实色**，Acrylic 不会。前端要靠这个
-/// 区别决定失焦时能不能继续保留透明外壳(见 chatWindowEffects.ts)。
+/// 顺序是「系统内置效果优先」：Win11 build >= 22621 上 `apply_acrylic` 走
+/// `DWMWA_SYSTEMBACKDROP_TYPE = DWMSBT_TRANSIENTWINDOW` —— 和设置 / 开始菜单同一套合成器材质，
+/// 有自己的噪点纹理和着色，不会再出现旧 accent 那层「彩色糊成一片」的观感。
+/// 只有 DWM 明确拒绝（Win10、透明效果被关掉）才退回 legacy accent acrylic，最后退到 Mica。
 ///
-/// 这里选 Acrylic 而不是 Mica：Mica 是**不透明**的壁纸取色（深色壁纸下和主题深灰几乎同色），
-/// 根本做不到「侧边栏透出桌面」；Acrylic 才是窗口背后的实时模糊。Win11 走
-/// `DWMSBT_TRANSIENTWINDOW`（window-vibrancy 在 build >= 22621 上自动选它），Win10 退回
-/// legacy accent acrylic；Acrylic 被 DWM 拒绝时再退回 Mica，至少不会透出桌面和别的窗口。
+/// 选 Acrylic 而不是 Mica：Mica 是**不透明**的壁纸取色，做不到「透出窗口背后的内容」，
+/// 只有 Acrylic 是窗口背后的实时模糊。系统材质在窗口失活时由 DWM 自己换成实色 ——
+/// 这是 Win11 所有应用的一致行为，前端不要再去 clear（见 chatWindowEffects.ts）。
 ///
 /// 不能用 `window.set_effects()`：tauri 的 `vibrancy::apply_effects` 直接丢弃
 /// `apply_*` 的 Result，`set_effects` 又是 `let _ =`，于是 Win10 上前端也会收到 resolve，
@@ -368,25 +369,26 @@ pub fn chat_window_apply_material(window: WebviewWindow, dark: bool) -> String {
         } else {
             (245u8, 245u8, 245u8, 24u8)
         };
-        // 先走 accent acrylic：它失焦后仍保留模糊（见 accent_acrylic 的注释）。
-        if let Ok(hwnd) = window.hwnd() {
-            if accent_acrylic::apply(hwnd.0 as isize, tint) {
-                apply_windows_dark_mode(&window, dark);
-                log_window_effect(&format!("accent acrylic ok (dark={dark})"));
-                return "accent".to_string();
-            }
-        }
-        log_window_effect("accent acrylic failed, falling back to DWM backdrop");
+        // 先上 DWM 系统背景（Win11 真实亚克力）。tint 只在 Win10 的 legacy 路径生效，
+        // Win11 上材质由系统合成器自己着色。
+        apply_windows_dark_mode(&window, dark);
         match window_vibrancy::apply_acrylic(&window, Some(tint)) {
             Ok(()) => {
-                apply_windows_dark_mode(&window, dark);
                 log_window_effect(&format!(
-                    "acrylic ok (dark={dark})；若仍看不到效果,检查 设置→个性化→颜色→透明效果 是否开启"
+                    "dwm system acrylic ok (dark={dark})；若仍看不到效果,检查 设置→个性化→颜色→透明效果 是否开启"
                 ));
                 return "acrylic".to_string();
             }
-            Err(error) => log_window_effect(&format!("acrylic failed: {error}")),
+            Err(error) => log_window_effect(&format!("dwm system acrylic failed: {error}")),
         }
+        // DWM 拒绝时才退回旧 accent acrylic（Win10 / 系统透明效果被关掉）。
+        if let Ok(hwnd) = window.hwnd() {
+            if accent_acrylic::apply(hwnd.0 as isize, tint) {
+                log_window_effect(&format!("accent acrylic ok (fallback, dark={dark})"));
+                return "accent".to_string();
+            }
+        }
+        log_window_effect("accent acrylic failed, falling back to mica");
         match window_vibrancy::apply_mica(&window, Some(dark)) {
             Ok(()) => {
                 log_window_effect("mica ok (acrylic fallback)");

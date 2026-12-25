@@ -276,7 +276,9 @@ export function ThemeTab({ settings, lang, draft, onDraftChange, onCommit }: {
         </SettingRow>
         <SettingRow label={zh ? '效果模板' : 'Template'}
           description={preset === 'acrylic'
-            ? (zh ? '亚克力用系统材质（Windows / macOS）；整窗跟侧栏同一档薄底（暗色 48% / 浅色 72%），不单独调浓度。想自己调浓度用「半透明」或「自定义」。' : 'Acrylic uses the system material (Windows / macOS); the window and the sidebar share the same thin surface (48% dark / 72% light), with no separate density. Use Translucent or Custom to tune it.')
+            ? (isWindows
+              ? (zh ? '用 Windows 自己的亚克力（DWM 系统背景，和「设置」同一套材质）：模糊由系统合成器画，整窗与侧栏同一档薄底（暗色 28% / 浅色 60%）。窗口失焦时系统会把它换成实色——这是 Win11 所有应用的一致行为。' : 'Uses the Windows acrylic backdrop (the same DWM material as Settings): the system compositor draws the blur, and the window shares one thin surface with the sidebar (28% dark / 60% light). Windows turns it solid while the window is inactive — the same as every Windows 11 app.')
+              : (zh ? '亚克力用系统材质（macOS Menu）；整窗跟侧栏同一档薄底（暗色 28% / 浅色 60%），不单独调浓度。想自己调浓度用「半透明」或「自定义」。' : 'Acrylic uses the system material (macOS Menu); the window and the sidebar share the same thin surface (28% dark / 60% light), with no separate density. Use Translucent or Custom to tune it.'))
             : (zh ? '一套模板同时作用于背景底色和侧栏（侧栏要在上面那个开关打开时才跟着走）；「自定义」会展开背景 / 侧栏两个面板。' : 'One template applies to both the background surface and the sidebar (the sidebar follows only when the switch above is on); Custom opens one panel for each.')}>
           <Select value={preset} disabled={Boolean(busy)} className="kv-ctl" ariaLabel={zh ? '效果模板' : 'Template'}
             options={presetOptions}
@@ -299,7 +301,9 @@ export function ThemeTab({ settings, lang, draft, onDraftChange, onCommit }: {
         )}
         {preset === 'blur' && (
           <SliderField label={zh ? '模糊程度' : 'Blur amount'} min={0} max={40} suffix="px"
-            hint={zh ? '背景图与侧栏背后的内容共用一个半径；0px 等于半透明。' : 'One radius for the background image and what sits behind the sidebar; 0px behaves like translucent.'}
+            hint={isWindows && !settings.backgroundImage
+              ? (zh ? '只糊背景图。没选背景图时，模糊改由 Windows 系统亚克力（DWM）负责，这个半径不参与。' : 'Blurs the background image only. Without an image the blur comes from the Windows acrylic backdrop and this radius is unused.')
+              : (zh ? '只糊背景图自己；侧栏背后的内容共用一个半径，0px 等于半透明。' : 'Blurs the background image itself; the same radius applies behind the sidebar. 0px behaves like translucent.')}
             value={bgBlur} onChange={value => {
               setBgBlur(value); setSidebarBlur(value)
               commitSettings({ backgroundBlur: value, sidebarBlur: value }, 250)

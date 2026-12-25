@@ -102,29 +102,18 @@ describe('chat window native effects', () => {
     expect(linuxWindow.clearEffects).not.toHaveBeenCalled()
   })
 
-  // accent acrylic 是窗口自己的合成属性：失焦后模糊不变，什么都不用做，更不能 clear。
-  it('keeps the accent acrylic backdrop while inactive', async () => {
-    const window = effectWindow()
-    const applyMaterial = material('accent')
-    expect(await syncChatWindowEffect(window, 'windows', true, true, { width: 1280, height: 800 }, true, applyMaterial)).toBe(true)
-    expect(await syncChatWindowEffect(window, 'windows', true, false, { width: 1280, height: 800 }, true, applyMaterial)).toBe(true)
-    expect(applyMaterial).toHaveBeenCalledTimes(1)
-    expect(window.clearEffects).not.toHaveBeenCalled()
-    expect(api.chatWindowClearMaterial).not.toHaveBeenCalled()
-  })
-
-  // Win11 的系统材质（DWMWA_SYSTEMBACKDROP_TYPE）在窗口失活时会被 DWM 换成实色 ——
-  // 用户看到的就是「切到别的窗口，整窗的透明没了」。失焦时主动撤掉材质，窗口本身是
-  // transparent(true)，撤掉后仍然透出桌面；回到前台再上一次。
-  it.each(['acrylic', 'mica'] as const)('drops the %s backdrop while inactive so the window stays see-through', async applied => {
+  // 焦点变化不碰材质：系统材质（DWM 亚克力 / Mica）在窗口失活时由 DWM 自己换成实色，
+  // 这是 Win11 所有应用的一致行为；主动 clear 反而会退回裸桌面。
+  it.each(['acrylic', 'accent', 'mica'] as const)('keeps the %s backdrop while inactive', async applied => {
     const window = effectWindow()
     const applyMaterial = material(applied)
     expect(await syncChatWindowEffect(window, 'windows', true, true, { width: 1280, height: 800 }, true, applyMaterial)).toBe(true)
     expect(await syncChatWindowEffect(window, 'windows', true, false, { width: 1280, height: 800 }, true, applyMaterial)).toBe(true)
     expect(applyMaterial).toHaveBeenCalledTimes(1)
-    expect(window.clearEffects).toHaveBeenCalledTimes(1)
+    expect(window.clearEffects).not.toHaveBeenCalled()
+    expect(api.chatWindowClearMaterial).not.toHaveBeenCalled()
 
-    // 回到前台重新上材质（缓存已在失焦时清掉，这里必须再调一次后端）。
+    // 回到前台会再上一次（幂等），中间不 clear。
     expect(await syncChatWindowEffect(window, 'windows', true, true, { width: 1280, height: 800 }, true, applyMaterial)).toBe(true)
     expect(applyMaterial).toHaveBeenCalledTimes(2)
   })

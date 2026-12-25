@@ -1980,10 +1980,8 @@ export const peerSettingsApi = {
     decide: (linkId: string, taskId: string, approve: boolean) => invoke('kivio_peer_settings', { action: { action: 'decide', link_id: linkId, task_id: taskId, approve } }),
 }
 
-/** 后端实际生效的系统材质：Windows Acrylic（失活后仍保留模糊）、Mica（失活后退回实色），
- *  空串 = DWM 两种都拒绝、没上材质。 */
-/** 实际生效的窗口材质：`accent` 是旧版 accent acrylic（失焦仍保留模糊），
- *  `acrylic` 是 Win11 的 DWM 系统背景（失焦会被换成实色），`mica` 是它的退路。 */
+/** 实际生效的窗口材质：`acrylic` 是 Win11 的 DWM 系统背景（和「设置」同一套亚克力，首选），
+ *  `accent` 是 DWM 拒绝时的旧版 accent acrylic 兜底，`mica` 是最后的退路，空串 = 都没上。 */
 export type ChatWindowMaterial = 'accent' | 'acrylic' | 'mica' | ''
 export interface McpAppOrigin {
   conversationId: string

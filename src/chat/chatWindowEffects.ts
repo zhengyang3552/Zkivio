@@ -8,7 +8,8 @@ export type ChatEffectPlatform = 'macos' | 'windows' | 'linux'
 
 /** tauri 的 set_effects 静默吞掉 apply_* 的失败（vibrancy/windows.rs 丢返回值），
  *  前端拿不到真话就会误判「材质已生效」而让外壳透明，于是透明窗口直接透出桌面和别的窗口。
- *  所以 Windows 走后端命令：它依次尝试 Acrylic → Mica，并返回**实际生效的材质**。 */
+ *  所以 Windows 走后端命令：它依次尝试 DWM 系统亚克力 → legacy accent → Mica，
+ *  并返回**实际生效的材质**。 */
 type ApplyMaterial = (dark: boolean) => Promise<ChatWindowMaterial>
 
 type EffectWindow = {
@@ -30,9 +31,8 @@ export function chatWindowEffectEligible(
 
 /** Windows 上最后一次真正上了的材质。
  *
- *  Acrylic 失活后仍由 DWM 保持背后的实时模糊，所以失焦不该把侧栏的半透明 blur 收掉
- *  （那正是「切到别的窗口，侧栏模糊就没了」的成因）；Mica 失活会退回**实色**，这时必须
- *  让外壳恢复不透明，否则浅色 fallback 会从卡片缝里漏出来。 */
+ *  只用来决定「窗口失活时能不能继续保留透明外壳」：上过材质就有系统背景撑着，没上过就必须
+ *  fail-closed 回实色，否则 transparent(true) 的窗口会直接透出生桌面。 */
 let lastWindowsMaterial: ChatWindowMaterial = ''
 
 /** 材质被清掉 / 窗口重建时重置缓存（也被单测用来隔离用例）。 */
@@ -69,23 +69,10 @@ export async function syncChatWindowEffect(
     return false
   }
 
-  // 失焦后的行为取决于用的是哪条材质：
-  //
-  // - `accent`（旧版 accent acrylic）是 DWM 的窗口合成属性，失焦**仍然保持模糊**，
-  //   什么都不用做，直接让外壳继续透明。
-  // - `acrylic` 是 Win11 的 DWMWA_SYSTEMBACKDROP_TYPE = DWMSBT_TRANSIENTWINDOW，
-  //   `mica` 同理：系统背景在窗口失活时会被 DWM 整个换成实色，表现就是「切到别的窗口，
-  //   整窗的透明和模糊一起没了」。这时主动撤掉材质：窗口本身是 transparent(true)，
-  //   撤掉后仍然透出桌面（只是不糊），重新聚焦时下面会再上一次。
-  //   返回 true 而不是 false——false 会让外壳退回实色，把透明彻底关掉。
-  // - 没上过材质时保持原来的 fail-closed（返回 false），否则透明窗口会直接透出桌面。
-  if (platform === 'windows' && !focused) {
-    if (lastWindowsMaterial === 'accent') return true
-    if (!lastWindowsMaterial) return false
-    lastWindowsMaterial = ''
-    await clearMaterial(window)
-    return true
-  }
+  // 系统材质在窗口失活时由 DWM 自己换成实色（Win11 所有应用都这样），前端不插手：
+  // 主动 clear 会让 transparent(true) 的窗口退回裸桌面，切窗瞬间还会闪一下。
+  // 唯一要处理的是「一次都没上过材质」—— 那时必须 fail-closed 回实色外壳。
+  if (platform === 'windows' && !focused) return lastWindowsMaterial !== ''
 
   // 变体跟应用主题走（→ DWMWA_USE_IMMERSIVE_DARK_MODE）：裸材质跟**系统**主题，
   // 亮色系统下暗色应用会从卡片缝隙里透出一片白。

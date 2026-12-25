@@ -1219,7 +1219,7 @@ button.chat-composer-status-item:hover {
 /* ===== 侧栏外壳材质（设置 → 主题 → 侧边栏材质） =====
    只管侧栏 / 标题栏面板 / Dock / 设置左栏这一组外壳；正文阅读面走下面的 --transparent-shell 规则。
      off          实色 --theme-surface-soft（默认）
-     acrylic      系统材质（Windows Acrylic / macOS Menu）之上压一层 scrim：材质本身不保证可读性。
+     acrylic      系统材质（Windows 是 DWM 亚克力 / macOS 是 Menu）之上压一层 scrim：材质本身不保证可读性。
                   模糊由系统合成器负责，这里绝不加 backdrop-filter。
      transparent  纯透：一层都不留，字直接压在壁纸 / 背景图上
      translucent  半透明：浓度由 --kv-sidebar-opacity（设置页滑块）给
@@ -1237,15 +1237,16 @@ button.chat-composer-status-item:hover {
 .chat-window-host--sb-acrylic .chat-sidebar-shell,
 .chat-window-host--sb-acrylic .chat-titlebar-panel-bg,
 .chat-window-host--sb-acrylic .chat-dock-shell {
-  background: color-mix(in srgb, var(--theme-surface-soft) 72%, transparent);
+  background: color-mix(in srgb, var(--theme-surface-soft) 60%, transparent);
 }
 
-/* 暗色 scrim 更薄：深底材质本身偏暗，66% 实色会把背后的模糊吃没，读成「没开半透明」。 */
+/* 暗色更薄：系统亚克力本身就压了一层深底，再叠 48% 就把材质压成深灰板了。
+   两个数跟 sidebarAppearance.ts 的 ACRYLIC_SURFACE_OPACITY 逐字对应。 */
 .dark .chat-window-host--sb-acrylic .settings-embedded-nav,
 .dark .chat-window-host--sb-acrylic .chat-sidebar-shell,
 .dark .chat-window-host--sb-acrylic .chat-titlebar-panel-bg,
 .dark .chat-window-host--sb-acrylic .chat-dock-shell {
-  background: color-mix(in srgb, var(--theme-surface-soft) 48%, transparent);
+  background: color-mix(in srgb, var(--theme-surface-soft) 28%, transparent);
 }
 
 /* Menu 材质比 Mica 更容易透出窗口后的亮色；macOS 用更厚的主题底色稳定对比度。 */

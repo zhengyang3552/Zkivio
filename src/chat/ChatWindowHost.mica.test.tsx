@@ -155,8 +155,10 @@ describe('ChatWindowHost 的 Mica 透明外壳', () => {
     expect(isTranslucent(host)).toBe(true)
   })
 
-  // 纯 CSS 透明模式不该去申请系统材质：材质在 Linux 不存在，Windows 上也只会盖成 Mica 的实色回退。
-  it('blur 模式不申请原生材质，但外壳仍是透明的', async () => {
+  // Windows 上「模糊」模板没背景图时改走 DWM 系统亚克力：backdrop-filter 糊不了窗口背后的
+  // 桌面，不给材质就是一张生桌面。
+  it('blur 模式没背景图时改走系统材质，外壳仍然透明', async () => {
+    hoisted.applyMaterial.mockClear()
     const { container } = render(
       <ChatWindowHost sidebar={{ transparent: true, preset: 'blur', opacity: 60, blur: 18 }}>
         <div>chat</div>
@@ -164,9 +166,21 @@ describe('ChatWindowHost 的 Mica 透明外壳', () => {
     )
     await flush()
     const host = container.querySelector('.chat-window-host') as HTMLElement
-    expect(hoisted.applyMaterial).not.toHaveBeenCalled()
+    expect(hoisted.applyMaterial).toHaveBeenCalled()
     expect(host.classList.contains('chat-window-host--sb-blur')).toBe(true)
     expect(isTranslucent(host)).toBe(true)
+  })
+
+  // 「纯透」的语义就是直接看桌面：不申请材质。
+  it('transparent 模式不申请原生材质', async () => {
+    hoisted.applyMaterial.mockClear()
+    render(
+      <ChatWindowHost sidebar={{ transparent: true, preset: 'transparent', opacity: 60, blur: 18 }}>
+        <div>chat</div>
+      </ChatWindowHost>,
+    )
+    await flush()
+    expect(hoisted.applyMaterial).not.toHaveBeenCalled()
   })
 
   it('把用户背景铺在最底层，并让外壳走透明 scrim', () => {
