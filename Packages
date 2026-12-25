@@ -587,3 +587,22 @@ Filename: pool/kivio-desktop_4.0.7_amd64.deb
 Size: 27438048
 SHA256: ab40ba5d17c9d0bcb9d585045560a367cfb512b5454964438d3b80235b1eca84
 
+Package: kivio-desktop
+Version: 4.0.8
+Section: utils
+Priority: optional
+Architecture: amd64
+Maintainer: zhengyang3552 <zhengyang3552@users.noreply.github.com>
+Installed-Size: 91832
+Depends: libwebkit2gtk-4.1-0, libgtk-3-0t64 | libgtk-3-0, librsvg2-2
+Homepage: https://github.com/zhengyang3552/Zkivio
+Description: Zkivio (Kivio fork) — screen-level AI assistant for Linux
+ Screen-level AI assistant built with Tauri. Installs the main binary
+ with skills resources under /opt/kivio-desktop; the frontend is
+ embedded in the binary. The OCR sidecar is macOS-only and ships as
+ a disabled stub on Linux. Data is stored in
+ ~/.local/share/com.zmair.kivio (managed by Tauri).
+Filename: pool/kivio-desktop_4.0.8_amd64.deb
+Size: 30210106
+SHA256: 9f2ee559f009e77a6721a4348ac213bcad81ed941465cd3ef44a93cde66b54b6
+
