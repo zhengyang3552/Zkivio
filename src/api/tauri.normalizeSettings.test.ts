@@ -16,7 +16,7 @@ function baseSettings(overrides: Partial<Settings> = {}): Settings {
     closeChatHotkey: 'CommandOrControl+Shift+W',
     theme: 'system',
     themeColor: 'blue',
-    sidebarMode: 'acrylic',
+    translucentSidebar: true,
     targetLang: 'auto',
     readingTargetLang: 'zh',
     autoPaste: true,

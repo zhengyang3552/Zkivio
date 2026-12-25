@@ -35,9 +35,6 @@ pub struct AppState {
     /// them at its final CAS commit.
     settings_persistence: crate::settings::SettingsPersistenceGate,
     lens_runtime: crate::lens::LensRuntimeState,
-    /// 设置页录制快捷键期间为 true：全局快捷键动作一律不派发，
-    /// 避免录制时按下已注册组合触发翻译/聊天等窗口。
-    pub hotkeys_suspended: std::sync::atomic::AtomicBool,
     /// macOS：打开浮窗前记下的前台 App PID（0 = 无 / 前台就是 Kivio 自己），关闭浮窗时据此把
     /// 前台交还给原来的 App，避免 Kivio 变成"前台却无窗口"而触发 RunEvent::Reopen 误开 Chat。
     /// lens（含截图/选词翻译）与输入翻译是各自独立、可同时存在的浮窗，各占一个槽，避免相互覆盖。
@@ -204,7 +201,6 @@ impl AppState {
             settings_revision: AtomicU64::new(0),
             settings_persistence: crate::settings::SettingsPersistenceGate::default(),
             lens_runtime: crate::lens::LensRuntimeState::default(),
-            hotkeys_suspended: std::sync::atomic::AtomicBool::new(false),
             #[cfg(target_os = "macos")]
             frontmost_apps: crate::window_focus::FrontmostAppState::default(),
             chat_runtime: std::sync::Arc::new(
@@ -394,7 +390,7 @@ impl AppState {
         self.lsp.close_owner(conversation_id);
     }
 
-    fn mcp_manager(&self) -> crate::mcp::McpManager<'_> {
+    pub(crate) fn mcp_manager(&self) -> crate::mcp::McpManager<'_> {
         let config = {
             let settings = self.settings_read();
             crate::mcp::McpManagerConfig::from_settings(&settings)
@@ -434,7 +430,7 @@ impl AppState {
         control: Option<&crate::chat::agent::control::AgentRunHandle>,
     ) -> Result<crate::mcp::types::McpToolCallResult, String> {
         self.mcp_manager()
-            .mcp_call_tool(sink, server, name, arguments, control)
+            .mcp_call_tool(sink, server, name, arguments, control, None)
             .await
     }
 

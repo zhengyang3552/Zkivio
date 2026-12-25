@@ -46,6 +46,7 @@ pub(crate) mod route_contract;
 pub(crate) mod runtime_state;
 pub(crate) mod slash_commands;
 pub mod storage;
+mod stream_journal;
 pub mod sub_agent;
 pub mod todo;
 pub(crate) mod tool_output;

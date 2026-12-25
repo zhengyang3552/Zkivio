@@ -49,7 +49,7 @@ export function makeSettings(overrides: Partial<SettingsData> = {}): SettingsDat
     closeChatHotkey: 'CommandOrControl+Shift+W',
     theme: 'system',
     themeColor: 'neutral',
-    sidebarMode: 'acrylic',
+    translucentSidebar: true,
     targetLang: 'auto',
     readingTargetLang: 'zh',
     autoPaste: false,

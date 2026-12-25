@@ -4,10 +4,8 @@ import { Button } from '../../components/Button'
 import { ErrorNotice } from '../../components/AppNotice'
 import { confirmDialog } from '../../components/dialogQueue'
 import { Input, Select, TextArea, Toggle } from '../public/controls'
-import { SettingRow, SettingsGroup, SliderField } from '../components'
-import type { Settings, SurfacePreset } from '../../api/tauri'
-import { DEFAULT_BLUR, DEFAULT_SIDEBAR_BLUR, DEFAULT_SIDEBAR_OPACITY, DEFAULT_SURFACE_OPACITY, normalizeSurfacePreset } from '../../chat/sidebarAppearance'
-import { isMac, isWindows } from '../../chat/platform'
+import { SettingRow, SettingsGroup } from '../components'
+import type { Settings } from '../../api/tauri'
 import type { Lang } from '../../components/i18n'
 import { copyToClipboard } from '../../utils/clipboard'
 import { updateSettingsCached } from '../../api/settingsCache'
@@ -58,30 +56,6 @@ function ThemePreview({ theme, mode, lang }: { theme: ThemeDefinition; mode: 'li
   )
 }
 
-
-/** 把用户选的图片压成 data URL：最长边 1920，JPEG 0.82；仍超过 ~2.8MB 再降一档。 */
-async function backgroundDataUrl(file: File): Promise<string> {
-  if (!file.type.startsWith('image/')) throw new Error('请选择图片文件 / Please choose an image file')
-  if (file.size > 24 * 1024 * 1024) throw new Error('图片太大（上限 24MB）/ Image is too large (24MB max)')
-  const bitmap = await createImageBitmap(file)
-  try {
-    const scale = Math.min(1, 1920 / Math.max(bitmap.width, bitmap.height))
-    const width = Math.max(1, Math.round(bitmap.width * scale))
-    const height = Math.max(1, Math.round(bitmap.height * scale))
-    const canvas = document.createElement('canvas')
-    canvas.width = width
-    canvas.height = height
-    const context = canvas.getContext('2d')
-    if (!context) throw new Error('无法读取图片 / Cannot read the image')
-    context.drawImage(bitmap, 0, 0, width, height)
-    let url = canvas.toDataURL('image/jpeg', 0.82)
-    if (url.length > 2_800_000) url = canvas.toDataURL('image/jpeg', 0.6)
-    return url
-  } finally {
-    bitmap.close?.()
-  }
-}
-
 export function ThemeTab({ settings, lang, draft, onDraftChange, onCommit }: {
   settings: Settings
   lang: Lang
@@ -97,36 +71,6 @@ export function ThemeTab({ settings, lang, draft, onDraftChange, onCommit }: {
   const [error, setError] = useState('')
   const [busy, setBusy] = useState<'save' | 'apply' | 'settings' | 'delete' | 'copy' | null>(null)
   const [notice, setNotice] = useState('')
-  // 背景 / 侧栏：滑块先走本地状态保证跟手，停手 250ms 后再落盘。
-  const [bgOpacity, setBgOpacity] = useState(settings.backgroundOpacity ?? 100)
-  const [bgBlur, setBgBlur] = useState(settings.backgroundBlur ?? DEFAULT_BLUR)
-  const [surfaceOpacity, setSurfaceOpacity] = useState(settings.backgroundSurfaceOpacity ?? DEFAULT_SURFACE_OPACITY)
-  const [sidebarTransparent, setSidebarTransparent] = useState(settings.sidebarTransparent === true)
-  const [preset, setPreset] = useState<SurfacePreset>(normalizeSurfacePreset(settings.sidebarMode))
-  const [sidebarOpacity, setSidebarOpacity] = useState(settings.sidebarOpacity ?? DEFAULT_SIDEBAR_OPACITY)
-  const [sidebarBlur, setSidebarBlur] = useState(settings.sidebarBlur ?? DEFAULT_SIDEBAR_BLUR)
-  const bgFileRef = useRef<HTMLInputElement>(null)
-  const bgTimer = useRef<number | undefined>(undefined)
-  useEffect(() => { setBgOpacity(settings.backgroundOpacity ?? 100) }, [settings.backgroundOpacity])
-  useEffect(() => { setBgBlur(settings.backgroundBlur ?? DEFAULT_BLUR) }, [settings.backgroundBlur])
-  useEffect(() => { setSurfaceOpacity(settings.backgroundSurfaceOpacity ?? DEFAULT_SURFACE_OPACITY) }, [settings.backgroundSurfaceOpacity])
-  useEffect(() => { setSidebarTransparent(settings.sidebarTransparent === true) }, [settings.sidebarTransparent])
-  useEffect(() => { setPreset(normalizeSurfacePreset(settings.sidebarMode)) }, [settings.sidebarMode])
-  useEffect(() => { setSidebarOpacity(settings.sidebarOpacity ?? DEFAULT_SIDEBAR_OPACITY) }, [settings.sidebarOpacity])
-  useEffect(() => { setSidebarBlur(settings.sidebarBlur ?? DEFAULT_SIDEBAR_BLUR) }, [settings.sidebarBlur])
-  const hasBackground = Boolean(settings.backgroundImage)
-  // Linux 建窗是不透明的白底：没背景图时侧栏没东西可透，开关只能是空的。
-  const sidebarAvailable = hasBackground || isMac || isWindows
-  // 一套模板同时作用于背景底色与侧栏；Linux 没有系统材质，不列亚克力。
-  const presetOptions = [
-    { value: 'off', label: zh ? '不透明' : 'Opaque' },
-    ...(isMac || isWindows ? [{ value: 'acrylic', label: zh ? '亚克力' : 'Acrylic' }] : []),
-    { value: 'transparent', label: zh ? '透明' : 'Clear' },
-    { value: 'translucent', label: zh ? '半透明' : 'Translucent' },
-    { value: 'blur', label: zh ? '模糊' : 'Blur' },
-    { value: 'custom', label: zh ? '自定义' : 'Custom' },
-  ]
-  useEffect(() => () => { if (bgTimer.current !== undefined) window.clearTimeout(bgTimer.current) }, [])
   const flight = useRef(false)
   const cardRefs = useRef<(HTMLButtonElement | null)[]>([])
   const editorRef = useRef<HTMLElement | null>(null)
@@ -170,34 +114,6 @@ export function ThemeTab({ settings, lang, draft, onDraftChange, onCommit }: {
     catch (failure) { setError(failure instanceof Error ? failure.message : String(failure)) }
     finally { flight.current = false; setBusy(null) }
   }
-  /**
-   * 外观字段（侧栏材质 / 背景）走同一套两步写：主题编辑器 flush 失败时会把
-   * theme/themeColor/customThemes 一起回滚，这些字段必须直写兜底。
-   */
-  const commitSettings = (patch: Partial<Settings>, delay = 0) => {
-    const write = () => void run('settings', async () => {
-      try {
-        await onCommit(current => ({ ...current, ...patch }))
-      } finally {
-        await updateSettingsCached(current => ({ ...current, ...patch })).catch(() => {})
-      }
-    })
-    if (bgTimer.current !== undefined) window.clearTimeout(bgTimer.current)
-    if (delay > 0) bgTimer.current = window.setTimeout(write, delay)
-    else write()
-  }
-
-  const pickBackground = async (file: File | undefined) => {
-    if (!file) return
-    try {
-      const dataUrl = await backgroundDataUrl(file)
-      commitSettings({ backgroundImage: dataUrl })
-      setNotice(zh ? '背景已更新。' : 'Background updated.')
-    } catch (failure) {
-      setError(failure instanceof Error ? failure.message : String(failure))
-    }
-  }
-
   const selectTheme = (id: string) => {
     setSelectedId(id)
     setError('')
@@ -238,103 +154,20 @@ export function ThemeTab({ settings, lang, draft, onDraftChange, onCommit }: {
             options={[{ value: 'system', label: zh ? '跟随系统' : 'System' }, { value: 'light', label: zh ? '浅色' : 'Light' }, { value: 'dark', label: zh ? '深色' : 'Dark' }]}
             onChange={value => void run('settings', () => onCommit(current => ({ ...current, theme: value as Settings['theme'] })))} />
         </SettingRow>
-        <SettingRow label={zh ? '侧边栏透明' : 'Transparent sidebar'}
-          description={sidebarAvailable
-            ? (zh ? '打开后侧栏跟背景用同一套模板透出；关掉就回到实色面板，模板只作用在背景上。' : 'On: the sidebar uses the same template as the background. Off: solid panel, the template only affects the background.')
-            : (zh ? 'Linux 窗口不透明：先设一张背景图，侧栏才有东西可透。' : 'The Linux window is opaque — set a background image first, otherwise the sidebar has nothing to show through.')}>
-          <Toggle checked={sidebarTransparent} disabled={Boolean(busy) || !sidebarAvailable}
-            ariaLabel={zh ? '侧边栏透明' : 'Transparent sidebar'}
-            onChange={value => { setSidebarTransparent(value); commitSettings({ sidebarTransparent: value }) }} />
-        </SettingRow>
-      </SettingsGroup>}
-
-      {!draft && <SettingsGroup
-        title={zh ? '背景' : 'Background'}
-        description={zh ? '用一张自己的图片做窗口背景，侧栏、标题栏与右侧 Dock 会透出它。' : 'Use your own image behind the window; the sidebar, titlebar and dock show it through.'}
-      >
-        <SettingRow label={zh ? '背景图片' : 'Background image'}
-          description={zh ? '最长边压到 1920px，JPEG 存储；底色与侧栏由下面的「效果模板」统一控制。' : 'Scaled to 1920px and stored as JPEG; the surface and sidebar follow the template below.'}>
-          <div className="flex items-center gap-2">
-            <input ref={bgFileRef} type="file" accept="image/*" className="hidden"
-              onChange={event => {
-                const file = event.target.files?.[0]
-                event.target.value = ''
-                void pickBackground(file)
-              }} />
-            <Button size="sm" disabled={Boolean(busy)} onClick={() => bgFileRef.current?.click()}>
-              <Upload size={13} aria-hidden />{zh ? '选择图片' : 'Choose image'}
-            </Button>
-            {settings.backgroundImage && (
-              <Button size="sm" variant="ghost" disabled={Boolean(busy)} onClick={() => {
-                commitSettings({ backgroundImage: '' })
-                setNotice(zh ? '背景已移除。' : 'Background removed.')
-              }}>
-                {zh ? '移除' : 'Remove'}
-              </Button>
-            )}
-          </div>
-        </SettingRow>
-        <SettingRow label={zh ? '效果模板' : 'Template'}
-          description={preset === 'acrylic'
-            ? (zh ? '亚克力用系统材质（Windows / macOS）；整窗跟侧栏同一档薄底（暗色 48% / 浅色 72%），不单独调浓度。想自己调浓度用「半透明」或「自定义」。' : 'Acrylic uses the system material (Windows / macOS); the window and the sidebar share the same thin surface (48% dark / 72% light), with no separate density. Use Translucent or Custom to tune it.')
-            : (zh ? '一套模板同时作用于背景底色和侧栏（侧栏要在上面那个开关打开时才跟着走）；「自定义」会展开背景 / 侧栏两个面板。' : 'One template applies to both the background surface and the sidebar (the sidebar follows only when the switch above is on); Custom opens one panel for each.')}>
-          <Select value={preset} disabled={Boolean(busy)} className="kv-ctl" ariaLabel={zh ? '效果模板' : 'Template'}
-            options={presetOptions}
-            onChange={value => { const next = normalizeSurfacePreset(value); setPreset(next); commitSettings({ sidebarMode: next }) }} />
-        </SettingRow>
-        {(preset === 'translucent' || preset === 'blur') && (
-          <SliderField label={zh ? '底色不透明度' : 'Surface opacity'} min={0} max={100} suffix="%"
-            hint={preset === 'translucent'
-              ? (zh ? '背景底色与侧栏共用这一层浓度：0% 时正文直接压在图上，会看不清。' : 'One density for the background surface and the sidebar. 0% leaves text on the image and unreadable.')
-              : (zh ? '整个窗口那层主题底色的浓度：正文、侧栏、设置页、卡片与浮层都按这一档走。0% 直接看背景图 / 桌面，调高更好读。' : 'Density of the theme surface for the whole window — reading pane, sidebar, settings, cards and popovers all follow it. 0% shows the image plainly; higher reads better.')}
-            value={surfaceOpacity} onChange={value => {
-              setSurfaceOpacity(value)
-              if (preset === 'translucent') {
-                setSidebarOpacity(value)
-                commitSettings({ backgroundSurfaceOpacity: value, sidebarOpacity: value }, 250)
-              } else {
-                commitSettings({ backgroundSurfaceOpacity: value }, 250)
+        <SettingRow label={zh ? '半透明侧边栏' : 'Translucent sidebar'} description={zh ? '侧边栏透出桌面背景。' : 'Lets the desktop show through the sidebar.'}>
+          <Toggle checked={settings.translucentSidebar} disabled={Boolean(busy)} ariaLabel={zh ? '半透明侧边栏' : 'Translucent sidebar'}
+            // 两步写：① 让主题编辑器把新值纳入草稿并 flush（它同时是最主要的写盘通道）；
+            // ② 再用 updateSettingsCached 兜一次——编辑器 flush 失败时会把
+            // theme/themeColor/customThemes/translucentSidebar 一起回滚成旧值，
+            // 那正是「打开后半透明闪一下又恢复、settings.json 里仍是 false」的来源。
+            onChange={value => void run('settings', async () => {
+              try {
+                await onCommit(current => ({ ...current, translucentSidebar: value }))
+              } finally {
+                await updateSettingsCached(current => ({ ...current, translucentSidebar: value })).catch(() => {})
               }
-            }} />
-        )}
-        {preset === 'blur' && (
-          <SliderField label={zh ? '模糊程度' : 'Blur amount'} min={0} max={40} suffix="px"
-            hint={zh ? '背景图与侧栏背后的内容共用一个半径；0px 等于半透明。' : 'One radius for the background image and what sits behind the sidebar; 0px behaves like translucent.'}
-            value={bgBlur} onChange={value => {
-              setBgBlur(value); setSidebarBlur(value)
-              commitSettings({ backgroundBlur: value, sidebarBlur: value }, 250)
-            }} />
-        )}
-        {/* 亚克力在有背景图时被图盖住，看到的是「图 + 系统材质」，图的糊度由这个半径决定 ——
-            不给这个滑块的话，有图时想糊一点只能去改模板。 */}
-        {preset === 'acrylic' && settings.backgroundImage && (
-          <SliderField label={zh ? '背景模糊程度' : 'Image blur'} min={0} max={40} suffix="px"
-            hint={zh ? '背景图自己糊掉的半径：有图时亚克力材质被图盖住，糊的是这张图。0px 是原图。' : 'Blur applied to the background image itself — with an image the acrylic material sits behind it. 0px keeps it sharp.'}
-            value={bgBlur} onChange={value => { setBgBlur(value); commitSettings({ backgroundBlur: value }, 250) }} />
-        )}
-        {preset === 'custom' && <>
-          <div className="sidebar-custom-panel">
-            <div className="sidebar-custom-title">{zh ? '背景' : 'Background'}</div>
-            <SliderField label={zh ? '底色不透明度' : 'Surface opacity'} min={0} max={100} suffix="%"
-              hint={zh ? '背景图之上那层主题底色的浓度。' : 'How much theme surface covers the image.'}
-              value={surfaceOpacity} onChange={value => { setSurfaceOpacity(value); commitSettings({ backgroundSurfaceOpacity: value }, 250) }} />
-            <SliderField label={zh ? '模糊程度' : 'Blur amount'} min={0} max={40} suffix="px"
-              hint={zh ? '背景图自己糊掉的半径。' : 'Blur applied to the background image itself.'}
-              value={bgBlur} onChange={value => { setBgBlur(value); commitSettings({ backgroundBlur: value }, 250) }} />
-          </div>
-          <div className="sidebar-custom-panel">
-            <div className="sidebar-custom-title">{zh ? '侧栏' : 'Sidebar'}</div>
-            <SliderField label={zh ? '底色不透明度' : 'Surface opacity'} min={0} max={100} suffix="%"
-              hint={zh ? '侧栏那层的浓度；只在上面开关打开时生效。' : 'Density of the sidebar layer; only applies while the switch above is on.'}
-              value={sidebarOpacity} onChange={value => { setSidebarOpacity(value); commitSettings({ sidebarOpacity: value }, 250) }} />
-            <SliderField label={zh ? '模糊程度' : 'Blur amount'} min={0} max={40} suffix="px"
-              hint={zh ? '只糊侧栏背后的内容；0px = 纯半透明。' : 'Blurs what sits behind the sidebar; 0px is plain translucency.'}
-              value={sidebarBlur} onChange={value => { setSidebarBlur(value); commitSettings({ sidebarBlur: value }, 250) }} />
-          </div>
-        </>}
-        <SliderField label={zh ? '图片不透明度' : 'Image opacity'} min={0} max={100} suffix="%"
-          hint={zh ? '背景图本身的强度，和上面那层底色分开算。0% 等于不画图 —— 这时透出来的是桌面（窗口本身透明），不是这张图。' : 'Strength of the image itself, separate from the surface above it. 0% paints no image — what shows through is the desktop (the window itself is transparent), not this picture.'}
-          value={bgOpacity} onChange={value => { setBgOpacity(value); commitSettings({ backgroundOpacity: value }, 250) }} />
+            })} />
+        </SettingRow>
       </SettingsGroup>}
 
       {!draft && <section className="theme-library" aria-labelledby={`${inputId}-library`}>

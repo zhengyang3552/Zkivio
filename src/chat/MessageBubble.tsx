@@ -21,7 +21,7 @@ import {
   type ParsedInlineFileRef,
 } from './slashCommands'
 import { Button, IconButton } from '../components/Button'
-import { useLang, useT, type I18n, type Lang } from '../components/i18n'
+import { useLang, useT, type I18n } from '../components/i18n'
 import { notifyError } from '../components/appNoticeStore'
 import { api } from '../api/tauri'
 import {
@@ -804,12 +804,12 @@ function TimelineSpinner({ size = 16, className }: { size?: number; className?: 
   )
 }
 
-function workingGroupTitle(t: I18n, lang: Lang, generating: boolean, durationMs?: number | null, estimateMs?: number): string {
+function workingGroupTitle(t: I18n, generating: boolean, durationMs?: number | null, estimateMs?: number): string {
   if (generating) return t.chatMsgWorking
   if (durationMs != null && Number.isFinite(durationMs) && durationMs >= 0) {
-    return t.chatMsgWorkedDuration.replace('{duration}', formatWorkDuration(durationMs, lang))
+    return t.chatMsgWorkedDuration.replace('{duration}', formatWorkDuration(durationMs))
   }
-  if (estimateMs != null) return t.chatMsgWorkedEstimate.replace('{duration}', formatWorkDuration(estimateMs, lang))
+  if (estimateMs != null) return t.chatMsgWorkedEstimate.replace('{duration}', formatWorkDuration(estimateMs))
   return t.chatMsgWorked
 }
 
@@ -1009,10 +1009,9 @@ function TimelineWorkHeader({ generating, open, title, onToggle, children }: {
 
 function TurnWorkHeader({ work, title }: { work: TurnWorkDisclosure | undefined; title?: string }) {
   const t = useT()
-  const lang = useLang()
   if (!work?.showHeader) return null
   return <TimelineWorkHeader generating={work.active} open={work.open}
-    title={title ?? workingGroupTitle(t, lang, work.active)} onToggle={() => work.onOpenChange(!work.open)} />
+    title={title ?? workingGroupTitle(t, work.active)} onToggle={() => work.onOpenChange(!work.open)} />
 }
 
 function TimelineGroupBlock({
@@ -1184,8 +1183,7 @@ function TimelineSegments({
   revealReasoning?: number
 }) {
   const t = useT()
-  const lang = useLang()
-  const resolvedWorkTitle = workTitle ?? workingGroupTitle(t, lang, messageStreaming)
+  const resolvedWorkTitle = workTitle ?? workingGroupTitle(t, messageStreaming)
   // Inspecting a running reply must not open its completed Work by default.
   const [manualOpen, setManualOpen] = useWorkDisclosureChoice(
     completed ? 'timeline-work' : 'live-timeline-work', ownerMessageId,
@@ -1541,16 +1539,17 @@ export function BotSystemTurnCard({
   const failed = turn.kind === 'work_reply' && turn.replyKind === 'failed'
   const status = turn.kind === 'work_request'
     ? turn.purpose === 'handoff' ? (zh ? '任务移交' : 'Handoff') : (zh ? '提问' : 'Question')
-    : failed ? (zh ? '协作失败' : 'Failed')
-      : turn.replyKind === 'needs_input' ? (zh ? '等待补充' : 'Needs input') : null
+    : failed ? 'Failed'
+      : turn.replyKind === 'needs_input' ? 'Needs input' : null
   const sourceId = turn.sourceConversationId
+  const automation = sourceId?.startsWith('auto_')
 
   return (
     <div className="not-prose kv-timeline-notice" data-standalone="true">
       <div className="kv-timeline-notice-row">
         <button type="button" className="kv-timeline-notice-pill" aria-expanded={expanded}
           aria-controls={bodyId} onClick={() => setExpanded(value => !value)}>
-          <span className="shrink-0">{fromChat ? (zh ? '消息来自对话' : 'Message from chat') : (zh ? '消息来自' : 'Message from')}</span>
+          <span className="shrink-0">{fromChat && !automation ? (zh ? '消息来自对话' : 'Message from chat') : (zh ? '消息来自' : 'Message from')}</span>
           <span className="kv-timeline-notice-entity">
             {senderBot
               ? <BotAvatar avatar={senderBot.avatar} color={senderBot.color} size={16} roundedFull />
@@ -1564,7 +1563,7 @@ export function BotSystemTurnCard({
       <div id={bodyId} hidden={!expanded} className="my-1 max-w-full select-text text-start text-xs text-[var(--text)]">
         {turn.kind === 'work_request' && turn.subject && <p className="mb-1 font-medium">{turn.subject}</p>}
         <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{turn.body}</p>
-        {sourceId && onOpenSourceConversation && (
+        {!automation && sourceId && onOpenSourceConversation && (
           <Button size="sm" variant="ghost" onClick={() => onOpenSourceConversation(sourceId, turn.sourceMessageId)}>
             <ArrowUpRight size={13} aria-hidden="true" />
             {zh ? '查看来源对话' : 'Open source chat'}
@@ -1796,12 +1795,11 @@ function MessageBubbleComponent({
   autoWorkReply,
 }: MessageBubbleProps) {
   const t = useT()
-  const lang = useLang()
   const connectingTitle = messageStreaming && cliConnectingAgent
     ? t.chatMsgConnecting.replace('{agent}', cliConnectingAgent.replace(/ CLI$/, ''))
     : undefined
   const isUser = message.role === 'user'
-  const zh = lang === 'zh'
+  const zh = useLang() === 'zh'
   const { children: delegations } = useContext(DelegationProjectionContext)
   const openDelegatedConversation = useContext(OpenDelegatedConversation)
   const botDirectReceiptOwners = useContext(BotDirectReceiptOwners)
@@ -2145,7 +2143,7 @@ function MessageBubbleComponent({
           role="status"
         >
           <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-500/85 animate-pulse" aria-hidden="true" />
-          <span>{zh ? '正在准备就绪…' : 'Getting set up…'}</span>
+          <span>Getting set up…</span>
         </div>
       )
     }
@@ -2264,7 +2262,7 @@ function MessageBubbleComponent({
   const hasDelegations = delegated.owned.length + delegated.remote.length > 0
   const delegationRow = hasDelegations ? <SharedSubagentGroup key="delegations" live={messageStreaming}
     disclosureId="delegations" members={[
-      ...delegated.owned.map(child => asSubagentMember(child, openDelegatedConversation, zh)),
+      ...delegated.owned.map(child => asSubagentMember(child, openDelegatedConversation)),
       ...delegated.remote.map(receipt => asRemoteSubagentMember(receipt, zh)),
     ]} /> : undefined
   if (message.degraded && !hasAnswerContent && !hasTimelineSegments && !toolCalls.length && !hasDelegations
@@ -2284,7 +2282,7 @@ function MessageBubbleComponent({
         <TurnWorkHeader work={turnWork} title={activeWorkTitle} />
         {!turnWork && messageStreaming && !hasTimelineSegments
           && (!hasAnswerContent || Boolean(activeWorkTitle) || toolCalls.length > 0 || Boolean(message.reasoning?.trim()) || hasDelegations) && (
-          <TimelineWorkHeader generating open title={activeWorkTitle ?? workingGroupTitle(t, lang, true)} />
+          <TimelineWorkHeader generating open title={activeWorkTitle ?? workingGroupTitle(t, true)} />
         )}
         {!hasTimelineSegments && delegationRow}
         {toolCalls.length > 0 && !hasTimelineSegments && (
@@ -2354,7 +2352,7 @@ function MessageBubbleComponent({
               artifacts={renderArtifacts}
               conversationId={conversationId}
               messageStreaming={messageStreaming}
-              workTitle={activeWorkTitle ?? workingGroupTitle(t, lang, messageStreaming, message.run_duration_ms, estimatedWorkDurationMs)}
+              workTitle={activeWorkTitle ?? workingGroupTitle(t, messageStreaming, message.run_duration_ms, estimatedWorkDurationMs)}
               hasActiveWorkTitle={Boolean(activeWorkTitle)}
               completed={completed}
               cancelled={cancelled}

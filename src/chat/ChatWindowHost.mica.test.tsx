@@ -11,7 +11,7 @@ const hoisted = vi.hoisted(() => ({
   resizeHandlers: [] as ResizeHandler[],
   focusHandlers: [] as FocusHandler[],
   isFocusedQueue: [] as Array<Promise<boolean>>,
-  applyMaterial: vi.fn(async (): Promise<'accent' | 'acrylic' | 'mica' | ''> => 'acrylic'),
+  applyMica: vi.fn(async () => true),
 }))
 
 vi.mock('./platform', () => ({ isMac: false, isWindows: true, usesNativeTitlebar: false }))
@@ -19,8 +19,7 @@ vi.mock('./utils', () => ({ isTauriRuntime: () => true }))
 vi.mock('../api/tauri', () => ({
   api: {
     chatReportNotificationView: vi.fn(async () => {}),
-    chatWindowApplyMaterial: () => hoisted.applyMaterial(),
-    chatWindowClearMaterial: vi.fn(async () => true),
+    chatWindowApplyMica: () => hoisted.applyMica(),
     chatWindowSetOpaque: vi.fn(),
     chatTrafficLightCenterY: vi.fn(),
   },
@@ -46,7 +45,6 @@ vi.mock('@tauri-apps/api/window', () => ({
 }))
 
 const { ChatWindowHost } = await import('./ChatWindowHost')
-const { resetChatWindowMaterialCache } = await import('./chatWindowEffects')
 
 /** 假计时器下没有宏任务可等，靠多轮微任务把 IPC promise 链推到底。 */
 async function flush() {
@@ -55,27 +53,23 @@ async function flush() {
   })
 }
 
-const SIDEBAR = { transparent: true, preset: 'acrylic' as const, opacity: 60, blur: 18 }
-
 function renderHost() {
   const { container } = render(
-    <ChatWindowHost sidebar={SIDEBAR}>
+    <ChatWindowHost translucentSidebar>
       <div>chat</div>
     </ChatWindowHost>,
   )
   return container.querySelector('.chat-window-host') as HTMLElement
 }
 
-const isTranslucent = (host: HTMLElement) => host.classList.contains('chat-window-host--transparent-shell')
+const isTranslucent = (host: HTMLElement) => host.classList.contains('chat-window-host--native-effect')
 
 beforeEach(() => {
   vi.useFakeTimers()
   hoisted.resizeHandlers.length = 0
   hoisted.focusHandlers.length = 0
   hoisted.isFocusedQueue = []
-  hoisted.applyMaterial.mockClear()
-  hoisted.applyMaterial.mockResolvedValue('acrylic')
-  resetChatWindowMaterialCache()
+  hoisted.applyMica.mockClear()
 })
 
 afterEach(() => {
@@ -123,10 +117,7 @@ describe('ChatWindowHost 的 Mica 透明外壳', () => {
     expect(isTranslucent(host)).toBe(true)
   })
 
-  // accent acrylic 失焦后模糊不变，什么都不用做。
-  it('失焦后 accent 材质原样保留，外壳继续透明', async () => {
-    resetChatWindowMaterialCache()
-    hoisted.applyMaterial.mockResolvedValue('accent')
+  it('失焦当帧立刻撤掉透明外壳', async () => {
     const host = renderHost()
     await flush()
     expect(isTranslucent(host)).toBe(true)
@@ -134,58 +125,6 @@ describe('ChatWindowHost 的 Mica 透明外壳', () => {
     act(() => {
       hoisted.focusHandlers.forEach(cb => cb({ payload: false }))
     })
-    await flush()
-    expect(isTranslucent(host)).toBe(true)
-  })
-
-  // DWM 系统背景（acrylic / mica）失焦会被换成实色，所以撤掉材质 —— 但**外壳必须继续透明**：
-  // 用户要的是「透明别没了」，不是退回实色。
-  it('失焦后撤掉 DWM 材质，外壳仍然透明', async () => {
-    resetChatWindowMaterialCache()
-    hoisted.applyMaterial.mockResolvedValue('mica')
-    const host = renderHost()
-    await flush()
-    expect(isTranslucent(host)).toBe(true)
-
-    act(() => {
-      hoisted.focusHandlers.forEach(cb => cb({ payload: false }))
-    })
-    await flush()
-    await flush()
-    expect(isTranslucent(host)).toBe(true)
-  })
-
-  // 纯 CSS 透明模式不该去申请系统材质：材质在 Linux 不存在，Windows 上也只会盖成 Mica 的实色回退。
-  it('blur 模式不申请原生材质，但外壳仍是透明的', async () => {
-    const { container } = render(
-      <ChatWindowHost sidebar={{ transparent: true, preset: 'blur', opacity: 60, blur: 18 }}>
-        <div>chat</div>
-      </ChatWindowHost>,
-    )
-    await flush()
-    const host = container.querySelector('.chat-window-host') as HTMLElement
-    expect(hoisted.applyMaterial).not.toHaveBeenCalled()
-    expect(host.classList.contains('chat-window-host--sb-blur')).toBe(true)
-    expect(isTranslucent(host)).toBe(true)
-  })
-
-  it('把用户背景铺在最底层，并让外壳走透明 scrim', () => {
-    const { container } = render(
-      <ChatWindowHost
-        sidebar={SIDEBAR}
-        background={{ image: 'data:image/jpeg;base64,abc', opacity: 40, blur: 12, surfaceOpacity: 82 }}
-      >
-        <div>chat</div>
-      </ChatWindowHost>,
-    )
-    const host = container.querySelector('.chat-window-host') as HTMLElement
-    expect(host.classList.contains('chat-window-host--transparent-shell')).toBe(true)
-    // 背景图要铺满整窗：主区/输入区靠这个 class 改成半透明底色（CSS 见 chat-01-main.css）
-    expect(host.classList.contains('chat-window-host--custom-bg')).toBe(true)
-    const layer = container.querySelector('.chat-window-background') as HTMLElement
-    expect(layer).toBeTruthy()
-    expect(layer.style.backgroundImage).toContain('data:image/jpeg;base64,abc')
-    expect(layer.style.opacity).toBe('0.4')
-    expect(layer.style.filter).toBe('blur(12px)')
+    expect(isTranslucent(host)).toBe(false)
   })
 })

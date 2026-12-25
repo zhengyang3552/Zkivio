@@ -202,49 +202,31 @@ export function PermissionsGroup({
   permissionsLoading,
   onOpenPermissionSettings,
   onRefreshPermissions,
-  onRequestScreenCapture,
-  requestingScreenCapture,
 }: {
   t: I18n
   permissionStatus: PermissionStatus
   permissionsLoading: boolean
   onOpenPermissionSettings: (target: 'accessibility' | 'screen-recording') => void
   onRefreshPermissions: () => void
-  /** Linux：Wayland 下屏幕捕获要经 xdg-desktop-portal 现场授权。 */
-  onRequestScreenCapture?: () => void
-  requestingScreenCapture?: boolean
 }) {
-  // Linux 没有系统设置里的「屏幕录制」开关，只能走门户授权，因此按钮文案与动作都不同。
-  const isLinux = permissionStatus.platform === 'linux'
   return (
     <SettingsGroup title={t.permissions}>
-      {!isLinux && (
-        <PermissionItem
-          label={t.accessibilityPermission}
-          granted={permissionStatus.accessibility}
-          grantedText={t.permissionGranted}
-          missingText={t.permissionMissing}
-          actionLabel={t.openSystemSettings}
-          onOpen={() => onOpenPermissionSettings('accessibility')}
-        />
-      )}
       <PermissionItem
-        label={isLinux ? t.screenCapturePermission : t.screenRecordingPermission}
+        label={t.accessibilityPermission}
+        granted={permissionStatus.accessibility}
+        grantedText={t.permissionGranted}
+        missingText={t.permissionMissing}
+        actionLabel={t.openSystemSettings}
+        onOpen={() => onOpenPermissionSettings('accessibility')}
+      />
+      <PermissionItem
+        label={t.screenRecordingPermission}
         granted={permissionStatus.screenRecording}
         grantedText={t.permissionGranted}
         missingText={t.permissionMissing}
-        actionLabel={isLinux
-          ? (requestingScreenCapture ? t.grantingScreenCapture : t.grantScreenCapture)
-          : t.openSystemSettings}
-        onOpen={isLinux
-          ? () => { if (!requestingScreenCapture) onRequestScreenCapture?.() }
-          : () => onOpenPermissionSettings('screen-recording')}
+        actionLabel={t.openSystemSettings}
+        onOpen={() => onOpenPermissionSettings('screen-recording')}
       />
-      {isLinux && (
-        <div className="px-4 pb-2 text-[11px] leading-relaxed text-[var(--text-muted)]">
-          {t.screenCaptureHint}
-        </div>
-      )}
       <div className="kv-row justify-end">
         <Button
           size="sm"

@@ -179,8 +179,7 @@
    亮色只差 1.6% 且冷暖相反，暗色 #262626 vs #262629 几乎同色 —— 气泡直接读不出来。
    跟卡片-外壳那 ~2% 的「同一张纸」原则不同：气泡是小面积前景块，要的是能一眼框出边界。 */
 .chat-user-bubble {
-  /* 有背景图时跟内容块同一个底色（--kv-surface-raised），否则仍是主题的抬起色。 */
-  background: var(--kv-surface-raised, var(--theme-surface-hover));
+  background: var(--theme-surface-hover);
 }
 
 .chat-user-message-text.is-collapsed {
@@ -1185,224 +1184,51 @@ button.chat-composer-status-item:hover {
 }
 
 
-/* ===== 自定义背景（用户上传的图片） =====
-   图层铺在窗口最底层；底色（--kv-surface-fill）铺在它上面、内容下面，整窗只有这一层。 */
-.chat-window-host {
-  position: relative;
-}
-
-.chat-window-background {
-  position: absolute;
-  inset: 0;
-  z-index: 0;
-  pointer-events: none;
-  background-size: cover;
-  background-position: center;
-  background-repeat: no-repeat;
-  /* 模糊会把边缘拉出透明带，放大一点裁掉。 */
-  transform: scale(1.06);
-  transform-origin: center;
-}
-
-/* 内容永远压在背景层上面。 */
-.chat-window-shell {
-  z-index: 1;
-}
-
-/* 外壳透明只说明「窗口里有东西要透出来」（系统材质 / 背景图 / CSS 透明模式都有）。
-   真正决定侧栏那一层多不透明的，是下面的 --sb-* 模式规则。 */
-.chat-window-host--transparent-shell .chat-window-shell,
-.dark .chat-window-host--transparent-shell .chat-window-shell {
+/* 系统窗口材质（macOS Menu / Windows Mica）激活：外壳透明，侧栏 / Dock 只留一层 scrim 保证文字对比度 —— Mica 是壁纸取色，不保证可读性，
+   所以两端都要留，不能像纯透明那样把字直接放到壁纸上。
+   主区卡片刻意不透：那是长文本阅读面，正文压在壁纸取色上会掉可读性。
+   模糊由系统合成器负责，这里绝不加 backdrop-filter。 */
+.chat-window-host--native-effect .chat-window-shell,
+.dark .chat-window-host--native-effect .chat-window-shell {
   background: transparent;
 }
 
-/* ===== 侧栏外壳材质（设置 → 主题 → 侧边栏材质） =====
-   只管侧栏 / 标题栏面板 / Dock / 设置左栏这一组外壳；正文阅读面走下面的 --transparent-shell 规则。
-     off          实色 --theme-surface-soft（默认）
-     acrylic      系统材质（Windows Acrylic / macOS Menu）之上压一层 scrim：材质本身不保证可读性。
-                  模糊由系统合成器负责，这里绝不加 backdrop-filter。
-     transparent  纯透：一层都不留，字直接压在壁纸 / 背景图上
-     translucent  半透明：浓度由 --kv-sidebar-opacity（设置页滑块）给
-     blur         模糊：半透底色 + backdrop-filter blur(--kv-sidebar-blur)
-     custom       自定义：浓度与模糊两个滑块同时生效（对应设置页的「自定义」面板）
-   模式互斥，四个元素的默认底色都在别的文件里，所以每条都要整组重写一遍。 */
-.chat-window-host--sb-off .settings-embedded-nav,
-.chat-window-host--sb-off .chat-sidebar-shell,
-.chat-window-host--sb-off .chat-titlebar-panel-bg,
-.chat-window-host--sb-off .chat-dock-shell {
-  background: var(--theme-surface-soft);
-}
-
-.chat-window-host--sb-acrylic .settings-embedded-nav,
-.chat-window-host--sb-acrylic .chat-sidebar-shell,
-.chat-window-host--sb-acrylic .chat-titlebar-panel-bg,
-.chat-window-host--sb-acrylic .chat-dock-shell {
+.chat-window-host--native-effect .settings-embedded-nav,
+.chat-window-host--native-effect .chat-sidebar-shell,
+.chat-window-host--native-effect .chat-titlebar-panel-bg,
+.chat-window-host--native-effect .chat-dock-shell {
   background: color-mix(in srgb, var(--theme-surface-soft) 72%, transparent);
 }
 
-/* 暗色 scrim 更薄：深底材质本身偏暗，66% 实色会把背后的模糊吃没，读成「没开半透明」。 */
-.dark .chat-window-host--sb-acrylic .settings-embedded-nav,
-.dark .chat-window-host--sb-acrylic .chat-sidebar-shell,
-.dark .chat-window-host--sb-acrylic .chat-titlebar-panel-bg,
-.dark .chat-window-host--sb-acrylic .chat-dock-shell {
+/* 暗色 scrim 更薄：深底 Mica 本身偏暗，66% 实色会把壁纸取色吃没，读成「没开半透明」。 */
+.dark .chat-window-host--native-effect .settings-embedded-nav,
+.dark .chat-window-host--native-effect .chat-sidebar-shell,
+.dark .chat-window-host--native-effect .chat-titlebar-panel-bg,
+.dark .chat-window-host--native-effect .chat-dock-shell {
   background: color-mix(in srgb, var(--theme-surface-soft) 48%, transparent);
 }
 
 /* Menu 材质比 Mica 更容易透出窗口后的亮色；macOS 用更厚的主题底色稳定对比度。 */
-.dark .chat-window-host--mac-titlebar.chat-window-host--sb-acrylic .settings-embedded-nav,
-.dark .chat-window-host--mac-titlebar.chat-window-host--sb-acrylic .chat-sidebar-shell,
-.dark .chat-window-host--mac-titlebar.chat-window-host--sb-acrylic .chat-titlebar-panel-bg,
-.dark .chat-window-host--mac-titlebar.chat-window-host--sb-acrylic .chat-dock-shell {
+.dark .chat-window-host--mac-titlebar.chat-window-host--native-effect .settings-embedded-nav,
+.dark .chat-window-host--mac-titlebar.chat-window-host--native-effect .chat-sidebar-shell,
+.dark .chat-window-host--mac-titlebar.chat-window-host--native-effect .chat-titlebar-panel-bg,
+.dark .chat-window-host--mac-titlebar.chat-window-host--native-effect .chat-dock-shell {
   background: color-mix(in srgb, var(--theme-surface-soft) 76%, transparent);
-}
-
-.chat-window-host--sb-transparent .settings-embedded-nav,
-.chat-window-host--sb-transparent .chat-sidebar-shell,
-.chat-window-host--sb-transparent .chat-titlebar-panel-bg,
-.chat-window-host--sb-transparent .chat-dock-shell {
-  background: transparent;
-}
-
-.chat-window-host--sb-translucent .settings-embedded-nav,
-.chat-window-host--sb-translucent .chat-sidebar-shell,
-.chat-window-host--sb-translucent .chat-titlebar-panel-bg,
-.chat-window-host--sb-translucent .chat-dock-shell {
-  background: color-mix(in srgb, var(--theme-surface-soft) var(--kv-sidebar-opacity, 60%), transparent);
-}
-
-/* backdrop-filter 自己会取背后已合成的内容（背景图 / 桌面），所以底色只留薄薄一层压对比度。 */
-.chat-window-host--sb-blur .settings-embedded-nav,
-.chat-window-host--sb-blur .chat-sidebar-shell,
-.chat-window-host--sb-blur .chat-titlebar-panel-bg,
-.chat-window-host--sb-blur .chat-dock-shell {
-  background: color-mix(in srgb, var(--theme-surface-soft) 45%, transparent);
-  backdrop-filter: blur(var(--kv-sidebar-blur, 18px));
-  -webkit-backdrop-filter: blur(var(--kv-sidebar-blur, 18px));
-}
-
-/* 自定义面板：浓度和模糊半径都听设置页的滑块（blur(0px) 等于纯半透明，不额外开销）。 */
-.chat-window-host--sb-custom .settings-embedded-nav,
-.chat-window-host--sb-custom .chat-sidebar-shell,
-.chat-window-host--sb-custom .chat-titlebar-panel-bg,
-.chat-window-host--sb-custom .chat-dock-shell {
-  background: color-mix(in srgb, var(--theme-surface-soft) var(--kv-sidebar-opacity, 60%), transparent);
-  backdrop-filter: blur(var(--kv-sidebar-blur, 0px));
-  -webkit-backdrop-filter: blur(var(--kv-sidebar-blur, 0px));
 }
 
 /* 设置页导航和聊天侧栏一样透出材质：去掉路由常驻层的实色底，改由设置主区自己铺不透明阅读底。
    必须禁掉 .theme-transitions-ready 给 .chat-themed-surface 加的 220ms background-color 过渡 ——
    否则进设置时全宽白底会垫在半透明设置左栏后面慢速淡出，造成左边栏闪白。 */
-.theme-transitions-ready .chat-window-host--transparent-shell .chat-themed-surface,
-.chat-window-host--transparent-shell .chat-themed-surface {
+.theme-transitions-ready .chat-window-host--native-effect .chat-themed-surface,
+.chat-window-host--native-effect .chat-themed-surface {
   transition: none;
 }
-.chat-window-host--transparent-shell .chat-themed-surface.is-settings-route,
-.chat-window-host--transparent-shell .chat-themed-surface:has(> :not([hidden]) .settings-embedded-nav) {
+.chat-window-host--native-effect .chat-themed-surface.is-settings-route,
+.chat-window-host--native-effect .chat-themed-surface:has(> :not([hidden]) .settings-embedded-nav) {
   background: transparent;
 }
-.chat-window-host--transparent-shell .settings-embedded-main {
+.chat-window-host--native-effect .settings-embedded-main {
   background: var(--theme-surface);
-}
-
-/* ===== 透明窗口：整窗一层底色 =====
-   只要窗口是「透」的 —— 系统材质（acrylic）、CSS 透明模板、或者设了背景图 —— 就按「效果模板」
-   （--sf-*）铺一层主题底色，浓度由设置页的「底色不透明度」给。**不要求有背景图**：没图时这层
-   压在桌面 / 系统材质上，滑块照样生效（以前没图就整窗退回实色，滑块拖到 0% 也没用）。
-   模板只决定质感与默认浓度：
-     off          不透明：底色盖满，背后被完全遮住
-     acrylic      系统材质 + 薄底（材质自己糊，这层只压对比度）
-     transparent  一层不留，正文直接压在桌面 / 图上
-     translucent  半透明
-     blur         薄底 + 背景图按 --kv-surface-blur 糊掉
-     custom       浓度 / 模糊都由「自定义 · 背景」面板给
-
-   底色是**全局**的：`--kv-surface-fill` 只铺一次，在窗口外壳（.chat-window-shell）上，
-   桌面 / 壁纸之上、所有内容之下。正文列、中心页、设置主区、标题栏、输入卡全部透明，
-   所以同一个滑块对整个窗口生效，而不是只有聊天正文那一列。
-   内容块（卡片 / 代码框 / 表头 / 气泡 / 浮层）走 `--kv-surface-raised`：同一个浓度往上抬一档，
-   压在背景上还能读；两层叠出来的效果是「底 + 块」，不是把同一个浓度刷两遍。 */
-.chat-window-host--transparent-shell.chat-window-host--sf-off { --kv-surface-fill: var(--theme-surface); }
-.chat-window-host--transparent-shell.chat-window-host--sf-acrylic {
-  --kv-surface-fill: color-mix(in srgb, var(--theme-surface) var(--kv-surface-scrim, 72%), transparent);
-}
-.chat-window-host--transparent-shell.chat-window-host--sf-transparent { --kv-surface-fill: transparent; }
-.chat-window-host--transparent-shell.chat-window-host--sf-translucent,
-.chat-window-host--transparent-shell.chat-window-host--sf-custom {
-  --kv-surface-fill: color-mix(in srgb, var(--theme-surface) var(--kv-surface-scrim, 82%), transparent);
-}
-.chat-window-host--transparent-shell.chat-window-host--sf-blur {
-  --kv-surface-fill: color-mix(in srgb, var(--theme-surface) var(--kv-surface-scrim, 45%), transparent);
-}
-
-.chat-window-host--transparent-shell {
-  /* 内容块：浓度跟着滑块走（0% → 40%，45% → 67%，100% → 100%）。 */
-  --kv-surface-raised: color-mix(in srgb, var(--theme-surface) calc(var(--kv-surface-scrim, 72%) * 0.6 + 40%), transparent);
-}
-
-/* 浮层（右键菜单 / 模型选择器 / kv-modal / 提示条）走 createPortal 挂到 body 上，
-   落在宿主子树之外，拿不到宿主上的 --kv-surface-*。ChatWindowHost 会把浓度镜像到 body，
-   并加上这个类，浮层才能和内容块用同一个抬起档。 */
-body.chat-root-glass {
-  --kv-surface-raised: color-mix(in srgb, var(--theme-surface) calc(var(--kv-surface-scrim, 72%) * 0.6 + 40%), transparent);
-}
-
-/* 内容块底色：窗口是透的时候是「底色之上再抬一档」，不是的时候就是主题底色 ——
-   组件不用判断窗口透不透。 */
-.kv-raised-surface {
-  background: var(--kv-surface-raised, var(--theme-surface));
-}
-
-/* 整窗唯一的一层底色。选择器要和上面 .dark .chat-window-host--transparent-shell .chat-window-shell
-   同权重（它把外壳刷成 transparent），否则暗色主题下这层底色会被它盖掉。 */
-.chat-window-host--transparent-shell .chat-window-shell,
-.dark .chat-window-host--transparent-shell .chat-window-shell {
-  background: var(--kv-surface-fill);
-}
-
-/* 里面所有「面」都让位，底色只在最外层合成一次。 */
-.chat-window-host--transparent-shell :is(
-  .chat-main-pane,
-  .chat-center-page,
-  .chat-themed-surface,
-  .settings-embedded-main,
-  .chat-composer-shell,
-  .chat-empty-hero,
-  .chat-titlebar-strip-content,
-  .chat-titlebar-strip-nav,
-  .chat-titlebar-strip-end
-) {
-  background: transparent;
-}
-
-/* 中心页（任务 / 扩展 / 数字员工 / 对话库 / 媒体 …）和设置页的页根各自还铺了一层实色 --bg，
-   把窗口那层底色整个盖住 —— 背景只在大门页露，进任何一页就变回实色。 */
-.chat-window-host--transparent-shell .kv {
-  background: transparent;
-}
-
-/* 消息列表上下的渐变遮罩本来是为了把滚到边上的正文「化进」不透明阅读面。窗口透了以后它下面
-   没有同色的面可以化，那层颜色就停在输入区上沿变成一条硬边横线（32px 边带 + 1px 分界）。
-   这里直接不给颜色：渐变退化成透明，横线消失；正文到边界就是干净截断。 */
-.chat-window-host--transparent-shell {
-  --kv-scroll-fade: transparent;
-}
-
-/* 栏与栏之间的 1px 分隔线（侧栏右缘 / Dock 左缘 / 标题栏两段 / 设置左栏）是为实色面板挑的。
-   窗口透了以后面板本来就透，这条线会孤零零压在背景上，读成「一条分割线」。 */
-.chat-window-host--transparent-shell .chat-sidebar-shell,
-.chat-window-host--transparent-shell .chat-dock-shell,
-.chat-window-host--transparent-shell .settings-embedded-nav,
-.chat-window-host--transparent-shell .chat-titlebar-panel-bg--sidebar,
-.chat-window-host--transparent-shell .chat-titlebar-panel-bg--dock {
-  border-color: transparent;
-}
-
-/* 设置页的滚动区自己铺了一层 --bg（当初是为了和顶栏同色），会把这层底色整个盖住 ——
-   结果背景只在页头那一条露出来，滑块调到 0% 也只在标题上看得见。这里让它透明，
-   由外面的 .kv-content 统一铺一层，整页浓度才一致。 */
-.chat-window-host--transparent-shell .settings-embedded-scroll {
-  background: transparent;
 }
 
 /* 原生控件的暗色方案只挂在不透明阅读面上，绝不挂 html：
@@ -2089,8 +1915,7 @@ body.chat-root-glass {
   padding: 4px;
   border-radius: 10px;
   border: 1px solid var(--theme-surface-border);
-  /* 浮层是「内容块」：有背景图时跟卡片同一个抬起档，不再是压在壁纸上的实色矩形。 */
-  background: var(--kv-surface-raised, var(--theme-surface));
+  background: var(--theme-surface);
   color: var(--text);
   box-shadow:
     0 0 0 0.5px rgba(24, 24, 27, 0.04),
@@ -3291,5 +3116,5 @@ html[data-focus-source="keyboard"] .kv-context-trigger:focus-visible {
 .kv-modal.kv-html-preview-full[open] { display: flex; }
 
 /* 全局对话搜索：沿用 kv-modal 纸面与阴影，放宽为命令面板比例并锚定在视口上三分之一。 */
-.kv-modal-backdrop.kv-search-backdrop { align-items: flex-start; padding: min(11vh, 84px) 20px 20px; }
-.kv-modal.kv-search-dialog { display: flex; flex-direction: column; width: min(680px, calc(100vw - 32px)); max-width: min(680px, calc(100vw - 32px)); max-height: min(74vh, 620px); padding: 0; border-radius: 14px; overflow: hidden; }
+dialog.kv-search-dialog[open] { display: flex; margin-block-start: min(11vh, 84px); }
+.kv-modal.kv-search-dialog { flex-direction: column; width: min(680px, calc(100vw - 32px)); max-width: min(680px, calc(100vw - 32px)); max-height: min(74vh, 620px); padding: 0; border-radius: 14px; overflow: hidden; }

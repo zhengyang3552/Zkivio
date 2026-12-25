@@ -19,21 +19,6 @@ export function useSettingsPermissions() {
       if (sequence === refreshSequence.current) setLoading(false)
     }
   }, [])
-  // Linux Wayland：请求屏幕捕获门户授权（触发系统弹窗；X11 直接成功）。
-  const [requestingScreenCapture, setRequestingScreenCapture] = useState(false)
-  const requestLinuxScreenCapture = useCallback(async () => {
-    if (requestingScreenCapture) return
-    setRequestingScreenCapture(true)
-    try {
-      await api.requestLinuxScreenCapturePermission()
-    } catch (error) {
-      console.error('Failed to request screen capture permission:', error)
-      window.alert(error instanceof Error ? error.message : String(error))
-    } finally {
-      setRequestingScreenCapture(false)
-      void refresh()
-    }
-  }, [refresh, requestingScreenCapture])
   const open = useCallback(async (kind: 'accessibility' | 'screen-recording') => {
     try { await api.openPermissionSettings(kind) }
     catch (error) {
@@ -45,5 +30,5 @@ export function useSettingsPermissions() {
     void refresh()
     return () => { refreshSequence.current += 1 }
   }, [refresh])
-  return { status, loading, refresh, open, requestingScreenCapture, requestLinuxScreenCapture }
+  return { status, loading, refresh, open }
 }

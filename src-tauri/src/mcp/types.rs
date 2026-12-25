@@ -254,6 +254,22 @@ impl ChatToolDefinition {
     }
 }
 
+/// Only images verified by the host vision adapter can accompany an error. Wire messages
+/// always deserialize as ordinary follow-ups, even when they contain inline images.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ToolFollowUp {
+    #[serde(skip_deserializing)]
+    ValidatedImages(serde_json::Value),
+    User(serde_json::Value),
+}
+
+impl From<serde_json::Value> for ToolFollowUp {
+    fn from(value: serde_json::Value) -> Self {
+        Self::User(value)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct McpToolCallResult {
@@ -269,7 +285,7 @@ pub struct McpToolCallResult {
     /// feed an image to a vision-capable model: a tool result can only carry
     /// text, so the actual image rides here as a follow-up user message.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub follow_up_user_messages: Vec<serde_json::Value>,
+    pub follow_up_user_messages: Vec<ToolFollowUp>,
 }
 
 pub use kivio_agent_sdk::mcp::McpTool;
@@ -898,12 +914,18 @@ pub fn native_memory_search_tool() -> ChatToolDefinition {
 }
 
 pub fn mixer_generate_image_tool() -> ChatToolDefinition {
-    mixer_generate_image_tool_for(None)
+    mixer_generate_image_tool_for(None, None)
 }
 
 /// Mixer 生图工具。`model` 写进 description，因为发给上游的只有 name/description/parameters，
 /// `server_id` 只给 UI，模型看不见。
-pub fn mixer_generate_image_tool_for(model: Option<&str>) -> ChatToolDefinition {
+pub fn mixer_generate_image_tool_for(
+    model: Option<&str>,
+    provider: Option<&crate::settings::ModelProvider>,
+) -> ChatToolDefinition {
+    let max_images = provider.zip(model).map_or(4, |(provider, model)| {
+        crate::chat::image_generation::output_image_limit(provider, model)
+    });
     ChatToolDefinition {
         id: "mixer__generate_image".to_string(),
         name: "mixer_generate_image".to_string(),
@@ -938,7 +960,7 @@ pub fn mixer_generate_image_tool_for(model: Option<&str>) -> ChatToolDefinition 
                 "n": {
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": 4,
+                    "maximum": max_images,
                     "description": "How many images. Default 1"
                 },
                 "paths": {
@@ -1201,7 +1223,7 @@ mod tests {
         assert!(unnamed.description.contains("paths"));
         assert!(unnamed.description.contains("artifact_ids"));
 
-        let named = mixer_generate_image_tool_for(Some("gpt-image-2"));
+        let named = mixer_generate_image_tool_for(Some("gpt-image-2"), None);
         assert!(
             named.description.contains("gpt-image-2"),
             "{}",

@@ -226,8 +226,7 @@ describe('Kivio-server tool icons', () => {
       toolCalls: [{ tool: 'Kivio-server.html_render', status: 'running' }],
     } } } },
   ] satisfies Partial<ToolCallRecord>[])('recognizes server identity from record metadata: %j', metadata => {
-    // 工具名取一个未归类的名字：`execute` 现在别名到 bash（有自己的终端图标），不再是「无图标」样本。
-    const { container } = render(<ToolCallBlock toolCall={buildToolCall({ toolName: 'custom_tool', source: 'external_cli', ...metadata })} />)
+    const { container } = render(<ToolCallBlock toolCall={buildToolCall({ toolName: 'execute', source: 'external_cli', ...metadata })} />)
     expect(container.querySelector('img')).toHaveAttribute('src', '/kivio-server.png')
   })
 
@@ -278,9 +277,9 @@ describe('ToolCallCluster', () => {
     ]
     render(<ToolCallCluster segments={toolSegments('a', 'b')} toolCalls={toolCalls} toolCallById={toolIndex(...toolCalls)} messageStreaming={false}>{() => null}</ToolCallCluster>)
     const row = screen.getByRole('button')
-    expect(row).toHaveTextContent('读取 2 个文件')
-    expect(row).not.toHaveTextContent('失败')
-    expect(row.textContent?.match(/1 项已停止/g)).toHaveLength(1)
+    expect(row).toHaveTextContent('Read 2 files')
+    expect(row).not.toHaveTextContent('Failed')
+    expect(row.textContent?.match(/1 stopped/g)).toHaveLength(1)
   })
 
   it('summarizes indexed records for this cluster without including unrelated calls', () => {
@@ -290,8 +289,8 @@ describe('ToolCallCluster', () => {
     const unrelated = buildToolCall({ id: 'outside', status: 'cancelled' })
     render(<ToolCallCluster segments={toolSegments('a', 'b')} toolCalls={[first, stale]} toolCallById={toolIndex(first, latest, unrelated)} messageStreaming={false}>{() => null}</ToolCallCluster>)
     const row = screen.getByRole('button')
-    expect(row).toHaveTextContent('读取 2 个文件')
-    expect(row).not.toHaveTextContent('失败')
+    expect(row).toHaveTextContent('Read 2 files')
+    expect(row).not.toHaveTextContent('Failed')
     expect(row).not.toHaveTextContent('已停止')
   })
 
@@ -325,11 +324,11 @@ describe('ToolCallCluster', () => {
         <ToolCallCluster segments={[segment]} toolCalls={[]} toolCallById={toolIndex()} messageStreaming latestReasoning={{ text: 'private thought', streaming: true }}>{() => null}</ToolCallCluster>
       </ReasoningPreviewContext.Provider>,
     )
-    expect(screen.getByRole('button')).toHaveTextContent('思考中')
+    expect(screen.getByRole('button')).toHaveTextContent('Thinking…')
     expect(screen.getByRole('button')).toHaveAttribute('title', '展开完整思考')
     expect(screen.queryByText('private thought')).not.toBeInTheDocument()
     rerender(<ToolCallCluster segments={[segment]} toolCalls={[]} toolCallById={toolIndex()} messageStreaming={false}>{() => null}</ToolCallCluster>)
-    expect(screen.getByRole('button')).toHaveTextContent('思考')
+    expect(screen.getByRole('button')).toHaveTextContent('Thought')
   })
 })
 
@@ -398,6 +397,18 @@ describe('ToolCallBlock', () => {
     expect(container.querySelector('pre.custom-scrollbar')).toBeNull()
   })
 
+  it('updates progress on the collapsed MCP card and clears it when the call finishes', () => {
+    const call = buildToolCall({
+      toolName: 'mcp__docs__index', source: 'mcp', status: 'running', result_preview: '1/3 · scanning',
+    })
+    const { rerender } = render(<ToolCallBlock toolCall={call} />)
+    expect(screen.getByRole('button', { name: /1\/3 · scanning/ })).toHaveAttribute('aria-expanded', 'false')
+    rerender(<ToolCallBlock toolCall={{ ...call, result_preview: '2/3 · indexing' }} />)
+    expect(screen.getByRole('button', { name: /2\/3 · indexing/ })).toBeVisible()
+    rerender(<ToolCallBlock toolCall={{ ...call, status: 'success', result_preview: 'complete' }} />)
+    expect(screen.queryByText('2/3 · indexing')).not.toBeInTheDocument()
+  })
+
   it('keeps a running tool collapsed by default until its disclosure is opened', async () => {
     render(<ToolCallBlock toolCall={buildToolCall({
       toolName: 'run_command', source: 'external_cli', status: 'running', result_preview: 'live output',
@@ -408,7 +419,7 @@ describe('ToolCallBlock', () => {
   })
 
   it.each([
-    ['Agent', /运行中/],
+    ['Agent', /Running/],
     ['web_search', /Web search/],
   ] as const)('shows external %s partial output inside its disclosure', async (toolName, label) => {
     render(<ToolCallBlock toolCall={buildToolCall({
@@ -436,7 +447,7 @@ describe('ToolCallBlock', () => {
     render(<ToolCallBlock toolCall={buildToolCall({
       toolName: 'read', status, arguments: { path: '/tmp/one.png' },
     })} />)
-    expect(screen.queryByText(/已查看/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Viewed/)).not.toBeInTheDocument()
   })
 
   it.each(['error', 'cancelled', 'skipped'] as const)('does not claim a %s image read succeeded', async status => {
@@ -444,7 +455,7 @@ describe('ToolCallBlock', () => {
       toolName: 'read', status, arguments: { path: '/tmp/missing.png' },
       error: 'Image file was not read',
     })} />)
-    expect(screen.queryByText(/已查看/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Viewed/)).not.toBeInTheDocument()
     await userEvent.click(screen.getByRole('button', { name: /Read/ }))
     expect(screen.getByText('Image file was not read')).toBeVisible()
   })
@@ -456,7 +467,7 @@ describe('ToolCallBlock', () => {
       structured_content: { type: 'image_read', count: 1 },
       artifacts: [{ id: `art_${index}`, name: 'board.png', path: '/tmp/board.png', mime_type: 'image/png', data_url: PNG }],
     }))} />)
-    const header = screen.getByRole('button', { name: /已查看 1 张图像/ })
+    const header = screen.getByRole('button', { name: /Viewed 1 image/ })
     await userEvent.click(header)
     expect(screen.getAllByRole('button', { name: '预览图片' })).toHaveLength(1)
   })
@@ -466,7 +477,7 @@ describe('ToolCallBlock', () => {
       id: `read-${id}`, toolName: 'read',
       artifacts: [{ id, name: 'image.png', mime_type: 'image/png', data_url: PNG }],
     }))} />)
-    await userEvent.click(screen.getByRole('button', { name: /已查看 2 张图像/ }))
+    await userEvent.click(screen.getByRole('button', { name: /Viewed 2 images/ }))
     expect(screen.getAllByRole('button', { name: '预览图片' })).toHaveLength(2)
   })
 
@@ -475,7 +486,7 @@ describe('ToolCallBlock', () => {
       buildToolCall({ id: 'old', toolName: 'read', structured_content: { type: 'image_read', count: 2 } }),
       buildToolCall({ id: 'new', toolName: 'read', arguments: { path: '/tmp/one.png' } }),
     ]} />)
-    expect(screen.getByRole('button', { name: /已查看 3 张图像/ })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Viewed 3 images/ })).toBeInTheDocument()
   })
 
   it('shows the basename and opens a file preview using the keyboard or filename', async () => {
@@ -644,20 +655,6 @@ describe('ToolCallBlock', () => {
     expect(within(button).getByText('**/*overlay* · lens')).toBeInTheDocument()
   })
 
-  it('offers the complete arguments once the one-line preview is truncated', async () => {
-    render(
-      <ToolCallBlock
-        toolCall={buildToolCall({
-          toolName: 'find',
-          result_preview: '',
-          arguments: { pattern: '**/*' + 'x'.repeat(200), path: '/tmp/project' },
-        })}
-      />,
-    )
-    await userEvent.click(screen.getByRole('button', { name: /Glob/ }))
-    expect(screen.getByText('查看完整参数')).toBeInTheDocument()
-  })
-
   it('falls back to stored grep argument preview when parsed arguments are unavailable', () => {
     render(
       <ToolCallBlock
@@ -713,155 +710,10 @@ describe('ToolCallBlock', () => {
         })}
       />,
     )
-    const row = screen.getByRole('button', { name: /Run/ })
-    expect(within(row).getByText('Run')).toBeInTheDocument()
-    expect(within(row).queryByText(/exit_code/)).not.toBeInTheDocument()
-    // 命令仍在 disclosure 按钮里（行名保持「Run <command>」），完整命令/输出走行尾的图标按钮。
-    expect(screen.getByRole('button', { name: /^Run npm test$/ })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '查看命令与输出: npm test' })).toBeInTheDocument()
-  })
-
-  it.each([
-    { command: ['bash', '-lc', 'git status --short'], label: 'git status --short' },
-    { command: ['npm', 'run', 'build'], label: 'npm run build' },
-  ])('shows the argv command $label as the bash target', ({ command, label }) => {
-    render(<ToolCallBlock toolCall={buildToolCall({ toolName: 'bash', source: 'native', arguments: { command } })} />)
-    expect(screen.getByText(label, { exact: true })).toBeVisible()
-  })
-
-  it.each(['execute_command', 'container.exec'])('treats %s as a command tool instead of a JSON fallback', async (toolName) => {
-    const user = userEvent.setup()
-    render(
-      <ToolCallBlock
-        toolCall={buildToolCall({
-          toolName,
-          source: 'native',
-          arguments: { command: 'pnpm lint' },
-          result_preview: 'exit_code: 0',
-        })}
-      />,
-    )
-    expect(screen.queryByText(/"command"/)).not.toBeInTheDocument()
-    // 行名带上命令原文（不再只是一句「Run」），点开 disclosure 后展开体里也有命令块。
-    await user.click(screen.getByRole('button', { name: /^Run pnpm lint$/ }))
-    expect(screen.getAllByText('pnpm lint').length).toBeGreaterThanOrEqual(2)
-  })
-
-  it('keeps a sensitive bash command visible without exposing its extra arguments', () => {
-    const { container } = render(
-      <ToolCallBlock
-        defaultOpen
-        toolCall={buildToolCall({
-          toolName: 'bash',
-          source: 'native',
-          sensitive: true,
-          arguments: { command: 'rm -rf dist && npm run build', env: { GITHUB_TOKEN: 'secret-token' } },
-        })}
-      />,
-    )
-    expect(screen.getAllByText('rm -rf dist && npm run build').length).toBeGreaterThan(0)
-    expect(container).not.toHaveTextContent('secret-token')
-    expect(container).not.toHaveTextContent('GITHUB_TOKEN')
-  })
-
-  it('shows the recorded output and explains that capture may be truncated', async () => {
-    const user = userEvent.setup()
-    const command = 'for f in src/**/*.ts; do echo "$f"; done'
-    const output = Array.from({ length: 30 }, (_, index) => `line ${index}: ${'x'.repeat(60)}`).join('\n')
-    render(
-      <ToolCallBlock
-        toolCall={buildToolCall({
-          toolName: 'bash',
-          source: 'native',
-          arguments: { command },
-          result_preview: output,
-        })}
-      />,
-    )
-    await user.click(screen.getByRole('button', { name: '查看命令与输出: for f in src/**/*.ts; do echo "$f"; done' }))
-    const dialog = screen.getByRole('dialog')
-    expect(dialog).toHaveAccessibleName('Run')
-    expect(within(dialog).getByText('已记录输出（可能截断）')).toBeVisible()
-    expect(within(dialog).getByTestId('command-text').textContent).toBe(command)
-    // 折叠行把输出压成一行；弹窗里必须是逐字原文，不被截断。
-    expect(within(dialog).getByTestId('command-output').textContent).toBe(output)
-    expect(within(dialog).getByRole('button', { name: '复制命令' })).toBeVisible()
-    expect(within(dialog).getByRole('button', { name: '复制输出' })).toBeVisible()
-  })
-
-  // 命令直接从调用参数里取：不看工具名，也不再猜它是不是「标准 shell」。
-  describe('command text from raw arguments', () => {
-    const cases: Array<{
-      label: string
-      toolName: string
-      source?: 'external_cli'
-      field: string
-      command: string
-    }> = [
-      {
-        label: 'a piped command',
-        toolName: 'custom_exec',
-        field: 'command',
-        command: 'git log --oneline --all | grep -i fix | head -n 20',
-      },
-      {
-        label: 'a multi-line heredoc',
-        toolName: 'custom_exec',
-        field: 'command',
-        command: "psql -U postgres <<'SQL'\nselect count(*) from runs;\nselect ok from runs;\nSQL",
-      },
-      {
-        label: 'a non-bash multi-line command',
-        toolName: 'ops_shell',
-        source: 'external_cli',
-        field: 'cmd',
-        command: 'Get-ChildItem -Recurse | Measure-Object\nWrite-Output done',
-      },
-      {
-        label: 'a script field',
-        toolName: 'sandbox_run',
-        field: 'script',
-        command: 'set -eu\nnpm run build\nnpm test',
-      },
-    ]
-
-    it.each(cases)('shows $label in the row and in the full-command dialog', async ({ toolName, source, field, command }) => {
-      const user = userEvent.setup()
-      render(
-        <ToolCallBlock
-          toolCall={buildToolCall({
-            toolName,
-            source,
-            arguments: { [field]: command },
-            result_preview: 'exit_code: 0',
-          })}
-        />,
-      )
-      // 折叠行拿命令当目标（压成一行），不再退化成空行或参数 JSON。
-      const row = screen.getByRole('button', { name: new RegExp(`^${toolName}\\b`) })
-      expect(row).toHaveTextContent(command.replace(/\s+/g, ' ').trim())
-      expect(row).not.toHaveTextContent(`"${field}"`)
-      // 行尾入口打开弹窗：命令逐字原文，换行 / 管道 / heredoc 都不动。
-      await user.click(screen.getByRole('button', { name: /^查看命令与输出: / }))
-      expect(within(screen.getByRole('dialog')).getByTestId('command-text').textContent).toBe(command)
-    })
-
-    it('keeps every line of the command in the expanded body', async () => {
-      const user = userEvent.setup()
-      const command = "kubectl exec -i api-0 -- sh -c 'cat <<EOF > /tmp/app.yaml\nreplicas: 3\ntimeout: 30s\nEOF'"
-      render(<ToolCallBlock toolCall={buildToolCall({ toolName: 'custom_exec', arguments: { command }, result_preview: 'ok' })} />)
-      await user.click(screen.getByRole('button', { name: /^custom_exec/ }))
-      // 展开体里的命令块是原文（不截断、不缩成首行）。
-      expect(screen.getAllByRole('button').some(button => button.textContent === command)).toBe(true)
-    })
-
-    it('shows an argv command for a tool name outside the shell aliases', async () => {
-      const user = userEvent.setup()
-      const argv = ['bash', '-lc', 'for f in *.md; do wc -l "$f"; done', '', '  keep spaces  ']
-      render(<ToolCallBlock toolCall={buildToolCall({ toolName: 'custom_exec', arguments: { command: argv } })} />)
-      await user.click(screen.getByRole('button', { name: /^查看命令与输出: / }))
-      expect(within(screen.getByRole('dialog')).getByTestId('command-text').textContent).toBe(JSON.stringify(argv, null, 2))
-    })
+    const button = screen.getByRole('button', { name: /Run/ })
+    expect(within(button).getByText('Run')).toBeInTheDocument()
+    expect(within(button).getByText('npm test')).toBeInTheDocument()
+    expect(within(button).queryByText(/exit_code/)).not.toBeInTheDocument()
   })
 
   it('updates a Claude Code Task row from live subagent events through completion', async () => {
@@ -874,19 +726,19 @@ describe('ToolCallBlock', () => {
     expect(screen.queryByText('SUBAGENT')).not.toBeInTheDocument()
     const running = mergeSubagentProgress(call, { ...event, status: 'running', preview: 'Inspecting', steps: ['read source'] })
     rerender(<ToolCallBlock toolCall={running} />)
-    const card = screen.getByRole('button', { name: 'Inspect source 运行中' })
+    const card = screen.getByRole('button', { name: 'Inspect source Running' })
     await user.click(card)
     const dialog = within(screen.getByRole('dialog'))
     expect(dialog.getByText('Inspecting')).toBeVisible()
     expect(screen.queryByRole('button', { name: /^Inspect source 已/ })).not.toBeInTheDocument()
     const completed = mergeSubagentProgress(running, { ...event, status: 'completed', preview: 'Finished result' })
     rerender(<ToolCallBlock toolCall={completed} />)
-    expect(screen.getByRole('button', { name: 'Inspect source 已完成' })).toBe(card)
+    expect(screen.getByRole('button', { name: 'Inspect source Completed' })).toBe(card)
     expect(dialog.getByText('Finished result')).toBeVisible()
     // claude 停掉的后台子代理报 `stopped`。
     const stopped = mergeSubagentProgress(running, { ...event, status: 'stopped', preview: 'Inspect source' })
     rerender(<ToolCallBlock toolCall={stopped} />)
-    expect(screen.getByRole('button', { name: 'Inspect source 已中断' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Inspect source Cancelled' })).toBeInTheDocument()
   })
 
   it('renders a completed Claude Code Agent call with its reply in a details dialog', async () => {
@@ -909,7 +761,7 @@ describe('ToolCallBlock', () => {
       />,
     )
     expect(screen.queryByText('SUBAGENT')).not.toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: '搜索最近 AI 资讯 已完成' }))
+    await user.click(screen.getByRole('button', { name: '搜索最近 AI 资讯 Completed' }))
     const dialog = within(screen.getByRole('dialog'))
     expect(dialog.getByText('用 WebSearch 搜索最近两周的 AI 资讯')).toBeInTheDocument()
     expect(dialog.getByText('搜到 8 条本周 AI 资讯。')).toBeInTheDocument()
@@ -1188,9 +1040,9 @@ describe('ToolCallBlock', () => {
       />,
     )
     expect(screen.queryByText('SUBAGENT')).not.toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: /运行中/ }))
+    fireEvent.click(screen.getByRole('button', { name: /Running/ }))
     expect(screen.getByText('web_search 最新AI资讯')).toBeInTheDocument()
-    expect(screen.queryByText('运行中…')).not.toBeInTheDocument()
+    expect(screen.queryByText('Running…')).not.toBeInTheDocument()
   })
 
   it('keeps a dsh background subagent launch as running, not completed', () => {
@@ -1209,9 +1061,9 @@ describe('ToolCallBlock', () => {
       />,
     )
     expect(screen.queryByText('SUBAGENT')).not.toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: /运行中/ }))
-    expect(within(screen.getByRole('dialog')).getByText('运行中')).toBeInTheDocument()
-    expect(screen.queryByText('已完成')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /Running/ }))
+    expect(within(screen.getByRole('dialog')).getByText('Running')).toBeInTheDocument()
+    expect(screen.queryByText('Completed')).not.toBeInTheDocument()
     expect(screen.queryByText(/started subagent/)).not.toBeInTheDocument()
   })
 
@@ -1231,9 +1083,9 @@ describe('ToolCallBlock', () => {
       />,
     )
     expect(screen.queryByText('SUBAGENT')).not.toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: /运行中/ }))
-    expect(within(screen.getByRole('dialog')).getByText('运行中')).toBeInTheDocument()
-    expect(screen.queryByText('已完成')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /Running/ }))
+    expect(within(screen.getByRole('dialog')).getByText('Running')).toBeInTheDocument()
+    expect(screen.queryByText('Completed')).not.toBeInTheDocument()
     expect(screen.queryByText(/started background subagent job/)).not.toBeInTheDocument()
   })
 
@@ -1252,7 +1104,7 @@ describe('ToolCallBlock', () => {
       />,
     )
     expect(screen.queryByText('SUBAGENT')).not.toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: /运行中/ }))
+    fireEvent.click(screen.getByRole('button', { name: /Running/ }))
     expect(screen.getByRole('dialog', { name: '读协议' })).toBeVisible()
   })
 
@@ -1334,7 +1186,7 @@ describe('ToolCallBlock', () => {
         })}
       />,
     )
-    const button = screen.getByRole('button', { name: /^Run/ })
+    const button = screen.getByRole('button')
     expect(within(button).getByText('Run')).toBeInTheDocument()
     expect(within(button).getByText('Show sheet structure of three Excel files')).toBeInTheDocument()
     expect(within(button).queryByText(/pwsh/)).not.toBeInTheDocument()
@@ -1353,11 +1205,9 @@ describe('ToolCallBlock', () => {
         })}
       />,
     )
-    // 行名里只留真正的命令（原始 pwsh 包装只在 title 里），完整命令/输出由图标按钮打开。
-    const row = screen.getByRole('button', { name: /^Run git log --oneline -5$/ })
-    expect(row).toHaveTextContent('git log --oneline -5')
-    expect(row).not.toHaveTextContent(/pwsh\.exe/)
-    expect(screen.getByRole('button', { name: '查看命令与输出: git log --oneline -5' })).toBeInTheDocument()
+    const button = screen.getByRole('button')
+    expect(within(button).getByText('git log --oneline -5')).toBeInTheDocument()
+    expect(within(button).queryByText(/pwsh\.exe/)).not.toBeInTheDocument()
   })
 
   it('maps claude Bash to Run + the command', () => {
@@ -1370,8 +1220,7 @@ describe('ToolCallBlock', () => {
         })}
       />,
     )
-    // 现在命令行尾还有「完整命令/输出」图标按钮，按名字限定到折叠行那个。
-    const button = screen.getByRole('button', { name: /^Run/ })
+    const button = screen.getByRole('button')
     expect(within(button).getByText('Run')).toBeInTheDocument()
     expect(within(button).getByText('Typecheck')).toBeInTheDocument()
   })
@@ -1448,7 +1297,7 @@ describe('ToolCallBlock', () => {
         })}
       />,
     )
-    expect(screen.getByText(/等待你回答/)).toBeInTheDocument()
+    expect(screen.getByText(/Waiting for your answer/)).toBeInTheDocument()
     // 消息流里不该出现第二份可点的选项（会和面板抢焦点、也能被点两次）。
     expect(screen.queryByRole('option')).not.toBeInTheDocument()
     expect(screen.queryByText('指数退避')).not.toBeInTheDocument()
@@ -1465,8 +1314,8 @@ describe('ToolCallBlock', () => {
         })}
       />,
     )
-    expect(screen.queryByText(/等待你回答/)).not.toBeInTheDocument()
-    expect(screen.queryByText(/等待用户确认/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Waiting for your answer/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Waiting for confirmation/)).not.toBeInTheDocument()
   })
 
   it('renders dsh exit_plan_mode as the ask-user card', () => {
@@ -1492,7 +1341,7 @@ describe('ToolCallBlock', () => {
         })}
       />,
     )
-    expect(screen.getByText(/等待你回答/)).toBeInTheDocument()
+    expect(screen.getByText(/Waiting for your answer/)).toBeInTheDocument()
   })
 
   it('renders dsh ask_user_question as the same inline ask-user trace', () => {
@@ -1518,7 +1367,7 @@ describe('ToolCallBlock', () => {
         })}
       />,
     )
-    expect(screen.getByText(/等待你回答/)).toBeInTheDocument()
+    expect(screen.getByText(/Waiting for your answer/)).toBeInTheDocument()
     expect(screen.queryByRole('option')).not.toBeInTheDocument()
   })
 
@@ -1863,7 +1712,7 @@ describe('ToolCallBlock', () => {
         })}
       />,
     )
-    const header = screen.getByRole('button', { name: /已查看 2 张图像/ })
+    const header = screen.getByRole('button', { name: /Viewed 2 images/ })
     expect(header).toHaveAttribute('aria-expanded', 'false')
     expect(screen.queryByRole('button', { name: '预览图片' })).not.toBeInTheDocument()
 
@@ -2147,7 +1996,7 @@ describe('ToolCallBlock', () => {
       { cli: 'Kimi', toolName: 'FetchURL', args: { url: 'https://platform.moonshot.cn/docs' }, label: 'Fetch', target: 'https://platform.moonshot.cn/docs', icon: 'svg[data-tool-icon="fetch"]' },
       { cli: 'Kimi', toolName: 'StrReplaceFile', args: { path: 'src/chat/segments.ts', old_string: 'a', new_string: 'b' }, label: 'Edit', target: 'segments.ts', icon: 'svg[data-tool-icon="edit"]' },
       { cli: 'Kimi', toolName: 'SetTodoList', args: { todos: [{ title: 'One', status: 'done' }, { title: 'Two', status: 'pending' }] }, label: 'Update todos', target: '1/2', icon: 'svg[data-tool-icon="tasks"]' },
-      { cli: 'Kimi', toolName: 'WaitFor', args: { task_ids: ['a', 'b'] }, label: 'Wait tasks', target: '2 个任务', icon: 'svg[data-tool-icon="schedule"]' },
+      { cli: 'Kimi', toolName: 'WaitFor', args: { task_ids: ['a', 'b'] }, label: 'Wait tasks', target: '2 tasks', icon: 'svg[data-tool-icon="schedule"]' },
       { cli: 'Kimi', toolName: 'NotifyUser', args: { title: 'Build finished' }, label: 'Notify', target: 'Build finished', icon: 'svg[data-tool-icon="notify"]' },
       { cli: 'Gemini', toolName: 'google_web_search', args: { query: 'gemini cli acp' }, label: 'Google search', target: 'gemini cli acp', icon: 'svg[data-tool-icon="google-brand"]' },
       { cli: 'Gemini', toolName: 'read_many_files', args: { paths: ['a.ts', 'b.ts'] }, label: 'Read', target: '2 个文件', icon: 'svg[data-tool-icon="read"]' },
@@ -2200,7 +2049,7 @@ describe('ToolCallBlock', () => {
           })}
         />,
       )
-      expect(screen.getByRole('button', { name: /已查看 1 张图像/ })).toBeVisible()
+      expect(screen.getByRole('button', { name: /Viewed 1 image/ })).toBeVisible()
     })
 
     it.each([

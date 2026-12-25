@@ -182,226 +182,28 @@ fn apply_windows_chat_window_frame(window: &WebviewWindow) {
     }
 }
 
-/// 把材质应用结果记进 app data 下的 `window-effect.log`。
-///
-/// 便携版没有控制台，stderr 等于不可见；「开关打开了却没反应」只能靠这个文件确认
-/// 到底是 DWM 拒绝了材质、还是材质上了但被不透明层盖住。
-#[cfg(target_os = "windows")]
-fn log_window_effect(message: &str) {
-    eprintln!("[chat-window] {message}");
-    use std::io::Write;
-    let Some(dir) = crate::app_data::app_data_dir() else {
-        return;
-    };
-    let _ = std::fs::create_dir_all(&dir);
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("window-effect.log"))
-    {
-        let _ = writeln!(
-            file,
-            "[{}] {message}",
-            chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
-        );
-    }
-}
-
-/// 旧版 accent acrylic（`SetWindowCompositionAttribute` + `WCA_ACCENT_POLICY`）。
-///
-/// 为什么不用 `window_vibrancy::apply_acrylic`：Win11 22H2 之后它走的是
-/// `DWMWA_SYSTEMBACKDROP_TYPE = DWMSBT_TRANSIENTWINDOW`，这个系统背景在窗口**失活时会被
-/// DWM 整个换成实色** —— 表现就是「切到别的窗口，整窗的透明和模糊一起没了」。
-/// accent policy 是窗口自己的合成属性，实测（Win11 build 26300）失焦后模糊保持不变。
-#[cfg(target_os = "windows")]
-mod accent_acrylic {
-    use std::ffi::c_void;
-    use std::sync::OnceLock;
-
-    use windows::core::PCSTR;
-    use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-
-    #[repr(C)]
-    struct AccentPolicy {
-        accent_state: u32,
-        accent_flags: u32,
-        gradient_color: u32,
-        animation_id: u32,
-    }
-
-    #[repr(C)]
-    struct WindowCompositionAttribData {
-        attrib: u32,
-        pv_data: *mut c_void,
-        cb_data: usize,
-    }
-
-    type SetWindowCompositionAttributeFn =
-        unsafe extern "system" fn(isize, *mut WindowCompositionAttribData) -> i32;
-
-    /// `SetWindowCompositionAttribute` 没有导出符号（链接期 `__imp_...` 解析不到，user32.lib
-    /// 里没有它），只能运行时从 user32 里取。结果缓存，避免每次焦点变化都查一遍。
-    fn api() -> Option<SetWindowCompositionAttributeFn> {
-        static FN: OnceLock<Option<SetWindowCompositionAttributeFn>> = OnceLock::new();
-        *FN.get_or_init(|| unsafe {
-            let module = GetModuleHandleA(PCSTR(b"user32.dll\0".as_ptr())).ok()?;
-            let proc = GetProcAddress(
-                module,
-                PCSTR(b"SetWindowCompositionAttribute\0".as_ptr()),
-            )?;
-            // GetProcAddress 返回的 FARPROC 本身就是函数指针（失败才是 None）。
-            Some(std::mem::transmute::<
-                unsafe extern "system" fn() -> isize,
-                SetWindowCompositionAttributeFn,
-            >(proc))
-        })
-    }
-
-    const WCA_ACCENT_POLICY: u32 = 19;
-    const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
-    /// 让圆角之外的整窗都吃到材质。
-    const ACCENT_FLAG_DRAW_ALL_BORDERS: u32 = 2;
-
-    const ACCENT_DISABLED: u32 = 0;
-
-    /// 撤掉 accent policy。tauri 的 `clear_effects` 只清 DWM 的系统背景，清不掉这一层 ——
-    /// 不主动撤的话，从「亚克力」切到「纯透 / 不透明」后窗口仍然带着模糊。
-    pub fn clear(hwnd: isize) -> bool {
-        set(hwnd, AccentPolicy {
-            accent_state: ACCENT_DISABLED,
-            accent_flags: 0,
-            gradient_color: 0,
-            animation_id: 0,
-        })
-    }
-
-    /// `(r, g, b, a)`：DWM 把颜色按 ABGR 打包，alpha 是这层 tint 的浓度。
-    pub fn apply(hwnd: isize, (r, g, b, a): (u8, u8, u8, u8)) -> bool {
-        set(hwnd, AccentPolicy {
-            accent_state: ACCENT_ENABLE_ACRYLICBLURBEHIND,
-            accent_flags: ACCENT_FLAG_DRAW_ALL_BORDERS,
-            gradient_color: ((a as u32) << 24)
-                | ((b as u32) << 16)
-                | ((g as u32) << 8)
-                | (r as u32),
-            animation_id: 0,
-        })
-    }
-
-    fn set(hwnd: isize, mut policy: AccentPolicy) -> bool {
-        let Some(api) = api() else { return false };
-        let mut data = WindowCompositionAttribData {
-            attrib: WCA_ACCENT_POLICY,
-            pv_data: &mut policy as *mut _ as *mut c_void,
-            cb_data: std::mem::size_of::<AccentPolicy>(),
-        };
-        unsafe { api(hwnd, &mut data) != 0 }
-    }
-}
-
-/// Acrylic 不负责明暗，单独把 DWM 的深色模式设上，标题栏 / 边框才跟应用主题。
-#[cfg(target_os = "windows")]
-fn apply_windows_dark_mode(window: &WebviewWindow, dark: bool) {
-    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
-
-    let Ok(hwnd) = window.hwnd() else {
-        return;
-    };
-    let hwnd = windows::Win32::Foundation::HWND(hwnd.0);
-    let value: u32 = u32::from(dark);
-    unsafe {
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &value as *const _ as *const std::ffi::c_void,
-            std::mem::size_of_val(&value) as u32,
-        );
-    }
-}
-
-/// 撤掉窗口材质（accent policy + DWM 系统背景）。
-///
-/// 前端切换效果模板时调它：tauri 的 `clear_effects` 只管 DWM 那一层。
-#[tauri::command]
-pub fn chat_window_clear_material(window: WebviewWindow) -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        let mut cleared = false;
-        if let Ok(hwnd) = window.hwnd() {
-            cleared = accent_acrylic::clear(hwnd.0 as isize);
-        }
-        let _ = window_vibrancy::clear_acrylic(&window);
-        let _ = window_vibrancy::clear_mica(&window);
-        let _ = window_vibrancy::clear_blur(&window);
-        cleared
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = window;
-        false
-    }
-}
-
-/// 给 chat 窗口上系统材质，返回**实际生效的材质**：
-/// `"accent"`（旧版 accent acrylic，失焦仍保留模糊）/ `"acrylic"`（DWM 系统背景）/
-/// `"mica"`（acrylic 被拒时的退路）/ 空串(没上)。
-///
-/// 返回材质种类而不是 bool：Mica 在窗口失活时会退回**实色**，Acrylic 不会。前端要靠这个
-/// 区别决定失焦时能不能继续保留透明外壳(见 chatWindowEffects.ts)。
-///
-/// 这里选 Acrylic 而不是 Mica：Mica 是**不透明**的壁纸取色（深色壁纸下和主题深灰几乎同色），
-/// 根本做不到「侧边栏透出桌面」；Acrylic 才是窗口背后的实时模糊。Win11 走
-/// `DWMSBT_TRANSIENTWINDOW`（window-vibrancy 在 build >= 22621 上自动选它），Win10 退回
-/// legacy accent acrylic；Acrylic 被 DWM 拒绝时再退回 Mica，至少不会透出桌面和别的窗口。
+/// 给 chat 窗口上 Mica，返回「材质是否真的生效」。
 ///
 /// 不能用 `window.set_effects()`：tauri 的 `vibrancy::apply_effects` 直接丢弃
-/// `apply_*` 的 Result，`set_effects` 又是 `let _ =`，于是 Win10 上前端也会收到 resolve，
-/// 误判「材质已生效」把外壳设成 transparent —— 透明窗口 + 没有材质 = 直接透出桌面。
+/// `apply_mica` 的 Result，`set_effects` 又是 `let _ =`，于是 Win10（build < 22000，
+/// 根本没有 Mica）上前端也会收到 resolve，误判「材质已生效」把外壳设成 transparent
+/// —— 透明窗口 + 没有材质 = 直接透出后面的桌面和别的窗口。
 #[tauri::command]
-pub fn chat_window_apply_material(window: WebviewWindow, dark: bool) -> String {
+pub fn chat_window_apply_mica(window: WebviewWindow, dark: bool) -> bool {
     #[cfg(target_os = "windows")]
     {
-        // tint 只压一点点：真正的「底色」由 CSS 的 --kv-surface-fill 按设置页滑块给，
-        // 这里再压厚就会把模糊压成实色。alpha 取 24。
-        let tint = if dark {
-            (18u8, 18u8, 18u8, 24u8)
-        } else {
-            (245u8, 245u8, 245u8, 24u8)
-        };
-        // 先走 accent acrylic：它失焦后仍保留模糊（见 accent_acrylic 的注释）。
-        if let Ok(hwnd) = window.hwnd() {
-            if accent_acrylic::apply(hwnd.0 as isize, tint) {
-                apply_windows_dark_mode(&window, dark);
-                log_window_effect(&format!("accent acrylic ok (dark={dark})"));
-                return "accent".to_string();
-            }
-        }
-        log_window_effect("accent acrylic failed, falling back to DWM backdrop");
-        match window_vibrancy::apply_acrylic(&window, Some(tint)) {
-            Ok(()) => {
-                apply_windows_dark_mode(&window, dark);
-                log_window_effect(&format!(
-                    "acrylic ok (dark={dark})；若仍看不到效果,检查 设置→个性化→颜色→透明效果 是否开启"
-                ));
-                return "acrylic".to_string();
-            }
-            Err(error) => log_window_effect(&format!("acrylic failed: {error}")),
-        }
         match window_vibrancy::apply_mica(&window, Some(dark)) {
-            Ok(()) => {
-                log_window_effect("mica ok (acrylic fallback)");
-                "mica".to_string()
-            }
+            Ok(()) => true,
             Err(error) => {
-                log_window_effect(&format!("mica failed: {error}"));
-                String::new()
+                eprintln!("[chat-window] failed to apply Mica: {error}");
+                false
             }
         }
     }
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (window, dark);
-        String::new()
+        false
     }
 }
 
@@ -1103,12 +905,6 @@ pub fn destroy_overlay_window(window: &WebviewWindow) {
         eprintln!("[overlay] destroy_overlay_window: 主线程安全销毁未确认，退回 hide");
         let _ = window.hide();
     }
-}
-
-/// 其他平台（Linux）：浮窗没有重分类问题，直接销毁即可。
-#[cfg(not(target_os = "macos"))]
-pub fn destroy_overlay_window(window: &WebviewWindow) {
-    let _ = window.destroy();
 }
 
 /// 运行时注册一个 NSPanel 子类：borderless 窗口默认 `canBecomeKeyWindow=NO`，强制 YES 才能

@@ -1,8 +1,7 @@
 # Kivio Rust 后端 Cargo 配置
 [package]
-# v3.1.5 发行说明见 docs/releases/v3.1.5.md（本提交仅用于触发 push 型打包，产物与 tag v3.1.5 一致）。
 name = "kivio"
-version = "4.0.6"
+version = "4.0.7"
 description = "Kivio Desktop - Screen-level AI assistant for macOS/Windows"
 authors = ["ZM"]
 license = "GPL-3.0-or-later"
@@ -38,7 +37,6 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 kivio-agent-sdk = { path = "../crates/kivio-agent-sdk", features = ["skills", "mcp"] }
-# build trigger: v4.0.0（同步上游后重建 Linux 资产）
 # Tauri 核心及插件
 # 2.12 包含运行时和 Tao 的 DPI 句柄泄漏修复，避免 Windows 无边框缩放逐渐卡顿。
 tauri = { version = "2.12", features = ["tray-icon", "macos-private-api"] }
@@ -175,17 +173,6 @@ screencapturekit = { version = "1.5", features = ["macos_14_0"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 rustix = { version = "1", features = ["fs"] }
-
-# Linux 平台特有依赖：
-# - zbus：Wayland/X11 全局热键与截图都走 xdg-desktop-portal D-Bus 接口（linux_portal.rs），
-#   纯 Rust 实现，不引入 libpipewire / libxcb 等 C 构建依赖（CI 无需额外系统包）。
-# - percent-encoding：解码门户截图返回的 file:// URI。
-[target.'cfg(target_os = "linux")'.dependencies]
-zbus = "5"
-percent-encoding = "2"
-# X11 会话下的窗口枚举（Lens 整窗截图）；Wayland 会话不会连接 X server。
-# 选 x11rb 是因为它已在依赖图中（global-hotkey 用），不新增 C 系统库依赖。
-x11rb = "0.13"
 
 # Windows 平台特有依赖（屏幕截图、选中文本捕获）
 [target.'cfg(target_os = "windows")'.dependencies]

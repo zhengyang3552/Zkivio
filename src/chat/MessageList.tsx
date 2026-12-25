@@ -3051,7 +3051,7 @@ function MessageListBase({
           }}><GitFork size={13} aria-hidden="true" />{label} · {item.title}</TimelineDivider>
         }
         case 'interruption': {
-          const label = lang === 'zh' ? '运行已中断' : 'Run interrupted'
+          const label = 'Run interrupted'
           const message = item.message
           const detail = message.degraded?.reason || ((message.group_id ?? message.groupId) && message.model)
           return <TimelineDivider label={label}><CircleStop size={13} aria-hidden="true" />
@@ -3383,14 +3383,11 @@ function MessageListBase({
         </OpenDelegatedConversation.Provider>
         </ScrollFollowingContext.Provider>
       </div>
-      {/* 上下边界渐变遮罩，纯覆盖层。颜色必须跟主区那层底色走：有背景图时是 --kv-surface-fill
-          （模板浓度），否则回落到 --theme-surface。别用 var(--bg)，那个只在 .kv / .settings-embedded
-          作用域里定义，在聊天区是未定义值，整条 linear-gradient 会静默失效。
-          不走 mask-image：那会让整个滚动容器每帧走遮罩合成，长列表上白给。 */}
-      <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 z-[1] h-6"
-        style={{ backgroundImage: 'linear-gradient(to bottom, var(--kv-scroll-fade, var(--kv-surface-fill, var(--theme-surface))), transparent)' }} />
-      <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 bottom-0 z-[1] h-8"
-        style={{ backgroundImage: 'linear-gradient(to top, var(--kv-scroll-fade, var(--kv-surface-fill, var(--theme-surface))), transparent)' }} />
+      {/* 上下边界渐变遮罩，纯覆盖层。颜色必须跟 .chat-main-pane 的底色走（--theme-surface）——
+          别用 var(--bg)，那个只在 .kv / .settings-embedded 作用域里定义，在聊天区是未定义值，整条 linear-gradient
+          会静默失效（表现就是「加了没效果」）。不走 mask-image：那会让整个滚动容器每帧走遮罩合成，长列表上白给。 */}
+      <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 z-[1] h-6 bg-gradient-to-b from-[var(--theme-surface)] to-transparent" />
+      <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 bottom-0 z-[1] h-8 bg-gradient-to-t from-[var(--theme-surface)] to-transparent" />
       {jumpButton.present && (
         <button
           type="button"

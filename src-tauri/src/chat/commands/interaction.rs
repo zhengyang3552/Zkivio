@@ -1450,7 +1450,7 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
     if lines.is_empty() {
         ToolApprovalSummary {
             target: None,
-            detail: crate::chat::agent_presentation::ui_tool_arguments(&record.arguments),
+            detail: truncate_chars(&record.arguments, 800),
         }
     } else {
         ToolApprovalSummary {

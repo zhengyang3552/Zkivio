@@ -9,10 +9,10 @@ import { SkillIcon } from '../settings/public/icons'
 import { ChatAttachments } from './ChatAttachments'
 import { textWithImageReferences } from './attachmentPresentation'
 import { PastedTextEditorModal } from './PastedTextEditorModal'
+import { ComposerWorkspacePicker, type ComposerWorkspaceSelection } from './ComposerWorkspacePicker'
 import { ComposerAddMenu } from './ComposerAddMenu'
 import { useComposerContextMenu, type ComposerPasteTarget } from './useComposerContextMenu'
 import { SourcesButton } from './SourcesButton'
-import { SearchProviderPicker } from './SearchProviderPicker'
 import { onComposerInsert, onComposerTextInsert } from './composerInsert'
 import { beginComposerAttachmentOperation, beginComposerDraftOperation, invalidateComposerAttachmentPath, draftKey, getComposerDraft, registerComposerDraftScope, setComposerDraft, subscribeComposerDraft, updateComposerDraft, type BotDirectReplyQuote, type ComposerAttachment } from './composerDraft'
 import { ComposerEditor, type AttachmentInsertion, type ComposerEditorHandle } from './ComposerEditor'
@@ -22,9 +22,9 @@ import { MultiModelSelector } from './MultiModelSelector'
 import { AgentTodoIndicator } from './AgentTodoIndicator'
 import { Button, IconButton } from '../components/Button'
 import { useLang, useT } from '../components/i18n'
-import { api, type ChatToolDefinition, type ChatMcpServer, type WebSearchConfig } from '../api/tauri'
+import { api, type ChatToolDefinition, type ChatMcpServer } from '../api/tauri'
 import { chatApi } from './api'
-import type { AdditionalDirectory, AgentPlanMode, AgentPlanState, AgentTodoState, ChatAssistant, ChatSet, ModelRef, PendingAttachment, WebSearchMode, WebSearchProviderOverride } from './types'
+import type { AdditionalDirectory, AgentPlanMode, AgentPlanState, AgentTodoState, ChatAssistant, ChatSet, ModelRef, PendingAttachment, WebSearchMode } from './types'
 import {
   buildSlashCommands,
   commandMatches,
@@ -304,6 +304,7 @@ export interface InputBarProps {
   enabledSkills?: SlashSkill[]
   onOpenSkillSettings?: () => void
   projectId?: string
+  workspacePicker?: ComposerWorkspaceSelection
   /** 导航态选中的集；与项目互斥。空对话时显示 Start in / 状态条。 */
   selectedSet?: ChatSet | null
   onSelectSet?: (set: ChatSet | null) => void | Promise<void>
@@ -340,11 +341,6 @@ export interface InputBarProps {
   /** 网络搜索全局开关（nativeTools.webSearch）；在「来源」弹层内切换 */
   webSearchMode?: WebSearchMode
   onSetWebSearchMode?: (mode: WebSearchMode) => void | Promise<void>
-  /** 全局默认搜索源（settings.lens.webSearch）：搜索供应商选择器据此判断哪些源已配置。 */
-  webSearch?: WebSearchConfig
-  /** 本对话的搜索源覆盖；null/缺省 = 跟随设置默认。 */
-  webSearchProviders?: WebSearchProviderOverride | null
-  onSetWebSearchProviders?: (next: WebSearchProviderOverride) => void | Promise<void>
   builtinWebSearchSupported?: boolean
   /** 多答模型集（会话级 reply_models / replyModels；0/1 个=单模型，≥2=一问多答） */
   replyModels?: ModelRef[]
@@ -395,6 +391,7 @@ export const InputBar = memo(function InputBar({
   enabledSkills = [],
   onOpenSkillSettings,
   projectId,
+  workspacePicker,
   selectedSet = null,
   onSelectSet,
   currentAssistant = null,
@@ -418,9 +415,6 @@ export const InputBar = memo(function InputBar({
   onToggleMcpServer,
   webSearchMode = 'off',
   onSetWebSearchMode,
-  webSearch,
-  webSearchProviders = null,
-  onSetWebSearchProviders,
   builtinWebSearchSupported = false,
   replyModels = [],
   onChangeReplyModels,
@@ -441,6 +435,7 @@ export const InputBar = memo(function InputBar({
   // 生成中的输入模式：Enter 直接发送补充消息，且只锁「要打后端」的入口。附件的选择 / 粘贴 / 拖入
   // 是纯本地状态，运行中做没有风险，所以走 composerLocked（比 disabled 宽）这道门。
   const runningInputMode = Boolean(disabled && onSendWhileRunning)
+  const [changingBranch, setChangingBranch] = useState(false)
   const [sendPending, setSendPending] = useState(false)
   const composerLocked = (Boolean(disabled) || sendPending) && !runningInputMode && !draftOnly
   const draftKeyValue = draftKey(conversationId)
@@ -1131,7 +1126,7 @@ export const InputBar = memo(function InputBar({
 
   const handleSend = async () => {
     const trimmed = input.trim()
-    if (sendPending || (!trimmed && quotes.length === 0 && attachments.length === 0)) return
+    if (changingBranch || sendPending || (!trimmed && quotes.length === 0 && attachments.length === 0)) return
     const codexGoal = usesExternalRuntime && externalAgentName === 'codex' && isCodexGoalDraft(trimmed)
     const action = codexGoal
       ? undefined
@@ -1696,8 +1691,11 @@ export const InputBar = memo(function InputBar({
 
     const viewport = list.getBoundingClientRect()
     const row = option.getBoundingClientRect()
+    const padding = getComputedStyle(list)
+    const top = viewport.top + list.clientTop + parseFloat(padding.paddingTop)
+    const bottom = viewport.top + list.clientTop + list.clientHeight - parseFloat(padding.paddingBottom)
     // Scroll only the list so keyboard navigation keeps the welcome page in place.
-    list.scrollTop += Math.min(0, row.top - viewport.top) + Math.max(0, row.bottom - viewport.bottom)
+    list.scrollTop += Math.floor(Math.min(0, row.top - top)) + Math.ceil(Math.max(0, row.bottom - bottom))
   }, [suggestionIndex, suggestionPanel, suggestions.length, suggestionsOpen])
 
   useEffect(() => {
@@ -1763,7 +1761,7 @@ export const InputBar = memo(function InputBar({
     && !suggestionsOpen
     && (!disabled || runningInputMode)
     && !sendDisabledReason
-    && !sendPending
+    && !sendPending && !changingBranch
   // 发送键与停止键共用输入行右侧那一个槽位（crossfade）。生成中**有东西可发**时把槽位还给
   // 发送键 —— 就是原本那个键、原本的样子，按下去直接发送补充消息。这一刻停止走 Esc（见
   // handleKeyDown）或清空输入框让停止键回来；否则用户在生成中打完字会发现没有键可按。
@@ -2170,16 +2168,6 @@ export const InputBar = memo(function InputBar({
               </div>
             )}
 
-            {onSetWebSearchProviders && (
-              <SearchProviderPicker
-                webSearch={webSearch}
-                override={webSearchProviders}
-                onSelect={onSetWebSearchProviders}
-                placement={layout === 'inline' ? 'down' : 'up'}
-                disabled={disabled}
-              />
-            )}
-
             <IconButton
               size="sm"
               shape="circle"
@@ -2206,6 +2194,10 @@ export const InputBar = memo(function InputBar({
             >
               <WandSparkles size={18} strokeWidth={1.75} />
             </IconButton>
+            {layout === 'inline' && workspacePicker && (
+              <ComposerWorkspacePicker key={workspacePicker.project?.id ?? ''} {...workspacePicker}
+                disabled={Boolean(disabled) || sendPending || changingBranch} onBranchBusy={setChangingBranch} />
+            )}
             </div>
             <div className="chat-composer-tool-actions ml-auto flex items-center justify-end gap-2">
             {presetEntryEnabled && activePresetOption && (

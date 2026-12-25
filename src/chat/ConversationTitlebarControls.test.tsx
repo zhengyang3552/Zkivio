@@ -14,9 +14,7 @@ vi.mock('./PermissionPicker', () => ({
   PermissionPicker: () => <div data-testid="permission" />,
 }))
 vi.mock('./dock/WorkspaceActionsMenu', () => ({
-  WorkspaceActionsMenu: ({ inlineAllowed }: { inlineAllowed?: boolean }) => (
-    <div data-testid="workspace-panel" data-inline-allowed={String(inlineAllowed ?? true)} />
-  ),
+  WorkspaceActionsMenu: () => <div data-testid="workspace-panel" />,
 }))
 const base = {
   conversation: { id: 'c1' },
@@ -71,8 +69,6 @@ describe('ConversationTitlebarControls', () => {
       <ConversationTitlebarControls {...props} projectName="Repo" />,
     )
     expect(queryByTestId('workspace-panel')).not.toBeNull()
-    // 工作区是浮层卡片：不内联常驻，避免多占一列侧栏宽度。
-    expect(queryByTestId('workspace-panel')).toHaveAttribute('data-inline-allowed', 'false')
 
     rerender(<ConversationTitlebarControls {...props} conversation={{ id: 'no-project' }} projectName={null} />)
     expect(queryByTestId('workspace-panel')).not.toBeNull()

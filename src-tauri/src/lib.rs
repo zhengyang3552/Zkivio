@@ -25,8 +25,6 @@ mod html_preview;
 mod html_render;
 pub mod lens;
 pub mod lens_commands;
-#[cfg(target_os = "linux")]
-pub mod linux_portal;
 #[cfg(any(target_os = "macos", test))]
 mod macos_hang_watchdog;
 #[cfg(target_os = "macos")]
@@ -427,7 +425,11 @@ pub fn run() {
             {
                 let handle = app.handle().clone();
                 // Recovery only awaits filesystem/repository work, never the UI event loop.
-                tauri::async_runtime::block_on(chat::draft_journal::recover_orphan_drafts(&handle));
+                let failures = tauri::async_runtime::block_on(
+                    chat::draft_journal::recover_orphan_drafts(&handle),
+                )
+                .map_err(std::io::Error::other)?;
+                app.manage(failures);
                 tauri::async_runtime::spawn(async move {
                     if let Err(error) = chat::goal::pause_unfinished_after_restart(&handle).await {
                         eprintln!("Failed to pause unfinished Goals after restart: {error}");
@@ -579,10 +581,7 @@ pub fn run() {
             voice_codex::voice_codex_stop,
             voice_codex::voice_codex_mute,
             commands::get_settings,
-            commands::set_hotkeys_suspended,
-            commands::list_gnome_system_shortcuts,
-            windows::chat_window_apply_material,
-            windows::chat_window_clear_material,
+            windows::chat_window_apply_mica,
             windows::chat_window_set_material_appearance,
             windows::chat_window_set_opaque,
             windows::chat_traffic_light_center_y,
@@ -625,7 +624,6 @@ pub fn run() {
             commands::test_provider_connection,
             commands::test_web_search,
             commands::get_permission_status,
-            commands::request_linux_screen_capture_permission,
             commands::open_permission_settings,
             lens_commands::lens_list_windows,
             lens_commands::lens_capture_window,

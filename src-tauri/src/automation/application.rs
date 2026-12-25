@@ -305,10 +305,8 @@ impl ToolExecutor for WorkflowToolExecutor {
         Box::pin(async move {
             let result_arguments = arguments.clone();
             let output: crate::mcp::types::McpToolCallResult = async {
-                let native_ctx = crate::mcp::registry::NativeToolContext::from_execution(
-                    ctx,
-                    progress.control.clone(),
-                );
+                let native_ctx =
+                    crate::mcp::registry::NativeToolContext::from_execution(ctx, progress);
                 crate::mcp::registry::call_tool(
                     &self.app,
                     &self.app.state::<AppState>(),
@@ -414,10 +412,9 @@ pub(crate) async fn run_bot_node(
             } else {
                 format!("自动化 · {auto_name}")
             };
-            let from_conversation_id = format!(
-                "{}__{}",
-                workspace::conversation_id(&request.automation_id),
-                request.run_id
+            let from_conversation_id = crate::bots::peer::automation_handoff_origin(
+                &request.automation_id,
+                &request.run_id,
             );
             let receipt = crate::bots::peer::dispatch_peer_send(
                 app,
@@ -1252,7 +1249,6 @@ async fn load_or_create_external_conversation(
         additional_directories: Vec::new(),
         thinking_level: None,
         web_search_mode: None,
-        web_search_providers: None,
         reply_models: Vec::new(),
         group_selections: std::collections::HashMap::new(),
         forked_from: None,

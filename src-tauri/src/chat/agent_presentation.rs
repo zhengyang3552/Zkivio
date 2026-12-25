@@ -36,72 +36,11 @@ pub(crate) fn project_stream_delta(
     events
 }
 
-/// 命令类字段给足长度：它们决定「命令能不能显示全」，和普通文本参数不是一个量级。
-const COMMAND_ARG_LIMIT: usize = 16_000;
-/// 普通字符串参数：write/edit 的正文可能几十 KB，压到 1k 足够行内预览。
-const TOOL_ARG_LIMIT: usize = 1_000;
-/// 单次事件的参数总预算。超出就再压一轮，命令字段保持原样。
-const TOOL_ARG_TOTAL_LIMIT: usize = 24_000;
-
-fn is_command_arg_key(key: &str) -> bool {
-    matches!(
-        key,
-        "command" | "cmd" | "script" | "commandLine" | "CommandLine" | "command_line" | "argv"
-    )
-}
-
-fn truncate_json_strings(value: &mut Value, limit: usize, command_limit: usize) {
-    match value {
-        Value::String(text) => {
-            if text.chars().count() > limit {
-                *text = crate::chat::agent::execute::truncate_chars(text, limit);
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                truncate_json_strings(item, limit, command_limit);
-            }
-        }
-        Value::Object(map) => {
-            for (key, item) in map.iter_mut() {
-                let child_limit = if is_command_arg_key(key) {
-                    command_limit
-                } else {
-                    limit
-                };
-                truncate_json_strings(item, child_limit, command_limit);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// 流式工具参数：按字段截断，保证结果仍是**合法 JSON**。
-///
-/// 直接按字符截 800 会把 JSON 切在字符串中间：前端 `JSON.parse` 失败，于是拿不到
-/// `command` / `path` / `pattern`，命令就「显示不全 / 不显示」；而历史记录读的是数据库里
-/// 的完整参数，所以又表现为「重新打开对话才正常」。命令类字段留 16k，普通字段压到 1k，
-/// 总预算 24k —— 大文件正文不会把事件撑爆，长命令也不会被截断。
-pub(crate) fn ui_tool_arguments(arguments: &str) -> String {
-    let Ok(mut value) = serde_json::from_str::<Value>(arguments) else {
-        // 非 JSON（个别 CLI 直接塞原始字符串）：只能按字符截，但别只给 800。
-        return crate::chat::agent::execute::truncate_chars(arguments, TOOL_ARG_TOTAL_LIMIT);
-    };
-    truncate_json_strings(&mut value, TOOL_ARG_LIMIT, COMMAND_ARG_LIMIT);
-    let encoded = serde_json::to_string(&value).unwrap_or_else(|_| arguments.to_string());
-    if encoded.chars().count() <= TOOL_ARG_TOTAL_LIMIT {
-        return encoded;
-    }
-    truncate_json_strings(&mut value, 200, COMMAND_ARG_LIMIT);
-    let compact = serde_json::to_string(&value).unwrap_or(encoded);
-    crate::chat::agent::execute::truncate_chars(&compact, TOOL_ARG_TOTAL_LIMIT)
-}
-
 pub(crate) fn project_tool_event(record: &ToolCallRecord) -> crate::chat::protocol::ChatRunEvent {
     crate::chat::protocol::ChatRunEvent::ToolUpdated {
         tool: crate::chat::protocol::ChatToolPayload::from_record(
             record,
-            ui_tool_arguments(&record.arguments),
+            crate::chat::agent::execute::truncate_chars(&record.arguments, 800),
         ),
     }
 }
@@ -476,25 +415,24 @@ fn tool_draft_structured_content(name: &str, phase: &str, argument_chars: usize)
 }
 
 fn tool_draft_preview(name: &str, phase: &str, argument_chars: usize) -> String {
-    if name == "present_artifacts" {
-        return if phase == "arguments_ready" {
-            "工具参数已生成，等待调用…".to_string()
-        } else {
-            "正在展示文件…".to_string()
-        };
-    }
     if phase == "arguments_ready" {
-        return "工具参数已生成，等待调用…".to_string();
+        return "Arguments ready, waiting to run…".to_string();
+    }
+    if name == "present_artifacts" {
+        return "Presenting files…".to_string();
     }
     let prefix = match name {
-        "write" => "正在生成文件内容",
-        "edit" => "正在生成编辑参数",
-        _ => "正在生成工具参数",
+        "write" => "Generating file content",
+        "edit" => "Generating edit arguments",
+        _ => "Generating tool arguments",
     };
     if argument_chars == 0 {
         format!("{prefix}…")
     } else {
-        format!("{prefix}…已收到 {} 字符", format_count(argument_chars))
+        format!(
+            "{prefix}… {} characters received",
+            format_count(argument_chars)
+        )
     }
 }
 
@@ -524,35 +462,6 @@ pub(crate) fn run_status(status: &crate::chat::agent::types::AgentRunStatus) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn long_commands_stay_parseable_in_the_live_payload() {
-        // 4000 字的 heredoc：按字符截 800 会切在 JSON 中间，前端 JSON.parse 失败、命令整段消失。
-        let command = format!("cat <<'EOF'\n{}\nEOF", "x".repeat(4000));
-        let arguments = serde_json::json!({ "command": command, "description": "run" }).to_string();
-        let encoded = ui_tool_arguments(&arguments);
-        let parsed: Value =
-            serde_json::from_str(&encoded).expect("live arguments must stay valid JSON");
-        assert_eq!(parsed["command"], command.as_str());
-        assert_eq!(parsed["description"], "run");
-    }
-
-    #[test]
-    fn oversized_text_fields_are_bounded_without_breaking_json() {
-        let arguments = serde_json::json!({ "content": "y".repeat(50_000) }).to_string();
-        let encoded = ui_tool_arguments(&arguments);
-        let parsed: Value = serde_json::from_str(&encoded).expect("valid JSON");
-        assert!(parsed["content"].as_str().unwrap().chars().count() <= TOOL_ARG_LIMIT + 3);
-        assert!(encoded.chars().count() < TOOL_ARG_TOTAL_LIMIT);
-    }
-
-    #[test]
-    fn non_json_arguments_fall_back_to_char_truncation() {
-        let raw = "z".repeat(TOOL_ARG_TOTAL_LIMIT + 500);
-        let encoded = ui_tool_arguments(&raw);
-        assert!(encoded.chars().count() <= TOOL_ARG_TOTAL_LIMIT + 3);
-    }
-
     #[test]
     fn tool_draft_projection_preserves_progress_errors_and_completed_arguments() {
         for name in ["write", "present_artifacts"] {
@@ -584,10 +493,10 @@ mod tests {
             assert_eq!(pending.span_id.as_deref(), Some("tool_round_2_call"));
             let preview = pending.result_preview.unwrap();
             if name == "write" {
-                assert!(preview.contains("正在生成文件内容"));
+                assert!(preview.contains("Generating file content"));
             } else {
-                assert!(preview.contains("正在展示文件"));
-                assert!(!preview.contains("已收到"));
+                assert!(preview.contains("Presenting files"));
+                assert!(!preview.contains("characters received"));
             }
             call.status = AgentToolStatus::Error;
             let failed = project_tool(&call, Some("run"));
@@ -602,7 +511,7 @@ mod tests {
             call.status = AgentToolStatus::Pending;
             call.draft.as_mut().unwrap().complete = true;
             let ready = project_tool(&call, Some("run"));
-            assert!(ready.result_preview.unwrap().contains("工具参数已生成"));
+            assert!(ready.result_preview.unwrap().contains("Arguments ready"));
             assert_eq!(ready.arguments, call.arguments);
             let block = ContentBlock {
                 id: 1002,
@@ -651,7 +560,7 @@ mod tests {
             .result_preview
             .as_deref()
             .unwrap()
-            .contains("正在生成工具参数"));
+            .contains("Generating tool arguments"));
 
         call.arguments =
             r#"{"path":"tool://delegate_task","content":"{\"agent\":\"codex\",\"task\":\"Check CI\"}"}"#

@@ -106,7 +106,7 @@ function WorkspaceTaskRow({ task, conversationId, lang, onOpen }: {
         {task.summary && <span className="truncate text-[11px] font-normal leading-4 text-neutral-400">{task.summary}</span>}
       </span>
       <span className={`shrink-0 text-[11px] font-normal tabular-nums ${task.status === 'failed' ? 'text-red-500' : 'text-neutral-400'}`}>
-        {running ? formatTaskElapsed(task.elapsedSecs, lang) : status}
+        {running ? formatTaskElapsed(task.elapsedSecs) : status}
       </span>
     </PanelRow>
     {running && <IconButton
@@ -510,7 +510,7 @@ function WorkspaceActionsPanel({
         onClick={() => { setPopoverOpen(false); if (conversationId) requestDockSubagent({ conversationId, agentId: agent.id }) }}
       >
         <span className="min-w-0 flex-1 truncate">{agent.displayName || agent.id}</span>
-        <AgentStatus state={agent.status} zh={lang === 'zh'} />
+        <AgentStatus state={agent.status} />
       </PanelRow>
       {agent.status === 'running' && conversationId && (
         <IconButton

@@ -126,12 +126,6 @@ pub(crate) fn active_overlay_window(app: &AppHandle) -> Option<WebviewWindow> {
 }
 
 fn register_lens_escape_shortcut(app: &AppHandle) {
-    // Wayland 下 lens overlay 窗口会获得键盘焦点，webview 自带的 Esc 处理可用；
-    // 且门户无法合理捕获裸 Esc（会拦截系统级按键），故不注册全局守卫。
-    #[cfg(target_os = "linux")]
-    if crate::linux_portal::is_wayland_session() {
-        return;
-    }
     let shortcuts = app.global_shortcut();
     if shortcuts.is_registered(LENS_ESCAPE_SHORTCUT) {
         return;
@@ -174,7 +168,7 @@ pub(crate) fn lens_set_escape_guard(app: AppHandle, active: bool) {
     }
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn insert_temp_explain_image(app: &AppHandle, path: PathBuf) -> String {
     let image_id = Uuid::new_v4().to_string();
     let state = app.state::<AppState>();
@@ -544,18 +538,8 @@ pub(crate) fn lens_request_internal(app: &AppHandle, mode: &str) -> Result<(), S
 
     // 必须在 ensure_lens_window/show/set_focus 之前抓取。创建隐藏 webview 在 macOS 上也可能
     // 改变当前 focused UI element，导致 Cmd+C/AXSelectedText 读到 Lens 自己而不是前台 App。
-    let pending_selection = if mode == "chat" {
+    let pending_selection = if mode == "chat" || mode == "translateText" {
         capture_active_selection()
-    } else if mode == "translateText" {
-        // Linux：无全局选区读取 API，读剪贴板文本（用户先 Ctrl+C 复制选中文本）
-        #[cfg(target_os = "linux")]
-        {
-            crate::shortcuts::linux_read_clipboard_selection()
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            capture_active_selection()
-        }
     } else {
         None
     };
@@ -739,179 +723,37 @@ pub(crate) fn lens_list_windows() -> Vec<lens::WindowInfo> {
     lens::list_windows()
 }
 
-/// 区域截图核心：先尝试从冻结帧裁剪，失败则现场截图兜底（必要时短暂隐藏浮窗）。
-/// lens_capture_region 与 Linux 整窗截图共用。
-fn capture_region_core(
-    app: &AppHandle,
-    absolute_x: i32,
-    absolute_y: i32,
-    x: i32,
-    y: i32,
-    width: u32,
-    height: u32,
-    scale_factor: f64,
-    freeze_frame_image_id: Option<&str>,
-) -> Result<PathBuf, String> {
-    // SCK 路径：把自己 PID 传给 capture_region_image，SCK 在 GPU compositor 排除 lens webview，
-    // 不再需要 hide webview + sleep 60ms 等 NSWindow.orderOut 生效（旧 `screencapture -R` 会截到全屏透明 lens 自己）。
-    // Windows 版 capture_region_image 忽略 exclude_self_pid 参数。
-    let _ = active_overlay_window(app); // 仍引用以保证当前浮窗 webview 存活
-    #[cfg(not(target_os = "windows"))]
-    let exclude_self_pid: Option<i32> = {
-        #[cfg(target_os = "macos")]
-        {
-            Some(std::process::id() as i32)
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            None
-        }
-    };
-    match capture_region_from_freeze_frame(
-        app,
-        freeze_frame_image_id,
-        x,
-        y,
-        width,
-        height,
-        scale_factor,
-    ) {
-        Some(result) => result,
-        None => {
-            // 冻结帧缺失/过期（会话内二次截图、开屏抓帧失败）→ 现场截屏兜底。
-            // Windows xcap 不能像 macOS SCK 那样按 PID 排除自身，必须先藏浮窗
-            // （等 DWM 合成一帧生效）再截，否则会把 lens 遮罩/对话框截进图里。
-            // Wayland 门户截图同样是整屏抓取，需要先隐藏 overlay。
-            let needs_hide: bool = {
-                #[cfg(target_os = "windows")]
-                {
-                    true
-                }
-                #[cfg(target_os = "linux")]
-                {
-                    crate::linux_portal::is_wayland_session()
-                }
-                #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-                {
-                    false
-                }
-            };
-            let overlay = if needs_hide {
-                active_overlay_window(app)
-            } else {
-                None
-            };
-            if let Some(w) = overlay.as_ref() {
-                let _ = w.hide();
-                let hide_wait_ms: u64 = if cfg!(target_os = "windows") { 60 } else { 120 };
-                std::thread::sleep(std::time::Duration::from_millis(hide_wait_ms));
-            }
-            #[cfg(target_os = "windows")]
-            let live = capture_region_image(overlay.as_ref(), x, y, width, height, scale_factor);
-            #[cfg(not(target_os = "windows"))]
-            let live = capture_region_image(
-                absolute_x,
-                absolute_y,
-                x,
-                y,
-                width,
-                height,
-                scale_factor,
-                exclude_self_pid,
-            );
-            if let Some(w) = overlay.as_ref() {
-                let _ = w.show();
-                let _ = w.set_focus();
-            }
-            live
-        }
-    }
-}
+/// 整窗截图（macOS）：用 `screencapture -l <id>` 按 window id 截，不会截到 lens webview，
+/// 所以无需 hide lens（避免 hide/show 那 ~250ms 的视觉闪烁）。
+#[tauri::command]
+pub(crate) async fn lens_capture_window(
+    app: AppHandle,
+    window_id: u32,
+) -> Result<serde_json::Value, String> {
+    let session_seq = app.state::<AppState>().lens().session_seq();
+    let result = lens::capture_window(window_id);
 
-/// 把截图结果注册为 image_id（归档 + 会话校验 + current id + 冻结帧清理）。
-fn register_captured_image(
-    app: &AppHandle,
-    result: Result<PathBuf, String>,
-    freeze_frame_image_id: Option<&str>,
-    session_seq: u64,
-) -> serde_json::Value {
     match result {
         Ok(path) => {
             let image_id = Uuid::new_v4().to_string();
             let state = app.state::<AppState>();
 
             // 自动归档（在 insert 前直接用 path，避免二次加锁）
-            archive_captured_image(app, &path, &image_id);
+            archive_captured_image(&app, &path, &image_id);
 
-            if let Err(path) =
-                state
-                    .lens()
-                    .register_current_image(session_seq, image_id.clone(), path)
+            match state
+                .lens()
+                .register_current_image(session_seq, image_id.clone(), path)
             {
-                cleanup_temp_file(&path);
-                return serde_json::json!({ "success": false, "error": "Lens is no longer active" });
+                Ok(_) => Ok(serde_json::json!({ "success": true, "imageId": image_id })),
+                Err(path) => {
+                    cleanup_temp_file(&path);
+                    Ok(serde_json::json!({ "success": false, "error": "Lens is no longer active" }))
+                }
             }
-            if let Some(freeze_id) = freeze_frame_image_id {
-                cleanup_lens_freeze_frame_if_current(app, freeze_id);
-            }
-            serde_json::json!({ "success": true, "imageId": image_id })
         }
-        Err(err) => serde_json::json!({ "success": false, "error": err }),
+        Err(err) => Ok(serde_json::json!({ "success": false, "error": err })),
     }
-}
-
-/// 整窗截图：
-/// - macOS：用 `screencapture -l <id>` 按 window id 截，不会截到 lens webview，
-///   所以无需 hide lens（避免 hide/show 那 ~250ms 的视觉闪烁）。
-/// - Linux：无法按 window id 抓帧，前端把窗口几何传过来，复用区域截图路径
-///   （冻结帧裁剪/门户现场截图）。Wayland 会话拿不到窗口列表，前端不会走到这里。
-#[tauri::command]
-pub(crate) async fn lens_capture_window(
-    app: AppHandle,
-    window_id: u32,
-    absolute_x: Option<i32>,
-    absolute_y: Option<i32>,
-    x: Option<i32>,
-    y: Option<i32>,
-    width: Option<u32>,
-    height: Option<u32>,
-    scale_factor: Option<f64>,
-    freeze_frame_image_id: Option<String>,
-) -> Result<serde_json::Value, String> {
-    let freeze_id = freeze_frame_image_id.as_deref();
-    let session_seq = app.state::<AppState>().lens().session_seq();
-    #[cfg(target_os = "linux")]
-    let result = match (absolute_x, absolute_y, x, y, width, height) {
-        (Some(absolute_x), Some(absolute_y), Some(x), Some(y), Some(width), Some(height)) => {
-            let scale_factor = scale_factor
-                .filter(|s| s.is_finite() && *s > 0.0)
-                .unwrap_or(1.0);
-            capture_region_core(
-                &app,
-                absolute_x,
-                absolute_y,
-                x,
-                y,
-                width,
-                height,
-                scale_factor,
-                freeze_id,
-            )
-        }
-        _ => lens::capture_window(window_id),
-    };
-    #[cfg(not(target_os = "linux"))]
-    let result = {
-        let _ = (absolute_x, absolute_y, x, y, width, height, scale_factor);
-        lens::capture_window(window_id)
-    };
-
-    Ok(register_captured_image(
-        &app,
-        result,
-        freeze_id,
-        session_seq,
-    ))
 }
 
 /// 区域截图：复用 capture_region_image 路径，注册 image_id 返回。
@@ -928,23 +770,92 @@ pub(crate) async fn lens_capture_region(
     freeze_frame_image_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let session_seq = app.state::<AppState>().lens().session_seq();
-    let result = capture_region_core(
+    // SCK 路径：把自己 PID 传给 capture_region_image，SCK 在 GPU compositor 排除 lens webview，
+    // 不再需要 hide webview + sleep 60ms 等 NSWindow.orderOut 生效（旧 `screencapture -R` 会截到全屏透明 lens 自己）。
+    // Windows 版用当前浮窗的物理坐标定位显示器，并在现场截图前短暂隐藏浮窗。
+    let _ = active_overlay_window(&app); // 仍引用以保证当前浮窗 webview 存活
+    #[cfg(not(target_os = "windows"))]
+    let exclude_self_pid: Option<i32> = {
+        #[cfg(target_os = "macos")]
+        {
+            Some(std::process::id() as i32)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
+    };
+
+    let result = match capture_region_from_freeze_frame(
         &app,
-        absolute_x,
-        absolute_y,
+        freeze_frame_image_id.as_deref(),
         x,
         y,
         width,
         height,
         scale_factor,
-        freeze_frame_image_id.as_deref(),
-    );
-    Ok(register_captured_image(
-        &app,
-        result,
-        freeze_frame_image_id.as_deref(),
-        session_seq,
-    ))
+    ) {
+        Some(result) => result,
+        None => {
+            // 冻结帧缺失/过期（会话内二次截图、开屏抓帧失败）→ 现场截屏兜底。
+            // Windows xcap 不能像 macOS SCK 那样按 PID 排除自身，必须先藏浮窗
+            // （等 DWM 合成一帧生效）再截，否则会把 lens 遮罩/对话框截进图里。
+            #[cfg(target_os = "windows")]
+            let overlay = active_overlay_window(&app);
+            #[cfg(target_os = "windows")]
+            if let Some(w) = overlay.as_ref() {
+                let _ = w.hide();
+                std::thread::sleep(std::time::Duration::from_millis(60));
+            }
+            #[cfg(target_os = "windows")]
+            let live = {
+                let _ = (absolute_x, absolute_y);
+                capture_region_image(overlay.as_ref(), x, y, width, height, scale_factor)
+            };
+            #[cfg(not(target_os = "windows"))]
+            let live = capture_region_image(
+                absolute_x,
+                absolute_y,
+                x,
+                y,
+                width,
+                height,
+                scale_factor,
+                exclude_self_pid,
+            );
+            #[cfg(target_os = "windows")]
+            if let Some(w) = overlay.as_ref() {
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+            live
+        }
+    };
+    match result {
+        Ok(path) => {
+            let image_id = Uuid::new_v4().to_string();
+            let state = app.state::<AppState>();
+
+            // 自动归档（在 insert 前直接用 path，避免二次加锁）
+            archive_captured_image(&app, &path, &image_id);
+
+            if let Err(path) =
+                state
+                    .lens()
+                    .register_current_image(session_seq, image_id.clone(), path)
+            {
+                cleanup_temp_file(&path);
+                return Ok(
+                    serde_json::json!({ "success": false, "error": "Lens is no longer active" }),
+                );
+            }
+            if let Some(freeze_id) = freeze_frame_image_id.as_deref() {
+                cleanup_lens_freeze_frame_if_current(&app, freeze_id);
+            }
+            Ok(serde_json::json!({ "success": true, "imageId": image_id }))
+        }
+        Err(err) => Ok(serde_json::json!({ "success": false, "error": err })),
+    }
 }
 
 /// 多轮提问：调用 vision API 流式发出 lens-stream 事件。
@@ -2468,10 +2379,8 @@ pub(crate) fn lens_take_reset_payload(state: State<'_, AppState>) -> Option<Stri
 /// 冻结帧：进入选择态前抓取当前显示器整帧，之后的区域截图从该帧裁剪（双端常开，无开关）。
 /// - Windows：规避浏览器视频在透明置顶 WebView2 下变黑。
 /// - macOS：SCK 捕获时排除自身 PID（webview 此刻虽未显示，防御复用窗口的边缘态）。
-/// - Linux Wayland：门户截图无法排除自身窗口，必须在 overlay 显示前抓帧，
-///   否则会把 lens 自己截进图里。
 /// 捕获失败静默降级：返回 None，前端照常走实时透明覆盖 + 现场截图路径。
-#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn prepare_freeze_frame(app: &AppHandle, frame: Option<LensFrame>) -> Option<String> {
     let frame = frame?;
     #[cfg(target_os = "windows")]
@@ -2514,7 +2423,7 @@ fn prepare_freeze_frame(app: &AppHandle, frame: Option<LensFrame>) -> Option<Str
     Some(image_id)
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn prepare_freeze_frame(_app: &AppHandle, _frame: Option<LensFrame>) -> Option<String> {
     None
 }
@@ -2951,74 +2860,8 @@ fn capture_region_image(
     )
 }
 
-/// Linux 平台：区域截图。
-/// Wayland / X11 统一走 xdg-desktop-portal 的 Screenshot 接口：先整屏截图，
-/// 再按绝对坐标裁剪。不直接用 xcap：xcap 在 Linux 会引入 pipewire / xcb /
-/// wayland 等 C 系统库构建依赖，会推高 CI 门槛；而门户路径纯 D-Bus，
-/// GNOME/KDE 均实现，且能正确遵守 Wayland 的安全策略。
-#[cfg(target_os = "linux")]
-fn capture_region_image(
-    absolute_x: i32,
-    absolute_y: i32,
-    _x: i32,
-    _y: i32,
-    width: u32,
-    height: u32,
-    scale_factor: f64,
-    _exclude_self_pid: Option<i32>,
-) -> Result<PathBuf, String> {
-    capture_region_image_portal(absolute_x, absolute_y, width, height, scale_factor)
-}
-
-#[cfg(target_os = "linux")]
-fn capture_region_image_portal(
-    absolute_x: i32,
-    absolute_y: i32,
-    width: u32,
-    height: u32,
-    scale_factor: f64,
-) -> Result<PathBuf, String> {
-    let screen_png = crate::linux_portal::capture_full_screen()?;
-    let opened = image::open(&screen_png);
-    // 门户把整屏截图存在用户图片目录（如 ~/图片/Screenshot-*.png），用完即删
-    let _ = std::fs::remove_file(&screen_png);
-    let img = opened.map_err(|e| format!("failed to read portal screenshot: {e}"))?;
-
-    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
-        scale_factor
-    } else {
-        1.0
-    };
-    let img_w = img.width() as i64;
-    let img_h = img.height() as i64;
-    // 门户整屏图为物理像素，绝对坐标是逻辑像素，按 webview 的 scaleFactor 换算。
-    // 限制：多显示器且主屏不在原点时，门户图像左上角对应的全局坐标未知，
-    // 此处按非负裁剪（单显示器 / 主屏在原点的常见布局下正确）。
-    let mut rx = (f64::from(absolute_x) * scale).round() as i64;
-    let mut ry = (f64::from(absolute_y) * scale).round() as i64;
-    if rx < 0 {
-        rx = 0;
-    }
-    if ry < 0 {
-        ry = 0;
-    }
-    if rx >= img_w || ry >= img_h {
-        return Err("capture region is outside the portal screenshot".to_string());
-    }
-    let rw = ((width as f64) * scale).round().max(1.0) as i64;
-    let rh = ((height as f64) * scale).round().max(1.0) as i64;
-    let rw = rw.min(img_w - rx).max(1) as u32;
-    let rh = rh.min(img_h - ry).max(1) as u32;
-    let cropped = image::imageops::crop_imm(&img, rx as u32, ry as u32, rw, rh).to_image();
-    let temp_path = std::env::temp_dir().join(format!("screenshot-{}.png", Uuid::new_v4()));
-    cropped
-        .save(&temp_path)
-        .map_err(|e| format!("failed to save cropped capture: {e}"))?;
-    Ok(temp_path)
-}
-
 /// 其他平台：占位
-#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn capture_region_image(
     _absolute_x: i32,
     _absolute_y: i32,

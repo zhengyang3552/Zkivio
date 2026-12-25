@@ -2094,7 +2094,6 @@ fn test_conversation_with_summary(stale: bool) -> Conversation {
         additional_directories: Vec::new(),
         thinking_level: None,
         web_search_mode: None,
-        web_search_providers: None,
         reply_models: Vec::new(),
         group_selections: std::collections::HashMap::new(),
         forked_from: None,
@@ -2568,7 +2567,6 @@ fn auxiliary_vision_result_becomes_text_for_main_chat_model() {
         additional_directories: Vec::new(),
         thinking_level: None,
         web_search_mode: None,
-        web_search_providers: None,
         reply_models: Vec::new(),
         group_selections: std::collections::HashMap::new(),
         forked_from: None,
@@ -3017,6 +3015,7 @@ fn canonical_reply_commit_rejects_changed_branch_and_allows_metadata_updates() {
         test_conversation_with_messages(vec![test_chat_message("user", "user", "question", 1)]);
     crate::chat::session_history::ensure_migrated(&mut conversation).unwrap();
     let commit = super::reply_runtime::ReplyHistoryCommit {
+        compaction: Default::default(),
         history: crate::chat::session_history::history(&conversation).unwrap(),
         source_anchor: conversation
             .builtin_history
@@ -3494,7 +3493,6 @@ fn build_chat_api_messages_replays_hidden_tool_transcript() {
         additional_directories: Vec::new(),
         thinking_level: None,
         web_search_mode: None,
-        web_search_providers: None,
         reply_models: Vec::new(),
         group_selections: std::collections::HashMap::new(),
         forked_from: None,
@@ -3642,7 +3640,6 @@ fn build_chat_api_messages_sanitizes_image_payloads_in_replayed_history() {
             additional_directories: Vec::new(),
         thinking_level: None,
         web_search_mode: None,
-        web_search_providers: None,
             reply_models: Vec::new(),
             group_selections: std::collections::HashMap::new(),
             forked_from: None,
@@ -3746,7 +3743,6 @@ fn test_conversation_with_messages(messages: Vec<ChatMessage>) -> Conversation {
         additional_directories: Vec::new(),
         thinking_level: None,
         web_search_mode: None,
-        web_search_providers: None,
         reply_models: Vec::new(),
         group_selections: std::collections::HashMap::new(),
         forked_from: None,

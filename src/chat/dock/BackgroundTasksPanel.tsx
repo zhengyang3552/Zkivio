@@ -65,9 +65,7 @@ function useThreadWorkflowRuns(conversationId: string | null) {
 function ThreadWorkflowRuns({ runs, lang }: { runs: ThreadWorkflowRun[]; lang: Lang }) {
   if (!runs.length) return null
   const zh = lang === 'zh'
-  const status = zh
-    ? { waiting: '等待中', running: '运行中', succeeded: '已完成', paused: '已暂停', cancelled: '已取消' }
-    : { waiting: 'Waiting', running: 'Running', succeeded: 'Completed', paused: 'Paused', cancelled: 'Cancelled' }
+  const status = { waiting: 'Waiting', running: 'Running', succeeded: 'Completed', paused: 'Paused', cancelled: 'Cancelled' }
   const title = zh ? '会话工作流' : 'Conversation workflows'
   return <section aria-label={title} className="px-1 pb-2">
     <h3 className="py-1.5 text-[12px] font-medium text-neutral-500">{title}</h3>
@@ -169,7 +167,7 @@ export function BackgroundTasksPanel({ active, lang, conversationId, conversatio
             </div>
             <div className="mt-0.5 truncate text-[11px] text-neutral-400" title={task.summary ?? undefined}>
               {task.pid != null ? `pid ${task.pid} · ` : ''}
-              {formatTaskElapsed(task.elapsedSecs, lang)}
+              {formatTaskElapsed(task.elapsedSecs)}
               {/* 运行中的 summary 是进度尾巴（子代理的 task_progress：tokens · tools · 最近工具） */}
               {task.summary ? ` · ${task.summary}` : ''}
             </div>

@@ -26,7 +26,7 @@ use super::agent_host::{ChatAgentHost, RegistryToolExecutor};
 use super::catalog::{
     chat_memory_prompt_for_request, is_builder_conversation, project_prompt_context_for,
 };
-use super::context::{accumulate_source_ids, resolve_usage_anchor};
+use super::context::resolve_usage_anchor;
 use super::direct_image::complete_direct_image_generation_reply;
 use super::interaction::{emit_chat_stream_delta, emit_chat_tool_record, wait_for_chat_cancel};
 use super::messages::{
@@ -55,6 +55,7 @@ pub(super) async fn complete_assistant_reply(
     entry: crate::chat::agent::AgentRunEntry,
     resumed_jobs: Option<&[String]>,
 ) -> Result<Option<String>, String> {
+    crate::chat::draft_journal::ensure_run_can_start(app, &conversation.id)?;
     let _bot_activity = conversation
         .bot_id
         .as_deref()
@@ -500,13 +501,13 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             .await?;
         }
         if arm.is_none() {
-            crate::chat::protocol::register_run(
+            crate::chat::protocol::register_reply_run(
                 app,
-                &conversation.id,
+                conversation,
                 &run_id,
                 &assistant_message_id,
-                conversation.revision,
-            );
+                None,
+            )?;
         }
         let mut protocol_guard =
             crate::chat::protocol::RegisteredRunGuard::new(app, &run_id, conversation.revision);
@@ -845,13 +846,7 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             let attachments = last_user_idx
                 .map(|index| conversation.messages[index].attachments.as_slice())
                 .unwrap_or_default();
-            apply_web_search_mode_tool_filter(
-                &mut tools,
-                web_search_mode,
-                &settings,
-                conversation.web_search_providers,
-                attachments,
-            );
+            apply_web_search_mode_tool_filter(&mut tools, web_search_mode, &settings, attachments);
         }
         append_voice_orchestration_tools(&mut tools, is_brain);
         crate::chat::plan_document::append_tools(&mut tools, plan_mode && !builder_mode);
@@ -1192,6 +1187,7 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
         // 否则模型调用敏感工具或 ask_user 会 await GUI 应答而永久挂起。
         #[cfg(debug_assertions)]
         let probe_host = std::sync::Arc::new(ProbeAgentHost {
+            chat_host: chat_host.clone(),
             run_id: run_id.clone(),
             app: app.clone(),
         });
@@ -1482,6 +1478,10 @@ fn finish_prepared_reply<'a, 'state: 'a>(
         let artifacts = generated_image_artifacts(&result.images);
         let run_entry = agent_run_entry_label(entry);
         let history_commit = ReplyHistoryCommit {
+            compaction: super::reply_runtime::RunCompaction {
+                boundaries: result.compaction_boundaries,
+                summary: result.compaction_summary,
+            },
             history: result.history,
             source_anchor,
             branch_id: source_branch_id,
@@ -1519,40 +1519,6 @@ fn finish_prepared_reply<'a, 'state: 'a>(
                 message: Some(message),
                 error: run_error,
             });
-        }
-        if let Some(boundary) = result.compaction_boundary.clone() {
-            conversation
-                .context_state
-                .compaction_boundaries
-                .push(boundary);
-        }
-        // L2 压缩对齐落盘路径：run 结束时把 L2 产出的 summary 写回 context_state.summary +
-        // compression_count（不再只 push boundary）。质量兜底已在 compaction 核心拦截，此处直接采用。
-        if let Some(mut summary) = result.compaction_summary.clone() {
-            // L2 产出的 summary.source_message_ids 为空（运行时侧拿不到完整 UI id 列表）——
-            // 在此按 source_until_message_id 从 conversation 累积（含旧 summary 覆盖范围），
-            // 与落盘路径 compress_conversation_context 口径一致。必须在替换 summary **之前**读旧 S1。
-            summary.source_message_ids =
-                accumulate_source_ids(conversation, &summary.source_until_message_id);
-            // Files-touched ledger: recompute cumulatively here (this L2 summary was
-            // built on the runtime Value stream, which lacks the Conversation). Same
-            // recompute as the disk path, so neither clobbers the other's ledger.
-            let ledger = crate::chat::file_ledger::build_for_boundary(
-                conversation,
-                &summary.source_until_message_id,
-            );
-            summary.file_ledger = (!ledger.is_empty()).then_some(ledger);
-            conversation.context_state.last_compressed_at = Some(summary.created_at);
-            conversation.context_state.compressed_message_count = summary.source_message_ids.len();
-            conversation.context_state.compression_count = conversation
-                .context_state
-                .compression_count
-                .saturating_add(1);
-            conversation.context_state.summary = Some(summary);
-            // R-4：多次链式压缩后提示准确性下降（与 compress_conversation_context 口径一致）。
-            conversation.context_state.warning = crate::chat::context_policy::decay_warning_for(
-                conversation.context_state.compression_count,
-            );
         }
         let terminal_outcome =
             crate::chat::agent_presentation::run_status(&result.status).to_string();

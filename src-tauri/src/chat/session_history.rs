@@ -93,6 +93,14 @@ pub(crate) fn import_legacy(value: &Value) -> Result<RuntimeMessage, String> {
                 .map_err(|e| e.to_string())?;
         }
     }
+    if let Some(native) = value.get("responses_messages") {
+        if !matches!(
+            serde_json::from_value::<MessagePart>(native.clone()),
+            Ok(MessagePart::ResponsesMessages { .. })
+        ) {
+            return Err("Invalid legacy Responses message items".into());
+        }
+    }
     if let Some(content) = value.get("content") {
         match content {
             Value::Null | Value::String(_) => {}
@@ -553,6 +561,71 @@ pub(crate) fn admit_input(
     );
     state.snapshot = history.snapshot()?;
     state.bindings.insert(ui_id.into(), range);
+    Ok(())
+}
+
+/// The SDK checkpoint owns the completed tool rounds. The stream can add the
+/// interrupted answer to that checkpoint. An alternative keeps the original answer selected.
+pub(super) fn recover_answer(
+    conversation: &mut Conversation,
+    user_id: &str,
+    ui_id: &str,
+    answer: &str,
+    alternative: bool,
+) -> Result<(), String> {
+    ensure_migrated(conversation)?;
+    let state = conversation
+        .builtin_history
+        .as_mut()
+        .ok_or("External conversation")?;
+    let checkpoint = state.bindings.get(ui_id).copied().flatten();
+    let owner = checkpoint.or_else(|| state.bindings.get(user_id).copied().flatten());
+    let Some(owner) = owner else { return Ok(()) };
+    let original_leaf = state.snapshot.active_leaf();
+    if !alternative && Some(owner.last) != original_leaf {
+        return Ok(());
+    }
+    let mut history = state.snapshot.clone().into_history();
+    if alternative {
+        history.switch_branch(Some(owner.last))?;
+    }
+    let mut stored = String::new();
+    if checkpoint.is_some()
+        && history
+            .context()
+            .last()
+            .is_some_and(|last| last.role() == Some(ModelRole::Assistant))
+    {
+        let messages = range_messages(&history, checkpoint)?;
+        let answer_start = messages
+            .iter()
+            .rposition(|message| message.role() != Some(ModelRole::Assistant))
+            .map_or(0, |index| index + 1);
+        stored = messages[answer_start..]
+            .iter()
+            .map(RuntimeMessage::text_content)
+            .collect();
+    }
+    if stored.starts_with(answer) {
+        return Ok(());
+    }
+    let missing = answer.strip_prefix(&stored).unwrap_or(answer);
+    history.push(tag(
+        RuntimeMessage::text(ModelRole::Assistant, missing),
+        ui_id,
+    ));
+    let last = history.active_leaf().expect("Appended recovered answer");
+    if alternative {
+        history.switch_branch(original_leaf)?;
+    }
+    state.snapshot = history.snapshot()?;
+    state.bindings.insert(
+        ui_id.into(),
+        Some(EntryRange {
+            first: checkpoint.map_or(last, |range| range.first),
+            last,
+        }),
+    );
     Ok(())
 }
 

@@ -80,8 +80,3 @@ src/data/modelDatabase.json.source.json
 
 # Built Word task pane (npm run build:word)
 /src-tauri/resources/word/
-
-# 构建产物：体积太大（单个 APK ~200MB），GitHub 单文件上限 100MB，不入库
-build-artifacts/**/*.apk
-build-artifacts/*.apk
-build-artifacts/*.zip

@@ -8,10 +8,9 @@ import { makeSettings } from './testFixtures'
 import { BUILTIN_THEMES } from '../../theme/theme'
 import type { ThemeDefinition } from '../../theme/types'
 import type { Settings } from '../../api/tauri'
-import { isMac, isWindows } from '../../chat/platform'
 
-function Harness({ failFirst = false, settings: initial }: { failFirst?: boolean; settings?: Partial<Settings> }) {
-  const [settings, setSettings] = useState(() => makeSettings(initial))
+function Harness({ failFirst = false }: { failFirst?: boolean }) {
+  const [settings, setSettings] = useState(makeSettings())
   const [draft, setDraft] = useState<ThemeDefinition | null>(null)
   const [failed, setFailed] = useState(false)
   return <ThemeTab settings={settings} lang="zh" draft={draft} onDraftChange={setDraft}
@@ -88,66 +87,5 @@ describe('ThemeTab', () => {
     expect(screen.getByRole('alert')).toHaveTextContent('另一套色板')
     await user.click(modes.getByRole('button', { name: /深色/ }))
     expect(screen.getByRole('textbox', { name: 'dark.surface' })).toHaveValue('#bad')
-  })
-
-  it('模板在背景里，一套配置同时管背景和侧栏', async () => {
-    const user = userEvent.setup()
-    render(<Harness settings={{ backgroundImage: 'bg-data-url', sidebarMode: 'translucent' }} />)
-    // 模板行始终在（属于背景），半透明只露「底色不透明度」。
-    expect(screen.getByRole('button', { name: '效果模板' })).toHaveTextContent('半透明')
-    expect(screen.getByText('底色不透明度')).toBeInTheDocument()
-    expect(screen.queryByText('模糊程度')).not.toBeInTheDocument()
-
-    await user.click(screen.getByRole('button', { name: '效果模板' }))
-    await user.click(screen.getByRole('option', { name: '模糊' }))
-    // 模糊：浓度仍是同一个滑块，另加一个背景图半径。
-    expect(await screen.findByText('模糊程度')).toBeInTheDocument()
-    expect(screen.getAllByText('模糊程度')).toHaveLength(1)
-    expect(screen.getByText('底色不透明度')).toBeInTheDocument()
-
-    // 亚克力的薄底跟侧栏同一档，不再露浓度滑块（滑块只属于半透明 / 模糊）。
-    if (isMac || isWindows) {
-      await user.click(screen.getByRole('button', { name: '效果模板' }))
-      await user.click(screen.getByRole('option', { name: '亚克力' }))
-      expect(screen.queryByText('底色不透明度')).not.toBeInTheDocument()
-      expect(screen.queryByText('模糊程度')).not.toBeInTheDocument()
-    }
-  })
-
-  it('自定义模板才展开背景 / 侧栏两个面板', async () => {
-    const user = userEvent.setup()
-    render(<Harness settings={{ backgroundImage: 'bg-data-url', sidebarTransparent: true, sidebarMode: 'custom' }} />)
-    const titles = Array.from(document.querySelectorAll('.sidebar-custom-title')).map(node => node.textContent)
-    expect(titles).toEqual(['背景', '侧栏'])
-    // 两个面板各有浓度 + 模糊，一共两组。
-    expect(screen.getAllByText('底色不透明度')).toHaveLength(2)
-    expect(screen.getAllByText('模糊程度')).toHaveLength(2)
-
-    await user.click(screen.getByRole('button', { name: '效果模板' }))
-    await user.click(screen.getByRole('option', { name: '透明' }))
-    expect(screen.queryAllByText('底色不透明度')).toHaveLength(0)
-    expect(screen.queryAllByText('模糊程度')).toHaveLength(0)
-  })
-
-  it('侧栏开关只决定侧栏跟不跟背景，不影响模板本身', async () => {
-    const user = userEvent.setup()
-    render(<Harness settings={{ backgroundImage: 'bg-data-url', sidebarTransparent: true, sidebarMode: 'blur' }} />)
-    expect(screen.getByRole('button', { name: '效果模板' })).toHaveTextContent('模糊')
-
-    await user.click(screen.getByRole('switch', { name: '侧边栏透明' }))
-    // 模板与滑块都还在，只是侧栏不再跟着透。
-    expect(screen.getByRole('button', { name: '效果模板' })).toHaveTextContent('模糊')
-    expect(screen.getByText('模糊程度')).toBeInTheDocument()
-  })
-
-  it('Linux 上没背景图时开关直接禁用（窗口不透明，透不出东西）', () => {
-    render(<Harness settings={{ sidebarTransparent: false, sidebarMode: 'translucent' }} />)
-    const toggle = screen.getByRole('switch', { name: '侧边栏透明' })
-    if (isMac || isWindows) {
-      expect(toggle).toBeEnabled()
-    } else {
-      expect(toggle).toBeDisabled()
-      expect(screen.getByText(/先设一张背景图/)).toBeInTheDocument()
-    }
   })
 })

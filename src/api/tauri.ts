@@ -1287,13 +1287,6 @@ export type NetworkProxySettings = {
 
 export type NetworkProxyTestResult = { latencyMs: number; status: number }
 
-/**
- * 效果模板：一套配置同时作用于背景底色与侧栏。
- * `off` 不透明 / `acrylic` 系统材质 / `transparent` 透明 / `translucent` 半透明 /
- * `blur` 模糊 / `custom` 自定义（背景、侧栏各一个面板）。
- */
-export type SurfacePreset = 'off' | 'acrylic' | 'transparent' | 'translucent' | 'blur' | 'custom'
-
 export type Settings = {
   hotkey: string
   chatHotkey: string
@@ -1304,22 +1297,7 @@ export type Settings = {
   themeColor: string
   /** 自定义主题。旧快照可省略；后端 canonical 响应总是返回完整数组。 */
   customThemes?: ThemeDefinition[]
-  /** 效果模板：一套配置同时作用于背景底色与侧栏。 */
-  sidebarMode?: SurfacePreset
-  /** 侧栏是否跟背景用同一套模板透出；关掉时侧栏是实色面板。 */
-  sidebarTransparent?: boolean
-  /** 侧栏那层的浓度 0–100（半透明模板 = 底色浓度，自定义模板 = 侧栏面板）。 */
-  sidebarOpacity?: number
-  /** 侧栏背后内容的模糊半径 0–40（半透明/模糊模板与背景共用，自定义模板可单独调）。 */
-  sidebarBlur?: number
-  /** 自定义窗口背景（data URL）；空 = 不启用。 */
-  backgroundImage?: string
-  /** 背景不透明度 0–100。 */
-  backgroundOpacity?: number
-  /** 背景模糊半径 0–40（px）。 */
-  backgroundBlur?: number
-  /** 背景图之上那层默认底色的不透明度 0–100（100 = 完全盖住图）。 */
-  backgroundSurfaceOpacity?: number
+  translucentSidebar: boolean
   uiFontScale?: number
   uiFontFamily?: string
   uiFontMono?: string
@@ -1916,13 +1894,11 @@ export type DefaultPromptTemplates = {
   }
 }
 
-// 权限状态（macOS 辅助功能/屏幕录制；Linux Wayland 屏幕捕获）
+// macOS 权限状态
 export type PermissionStatus = {
-  platform: 'macos' | 'linux' | 'other'
+  platform: 'macos' | 'other'
   accessibility: boolean
   screenRecording: boolean
-  /** Linux：是否 Wayland 会话（仅 Wayland 需要屏幕捕获授权） */
-  wayland?: boolean
 }
 
 // 事件取消监听函数类型
@@ -1980,11 +1956,6 @@ export const peerSettingsApi = {
     decide: (linkId: string, taskId: string, approve: boolean) => invoke('kivio_peer_settings', { action: { action: 'decide', link_id: linkId, task_id: taskId, approve } }),
 }
 
-/** 后端实际生效的系统材质：Windows Acrylic（失活后仍保留模糊）、Mica（失活后退回实色），
- *  空串 = DWM 两种都拒绝、没上材质。 */
-/** 实际生效的窗口材质：`accent` 是旧版 accent acrylic（失焦仍保留模糊），
- *  `acrylic` 是 Win11 的 DWM 系统背景（失焦会被换成实色），`mica` 是它的退路。 */
-export type ChatWindowMaterial = 'accent' | 'acrylic' | 'mica' | ''
 export interface McpAppOrigin {
   conversationId: string
   serverId: string
@@ -2112,15 +2083,10 @@ export const api = {
   getPermissionStatus: () => invoke<PermissionStatus>('get_permission_status'),
   openPermissionSettings: (kind: 'accessibility' | 'screen-recording') =>
     invoke<void>('open_permission_settings', { kind }),
-  // Linux Wayland：请求屏幕捕获权限（触发门户授权弹窗 / 写入权限存储）
-  requestLinuxScreenCapturePermission: () =>
-    invoke<{ success: boolean }>('request_linux_screen_capture_permission'),
 
   // 应用信息
   getAppVersion: () => getVersion(),
   openSettingsWindow: () => invoke<void>('open_settings_window'),
-  setHotkeysSuspended: (suspended: boolean) => invoke<void>('set_hotkeys_suspended', { suspended }),
-  listGnomeSystemShortcuts: () => invoke<{ accelerator: string; label: string }[]>('list_gnome_system_shortcuts'),
   closeTranslatorWindow: () => invoke<void>('close_translator_window'),
 
   // 文本翻译
@@ -2250,14 +2216,10 @@ export const api = {
     on<ScheduledTasksChangedEvent>('scheduled-tasks-changed', handler),
 
   // 窗口控制
-  /** 给当前（chat）窗口上系统材质（Win11 Acrylic / Win10 legacy acrylic / Mica 兜底），
-   *  返回**实际生效的材质**（分别对待失焦后的行为，见 ChatWindowMaterial）。走后端而不是
-   *  window.setEffects()，因为 tauri 把 apply_* 的失败静默吞掉了；结果同时写进 app data 下的
-   *  window-effect.log。 */
-  chatWindowApplyMaterial: (dark: boolean): Promise<ChatWindowMaterial> =>
-    invoke('chat_window_apply_material', { dark }),
-  /** 撤掉窗口材质（accent policy + DWM 系统背景）。切效果模板时用，见 chatWindowEffects。 */
-  chatWindowClearMaterial: (): Promise<boolean> => invoke<boolean>('chat_window_clear_material'),
+  /** 给当前（chat）窗口上 Mica，返回材质是否真的生效。Win10 没有 Mica 时为 false —— 这条
+   *  路走后端而不是 window.setEffects()，因为 tauri 把 apply_mica 的失败静默吞掉了。 */
+  chatWindowApplyMica: (dark: boolean): Promise<boolean> =>
+    invoke('chat_window_apply_mica', { dark }),
   /** 只同步 macOS 毛玻璃视图，不改变应用或 WebView 的系统主题来源。 */
   chatWindowSetMaterialAppearance: (dark: boolean): Promise<boolean> =>
     invoke('chat_window_set_material_appearance', { dark }),
@@ -2763,30 +2725,8 @@ export const api = {
     invoke<ArrayBuffer | number[]>('lens_read_freeze_frame', { imageId }),
   lensReadImage: (imageId: string) =>
     invoke<ArrayBuffer | number[]>('lens_read_image', { imageId }),
-  lensCaptureWindow: (
-    windowId: number,
-    geometry?: {
-      absoluteX: number
-      absoluteY: number
-      x: number
-      y: number
-      width: number
-      height: number
-      scaleFactor: number
-      freezeFrameImageId?: string
-    },
-  ) =>
-    invoke<{ success: boolean; imageId?: string; error?: string }>('lens_capture_window', {
-      windowId,
-      absoluteX: geometry?.absoluteX,
-      absoluteY: geometry?.absoluteY,
-      x: geometry?.x,
-      y: geometry?.y,
-      width: geometry?.width,
-      height: geometry?.height,
-      scaleFactor: geometry?.scaleFactor,
-      freezeFrameImageId: geometry?.freezeFrameImageId,
-    }),
+  lensCaptureWindow: (windowId: number) =>
+    invoke<{ success: boolean; imageId?: string; error?: string }>('lens_capture_window', { windowId }),
   lensCaptureRegion: (params: {
     absoluteX: number
     absoluteY: number
@@ -2956,10 +2896,11 @@ export const api = {
   botsAnswerNeedsYou: (
     botId: string,
     number: number,
+    expectedVersion: number,
     answers: Record<string, string | string[]>,
     note: string | null | undefined,
     requestId: string,
-  ) => invoke<BotItem>('bots_answer_needs_you', { botId, number, answers, note, requestId }),
+  ) => invoke<BotItem>('bots_answer_needs_you', { botId, number, expectedVersion, answers, note, requestId }),
   botsListMemoryHistory: (botId: string, limit = 50) =>
     invoke<BotMemoryHistoryEntry[]>('bots_list_memory_history', { botId, limit }),
   botsUndoMemoryChange: (botId: string, historyId: string) =>

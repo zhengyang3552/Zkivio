@@ -1088,6 +1088,28 @@ impl ChatProtocolState {
         self.hub.lock().unwrap_or_else(|error| error.into_inner())
     }
 
+    fn sync(&self, request: &ChatSyncRequest) -> Result<ChatSyncResult, String> {
+        let mut hub = self.hub();
+        let mut result = hub.sync(request);
+        let mut readers = Vec::new();
+        for run in &mut result.runs {
+            if let ChatRunSync::Snapshot { snapshot } = run {
+                if let Some(journal) = hub
+                    .runs
+                    .get(&snapshot.run_id)
+                    .and_then(|run| run.journal.as_ref())
+                {
+                    readers.push((journal.text_reader()?, snapshot));
+                }
+            }
+        }
+        drop(hub);
+        for (reader, snapshot) in readers {
+            reader.restore(snapshot)?;
+        }
+        Ok(result)
+    }
+
     fn subscribers(&self) -> std::sync::MutexGuard<'_, HashMap<String, ChatProtocolSubscriber>> {
         self.subscribers
             .lock()
@@ -1112,6 +1134,24 @@ impl ChatProtocolState {
         runs.next().is_none().then(|| read(run))
     }
 
+    pub(super) fn checkpoint_compaction(
+        &self,
+        conversation: &str,
+        run_id: &str,
+        checkpoint: &super::stream_journal::CompactionCheckpoint,
+    ) -> Result<(), String> {
+        self.hub()
+            .runs
+            .get_mut(run_id)
+            .filter(|run| {
+                run.snapshot.conversation_id == conversation
+                    && run.snapshot.status == ChatRunStatus::Running
+            })
+            .and_then(|run| run.journal.as_mut())
+            .ok_or("Compaction requires the active reply journal")?
+            .record_compaction(checkpoint)
+    }
+
     /// Images from the shared MCP server are delivered with the owning CLI reply,
     /// including when the CLI omits tool results from its event stream.
     pub(crate) fn publish_cli_artifacts(
@@ -1121,17 +1161,23 @@ impl ChatProtocolState {
         publish: impl FnOnce() -> Result<Vec<crate::mcp::types::ChatToolArtifact>, String>,
     ) -> Result<Vec<crate::mcp::types::ChatToolArtifact>, String> {
         let mut hub = self.hub();
-        let pending = hub
+        let run = hub
             .runs
             .get_mut(run_id)
             .filter(|run| {
                 run.snapshot.conversation_id == conversation
                     && run.snapshot.status == ChatRunStatus::Running
             })
-            .and_then(|run| run.cli_artifacts.as_mut())
+            .filter(|run| run.cli_artifacts.is_some())
             .ok_or("The Kivio turn ended before image delivery")?;
         let files = publish()?;
-        pending.extend(files.iter().cloned());
+        if let Some(journal) = run.journal.as_mut() {
+            journal.record_artifacts(&files)?;
+        }
+        run.cli_artifacts
+            .as_mut()
+            .expect("artifacts still attached")
+            .extend(files.iter().cloned());
         Ok(files)
     }
 
@@ -1153,16 +1199,22 @@ impl ChatProtocolState {
         record: super::ToolCallRecord,
     ) -> Result<(), String> {
         let mut hub = self.hub();
-        let messages = hub
+        let run = hub
             .runs
             .get_mut(run_id)
             .filter(|run| {
                 run.snapshot.conversation_id == conversation
                     && run.snapshot.status == ChatRunStatus::Running
+                    && run.cli_messages.is_some()
             })
-            .and_then(|run| run.cli_messages.as_mut())
             .ok_or("The Kivio turn ended before message delivery")?;
-        messages.push(record);
+        if let Some(journal) = run.journal.as_mut() {
+            journal.record_host_message(&record)?;
+        }
+        run.cli_messages
+            .as_mut()
+            .expect("messages still attached")
+            .push(record);
         Ok(())
     }
 
@@ -1634,6 +1686,8 @@ impl PendingDelta {
 }
 
 struct RunState {
+    journal: Option<super::stream_journal::StreamJournal>,
+    journal_failed: bool,
     cli_artifacts: Option<Vec<crate::mcp::types::ChatToolArtifact>>,
     cli_messages: Option<Vec<super::ToolCallRecord>>,
     snapshot: ChatRunSnapshot,
@@ -1766,34 +1820,18 @@ impl ChatProtocolHub {
         if self.runs.contains_key(run_id) {
             return None;
         }
-        let snapshot = ChatRunSnapshot {
-            protocol_version: CHAT_PROTOCOL_VERSION,
-            conversation_id: conversation_id.to_string(),
-            run_id: run_id.to_string(),
-            message_id: message_id.to_string(),
-            last_seq: 0,
+        let snapshot = empty_run_snapshot(
+            conversation_id,
+            run_id,
+            message_id,
             base_revision,
-            recovery: recovery.clone(),
-            status: ChatRunStatus::Running,
-            content: String::new(),
-            reasoning: String::new(),
-            segments: Vec::new(),
-            tools: Vec::new(),
-            context_usage: None,
-            subagents: Vec::new(),
-            compaction: None,
-            todo_state: None,
-            plan_state: None,
-            pending_interactions: Vec::new(),
-            warnings: Vec::new(),
-            status_note: None,
-            retry_status: None,
-            cli_connecting_agent: None,
-            terminal: None,
-        };
+            recovery.clone(),
+        );
         self.runs.insert(
             run_id.to_string(),
             RunState {
+                journal: None,
+                journal_failed: false,
                 cli_artifacts: Some(Vec::new()),
                 cli_messages: Some(Vec::new()),
                 snapshot,
@@ -1822,6 +1860,28 @@ impl ChatProtocolHub {
         if run.terminal_at.is_some() && !event.is_hook_failed() {
             return Err(format!("chat protocol run is already terminal: {run_id}"));
         }
+        // Explicit host messages were committed when the host accepted delivery.
+        let staged = matches!(&event, ChatRunEvent::ToolUpdated { tool }
+            if run.cli_messages.as_ref().is_some_and(|items| items.iter().any(|item| item.id == tool.id)));
+        let first_journal_failure = !run.journal_failed
+            && run.journal.as_mut().is_some_and(|journal| {
+                journal.has_failed() || (!staged && journal.record_event(&event).is_err())
+            });
+        if first_journal_failure {
+            run.journal_failed = true;
+            run.pending_delta = None;
+        }
+        let event = if run.journal_failed {
+            match event {
+                // A committed complete reply can still win a race with cancellation.
+                ChatRunEvent::RunCompleted { .. } if run.journal.is_none() => event,
+                _ if event.is_terminal() => journal_failure_event(run),
+                _ if first_journal_failure => journal_failure_note(),
+                _ => return Err("Run history journal is unavailable".into()),
+            }
+        } else {
+            event
+        };
         let seq = run.snapshot.last_seq.saturating_add(1);
         let envelope = ChatRunEventEnvelope {
             protocol_version: CHAT_PROTOCOL_VERSION,
@@ -1833,10 +1893,11 @@ impl ChatProtocolHub {
             base_revision: run.snapshot.base_revision,
             event,
         };
-        fold_snapshot(&mut run.snapshot, &envelope.event);
+        fold_snapshot(&mut run.snapshot, &envelope.event, false);
         run.snapshot.last_seq = seq;
         if envelope.event.is_terminal() {
             run.terminal_at = Some(Instant::now());
+            run.journal = None;
         }
         let bytes = replay_bytes_estimate(&envelope);
         if bytes > MAX_REPLAY_BYTES {
@@ -2071,15 +2132,63 @@ pub(crate) fn truncate_stream_tail(text: &mut String, chars: u32) {
     text.truncate(end);
 }
 
-fn fold_snapshot(snapshot: &mut ChatRunSnapshot, event: &ChatRunEvent) {
+pub(super) fn empty_run_snapshot(
+    conversation_id: &str,
+    run_id: &str,
+    message_id: &str,
+    base_revision: u64,
+    recovery: Option<ChatRunRecoveryMetadata>,
+) -> ChatRunSnapshot {
+    ChatRunSnapshot {
+        protocol_version: CHAT_PROTOCOL_VERSION,
+        conversation_id: conversation_id.to_string(),
+        run_id: run_id.to_string(),
+        message_id: message_id.to_string(),
+        last_seq: 0,
+        base_revision,
+        recovery,
+        status: ChatRunStatus::Running,
+        content: String::new(),
+        reasoning: String::new(),
+        segments: Vec::new(),
+        tools: Vec::new(),
+        context_usage: None,
+        subagents: Vec::new(),
+        compaction: None,
+        todo_state: None,
+        plan_state: None,
+        pending_interactions: Vec::new(),
+        warnings: Vec::new(),
+        status_note: None,
+        retry_status: None,
+        cli_connecting_agent: None,
+        terminal: None,
+    }
+}
+
+pub(super) fn fold_snapshot(
+    snapshot: &mut ChatRunSnapshot,
+    event: &ChatRunEvent,
+    recover_full: bool,
+) {
+    let text_limit = if recover_full {
+        usize::MAX
+    } else {
+        SNAPSHOT_TEXT_MAX_BYTES
+    };
+    let segment_limit = if recover_full {
+        usize::MAX
+    } else {
+        SNAPSHOT_SEGMENT_MAX_BYTES
+    };
     match event {
         ChatRunEvent::TextDelta { delta, segment } => {
             if !delta.is_empty() {
                 snapshot.status_note = None;
                 snapshot.retry_status = None;
             }
-            append_bounded_tail(&mut snapshot.content, delta, SNAPSHOT_TEXT_MAX_BYTES);
-            upsert_segment(&mut snapshot.segments, segment, delta);
+            append_bounded_tail(&mut snapshot.content, delta, text_limit);
+            upsert_segment(&mut snapshot.segments, segment, delta, segment_limit);
         }
         ChatRunEvent::TextSegmentReplaced {
             segment_id,
@@ -2091,8 +2200,8 @@ fn fold_snapshot(snapshot: &mut ChatRunSnapshot, event: &ChatRunEvent) {
                 .iter_mut()
                 .find(|segment| segment.id == *segment_id)
             {
-                segment.text = Some(bounded_tail(text, SNAPSHOT_SEGMENT_MAX_BYTES).to_owned());
-                snapshot.content = bounded_tail(content, SNAPSHOT_TEXT_MAX_BYTES).to_owned();
+                segment.text = Some(bounded_tail(text, segment_limit).to_owned());
+                snapshot.content = bounded_tail(content, text_limit).to_owned();
             }
         }
         ChatRunEvent::ReasoningDelta { delta, segment } => {
@@ -2100,8 +2209,8 @@ fn fold_snapshot(snapshot: &mut ChatRunSnapshot, event: &ChatRunEvent) {
                 snapshot.status_note = None;
                 snapshot.retry_status = None;
             }
-            append_bounded_tail(&mut snapshot.reasoning, delta, SNAPSHOT_TEXT_MAX_BYTES);
-            upsert_segment(&mut snapshot.segments, segment, delta);
+            append_bounded_tail(&mut snapshot.reasoning, delta, text_limit);
+            upsert_segment(&mut snapshot.segments, segment, delta, segment_limit);
         }
         ChatRunEvent::StreamAttemptDiscarded {
             text_chars,
@@ -2161,9 +2270,11 @@ fn fold_snapshot(snapshot: &mut ChatRunSnapshot, event: &ChatRunEvent) {
                     pending,
                     ChatSubagentSnapshot::SubagentUpdated {
                         parent_tool_call_id: pending_tool_id,
+                        external_session_id: pending_session_id,
                         task_id: pending_id,
                         ..
                     } if pending_id == task_id && pending_tool_id == parent_tool_call_id
+                        && pending_session_id == external_session_id
                 )
             }) {
                 let ChatSubagentSnapshot::SubagentUpdated {
@@ -2339,6 +2450,7 @@ fn upsert_segment(
     segments: &mut Vec<ChatSegmentPayload>,
     segment: &Option<ChatSegmentPayload>,
     delta: &str,
+    segment_limit: usize,
 ) {
     let Some(segment) = segment else { return };
     let existing = if segments.last().is_some_and(|tail| tail.id == segment.id) {
@@ -2348,16 +2460,16 @@ fn upsert_segment(
     };
     let text = if let Some(index) = existing {
         let mut accumulated = segments[index].text.take().unwrap_or_default();
-        append_bounded_tail(&mut accumulated, delta, SNAPSHOT_SEGMENT_MAX_BYTES);
+        append_bounded_tail(&mut accumulated, delta, segment_limit);
         accumulated
     } else {
         let base = segment.text.as_deref().unwrap_or_default();
         if base.ends_with(delta) {
-            bounded_tail(base, SNAPSHOT_SEGMENT_MAX_BYTES).to_owned()
-        } else if delta.len() >= SNAPSHOT_SEGMENT_MAX_BYTES {
-            bounded_tail(delta, SNAPSHOT_SEGMENT_MAX_BYTES).to_owned()
+            bounded_tail(base, segment_limit).to_owned()
+        } else if delta.len() >= segment_limit {
+            bounded_tail(delta, segment_limit).to_owned()
         } else {
-            let mut text = bounded_tail(base, SNAPSHOT_SEGMENT_MAX_BYTES - delta.len()).to_owned();
+            let mut text = bounded_tail(base, segment_limit - delta.len()).to_owned();
             text.push_str(delta);
             text
         }
@@ -2480,35 +2592,117 @@ pub fn register_run<R: tauri::Runtime>(
     message_id: &str,
     base_revision: u64,
 ) {
-    register_run_with_recovery(
-        app,
-        conversation_id,
-        run_id,
-        message_id,
-        base_revision,
-        None,
-    );
-}
-
-pub fn register_run_with_recovery<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    conversation_id: &str,
-    run_id: &str,
-    message_id: &str,
-    base_revision: u64,
-    recovery: Option<ChatRunRecoveryMetadata>,
-) {
     let state = app.state::<AppState>();
     let event = state.chat_protocol().hub().register_with_recovery(
         conversation_id,
         run_id,
         message_id,
         base_revision,
-        recovery,
+        None,
     );
     if let Some(event) = event {
         emit_protocol(app, ChatProtocolEvent::Run(event));
     }
+}
+
+/// Register a generation only after its recovery projection exists. Other run
+/// registrations announce work whose message was already committed by its owner.
+pub(crate) fn register_reply_run<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    conversation: &super::Conversation,
+    run_id: &str,
+    message_id: &str,
+    recovery: Option<ChatRunRecoveryMetadata>,
+) -> Result<(), String> {
+    let snapshot = empty_run_snapshot(
+        &conversation.id,
+        run_id,
+        message_id,
+        conversation.revision,
+        recovery.clone(),
+    );
+    let journal = super::stream_journal::StreamJournal::new(app, conversation, snapshot, {
+        let app = app.clone();
+        let run_id = run_id.to_owned();
+        move |error| {
+            tauri::async_runtime::spawn(async move {
+                fail_journalled_run(&app, &run_id, &error);
+            });
+        }
+    })?;
+    let state = app.state::<AppState>();
+    let mut hub = state.chat_protocol().hub();
+    let Some(event) = hub.register_with_recovery(
+        &conversation.id,
+        run_id,
+        message_id,
+        conversation.revision,
+        recovery,
+    ) else {
+        // This message never acquired the run. Only retire its own unadvertised draft.
+        drop(journal);
+        super::stream_journal::clear(app, &conversation.id, message_id);
+        return Err("Chat run is already registered".into());
+    };
+    hub.runs.get_mut(run_id).expect("just registered").journal = Some(journal);
+    emit_protocol(app, ChatProtocolEvent::Run(event));
+    Ok(())
+}
+
+pub(crate) fn close_committed_run_journal(
+    app: &AppHandle,
+    conversation_id: &str,
+    message_id: &str,
+) {
+    let mut hub = app.state::<AppState>().inner().chat_protocol().hub();
+    if let Some(run) = hub.runs.values_mut().find(|run| {
+        run.snapshot.conversation_id == conversation_id && run.snapshot.message_id == message_id
+    }) {
+        // The whole message is now durable, including unflushed stream deltas.
+        run.pending_delta = None;
+        run.journal = None;
+    }
+    drop(hub);
+    super::stream_journal::clear(app, conversation_id, message_id);
+}
+
+fn journal_failure_note() -> ChatRunEvent {
+    ChatRunEvent::StatusNoteUpdated {
+        note: Some("无法保存回复进度，正在停止生成。".into()),
+        retry: None,
+    }
+}
+
+fn journal_failure_event(run: &RunState) -> ChatRunEvent {
+    terminal_run_event(
+        "无法保存回复进度，已停止生成。请检查磁盘空间和数据目录的写入权限，已有记录仍可恢复。",
+        &run.snapshot.content,
+        run.snapshot.base_revision,
+    )
+}
+
+fn fail_journalled_run<R: tauri::Runtime>(app: &AppHandle<R>, run_id: &str, error: &str) {
+    eprintln!("Chat run {run_id}: {error}");
+    let state = app.state::<AppState>();
+    let conversation_id = {
+        let mut hub = state.chat_protocol().hub();
+        let Some(run) = hub.runs.get(run_id) else {
+            return;
+        };
+        if run.terminal_at.is_some() || run.journal.is_none() {
+            return;
+        }
+        let conversation_id = run.snapshot.conversation_id.clone();
+        if !run.journal_failed {
+            // Host-tool delivery can be the first journal writer to fail.
+            if let Ok(envelope) = hub.push(run_id, journal_failure_note()) {
+                emit_protocol(app, ChatProtocolEvent::Run(envelope));
+            }
+        }
+        conversation_id
+    };
+    state.chat_runtime().cancel_run(&conversation_id, run_id);
+    state.chat_protocol().wait_changed.notify_waiters();
 }
 
 /// 父轮已经终态之后仍要刷子代理进度。协议 hub 拒收终态 run 的后续事件，
@@ -2975,7 +3169,7 @@ pub(crate) async fn emit_run_event_or_live_durable_at(
     app: &AppHandle,
     conversation_id: &str,
     run_id: &str,
-    mut event: ChatRunEvent,
+    event: ChatRunEvent,
     placement: Option<SubagentActivityPlacement>,
 ) -> Result<(), String> {
     let progress = if let ChatRunEvent::SubagentUpdated {
@@ -3048,19 +3242,9 @@ pub(crate) async fn emit_run_event_or_live_durable_at(
     } else {
         Ok(())
     };
-    if let Err(error) = &result {
-        if let ChatRunEvent::SubagentUpdated { preview, .. } = &mut event {
-            let text = preview.get_or_insert_with(String::new);
-            if !text.is_empty() {
-                text.push_str("\n\n");
-            }
-            text.push_str(&format!(
-                "Task progress save could not be confirmed: {error}"
-            ));
-        }
-    }
+    result?;
     emit_run_event_or_live_now(app, conversation_id, run_id, event);
-    result
+    Ok(())
 }
 
 fn emit_run_event_or_live_now(
@@ -3071,15 +3255,21 @@ fn emit_run_event_or_live_now(
 ) {
     let state = app.state::<AppState>();
     let mut hub = state.chat_protocol().hub();
-    if let Some(envelope) = hub.flush_pending_delta(run_id) {
-        emit_protocol(app, ChatProtocolEvent::Run(envelope));
-    }
-    match hub.push(run_id, event.clone()) {
-        Ok(envelope) => emit_protocol(app, ChatProtocolEvent::Run(envelope)),
-        Err(_) => {
-            drop(hub);
-            emit_live_run_event(app, conversation_id, event);
+    if hub
+        .runs
+        .get(run_id)
+        .is_some_and(|run| run.terminal_at.is_none())
+    {
+        if let Some(envelope) = hub.flush_pending_delta(run_id) {
+            emit_protocol(app, ChatProtocolEvent::Run(envelope));
         }
+        match hub.push(run_id, event) {
+            Ok(envelope) => emit_protocol(app, ChatProtocolEvent::Run(envelope)),
+            Err(error) => eprintln!("Failed to record chat protocol event: {error}"),
+        }
+    } else {
+        drop(hub);
+        emit_live_run_event(app, conversation_id, event);
     }
 }
 
@@ -3199,10 +3389,8 @@ impl<R: tauri::Runtime> Drop for RegisteredRunGuard<R> {
 
 pub fn withdraw_tool_approval<R: tauri::Runtime>(app: &AppHandle<R>, interaction_id: &str) {
     let state = app.state::<AppState>();
-    let event = state
-        .chat_protocol()
-        .hub()
-        .withdraw_tool_approval(interaction_id);
+    let mut hub = state.chat_protocol().hub();
+    let event = hub.withdraw_tool_approval(interaction_id);
     if let Some(event) = event {
         emit_protocol(app, ChatProtocolEvent::Run(event));
     }
@@ -3217,13 +3405,12 @@ pub fn resolve_session_consent(app: &AppHandle, run_id: &str) {
 }
 
 pub fn resolve_user_prompt(app: &AppHandle, run_id: &str, interaction_id: &str) {
-    let event = app
-        .state::<AppState>()
-        .chat_protocol()
-        .hub()
-        .resolve_user_prompt(run_id, interaction_id);
-    if let Some(event) = event {
-        emit_protocol(app, ChatProtocolEvent::Run(event));
+    let state = app.state::<AppState>();
+    {
+        let mut hub = state.chat_protocol().hub();
+        if let Some(event) = hub.resolve_user_prompt(run_id, interaction_id) {
+            emit_protocol(app, ChatProtocolEvent::Run(event));
+        }
     }
     crate::desktop_pet::resolve_interaction(app, run_id, Some(interaction_id));
 }
@@ -3257,7 +3444,13 @@ pub async fn chat_sync_state(
             CHAT_PROTOCOL_VERSION, request.protocol_version
         ));
     }
-    let mut result = app.state::<AppState>().chat_protocol().hub().sync(&request);
+    let sync_app = app.clone();
+    let (mut result, request) = tauri::async_runtime::spawn_blocking(move || {
+        let result = sync_app.state::<AppState>().chat_protocol().sync(&request);
+        result.map(|result| (result, request))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     let repository = crate::chat::repository::repository(&app);
     if let Some(after) = request.after {
         let app = app.clone();
@@ -3727,6 +3920,122 @@ mod tests {
             }],
         });
         assert!(matches!(result.runs[0], ChatRunSync::Snapshot { .. }));
+    }
+
+    #[test]
+    fn journalled_sync_restores_long_answers_and_replays_only_later_commits() {
+        use super::super::stream_journal::StreamJournal;
+        let dir = tempfile::tempdir().unwrap();
+        let mut context = tauri::test::mock_context(tauri::test::noop_assets());
+        context.config_mut().app.app_directories_override = Some(
+            tauri::utils::config::AppDirectoriesOverride::Root(dir.path().into()),
+        );
+        let app = tauri::test::mock_builder().build(context).unwrap();
+        let conversation = serde_json::from_value(serde_json::json!({
+            "id":"conv_sync","title":"sync","model":"test","provider_id":"test",
+            "messages":[],"created_at":1,"updated_at":1
+        }))
+        .unwrap();
+        let state = ChatProtocolState::default();
+        let mut hub = state.hub();
+        hub.register("conv_sync", "run", "msg_text", 1).unwrap();
+        let run = hub.runs.get_mut("run").unwrap();
+        let journal =
+            StreamJournal::new(app.handle(), &conversation, run.snapshot.clone(), |_| {}).unwrap();
+        run.journal = Some(journal);
+        let text = format!("开头{}结尾", "中文".repeat(100_000));
+        let segment = Some(text_segment("answer"));
+        hub.push(
+            "run",
+            ChatRunEvent::TextDelta {
+                delta: text.clone(),
+                segment: segment.clone(),
+            },
+        )
+        .unwrap();
+        let pinned = hub.runs["run"]
+            .journal
+            .as_ref()
+            .unwrap()
+            .text_reader()
+            .unwrap();
+        let mut earlier = hub.runs["run"].snapshot.clone();
+        assert!(earlier.content.len() < text.len());
+        let next = hub
+            .push(
+                "run",
+                ChatRunEvent::TextDelta {
+                    delta: "追加".into(),
+                    segment,
+                },
+            )
+            .unwrap();
+        drop(hub);
+        pinned.restore(&mut earlier).unwrap();
+        assert_eq!(earlier.content, text);
+        assert_eq!(earlier.segments[0].text.as_ref(), Some(&text));
+
+        let mut request = ChatSyncRequest {
+            conversation_id: "conv_sync".into(),
+            protocol_version: CHAT_PROTOCOL_VERSION,
+            cursors: vec![],
+            after: None,
+        };
+        for cursors in [
+            vec![],
+            vec![ChatRunCursor {
+                run_id: "run".into(),
+                last_seq: next.seq + 7,
+            }],
+        ] {
+            request.cursors = cursors;
+            let sync = state.sync(&request).unwrap();
+            let ChatRunSync::Snapshot { snapshot } = &sync.runs[0] else {
+                panic!("missing full snapshot")
+            };
+            assert_eq!(snapshot.content, format!("{text}追加"));
+            assert_eq!(snapshot.segments[0].text.as_ref(), Some(&snapshot.content));
+            assert_eq!(snapshot.last_seq, next.seq);
+        }
+
+        request.cursors = vec![ChatRunCursor {
+            run_id: "run".into(),
+            last_seq: earlier.last_seq,
+        }];
+        let sync = state.sync(&request).unwrap();
+        let ChatRunSync::Events { events, .. } = &sync.runs[0] else {
+            panic!("missing delta")
+        };
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].seq, next.seq);
+
+        let path = app
+            .path()
+            .app_data_dir()
+            .unwrap()
+            .join("conversations/.stream-drafts/conv_sync.msg_text.stream.sqlite3");
+        let db = rusqlite::Connection::open(path).unwrap();
+        db.execute_batch("CREATE TRIGGER reject_text BEFORE INSERT ON text_parts BEGIN SELECT RAISE(ABORT,'disk fault'); END").unwrap();
+        let notice = state
+            .hub()
+            .push(
+                "run",
+                ChatRunEvent::TextDelta {
+                    delta: "未提交".into(),
+                    segment: None,
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            notice.event,
+            ChatRunEvent::StatusNoteUpdated { .. }
+        ));
+        request.cursors.clear();
+        let sync = state.sync(&request).unwrap();
+        let ChatRunSync::Snapshot { snapshot } = &sync.runs[0] else {
+            panic!("missing committed snapshot")
+        };
+        assert_eq!(snapshot.content, format!("{text}追加"));
     }
 
     #[test]

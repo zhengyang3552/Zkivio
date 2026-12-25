@@ -110,7 +110,7 @@ describe('StreamStatusLine', () => {
     })
     render(<StreamStatusLine active lang="zh" />)
     expect(screen.getByTestId('blob').dataset.mood).toBe('wait')
-    expect(screen.getByText(/3 秒 · 1 个进行中/)).toBeTruthy()
+    expect(screen.getByText(/3s · 1 running/)).toBeTruthy()
     act(() => {
       vi.advanceTimersByTime(quipPlan('wait')!.first)
     })
@@ -136,26 +136,25 @@ describe('StreamStatusLine', () => {
     const wait: ToolCallRecord = { ...tool('native__wait', 'running'), source: 'native' }
     patchSnapshot({ streaming: true, startedAt: Date.now(), toolCalls: [wait, { ...wait, id: 'second' }] })
     render(<StreamStatusLine active lang="zh" />)
-    expect(screen.getByText('0 秒')).toBeVisible()
-    expect(screen.getByRole('status')).toHaveTextContent('等待任务结果')
+    expect(screen.getByText('0s')).toBeVisible()
+    expect(screen.getByRole('status')).toHaveTextContent('Waiting for task results')
     expect(screen.getByRole('status')).toHaveClass('sr-only')
     patchSnapshot({ toolCalls: [{ ...wait, status: 'completed' }] })
     act(() => { vi.advanceTimersByTime(250) })
-    expect(screen.queryByText(/等待任务结果/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Waiting for task results/)).not.toBeInTheDocument()
   })
 
   it('shows a native Antigravity timer as waiting and counts only active tools', () => {
     const timer = { ...tool('Running schedule', 'running'), source: 'external_cli' }
     patchSnapshot({ startedAt: Date.now(), toolCalls: [timer] })
     render(<StreamStatusLine active lang="zh" />)
-    // 中文界面必须用中文词条（之前 zh 误 spread 了英文 labels）。
-    expect(screen.getByText('0 秒 · 等待定时唤醒')).toBeVisible()
+    expect(screen.getByText('0s · Waiting for scheduled wake')).toBeVisible()
     expect(screen.getByTestId('blob')).toHaveAttribute('data-mood', 'wait')
 
     patchSnapshot({ toolCalls: [{ ...timer, status: 'success' }, tool('run_command', 'running')] })
     act(() => { vi.advanceTimersByTime(250) })
-    expect(screen.queryByText(/等待定时唤醒/)).not.toBeInTheDocument()
-    expect(screen.getByText(/1 个进行中/)).toBeVisible()
+    expect(screen.queryByText(/Waiting for scheduled wake/)).not.toBeInTheDocument()
+    expect(screen.getByText(/1 running/)).toBeVisible()
   })
 
   it('uses English scheduled-wake labels under lang="en"', () => {
@@ -178,18 +177,18 @@ describe('StreamStatusLine', () => {
     }
     const { rerender } = render(<Status active={false} />)
     await act(async () => {})
-    expect(screen.getByRole('status')).toHaveTextContent('等待任务结果 · Esc 停止等待')
+    expect(screen.getByRole('status')).toHaveTextContent('Waiting for task results · Esc 停止等待')
     expect(screen.getByRole('status')).toHaveClass('sr-only')
     expect(screen.getByTestId('blob').dataset.mood).toBe('wait')
     waiting.mockResolvedValue(false)
     await act(async () => activity('other'))
-    expect(screen.getByText(/等待任务结果/)).toBeInTheDocument()
+    expect(screen.getByText(/Waiting for task results/)).toBeInTheDocument()
     await act(async () => activity('first'))
-    expect(screen.queryByText(/等待任务结果/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Waiting for task results/)).not.toBeInTheDocument()
     waiting.mockResolvedValue(true)
     await act(async () => activity('first'))
     rerender(<Status active />)
-    expect(screen.queryByText(/等待任务结果/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Waiting for task results/)).not.toBeInTheDocument()
   })
 
   it('ends idle waiting for the current conversation', async () => {
@@ -206,7 +205,7 @@ describe('StreamStatusLine', () => {
     expect(result.current).toBeUndefined()
   })
 
-  it('shows a localized retry countdown and clears it when output resumes', () => {
+  it('shows an English retry countdown and clears it when output resumes', () => {
     patchSnapshot({
       streaming: true,
       startedAt: Date.now(),
@@ -214,11 +213,11 @@ describe('StreamStatusLine', () => {
       retryStatus: { attempt: 2, maxRetries: 10, retryAtMs: Date.now() + 8000, reason: 'Server overloaded' },
     })
     render(<StreamStatusLine active lang="zh" />)
-    expect(screen.getByText(/Server overloaded · 重试 2\/10 · 8 秒后/)).toBeTruthy()
+    expect(screen.getByText(/Server overloaded · retry 2\/10 · in 8s/)).toBeTruthy()
     act(() => { vi.advanceTimersByTime(3000) })
-    expect(screen.getByText(/重试 2\/10 · 5 秒后/)).toBeTruthy()
+    expect(screen.getByText(/retry 2\/10 · in 5s/)).toBeTruthy()
     act(() => { vi.advanceTimersByTime(5000) })
-    expect(screen.getByText(/重试 2\/10 · 正在重试/)).toBeTruthy()
+    expect(screen.getByText(/retry 2\/10 · Retrying…/)).toBeTruthy()
     patchSnapshot({ statusNote: null, retryStatus: null, content: 'Recovered' })
     act(() => { vi.advanceTimersByTime(250) })
     expect(screen.queryByText(/retry 2\/10/)).toBeNull()
@@ -278,7 +277,7 @@ describe('StreamStatusLine', () => {
     rerender(<StreamStatusLine active lang="zh" />)
     expect(container.firstElementChild).toBe(root)
     expect(root).not.toHaveClass('chat-motion-fade-up')
-    expect(screen.getByText('0 秒')).toBeVisible()
+    expect(screen.getByText('0s')).toBeVisible()
   })
 
   it('switches StreamStatusLogo to the active Bot mascot or emoji avatar', () => {

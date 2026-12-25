@@ -2190,38 +2190,8 @@ pub struct Settings {
     /// 保存时总是写出完整数组。非法条目在 `sanitize_settings` 里整条丢弃。
     #[serde(default, deserialize_with = "deserialize_custom_themes")]
     pub custom_themes: Vec<ThemeDefinition>,
-    /// 侧栏模板：`acrylic` | `transparent` | `translucent` | `blur` | `custom`。
-    /// 旧版存过 `off` / 空串，迁移后在 `sanitize_settings` 里换成 `translucent`（透不透明看开关）。
-    #[serde(default)]
-    pub sidebar_mode: String,
-    /// 侧栏透明总开关：关掉时侧栏是实色面板，背景图只在主区透出。
-    /// `None` = 旧版 settings 没有这个键，由 `sidebar_mode` / `sidebarShowBackground` 迁移。
-    #[serde(default)]
-    pub sidebar_transparent: Option<bool>,
-    /// 半透明 / 自定义模板的不透明度 0–100（0 = 全透，100 = 实色）。
-    #[serde(default = "default_sidebar_opacity")]
-    pub sidebar_opacity: u8,
-    /// 模糊 / 自定义模板的模糊半径 0–40（px）。
-    #[serde(default = "default_sidebar_blur")]
-    pub sidebar_blur: u8,
-    /// 旧版单个布尔开关：只用于迁移，不再写出。
-    #[serde(default, rename = "translucentSidebar", skip_serializing)]
-    pub legacy_translucent_sidebar: bool,
-    /// 旧版「侧栏显示背景」开关：只用于迁移成 `sidebar_transparent`，不再写出。
-    #[serde(default, rename = "sidebarShowBackground", skip_serializing)]
-    pub legacy_sidebar_show_background: Option<bool>,
-    /// 自定义窗口背景图（data URL，空串 = 不启用）。前端上传时已压到 1920px 内。
-    #[serde(default)]
-    pub background_image: String,
-    /// 背景不透明度 0–100（100 = 原图）。
-    #[serde(default = "default_background_opacity")]
-    pub background_opacity: u8,
-    /// 背景模糊半径 0–40（px）。
-    #[serde(default)]
-    pub background_blur: u8,
-    /// 背景图之上那层默认底色的不透明度 0–100（100 = 完全盖住图）。
-    #[serde(default = "default_background_surface_opacity")]
-    pub background_surface_opacity: u8,
+    #[serde(default = "default_false")]
+    pub translucent_sidebar: bool,
     /// UI 整体缩放（作用于聊天窗口根元素 zoom），范围 0.8–1.4，1.0 为默认。
     #[serde(default = "default_ui_font_scale")]
     pub ui_font_scale: f32,
@@ -2447,16 +2417,7 @@ impl Default for Settings {
             theme: "system".to_string(),
             theme_color: default_theme_color(),
             custom_themes: Vec::new(),
-            sidebar_mode: "translucent".to_string(),
-            sidebar_transparent: Some(false),
-            sidebar_opacity: default_sidebar_opacity(),
-            sidebar_blur: default_sidebar_blur(),
-            legacy_translucent_sidebar: false,
-            legacy_sidebar_show_background: None,
-            background_image: String::new(),
-            background_opacity: default_background_opacity(),
-            background_blur: 0,
-            background_surface_opacity: default_background_surface_opacity(),
+            translucent_sidebar: false,
             ui_font_scale: default_ui_font_scale(),
             ui_font_family: String::new(),
             ui_font_mono: String::new(),
@@ -3473,33 +3434,6 @@ pub fn sanitize_settings(mut settings: Settings) -> Settings {
         }
     }
 
-    // `sidebar_mode` 是效果模板（off / acrylic / transparent / translucent / blur / custom），
-    // 一套配置同时作用于背景底色与侧栏；`sidebar_transparent` 决定侧栏是否跟着透。
-    // 旧版还存过空串（更早的布尔开关），这里统一迁移一次；认不出来的值记成 translucent。
-    let legacy_mode = settings.sidebar_mode.trim().to_ascii_lowercase();
-    let legacy_preset = match legacy_mode.as_str() {
-        "off" | "acrylic" | "transparent" | "translucent" | "blur" | "custom" => legacy_mode.clone(),
-        _ if settings.legacy_translucent_sidebar => "acrylic".to_string(),
-        _ => "translucent".to_string(),
-    };
-    // 旧版「有模板在生效」才等于透明；老文件还存过 sidebarShowBackground=false（要求实色）。
-    let legacy_transparent = !matches!(legacy_mode.as_str(), "" | "off") || settings.legacy_translucent_sidebar;
-    settings.sidebar_transparent = Some(match settings.sidebar_transparent {
-        Some(explicit) => explicit,
-        None => legacy_transparent && settings.legacy_sidebar_show_background.unwrap_or(true),
-    });
-    settings.sidebar_mode = legacy_preset;
-    settings.sidebar_opacity = settings.sidebar_opacity.min(100);
-    settings.sidebar_blur = settings.sidebar_blur.min(40);
-
-    // 背景：只接受前端上传的 data URL 图片；透明度 / 模糊拉回合法范围（settings.json 可手改）。
-    if !settings.background_image.starts_with("data:image/") {
-        settings.background_image.clear();
-    }
-    settings.background_opacity = settings.background_opacity.min(100);
-    settings.background_blur = settings.background_blur.min(40);
-    settings.background_surface_opacity = settings.background_surface_opacity.min(100);
-
     settings.onboarding_status = normalize_onboarding_status(&settings);
     settings.seen_release_highlights =
         normalize_release_highlight_ids(settings.seen_release_highlights);
@@ -4178,24 +4112,6 @@ fn default_theme_color() -> String {
     "neutral".to_string()
 }
 
-fn default_background_opacity() -> u8 {
-    100
-}
-
-/// 半透明侧栏的默认不透明度：60% 主题底色 + 40% 背后的图 / 桌面，暗色下也还能读正文。
-fn default_sidebar_opacity() -> u8 {
-    60
-}
-
-fn default_sidebar_blur() -> u8 {
-    18
-}
-
-/// 自定义背景图之上默认压 82% 主题底色（深浅统一，用户可调）。
-fn default_background_surface_opacity() -> u8 {
-    82
-}
-
 fn default_ui_font_scale() -> f32 {
     1.0
 }
@@ -4844,98 +4760,9 @@ mod tests {
 
     #[test]
     fn legacy_settings_disable_translucent_sidebar_by_default() {
-        let settings = sanitize_settings(
-            serde_json::from_str::<Settings>("{}").expect("legacy settings should deserialize"),
-        );
-        // 模板有个可用的默认值（半透明），但总开关默认关着 —— 侧栏还是实色。
-        assert_eq!(settings.sidebar_mode, "translucent");
-        assert_eq!(settings.sidebar_transparent, Some(false));
-        assert_eq!(settings.sidebar_opacity, default_sidebar_opacity());
-        assert_eq!(settings.sidebar_blur, default_sidebar_blur());
-        assert_eq!(
-            settings.background_surface_opacity,
-            default_background_surface_opacity()
-        );
-    }
-
-    #[test]
-    fn legacy_translucent_sidebar_migrates_to_acrylic_preset_and_switch() {
-        let settings = sanitize_settings(
-            serde_json::from_str::<Settings>(r#"{"translucentSidebar": true}"#)
-                .expect("legacy flag should deserialize"),
-        );
-        assert_eq!(settings.sidebar_mode, "acrylic");
-        assert_eq!(settings.sidebar_transparent, Some(true));
-        // 旧键不再写出：新版本重写 settings.json 后不应留 stale 字段。
-        let written = serde_json::to_value(&settings).expect("settings serialize");
-        assert!(written.get("translucentSidebar").is_none());
-        assert_eq!(written["sidebarMode"], "acrylic");
-        assert_eq!(written["sidebarTransparent"], true);
-    }
-
-    #[test]
-    fn sidebar_mode_keeps_off_and_migrates_unknown_values_to_a_preset() {
-        // `off`（不透明）是合法模板：原样保留，旧文件里它同时表示侧栏不透。
-        let off = sanitize_settings(
-            serde_json::from_str::<Settings>(r#"{"sidebarMode": "off"}"#).expect("settings parse"),
-        );
-        assert_eq!(off.sidebar_mode, "off");
-        assert_eq!(off.sidebar_transparent, Some(false));
-
-        // 旧版有模板在生效 = 透明开着。
-        let acrylic = sanitize_settings(
-            serde_json::from_str::<Settings>(r#"{"sidebarMode": "acrylic"}"#).expect("settings parse"),
-        );
-        assert_eq!(acrylic.sidebar_mode, "acrylic");
-        assert_eq!(acrylic.sidebar_transparent, Some(true));
-
-        for raw in [
-            serde_json::json!({"sidebarMode": "glass"}),
-            serde_json::json!({"sidebarMode": "  "}),
-        ] {
-            let settings = sanitize_settings(serde_json::from_value(raw.clone()).expect("settings parse"));
-            assert_eq!(settings.sidebar_mode, "translucent", "{raw}");
-            assert_eq!(settings.sidebar_transparent, Some(false), "{raw}");
-        }
-        // 大小写不敏感。
-        let blur = sanitize_settings(
-            serde_json::from_str::<Settings>(r#"{"sidebarMode": "Blur"}"#).expect("settings parse"),
-        );
-        assert_eq!(blur.sidebar_mode, "blur");
-        assert_eq!(blur.sidebar_transparent, Some(true));
-
-        // 新版显式写出的开关优先级最高，模板仍然是白名单里的。
-        let explicit = sanitize_settings(
-            serde_json::from_str::<Settings>(r#"{"sidebarMode": "custom", "sidebarTransparent": false}"#)
-                .expect("settings parse"),
-        );
-        assert_eq!(explicit.sidebar_mode, "custom");
-        assert_eq!(explicit.sidebar_transparent, Some(false));
-
-        let clamped = sanitize_settings(serde_json::from_value(serde_json::json!({
-            "sidebarMode": "custom",
-            "sidebarOpacity": 250,
-            "sidebarBlur": 200,
-            "backgroundSurfaceOpacity": 240
-        })).expect("settings parse"));
-        assert_eq!(clamped.sidebar_opacity, 100);
-        assert_eq!(clamped.sidebar_blur, 40);
-        assert_eq!(clamped.background_surface_opacity, 100);
-    }
-
-    #[test]
-    fn legacy_sidebar_show_background_false_migrates_to_a_solid_sidebar() {
-        // 4.0.6 里关掉「侧栏显示背景」= 侧栏实色；迁移成开关关。
-        let settings = sanitize_settings(
-            serde_json::from_str::<Settings>(
-                r#"{"sidebarMode": "acrylic", "sidebarShowBackground": false}"#,
-            )
-            .expect("settings parse"),
-        );
-        assert_eq!(settings.sidebar_mode, "acrylic");
-        assert_eq!(settings.sidebar_transparent, Some(false));
-        let written = serde_json::to_value(&settings).expect("settings serialize");
-        assert!(written.get("sidebarShowBackground").is_none());
+        let settings: Settings =
+            serde_json::from_str("{}").expect("legacy settings should deserialize");
+        assert!(!settings.translucent_sidebar);
     }
 
     #[test]
@@ -5307,15 +5134,7 @@ mod tests {
         let mut s = Settings::default();
         s.screenshot_translation.ocr_mode = Some(OcrMode::Legacy);
         let s = sanitize_settings(s);
-        // macOS/Windows：迁移到 RapidOcr。Linux：sanitize_settings 的平台分支
-        // 会把 System/RapidOcr 强制落回 CloudVision（本地 OCR 目前仅 macOS/Windows）。
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
         assert_eq!(s.screenshot_translation.ocr_mode, Some(OcrMode::RapidOcr));
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        assert_eq!(
-            s.screenshot_translation.ocr_mode,
-            Some(OcrMode::CloudVision)
-        );
     }
 
     #[test]
@@ -6302,17 +6121,15 @@ mod tests {
 
         assert_eq!(canonical.theme, "system");
         assert_eq!(canonical.theme_color, "neutral");
-        // 上游 v4.0.3 把重试预算改为「首次请求 + 10 次重试」= 11。
-        assert_eq!(canonical.retry_attempts, 11);
-        // macOS/Windows：RapidOcr 选择被保留。Linux：sanitize_settings 的平台分支
-        // 会把 System/RapidOcr 强制落回 CloudVision（本地 OCR 目前仅 macOS/Windows）。
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
-        let expected_ocr_mode = Some(OcrMode::RapidOcr);
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        let expected_ocr_mode = Some(OcrMode::CloudVision);
-        assert_eq!(canonical.screenshot_translation.ocr_mode, expected_ocr_mode);
+        assert_eq!(
+            canonical.screenshot_translation.ocr_mode,
+            Some(OcrMode::RapidOcr)
+        );
         assert!(!persisted.screenshot_translation.use_system_ocr);
-        assert_eq!(persisted.screenshot_translation.ocr_mode, expected_ocr_mode);
+        assert_eq!(
+            persisted.screenshot_translation.ocr_mode,
+            Some(OcrMode::RapidOcr)
+        );
     }
 
     #[test]
@@ -6903,9 +6720,7 @@ mod custom_theme_tests {
         assert_eq!(settings.hotkey, "Alt+T");
         assert_eq!(settings.theme, "dark");
         assert_eq!(settings.theme_color, "cool");
-        assert_eq!(settings.sidebar_mode, "acrylic");
-        assert!(settings.legacy_translucent_sidebar);
-        assert_eq!(settings.sidebar_transparent, Some(true));
+        assert!(settings.translucent_sidebar);
         assert_eq!(settings.favorite_models, vec!["prov:model".to_string()]);
         assert_eq!(settings.providers.len(), 1);
         assert_eq!(settings.providers[0].id, "keep-me");

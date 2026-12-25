@@ -9,8 +9,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use flate2::read::GzDecoder;
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_RANGE, RANGE, USER_AGENT};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -41,8 +39,6 @@ const DOWNLOAD_USER_AGENT: &str =
 pub const ONNX_RUNTIME_FILE_NAME: &str = "libonnxruntime.dylib";
 #[cfg(target_os = "windows")]
 pub const ONNX_RUNTIME_FILE_NAME: &str = "onnxruntime.dll";
-#[cfg(target_os = "linux")]
-pub const ONNX_RUNTIME_FILE_NAME: &str = "libonnxruntime.so";
 #[cfg(target_os = "windows")]
 const PROVIDERS_SHARED_NAME: &str = "onnxruntime_providers_shared.dll";
 
@@ -243,30 +239,6 @@ const RUNTIME: ModelFile = ModelFile {
         package: RUNTIME_PACKAGE,
         entry: "runtimes/osx-x64/native/libonnxruntime.dylib",
     },
-};
-
-#[cfg(target_os = "linux")]
-const LINUX_RUNTIME_PACKAGE: NativePackage = NativePackage {
-    cache_key: "onnxruntime-linux-x64-1.24.4.tgz",
-    url: "https://github.com/microsoft/onnxruntime/releases/download/v1.24.4/onnxruntime-linux-x64-1.24.4.tgz",
-    size: 8_155_822,
-    sha256: "3a211fbea252c1e66290658f1b735b772056149f28321e71c308942cdb54b747",
-};
-#[cfg(target_os = "linux")]
-const RUNTIME_SOURCE: ModelSource = ModelSource::Archive {
-    package: LINUX_RUNTIME_PACKAGE,
-    // 归档里 lib/libonnxruntime.so 是符号链接(.so -> .so.1 -> .so.1.24.4),
-    // 按后缀抽条目只会拿到空链接体,所以直接抽真实文件,
-    // 安装时由 relative_path 落为 libonnxruntime.so。
-    entry: "lib/libonnxruntime.so.1.24.4",
-};
-#[cfg(target_os = "linux")]
-const RUNTIME: ModelFile = ModelFile {
-    component_id: "onnx-runtime",
-    relative_path: ONNX_RUNTIME_FILE_NAME,
-    installed_size: 22_159_232,
-    installed_sha256: "d132535d051344ff5c64c9c200004150559049a81ed330eb4422c1962fb6b7e4",
-    source: RUNTIME_SOURCE,
 };
 
 #[cfg(target_os = "windows")]
@@ -1198,42 +1170,12 @@ fn retry_delay(attempt: u8) -> Duration {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn extract_archive_entry(
-    archive_path: &Path,
-    entry_suffix: &str,
-    output: &Path,
-) -> Result<(), String> {
-    let archive_file = std::fs::File::open(archive_path).map_err(|e| e.to_string())?;
-    let reader = GzDecoder::new(archive_file);
-    let mut archive = tar::Archive::new(reader);
-    for entry in archive.entries().map_err(|e| e.to_string())? {
-        let mut entry = entry.map_err(|e| e.to_string())?;
-        if entry
-            .path()
-            .map_err(|e| e.to_string())?
-            .to_string_lossy()
-            .ends_with(entry_suffix)
-        {
-            let mut file = std::fs::File::create(output).map_err(|e| e.to_string())?;
-            std::io::copy(&mut entry, &mut file).map_err(|e| e.to_string())?;
-            return Ok(());
-        }
-    }
-    Err(format!("{entry_suffix} not found in archive"))
-}
-
-#[cfg(target_os = "windows")]
-fn extract_archive_entry(
-    archive_path: &Path,
-    entry_suffix: &str,
-    output: &Path,
-) -> Result<(), String> {
+fn extract_archive_entry(archive_path: &Path, entry: &str, output: &Path) -> Result<(), String> {
     let archive_file = std::fs::File::open(archive_path).map_err(|e| e.to_string())?;
     let mut archive = zip::ZipArchive::new(archive_file).map_err(|e| e.to_string())?;
     let mut entry = archive
-        .by_name(entry_suffix)
-        .map_err(|e| format!("{entry_suffix}: {e}"))?;
+        .by_name(entry)
+        .map_err(|e| format!("{entry}: {e}"))?;
     let mut file = std::fs::File::create(output).map_err(|e| e.to_string())?;
     std::io::copy(&mut entry, &mut file).map_err(|e| e.to_string())?;
     Ok(())
@@ -1370,12 +1312,7 @@ mod tests {
     #[test]
     fn pack_size_deduplicates_shared_archives() {
         let files = rapidocr_pack(OcrModelTier::High);
-        // Linux 用发行包(tgz)、macOS/Windows 用 NuGet 包；两者都通过 NativePackage 描述。
-        #[cfg(target_os = "linux")]
-        let runtime_package_size = LINUX_RUNTIME_PACKAGE.size;
-        #[cfg(not(target_os = "linux"))]
-        let runtime_package_size = RUNTIME_PACKAGE.size;
-        let expected = runtime_package_size
+        let expected = RUNTIME_PACKAGE.size
             + HIGH_DET.source.size()
             + HIGH_REC.source.size()
             + HIGH_KEYS.source.size();

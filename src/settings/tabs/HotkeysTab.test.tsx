@@ -159,7 +159,7 @@ describe('HotkeysTab', () => {
         chatHotkey: 'Alt+1',
         closeChatHotkey: 'Alt+3',
       } as never),
-      hotkeyConflicts: { main: { kind: 'app', partner: 'chat' }, chat: { kind: 'app', partner: 'main' } },
+      hotkeyConflicts: { main: 'chat', chat: 'main' },
     })
     await userEvent.click(screen.getByRole('button', { name: t.hotkeyCheckConflicts }))
     expect(screen.getByText(t.hotkeyCheckFound.replace('{count}', '1'))).toBeTruthy()

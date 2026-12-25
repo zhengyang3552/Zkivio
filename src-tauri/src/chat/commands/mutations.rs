@@ -238,6 +238,43 @@ pub(super) fn prepare_reply_with_model(
     })
 }
 
+fn bind_reply_sibling(message: &mut ChatMessage, group_id: &str, provider_id: &str, model: &str) {
+    let (provider, model) = assistant_arm_key(message, provider_id, model);
+    message.group_id = Some(group_id.to_owned());
+    message.provider_id = Some(provider);
+    message.model = Some(model);
+}
+
+/// A first alternative can be interrupted before its original answer receives a group ID.
+/// Restrict recovery to the same contiguous siblings validated when the run began.
+pub(crate) fn restore_added_model_group(
+    messages: &mut [ChatMessage],
+    group: &crate::chat::protocol::ChatRunRecoveryMetadata,
+    provider_id: &str,
+    model: &str,
+) -> Option<usize> {
+    let end = messages
+        .iter()
+        .rposition(|message| !is_subagent_report(message))?
+        + 1;
+    let start = end.checked_sub(group.arm_index as usize)?;
+    let siblings = &mut messages[start..end];
+    if siblings.iter().any(|message| {
+        message.role != "assistant"
+            || is_subagent_report(message)
+            || message
+                .group_id
+                .as_deref()
+                .is_some_and(|id| !id.is_empty() && id != group.group_id)
+    }) {
+        return None;
+    }
+    for sibling in siblings {
+        bind_reply_sibling(sibling, &group.group_id, provider_id, model);
+    }
+    Some(end)
+}
+
 pub(super) fn apply_reply_with_model_result(
     conversation: &mut Conversation,
     prep: &ReplyWithModelPrep,
@@ -249,25 +286,12 @@ pub(super) fn apply_reply_with_model_result(
             .iter_mut()
             .find(|item| item.id == *sibling_id)
         {
-            existing.group_id = Some(prep.group_id.clone());
-            if existing
-                .provider_id
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or("")
-                .is_empty()
-            {
-                existing.provider_id = Some(conversation.provider_id.clone());
-            }
-            if existing
-                .model
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or("")
-                .is_empty()
-            {
-                existing.model = Some(conversation.model.clone());
-            }
+            bind_reply_sibling(
+                existing,
+                &prep.group_id,
+                &conversation.provider_id,
+                &conversation.model,
+            );
         }
     }
     let new_id = message.id.clone();
@@ -458,6 +482,7 @@ pub(crate) async fn chat_regenerate_message(
 ) -> Result<serde_json::Value, String> {
     // Busy 拒绝：该会话仍有任意一条 run 在跑时不允许再触发重新生成。
     // 原子哨兵预留关闭 TOCTOU 窗口；per-run 槽位 / generation 在 `complete_assistant_reply` 内注册。
+    crate::chat::draft_journal::ensure_run_can_start(&app, &conversation_id)?;
     let Some(send_reservation) = ChatSendReservation::try_acquire(state.inner(), &conversation_id)
     else {
         return Ok(serde_json::json!({
@@ -468,10 +493,7 @@ pub(crate) async fn chat_regenerate_message(
     let interruption_epoch = send_reservation.interruption_epoch();
 
     let repository = crate::chat::repository::repository(&app);
-    let mut snapshot = repository
-        .get(&app, &conversation_id)
-        .await
-        .map_err(crate::chat::repository::repository_error)?;
+    let mut snapshot = crate::bots::load_conversation_for_turn(&app, &conversation_id).await?;
     let mut attempt = 0;
     let mut warning = None;
     let mut conversation = loop {
@@ -1027,7 +1049,6 @@ pub(crate) async fn fork_conversation_snapshot(
         additional_directories: source.additional_directories.clone(),
         thinking_level: source.thinking_level.clone(),
         web_search_mode: source.web_search_mode,
-        web_search_providers: source.web_search_providers,
         reply_models: source.reply_models.clone(),
         group_selections,
         forked_from: Some(ForkOrigin {
@@ -1719,9 +1740,10 @@ pub(crate) async fn chat_update_conversation(
     thinking_level: Option<String>,
     web_search_mode: Option<String>,
     reply_models: Option<Vec<crate::chat::ModelRef>>,
-    // 会话级搜索/Fetch 供应商覆盖：传 `{provider, fetchProvider}` 设置，两个都为空则清除（回退设置）。
-    web_search_providers: Option<crate::chat::types::WebSearchProviderOverride>,
 ) -> Result<serde_json::Value, String> {
+    if provider_id.is_some() || model.is_some() || thinking_level.is_some() {
+        crate::bots::apply_runtime_before_topic_edit(&app, &conversation_id).await?;
+    }
     let pauses_goal = project_id.is_some()
         || set_id.is_some()
         || provider_id.is_some()
@@ -1910,9 +1932,6 @@ pub(crate) async fn chat_update_conversation(
                     "third_party" => Some(WebSearchMode::ThirdParty),
                     _ => None,
                 };
-            }
-            if let Some(overrides) = web_search_providers {
-                conversation.web_search_providers = overrides.normalized();
             }
             if let Some(reply_models) = reply_models {
                 // 多模型一问多答（决策 D2/D4）：持久化会话级多答模型集。去重（provider+model）、
@@ -2332,6 +2351,7 @@ pub(crate) async fn chat_reply_with_model(
     model: String,
     group_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
+    crate::chat::draft_journal::ensure_run_can_start(&app, &conversation_id)?;
     let Some(send_reservation) = ChatSendReservation::try_acquire(state.inner(), &conversation_id)
     else {
         return Ok(serde_json::json!({
@@ -2342,10 +2362,7 @@ pub(crate) async fn chat_reply_with_model(
     let interruption_epoch = send_reservation.interruption_epoch();
 
     let repository = crate::chat::repository::repository(&app);
-    let mut conversation = repository
-        .get(&app, &conversation_id)
-        .await
-        .map_err(crate::chat::repository::repository_error)?;
+    let mut conversation = crate::bots::load_conversation_for_turn(&app, &conversation_id).await?;
     let prep = match prepare_reply_with_model(
         &conversation,
         &message_id,
@@ -2437,7 +2454,7 @@ pub(crate) async fn chat_reply_with_model(
         provider_id.trim().to_string(),
         model.trim().to_string(),
     );
-    let _arm_guard = arm.register(&app, &conversation_id, conversation.revision);
+    let _arm_guard = arm.register(&app, &arm_conversation)?;
     let run_entry = agent_run_entry_label(crate::chat::agent::AgentRunEntry::Send);
     let _bot_activity = arm_conversation
         .bot_id
@@ -2479,6 +2496,7 @@ pub(crate) async fn chat_reply_with_model(
     let outcome = arm.normalize_outcome(outcome, run_entry, user_skill_id.as_deref());
     let history = outcome.history;
     let Some(produced) = outcome.message else {
+        crate::chat::protocol::close_committed_run_journal(&app, &conversation_id, &arm.message_id);
         crate::chat::protocol::finish_run(
             &app,
             &arm.run_id,
@@ -2522,16 +2540,19 @@ pub(crate) async fn chat_reply_with_model(
                 &model,
                 Some(&group_id_for_apply),
             )?;
-            if let Some(history) = history {
+            let compaction = if let Some(history) = history {
                 super::messages::commit_reply_history(
                     app_ref,
                     latest,
                     &produced.id,
                     history,
                     false,
-                )?;
-            }
+                )?
+            } else {
+                Default::default()
+            };
             apply_reply_with_model_result(latest, &prep, produced)?;
+            compaction.apply(latest);
             if !latest.agent_runtime.is_external() {
                 super::context::invalidate_context_measurement(state_ref, latest);
             }
@@ -2554,6 +2575,7 @@ pub(crate) async fn chat_reply_with_model(
         Err(error) => return Err(crate::chat::repository::repository_error(error)),
     };
 
+    crate::chat::protocol::close_committed_run_journal(&app, &conversation_id, &arm.message_id);
     emit_chat_context_state(&app, &latest.id, latest.revision, &latest.context_state);
 
     crate::chat::protocol::finish_run(&app, &arm.run_id, &outcome_label, &content, latest.revision);

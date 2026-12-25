@@ -1,13 +1,6 @@
 import type { BackgroundTaskInfo } from '../api/tauri'
-import type { Lang } from '../components/i18n'
 
-export function formatTaskElapsed(secs: number, lang: Lang = 'en'): string {
-  if (lang === 'zh') {
-    if (secs < 60) return `${secs} 秒`
-    const m = Math.floor(secs / 60)
-    const s = secs % 60
-    return s > 0 ? `${m} 分 ${s} 秒` : `${m} 分`
-  }
+export function formatTaskElapsed(secs: number): string {
   if (secs < 60) return `${secs}s`
   const m = Math.floor(secs / 60)
   const s = secs % 60

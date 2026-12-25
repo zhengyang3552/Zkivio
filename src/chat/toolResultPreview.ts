@@ -6,13 +6,6 @@ function compact(text: string, max: number): string {
   return `${cleaned.slice(0, max).trimEnd()}…`
 }
 
-/** 命令输出按行保留：只裁长度，不把换行压成空格（否则多行输出会被读成一行）。 */
-function clampText(text: string, max: number): string {
-  const trimmed = text.trim()
-  if (trimmed.length <= max) return trimmed
-  return `${trimmed.slice(0, max).trimEnd()}…`
-}
-
 function jsonBody(text: string): string | null {
   const trimmed = text.trim()
   const body = trimmed.startsWith('stdout:') ? trimmed.slice('stdout:'.length).trim() : trimmed
@@ -20,11 +13,10 @@ function jsonBody(text: string): string | null {
   return body
 }
 
-export function formatToolResultPreview(raw: string, max = 4000): string {
+export function formatToolResultPreview(raw: string, max = 220): string {
   if (!raw.trim()) return ''
   const body = jsonBody(raw)
-  // 非 JSON（命令 stdout / 文件内容）保留换行与缩进，按原样展示。
-  if (!body) return clampText(raw, max)
+  if (!body) return compact(raw, max)
 
   try {
     const parsed = JSON.parse(body) as Record<string, unknown>
@@ -59,5 +51,5 @@ export function formatToolResultPreview(raw: string, max = 4000): string {
     // fall through
   }
 
-  return clampText(raw, max)
+  return compact(raw, max)
 }
