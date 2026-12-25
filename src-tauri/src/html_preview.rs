@@ -9,6 +9,9 @@ const MAX_HTML_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PREVIEWS: usize = 32;
 const PREVIEW_TTL: Duration = Duration::from_secs(3600);
 pub(crate) const PREVIEW_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' https:; style-src 'unsafe-inline' https:; img-src https: data: blob:; font-src https: data:; connect-src https:; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; sandbox allow-scripts";
+/// SEP-1865 default-deny CSP for MCP Apps that omit `_meta.ui.csp`.
+/// Disallows outbound network connections and remote resources unless explicitly allowlisted.
+pub(crate) const MCP_APP_DEFAULT_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; sandbox allow-scripts allow-forms";
 // Frame height follows the page, so the page never scrolls itself below the 20000px fit cap: a classic (WebView2) scrollbar would narrow the page and change its height mid-measure.
 const BOOTSTRAP: &str = include_str!("html_preview_bootstrap.html");
 
@@ -256,12 +259,41 @@ fn sanitize_csp_domains(values: Option<&serde_json::Value>) -> Vec<String> {
         {
             continue;
         }
-        // Accept exact HTTPS origins and wildcard subdomain patterns like https://*.example.com.
-        let host_probe = raw.replacen("https://*.", "https://wildcard.", 1);
+        let is_wildcard = raw.starts_with("https://*.");
+        if is_wildcard {
+            // Wildcards must have a concrete parent domain with at least one dot (e.g. `https://*.example.com`)
+            // and no additional wildcard characters.
+            let after = &raw["https://*.".len()..];
+            let host_only = after.split(['/', ':', '?', '#']).next().unwrap_or_default();
+            if host_only.is_empty()
+                || !host_only.contains('.')
+                || host_only.starts_with('.')
+                || host_only.ends_with('.')
+                || host_only.contains('*')
+                || after.contains('*')
+            {
+                continue;
+            }
+        } else if raw.contains('*') {
+            // Reject bare wildcards like `https://*` or wildcards in paths/ports.
+            continue;
+        }
+        // Accept exact HTTPS origins and validated wildcard subdomain patterns.
+        let host_probe = if is_wildcard {
+            raw.replacen("https://*.", "https://wildcard.", 1)
+        } else {
+            raw.to_string()
+        };
         let Ok(parsed) = reqwest::Url::parse(&host_probe) else {
             continue;
         };
-        if parsed.scheme() != "https" || parsed.host_str().is_none() {
+        if parsed.scheme() != "https"
+            || parsed.host_str().is_none()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
             continue;
         }
         if !out.iter().any(|existing| existing == raw) {
@@ -272,10 +304,11 @@ fn sanitize_csp_domains(values: Option<&serde_json::Value>) -> Vec<String> {
 }
 
 /// Builds a strict CSP for a SEP-1865 MCP App resource from its optional `_meta.ui.csp`.
-/// Always enforces `sandbox allow-scripts` without `allow-same-origin` or `ipc:`.
+/// Defaults to deny-all outbound network access when `_meta.ui.csp` is omitted.
+/// Always enforces `sandbox allow-scripts allow-forms` without `allow-same-origin` or `ipc:`.
 pub(crate) fn build_mcp_app_csp(csp_meta: Option<&serde_json::Value>) -> String {
     let Some(meta) = csp_meta.and_then(serde_json::Value::as_object) else {
-        return PREVIEW_CSP.to_string();
+        return MCP_APP_DEFAULT_CSP.to_string();
     };
     let connect = sanitize_csp_domains(meta.get("connectDomains"));
     let resources = sanitize_csp_domains(meta.get("resourceDomains"));
@@ -304,7 +337,7 @@ pub(crate) fn build_mcp_app_csp(csp_meta: Option<&serde_json::Value>) -> String 
     };
 
     format!(
-        "default-src 'none'; script-src 'unsafe-inline'{resource_sources}; style-src 'unsafe-inline'{resource_sources}; img-src data: blob:{resource_sources}; font-src data:{resource_sources}; media-src data: blob:{resource_sources}; connect-src {connect_src}; frame-src {frame_src}; object-src 'none'; base-uri {base_uri}; form-action 'none'; sandbox allow-scripts"
+        "default-src 'none'; script-src 'unsafe-inline'{resource_sources}; style-src 'unsafe-inline'{resource_sources}; img-src data: blob:{resource_sources}; font-src data:{resource_sources}; media-src data: blob:{resource_sources}; connect-src {connect_src}; frame-src {frame_src}; object-src 'none'; base-uri {base_uri}; form-action 'none'; sandbox allow-scripts allow-forms"
     )
 }
 
@@ -344,8 +377,15 @@ pub(crate) fn create_rendered_preview(html: String) -> Result<(String, String), 
 fn register_preview(html: String, csp: Option<String>) -> Result<String, String> {
     let mut previews = previews().lock().map_err(|_| "HTML preview unavailable")?;
     previews.retain(|_, preview| preview.created.elapsed() < PREVIEW_TTL);
-    if previews.len() >= MAX_PREVIEWS {
-        return Err("Too many HTML previews are open".into());
+    while previews.len() >= MAX_PREVIEWS {
+        let Some(oldest_id) = previews
+            .iter()
+            .min_by_key(|(_, preview)| preview.created)
+            .map(|(id, _)| id.clone())
+        else {
+            break;
+        };
+        previews.remove(&oldest_id);
     }
     let id = uuid::Uuid::new_v4().to_string();
     previews.insert(
@@ -669,5 +709,56 @@ mod tests {
             csp
         );
         super::release_html_preview(id);
+    }
+
+    #[test]
+    fn mcp_app_csp_defaults_to_deny_all_and_rejects_broad_wildcards() {
+        let default_csp = super::build_mcp_app_csp(None);
+        assert!(default_csp.contains("connect-src 'none';"));
+        assert!(default_csp.contains("script-src 'unsafe-inline';"));
+        assert!(default_csp.contains("frame-src 'none';"));
+        assert!(default_csp.contains("sandbox allow-scripts allow-forms"));
+        assert!(!default_csp.contains("connect-src https:"));
+        assert!(!default_csp.contains("allow-same-origin"));
+
+        let filtered = super::build_mcp_app_csp(Some(&serde_json::json!({
+            "connectDomains": [
+                "https://*",
+                "https://*.",
+                "https://*.com",
+                "https://user:pass@api.example.com",
+                "https://api.example.com?foo=bar",
+                "https://ok.example.com"
+            ],
+            "resourceDomains": [
+                "https://*.cdn.example.com",
+                "https://*.*.example.com"
+            ]
+        })));
+        assert!(
+            filtered.contains("connect-src https://ok.example.com;"),
+            "{filtered}"
+        );
+        assert!(
+            filtered.contains("script-src 'unsafe-inline' https://*.cdn.example.com;"),
+            "{filtered}"
+        );
+        assert!(!filtered.contains("https://* "));
+        assert!(!filtered.contains("https://*.com"));
+        assert!(!filtered.contains("user:pass"));
+    }
+
+    #[test]
+    fn register_preview_evicts_oldest_when_at_capacity() {
+        let mut created = Vec::new();
+        for idx in 0..=super::MAX_PREVIEWS {
+            let id = super::create_html_preview(format!("<p>preview-{idx}</p>"))
+                .expect("creating preview beyond cap must evict oldest instead of failing");
+            created.push(id);
+        }
+        assert!(super::previews().lock().unwrap().len() <= super::MAX_PREVIEWS);
+        for id in created {
+            super::release_html_preview(id);
+        }
     }
 }

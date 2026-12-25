@@ -1,6 +1,6 @@
 import { useEffect, useState, useSyncExternalStore } from 'react'
 import { canUseHostDialogs, entityInvokeFor, listen } from '../../api/environmentIpc'
-import { environmentView, subscribeEnvironmentView } from '../../api/environmentView'
+import { environmentReadScope, environmentView, subscribeEnvironmentView, subscribeReadScope } from '../../api/environmentView'
 import { isRemoteWebSession } from '../../api/remoteBridge'
 
 export function isEmbeddedDock() {
@@ -14,9 +14,10 @@ const inflight = new Map<string, Promise<Rights>>()
 
 // This only controls affordances. The host authenticates every individual operation.
 export function useDockCapabilities(workdir: string) {
+  const session = useSyncExternalStore(subscribeReadScope, environmentReadScope)
   const owner = useSyncExternalStore(subscribeEnvironmentView, environmentView, environmentView)
   const local = isEmbeddedDock()
-  const key = JSON.stringify([owner.revision, workdir])
+  const key = JSON.stringify([owner.revision, session, workdir])
   const [result, setResult] = useState<{ key: string; rights: Rights }>()
   useEffect(() => {
     if (local || !workdir) return
@@ -34,7 +35,7 @@ export function useDockCapabilities(workdir: string) {
         inflight.set(key, request)
       }
       void request.then(rights => {
-        if (!disposed && owner === environmentView()) setResult({ key, rights })
+        if (!disposed && owner === environmentView() && session === environmentReadScope()) setResult({ key, rights })
       })
     }
     refresh()
@@ -47,7 +48,7 @@ export function useDockCapabilities(workdir: string) {
       window.removeEventListener('online', refresh)
       void stop.then(unlisten => unlisten?.())
     }
-  }, [local, key, workdir, owner])
+  }, [local, key, workdir, owner, session])
   const current = local ? embedded : result?.key === key ? result.rights : undefined
   return { ...(current ?? unavailable), loading: !!workdir && !current }
 }

@@ -13,8 +13,8 @@ pub use policy::*;
 use serde_json::Value;
 pub use summary::{
     auto_compact_budget, fit_output_tokens, hard_context_limit, has_compactable_history,
-    request_context_budget, summarize_history, MIN_REQUEST_OUTPUT_TOKENS, PERSISTED_SUMMARY_PREFIX,
-    SUMMARY_OUTPUT_TOKENS,
+    request_context_budget, summarize_history, summarize_history_with_budget,
+    MIN_REQUEST_OUTPUT_TOKENS, PERSISTED_SUMMARY_PREFIX, SUMMARY_OUTPUT_TOKENS,
 };
 #[doc(hidden)]
 pub use summary::{
@@ -52,6 +52,10 @@ impl SummaryOptions {
         }
     }
 }
+
+/// The budget-aware planner reports a safe, typed failure. No provider payload
+/// or partial summary needs to cross the boundary to the UI.
+pub type SummaryResult = Result<Option<(CompactionPlan, String)>, crate::model::ModelErrorKind>;
 
 pub enum CompactOutcome {
     Compacted(CompactionPlan, String),

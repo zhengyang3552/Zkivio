@@ -3,34 +3,33 @@
 //! - OAuth2 `getAppAccessToken` with automatic refresh 60s before expiry (`Authorization: QQBot {token}`).
 //! - WebSocket Gateway v2: OpCode 10 Hello -> OpCode 2 Identify (`GROUP_AND_C2C_EVENT = 1 << 25`)
 //!   -> OpCode 0 READY + OpCode 1 Heartbeat + OpCode 6 Resume on reconnect.
-//! - Handles `C2C_MESSAGE_CREATE` and `GROUP_AT_MESSAGE_CREATE` with attachment downloads.
+//! - Handles private messages, group messages and group mentions with attachment downloads.
 //! - Replies via `/v2/users/{openid}/messages` & `/v2/groups/{group_openid}/messages` with incrementing `msg_seq`.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, SystemTime};
 
 use aes_gcm::{
     aead::{Aead, KeyInit},
     Aes256Gcm, Nonce,
 };
 use base64::Engine as _;
-use futures::{SinkExt, StreamExt};
+use futures::StreamExt;
 use parking_lot::Mutex as SyncMutex;
 use rand::RngCore;
 use reqwest::StatusCode;
 use serde_json::{json, Value};
-use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, Mutex};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    platform_https_url, read_response_bytes_limited, save_inbox_media,
-    ws::{backoff_delay, connect_wss},
+    platform_https_url, read_response_bytes_limited, save_pending_attachment,
+    ws::{self, backoff_delay, connect_wss},
     AdapterEvent, BoxFuture, ChannelRuntimeContext, ImOutboundClient, StreamHandle,
     IM_MAX_ATTACHMENT_BYTES, UNREDIRECTED_HTTP,
 };
@@ -50,12 +49,14 @@ const QQ_QR_CONNECT_BASE: &str = "https://q.qq.com/qqbot/openclaw/connect.html";
 /// `GROUP_AND_C2C_EVENT` intent bitmask (`1 << 25 = 33554432`).
 const INTENT_GROUP_AND_C2C: u64 = 1 << 25;
 const MSG_SEQ_CAPACITY: usize = 1024;
-const QQ_MAX_INLINE_MEDIA_BYTES: usize = 10 * 1024 * 1024;
+const QQ_DIRECT_UPLOAD_BYTES: usize = 5 * 1024 * 1024;
+const QQ_IMAGE_SOFT_LIMIT: usize = 20 * 1024 * 1024;
+const QQ_MD5_PREFIX_BYTES: usize = 10_002_432;
 const INVALID_ACCESS_TOKEN: i64 = 11244;
 
 struct CachedQqToken {
     token: String,
-    expires_at: Instant,
+    expires_at: SystemTime,
 }
 
 struct QqOutbound {
@@ -110,7 +111,7 @@ impl MsgSequences {
 }
 
 fn qq_error_code(data: &Value) -> Option<i64> {
-    ["err_code", "code"].iter().find_map(|field| {
+    ["err_code", "code", "biz_code"].iter().find_map(|field| {
         let value = data.get(field)?;
         value
             .as_i64()
@@ -121,6 +122,7 @@ fn qq_error_code(data: &Value) -> Option<i64> {
 
 enum QqRequestError {
     Request(String),
+    Unconfirmed(String),
     Rejected {
         operation: &'static str,
         status: StatusCode,
@@ -133,6 +135,7 @@ impl fmt::Display for QqRequestError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Request(message) => f.write_str(message),
+            Self::Unconfirmed(message) => f.write_str(message),
             Self::Rejected {
                 operation,
                 status,
@@ -148,6 +151,20 @@ impl fmt::Display for QqRequestError {
 }
 
 impl QqRequestError {
+    fn uncertain(&self) -> bool {
+        matches!(self, Self::Unconfirmed(_))
+            || matches!(self, Self::Rejected { status, .. }
+            if *status == StatusCode::REQUEST_TIMEOUT || status.is_server_error())
+    }
+
+    fn delivery_error(&self) -> String {
+        if self.uncertain() {
+            super::uncertain_delivery(self)
+        } else {
+            self.to_string()
+        }
+    }
+
     fn message_rejection(&self) -> Option<(Option<i64>, &str)> {
         match self {
             Self::Rejected {
@@ -157,6 +174,7 @@ impl QqRequestError {
                 ..
             } if (status.is_success() || status.is_client_error())
                 && *status != StatusCode::UNAUTHORIZED
+                && *status != StatusCode::REQUEST_TIMEOUT
                 && *status != StatusCode::TOO_MANY_REQUESTS
                 && *code != Some(INVALID_ACCESS_TOKEN) =>
             {
@@ -200,13 +218,87 @@ impl QqRequestError {
     }
 }
 
-fn qq_media_type(path: &Path) -> u8 {
-    let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
-    match extension.to_ascii_lowercase().as_str() {
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" => 1,
-        "mp4" => 2,
+fn qq_media_info(path: &Path, bytes: &[u8]) -> (u8, String) {
+    use image::ImageFormat;
+    let mime = super::media_mime(path, bytes);
+    let mut name =
+        std::path::PathBuf::from(path.file_name().unwrap_or_else(|| "attachment".as_ref()));
+    let kind = match ImageFormat::from_mime_type(&mime) {
+        Some(
+            format @ (ImageFormat::Jpeg
+            | ImageFormat::Png
+            | ImageFormat::Bmp
+            | ImageFormat::Gif
+            | ImageFormat::WebP),
+        ) => {
+            if ImageFormat::from_path(&name).ok() != Some(format) {
+                name.set_extension(format.extensions_str()[0]);
+            }
+            if bytes.len() <= QQ_IMAGE_SOFT_LIMIT {
+                1
+            } else {
+                4
+            }
+        }
+        _ if mime == "video/mp4" => 2,
         _ => 4,
+    };
+    (kind, name.to_string_lossy().into_owned())
+}
+
+fn qq_upload_url(raw: &str) -> Option<reqwest::Url> {
+    let url = platform_https_url(raw)?;
+    let host = url.host_str()?;
+    (host.ends_with(".myqcloud.com") && host.contains(".cos.")).then_some(url)
+}
+
+struct QqUploadPart {
+    index: usize,
+    url: reqwest::Url,
+    range: std::ops::Range<usize>,
+}
+
+fn qq_upload_parts(data: &Value, len: usize) -> Option<Vec<QqUploadPart>> {
+    let block = data["block_size"]
+        .as_u64()
+        .or_else(|| data["block_size"].as_str()?.parse().ok())
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| *n > 0)?;
+    let parts = data["parts"].as_array()?;
+    if parts.is_empty() || parts.len() != len.div_ceil(block) {
+        return None;
     }
+    let mut parts = parts
+        .iter()
+        .map(|part| {
+            let raw = part.get("index").or_else(|| part.get("part_index"))?;
+            let index = raw
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .or_else(|| raw.as_str()?.parse().ok())?;
+            let url = qq_upload_url(part["presigned_url"].as_str()?)?;
+            Some((index, url))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    parts.sort_unstable_by_key(|(index, _)| *index);
+    // The HTTP docs use zero-based indices, Tencent's Node SDK uses one-based indices.
+    let base = parts[0].0;
+    if base > 1 {
+        return None;
+    }
+    parts
+        .into_iter()
+        .enumerate()
+        .map(|(position, (index, url))| {
+            let start = position * block;
+            let end = start.saturating_add(block).min(len);
+            (index == base + position).then_some(QqUploadPart {
+                index,
+                url,
+                range: start..end,
+            })
+        })
+        .collect()
 }
 
 fn qq_stream_chunks(text: &str) -> impl Iterator<Item = String> {
@@ -222,7 +314,7 @@ impl QqOutbound {
     async fn access_token(&self) -> Result<Arc<CachedQqToken>, String> {
         let mut guard = self.token_cache.lock().await;
         if let Some(ref cached) = *guard {
-            if Instant::now() + Duration::from_secs(60) < cached.expires_at {
+            if SystemTime::now() + Duration::from_secs(60) < cached.expires_at {
                 return Ok(Arc::clone(cached));
             }
         }
@@ -263,7 +355,7 @@ impl QqOutbound {
             .unwrap_or(7200);
         let token = Arc::new(CachedQqToken {
             token: token.to_string(),
-            expires_at: Instant::now() + Duration::from_secs(expires_in),
+            expires_at: SystemTime::now() + Duration::from_secs(expires_in),
         });
         *guard = Some(Arc::clone(&token));
         Ok(token)
@@ -292,7 +384,13 @@ impl QqOutbound {
                 .send()
                 .await
                 .map_err(|e| {
-                    QqRequestError::Request(format!("{operation}失败: {}", e.without_url()))
+                    let unsent = e.is_connect() || e.is_builder();
+                    let reason = format!("{operation}失败: {}", e.without_url());
+                    if unsent {
+                        QqRequestError::Request(reason)
+                    } else {
+                        QqRequestError::Unconfirmed(reason)
+                    }
                 })?;
             let status = resp.status();
             let data: Value = if status == reqwest::StatusCode::UNAUTHORIZED {
@@ -362,12 +460,110 @@ impl QqOutbound {
             .transpose()
     }
 
+    async fn post_upload(
+        &self,
+        url: &str,
+        body: &Value,
+        operation: &'static str,
+    ) -> Result<Value, String> {
+        // Only the upload API's explicit transient rejection is retryable.
+        // Message sends and ambiguous connection failures must not be replayed.
+        let request = || self.post_json(url, body, Duration::from_secs(60), operation);
+        let mut data = match request().await {
+            Err(QqRequestError::Rejected {
+                code: Some(40093001),
+                ..
+            }) => {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                request().await
+            }
+            other => other,
+        }
+        .map_err(|err| err.to_string())?;
+        if data["data"].is_object() {
+            Ok(data["data"].take())
+        } else {
+            Ok(data)
+        }
+    }
+
+    async fn upload_parts(
+        &self,
+        target: &ImOutboundTarget,
+        name: &str,
+        kind: u8,
+        bytes: bytes::Bytes,
+    ) -> Result<String, String> {
+        use super::wechat::{lowercase_hex, media_md5_hex};
+        use ring::digest::{digest, SHA1_FOR_LEGACY_USE_ONLY};
+        let raw = bytes.clone();
+        let (md5, sha1, prefix_md5) = tokio::task::spawn_blocking(move || {
+            let md5 = media_md5_hex(&raw);
+            let sha1 = lowercase_hex(digest(&SHA1_FOR_LEGACY_USE_ONLY, &raw).as_ref());
+            let prefix_md5 = raw
+                .get(..QQ_MD5_PREFIX_BYTES)
+                .map(media_md5_hex)
+                .unwrap_or_else(|| md5.clone());
+            (md5, sha1, prefix_md5)
+        })
+        .await
+        .map_err(|_| "QQ 文件校验失败")?;
+        let request = json!({
+            "file_type": kind, "file_name": name, "file_size": bytes.len().to_string(),
+            "md5": md5, "sha1": sha1, "md5_10m": prefix_md5,
+        });
+        let timeout = Duration::from_secs(60);
+        let prepare = self.target_url(target, "upload_prepare")?;
+        let data = self
+            .post_upload(&prepare, &request, "QQ 预上传附件")
+            .await?;
+        let id = data["upload_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or("QQ 预上传响应缺少 upload_id")?;
+        let parts = qq_upload_parts(&data, bytes.len()).ok_or("QQ 分片列表或上传地址无效")?;
+        let finish = self.target_url(target, "upload_part_finish")?;
+        for QqUploadPart { index, url, range } in parts {
+            let part = bytes.slice(range);
+            let len = part.len();
+            let raw = part.clone();
+            let md5 = tokio::task::spawn_blocking(move || media_md5_hex(&raw))
+                .await
+                .map_err(|_| "QQ 分片校验失败")?;
+            // COS signs the PUT itself. Never forward QQ authorization, redirects or signed URLs in errors.
+            #[cfg(test)]
+            let url = if self.api_base.starts_with("http://127.0.0.1:")
+                && url.host_str() == Some("mock.cos.test.myqcloud.com")
+            {
+                reqwest::Url::parse(&format!("{}{}", self.api_base, url.path())).unwrap()
+            } else {
+                url
+            };
+            let response = UNREDIRECTED_HTTP
+                .get()
+                .put(url)
+                .timeout(timeout)
+                .body(part)
+                .send()
+                .await
+                .map_err(|_| "QQ 文件分片上传失败")?;
+            if !response.status().is_success() {
+                return Err(format!("QQ 文件分片上传失败 (HTTP {})", response.status()));
+            }
+            let receipt = json!({
+                "upload_id": id, "part_index": index, "block_size": len.to_string(), "md5": md5,
+            });
+            self.post_upload(&finish, &receipt, "QQ 确认分片").await?;
+        }
+        Ok(id.to_owned())
+    }
+
     async fn post_message(
         &self,
         url: &str,
         mut body: Value,
         reply: &mut PassiveReply<'_>,
-    ) -> Result<(), QqRequestError> {
+    ) -> Result<Value, QqRequestError> {
         body["msg_seq"] = json!(1);
         if let Some((id, seq)) = reply.as_ref() {
             body["msg_id"] = json!(id);
@@ -379,11 +575,9 @@ impl QqOutbound {
                 *reply = None;
                 body.as_object_mut().unwrap().remove("msg_id");
                 body["msg_seq"] = json!(1);
-                self.post_json(url, &body, timeout, "QQ 主动发送消息")
-                    .await?;
-                Ok(())
+                self.post_json(url, &body, timeout, "QQ 主动发送消息").await
             }
-            result => result.map(|_| ()),
+            result => result,
         }
     }
 
@@ -397,7 +591,7 @@ impl QqOutbound {
         for chunk in split_markdown_chunks(&formatted, ImPlatform::Qq.max_text_chars()) {
             self.post_message(url, json!({ "content": chunk, "msg_type": 0 }), reply)
                 .await
-                .map_err(|err| err.to_string())?;
+                .map_err(|err| err.delivery_error())?;
         }
         Ok(())
     }
@@ -408,11 +602,14 @@ impl QqOutbound {
         handle: Option<&StreamHandle>,
         content: &str,
         done: bool,
-    ) -> Result<(u32, Value), String> {
+    ) -> Result<(u32, Value), QqRequestError> {
         let (msg_id, seq) = self
-            .passive_reply(target)?
-            .ok_or("QQ 流式回复需要有效的 msg_id")?;
-        let url = self.target_url(target, "stream_messages")?;
+            .passive_reply(target)
+            .map_err(QqRequestError::Request)?
+            .ok_or_else(|| QqRequestError::Request("QQ 流式回复需要有效的 msg_id".into()))?;
+        let url = self
+            .target_url(target, "stream_messages")
+            .map_err(QqRequestError::Request)?;
         let mut content = content.to_owned();
         if done && !content.ends_with('\n') {
             content.push('\n');
@@ -455,11 +652,10 @@ impl QqOutbound {
             body["content_raw"] = json!(content);
             result = post(&body).await;
         }
-        result.map(|data| (msg_seq, data)).map_err(|err| {
+        result.map(|data| (msg_seq, data)).inspect_err(|err| {
             if err.markdown_not_allowed() {
                 self.markdown_enabled.store(false, Ordering::Relaxed);
             }
-            err.to_string()
         })
     }
 
@@ -512,11 +708,11 @@ impl ImOutboundClient for QqOutbound {
                 if self.supports_markdown() {
                     let body = json!({ "markdown": { "content": chunk }, "msg_type": 2 });
                     match self.post_message(&url, body, &mut reply).await {
-                        Ok(()) => continue,
+                        Ok(_) => continue,
                         Err(err) if err.markdown_not_allowed() => {
                             self.markdown_enabled.store(false, Ordering::Relaxed);
                         }
-                        Err(err) => return Err(err.to_string()),
+                        Err(err) => return Err(err.delivery_error()),
                     }
                 }
                 if index == 0 {
@@ -545,17 +741,25 @@ impl ImOutboundClient for QqOutbound {
             let Some(preview) = qq_stream_chunks(initial_text).next() else {
                 return Ok(None);
             };
-            let Ok((msg_seq, data)) = self.post_stream_chunk(target, None, &preview, false).await
-            else {
-                return Ok(None);
+            let platform_id = match self.post_stream_chunk(target, None, &preview, false).await {
+                Ok((seq, data)) => ["id", "stream_msg_id"].iter().find_map(|field| {
+                    let id = data.get(field)?;
+                    id.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| id.as_u64().map(|n| n.to_string()))
+                        .map(|id| format!("{seq}:{id}"))
+                }),
+                Err(error) if error.uncertain() => None,
+                Err(_) => return Ok(None),
             };
-            let stream_id = ["id", "stream_msg_id"]
-                .iter()
-                .find_map(|field| data.get(field)?.as_str().filter(|id| !id.is_empty()));
-            Ok(stream_id.map(|id| StreamHandle {
-                platform_id: format!("{msg_seq}:{id}"),
-                draft_id: 0,
-                used_fallback_message: false,
+            // After losing a receipt, a second start or a normal message
+            // containing the same prefix can duplicate the entire first bubble.
+            Ok(Some(StreamHandle {
+                platform_id: platform_id.unwrap_or_default(),
+                published_prefix: Some(preview),
+                ..Default::default()
             }))
         })
     }
@@ -567,13 +771,18 @@ impl ImOutboundClient for QqOutbound {
         full_text: &'a str,
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
+            if handle.platform_id.is_empty() {
+                return Ok(());
+            }
             let Some(preview) = qq_stream_chunks(full_text).next() else {
                 return Ok(());
             };
             handle.draft_id += 1;
             self.post_stream_chunk(target, Some(handle), &preview, false)
                 .await
-                .map(|_| ())
+                .map_err(|err| err.delivery_error())?;
+            handle.published_prefix = Some(preview);
+            Ok(())
         })
     }
 
@@ -584,6 +793,19 @@ impl ImOutboundClient for QqOutbound {
         final_text: &'a str,
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
+            let prefix = handle.published_prefix.as_deref();
+            let send_tail = async || {
+                let formatted = flatten_markdown_tables(final_text);
+                let tail = prefix
+                    .and_then(|prefix| formatted.trim_start().strip_prefix(prefix.trim()))
+                    .unwrap_or(&formatted)
+                    .trim();
+                self.send_text(target, tail).await
+            };
+            if handle.platform_id.is_empty() {
+                send_tail().await?;
+                return Err(super::uncertain_delivery("QQ 未返回流式消息 ID"));
+            }
             let mut chunks = qq_stream_chunks(final_text);
             let first = chunks.next();
             handle.draft_id += 1;
@@ -596,10 +818,10 @@ impl ImOutboundClient for QqOutbound {
                 )
                 .await
             {
-                if final_text.trim().is_empty() {
-                    return Err(err);
+                if final_text.trim().is_empty() || err.message_rejection().is_none() {
+                    return Err(err.to_string());
                 }
-                return self.send_text(target, final_text).await;
+                return send_tail().await;
             }
             for chunk in chunks {
                 self.send_text(target, &chunk).await?;
@@ -615,38 +837,22 @@ impl ImOutboundClient for QqOutbound {
         caption: Option<&'a str>,
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
-            let file = tokio::fs::File::open(file_path)
-                .await
-                .map_err(|err| format!("读取 QQ 附件失败: {err}"))?;
-            let mut bytes = Vec::new();
-            file.take(QQ_MAX_INLINE_MEDIA_BYTES as u64 + 1)
-                .read_to_end(&mut bytes)
-                .await
-                .map_err(|err| format!("读取 QQ 附件失败: {err}"))?;
-            if bytes.len() > QQ_MAX_INLINE_MEDIA_BYTES {
-                return Err("QQ 内联附件大小不能超过 10 MiB".into());
-            }
-
-            let file_type = qq_media_type(file_path);
-            let mut upload = json!({
-                "file_type": file_type,
-                "file_data": base64::engine::general_purpose::STANDARD.encode(bytes),
-                "srv_send_msg": false,
-            });
-            if file_type == 4 {
-                if let Some(name) = file_path.file_name() {
-                    upload["file_name"] = json!(name.to_string_lossy());
-                }
+            let bytes = super::read_local_media(file_path, IM_MAX_ATTACHMENT_BYTES).await?;
+            let (kind, name) = qq_media_info(file_path, &bytes);
+            let mut upload = json!({"file_type": kind, "file_name": name, "srv_send_msg": false});
+            if bytes.len() <= QQ_DIRECT_UPLOAD_BYTES {
+                upload["file_data"] =
+                    json!(base64::engine::general_purpose::STANDARD.encode(bytes));
+            } else {
+                upload["upload_id"] =
+                    json!(self.upload_parts(target, &name, kind, bytes.into()).await?);
             }
             let mut reply = self.passive_reply(target)?;
             let files_url = self.target_url(target, "files")?;
-            let data = self
-                .post_json(&files_url, &upload, Duration::from_secs(60), "QQ 上传附件")
-                .await
-                .map_err(|err| err.to_string())?;
+            let data = self.post_upload(&files_url, &upload, "QQ 上传附件").await?;
             let file_info = data["file_info"]
                 .as_str()
-                .filter(|info| !info.is_empty())
+                .filter(|info| !info.trim().is_empty())
                 .ok_or("QQ 上传附件响应缺少 file_info")?;
             let mut message = json!({
                 "msg_type": 7,
@@ -656,9 +862,19 @@ impl ImOutboundClient for QqOutbound {
                 message["content"] = json!(caption);
             }
             let messages_url = self.target_url(target, "messages")?;
-            self.post_message(&messages_url, message, &mut reply)
+            let receipt = self
+                .post_message(&messages_url, message, &mut reply)
                 .await
-                .map_err(|err| err.to_string())
+                .map_err(|err| err.delivery_error())?;
+            // msg_id refers to the incoming message, not the created media message.
+            let confirmed = [&receipt, &receipt["data"]]
+                .into_iter()
+                .flat_map(|value| [&value["id"], &value["message_id"]])
+                .any(|id| id.is_u64() || id.as_str().is_some_and(|s| !s.trim().is_empty()));
+            if !confirmed {
+                return Err(super::uncertain_delivery("QQ 未返回附件消息 ID"));
+            }
+            Ok(())
         })
     }
 
@@ -669,6 +885,19 @@ impl ImOutboundClient for QqOutbound {
     ) -> BoxFuture<'a, Result<Option<ImInboundAttachment>, String>> {
         Box::pin(async move {
             let url = validate_qq_attachment_url(&pending.url_or_key)?;
+            #[cfg(test)]
+            let url = if self.api_base.starts_with("http://127.0.0.1:")
+                && url.host_str() == Some("mock.qpic.cn")
+            {
+                reqwest::Url::parse(&format!(
+                    "{}{}",
+                    self.api_base,
+                    &url[url::Position::BeforePath..]
+                ))
+                .unwrap()
+            } else {
+                url
+            };
             let resp = UNREDIRECTED_HTTP
                 .get()
                 .get(url)
@@ -680,20 +909,27 @@ impl ImOutboundClient for QqOutbound {
                 return Err(format!("QQ 附件下载失败 (HTTP {})", resp.status()));
             }
             let bytes = read_response_bytes_limited(resp, IM_MAX_ATTACHMENT_BYTES).await?;
-            let saved = save_inbox_media(inbox_dir, &pending.file_name, &bytes).await?;
-            Ok(Some(ImInboundAttachment {
-                file_name: pending.file_name.clone(),
-                local_path: saved.to_string_lossy().into_owned(),
-                mime_type: pending.mime_type.clone(),
-            }))
+            save_pending_attachment(pending, inbox_dir, &bytes).await
         })
     }
 }
 
 fn validate_qq_attachment_url(raw: &str) -> Result<reqwest::Url, String> {
-    if !raw.starts_with("https://") {
+    // QQ sometimes omits the scheme. Only normalize bare hostnames, never an explicit URL.
+    let normalized;
+    let raw = if raw.starts_with("https://") {
+        raw
+    } else if raw.split('/').next().is_some_and(|host| {
+        host.contains('.')
+            && host
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))
+    }) {
+        normalized = format!("https://{raw}");
+        &normalized
+    } else {
         return Err("QQ 附件地址必须使用 https://".into());
-    }
+    };
     let url = platform_https_url(raw).ok_or("无效的 QQ 附件 HTTPS 地址")?;
     let trusted = url.host_str().is_some_and(|host| {
         [
@@ -813,33 +1049,49 @@ pub fn spawn(
             {
                 Ok(()) => break,
                 Err(error) => {
-                    let (status, message) = match error {
-                        SessionError::Retry(message) => (ImChannelStatus::Reconnecting, message),
+                    let (status, message, terminal) = match error {
+                        SessionError::Retry(message) => {
+                            (ImChannelStatus::Reconnecting, message, false)
+                        }
                         SessionError::Closed(code) => {
                             if non_resumable_close(code) {
                                 session_id = None;
                                 last_seq = None;
                             }
+                            let terminal = is_terminal_close(code);
                             match code {
                                 4004 => (
                                     ImChannelStatus::Error,
                                     "QQ Gateway access_token 无效 (4004)，将刷新凭证并重连".into(),
+                                    terminal,
                                 ),
                                 4914 => (
                                     ImChannelStatus::Error,
                                     "QQ 机器人已下线 (4914)，请检查开放平台状态与沙箱配置".into(),
+                                    terminal,
                                 ),
                                 4915 => (
                                     ImChannelStatus::Error,
                                     "QQ 机器人已被封禁 (4915)，请检查开放平台状态".into(),
+                                    terminal,
                                 ),
                                 _ => (
                                     ImChannelStatus::Reconnecting,
                                     format!("QQ Gateway 收到 Close 帧 (code={code})"),
+                                    terminal,
                                 ),
                             }
                         }
                     };
+                    if terminal {
+                        let _ = events_tx.send(AdapterEvent::Status {
+                            status,
+                            error: Some(message),
+                            bot_username: Some(runner_out.app_id.clone()),
+                            reconnect_attempt: 0,
+                        });
+                        return;
+                    }
                     attempt = attempt.saturating_add(1);
                     let _ = events_tx.send(AdapterEvent::Status {
                         status,
@@ -877,7 +1129,12 @@ impl From<String> for SessionError {
 }
 
 fn non_resumable_close(code: u16) -> bool {
-    matches!(code, 4004 | 4009 | 4914 | 4915)
+    // QQ Gateway v2: 4009 连接过期可 Resume；4004/4006/4007 与 4900..=4915 不可 Resume。
+    matches!(code, 4004 | 4006 | 4007 | 4900..=4915)
+}
+
+fn is_terminal_close(code: u16) -> bool {
+    matches!(code, 4914 | 4915)
 }
 
 async fn run_qq_session(
@@ -901,24 +1158,30 @@ async fn run_qq_session(
 
     let mut heartbeat_ms: u64 = 41250;
     let mut heartbeat = tokio::time::interval(Duration::from_millis(heartbeat_ms));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     heartbeat.tick().await;
     let mut heartbeat_active = false;
     let mut heartbeat_acked = true;
     let mut socket_token = None;
+    let hello_deadline = tokio::time::sleep(Duration::from_secs(15));
+    tokio::pin!(hello_deadline);
 
     loop {
         tokio::select! {
             _ = cancel.cancelled() => {
-                let _ = ws_sink.close().await;
+                ws::close_timed(&mut ws_sink).await;
                 return Ok(());
+            }
+            _ = &mut hello_deadline, if !heartbeat_active => {
+                ws::close_timed(&mut ws_sink).await;
+                return Err(SessionError::Retry("QQ Gateway 等待 Hello 超时".into()));
             }
             _ = heartbeat.tick(), if heartbeat_active => {
                 if !heartbeat_acked {
                     return Err(SessionError::Retry("QQ Gateway 心跳确认超时".into()));
                 }
                 let hb = json!({ "op": 1, "d": *last_seq });
-                ws_sink
-                    .send(WsMessage::Text(hb.to_string().into()))
+                ws::send_timed(&mut ws_sink, WsMessage::Text(hb.to_string().into()))
                     .await
                     .map_err(|e| format!("QQ Gateway 心跳发送失败: {e}"))?;
                 heartbeat_acked = false;
@@ -930,7 +1193,8 @@ async fn run_qq_session(
                 let txt = match msg.map_err(|e| format!("QQ Gateway 读取失败: {e}"))? {
                     WsMessage::Text(txt) => txt,
                     WsMessage::Ping(payload) => {
-                        ws_sink.send(WsMessage::Pong(payload)).await
+                        ws::send_timed(&mut ws_sink, WsMessage::Pong(payload))
+                            .await
                             .map_err(|e| format!("QQ Gateway 心跳响应失败: {e}"))?;
                         continue;
                     }
@@ -961,12 +1225,13 @@ async fn run_qq_session(
                         if let Some(ms) = payload.pointer("/d/heartbeat_interval").and_then(Value::as_u64) {
                             heartbeat_ms = ms.max(5000);
                             heartbeat = tokio::time::interval(Duration::from_millis(heartbeat_ms));
+                            heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                             heartbeat.tick().await;
                         }
                         heartbeat_active = true;
                         let Some(token) = cancel.run_until_cancelled(client.access_token()).await
                         else {
-                            let _ = ws_sink.close().await;
+                            ws::close_timed(&mut ws_sink).await;
                             return Ok(());
                         };
                         let token = token?;
@@ -995,8 +1260,7 @@ async fn run_qq_session(
                             })
                         };
                         socket_token = Some(token);
-                        ws_sink
-                            .send(WsMessage::Text(auth_frame.to_string().into()))
+                        ws::send_timed(&mut ws_sink, WsMessage::Text(auth_frame.to_string().into()))
                             .await
                             .map_err(|e| format!("QQ Gateway 鉴权发送失败: {e}"))?;
                     }
@@ -1042,12 +1306,11 @@ async fn run_qq_session(
                                     reconnect_attempt: 0,
                                 });
                             }
-                            "C2C_MESSAGE_CREATE" | "GROUP_AT_MESSAGE_CREATE" => {
+                            _ => {
                                 if let Some(inbound) = parse_qq_event(channel_id, event_name, &d) {
                                     let _ = events_tx.send(AdapterEvent::Inbound(inbound));
                                 }
                             }
-                            _ => {}
                         }
                     }
                     _ => {}
@@ -1057,21 +1320,86 @@ async fn run_qq_session(
     }
 }
 
+fn qq_author_name(author: &Value) -> Option<&str> {
+    ["member_nickname", "username"]
+        .into_iter()
+        .filter_map(|key| author[key].as_str())
+        .map(str::trim)
+        .find(|name| !name.is_empty())
+}
+
+fn qq_group_text(content: &str, mentions: &[Value], wait_on_bare: bool) -> String {
+    static TAG: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"<qqbot-at-user\s+id="([^"]+)"\s*/>|<@!?([^>\s]+)>"#).unwrap()
+    });
+    let names: HashMap<_, _> = mentions
+        .iter()
+        .filter_map(|user| {
+            let id = user["id"].as_str()?;
+            let label = (user["is_you"] != true)
+                .then(|| format!("@{}", qq_author_name(user).unwrap_or(id)));
+            Some((id, label))
+        })
+        .collect();
+    let tags = TAG.captures_iter(content).filter_map(|caps| {
+        let tag = caps.get(0)?;
+        let id = caps.get(1).or_else(|| caps.get(2))?.as_str();
+        Some((tag.start(), tag.end(), names.get(id)?.as_deref()))
+    });
+    super::clean_mentions(content, tags, wait_on_bare).0
+}
+
+fn qq_attachments(message: &Value) -> impl Iterator<Item = ImPendingAttachment> + '_ {
+    message["attachments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|a| a.is_object())
+        .map(|att| {
+            let field = |keys: &[&str]| {
+                keys.iter()
+                    .filter_map(|key| att[*key].as_str())
+                    .map(str::trim)
+                    .find(|value| !value.is_empty())
+            };
+            let name = field(&["filename", "name"]).unwrap_or("qq_attachment");
+            let mime = field(&["content_type", "contentType"]).map(str::to_ascii_lowercase);
+            let image = mime
+                .as_deref()
+                .is_some_and(|mime| mime.starts_with("image"))
+                || crate::chat::attachments::mime_type_for_attachment(name).starts_with("image/");
+            ImPendingAttachment {
+                file_name: name.into(),
+                mime_type: mime,
+                url_or_key: field(&["url"]).unwrap_or_default().into(),
+                aes_key: None,
+                kind: if image { "image" } else { "file" }.into(),
+                extra: Value::Null,
+            }
+        })
+}
+
 fn parse_qq_event(channel_id: &str, event_name: &str, d: &Value) -> Option<ImInboundMessage> {
-    let is_group = event_name == "GROUP_AT_MESSAGE_CREATE";
-    let msg_id = d.get("id").and_then(Value::as_str)?.to_string();
-    let text = d
-        .get("content")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let sender_id = d
-        .pointer("/author/user_openid")
-        .or_else(|| d.pointer("/author/member_openid"))
-        .or_else(|| d.pointer("/author/id"))
-        .and_then(Value::as_str)?
-        .to_string();
+    let is_group = match event_name {
+        "C2C_MESSAGE_CREATE" => false,
+        "GROUP_MESSAGE_CREATE" | "GROUP_AT_MESSAGE_CREATE" => true,
+        _ => return None,
+    };
+    let author = &d["author"];
+    if author["bot"] == true || author["is_you"] == true {
+        return None;
+    }
+    let msg_id = d["id"].as_str()?.to_owned();
+    let sender_keys = if is_group {
+        ["member_openid", "user_openid", "id"]
+    } else {
+        ["user_openid", "member_openid", "id"]
+    };
+    let sender_id = sender_keys
+        .into_iter()
+        .filter_map(|key| author[key].as_str())
+        .find(|id| !id.is_empty())?
+        .to_owned();
     let chat_id = if is_group {
         d.get("group_openid")
             .or_else(|| d.get("group_id"))
@@ -1081,34 +1409,41 @@ fn parse_qq_event(channel_id: &str, event_name: &str, d: &Value) -> Option<ImInb
         sender_id.clone()
     };
 
-    let mut pending_attachments = Vec::new();
-    if let Some(atts) = d.get("attachments").and_then(Value::as_array) {
-        for att in atts {
-            if let Some(url) = att
-                .get("url")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                pending_attachments.push(ImPendingAttachment {
-                    file_name: att
-                        .get("filename")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("qq_attachment.bin")
-                        .into(),
-                    mime_type: att
-                        .get("content_type")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    url_or_key: url.to_string(),
-                    aes_key: None,
-                    kind: "file".into(),
-                    extra: Value::Null,
-                });
-            }
+    let quote =
+        (d["message_type"] == 103 || d["message_type"] == "103").then(|| &d["msg_elements"][0]);
+    let mut pending_attachments: Vec<_> = qq_attachments(d).collect();
+    for file in quote.into_iter().flat_map(qq_attachments) {
+        if !file.url_or_key.is_empty()
+            && !pending_attachments
+                .iter()
+                .any(|current| current.url_or_key == file.url_or_key)
+        {
+            pending_attachments.push(file);
         }
     }
-    if !is_group && text.is_empty() && pending_attachments.is_empty() {
+    let quoted_text = quote
+        .and_then(|q| q["content"].as_str())
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(|text| text.chars().take(1200).collect());
+    let mentions = d["mentions"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mentioned_bot = !is_group
+        || event_name == "GROUP_AT_MESSAGE_CREATE"
+        || mentions.iter().any(|user| user["is_you"] == true);
+    let content = d["content"].as_str().unwrap_or_default();
+    let text = if is_group && !mentions.is_empty() {
+        qq_group_text(
+            content,
+            mentions,
+            pending_attachments.is_empty() && quoted_text.is_none(),
+        )
+    } else {
+        content.trim().to_owned()
+    };
+    if text.is_empty() && pending_attachments.is_empty() && !(is_group && mentioned_bot) {
         return None;
     }
 
@@ -1121,12 +1456,14 @@ fn parse_qq_event(channel_id: &str, event_name: &str, d: &Value) -> Option<ImInb
         thread_key: format!("qq:{}:{chat_id}", if is_group { "g" } else { "c" }),
         thread_id: None,
         is_group,
-        mentioned_bot: true,
+        mentioned_bot,
         is_at_all: false,
-        quoted_text: None,
-        quoted_sender: None,
+        quoted_text,
+        quoted_sender: quote
+            .and_then(|q| qq_author_name(&q["author"]))
+            .map(str::to_owned),
         sender_id,
-        sender_name: None,
+        sender_name: qq_author_name(author).map(str::to_owned),
         text,
         attachments: Vec::new(),
         reply_token: Some(msg_id),
@@ -1347,7 +1684,7 @@ fn decrypt_qq_bind_secret(encrypted_b64: &str, key_b64: &str) -> Result<String, 
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::im) mod tests {
     use super::*;
 
     fn outbound(api_base: String, markdown_enabled: bool) -> QqOutbound {
@@ -1358,16 +1695,19 @@ mod tests {
             app_secret: String::new(),
             token_cache: Mutex::new(Some(Arc::new(CachedQqToken {
                 token: "test-token".into(),
-                expires_at: Instant::now() + Duration::from_secs(3600),
+                expires_at: SystemTime::now() + Duration::from_secs(3600),
             }))),
             markdown_enabled: AtomicBool::new(markdown_enabled),
             msg_seqs: SyncMutex::default(),
         }
     }
 
-    async fn mock_qq(
+    pub(in crate::im) async fn mock_qq(
         responses: Vec<(StatusCode, Value)>,
-    ) -> (QqOutbound, mpsc::UnboundedReceiver<(String, Value)>) {
+    ) -> (
+        impl ImOutboundClient,
+        mpsc::UnboundedReceiver<(String, Value)>,
+    ) {
         use axum::{Json, Router};
         use http::{HeaderMap, Uri};
 
@@ -1375,18 +1715,51 @@ mod tests {
         let api_base = format!("http://{}", listener.local_addr().unwrap());
         let responses = Arc::new(SyncMutex::new(responses.into_iter()));
         let (tx, rx) = mpsc::unbounded_channel();
-        let app = Router::new().fallback(
-            move |uri: Uri, headers: HeaderMap, Json(body): Json<Value>| {
-                let response = responses.lock().next();
-                assert_eq!(headers["authorization"], "QQBot test-token");
-                tx.send((uri.path().to_string(), body)).unwrap();
-                async move {
-                    let (status, data) =
-                        response.unwrap_or((StatusCode::INTERNAL_SERVER_ERROR, Value::Null));
-                    (status, Json(data))
-                }
-            },
-        );
+        let parts = tx.clone();
+        let app = Router::new()
+            .route(
+                "/parts/{index}",
+                axum::routing::put(move |request: axum::extract::Request| {
+                    let parts = parts.clone();
+                    async move {
+                        assert!(!request.headers().contains_key("authorization"));
+                        let path = request.uri().path().to_owned();
+                        let bytes =
+                            axum::body::to_bytes(request.into_body(), IM_MAX_ATTACHMENT_BYTES)
+                                .await
+                                .unwrap();
+                        let md5 = super::super::wechat::media_md5_hex(&bytes);
+                        parts
+                            .send((path, json!({"size":bytes.len(),"md5":md5})))
+                            .unwrap();
+                        StatusCode::OK
+                    }
+                }),
+            )
+            .route(
+                "/redirect",
+                axum::routing::put(|request: axum::extract::Request| async move {
+                    // Drain the entire PUT before replying. Otherwise the server
+                    // may reset the connection while the client is still writing.
+                    let bytes = axum::body::to_bytes(request.into_body(), IM_MAX_ATTACHMENT_BYTES)
+                        .await
+                        .unwrap();
+                    assert_eq!(bytes.len(), QQ_DIRECT_UPLOAD_BYTES + 1);
+                    axum::response::Redirect::temporary("/parts/leak")
+                }),
+            )
+            .fallback(
+                move |uri: Uri, headers: HeaderMap, Json(body): Json<Value>| {
+                    let response = responses.lock().next();
+                    assert_eq!(headers["authorization"], "QQBot test-token");
+                    tx.send((uri.path().to_string(), body)).unwrap();
+                    async move {
+                        let (status, data) =
+                            response.unwrap_or((StatusCode::INTERNAL_SERVER_ERROR, Value::Null));
+                        (status, Json(data))
+                    }
+                },
+            );
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (outbound(api_base, true), rx)
     }
@@ -1554,6 +1927,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn numeric_stream_receipts_edit_the_preview_instead_of_sending_again() {
+        let (outbound, mut requests) = mock_qq(vec![
+            (StatusCode::OK, json!({"id":12345})),
+            (StatusCode::OK, json!({})),
+        ])
+        .await;
+        let target = target(false);
+        let stream = outbound
+            .start_stream(&target, "第一句")
+            .await
+            .unwrap()
+            .unwrap();
+        outbound
+            .finish_stream(&target, stream, "第一句。第二句。")
+            .await
+            .unwrap();
+        let (start, first) = requests.try_recv().unwrap();
+        let (finish, last) = requests.try_recv().unwrap();
+        assert_eq!(start, "/v2/users/recipient/stream_messages");
+        assert_eq!(start, finish);
+        assert_eq!(first["msg_seq"], last["msg_seq"]);
+        assert_eq!(last["stream_msg_id"], "12345");
+        assert_eq!(last["input_state"], 10);
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn stream_permission_denials_allow_regular_reply_delivery() {
         let permission_denied = (
             StatusCode::FORBIDDEN,
@@ -1595,6 +1995,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lost_first_frame_receipts_never_replay_the_qq_preview() {
+        for status in [
+            StatusCode::OK,
+            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::BAD_GATEWAY,
+        ] {
+            for tail in ["", "第二句。"] {
+                let (outbound, mut requests) =
+                    mock_qq(vec![(status, json!({})), (StatusCode::OK, json!({}))]).await;
+                let target = target(false);
+                let mut handle = outbound
+                    .start_stream(&target, "第一句。")
+                    .await
+                    .unwrap()
+                    .unwrap();
+                outbound
+                    .update_stream(&target, &mut handle, "第一句。第")
+                    .await
+                    .unwrap();
+                let error = outbound
+                    .finish_stream(&target, handle, &format!("第一句。{tail}"))
+                    .await
+                    .unwrap_err();
+                assert!(super::super::is_uncertain_delivery(&error));
+                assert!(requests.try_recv().unwrap().0.ends_with("/stream_messages"));
+                if !tail.is_empty() {
+                    let (url, data) = requests.try_recv().unwrap();
+                    assert!(url.ends_with("/messages"));
+                    assert_eq!(data["markdown"]["content"], tail);
+                }
+                assert!(requests.try_recv().is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn qq_text_distinguishes_lost_receipts_from_definite_rejections() {
+        let (outbound, requests) = mock_qq(vec![
+            (StatusCode::REQUEST_TIMEOUT, json!({})),
+            (StatusCode::FORBIDDEN, json!({"code":50056})),
+            (StatusCode::BAD_GATEWAY, json!({})),
+            (StatusCode::BAD_REQUEST, json!({"message":"invalid"})),
+        ])
+        .await;
+        for (count, uncertain) in [(1, true), (3, true), (4, false)] {
+            let error = outbound
+                .send_text(&target(true), "第一句")
+                .await
+                .unwrap_err();
+            assert_eq!(super::super::is_uncertain_delivery(&error), uncertain);
+            assert_eq!(requests.len(), count);
+        }
+    }
+
+    #[tokio::test]
+    async fn qq_timeout_finishing_a_stream_does_not_publish_a_second_message() {
+        let (outbound, mut requests) = mock_qq(vec![
+            (StatusCode::OK, json!({"id":"stream"})),
+            (StatusCode::REQUEST_TIMEOUT, json!({})),
+            (StatusCode::OK, json!({})),
+        ])
+        .await;
+        let target = target(false);
+        let stream = outbound
+            .start_stream(&target, "第一句")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(outbound
+            .finish_stream(&target, stream, "第一句。第二句。")
+            .await
+            .is_err());
+        assert_eq!(requests.len(), 2);
+        assert!(requests.try_recv().unwrap().0.ends_with("/stream_messages"));
+        assert!(requests.try_recv().unwrap().0.ends_with("/stream_messages"));
+    }
+
+    #[tokio::test]
+    async fn ambiguous_stream_finish_does_not_resend_the_entire_reply() {
+        let (outbound, mut requests) = mock_qq(vec![
+            (StatusCode::OK, json!({"id":"stream"})),
+            (StatusCode::BAD_GATEWAY, json!({})),
+            (StatusCode::OK, json!({})),
+        ])
+        .await;
+        let target = target(false);
+        let stream = outbound
+            .start_stream(&target, "Start")
+            .await
+            .unwrap()
+            .unwrap();
+        let result = outbound.finish_stream(&target, stream, "Complete").await;
+        assert_eq!(requests.len(), 2);
+        assert!(requests.try_recv().unwrap().0.ends_with("/stream_messages"));
+        assert!(requests.try_recv().unwrap().0.ends_with("/stream_messages"));
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
     async fn blank_final_text_closes_a_c2c_stream() {
         let (outbound, mut requests) = mock_qq(vec![
             (StatusCode::OK, json!({"id": "stream"})),
@@ -1623,11 +2122,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn qq_media_needs_its_own_message_id_and_never_retries_a_missing_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("document.pdf");
+        std::fs::write(&path, b"%PDF-1.4").unwrap();
+        for (group, receipt, accepted) in [
+            (true, json!({}), false),
+            (
+                false,
+                json!({"msg_id":"inbound","file_info":"uploaded"}),
+                false,
+            ),
+            (true, json!({"id":"sent"}), true),
+            (false, json!({"data":{"id":1234}}), true),
+        ] {
+            let (client, mut requests) = mock_qq(vec![
+                (StatusCode::OK, json!({"file_info":"uploaded"})),
+                (StatusCode::OK, receipt),
+            ])
+            .await;
+            let result = client.send_media_file(&target(group), &path, None).await;
+            if accepted {
+                result.unwrap();
+            } else {
+                assert!(super::super::is_uncertain_delivery(&result.unwrap_err()));
+            }
+            assert!(requests.try_recv().unwrap().0.ends_with("/files"));
+            assert!(requests.try_recv().unwrap().0.ends_with("/messages"));
+            assert!(requests.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
     async fn media_classifies_and_uploads_files_before_sending_rich_messages() {
         let (outbound, mut requests) = mock_qq(
             [
                 (StatusCode::OK, json!({"file_info": "uploaded"})),
-                (StatusCode::OK, json!({})),
+                (StatusCode::OK, json!({"id":"uploaded-message"})),
             ]
             .into_iter()
             .cycle()
@@ -1661,9 +2192,7 @@ mod tests {
                 .unwrap();
             assert_eq!(uploaded, std::fs::read(temp.path().join(name)).unwrap());
             assert_eq!(upload["srv_send_msg"], false);
-            if file_type == 4 {
-                assert_eq!(upload["file_name"], name);
-            }
+            assert_eq!(upload["file_name"], name);
             let (path, message) = requests.try_recv().unwrap();
             assert_eq!(path, format!("/v2/{scope}/recipient/messages"));
             let mut expected = json!({
@@ -1679,13 +2208,199 @@ mod tests {
         let oversized = temp.path().join("oversized.png");
         std::fs::File::create(&oversized)
             .unwrap()
-            .set_len(10 * 1024 * 1024 + 1)
+            .set_len(IM_MAX_ATTACHMENT_BYTES as u64 + 1)
             .unwrap();
         let error = outbound
             .send_media_file(&target(false), &oversized, None)
             .await
             .unwrap_err();
-        assert!(error.contains("10 MiB"), "{error}");
+        assert!(
+            error.contains(&IM_MAX_ATTACHMENT_BYTES.to_string()),
+            "{error}"
+        );
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn qq_upload_recognizes_image_bytes_and_supplies_matching_filenames() {
+        for (name, format, expected_name, group) in [
+            ("inline", image::ImageFormat::Png, "inline.png", false),
+            ("output.bin", image::ImageFormat::Jpeg, "output.jpg", true),
+            ("wrong.jpg", image::ImageFormat::Png, "wrong.png", true),
+        ] {
+            let (outbound, mut requests) = mock_qq(vec![
+                (StatusCode::OK, json!({"file_info":"photo"})),
+                (StatusCode::OK, json!({"id":"photo-message"})),
+            ])
+            .await;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(name);
+            image::RgbImage::from_pixel(2, 2, image::Rgb([1, 2, 3]))
+                .save_with_format(&path, format)
+                .unwrap();
+            outbound
+                .send_media_file(&target(group), &path, None)
+                .await
+                .unwrap();
+            let (url, upload) = requests.try_recv().unwrap();
+            assert!(url.ends_with("/files"));
+            assert_eq!(upload["file_type"], 1);
+            assert_eq!(upload["file_name"], expected_name);
+            assert_eq!(upload["srv_send_msg"], false);
+            assert_eq!(
+                upload["file_data"],
+                base64::engine::general_purpose::STANDARD.encode(std::fs::read(path).unwrap())
+            );
+            let (_, reply) = requests.try_recv().unwrap();
+            assert_eq!(
+                reply,
+                json!({"msg_type":7,"msg_id":"inbound","msg_seq":1,"media":{"file_info":"photo"}})
+            );
+            assert!(requests.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn qq_retries_only_an_explicit_transient_media_rejection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.pdf");
+        std::fs::write(&path, b"%PDF-1.4").unwrap();
+        let (outbound, mut requests) = mock_qq(vec![
+            (StatusCode::OK, json!({"biz_code":"40093001"})),
+            (StatusCode::OK, json!({"data":{"file_info":"receipt"}})),
+            (StatusCode::OK, json!({"id":"sent"})),
+            (StatusCode::OK, json!({"biz_code":"40093002"})),
+        ])
+        .await;
+        outbound
+            .send_media_file(&target(true), &path, None)
+            .await
+            .unwrap();
+        assert!(outbound
+            .send_media_file(&target(true), &path, None)
+            .await
+            .is_err());
+        for endpoint in ["/files", "/files", "/messages", "/files"] {
+            assert!(requests.try_recv().unwrap().0.ends_with(endpoint));
+        }
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn qq_large_originals_use_signed_put_then_merge_in_the_same_conversation() {
+        for (group, name, kind, base) in [(true, "archive.zip", 4, 0), (false, "photo.bmp", 1, 1)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(name);
+            if group {
+                std::fs::write(&path, b"PK\x03\x04").unwrap();
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_len(10_002_433)
+                    .unwrap();
+            } else {
+                image::RgbImage::from_pixel(1440, 1280, image::Rgb([1, 2, 3]))
+                    .save(&path)
+                    .unwrap();
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            let (outbound, mut requests) = mock_qq(vec![
+                (StatusCode::OK, json!({"code":0,"data":{
+                    "upload_id":"upload","block_size":QQ_DIRECT_UPLOAD_BYTES.to_string(),
+                    "parts":[
+                        {"part_index":(base+1).to_string(),"presigned_url":"https://mock.cos.test.myqcloud.com/parts/second?signature=private"},
+                        {"index":base,"presigned_url":"https://mock.cos.test.myqcloud.com/parts/first?signature=private"}
+                    ]
+                }})),
+                (StatusCode::OK, json!({})), (StatusCode::OK, json!({})),
+                (StatusCode::OK, json!({"data":{"file_info":"receipt"}})), (StatusCode::OK, json!({"id":"sent"})),
+            ]).await;
+            outbound
+                .send_media_file(&target(group), &path, None)
+                .await
+                .unwrap();
+            let scope = if group { "groups" } else { "users" };
+            let mut next = |endpoint: &str| {
+                let (url, body) = requests.try_recv().unwrap();
+                if endpoint.starts_with("/parts/") {
+                    assert_eq!(url, endpoint);
+                } else {
+                    assert_eq!(url, format!("/v2/{scope}/recipient/{endpoint}"));
+                }
+                body
+            };
+            let prepare = next("upload_prepare");
+            assert_eq!(prepare["file_size"], bytes.len().to_string());
+            assert_eq!(prepare["file_name"], name);
+            assert_eq!(prepare["file_type"], kind);
+            if group {
+                assert_eq!(prepare["md5"], "e3b126f011982efebb0556e5af4ebb10");
+                assert_eq!(prepare["sha1"], "67091d833d51db74b296adffd5bf7be5f8a95172");
+                assert_eq!(prepare["md5_10m"], "00898ff02a73f62d81a2434a6e077bff");
+            } else {
+                assert_eq!(prepare["md5_10m"], prepare["md5"]);
+            }
+            for (position, part) in bytes.chunks(QQ_DIRECT_UPLOAD_BYTES).enumerate() {
+                let sent = next(["/parts/first", "/parts/second"][position]);
+                let md5 = super::super::wechat::media_md5_hex(part);
+                assert_eq!(sent, json!({"md5":md5,"size":part.len()}));
+                assert_eq!(
+                    next("upload_part_finish"),
+                    json!({
+                        "upload_id":"upload","part_index":base+position,"block_size":part.len().to_string(),"md5":md5
+                    })
+                );
+            }
+            assert_eq!(
+                next("files"),
+                json!({
+                    "upload_id":"upload","file_type":kind,"file_name":name,"srv_send_msg":false
+                })
+            );
+            assert_eq!(
+                next("messages"),
+                json!({
+                    "msg_type":7,"msg_id":"inbound","msg_seq":1,"media":{"file_info":"receipt"}
+                })
+            );
+            assert!(requests.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn qq_upload_rejects_invalid_plans_and_never_follows_signed_redirects() {
+        let url = "https://mock.cos.test.myqcloud.com/redirect?signature=private";
+        for bad in [
+            "http://mock.cos.test.myqcloud.com/a",
+            "https://evil.com/a",
+            "https://127.0.0.1/private",
+            "https://user@mock.cos.test.myqcloud.com/a",
+            "https://mock.cos.test.myqcloud.com.evil.net/a",
+            "https://mock.cos.test.myqcloud.com:8080/a",
+        ] {
+            assert!(qq_upload_url(bad).is_none());
+        }
+        let duplicate = json!({"block_size":4,"parts":[{"index":0,"presigned_url":url},{"index":0,"presigned_url":url}]});
+        assert!(qq_upload_parts(&duplicate, 8).is_none());
+        let (outbound, mut requests) = mock_qq(vec![
+            (StatusCode::OK,json!({"upload_id":"id","block_size":"10485760","parts":[{"index":0,"presigned_url":url}]})),
+        ]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file.pdf");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(QQ_DIRECT_UPLOAD_BYTES as u64 + 1)
+            .unwrap();
+        let error = outbound
+            .send_media_file(&target(true), &path, None)
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("307") && !error.contains("private"),
+            "{error}"
+        );
+        assert!(requests.try_recv().unwrap().0.ends_with("/upload_prepare"));
         assert!(requests.try_recv().is_err());
     }
 
@@ -1696,6 +2411,104 @@ mod tests {
             assert_eq!(result.status, "error");
             assert!(result.message.unwrap().contains("status"));
         }
+    }
+
+    #[test]
+    fn ordinary_qq_groups_keep_their_route_without_forcing_a_wake() {
+        let mut payload = json!({
+            "id":"m1", "group_openid":"room",
+            "author":{"user_openid":"user","member_openid":"u1","member_nickname":"群友"},
+            "content":"今天讨论什么？"
+        });
+        let group = parse_qq_event("channel", "GROUP_MESSAGE_CREATE", &payload).unwrap();
+        assert!(group.is_group && !group.mentioned_bot);
+        assert_eq!(group.chat_id, "room");
+        assert_eq!(group.thread_key, "qq:g:room");
+        assert_eq!(group.sender_id, "u1");
+        assert_eq!(group.sender_name.as_deref(), Some("群友"));
+        payload["content"] = json!("请继续");
+        payload["mentions"] = json!([{"id":"other"},{"id":"bot","is_you":true}]);
+        let tagged = parse_qq_event("channel", "GROUP_MESSAGE_CREATE", &payload).unwrap();
+        assert!(tagged.is_group && tagged.mentioned_bot);
+        assert_eq!(tagged.reply_token.as_deref(), Some("m1"));
+        assert!(parse_qq_event("channel", "UNKNOWN", &payload).is_none());
+        payload["author"]["bot"] = json!(true);
+        assert!(parse_qq_event("channel", "GROUP_MESSAGE_CREATE", &payload).is_none());
+    }
+
+    #[test]
+    fn qq_group_cleans_only_the_confirmed_bot_tag_and_preserves_peers() {
+        let mut payload = json!({
+            "id":"m1","group_openid":"room","author":{"member_openid":"u1"},
+            "mentions":[{"id":"peer","username":"小王"},{"id":"bot","is_you":true}]
+        });
+        for tag in ["<@bot>", "<@!bot>", r#"<qqbot-at-user id="bot" />"#] {
+            payload["content"] = json!(format!("{tag} /help"));
+            let command = parse_qq_event("channel", "GROUP_AT_MESSAGE_CREATE", &payload).unwrap();
+            assert_eq!(command.text, "/help");
+            payload["content"] = json!(format!("before{tag}after"));
+            let inline = parse_qq_event("channel", "GROUP_AT_MESSAGE_CREATE", &payload).unwrap();
+            assert_eq!(inline.text, "before after");
+            payload["content"] = json!(format!("<@peer> {tag} 一起看下 <@bot2>"));
+            let group = parse_qq_event("channel", "GROUP_AT_MESSAGE_CREATE", &payload).unwrap();
+            assert_eq!(group.text, "@小王 一起看下 <@bot2>");
+            payload["content"] = json!(tag);
+            let bare = parse_qq_event("channel", "GROUP_AT_MESSAGE_CREATE", &payload).unwrap();
+            assert!(bare.mentioned_bot && bare.text.is_empty());
+            payload["content"] = json!(format!("<@peer> {tag}"));
+            let bare = parse_qq_event("channel", "GROUP_AT_MESSAGE_CREATE", &payload).unwrap();
+            assert!(bare.mentioned_bot && bare.text.is_empty());
+            payload["attachments"] = json!([{"url":"gchat.qpic.cn/img.png"}]);
+            let image = parse_qq_event("channel", "GROUP_AT_MESSAGE_CREATE", &payload).unwrap();
+            assert_eq!(image.text, "@小王");
+            payload["attachments"] = json!([]);
+        }
+    }
+
+    #[test]
+    fn qq_media_keeps_native_names_and_quoted_files_without_duplicate_downloads() {
+        let photo = json!({"name":"示意图","url":"gchat.qpic.cn/photo","contentType":"image/png"});
+        let payload = json!({
+            "id":"new","group_openid":"room","author":{"member_openid":"person"},
+            "content":"比较一下", "message_type":103,
+            "attachments":[photo,{"filename":"报告.pdf","url":"https://file.qq.com/new"}],
+            "msg_elements":[{"id":"old","attachments":[photo,
+                {"filename":"报告.pdf","url":"https://file.qq.com/old","content_type":"application/pdf"}
+            ]}]
+        });
+        let message = parse_qq_event("channel", "GROUP_AT_MESSAGE_CREATE", &payload).unwrap();
+        assert_eq!(message.reply_token.as_deref(), Some("new"));
+        let files = message.pending_attachments;
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[0].file_name, "示意图");
+        assert_eq!(files[0].mime_type.as_deref(), Some("image/png"));
+        assert_eq!(files[0].kind, "image");
+        assert_eq!(files[1].url_or_key, "https://file.qq.com/new");
+        assert_eq!(files[2].url_or_key, "https://file.qq.com/old");
+    }
+
+    #[test]
+    fn qq_quotes_are_context_and_never_replace_the_current_reply_target() {
+        let mut payload = json!({
+            "id":"new","group_openid":"room","author":{"member_openid":"u1"},
+            "content":"看下这条","message_type":103,
+            "msg_elements":[{"id":"old","content":"之前的信息","author":{"username":"甲"}}]
+        });
+        for kind in [json!(103), json!("103")] {
+            payload["message_type"] = kind;
+            let msg = parse_qq_event("channel", "GROUP_AT_MESSAGE_CREATE", &payload).unwrap();
+            assert_eq!(msg.quoted_text.as_deref(), Some("之前的信息"));
+            assert_eq!(msg.quoted_sender.as_deref(), Some("甲"));
+            assert_eq!(msg.text, "看下这条");
+            assert_eq!(msg.reply_token.as_deref(), Some("new"));
+        }
+        payload["message_type"] = json!(0);
+        assert!(
+            parse_qq_event("channel", "GROUP_AT_MESSAGE_CREATE", &payload)
+                .unwrap()
+                .quoted_text
+                .is_none()
+        );
     }
 
     #[test]
@@ -1728,12 +2541,16 @@ mod tests {
     }
     #[test]
     fn close_codes_discard_resume_state_only_when_non_resumable() {
-        for code in [4004, 4009, 4914, 4915] {
+        for code in [4004, 4006, 4007, 4900, 4913, 4914, 4915] {
             assert!(non_resumable_close(code), "code {code}");
         }
-        for code in [1000, 1006, 4000, 4008] {
+        for code in [1000, 1006, 4000, 4008, 4009] {
             assert!(!non_resumable_close(code), "code {code}");
         }
+        assert!(is_terminal_close(4914));
+        assert!(is_terminal_close(4915));
+        assert!(!is_terminal_close(4004));
+        assert!(!is_terminal_close(4009));
     }
 
     #[test]
@@ -1763,6 +2580,115 @@ mod tests {
         assert_eq!(active.next_msg_seq(), 3);
         assert_eq!(seqs.acquire("msg0").unwrap().next_msg_seq(), 1);
         assert_eq!(seqs.counters.len(), 1024);
+    }
+
+    #[tokio::test]
+    async fn qq_media_downloads_originals_and_rejects_bad_responses() {
+        use axum::{routing::get, Router};
+        let tmp = tempfile::tempdir().unwrap();
+        let image = tmp.path().join("input.png");
+        image::RgbImage::from_pixel(2, 2, image::Rgb([1, 2, 3]))
+            .save(&image)
+            .unwrap();
+        let bytes = std::fs::read(image).unwrap();
+        let photo = bytes.clone();
+        let api = super::super::mock_http(
+            Router::new()
+                .route(
+                    "/photo",
+                    get(move |headers: http::HeaderMap, uri: http::Uri| async move {
+                        assert!(headers.get("authorization").is_none());
+                        assert_eq!(uri.query(), Some("ticket=a%2Fb"));
+                        photo
+                    }),
+                )
+                .route("/one", get(|| async { b"%PDF-1.4 first".as_slice() }))
+                .route("/two", get(|| async { b"%PDF-1.4 second".as_slice() }))
+                .route("/empty", get(|| async { "" }))
+                .route(
+                    "/redirect",
+                    get(|| async { axum::response::Redirect::temporary("/one") }),
+                )
+                .route("/blocked", get(|| async { StatusCode::FORBIDDEN })),
+        )
+        .await;
+        let client = outbound(api.as_str().trim_end_matches('/').into(), true);
+        let payload = json!({
+            "id":"new","author":{"user_openid":"person"},"message_type":103,
+            "attachments":[
+                {"name":"示意图","url":"mock.qpic.cn/photo?ticket=a%2Fb","contentType":"image/png"},
+                {"filename":"报告.pdf","url":"https://mock.qpic.cn/one","content_type":"application/pdf"}],
+            "msg_elements":[{"id":"old","attachments":[
+                {"filename":"报告.pdf","url":"https://mock.qpic.cn/two","content_type":"application/pdf"}]}]
+        });
+        let msg = parse_qq_event("im", "C2C_MESSAGE_CREATE", &payload).unwrap();
+        let dir = tmp.path().join("inbox");
+        let mut saved = Vec::new();
+        for file in &msg.pending_attachments {
+            saved.push(
+                client
+                    .download_pending_attachment(file, &dir)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        assert_eq!(saved.len(), 3);
+        for (file, (name, mime, data)) in saved.iter().zip([
+            ("示意图.png", "image/png", bytes.as_slice()),
+            ("报告.pdf", "application/pdf", b"%PDF-1.4 first".as_slice()),
+            ("报告.pdf", "application/pdf", b"%PDF-1.4 second".as_slice()),
+        ]) {
+            assert_eq!(file.file_name, name);
+            assert_eq!(file.mime_type.as_deref(), Some(mime));
+            assert_eq!(std::fs::read(&file.local_path).unwrap(), data);
+        }
+        assert_ne!(saved[1].local_path, saved[2].local_path);
+        for url in [
+            "",
+            "mock.qpic.cn/empty",
+            "mock.qpic.cn/blocked",
+            "mock.qpic.cn/redirect",
+            "https://invalid.example/denied",
+        ] {
+            let event = json!({"id":"x","author":{"user_openid":"person"},"attachments":[{"url":url,"filename":"x.pdf"}]});
+            let msg = parse_qq_event("im", "C2C_MESSAGE_CREATE", &event).unwrap();
+            assert!(client
+                .download_pending_attachment(&msg.pending_attachments[0], &dir)
+                .await
+                .is_err());
+        }
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 3);
+    }
+
+    #[tokio::test]
+    async fn qq_media_rejection_is_not_hidden_by_a_successful_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("文档.pdf");
+        std::fs::write(&path, b"%PDF-1.4").unwrap();
+        for (upload, posts) in [
+            (json!({"file_info":"   "}), 1),
+            (json!({"file_info":"uploaded"}), 2),
+        ] {
+            let (client, mut requests) = mock_qq(vec![
+                (StatusCode::OK, upload),
+                (StatusCode::OK, json!({"code":40001,"message":"denied"})),
+            ])
+            .await;
+            assert!(client
+                .send_media_file(&target(true), &path, None)
+                .await
+                .is_err());
+            assert_eq!(requests.len(), posts);
+            let (_, upload) = requests.try_recv().unwrap();
+            assert_eq!(upload["file_name"], "文档.pdf");
+            assert_eq!(upload["file_data"], "JVBERi0xLjQ=");
+            if posts == 2 {
+                let (url, message) = requests.try_recv().unwrap();
+                assert_eq!(url, "/v2/groups/recipient/messages");
+                assert_eq!(message["media"]["file_info"], "uploaded");
+            }
+        }
     }
 
     #[tokio::test]
@@ -1844,6 +2770,12 @@ mod tests {
 
     #[test]
     fn qq_attachment_url_enforces_https_and_cdn_allowlist() {
+        assert_eq!(
+            validate_qq_attachment_url("gchat.qpic.cn/gchatpic_new/1/2/0")
+                .unwrap()
+                .as_str(),
+            "https://gchat.qpic.cn/gchatpic_new/1/2/0"
+        );
         for trusted in [
             "https://multimedia.nt.qq.com.cn/download?appid=1407",
             "https://gchat.qpic.cn/gchatpic_new/1/2/0",
@@ -1857,6 +2789,8 @@ mod tests {
         }
         for untrusted in [
             "http://gchat.qpic.cn/img.png",
+            "//gchat.qpic.cn/img.png",
+            "evil.example/img.png",
             "https://127.0.0.1/secret",
             "https://[::1]/secret",
             "https://evil.example/img.png",

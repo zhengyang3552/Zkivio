@@ -1,3 +1,4 @@
+import { loadLastWebSearchMode, saveLastWebSearchMode } from '../composerPreferences'
 import { useRefreshContextOnSettingsChange } from '../hooks/useConversationContext'
 import { conversationBotId, isPlainBlankConversation } from '../conversationFields'
 import { refreshBotsSnapshot } from '../bots/botsStore'
@@ -42,26 +43,6 @@ import type {
   SkillMeta,
   WebSearchMode,
 } from '../types'
-
-const LAST_WEB_SEARCH_MODE_KEY = 'kivio.chat.lastWebSearchMode'
-const VALID_WEB_SEARCH_MODES: ReadonlySet<string> = new Set(['off', 'builtin', 'third_party'])
-
-function loadLastWebSearchMode(): WebSearchMode | undefined {
-  try {
-    const raw = window.localStorage.getItem(LAST_WEB_SEARCH_MODE_KEY)
-    return raw && VALID_WEB_SEARCH_MODES.has(raw) ? (raw as WebSearchMode) : undefined
-  } catch {
-    return undefined
-  }
-}
-
-function saveLastWebSearchMode(mode: WebSearchMode): void {
-  try {
-    window.localStorage.setItem(LAST_WEB_SEARCH_MODE_KEY, mode)
-  } catch {
-    /* ignore */
-  }
-}
 
 function additionalDirectoriesOf(conversation: Conversation | null | undefined): AdditionalDirectory[] {
   return conversation?.additional_directories ?? conversation?.additionalDirectories ?? []

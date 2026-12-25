@@ -1149,7 +1149,7 @@ fn write_artifact_bytes(dir: &Path, file_name: &str, bytes: &[u8]) -> std::io::R
 }
 
 /// 解析 `data:<mime>;base64,<payload>`，返回 (小写 mime, payload)。非 base64 data URL 返回 None。
-fn parse_data_url(data_url: &str) -> Option<(String, &str)> {
+pub(crate) fn parse_data_url(data_url: &str) -> Option<(String, &str)> {
     let rest = data_url.strip_prefix("data:")?;
     let comma = rest.find(',')?;
     let meta = &rest[..comma];
@@ -1284,7 +1284,7 @@ pub(crate) fn save_message_attachments(
     Ok(attachments)
 }
 
-fn sanitize_attachment_name(name: &str) -> String {
+pub(crate) fn sanitize_attachment_name(name: &str) -> String {
     // Keep Unicode letters/digits (CJK, etc.). Only replace path separators and
     // other non-identifier junk — ASCII-only used to store 销售报表.xlsx as
     // att_<id>-________.xlsx (or even lose the extension after trim).

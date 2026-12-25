@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
+  desktopDirectDiscoveryApi,
   desktopPreviewTunnelApi,
   hostKivioLinkApi,
   kivioLinkCloudApi,
@@ -404,6 +405,47 @@ describe('KivioLinkEnvironmentsSection UI', () => {
         })
       })
       expect(fetch).not.toHaveBeenCalled()
+    } finally {
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+    }
+  })
+
+  it('auto-discovers LAN and Tailscale hosts when opening Add device and pre-fills the chosen URL', async () => {
+    stubDesktop()
+    try {
+      vi.spyOn(hostKivioLinkApi, 'snapshot').mockRejectedValue(new Error('not started'))
+      vi.spyOn(hostKivioLinkApi, 'subscribeChanged').mockResolvedValue(() => {})
+      vi.spyOn(desktopPreviewTunnelApi, 'list').mockResolvedValue([])
+      const discoverSpy = vi
+        .spyOn(desktopDirectDiscoveryApi, 'discoverNearby')
+        .mockResolvedValue([
+          {
+            environmentId: 'env-zhy',
+            label: 'ZHY',
+            source: 'lan+tailscale',
+            httpBaseUrl: 'https://zhy.tail1234.ts.net',
+            alternateUrls: ['http://192.168.1.25:3773'],
+            tailscaleHttpsUrl: 'https://zhy.tail1234.ts.net',
+            os: 'windows',
+            machine: 'desktop',
+            version: '4.0.8',
+          },
+        ])
+
+      await getSharedEnvironmentRegistry().start()
+      render(<KivioLinkEnvironmentsSection lang="zh" />)
+
+      fireEvent.click(screen.getByRole('button', { name: '添加设备' }))
+      await waitFor(() => {
+        expect(discoverSpy).toHaveBeenCalledOnce()
+        expect(screen.getByText('ZHY')).toBeTruthy()
+        expect(screen.getByText('局域网 + Tailscale')).toBeTruthy()
+        expect(screen.getByText('HTTPS')).toBeTruthy()
+      })
+
+      fireEvent.click(screen.getByRole('button', { name: '选用' }))
+      const input = screen.getByLabelText('配对链接或主机地址') as HTMLInputElement
+      expect(input.value).toBe('https://zhy.tail1234.ts.net')
     } finally {
       delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
     }

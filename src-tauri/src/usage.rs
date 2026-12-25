@@ -1291,6 +1291,8 @@ pub fn chat_usage_source_for_label(label: &str) -> String {
         "chat_image_generation".to_string()
     } else if lower.contains("prompt optimize") {
         "chat_prompt_optimize".to_string()
+    } else if lower.contains("side ask") {
+        "chat_side_ask".to_string()
     } else {
         "chat".to_string()
     }

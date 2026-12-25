@@ -45,7 +45,7 @@ import { dayBucket, dayBucketLabel, formatCompactAge, shortModelName } from './s
 import { useDeviceSearch } from './useDeviceSearch'
 import type { DeviceDirectory } from './DeviceWorkbenchData'
 import type { NavigateDevice } from './SidebarDevices'
-import { MachineGlyph } from '../components/DeviceGlyph'
+import { DeviceEmblem } from '../components/DeviceGlyph'
 import type { ConversationSelectionScope } from './Sidebar'
 import { SwapTitle } from './SwapTitle'
 import type { ChatProject, ChatSet, ConversationListItem, ConversationSearchHit, ConversationSearchScope } from './types'
@@ -213,6 +213,7 @@ function FooterKeyCap({ children }: { children: React.ReactNode }) {
 
 export interface ConversationSearchDialogProps {
   devices?: readonly DeviceDirectory[]
+  allDeviceIds?: readonly string[]
   onNavigateDevice?: NavigateDevice
   conversations: readonly ConversationListItem[]
   currentConversationId?: string
@@ -238,6 +239,7 @@ export interface ConversationSearchDialogProps {
 
 export function ConversationSearchDialog({
   devices = [],
+  allDeviceIds,
   onNavigateDevice,
   conversations,
   currentConversationId,
@@ -287,6 +289,11 @@ export function ConversationSearchDialog({
   const activeCount = useMemo(
     () => conversations.filter((c) => isConversationActive(c.id)).length,
     [conversations, isConversationActive],
+  )
+
+  const resolvedDeviceIds = useMemo(
+    () => (allDeviceIds && allDeviceIds.length > 0 ? allDeviceIds : devices.map((device) => device.environmentId)),
+    [allDeviceIds, devices],
   )
 
   const pinnedCount = useMemo(
@@ -1000,7 +1007,7 @@ export function ConversationSearchDialog({
           role="listbox"
           aria-label={t.chatSearchConversations}
           onPointerMove={handleListPointerMove}
-          className="custom-scrollbar min-h-0 flex-1 overflow-y-auto px-2 py-2"
+          className="custom-scrollbar min-h-0 flex-auto overflow-y-auto px-2 py-2"
         >
           {entries.length > 0 ? (
             entries.map((entry) => {
@@ -1032,7 +1039,12 @@ export function ConversationSearchDialog({
                     role="option" aria-selected={isSelected} aria-disabled={!entry.host.online}
                     onClick={() => activateItem(entry)}
                     className={`flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm ${entry.host.online ? 'cursor-pointer hover:bg-muted/60' : 'opacity-60'} ${isSelected ? 'bg-muted' : ''}`}>
-                    <MachineGlyph machine={entry.host.machine} />
+                    <DeviceEmblem
+                      environmentId={entry.host.environmentId}
+                      allIds={resolvedDeviceIds}
+                      online={entry.host.online}
+                      size={20}
+                    />
                     <div className="min-w-0 flex-1">
                       <div className="truncate">{entry.title}</div>
                       {entry.snippet && <div className="truncate text-xs text-muted-foreground">{entry.snippet}</div>}

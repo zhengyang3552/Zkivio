@@ -16,15 +16,18 @@ import {
   ShieldCheck,
   Terminal,
   Trash2,
+  Wifi,
   X,
 } from 'lucide-react'
 import {
   DEFAULT_KIVIO_LINK_PUBLIC_URL,
+  desktopDirectDiscoveryApi,
   desktopPreviewTunnelApi,
   hostKivioLinkApi,
   kivioLinkCloudApi,
   safeIsTauriRuntime,
   type DesktopPreviewTunnelInfo,
+  type DiscoveredNearbyDevice,
   type KivioLinkHostRequest,
   type KivioLinkHostSnapshot,
 } from '../../api/environmentContracts'
@@ -94,6 +97,9 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
   const [addMode, setAddMode] = useState<'none' | 'direct' | 'ssh'>('none')
   const [directInput, setDirectInput] = useState('')
   const [directCode, setDirectCode] = useState('')
+  const [nearbyDevices, setNearbyDevices] = useState<DiscoveredNearbyDevice[]>([])
+  const [nearbyScanning, setNearbyScanning] = useState(false)
+  const [nearbyScannedOnce, setNearbyScannedOnce] = useState(false)
   const [sshAlias, setSshAlias] = useState('')
   const [sshHostname, setSshHostname] = useState('')
   const [sshUsername, setSshUsername] = useState('')
@@ -159,6 +165,42 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
       active = false
     }
   }, [registry, runtime.cloudRelayUrl, runtime.cloudUser, expired, offline])
+
+  useEffect(() => {
+    if (addMode !== 'direct' || !isDesktop) return
+    let active = true
+    setNearbyScanning(true)
+    void desktopDirectDiscoveryApi
+      .discoverNearby()
+      .then((list) => {
+        if (!active) return
+        setNearbyDevices(list)
+        setNearbyScannedOnce(true)
+      })
+      .catch(() => {
+        if (active) setNearbyScannedOnce(true)
+      })
+      .finally(() => {
+        if (active) setNearbyScanning(false)
+      })
+    return () => {
+      active = false
+    }
+  }, [addMode, isDesktop])
+
+  async function scanNearbyDevices() {
+    if (!isDesktop || nearbyScanning) return
+    setNearbyScanning(true)
+    try {
+      const list = await desktopDirectDiscoveryApi.discoverNearby()
+      setNearbyDevices(list)
+      setNearbyScannedOnce(true)
+    } catch (err) {
+      notifyError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setNearbyScanning(false)
+    }
+  }
 
   async function runAction(task: () => Promise<void>) {
     if (busy) return
@@ -474,45 +516,132 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
         }
       >
         {addMode === 'direct' && (
-          <form
-            onSubmit={(e) => void handleAddDirect(e)}
-            className="my-3 grid grid-cols-[repeat(auto-fit,minmax(min(100%,146px),1fr))] items-end gap-3 rounded-lg bg-[var(--theme-surface-soft)] p-3"
-          >
-            <label className="grid min-w-0 gap-1.5 text-xs text-[var(--text-muted)]">{zh ? '配对链接或主机地址' : 'Pairing URL or host address'}
-              <Input
-                mono
-                aria-label={zh ? '配对链接或主机地址' : 'Pairing URL or host address'}
-                placeholder="http://192.168.1.50:3773/#pair=..."
-                value={directInput}
-                onChange={setDirectInput}
-                disabled={busy}
-              />
-            </label>
-            {!directInput.includes('pair=') && (
-              <label className="grid min-w-0 gap-1.5 text-xs text-[var(--text-muted)]">{zh ? '一次性配对码' : 'One-time pairing code'}
+          <div className="my-3 space-y-3 rounded-lg bg-[var(--theme-surface-soft)] p-3">
+            {isDesktop && (
+              <div className="space-y-2 border-b border-[var(--theme-surface-border)] pb-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--text)]">
+                    <Wifi size={13} className="text-[var(--text-muted)]" aria-hidden="true" />
+                    {zh ? '自动发现（局域网 / Tailscale）' : 'Discovered nearby (LAN / Tailscale)'}
+                  </span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    disabled={nearbyScanning || busy}
+                    onClick={() => void scanNearbyDevices()}
+                  >
+                    <RefreshCw size={12} className={nearbyScanning ? 'animate-spin' : ''} aria-hidden="true" />
+                    {nearbyScanning ? (zh ? '扫描中…' : 'Scanning…') : (zh ? '重新扫描' : 'Rescan')}
+                  </Button>
+                </div>
+                {nearbyDevices.length > 0 ? (
+                  <ul className="space-y-1.5" aria-label={zh ? '发现的附近设备' : 'Discovered nearby devices'}>
+                    {nearbyDevices.map((dev) => {
+                      const alreadyAdded = runtime.entries.some(
+                        (e) => e.target.environmentId === dev.environmentId,
+                      )
+                      const sourceLabel =
+                        dev.source === 'lan+tailscale'
+                          ? (zh ? '局域网 + Tailscale' : 'LAN + Tailscale')
+                          : dev.source === 'tailscale'
+                            ? 'Tailscale'
+                            : (zh ? '局域网' : 'LAN')
+                      const selected = directInput.trim() === dev.httpBaseUrl
+                      return (
+                        <li
+                          key={dev.environmentId}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2.5 py-2 text-xs"
+                        >
+                          <div className="flex min-w-0 flex-1 items-center gap-2">
+                            <MachineGlyph machine={dev.machine ?? undefined} size={16} />
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="truncate font-medium text-[var(--text)]">{dev.label}</span>
+                                <span className="rounded-full bg-[var(--bg-pill)] px-2 py-0.5 text-[11px] text-[var(--text-muted)]">
+                                  {sourceLabel}
+                                </span>
+                                {dev.tailscaleHttpsUrl && (
+                                  <span className="rounded-full bg-[var(--success-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--success)]">
+                                    HTTPS
+                                  </span>
+                                )}
+                                {alreadyAdded && (
+                                  <span className="text-[11px] text-[var(--text-faint)]">
+                                    {zh ? '已添加' : 'Saved'}
+                                  </span>
+                                )}
+                              </div>
+                              <code className="block truncate font-mono text-[11px] text-[var(--text-muted)]">
+                                {dev.httpBaseUrl}
+                              </code>
+                            </div>
+                          </div>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant={selected ? 'primary' : 'default'}
+                            disabled={busy}
+                            onClick={() => {
+                              setDirectInput(dev.httpBaseUrl)
+                            }}
+                          >
+                            {selected ? (zh ? '已填入' : 'Selected') : (zh ? '选用' : 'Use')}
+                          </Button>
+                        </li>
+                      )
+                    })}
+                  </ul>
+                ) : nearbyScannedOnce && !nearbyScanning ? (
+                  <p className="text-xs text-[var(--text-muted)]">
+                    {zh
+                      ? '暂未发现局域网或 Tailscale 设备。请确认对方已开启「网页访问 → 局域网 / Tailscale」或 Tailscale HTTPS，或直接粘贴下方配对链接。'
+                      : 'No LAN or Tailscale hosts found yet. Make sure the target enabled LAN / Tailscale access or Tailscale HTTPS, or paste a pairing URL below.'}
+                  </p>
+                ) : null}
+              </div>
+            )}
+
+            <form
+              onSubmit={(e) => void handleAddDirect(e)}
+              className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,146px),1fr))] items-end gap-3"
+            >
+              <label className="grid min-w-0 gap-1.5 text-xs text-[var(--text-muted)]">{zh ? '配对链接或主机地址' : 'Pairing URL or host address'}
                 <Input
-                  type="password"
-                  aria-label={zh ? '一次性配对码' : 'One-time pairing code'}
-                  placeholder={zh ? '配对码' : 'Pairing code'}
-                  value={directCode}
-                  onChange={setDirectCode}
+                  mono
+                  aria-label={zh ? '配对链接或主机地址' : 'Pairing URL or host address'}
+                  placeholder="https://host.tailxxxx.ts.net / http://192.168.1.50:3773/#pair=..."
+                  value={directInput}
+                  onChange={setDirectInput}
                   disabled={busy}
                 />
               </label>
-            )}
-            <Button
-              type="submit"
-              variant="primary"
-              size="sm"
-              disabled={
-                busy ||
-                !directInput.trim() ||
-                (!directInput.includes('pair=') && !directCode.trim())
-              }
-            >
-              {zh ? '验证并连接' : 'Verify & Connect'}
-            </Button>
-          </form>
+              {!directInput.includes('pair=') && (
+                <label className="grid min-w-0 gap-1.5 text-xs text-[var(--text-muted)]">{zh ? '一次性配对码' : 'One-time pairing code'}
+                  <Input
+                    type="password"
+                    aria-label={zh ? '一次性配对码' : 'One-time pairing code'}
+                    placeholder={zh ? '配对码' : 'Pairing code'}
+                    value={directCode}
+                    onChange={setDirectCode}
+                    disabled={busy}
+                  />
+                </label>
+              )}
+              <Button
+                type="submit"
+                variant="primary"
+                size="sm"
+                disabled={
+                  busy ||
+                  !directInput.trim() ||
+                  (!directInput.includes('pair=') && !directCode.trim())
+                }
+              >
+                {zh ? '验证并连接' : 'Verify & Connect'}
+              </Button>
+            </form>
+          </div>
         )}
 
         {addMode === 'ssh' && (

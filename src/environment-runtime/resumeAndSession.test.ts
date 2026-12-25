@@ -157,8 +157,10 @@ describe('Freeze-Safe Idle Pings, Sliding-Window ACK, Server Clock & 3-Way Mobil
       protocolVersion: 1,
       environmentId: 'env-ws',
       ackWindow: 4,
+      workspaceWatch: true,
     })
     const hello = await session.ready
+    expect(hello.workspaceWatch).toBe(true)
     expect(hello.environmentId).toBe('env-ws')
     receivedFrames.length = 0
 
@@ -271,12 +273,13 @@ describe('Freeze-Safe Idle Pings, Sliding-Window ACK, Server Clock & 3-Way Mobil
 })
 
 describe('mutation receipt recovery', () => {
-  function connect(fetchImpl: typeof fetch, lookup: boolean, ws = new MockWebSocket(), handshake = true) {
+  function connect(fetchImpl: typeof fetch, lookup: boolean, ws = new MockWebSocket(), handshake = true, relay = false) {
     const session = openEnvironmentRpcSession({
       prepared: {
         environmentId: 'env-receipts',
         label: 'Host',
-        target: { kind: 'Direct', environmentId: 'env-receipts', label: 'Host', connectionId: 'c1' },
+        target: relay ? { kind: 'KivioLink', environmentId: 'env-receipts', label: 'Host' }
+          : { kind: 'Direct', environmentId: 'env-receipts', label: 'Host', connectionId: 'c1' },
         httpBaseUrl: 'https://host.example.com',
         socketUrl: 'wss://host.example.com/ws/v1',
         httpAuthorization: { kind: 'Bearer', token: 'tok-1' },
@@ -291,11 +294,136 @@ describe('mutation receipt recovery', () => {
       auth: new EnvironmentAuthorizationService({ vault: createMemoryCredentialVault() }),
       createWebSocket: () => ws,
       fetchImpl,
+      monotonicNow: () => Date.now(),
     })
     ws.open()
     if (handshake) ws.receive({ type: 'hello', protocolVersion: 1, environmentId: 'env-receipts' })
     return session
   }
+
+  it('keeps interactive reads ahead of queued background work and discards a cancelled catalog', async () => {
+    const commands: string[] = []
+    const finish: Array<() => void> = []
+    const session = connect(async (_, init) => {
+      commands.push(JSON.parse(String(init?.body)).cmd)
+      return new Promise<Response>(resolve => finish.push(() => resolve(Response.json({}))))
+    }, true, new MockWebSocket(), true, true)
+    const controller = new AbortController()
+    const pending = ['chat_skills_list', 'chat_get_assistants', 'bots_get_snapshot', 'get_model_database'].map(cmd =>
+      session.invokeRpc(cmd, {}, { signal: controller.signal }).catch(e => e))
+    const directory = session.invokeRpc('dock_fs_list')
+    try {
+      await vi.waitFor(() => expect(commands).toContain('dock_fs_list'))
+      expect(commands).toHaveLength(3)
+      controller.abort()
+      finish.forEach(resolve => resolve())
+      await directory
+      expect((await Promise.all(pending))[3]).toMatchObject({ name: 'AbortError' })
+      expect(commands).not.toContain('get_model_database')
+    } finally { session.close() }
+  })
+
+  it('requires the outstanding idle probe response even if stale acknowledgements and events arrive', async () => {
+    vi.useFakeTimers()
+    const ws = new MockWebSocket()
+    const session = connect(vi.fn(), false, ws)
+    try {
+      await vi.advanceTimersByTimeAsync(5_000)
+      const first = JSON.parse(ws.sent.at(-1)!)
+      expect(first._tag).toBe('ServerProbe')
+      ws.receive({ type: 'probe_ack', probeId: first.probeId })
+      await vi.advanceTimersByTimeAsync(5_000)
+      const second = JSON.parse(ws.sent.at(-1)!)
+      expect(second.probeId).not.toBe(first.probeId)
+      for (let n = 0; n < 3; n++) {
+        ws.receive({ type: 'probe_ack', probeId: first.probeId })
+        ws.receive({ type: 'shell_event', sequence: n })
+        ws.receive('malformed')
+        await vi.advanceTimersByTimeAsync(4_000)
+      }
+      expect(ws.readyState).toBe(3)
+      await expect(session.closed).resolves.toMatchObject({ reason: 'timeout' })
+    } finally {
+      session.close()
+      vi.useRealTimers()
+    }
+  })
+
+  it('starts a fresh probe when an unanswered ping timer resumes after sleep', async () => {
+    vi.useFakeTimers()
+    const ws = new MockWebSocket()
+    const session = connect(vi.fn(), false, ws)
+    try {
+      await vi.advanceTimersByTimeAsync(5_000)
+      const first = JSON.parse(ws.sent.at(-1)!)
+      vi.setSystemTime(Date.now() + 120_000)
+      await vi.advanceTimersByTimeAsync(5_000)
+      const next = JSON.parse(ws.sent.at(-1)!)
+      expect(ws.readyState).toBe(1)
+      expect(next.probeId).not.toBe(first.probeId)
+      ws.receive({ type: 'probe_ack', probeId: next.probeId })
+      await vi.advanceTimersByTimeAsync(6_000)
+      expect(ws.readyState).toBe(1)
+    } finally {
+      session.close()
+      vi.useRealTimers()
+    }
+  })
+
+  it('gives a busy relay one bounded extra ping window, then cancels outstanding reads', async () => {
+    vi.useFakeTimers()
+    let signal: AbortSignal | null | undefined
+    let finish!: (response: Response) => void
+    const ws = new MockWebSocket()
+    const session = connect(async (_, init) => {
+      signal = init?.signal
+      return new Promise<Response>(resolve => { finish = resolve })
+    }, true, ws, true, true)
+    try {
+      const result = session.invokeRpc('dock_fs_list', {}).catch(error => error)
+      await vi.advanceTimersByTimeAsync(17_000)
+      expect(ws.sent.length).toBeGreaterThan(1)
+      expect(signal?.aborted).toBe(false)
+      await vi.advanceTimersByTimeAsync(16_000)
+      expect(signal?.aborted).toBe(true)
+      finish(Response.json({ entries: [] }))
+      expect(await result).toMatchObject({ name: 'AbortError' })
+    } finally {
+      session.close()
+      vi.useRealTimers()
+    }
+  })
+
+  it.each(['offline', 'body', 408, 502, 503, 504] as const)('identifies interrupted window reads (%s)', async failure => {
+    const session = connect(async () => {
+      if (failure === 'offline') throw new TypeError('Load failed')
+      if (failure === 'body') {
+        const response = Response.json({})
+        response.json = async () => { throw new TypeError('Network connection lost') }
+        return response
+      }
+      return Response.json({}, { status: failure })
+    }, true)
+    try {
+      await expect(session.invokeRpc('chat_get_conversation_window', {}))
+        .rejects.toMatchObject({ _tag: 'ConnectionTransientError', reason: 'transport' })
+    } finally { session.close() }
+  })
+
+  it('preserves the rejection status for an out-of-scope file root', async () => {
+    const session = connect(async () => Response.json({ error: 'Unavailable' }, { status: 403 }), true)
+    try {
+      await expect(session.invokeRpc('dock_fs_list')).rejects.toMatchObject({ status: 403, message: 'Unavailable' })
+    } finally { session.close() }
+  })
+
+  it.each([200, 401, 403, 404])('does not retry invalid results or rejected reads (%i)', async status => {
+    const session = connect(async () => new Response('invalid', { status }), true)
+    try {
+      await expect(session.invokeRpc('chat_get_conversation_window', {}))
+        .rejects.toThrow(status === 200 ? '无法识别' : 'RPC HTTP ' + status)
+    } finally { session.close() }
+  })
 
   it.each([409, 502])('never reports a lost send with lookup HTTP %i as rejected', async status => {
     const requests: string[] = []
@@ -353,6 +481,29 @@ describe('mutation receipt recovery', () => {
       expect(fetchImpl).toHaveBeenCalledTimes(1)
     } finally {
       session.close()
+    }
+  })
+
+  it('shares a burst of identical editor reads without merging later reads or writes', async () => {
+    const fetchImpl = vi.fn(async () => Response.json({}))
+    const session = connect(fetchImpl, true)
+    const bound = { ...session, environmentId: 'env-receipts', httpBaseUrl: session.prepared.httpBaseUrl }
+    const source: EditorSessionSource = {
+      getEditorOwner: () => bound.environmentId, getEditorSession: () => bound,
+      waitForEditorSession: vi.fn(), resolveAssetUrl: () => null, subscribeEditorSession: vi.fn(),
+    }
+    selectEnvironmentView(bound.environmentId, false, session)
+    const signal = new AbortController().signal
+    const read = (conversationId = 'a') => invokeEnvironmentRpc(source, 'chat_get_conversation_window', { conversationId }, signal)
+    const write = () => invokeEnvironmentRpc(source, 'bots_update', { id: 'same' }, signal)
+    try {
+      await Promise.all([read(), read(), read('b')])
+      expect(fetchImpl).toHaveBeenCalledTimes(2)
+      await Promise.all([read(), write(), write(), read()])
+      expect(fetchImpl).toHaveBeenCalledTimes(6)
+    } finally {
+      session.close()
+      selectEnvironmentView('', true)
     }
   })
 

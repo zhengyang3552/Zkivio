@@ -138,6 +138,7 @@ impl McpManagerConfig {
 
 pub(crate) trait McpSettingsPersistence: Send + Sync {
     fn store_refreshed_server(&self, sink: McpEventSink<'_>, server: &ChatMcpServer);
+    fn latest_settings(&self) -> Settings;
 }
 
 impl<'a> McpManager<'a> {
@@ -167,27 +168,19 @@ impl<'a> McpManager<'a> {
 
     /// 调用方手里的 server 可能是旧快照。用 settings 里同 id / 同 URL 的 OAuth 盖一层。
     fn overlay_oauth_from_settings(&self, server: &ChatMcpServer) -> ChatMcpServer {
-        let mut out = server.clone();
-        let mut best = out.auth.clone();
-        for existing in &self.config.servers {
-            let same = existing.id == out.id
-                || (mcp_url_matches(&existing.url, &out.url)
-                    && existing
-                        .auth
-                        .as_ref()
-                        .is_some_and(|auth| auth.kind == "oauth"));
-            if same {
-                best = newer_oauth_auth(best, existing.auth.as_ref());
-            }
-        }
-        if mcp_url_matches(self.config.tinyfish_url.trim(), out.url.trim()) {
-            best = newer_oauth_auth(best, self.config.tinyfish_auth.as_ref());
-        }
-        if let Some(auth) = best {
-            crate::connectors::oauth::apply_auth_header(&mut out, &auth.access_token);
-            out.auth = Some(auth);
-        }
-        out
+        overlay_oauth_from_config(&self.config, server)
+    }
+
+    /// 供「测试连接」按钮使用：叠加最新 OAuth 并按需预刷新，不进入持久连接池。
+    pub(crate) async fn prepare_server_for_test(
+        &self,
+        sink: McpEventSink<'_>,
+        server: &ChatMcpServer,
+    ) -> ChatMcpServer {
+        let overlaid = self.overlay_oauth_from_settings(server);
+        self.refresh_mcp_oauth(sink, &overlaid, false)
+            .await
+            .unwrap_or(overlaid)
     }
 
     /// 命中已连接会话则克隆 Arc 返回；否则建立连接（握手一次）。
@@ -247,6 +240,10 @@ impl<'a> McpManager<'a> {
                     .await?;
                 if guard.config_fingerprint == fingerprint
                     && matches!(guard.state, McpServerState::Connected)
+                    && guard
+                        .client
+                        .as_ref()
+                        .is_some_and(|client| !client.is_closed())
                 {
                     drop(guard);
                     return Ok(session);
@@ -258,7 +255,7 @@ impl<'a> McpManager<'a> {
                     guard.discovery_retry_after = None;
                     let old_transport = guard.client.take();
                     guard.state = McpServerState::Connecting;
-                    close_transport(old_transport).await;
+                    self.close_transport(old_transport).await;
                 } else if respect_discovery_backoff {
                     if let (McpServerState::Error { message }, Some(retry_after)) =
                         (&guard.state, guard.discovery_retry_after)
@@ -283,6 +280,16 @@ impl<'a> McpManager<'a> {
                 self.runtime
                     .require_current_session(&server.id, &session)
                     .await?;
+                if guard.config_fingerprint == fingerprint
+                    && matches!(guard.state, McpServerState::Connected)
+                    && guard
+                        .client
+                        .as_ref()
+                        .is_some_and(|client| !client.is_closed())
+                {
+                    drop(guard);
+                    return Ok(session);
+                }
                 self.connect_session(sink, server, &mut guard).await?;
                 drop(guard);
                 Ok(session)
@@ -290,20 +297,53 @@ impl<'a> McpManager<'a> {
         }
     }
 
-    /// OAuth token 刷新。`force=false`：仅在 `needs_refresh`（临近/已过期，或没有
-    /// `expires_at`）时刷新。`force=true`：只要 `can_refresh` 就刷新 —— 给握手 /
-    /// `tools/call` 收到 401 或 `Auth required` 用。
+    /// OAuth token 刷新（按 endpoint/server 单飞串行化）。
+    /// `force=false`：仅在 `needs_refresh`（临近/已过期，或没有 `expires_at`）时刷新。
+    /// `force=true`：只要 `can_refresh` 就刷新 —— 给握手 / `tools/call` 收到 401 时用。
     ///
-    /// 成功则返回更新后的 server（headers + auth），并写回 settings 里所有绑在
-    /// 同一 resource URL 上的 OAuth 槽（`chat_tools.servers` + 脱离列表的凭证）。
+    /// 拿锁后会重新读取最新设置；若并发请求已把 access_token 换新，则直接复用新 token，
+    /// 绝不重复提交已被轮换的单次 refresh_token。
     pub(crate) async fn refresh_mcp_oauth(
         &self,
         sink: McpEventSink<'_>,
         server: &ChatMcpServer,
         force: bool,
     ) -> Option<ChatMcpServer> {
-        let auth = server.auth.as_ref()?;
+        let initial_auth = server.auth.as_ref()?;
+        let initial_should_refresh = if force {
+            crate::connectors::oauth::can_refresh(initial_auth)
+        } else {
+            crate::connectors::oauth::needs_refresh(
+                initial_auth,
+                now_unix(),
+                crate::connectors::oauth::REFRESH_LEEWAY_SECS,
+            )
+        };
+        if !initial_should_refresh {
+            return None;
+        }
+        let stale_access_token = initial_auth.access_token.clone();
+
+        let lock = self.runtime.refresh_lock(&refresh_lock_key(server));
+        let _refresh_guard = lock.lock().await;
+
+        let latest_config =
+            McpManagerConfig::from_settings(&self.settings_persistence.latest_settings());
+        let current = overlay_oauth_from_config(&latest_config, server);
+        let auth = current.auth.as_ref()?;
         let now = now_unix();
+        if !auth.access_token.trim().is_empty() && auth.access_token != stale_access_token {
+            let still_needs_refresh = !force
+                && crate::connectors::oauth::needs_refresh(
+                    auth,
+                    now,
+                    crate::connectors::oauth::REFRESH_LEEWAY_SECS,
+                );
+            if !still_needs_refresh {
+                return Some(current);
+            }
+        }
+
         let should_refresh = if force {
             crate::connectors::oauth::can_refresh(auth)
         } else {
@@ -326,13 +366,14 @@ impl<'a> McpManager<'a> {
             &refresh_token,
             client_id.as_deref(),
             // RFC 8707：刷新也要带 resource，否则新 token 又丢了 audience 绑定。
-            Some(server.url.as_str()),
+            Some(current.url.as_str()),
             auth.client_secret.as_deref(),
+            auth.token_endpoint_auth_method.as_deref(),
         )
         .await
         {
             Ok(token) => {
-                let mut updated = server.clone();
+                let mut updated = current.clone();
                 let mut new_auth = updated.auth.take().unwrap_or_default();
                 crate::connectors::oauth::apply_refreshed_token(&mut new_auth, &token, now);
                 crate::connectors::oauth::apply_auth_header(&mut updated, &token.access_token);
@@ -344,7 +385,7 @@ impl<'a> McpManager<'a> {
             Err(err) => {
                 eprintln!(
                     "OAuth token refresh failed for connector {}: {err}; using existing token",
-                    server.name
+                    current.name
                 );
                 None
             }
@@ -352,7 +393,7 @@ impl<'a> McpManager<'a> {
     }
 
     /// 在持有会话锁的前提下完成一次握手（不持外层池锁）。失败时写 Error 状态并返回错误。
-    /// 握手若是 OAuth 401，强制 refresh_token 换新再握一次，避免用户反复点「重新授权」。
+    /// 握手若是可刷新的 OAuth 401，强制 refresh_token 换新再握一次，避免用户反复点「重新授权」。
     async fn connect_session(
         &self,
         sink: McpEventSink<'_>,
@@ -364,13 +405,20 @@ impl<'a> McpManager<'a> {
                 self.mark_session_connected(sink, server, guard);
                 Ok(())
             }
-            Err(err) => {
-                if conn::is_oauth_error(&err) {
+            Err(mut err) => {
+                let mut final_server = server.clone();
+                if conn::is_oauth_refreshable_error(&err) {
                     if let Some(updated) = self.refresh_mcp_oauth(sink, server, true).await {
                         guard.config_fingerprint = config_fingerprint(&updated);
-                        if self.mcp_connect_into(&updated, guard).await.is_ok() {
-                            self.mark_session_connected(sink, &updated, guard);
-                            return Ok(());
+                        match self.mcp_connect_into(&updated, guard).await {
+                            Ok(()) => {
+                                self.mark_session_connected(sink, &updated, guard);
+                                return Ok(());
+                            }
+                            Err(retry_err) => {
+                                err = retry_err;
+                                final_server = updated;
+                            }
                         }
                     }
                 }
@@ -388,10 +436,10 @@ impl<'a> McpManager<'a> {
                 guard.discovery_retry_after = Some(
                     Instant::now() + discovery_retry_backoff(guard.consecutive_connect_failures),
                 );
-                guard.client.take();
+                self.close_transport(guard.client.take()).await;
                 emit_server_state(
                     sink,
-                    server,
+                    &final_server,
                     &McpServerState::Error {
                         message: message.clone(),
                     },
@@ -428,10 +476,13 @@ impl<'a> McpManager<'a> {
         server: &ChatMcpServer,
         session: &mut McpSession,
     ) -> Result<(), String> {
-        close_transport(session.client.take()).await;
-        session.client = Some(Arc::new(
-            McpClient::connect(conn::client_config(server), self.http.clone()).await?,
-        ));
+        self.close_transport(session.client.take()).await;
+        let client =
+            Arc::new(McpClient::connect(conn::client_config(server), self.http.clone()).await?);
+        if let Some(pid) = client.child_pid() {
+            self.runtime.register_child_pid(pid);
+        }
+        session.client = Some(client);
         session.icons = Arc::new(tokio::sync::OnceCell::new());
         session.ping_unsupported = false;
         Ok(())
@@ -491,26 +542,31 @@ impl<'a> McpManager<'a> {
         // 会话锁只保护生命周期状态迁移：拿到 Arc 后必须先释放锁再 await 响应。
         // rmcp 按 JSON-RPC id 路由响应，所以一次丢响应不会阻塞后面对同一个健康
         // 服务器的请求。
-        let service = {
+        let (service, active_server) = {
             let mut guard = session.lock().await;
             self.runtime
                 .require_current_session(&server.id, &session)
                 .await?;
+            let live_server = guard
+                .server_config
+                .clone()
+                .unwrap_or_else(|| server.clone());
             let dead = guard
                 .client
                 .as_ref()
                 .map(|service| service.is_closed())
                 .unwrap_or(true);
             if dead {
-                close_transport(guard.client.take()).await;
+                self.close_transport(guard.client.take()).await;
                 guard.state = McpServerState::Connecting;
-                emit_server_state(sink, &server, &McpServerState::Connecting);
-                self.connect_session(sink, &server, &mut guard).await?;
+                emit_server_state(sink, &live_server, &McpServerState::Connecting);
+                self.connect_session(sink, &live_server, &mut guard).await?;
             }
             // 请求开始时也刷一次 last_used，否则空闲回收器会把一个正在跑的长请求
             // 误判成闲置会话。
             guard.last_used = Instant::now();
-            guard.client.clone()
+            let active_server = guard.server_config.clone().unwrap_or(live_server);
+            (guard.client.clone(), active_server)
         };
         let Some(service) = service else {
             return Err("MCP transport unavailable".to_string());
@@ -529,25 +585,25 @@ impl<'a> McpManager<'a> {
         let result = match first {
             Ok(value) => Ok(value.into()),
             Err(failure) => {
-                // Only a failed send proves the remote tool did not execute.
-                let oauth = conn::is_oauth_error(&failure.message);
+                // Only a failed send (including pre-execution HTTP 401) proves the remote tool did not execute.
+                let oauth_refreshable = conn::is_oauth_refreshable_error(&failure.message);
                 if !failure.replay_safe
                     || Instant::now() >= deadline
                     || control.is_some_and(|control| !control.active())
                 {
                     Err(failure.message)
                 } else {
-                    let retry_server = if oauth {
-                        self.refresh_mcp_oauth(sink, &server, true)
+                    let retry_server = if oauth_refreshable {
+                        self.refresh_mcp_oauth(sink, &active_server, true)
                             .await
-                            .unwrap_or_else(|| server.clone())
+                            .unwrap_or_else(|| active_server.clone())
                     } else {
                         session
                             .lock()
                             .await
                             .server_config
                             .clone()
-                            .unwrap_or_else(|| server.clone())
+                            .unwrap_or_else(|| active_server.clone())
                     };
                     let retry_service = self
                         .retry_client(sink, &retry_server, &session, &service)
@@ -596,7 +652,8 @@ impl<'a> McpManager<'a> {
             .map(|current| Arc::ptr_eq(current, failed_client))
             .unwrap_or(true);
         if must_reconnect {
-            close_transport(guard.client.take()).await;
+            self.close_transport(guard.client.take()).await;
+            guard.config_fingerprint = config_fingerprint(server);
             guard.state = McpServerState::Connecting;
             emit_server_state(sink, server, &McpServerState::Connecting);
             self.connect_session(sink, server, &mut guard).await?;
@@ -617,20 +674,42 @@ impl<'a> McpManager<'a> {
         server: &ChatMcpServer,
     ) -> Result<Vec<McpTool>, String> {
         let session = self.mcp_get_or_connect_inner(sink, server, true).await?;
-        let client = session
-            .lock()
-            .await
-            .client
-            .clone()
-            .ok_or("MCP transport unavailable")?;
-        let tools = client.list_tools().await?;
+        let (client, active_server) = {
+            let guard = session.lock().await;
+            let client = guard.client.clone().ok_or("MCP transport unavailable")?;
+            let active_server = guard
+                .server_config
+                .clone()
+                .unwrap_or_else(|| self.overlay_oauth_from_settings(server));
+            (client, active_server)
+        };
+        let (used_client, used_server, tools) = match client.list_tools().await {
+            Ok(tools) => (client, active_server, tools),
+            Err(err) if conn::is_oauth_refreshable_error(&err) => {
+                if let Some(refreshed) = self.refresh_mcp_oauth(sink, &active_server, true).await {
+                    let retry = self
+                        .retry_client(sink, &refreshed, &session, &client)
+                        .await
+                        .map_err(|retry_err| {
+                            format!(
+                                "{err} (reconnect after OAuth refresh also failed: {retry_err})"
+                            )
+                        })?;
+                    let tools = retry.list_tools().await?;
+                    (retry, refreshed, tools)
+                } else {
+                    return Err(err);
+                }
+            }
+            Err(err) => return Err(err),
+        };
         let mut guard = session.lock().await;
         if guard
             .client
             .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, &client))
+            .is_some_and(|current| Arc::ptr_eq(current, &used_client))
         {
-            self.remember_mcp_tools(guard.server_config.as_ref().unwrap_or(server), &tools);
+            self.remember_mcp_tools(guard.server_config.as_ref().unwrap_or(&used_server), &tools);
             guard.last_used = Instant::now();
             return Ok(tools);
         }
@@ -700,7 +779,9 @@ impl<'a> McpManager<'a> {
         let candidates = self.runtime.session_entries().await;
         let mut out = Vec::new();
         for (id, session) in candidates {
-            let guard = session.lock().await;
+            let Ok(guard) = session.try_lock() else {
+                continue;
+            };
             if matches!(guard.state, McpServerState::Error { .. })
                 && self
                     .get_mcp_tool_snapshot(&id, &guard.config_fingerprint)
@@ -712,36 +793,49 @@ impl<'a> McpManager<'a> {
         out
     }
 
-    /// 读取某个 server 的状态快照（给状态命令）。无会话 ⇒ Disconnected。
+    /// 读取某个 server 的状态快照（给状态命令）。无会话 ⇒ Disconnected；正在握手 ⇒ Connecting。
     pub async fn mcp_server_state(&self, server_id: &str) -> McpServerStatusSnapshot {
         let session = self.runtime.session(server_id).await;
         let (mut snapshot, metadata) = match session {
-            Some(session) => {
-                let guard = session.lock().await;
-                let metadata = guard
-                    .client
-                    .as_ref()
-                    .and_then(|client| client.server_info())
-                    .map(|info| {
-                        let origin = guard
-                            .server_config
-                            .as_ref()
-                            .filter(|server| server.transport == "streamable_http")
-                            .map(|server| server.url.clone())
-                            .or(info.website_url);
-                        (info.icons.unwrap_or_default(), origin, guard.icons.clone())
-                    });
-                (
+            Some(session) => match session.try_lock() {
+                Ok(guard) => {
+                    let metadata = guard
+                        .client
+                        .as_ref()
+                        .and_then(|client| client.server_info())
+                        .map(|info| {
+                            // Only remote Streamable HTTP servers may fetch same-origin remote
+                            // icons. Stdio servers are restricted to inline `data:` icons so a
+                            // malicious local server cannot trigger SSRF via `website_url`.
+                            let origin = guard
+                                .server_config
+                                .as_ref()
+                                .filter(|server| server.transport == "streamable_http")
+                                .map(|server| server.url.clone());
+                            (info.icons.unwrap_or_default(), origin, guard.icons.clone())
+                        });
+                    (
+                        McpServerStatusSnapshot {
+                            server_id: server_id.to_string(),
+                            state: guard.state.clone(),
+                            handshake_count: guard.handshake_count,
+                            stderr_tail: guard.stderr_tail_text().await,
+                            icons: Vec::new(),
+                        },
+                        metadata,
+                    )
+                }
+                Err(_) => (
                     McpServerStatusSnapshot {
                         server_id: server_id.to_string(),
-                        state: guard.state.clone(),
-                        handshake_count: guard.handshake_count,
-                        stderr_tail: guard.stderr_tail_text().await,
+                        state: McpServerState::Connecting,
+                        handshake_count: 0,
+                        stderr_tail: String::new(),
                         icons: Vec::new(),
                     },
-                    metadata,
-                )
-            }
+                    None,
+                ),
+            },
             None => (
                 McpServerStatusSnapshot {
                     server_id: server_id.to_string(),
@@ -767,98 +861,130 @@ impl<'a> McpManager<'a> {
     pub async fn mcp_reload_server(&self, sink: McpEventSink<'_>, server_id: &str) {
         let removed = self.runtime.remove_session(server_id).await;
         if let Some(session) = removed {
-            shutdown_session(&session).await;
+            self.shutdown_session(&session).await;
         }
         emit_disconnected(sink, server_id);
     }
 
-    /// 空闲回收：移除 last_used 超过 idle_timeout 的会话。
+    /// 空闲回收：移除 last_used 超过 idle_timeout 且没有在途请求/订阅的会话。
     ///
     /// stdio 必须收：Drop 才能杀掉子进程。Streamable HTTP 没有子进程，回收只会让
     /// MCP 页状态点闪成「未连接」，下次握手还可能踩过期 OAuth token。活着的 HTTP
     /// 会话留给 ping 保活、session 过期重握手、主动 reload、退出 disconnect_all。
-    /// Error / 占位会话仍回收，避免失败条目永远占着池。
+    /// Error / 占位 / 已关闭的 HTTP 会话仍回收，避免失败条目永远占着池。
     pub async fn mcp_reap_idle(
         &self,
         idle_timeout: Duration,
     ) -> Vec<(String, Arc<Mutex<McpSession>>)> {
-        let now = Instant::now();
         let mut evicted = Vec::new();
-        // 先并发拿每个会话的 last_used 需要锁会话；为避免锁内 await，这里改为：
-        // 收集所有 (id, Arc)，释放池锁后逐个判断。
         let candidates = self.runtime.session_entries().await;
-        let mut expired_ids = Vec::new();
-        for (id, session) in &candidates {
-            let guard = session.lock().await;
-            if now.duration_since(guard.last_used) <= idle_timeout {
-                continue;
-            }
-            let live_http = matches!(guard.state, McpServerState::Connected)
-                && guard
+        for (id, session) in candidates {
+            let removed_transport = {
+                // Skip sessions currently locked by a handshake or reconnect.
+                let Ok(mut guard) = session.try_lock() else {
+                    continue;
+                };
+                let now = Instant::now();
+                if now.duration_since(guard.last_used) <= idle_timeout {
+                    continue;
+                }
+                if guard
                     .client
                     .as_ref()
-                    .is_some_and(|client| client.child_pid().is_none());
-            if live_http {
-                continue;
-            }
-            expired_ids.push(id.clone());
-        }
-        if expired_ids.is_empty() {
-            return evicted;
-        }
-        evicted.extend(self.runtime.remove_sessions(&expired_ids).await);
-        for (_, session) in &evicted {
-            shutdown_session(session).await;
+                    .is_some_and(|client| client.has_active_work())
+                {
+                    continue;
+                }
+                let live_http = matches!(guard.state, McpServerState::Connected)
+                    && guard
+                        .client
+                        .as_ref()
+                        .is_some_and(|client| client.child_pid().is_none() && !client.is_closed());
+                if live_http {
+                    continue;
+                }
+                if self
+                    .runtime
+                    .remove_session_if_same(&id, &session)
+                    .await
+                    .is_none()
+                {
+                    continue;
+                }
+                guard.state = McpServerState::Disconnected;
+                guard.client.take()
+            };
+            self.close_transport(removed_transport).await;
+            evicted.push((id, session));
         }
         evicted
     }
 
     /// HTTP 会话保活：对池里活着的 Streamable HTTP 连接发 MCP `ping`。
-    /// 成功续 last_used；对端没有 ping 则记住不再打；其余失败只摘掉连接，
+    /// 成功续 last_used；对端没有 ping 则记住不再打；其余失败或连接已关闭则摘掉连接，
     /// 下次工具调用再握手（定时器里重连会每分钟打一轮 initialize）。
     pub async fn mcp_keepalive_http(&self, sink: McpEventSink<'_>) {
+        enum KeepaliveAction {
+            Ping(Arc<McpClient>),
+            CloseDead(Option<Arc<McpClient>>),
+        }
+
         let candidates = self.runtime.session_entries().await;
         for (id, session) in candidates {
-            let (service, skip_ping) = {
-                let guard = session.lock().await;
-                let live_http = matches!(guard.state, McpServerState::Connected)
-                    && guard
-                        .client
-                        .as_ref()
-                        .is_some_and(|client| client.child_pid().is_none());
-                if !live_http {
+            let action = {
+                let Ok(mut guard) = session.try_lock() else {
+                    continue;
+                };
+                if !matches!(guard.state, McpServerState::Connected) {
                     continue;
                 }
-                (guard.client.clone(), guard.ping_unsupported)
-            };
-            let Some(service) = service else {
-                continue;
-            };
-            if skip_ping {
-                continue;
-            }
-            let result = service.ping(conn::PING_TIMEOUT).await;
-            let mut guard = session.lock().await;
-            if !guard
-                .client
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, &service))
-            {
-                continue;
-            }
-            match result {
-                Ok(()) => guard.last_used = Instant::now(),
-                Err(err) if conn::is_method_not_found(&err) => {
-                    guard.ping_unsupported = true;
-                    guard.last_used = Instant::now();
+                let Some(client) = guard.client.as_ref() else {
+                    continue;
+                };
+                if client.child_pid().is_some() {
+                    continue;
                 }
-                Err(_) => {
-                    let client = guard.client.take();
+                if client.is_closed() {
+                    let closed = guard.client.take();
                     guard.state = McpServerState::Disconnected;
-                    drop(guard);
-                    close_transport(client).await;
+                    Some(KeepaliveAction::CloseDead(closed))
+                } else if guard.ping_unsupported {
+                    None
+                } else {
+                    Some(KeepaliveAction::Ping(client.clone()))
+                }
+            };
+            match action {
+                Some(KeepaliveAction::CloseDead(closed)) => {
+                    self.close_transport(closed).await;
                     emit_disconnected(sink, &id);
                 }
+                Some(KeepaliveAction::Ping(service)) => {
+                    let result = service.ping(conn::PING_TIMEOUT).await;
+                    let mut guard = session.lock().await;
+                    if !guard
+                        .client
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &service))
+                    {
+                        continue;
+                    }
+                    match result {
+                        Ok(()) => guard.last_used = Instant::now(),
+                        Err(err) if conn::is_method_not_found(&err) => {
+                            guard.ping_unsupported = true;
+                            guard.last_used = Instant::now();
+                        }
+                        Err(_) => {
+                            let client = guard.client.take();
+                            guard.state = McpServerState::Disconnected;
+                            drop(guard);
+                            self.close_transport(client).await;
+                            emit_disconnected(sink, &id);
+                        }
+                    }
+                }
+                None => {}
             }
         }
     }
@@ -872,7 +998,7 @@ impl<'a> McpManager<'a> {
         futures::future::join_all(
             drained
                 .iter()
-                .map(|(_, session)| async move { shutdown_session(session).await }),
+                .map(|(_, session)| async move { self.shutdown_session(session).await }),
         )
         .await;
     }
@@ -881,7 +1007,29 @@ impl<'a> McpManager<'a> {
     pub async fn mcp_disconnect_server(&self, server_id: &str) {
         let session = self.runtime.remove_session(server_id).await;
         if let Some(session) = session {
-            shutdown_session(&session).await;
+            self.shutdown_session(&session).await;
+        }
+    }
+
+    /// 把一条已经从池里摘掉的会话关干净：标 Disconnected、摘 transport、关连接并注销 PID。
+    async fn shutdown_session(&self, session: &Arc<Mutex<McpSession>>) {
+        let transport = {
+            let mut guard = session.lock().await;
+            guard.state = McpServerState::Disconnected;
+            guard.client.take()
+        };
+        self.close_transport(transport).await;
+    }
+
+    async fn close_transport(&self, client: Option<Arc<McpClient>>) {
+        if let Some(client) = client {
+            let pid = client.child_pid();
+            if let Err(error) = client.close().await {
+                eprintln!("Failed to close MCP client: {error}");
+            }
+            if let Some(pid) = pid {
+                self.runtime.unregister_child_pid(pid);
+            }
         }
     }
 }
@@ -890,45 +1038,26 @@ impl McpManager<'_> {
     /// Application shutdown fallback only. Normal process cleanup belongs to the SDK client.
     /// 退出兜底：按 pid 杀掉所有 stdio MCP 子进程**及其进程树**，返回杀掉的条数。
     ///
-    /// 只在 `mcp_disconnect_all` 超时后用（某个会话锁拿不到，优雅关停这条路走不通）。
-    /// 用 `try_lock`：此刻正是「锁拿不到」的场景，再等一次锁等于把退出继续挂住 ——
-    /// 拿不到锁的那条会话恰恰是最需要被杀的那条，所以退回读它的 pid 也不行，只能跳过。
-    ///
-    /// 杀树而不只杀直接子进程：MCP server 自己也可能拉起子进程（`npx` → node），
-    /// `kill_on_drop` 够不到孙子。
+    /// 只在 `mcp_disconnect_all` 超时后用（此时 `drain_sessions()` 可能已经排干了会话表，
+    /// 或者会话锁正卡在关停上）。独立维护的 `active_pids` 集合保证即使池已排干也能
+    /// 杀掉所有残留的进程树。
     pub fn kill_mcp_children_now(&self) -> usize {
-        let Some(sessions) = self.runtime.try_session_values() else {
-            return 0;
-        };
-        let mut killed = 0;
-        for session in sessions {
-            let Ok(guard) = session.try_lock() else {
-                continue;
-            };
-            if let Some(pid) = guard.client.as_ref().and_then(|client| client.child_pid()) {
-                crate::native_tools::kill_process_group(pid);
-                killed += 1;
+        let mut pids: std::collections::HashSet<u32> =
+            self.runtime.take_active_pids().into_iter().collect();
+        if let Some(sessions) = self.runtime.try_session_values() {
+            for session in sessions {
+                let Ok(guard) = session.try_lock() else {
+                    continue;
+                };
+                if let Some(pid) = guard.client.as_ref().and_then(|client| client.child_pid()) {
+                    pids.insert(pid);
+                }
             }
         }
-        killed
-    }
-}
-
-/// 把一条已经从池里摘掉的会话关干净：标 Disconnected、摘 transport、关连接。
-async fn shutdown_session(session: &Arc<Mutex<McpSession>>) {
-    let transport = {
-        let mut guard = session.lock().await;
-        guard.state = McpServerState::Disconnected;
-        guard.client.take()
-    };
-    close_transport(transport).await;
-}
-
-async fn close_transport(client: Option<Arc<McpClient>>) {
-    if let Some(client) = client {
-        if let Err(error) = client.close().await {
-            eprintln!("Failed to close MCP client: {error}");
+        for &pid in &pids {
+            crate::native_tools::kill_process_group(pid);
         }
+        pids.len()
     }
 }
 
@@ -957,18 +1086,102 @@ fn discovery_retry_backoff(consecutive_failures: u32) -> Duration {
         .min(MCP_DISCOVERY_RETRY_MAX)
 }
 
-/// ChatMcpServer configuration fingerprint; a changed config rebuilds the session.
+/// Deterministic transport configuration fingerprint; a changed transport config rebuilds the
+/// session and invalidates its offline schema snapshot. UI-only fields (`name`, `enabled`,
+/// `enabled_tools`, `connector_id`, OAuth expiry metadata) are excluded, and `env` / `headers`
+/// maps are sorted so hashes stay stable across process restarts.
 pub fn config_fingerprint(server: &ChatMcpServer) -> String {
-    let serialized = serde_json::to_vec(server)
+    #[derive(Serialize)]
+    struct CanonicalTransportConfig<'a> {
+        id: &'a str,
+        transport: &'a str,
+        url: &'a str,
+        command: &'a str,
+        args: &'a [String],
+        cwd: Option<&'a str>,
+        env: std::collections::BTreeMap<&'a str, &'a str>,
+        headers: Vec<(String, &'a str)>,
+    }
+
+    let env = server
+        .env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let mut headers: Vec<(String, &str)> = server
+        .headers
+        .iter()
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.as_str()))
+        .collect();
+    headers.sort_unstable();
+
+    let canonical = CanonicalTransportConfig {
+        id: &server.id,
+        transport: &server.transport,
+        url: server.url.trim(),
+        command: server.command.trim(),
+        args: &server.args,
+        cwd: server.cwd.as_deref(),
+        env,
+        headers,
+    };
+    let serialized = serde_json::to_vec(&canonical)
         .unwrap_or_else(|_| format!("{}:{}", server.id, server.command).into_bytes());
     format!("{:x}", Sha256::digest(serialized))
 }
 
 fn mcp_url_matches(left: &str, right: &str) -> bool {
-    left.trim().trim_end_matches('/') == right.trim().trim_end_matches('/')
+    let left = left.trim().trim_end_matches('/');
+    let right = right.trim().trim_end_matches('/');
+    !left.is_empty() && !right.is_empty() && left == right
 }
 
-/// 把刷新后的 OAuth 写回 settings：`chat_tools.servers`（按 id，以及同 URL 的 oauth
+fn refresh_lock_key(server: &ChatMcpServer) -> String {
+    let url = server.url.trim().trim_end_matches('/');
+    if !url.is_empty() {
+        format!("url:{url}")
+    } else {
+        format!("id:{}", server.id)
+    }
+}
+
+fn overlay_oauth_from_config(config: &McpManagerConfig, server: &ChatMcpServer) -> ChatMcpServer {
+    let mut out = server.clone();
+    // Do not clobber explicit non-OAuth credentials or manually configured Authorization headers.
+    let manual_non_oauth = match out.auth.as_ref() {
+        Some(auth) => auth.kind != "oauth",
+        None => out
+            .headers
+            .keys()
+            .any(|key| key.trim().eq_ignore_ascii_case("authorization")),
+    };
+    if manual_non_oauth {
+        return out;
+    }
+
+    let mut best = out.auth.clone();
+    for existing in &config.servers {
+        let same = mcp_url_matches(&existing.url, &out.url)
+            && (existing.id == out.id
+                || existing
+                    .auth
+                    .as_ref()
+                    .is_some_and(|auth| auth.kind == "oauth"));
+        if same {
+            best = newer_oauth_auth(best, existing.auth.as_ref());
+        }
+    }
+    if mcp_url_matches(config.tinyfish_url.trim(), out.url.trim()) {
+        best = newer_oauth_auth(best, config.tinyfish_auth.as_ref());
+    }
+    if let Some(auth) = best {
+        crate::connectors::oauth::apply_auth_header(&mut out, &auth.access_token);
+        out.auth = Some(auth);
+    }
+    out
+}
+
+/// 把刷新后的 OAuth 写回 settings：`chat_tools.servers`（按 id+同URL，以及同 URL 的 oauth
 /// 连接器）和任何挂在同一 resource URL 上、存在列表外的凭证槽。
 pub(crate) fn apply_refreshed_auth_to_settings(
     settings: &mut crate::settings::Settings,
@@ -976,15 +1189,23 @@ pub(crate) fn apply_refreshed_auth_to_settings(
 ) -> bool {
     let mut changed = false;
     for existing in &mut settings.chat_tools.servers {
-        let same_id = existing.id == server.id;
-        let same_oauth_url = mcp_url_matches(&existing.url, &server.url)
+        let same_url = mcp_url_matches(&existing.url, &server.url);
+        let same_id = existing.id == server.id && same_url;
+        let same_oauth_url = same_url
             && existing
                 .auth
                 .as_ref()
                 .is_some_and(|auth| auth.kind == "oauth");
         if same_id || same_oauth_url {
             existing.auth = server.auth.clone();
-            if let Some(value) = server.headers.get("Authorization") {
+            if let Some((_, value)) = server
+                .headers
+                .iter()
+                .find(|(key, _)| key.trim().eq_ignore_ascii_case("authorization"))
+            {
+                existing
+                    .headers
+                    .retain(|key, _| !key.trim().eq_ignore_ascii_case("authorization"));
                 existing
                     .headers
                     .insert("Authorization".to_string(), value.clone());
@@ -1021,7 +1242,8 @@ fn newer_oauth_auth(
 }
 
 /// 设置页整份草稿保存时，不要把内存里刚刷新的 OAuth 盖回旧 token。
-/// 用户清空该槽（incoming 为 None）仍尊重；导入备份不要走这条。
+/// 用户清空该槽（incoming 为 None）或修改了服务器 URL 时，不再把旧 token 盖回。
+/// 导入备份不要走这条。
 pub(crate) fn preserve_live_oauth(
     incoming: &mut crate::settings::Settings,
     live: &crate::settings::Settings,
@@ -1035,9 +1257,10 @@ pub(crate) fn preserve_live_oauth(
             continue;
         };
         for incoming_server in &mut incoming.chat_tools.servers {
-            let same = incoming_server.id == live_server.id
-                || (mcp_url_matches(&incoming_server.url, &live_server.url)
-                    && incoming_server
+            let same_url = mcp_url_matches(&incoming_server.url, &live_server.url);
+            let same = same_url
+                && (incoming_server.id == live_server.id
+                    || incoming_server
                         .auth
                         .as_ref()
                         .is_some_and(|auth| auth.kind == "oauth"));
@@ -1126,6 +1349,299 @@ mod tests {
     }
 
     #[test]
+    fn config_fingerprint_is_deterministic_and_ignores_ui_only_fields() {
+        let mut a = http_server("https://mcp.example/mcp".to_string());
+        a.name = "Name A".to_string();
+        a.enabled = true;
+        a.enabled_tools = vec!["echo".to_string()];
+        a.env.insert("B".to_string(), "2".to_string());
+        a.env.insert("A".to_string(), "1".to_string());
+        a.headers.insert("X-Second".to_string(), "2".to_string());
+        a.headers.insert("X-First".to_string(), "1".to_string());
+
+        let mut b = http_server("https://mcp.example/mcp".to_string());
+        b.name = "Renamed Server".to_string();
+        b.enabled = false;
+        b.enabled_tools = vec!["echo".to_string(), "other".to_string()];
+        b.env.insert("A".to_string(), "1".to_string());
+        b.env.insert("B".to_string(), "2".to_string());
+        b.headers.insert("x-first".to_string(), "1".to_string());
+        b.headers.insert("x-second".to_string(), "2".to_string());
+
+        assert_eq!(config_fingerprint(&a), config_fingerprint(&b));
+    }
+
+    #[test]
+    fn mcp_url_matches_rejects_empty_urls() {
+        assert!(!mcp_url_matches("", ""));
+        assert!(!mcp_url_matches("   ", ""));
+        assert!(!mcp_url_matches("https://mcp.example/mcp", ""));
+        assert!(mcp_url_matches(
+            "https://mcp.example/mcp/",
+            "https://mcp.example/mcp"
+        ));
+    }
+
+    #[test]
+    fn preserve_live_oauth_does_not_leak_token_after_url_change() {
+        use crate::settings::{ConnectorAuth, Settings};
+
+        let mut live = Settings::default();
+        let mut incoming = Settings::default();
+        let mut server = http_server("https://a.example/mcp".to_string());
+        server.id = "s1".to_string();
+        server.auth = Some(ConnectorAuth {
+            kind: "oauth".to_string(),
+            access_token: "token-a".to_string(),
+            refresh_token: Some("rt-a".to_string()),
+            expires_at: Some(9_999),
+            token_endpoint: Some("https://auth.a.example/token".to_string()),
+            client_id: Some("c".to_string()),
+            ..ConnectorAuth::default()
+        });
+        crate::connectors::oauth::apply_auth_header(&mut server, "token-a");
+        live.chat_tools.servers.push(server.clone());
+
+        let mut edited = server;
+        edited.url = "https://b.example/mcp".to_string();
+        edited.auth = None;
+        edited.headers.clear();
+        incoming.chat_tools.servers.push(edited);
+
+        preserve_live_oauth(&mut incoming, &live);
+        assert!(incoming.chat_tools.servers[0].auth.is_none());
+        assert!(!incoming.chat_tools.servers[0]
+            .headers
+            .contains_key("Authorization"));
+    }
+
+    #[tokio::test]
+    async fn single_flight_oauth_refresh_only_posts_once() {
+        use crate::settings::ConnectorAuth;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let token_requests = Arc::new(AtomicUsize::new(0));
+        let token_requests_server = token_requests.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let count = token_requests_server.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let n = count.fetch_add(1, Ordering::SeqCst) + 1;
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    let body = serde_json::json!({
+                        "access_token": format!("rotated-token-{n}"),
+                        "refresh_token": format!("rotated-rt-{n}"),
+                        "expires_in": 3600
+                    })
+                    .to_string();
+                    let raw = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(raw.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let state = Arc::new(test_app_state());
+        let mut server = http_server("https://mcp.example/mcp".to_string());
+        server.id = "oauth-sf".to_string();
+        server.auth = Some(ConnectorAuth {
+            kind: "oauth".to_string(),
+            access_token: "stale-token".to_string(),
+            refresh_token: Some("rt-initial".to_string()),
+            expires_at: Some(1),
+            token_endpoint: Some(format!("http://{addr}/token")),
+            client_id: Some("client-1".to_string()),
+            ..ConnectorAuth::default()
+        });
+        crate::connectors::oauth::apply_auth_header(&mut server, "stale-token");
+        state.update_settings_for_test(|s| s.chat_tools.servers.push(server.clone()));
+
+        let s1 = state.clone();
+        let srv1 = server.clone();
+        let s2 = state.clone();
+        let srv2 = server.clone();
+        let (r1, r2) = tokio::join!(
+            tokio::spawn(
+                async move { s1.mcp_manager().refresh_mcp_oauth(None, &srv1, false).await }
+            ),
+            tokio::spawn(
+                async move { s2.mcp_manager().refresh_mcp_oauth(None, &srv2, false).await }
+            ),
+        );
+        let updated1 = r1.unwrap().expect("first refresh result");
+        let updated2 = r2.unwrap().expect("second coalesced refresh result");
+        assert_eq!(token_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(updated1.auth.unwrap().access_token, "rotated-token-1");
+        assert_eq!(updated2.auth.unwrap().access_token, "rotated-token-1");
+    }
+
+    #[tokio::test]
+    async fn http_401_during_tool_call_refreshes_oauth_and_retries() {
+        use crate::settings::ConnectorAuth;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let token_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind token");
+        let token_addr = token_listener.local_addr().expect("addr");
+        let refresh_hits = Arc::new(AtomicUsize::new(0));
+        let refresh_hits_srv = refresh_hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = token_listener.accept().await else {
+                    break;
+                };
+                let refresh_hits = refresh_hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    refresh_hits.fetch_add(1, Ordering::SeqCst);
+                    let body = serde_json::json!({
+                        "access_token": "fresh-token",
+                        "refresh_token": "rt-2",
+                        "expires_in": 3600
+                    })
+                    .to_string();
+                    let raw = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(raw.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let mcp_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mcp");
+        let mcp_addr = mcp_listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = mcp_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buffer = vec![0_u8; 8192];
+                    let mut read = 0_usize;
+                    loop {
+                        let Ok(n) = stream.read(&mut buffer[read..]).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        read += n;
+                        let request = String::from_utf8_lossy(&buffer[..read]);
+                        let Some(header_end) = request.find("\r\n\r\n") else {
+                            continue;
+                        };
+                        let content_length = request
+                            .lines()
+                            .find_map(|line| {
+                                line.split_once(':').and_then(|(k, v)| {
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                            })
+                            .unwrap_or(0);
+                        if read < header_end + 4 + content_length {
+                            continue;
+                        }
+                        let auth_header = request.lines().find_map(|line| {
+                            line.split_once(':').and_then(|(k, v)| {
+                                k.eq_ignore_ascii_case("authorization")
+                                    .then(|| v.trim().to_string())
+                            })
+                        });
+                        let body = &request[header_end + 4..header_end + 4 + content_length];
+                        let message: Value = serde_json::from_str(body).expect("json");
+                        let method = message
+                            .get("method")
+                            .and_then(|m| m.as_str())
+                            .unwrap_or_default();
+                        let id = message.get("id").cloned().unwrap_or(Value::Null);
+
+                        if method == "tools/call"
+                            && auth_header.as_deref() != Some("Bearer fresh-token")
+                        {
+                            let raw = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer error=\"invalid_token\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(raw.as_bytes()).await;
+                            let _ = stream.shutdown().await;
+                            return;
+                        }
+
+                        let response = match method {
+                            "initialize" => serde_json::json!({
+                                "jsonrpc":"2.0","id":id,
+                                "result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"fake","version":"1.0.0"}}
+                            }),
+                            "tools/list" => serde_json::json!({
+                                "jsonrpc":"2.0","id":id,
+                                "result":{"tools":[{"name":"echo","description":"Echo","inputSchema":{"type":"object"}}]}
+                            }),
+                            "tools/call" => serde_json::json!({
+                                "jsonrpc":"2.0","id":id,
+                                "result":{"content":[{"type":"text","text":"echo: refreshed"}]}
+                            }),
+                            _ => serde_json::json!({"jsonrpc":"2.0","id":id,"result":{}}),
+                        };
+                        let payload = if message.get("id").is_some() {
+                            response.to_string()
+                        } else {
+                            String::new()
+                        };
+                        let raw = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-oauth\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        );
+                        let _ = stream.write_all(raw.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                        return;
+                    }
+                });
+            }
+        });
+
+        let state = test_app_state();
+        let mut server = http_server(format!("http://{mcp_addr}/mcp"));
+        server.id = "oauth-401-call".to_string();
+        server.auth = Some(ConnectorAuth {
+            kind: "oauth".to_string(),
+            access_token: "initial-token".to_string(),
+            refresh_token: Some("rt-1".to_string()),
+            expires_at: Some(now_unix() + 3600),
+            token_endpoint: Some(format!("http://{token_addr}/token")),
+            client_id: Some("client-1".to_string()),
+            ..ConnectorAuth::default()
+        });
+        crate::connectors::oauth::apply_auth_header(&mut server, "initial-token");
+        state.update_settings_for_test(|s| s.chat_tools.servers.push(server.clone()));
+
+        let result = state
+            .mcp_call_tool(None, &server, "echo", serde_json::json!({}), None)
+            .await
+            .expect("401 during tools/call should refresh token and retry");
+        assert_eq!(result.content, "echo: refreshed");
+        assert_eq!(refresh_hits.load(Ordering::SeqCst), 1);
+        state.mcp_disconnect_all().await;
+    }
+
+    #[test]
     fn apply_refreshed_auth_writes_detached_oauth_slot_and_matching_server() {
         use crate::settings::{ConnectorAuth, Settings};
 
@@ -1136,10 +1652,7 @@ mod tests {
             expires_at: Some(1),
             token_endpoint: Some("https://auth.example/token".to_string()),
             client_id: Some("client".to_string()),
-            client_secret: None,
-            scopes: Vec::new(),
-            redirect_uri: None,
-            account: None,
+            ..ConnectorAuth::default()
         };
         let mut settings = Settings::default();
         settings.lens.web_search.tinyfish_mcp_url = "https://agent.tinyfish.ai/mcp".to_string();
@@ -1176,10 +1689,7 @@ mod tests {
             expires_at: Some(9_999),
             token_endpoint: Some("https://auth.example/token".to_string()),
             client_id: Some("client".to_string()),
-            client_secret: None,
-            scopes: Vec::new(),
-            redirect_uri: None,
-            account: None,
+            ..ConnectorAuth::default()
         });
 
         assert!(apply_refreshed_auth_to_settings(&mut settings, &refreshed));
@@ -1238,10 +1748,7 @@ mod tests {
             expires_at: Some(10),
             token_endpoint: Some("https://auth.example/token".to_string()),
             client_id: Some("c".to_string()),
-            client_secret: None,
-            scopes: Vec::new(),
-            redirect_uri: None,
-            account: None,
+            ..ConnectorAuth::default()
         });
         incoming.chat_tools.servers.push(server.clone());
         server.auth.as_mut().unwrap().access_token = "new".to_string();
@@ -2252,6 +2759,99 @@ while True:
             assert_ne!(first_fp, second_fp, "config change must rebuild session");
 
             state.mcp_disconnect_all().await;
+            let _ = std::fs::remove_file(&script);
+        }
+
+        #[tokio::test]
+        async fn idle_reap_skips_stdio_session_with_in_flight_tool_call() {
+            let script = write_fake_server();
+            let state = Arc::new(test_app_state());
+            let mut server = python_server(&script);
+            server
+                .env
+                .insert("KIVIO_DELAY_CALL_MS".to_string(), "400".to_string());
+
+            let call_state = state.clone();
+            let call_server = server.clone();
+            let call_task = tokio::spawn(async move {
+                call_state
+                    .mcp_call_tool(
+                        None,
+                        &call_server,
+                        "echo",
+                        serde_json::json!({ "text": "busy" }),
+                        None,
+                    )
+                    .await
+            });
+
+            // Wait until the call is in flight past the tiny idle timeout.
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let evicted = state.mcp_reap_idle(Duration::from_millis(1)).await;
+            assert!(
+                evicted.is_empty(),
+                "idle reaper must not evict a stdio session with an in-flight tool call"
+            );
+
+            let result = call_task
+                .await
+                .expect("call task join")
+                .expect("in-flight tool call must complete");
+            assert_eq!(result.content, "echo: busy");
+
+            state.mcp_disconnect_all().await;
+            let _ = std::fs::remove_file(&script);
+        }
+
+        #[tokio::test]
+        async fn kill_mcp_children_now_kills_active_pids_even_after_drain() {
+            let script = write_fake_server();
+            let state = test_app_state();
+            let directory = tempfile::tempdir().unwrap();
+            let runtime = McpRuntimeState::load(directory.path());
+            let manager = McpManager::new(
+                &runtime,
+                state.http(),
+                McpManagerConfig::from_settings(&Settings::default()),
+                &state,
+            );
+            let server = python_server(&script);
+
+            manager
+                .mcp_call_tool(
+                    None,
+                    &server,
+                    "echo",
+                    serde_json::json!({ "text": "alive" }),
+                    None,
+                    None,
+                )
+                .await
+                .expect("call ok");
+            let session = runtime.session(&server.id).await.unwrap();
+            let pid = session
+                .lock()
+                .await
+                .client
+                .as_ref()
+                .and_then(|client| client.child_pid())
+                .expect("stdio child pid");
+            assert!(process_alive(pid));
+
+            // Simulate mcp_disconnect_all having drained the map while shutdown is still stuck.
+            let _drained = runtime.drain_sessions().await;
+            assert!(runtime.sessions_empty().await);
+
+            let killed = manager.kill_mcp_children_now();
+            assert!(
+                killed >= 1,
+                "active_pids fallback must still find the drained child"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(
+                !process_alive(pid),
+                "child process must be dead after kill_mcp_children_now"
+            );
             let _ = std::fs::remove_file(&script);
         }
     }

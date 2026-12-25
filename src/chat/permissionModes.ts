@@ -1,3 +1,4 @@
+import { useExternalAgents } from './externalRuntimeCatalog'
 import { useEffect, useState } from 'react'
 import { Code2, Eye, FilePen, Layers, ShieldAlert, ShieldCheck, ShieldQuestion, Sparkles, Terminal, Wand2, Zap } from 'lucide-react'
 import { APPROVAL_POLICY_OPTIONS, DEFAULT_APPROVAL_POLICY } from './approvalPolicies'
@@ -198,19 +199,5 @@ export function derivePermissionModes({
 
 /** 本地 CLI 档位表要读探测到的 agents 列表（后端长 TTL 缓存，切会话不会重探）。 */
 export function useDetectedExternalAgents(conversationId?: string | null): DetectedExternalAgent[] {
-  const [agents, setAgents] = useState<DetectedExternalAgent[]>([])
-  useEffect(() => {
-    let active = true
-    void chatApi.detectExternalAgents(false, conversationId)
-      .then((list) => {
-        if (active) setAgents(list)
-      })
-      .catch(() => {
-        if (active) setAgents([])
-      })
-    return () => {
-      active = false
-    }
-  }, [conversationId])
-  return agents
+  return useExternalAgents(conversationId).agents
 }

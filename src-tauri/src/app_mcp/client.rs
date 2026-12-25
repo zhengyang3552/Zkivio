@@ -83,6 +83,59 @@ impl SessionFiles {
         };
     }
 
+    fn staged_files(&self, ids: &Value) -> Result<Vec<UploadedFile>, String> {
+        let state = self.0.lock();
+        ids.as_array()
+            .ok_or("Expected attachment IDs")?
+            .iter()
+            .map(|id| {
+                id.as_str()
+                    .and_then(|id| state.uploads.get(id))
+                    .cloned()
+                    .ok_or_else(|| "Unknown session attachment".to_string())
+            })
+            .collect()
+    }
+
+    fn user_message(&self, args: &Value) -> Result<crate::chat::ToolCallRecord, String> {
+        let message = args["message"].as_str().unwrap_or_default();
+        let uploads = args
+            .get("attachment_ids")
+            .map(|ids| self.staged_files(ids))
+            .transpose()?
+            .unwrap_or_default();
+        if message.trim().is_empty() && uploads.is_empty() {
+            return Err("Expected a message or staged attachments".into());
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut record: crate::chat::ToolCallRecord = serde_json::from_value(json!({
+            "id": id, "name": ClientTool::Message.name(), "source": "mcp", "server_id": super::SERVER_NAME,
+            "arguments": "{}", "status": "success", "started_at": chrono::Utc::now().timestamp_millis(),
+            "structured_content": {"kivioMessage": message},
+        })).map_err(|e| e.to_string())?;
+        // Session uploads are already validated. Copy the selected bytes into
+        // the turn before the CLI can discard them or close its lease.
+        record.artifacts = uploads
+            .into_iter()
+            .map(|file| {
+                let mime = mime_guess::from_path(&file.name)
+                    .first_or_octet_stream()
+                    .to_string();
+                crate::mcp::types::ChatToolArtifact {
+                    id: Some(format!("art_{}", uuid::Uuid::new_v4().simple())),
+                    name: file.name,
+                    size_bytes: crate::chat::image_generation::decoded_base64_len(
+                        &file.data_base64,
+                    ),
+                    data_url: format!("data:{mime};base64,{}", file.data_base64),
+                    mime_type: mime,
+                    path: None,
+                }
+            })
+            .collect();
+        Ok(record)
+    }
+
     fn stage(&self, file: UploadedFile) -> Result<String, String> {
         file.validate()?;
         let mut state = self.0.lock();
@@ -186,10 +239,11 @@ impl ClientTool {
         )
     }
     fn definition(self) -> Value {
+        let attachment_ids = || json!({"type":"array","minItems":1,"maxItems":4,"uniqueItems":true,"items":{"type":"string"}});
         let (description, properties, required) = match self {
             Self::Stage => return json!({"name":self.name(),"description":"Stage file bytes in the current CLI session for sending as a message attachment.","inputSchema":UploadedFile::schema()}),
             Self::Discard => ("Discard a file staged in the current CLI session.",json!({"id":{"type":"string"}}),json!(["id"])),
-            Self::SendFiles => ("Queue a durable message with staged attachments. Supply the same request_id to retry. Discard staged files when finished.",json!({"thread_id":{"type":"string"},"text":{"type":"string"},"request_id":{"type":"string"},"attachment_ids":{"type":"array","minItems":1,"maxItems":4,"uniqueItems":true,"items":{"type":"string"}}}),json!(["thread_id","text","attachment_ids"])),
+            Self::SendFiles => ("Queue a durable message with staged attachments. Supply the same request_id to retry. Discard staged files when finished.",json!({"thread_id":{"type":"string"},"text":{"type":"string"},"request_id":{"type":"string"},"attachment_ids":attachment_ids()}),json!(["thread_id","text","attachment_ids"])),
             Self::Output => (crate::chat::orchestration::SUBMIT_OUTPUT_DESCRIPTION,json!({"value":{}}),json!(["value"])),
             Self::Feedback => ("Prepare product feedback for Kivio. After approval, open the issue draft in the user's browser for review and submission. Include only the report text the user approved.",json!({"title":{"type":"string","minLength":1,"maxLength":120},"body":{"type":"string","minLength":1,"maxLength":1600}}),json!(["title","body"])),
             Self::Ask => {
@@ -199,7 +253,7 @@ impl ClientTool {
             Self::Secret => ("Request a secret, password, token, API key, or PIN from the user in a masked card instead of asking in chat. Returns a single-use secret_ref for kivio_secret_file, or a temporary file path with delivery=\"file\" (for sudo: sudo -S -p '' <cmd> < \"$file\"). Read only in the command that needs it. Expires after five minutes or on disconnection.", json!({"prompt":{"type":"string","minLength":1,"maxLength":320},"delivery":{"enum":["reference","file"]}}), json!(["prompt"])),
             Self::Redeem => ("Exchange your session's one-use secret reference for its temporary file.", json!({"secret_ref":{"type":"string"}}),json!(["secret_ref"])),
             Self::Pending => return json!({"name":self.name(),"description":crate::chat::orchestration::PENDING_REQUEST_DESCRIPTION,"inputSchema":crate::chat::orchestration::pending_request_schema()}),
-            Self::Message => ("Show the user a Markdown message in the current turn.",json!({"message":{"type":"string","minLength":1,"maxLength":16000}}),json!(["message"])),
+            Self::Message => ("Show a Markdown message and/or files to the user in the current turn. For files, provide attachment_ids from kivio_attachment_prepare_upload in this session. Do not repeat the message in the final answer.",json!({"message":{"type":"string","minLength":1,"maxLength":16000},"attachment_ids":attachment_ids()}),json!([])),
             Self::Theme => ("Read Kivio themes, select a color theme and appearance, or publish a named custom theme. Each light/dark palette has 17 #rrggbb colors: surface, surfaceSoft, surfaceMuted, surfaceHover, surfaceActive, surfaceTitlebar, border, borderStrong, text, textMuted, textFaint, accent, accentHover, accentSoft, onAccent, danger, dangerSoft.", json!({"appearance":{"type":"string","enum":["light","dark","system"]},"color":{"type":"string","maxLength":64},"read_id":{"type":"string","maxLength":64},"publish":{"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"},"light":{"type":"object"},"dark":{"type":"object"}},"additionalProperties":false,"required":["id","name","light","dark"]}}),json!([])),
             Self::Environment => ("Read the Kivio version, platform, workspace and chat preferences. Set ui_scale, default_language or the built-in agent custom_instructions.",json!({"ui_scale":{"type":"number","minimum":0.8,"maximum":1.4},"default_language":{"type":"string","maxLength":32},"custom_instructions":{"type":"string","maxLength":8192}}), json!([])),
         };
@@ -224,6 +278,7 @@ impl ClientTool {
                     .iter()
                     .any(|key| args.get(key).is_some()));
         let writing = edit_settings
+            || (self == Self::Message && args.get("attachment_ids").is_some())
             || (self == Self::Pending && args["action"] == "respond")
             || self.requires_write();
         let thread = workspace_source(app, source, grant, writing)?;
@@ -253,21 +308,7 @@ impl ClientTool {
                 json!({"discarded":files.0.lock().uploads.remove(args["id"].as_str().unwrap()).is_some()}),
             ),
             Self::SendFiles => {
-                let uploads = {
-                    let state = files.0.lock();
-                    args["attachment_ids"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|id| {
-                            state
-                                .uploads
-                                .get(id.as_str().unwrap())
-                                .cloned()
-                                .ok_or("Unknown session attachment")
-                        })
-                        .collect::<Result<Vec<_>, _>>()?
-                };
+                let uploads = files.staged_files(&args["attachment_ids"])?;
                 let mut send = args.clone();
                 send.as_object_mut().unwrap().remove("attachment_ids");
                 send["attachments"] = json!(uploads);
@@ -340,6 +381,7 @@ impl ClientTool {
                 crate::chat::orchestration::execute_pending_request(app, source, grant, args)
             }
             Self::Message => {
+                let record = files.user_message(args)?;
                 let run = state
                     .chat_protocol()
                     .single_running_id(source)
@@ -348,12 +390,6 @@ impl ClientTool {
                 let [generation] = generations.as_slice() else {
                     return Err("No unique active turn for message delivery".into());
                 };
-                let id = uuid::Uuid::new_v4().to_string();
-                let record: crate::chat::ToolCallRecord = serde_json::from_value(json!({
-                    "id": id, "name": self.name(), "source": "mcp", "server_id": super::SERVER_NAME,
-                    "arguments": "{}", "status": "success", "started_at": chrono::Utc::now().timestamp_millis(),
-                    "structured_content": {"kivioMessage": args["message"]},
-                })).map_err(|e| e.to_string())?;
                 state
                     .chat_runtime()
                     .while_generation_active(source, *generation, || {
@@ -366,7 +402,7 @@ impl ClientTool {
                         Ok::<_, String>(())
                     })
                     .ok_or("The Kivio turn ended before message delivery")??;
-                Ok(json!({"sent":true,"message_id":id}))
+                Ok(json!({"sent":true,"message_id":record.id}))
             }
             Self::Ask | Self::Secret => {
                 let prompt = if self == Self::Secret {
@@ -450,6 +486,52 @@ impl Drop for PromptGuard<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_messages_only_accept_files_from_the_active_session() {
+        use crate::chat::commands::send::{im_turn_outcome, ImSendOutcome};
+        let files = SessionFiles::default();
+        let id = files
+            .stage(UploadedFile {
+                name: "报告.pdf".into(),
+                data_base64: "JVBERi0xLjQ=".into(),
+            })
+            .unwrap();
+        let schema = &ClientTool::Message.definition()["inputSchema"];
+        let args = json!({"attachment_ids":[id]});
+        assert!(validate_arguments(schema, &args).is_ok());
+        assert!(validate_arguments(schema, &json!({"attachment_ids":[id, id]})).is_err());
+        assert!(validate_arguments(schema, &json!({"path":"private.pdf"})).is_err());
+        assert!(files.user_message(&json!({})).is_err());
+        assert!(files.user_message(&json!({"message":"   "})).is_err());
+        assert!(SessionFiles::default().user_message(&args).is_err());
+        assert!(files
+            .user_message(&json!({"attachment_ids":[id, "unknown"]}))
+            .is_err());
+        let message = files.user_message(&args).unwrap();
+        files.clear();
+        assert!(files.user_message(&args).is_err());
+
+        // The reply must survive disposal of the CLI lease, even without text.
+        let reply = json!({"conversation":{"messages":[
+            {"id":"question","role":"user","content":"send"},
+            {"id":"answer","role":"assistant","content":"","tool_calls":[message]}
+        ]}});
+        let ImSendOutcome::Sent {
+            reply_text,
+            artifacts,
+        } = im_turn_outcome(&reply, "question", |_| panic!("history lookup")).unwrap()
+        else {
+            panic!()
+        };
+        assert!(reply_text.is_empty());
+        assert_eq!(artifacts.len(), 1);
+        assert_eq!(artifacts[0].name, "报告.pdf");
+        assert_eq!(
+            artifacts[0].data_url,
+            "data:application/pdf;base64,JVBERi0xLjQ="
+        );
+    }
 
     #[test]
     fn server_offers_questions_but_cannot_open_a_feedback_draft() {

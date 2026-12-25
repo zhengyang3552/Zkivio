@@ -22,10 +22,11 @@ import {
 import type { EnvironmentRpcSession } from './session'
 
 export const RETRY_BASE_DELAY_MS = 1_000
-export const RETRY_MAX_DELAY_MS = 300_000
+export const RETRY_MAX_DELAY_MS = 30_000
+const QUIET_OFFLINE_MAX_DELAY_MS = 300_000
 export const APPROVAL_PENDING_RETRY_DELAY_MS = 4_000
 export const APPROVAL_PENDING_FAST_RETRIES = 150
-export const BACKOFF_RESET_AFTER_MS = 30_000
+export const BACKOFF_RESET_AFTER_MS = 25_000
 
 export const BETTER_ROUTE_CHECK_INTERVAL_MS = 60_000
 export const SILENT_ROUTE_BACKOFF_MAX_MS = 1_800_000
@@ -33,6 +34,9 @@ export const BETTER_ROUTE_COOLDOWN_MS = 300_000
 
 // Mobile / Foreground Resume 3-Way Race constants
 export const RESUME_REPLACEMENT_AFTER_MS = 150
+// A healthy relay probe crosses two network legs. Give it a head start
+// before spending another authorization and opening a second socket.
+const RELAY_RESUME_HEAD_START_MS = 1_500
 export const RESUME_HOST_CHECK_EVERY_MS = 300
 export const RESUME_HOST_CHECKS = 3
 export const RESUME_HOST_CHECK_LIMIT_MS = 1_000
@@ -73,8 +77,9 @@ interface SilentRouteBackoff {
   readonly untilMs: number
 }
 
-function computeRetryDelayMs(failureCount: number, rand: number): number {
-  const ceiling = Math.min(RETRY_MAX_DELAY_MS, RETRY_BASE_DELAY_MS * 2 ** (failureCount + 1))
+function computeRetryDelayMs(failureCount: number, rand: number, quiet: boolean): number {
+  const ceiling = Math.min(quiet ? QUIET_OFFLINE_MAX_DELAY_MS : RETRY_MAX_DELAY_MS,
+    RETRY_BASE_DELAY_MS * 2 ** (failureCount - 1))
   return Math.round(ceiling / 2 + (ceiling / 2) * rand)
 }
 
@@ -379,7 +384,7 @@ export class EnvironmentSupervisor {
     if (next !== 'offline' && prev !== next) {
       this.forgetSilentRoutes()
     }
-    if (!this.desired) {
+    if (!this.desired || this.currentState.phase === 'blocked') {
       this.publishState({ ...this.currentState, network: next })
       return
     }
@@ -419,16 +424,8 @@ export class EnvironmentSupervisor {
     }
   }
 
-  /**
-   * Handles foreground / mobile resume and credential change signals.
-   * On mobile resume (`application-active-probe` / `application-active-long`),
-   * executes the zero-flicker **3-Way Resume Race**:
-   *   1. `0ms`: live socket `probe` (screen retains live content, zero loading spinner)
-   *   2. `150ms`: staggered `3 x 300ms` HTTP `checkHost` pool-flush + silent background replacement dial
-   *   3. `500ms`: `inboundFrames` vs fresh HTTP `checkHost` silent-socket detector
-   *   -> Live socket wins: cancel replacement & increment `confirmedResumes` (zero resubscribe!)
-   *   -> Replacement wins: atomic zero-flicker session handover!
-   */
+  // A foreground burst shares a single probe. Keep the current lease until
+  // its failure is confirmed or an authenticated replacement wins the race.
   async wakeup(reason: WakeupReason): Promise<void> {
     if (this.disposed || !this.desired) return
 
@@ -446,8 +443,7 @@ export class EnvironmentSupervisor {
 
     if (this.network === 'offline') return
     if (!this.activeLease) {
-      if (this.currentState.phase === 'backoff' || this.currentState.phase === 'blocked') {
-        this.failureCount = 0
+      if (this.currentState.phase === 'backoff') {
         this.clearTimers()
         void this.startConnectAttempt()
       }
@@ -482,10 +478,13 @@ export class EnvironmentSupervisor {
         ? QUICK_CONNECTION_PROBE_TIMEOUT_MS
         : CONNECTION_PROBE_TIMEOUT_MS
 
-    const replacementAfterMs =
-      this.options.resumeReplacementAfterMs ?? RESUME_REPLACEMENT_AFTER_MS
+    const relay = lease.prepared.target.kind === 'KivioLink'
+    const foregroundRelay = relay && reason === 'application-active-probe'
+    const replacementAfterMs = this.options.resumeReplacementAfterMs ??
+      (foregroundRelay ? RELAY_RESUME_HEAD_START_MS : RESUME_REPLACEMENT_AFTER_MS)
     const hostCheckEveryMs = this.options.resumeHostCheckEveryMs ?? RESUME_HOST_CHECK_EVERY_MS
-    const silentAfterMs = this.options.silentSocketCheckAfterMs ?? SILENT_SOCKET_CHECK_AFTER_MS
+    const silentAfterMs = this.options.silentSocketCheckAfterMs ??
+      (foregroundRelay ? RELAY_RESUME_HEAD_START_MS : SILENT_SOCKET_CHECK_AFTER_MS)
 
     let replacementLease: EnvironmentConnectionLease | null = null
     let settled = false
@@ -519,8 +518,9 @@ export class EnvironmentSupervisor {
       const startTimer = setTimeout(() => {
         if (raceAbort.signal.aborted) return
         void (async () => {
-          // Staggered 3 x 300ms HTTP checks to flush dead Keep-Alive sockets in OS pool
-          await this.flushHttpConnectionPool(lease.prepared, hostCheckEveryMs, raceAbort.signal)
+          // The independent silent-socket check already goes through the
+          // tunnel. Extra pool probes there would contend with the live reply.
+          if (!relay) await this.flushHttpConnectionPool(lease.prepared, hostCheckEveryMs, raceAbort.signal)
           if (raceAbort.signal.aborted) return
           try {
             const connected = await this.driver.connect(
@@ -544,7 +544,7 @@ export class EnvironmentSupervisor {
       raceAbort.signal.addEventListener('abort', () => clearTimeout(startTimer), { once: true })
     })
 
-    // Arm 3 (500ms): inboundFrames vs fresh HTTP checkHost silent-socket detector
+    // Compare inbound activity against a fresh HTTP check of the same host.
     const armSilentDetector = new Promise<RaceWinner>((resolve) => {
       if (reason === 'application-active') return
       const checkTimer = setTimeout(() => {
@@ -761,7 +761,7 @@ export class EnvironmentSupervisor {
         this.approvalFastRetries += 1
         delayMs = APPROVAL_PENDING_RETRY_DELAY_MS
       } else {
-        delayMs = computeRetryDelayMs(this.failureCount, this.random())
+        delayMs = computeRetryDelayMs(this.failureCount, this.random(), this.isQuietOfflineCandidate())
       }
       retryAt = this.now() + delayMs
       this.backoffTimer = setTimeout(() => {

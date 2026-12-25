@@ -9,7 +9,11 @@ use chrono::Utc;
 use crate::remote_web::RemoteWebGateway;
 
 use super::assets::SignedAssetUrlResult;
-use super::environment::{sample_host_resources, HostResourcesSnapshot};
+use super::discovery::{discover_nearby_devices, DiscoveredDevice, DEFAULT_DISCOVERY_TIMEOUT};
+use super::environment::{
+    inspect_tailscale_status, sample_host_resources, set_tailscale_serve, HostResourcesSnapshot,
+    TailscaleStatusInfo,
+};
 use super::ownership::PrimaryLocalBootstrap;
 use super::ssh_and_preview::{
     DesktopSshEnvironmentConnection, DesktopSshEnvironmentTarget, PreviewTunnelInfo,
@@ -230,6 +234,56 @@ pub async fn kivio_preview_tunnel_close(
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub fn host_resources_snapshot() -> HostResourcesSnapshot {
     sample_host_resources()
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn kivio_tailscale_status(
+    gateway: State<'_, Arc<RemoteWebGateway>>,
+) -> Result<TailscaleStatusInfo, String> {
+    let port = gateway.active_or_configured_port();
+    let env_id = gateway
+        .kivio_link()
+        .descriptor_service()
+        .environment_id()
+        .to_owned();
+    Ok(inspect_tailscale_status(Some(port), Some(&env_id)).await)
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn kivio_tailscale_serve_set(
+    app: AppHandle,
+    gateway: State<'_, Arc<RemoteWebGateway>>,
+    enabled: bool,
+) -> Result<TailscaleStatusInfo, String> {
+    let port = if enabled {
+        gateway.ensure_stable_port_for_tailscale(&app).await?
+    } else {
+        gateway.active_or_configured_port()
+    };
+    let env_id = gateway
+        .kivio_link()
+        .descriptor_service()
+        .environment_id()
+        .to_owned();
+    let status = set_tailscale_serve(port, enabled, Some(&env_id)).await?;
+    gateway
+        .kivio_link()
+        .descriptor_service()
+        .invalidate_tailscale_cache();
+    gateway.emit_snapshot(&app);
+    Ok(status)
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn kivio_discover_nearby_devices(
+    gateway: State<'_, Arc<RemoteWebGateway>>,
+) -> Result<Vec<DiscoveredDevice>, String> {
+    let local_env_id = gateway
+        .kivio_link()
+        .descriptor_service()
+        .environment_id()
+        .to_owned();
+    Ok(discover_nearby_devices(Some(&local_env_id), DEFAULT_DISCOVERY_TIMEOUT).await)
 }
 
 #[cfg_attr(feature = "desktop", tauri::command)]

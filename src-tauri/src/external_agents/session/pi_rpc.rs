@@ -2119,10 +2119,11 @@ where
     // Special RPC commands can finish on their response while Pi still flushes a late
     // `agent_settled`. A reused reader must not let that stale boundary finish the next prompt.
     let mut current_turn_seen = false;
-    // A handled input starts no run. Keep waiting only if the extension already started
-    // independent work, or /btw still needs its persisted entry for display.
+    // A handled extension can start a standalone ctx.compact(). Its compaction_end
+    // may precede or follow the prompt response, and no agent_settled follows it.
     let mut prompt_handled = false;
     let mut run_started = false;
+    let mut compacting = false;
     let mut run_aborted = false;
     // agent_end 后等待 pi flush + 自行退出的宽限期。带 --session-id 时 pi 收尾要落盘会话，
     // 可能不再因 stdin EOF 立即退出——宽限期一到就主动 break，不再无限等 EOF（否则 UI 转圈不止）。
@@ -2131,6 +2132,9 @@ where
     const MANUAL_COMPACT_ABORT_GRACE: Duration = Duration::from_secs(5);
 
     loop {
+        if prompt_handled && !run_started && !compacting && !btw_entries_requested {
+            break;
+        }
         if cancel_check() {
             if manual_compact {
                 manual_compact_abort_deadline.get_or_insert_with(|| {
@@ -2199,24 +2203,23 @@ where
             continue;
         }
 
-        if matches!(
-            value.get("type").and_then(Value::as_str),
-            Some(
-                "agent_start"
-                    | "turn_start"
-                    | "message_start"
-                    | "compaction_start"
-                    | "auto_retry_start"
-            )
-        ) {
-            run_started = true;
+        let kind = value["type"].as_str().unwrap_or_default();
+        match kind {
+            "compaction_start" => {
+                compacting = true;
+                // Automatic preflight compaction can precede the run's agent_start.
+                run_started |= matches!(value["reason"].as_str(), Some("threshold" | "overflow"));
+            }
+            "compaction_end" => compacting = false,
+            // Extensions can append custom messages without starting a run.
+            "message_start" if value["message"]["role"] == "custom" => {}
+            "agent_start" | "turn_start" | "message_start" | "auto_retry_start" => {
+                run_started = true
+            }
+            _ => {}
         }
 
         if !current_turn_seen {
-            let kind = value
-                .get("type")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
             let response_is_pending_control = if kind == "response" {
                 match (pending_controls, value.get("id").and_then(Value::as_str)) {
                     (Some(waiters), Some(id)) => waiters.lock().await.contains_key(id),
@@ -2234,10 +2237,6 @@ where
                     && value.get("id").and_then(Value::as_i64) == Some(1));
         }
         if persistent && agent_ended {
-            let kind = value
-                .get("type")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
             if matches!(
                 kind,
                 "agent_start"
@@ -2328,9 +2327,6 @@ where
                     agent_ended = true;
                     ended_at = Some(std::time::Instant::now());
                     shutdown_rpc_writer(stdin).await;
-                }
-                if prompt_handled && !run_started {
-                    break;
                 }
                 continue;
             }
@@ -2430,13 +2426,9 @@ where
                     }
                 }
             }
-            if prompt_handled && !run_started && !btw_entries_requested {
-                break;
-            }
             continue;
         }
 
-        let kind = value["type"].as_str().unwrap_or_default();
         if (kind == "auto_retry_end" && value["success"] == true)
             || (kind == "compaction_end" && value["willRetry"] == true)
         {

@@ -61,21 +61,23 @@
   color: var(--accent);
 }
 
-/* 外壳用 .kv-menu 的表面、边框、圆角与阴影；内边距归各区自己管，
-   这样左栏分隔线、搜索与底栏分隔线都能通到边。 */
+/* 外壳用 .kv-menu 的表面、边框、圆角与阴影；2x2 CSS Grid 保证左栏底部的设备图标
+   与右侧思考强度底栏严格共线，分隔线永远不会错位。 */
 .kv-menu.kv-agent-picker__popover {
   position: fixed;
   z-index: 1001;
-  display: flex;
+  display: grid;
+  grid-template-columns: 54px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) auto;
   overflow: hidden;
   padding: 0;
 }
 
 /* 左栏：代理图标列 */
 .kv-agent-picker__rail {
+  grid-column: 1;
+  grid-row: 1;
   display: flex;
-  width: 54px;
-  flex-shrink: 0;
   flex-direction: column;
   align-items: center;
   gap: 5px;
@@ -84,6 +86,25 @@
   padding: 10px 0;
   border-right: 1px solid var(--theme-surface-border);
   background: color-mix(in srgb, var(--text) 2.2%, transparent);
+}
+
+.kv-agent-picker__rail.is-full-height {
+  grid-row: 1 / -1;
+}
+
+.kv-agent-picker__rail-footer {
+  grid-column: 1;
+  grid-row: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 7px 0;
+  border-right: 1px solid var(--theme-surface-border);
+  background: color-mix(in srgb, var(--text) 2.2%, transparent);
+}
+
+.kv-agent-picker__rail-footer.has-divider {
+  border-top: 1px solid var(--theme-surface-border);
 }
 
 .kv-agent-picker__agent {
@@ -163,14 +184,19 @@ html[data-focus-source="keyboard"] .kv-agent-picker__agent:focus-visible {
   background: var(--theme-surface-border);
 }
 
-/* 右侧：搜索（兼作标题）+ 模型列表 + 强度底栏 */
+/* 右侧：搜索（兼作标题）+ 模型列表 */
 .kv-agent-picker__pane {
+  grid-column: 2;
+  grid-row: 1;
   display: flex;
   min-width: 0;
   min-height: 0;
-  flex: 1 1 auto;
   flex-direction: column;
   padding: 4px;
+}
+
+.kv-agent-picker__pane.is-full-height {
+  grid-row: 1 / -1;
 }
 
 .kv-agent-picker__badge {
@@ -195,13 +221,14 @@ html[data-focus-source="keyboard"] .kv-agent-picker__agent:focus-visible {
   opacity: 0.72;
 }
 
-/* 底部思考强度：一行 —— 档位名 / 吸附滑杆 / 速度图标。 */
+/* 底部思考强度：与左栏设备底栏共用 Grid 第 2 行，border-top 像素级严格齐平。 */
 .kv-agent-picker__effort {
+  grid-column: 2;
+  grid-row: 2;
   display: flex;
-  flex-shrink: 0;
   align-items: center;
   gap: 12px;
-  margin: 4px -4px -4px;
+  margin: 0;
   padding: 12px 12px 12px 14px;
   border-top: 1px solid var(--theme-surface-border);
 }

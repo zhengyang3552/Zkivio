@@ -47,6 +47,19 @@ test('macOS bundles request a complete signature', t => {
   assert.throws(() => checkVersions(directory), /macOS signing identity/)
 })
 
+test('macOS packages keep hardened runtime and configure Apple Events signing', t => {
+  const directory = fixture(t)
+  changeJson(directory, 'src-tauri/tauri.conf.json', config => {
+    delete config.bundle.macOS.entitlements
+  })
+  assert.throws(() => checkVersions(directory), /macOS entitlements/)
+  changeJson(directory, 'src-tauri/tauri.conf.json', config => {
+    config.bundle.macOS.entitlements = 'Entitlements.plist'
+    config.bundle.macOS.hardenedRuntime = false
+  })
+  assert.throws(() => checkVersions(directory), /hardened runtime/)
+})
+
 test('rejects a macOS bundle without its resource seal', t => {
   assert.throws(() => checkMacApp(path.join(fixture(t), 'Unsigned.app'), 'com.zmair.kivio'), /CodeResources/)
 })
@@ -71,13 +84,26 @@ test('validates a real macOS signature and rejects tampering or the wrong identi
   execFileSync('/usr/bin/clang', [source, '-o', path.join(contents, 'MacOS/test')])
   const resource = path.join(contents, 'Resources/test.txt')
   writeFileSync(resource, 'original')
-  const sign = (...args) => execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', ...args, app], { stdio: 'pipe' })
+  const sign = (...args) => execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', '--options', 'runtime', ...args, app], { stdio: 'pipe' })
   sign()
+  assert.throws(() => checkMacApp(app, identifier), /NSAppleEventsUsageDescription/)
+
+  const mac = checkVersions(root).bundle.macOS
+  const sourceRoot = path.join(root, 'src-tauri')
+  execFileSync('/usr/libexec/PlistBuddy', ['-c', `Merge ${mac.infoPlist}`, path.join(contents, 'Info.plist')], { cwd: sourceRoot })
+  sign()
+  assert.throws(() => checkMacApp(app, identifier), /com\.apple\.security\.automation\.apple-events/)
+  const denied = path.join(directory, 'Denied.plist')
+  writeFileSync(denied, '<plist version="1.0"><dict><key>com.apple.security.automation.apple-events</key><false/></dict></plist>')
+  sign('--entitlements', denied)
+  assert.throws(() => checkMacApp(app, identifier), /com\.apple\.security\.automation\.apple-events/)
+  const entitlements = path.join(sourceRoot, mac.entitlements)
+  sign('--entitlements', entitlements)
   checkMacApp(app, identifier)
   assert.throws(() => checkMacApp(app, 'com.zmair.other'), /bundle identifier/)
   writeFileSync(resource, 'modified')
   assert.throws(() => checkMacApp(app, identifier))
-  sign('--identifier', 'com.zmair.other')
+  sign('--identifier', 'com.zmair.other', '--entitlements', entitlements)
   assert.throws(() => checkMacApp(app, identifier))
 })
 

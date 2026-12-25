@@ -15,18 +15,42 @@ Kivio 内置面向 **Bot（数字员工）** 的纯 Rust 多平台即时通讯�
 | 平台 | 传输协议 | 接入方式 | 流式 / 即时反馈 | 渲染、引用与媒体能力 |
 | :--- | :--- | :--- | :--- | :--- |
 | **飞书 / Lark** | 官方 Protobuf WSS | 一键扫码建应用 / `App ID` + `App Secret`（飞书 / Lark 国际版） | 原生流式卡片 + `Typing` 表情回执 | Markdown 卡片（含表格压平）+ `parent_id` 引用正文拉取 + 图片与文件收发 |
-| **企业微信（WeCom）** | 智能机器人 WSS | `Bot ID` + `Secret` | 原生流式回复 | Markdown（含表格压平）；首条被动回复、后续分段气泡与审批走主动发送 |
+| **企业微信（WeCom）** | 智能机器人 WSS | `Bot ID` + `Secret` | 原生流式回复 | Markdown（含表格压平）；首条被动回复，后续分段与审批走主动发送，支持分片上传图片和文件 |
 | **个人微信（WeChat）** | 腾讯 iLink HTTPS 长轮询 | 一键扫码登录（自动加入白名单） | `sendtyping` 输入中 + 实时分段气泡（默认开） | 纯文本清洗 + `ref_msg` 引用解析 + CDN AES-128-ECB 双向媒体（支持本地 T2I PNG） |
-| **QQ 机器人** | 官方 Bot API v2 WSS | 一键扫码绑定（AES-256-GCM 解密）/ `AppID` + `AppSecret` | 私聊原生流式（`stream_messages`） | 原生 Markdown（`msg_type: 2`，无权限自动降级缓存）+ 出站媒体（上限 10 MiB，支持 T2I PNG） |
+| **QQ 机器人** | 官方 Bot API v2 WSS | 一键扫码绑定（AES-256-GCM 解密）/ `AppID` + `AppSecret` | 私聊原生流式（`stream_messages`） | 原生 Markdown（`msg_type: 2`，无权限自动降级缓存）+ 图片、视频和文件上传（超过 5 MiB 分片） |
 | **Telegram** | Bot API HTTPS 长轮询（支持独立代理） | `@BotFather` `Bot Token` | `sendMessageDraft` 流式草稿 + `✍️` 表情 + `typing` | 安全 Telegram HTML 转换 + 内联 `reply_to_message` 引用 + 媒体收发 + 内联审批按钮 |
 | **钉钉（DingTalk）** | 官方 Stream Mode WSS | `Client ID` + `Client Secret` | 实时分段气泡 | Markdown（含表格压平）+ `sessionWebhook`/OpenAPI 主动推送 + 媒体下载与上传 |
 | **Discord** | 官方 Gateway v10 WSS | `Bot Token`（开启 Message Content Intent） | `🤔` 表情回执 + `typing` + 实时分段气泡 | 原生 Markdown（1950 字分片）+ `referenced_message` 引用 + `@everyone` 识别 + 附件收发 |
 | **Slack** | 官方 Socket Mode WSS | `Bot Token (xoxb-)` + `App Token (xapp-)` | 原生流式编辑（`chat.update`）+ `eyes` 表情 | Thread 话题回复 + Block Kit 审批按钮 + 文件下载与外部上传 |
-| **QQ 个人号（OneBot v11）** | 正向 WS（NapCat / Lagrange / LLOneBot） | `WebSocket 地址` + 可选 `Access Token` | 实时分段气泡 | 消息段 & CQ 码解析 + `get_msg` 引用拉取 + Base64 传图（支持本地 T2I PNG）与群/私聊回复 |
+| **QQ 个人号（OneBot v11）** | 正向 WS（NapCat / Lagrange / LLOneBot） | `WebSocket 地址` + 可选 `Access Token` | 实时分段气泡 | 消息段 & CQ 码解析 + `get_msg` 引用拉取 + Base64 传图与群聊、私聊文件上传 |
 | **KOOK（开黑啦）** | 官方 Gateway v3 WSS | `Bot Token` | `👀` 表情回执 + 实时分段气泡 | KMarkdown（含表格压平）+ `quote` 引用解析 + 媒体资源上传与下载 |
 | **Mattermost** | WebSocket v4 + REST | `服务器地址` + `Bot Token` | `eyes` 表情回执 + `typing` + 实时分段气泡 | Markdown + `root_id` 话题与引用拉取 + 文件上传与下载 |
 | **Matrix** | Client-Server v3 `/sync` 长轮询 | `Homeserver 地址` + `Access Token` | `typing` 保活 + 实时分段气泡 | `matrix_since` 游标持久化 + `m.mentions`/`@room` + `m.in_reply_to` 引用 + MXC 媒体收发 |
-| **iMessage（macOS）** | 本机只读 `chat.db` + `osascript` | 无需密钥（需 macOS 完全磁盘访问与自动化权限） | 实时分段气泡 | `imessage_rowid` 游标防历史重放 + `attributedBody` 解码 + 安全 `argv` 传参 + 本机图片发送（支持本地 T2I PNG） |
+| **iMessage（macOS）** | 本机只读 `chat.db` + `osascript` | 无需密钥（需 macOS 完全磁盘访问与自动化权限） | 实时分段气泡 | `imessage_rowid` 游标防历史重放 + `attributedBody` 解码 + 安全 `argv` 传参 + 本机图片与文件发送 |
+
+[逐渠道对照记录](research/im-astrbot-2026-12-15.md)包含 AstrBot 固定源码、复现方式和验证边界。群里同时提到多人时，机器人被明确提及仍可唤醒。Telegram 识别话题、引用选区和相册，飞书与 Matrix 的话题内回复保留原线程。
+
+## 在 Mac 上授权 iMessage
+
+1. 打开「信息」并登录。在本机 Kivio Desktop 的 iMessage 渠道配置里点击「申请并检查权限」。检查不会发送消息，也不会读取聊天正文。
+2. 在 macOS 提示中允许 Kivio Desktop 控制「信息」。首次发起请求前，「自动化」列表里可能找不到 Kivio Desktop。若此前点过拒绝，点击「打开自动化」，展开 Kivio Desktop 并开启「信息」。
+3. 接收消息需要读取「信息」的数据库。点击「打开完全磁盘访问权限」，打开 Kivio Desktop 的开关。列表里没有时，点「+」从「应用程序」添加当前运行的应用。完全退出并重新打开 Kivio，再检查发送和接收状态。
+
+两个面板都可以在「系统设置 → 隐私与安全性」中找到。权限检查通过只说明本机可以控制「信息」并打开消息数据库，实际送达还取决于账号和接收方。远程网页不能申请本机权限，独立后台服务只检查已有权限。
+
+## 接收图片与附件
+
+可以只发附件，也可以附上说明。网关按文件内容识别常见图片和 PDF，并保留中文文件名。下载到收件箱时会为同名文件分配不同路径。图片缺少后缀或后缀有误时，系统会尽量更正，方便聊天界面预览和模型识别。能否理解图片内容还取决于当前模型的视觉能力。
+
+单件接收上限为 25 MiB，具体平台可能更低。部分附件未能下载时保留已收到的文件和正文，并告知模型缺少的数量。只发附件且全部失败时，Bot 会提示重发。
+
+## 如何让 Bot 发送附件
+
+可以直接要求 Bot 把结果作为附件发回当前聊天，例如「生成一份 PDF 和一张预览图，把两个文件都发到这里」。Bot 可用 `present_artifacts` 的 `preview` 模式交付指定文件。默认的 `prepare` 模式只登记文件，最终答复里引用的文件才会发送。仅写文件名、粘贴本机路径或外部链接不会触发自动读取。纯附件回复也会发送。定时任务和待处理事项的主动通知仍为文字摘要。
+
+接入 Kivio 内置服务的外部 CLI 可在可写会话中用 `kivio_attachment_prepare_upload` 暂存小文件，再通过 `send_to_user` 的 `attachment_ids` 提交本会话的文件，每次最多 4 个。该途径受 CLI 请求体和暂存容量限制。相同内容使用不同的文件名时会分别发送。共享主对话不能直接转发历史附件编号。
+
+同一回复里，文件内容和交付文件名都相同的附件只发一次。网关按单个文件限制发送大小。QQ 官方、Telegram、飞书、企业微信、钉钉、KOOK 和 iMessage 上限为 25 MiB，个人微信、OneBot、Discord、Slack、Matrix 和 Mattermost 上限为 10 MiB。平台、账号和桥接程序可能另有限制。QQ 官方超过 20 MiB 的图片、Telegram 和飞书超过 10 MiB 的静态图片按普通文件发送，保留原件。若部分文件失败，Bot 会提示未确认送达的数量。
 
 ## IM 对话体验与安全能力
 
@@ -42,6 +66,8 @@ Kivio 内置面向 **Bot（数字员工）** 的纯 Rust 多平台即时通讯�
 6. **引用消息与群聊上下文（Group ICL）**：自动提取被引用消息正文与发送者注入提示词；群聊 `mention_only` 模式下将未触发的群消息缓存在有界内存滑动窗口（`groupContextWindow`，默认 15 条），被 `@` 时自动带入近期群聊背景；支持 **30 秒空 `@` 等待续接**、自定义**唤醒前缀（`wakePrefix`）**与**忽略 `@全体成员`（`ignoreAtAll`）**。
 7. **入站语音自动转文字（STT）**：收到语音附件时，默认尝试调用本机已配置的 OpenAI 兼容供应商 `/audio/transcriptions`（默认模型 `whisper-1`，`.amr`/`.opus` 在本机装有 `ffmpeg` 时自动转码）将转写文本附加入轮次并保留原附件；无可用 STT 服务时静默跳过，不阻断对话。
 8. **安全防护与远程协作**：支持发件人黑名单（`blockedSenders`）、每会话滑动窗口限流（`rateLimitPerMin`，默认 20 次/分钟）、陌生人 6 位配对码审批、外部消息安全围栏、`NO_REPLY` 静默抑制、定时任务与 `NeedsYou` 主动推送，以及快捷指令 `/new`、`/stop`、`/status`、`/approve`、`/always`、`/deny`、`/help`。
+
+**回复和推送范围**。在独立话题里使用 `/new` 会清空该话题的群聊背景与空提及等待。`/stop` 仅中断本人在对应渠道、聊天和话题发起的当前轮次。主动推送目标留空时只尝试最近私聊，并复查发件人权限。仅有群聊记录时跳过自动推送。需要发到群里时请明确填写目标会话 ID。
 
 ## 凭据存储与安全红线
 

@@ -1,3 +1,4 @@
+import { environmentReadScope, environmentView, subscribeReadScope } from './environmentView'
 import { useEffect, useMemo, useSyncExternalStore } from 'react'
 import {
   externalCliSettingsApi,
@@ -14,6 +15,10 @@ type View = { account: ExternalCliAccount | null; loading: boolean; error: strin
 const EMPTY: View = { account: null, loading: false, error: null }
 const MAX_SCOPES = 64
 const entries = new Map<string, ReturnType<typeof createEntry>>()
+// A route change retires all account readings, including unscoped CLI quotas.
+subscribeReadScope(() => entries.clear())
+// Only a capability hint survives navigation, never an account or quota reading.
+const lastNativeCli = new Map<number, string>()
 let connection: Promise<unknown> | undefined
 
 let listenersBound = false
@@ -40,6 +45,9 @@ function connect() {
 }
 
 function createEntry(agentId: string, target: CliAccountScope) {
+  const owner = environmentView()
+  const connectionId = environmentReadScope()
+  const current = () => owner === environmentView() && connectionId === environmentReadScope()
   const listeners = new Set<() => void>()
   const scope = (settings: Settings | null) => ({
     agent: settings?.chat?.externalCliAgents?.[agentId],
@@ -52,10 +60,12 @@ function createEntry(agentId: string, target: CliAccountScope) {
   let nextCheckAt = 0
   let scopeRevision = 0
   let focusRead: Promise<void> | undefined
+  let readingUpdates = false
   let sequence = 0
   let applied = 0
   let pending: Promise<void> | undefined
   let initialCacheRead: Promise<void> | undefined
+  let prepared: Promise<ExternalCliAccount | null> | undefined
 
   const update = (changes: Partial<View>) => {
     view = { ...view, ...changes }
@@ -63,15 +73,18 @@ function createEntry(agentId: string, target: CliAccountScope) {
   }
 
   const load = (mode: AccountSnapshotMode): Promise<void> => {
-    if (!configuration.quotaEnabled) return Promise.resolve()
+    if (!current() || !configuration.quotaEnabled) return Promise.resolve()
     if (mode !== 'cached' && pending) return pending
     if (mode === 'automatic' && Date.now() < nextCheckAt) return Promise.resolve()
     const request = ++sequence
     const revision = scopeRevision
     const task = Promise.resolve().then(async () => {
       try {
-        const account = await externalCliSettingsApi.getExternalCliAccount(agentId, target, mode)
-        if (revision !== scopeRevision) return
+        if (!current()) return
+        const ready = mode === 'cached' ? prepared : undefined
+        const account = await (ready ?? externalCliSettingsApi.getExternalCliAccount(agentId, target, mode))
+        if (!current() || revision !== scopeRevision || (ready && prepared !== ready)) return
+        prepared = undefined
         if (mode === 'cached' && !account) {
           if (request >= applied && view.account) {
             // The backend can no longer associate the displayed reading with this login.
@@ -93,7 +106,7 @@ function createEntry(agentId: string, target: CliAccountScope) {
         nextCheckAt = account?.nextRefreshAt ?? Date.now() + 300_000
         update({ account, error: account?.refreshError ?? null })
       } catch (error) {
-        if (revision !== scopeRevision || request < applied || mode === 'cached') return
+        if (!current() || revision !== scopeRevision || request < applied || mode === 'cached') return
         applied = request
         nextCheckAt = Date.now() + 30_000
         update({ error: error instanceof Error ? error.message : String(error) })
@@ -112,15 +125,45 @@ function createEntry(agentId: string, target: CliAccountScope) {
     return task
   }
 
+  function prepare() {
+    if (!current() || !configuration.quotaEnabled || prepared || cacheInvalidated ||
+        listeners.size || pending || initialCacheRead || view !== EMPTY) return
+    // Never probe a CLI speculatively. Only a real subscriber may publish this result.
+    const read = externalCliSettingsApi.getExternalCliAccount(agentId, target, 'cached').catch(() => null)
+    const deadline = new Promise<null>(resolve => {
+      window.setTimeout(() => {
+        if (prepared === result) prepared = undefined
+        resolve(null)
+      }, 2_000)
+    })
+    const result = Promise.race([read, deadline])
+    prepared = result
+  }
+
   return {
     agentId,
     load,
+    prepare,
     accountUpdated() {
-      if (listeners.size) void load('cached')
-      else cacheInvalidated = true
+      prepared = undefined
+      cacheInvalidated = true
+      if (readingUpdates || !listeners.size) return
+      readingUpdates = true
+      // Merge a burst, but a login change during the read needs one more check.
+      void Promise.resolve().then(async () => {
+        try {
+          while (current() && listeners.size && cacheInvalidated) {
+            cacheInvalidated = false
+            await load('cached')
+          }
+        } finally {
+          readingUpdates = false
+        }
+      })
     },
     getSnapshot: () => view,
     onFocus() {
+      prepared = undefined
       if (!listeners.size) {
         cacheInvalidated = true
         return
@@ -137,6 +180,7 @@ function createEntry(agentId: string, target: CliAccountScope) {
       if (next.quotaEnabled === configuration.quotaEnabled && next.cwd === configuration.cwd &&
           JSON.stringify(next.agent) === JSON.stringify(configuration.agent)) return
       configuration = next
+      prepared = undefined
       cacheInvalidated = false
       scopeRevision += 1
       nextCheckAt = 0
@@ -146,7 +190,9 @@ function createEntry(agentId: string, target: CliAccountScope) {
       if (listeners.size) void load('automatic')
     },
     subscribe(listener: () => void) {
+      if (connectionId > 0 && !owner.primaryLocal) prepare()
       listeners.add(listener)
+      if (prepared && !view.loading) update({ loading: true })
       void connect().then(async () => {
         if (!listeners.has(listener)) return
         if (cacheInvalidated) {
@@ -154,19 +200,20 @@ function createEntry(agentId: string, target: CliAccountScope) {
           nextCheckAt = 0
           initialCacheRead = load('cached')
           await initialCacheRead
-        } else if (!target && !view.account) {
+        } else if (prepared || (!target && !view.account)) {
           initialCacheRead ??= load('cached')
           await initialCacheRead
         }
         if (listeners.has(listener)) void load('automatic')
+        if (!pending && view.loading && current()) update({ loading: false })
       })
       return () => { listeners.delete(listener) }
     },
   }
 }
 
-function accountEntry(agentId: string, target: CliAccountScope = null) {
-  const key = JSON.stringify([agentId, target])
+function accountEntry(agentId: string, target: CliAccountScope = null, session = environmentReadScope()) {
+  const key = JSON.stringify([session, agentId, target])
   let entry = entries.get(key)
   if (entry) return entry
   if (entries.size >= MAX_SCOPES) {
@@ -185,8 +232,24 @@ const subscribeEmpty = () => () => {}
 const getEmpty = () => EMPTY
 
 /** A webview retains the last published view. The desktop still owns probe freshness and identity. */
-export function useCliAccount(agentId: string | null | undefined, target?: CliAccountScope, conversationId?: string) {
-  const entry = useMemo(() => agentId ? accountEntry(agentId, target) : null, [agentId, target])
+export function useCliAccount(
+  agentId: string | null | undefined,
+  target?: CliAccountScope,
+  conversationId?: string,
+  selectedAgentId?: string | null,
+) {
+  const owner = useSyncExternalStore(subscribeReadScope, environmentReadScope, environmentReadScope)
+  useEffect(() => {
+    if (!selectedAgentId || owner <= 0 || owner !== environmentReadScope() || environmentView().primaryLocal) return
+    if (agentId === selectedAgentId) {
+      lastNativeCli.delete(owner)
+      lastNativeCli.set(owner, agentId)
+      if (lastNativeCli.size > 8) lastNativeCli.delete(lastNativeCli.keys().next().value!)
+    } else if (!agentId && lastNativeCli.get(owner) === selectedAgentId) {
+      accountEntry(selectedAgentId, target, owner).prepare()
+    }
+  }, [owner, agentId, target, selectedAgentId])
+  const entry = useMemo(() => agentId ? accountEntry(agentId, target, owner) : null, [agentId, target, owner])
   useEffect(() => {
     // A newly opened conversation can share a workspace entry. Verify the login
     // while its existing reading is visible, including when a draft is first saved.
@@ -201,8 +264,9 @@ export function useCliAccount(agentId: string | null | undefined, target?: CliAc
 
 /** Subscribe the limits page to its installed CLIs as one list, sharing the individual account caches. */
 export function useCliAccounts(agents: DetectedExternalAgent[]) {
+  const owner = useSyncExternalStore(subscribeReadScope, environmentReadScope, environmentReadScope)
   const store = useMemo(() => {
-    const sources = agents.map(agent => ({ agent, entry: accountEntry(agent.id) }))
+    const sources = agents.map(agent => ({ agent, entry: accountEntry(agent.id, null, owner) }))
     const read = () => sources.map(({ agent, entry }) => {
       const view = entry.getSnapshot()
       return { agent, view, checking: view === EMPTY || view.loading }
@@ -218,7 +282,7 @@ export function useCliAccounts(agents: DetectedExternalAgent[]) {
         return snapshot
       },
     }
-  }, [agents])
+  }, [agents, owner])
   return useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot)
 }
 

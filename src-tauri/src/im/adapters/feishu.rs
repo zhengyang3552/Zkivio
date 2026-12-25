@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use futures::{SinkExt, StreamExt};
@@ -22,10 +22,11 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    read_local_media, read_response_bytes_limited, save_inbox_media,
+    read_local_media, read_response_bytes_limited, save_inbound_file, send_with_rate_limit_retry,
     ws::{backoff_delay, connect_wss},
     AdapterEvent, BoxFuture, ChannelRuntimeContext, ImOutboundClient, StreamHandle,
-    IM_MAX_ATTACHMENT_BYTES, IM_MAX_UPLOAD_BYTES,
+    IM_MAX_ATTACHMENT_BYTES, IM_MAX_UPLOAD_BYTES, IM_MEDIA_DOWNLOAD_TIMEOUT,
+    IM_MEDIA_UPLOAD_TIMEOUT,
 };
 use crate::im::format::{render_qr_svg, split_markdown_chunks};
 use crate::im::types::{
@@ -225,25 +226,64 @@ impl ChunkCache {
     }
 }
 
-async fn feishu_api_response(resp: Response, operation: &str) -> Result<Value, String> {
-    let status = resp.status();
-    let data: Value = resp
-        .json()
-        .await
-        .map_err(|err| format!("{operation}响应解析失败 ({status}): {err}"))?;
-    if !status.is_success() || data["code"].as_i64() != Some(0) {
-        let msg = data["msg"].as_str().unwrap_or("unknown error");
-        return Err(format!(
-            "{operation}失败 ({status}, code={}): {msg}",
-            data["code"]
-        ));
+#[derive(Debug)]
+enum FeishuError {
+    Rejected(String),
+    Other(String),
+}
+
+impl From<FeishuError> for String {
+    fn from(error: FeishuError) -> Self {
+        match error {
+            FeishuError::Rejected(message) | FeishuError::Other(message) => message,
+        }
     }
-    Ok(data)
+}
+
+fn is_feishu_invalid_token(status: reqwest::StatusCode, code: Option<i64>) -> bool {
+    status == reqwest::StatusCode::UNAUTHORIZED
+        || matches!(code, Some(99991661 | 99991663 | 99991668 | 99991671))
+}
+
+async fn parse_feishu_api_response(
+    resp: Response,
+    operation: &str,
+) -> Result<Value, (FeishuError, bool)> {
+    let status = resp.status();
+    let data: Value = resp.json().await.map_err(|err| {
+        (
+            FeishuError::Other(format!("{operation}响应解析失败 ({status}): {err}")),
+            status == reqwest::StatusCode::UNAUTHORIZED,
+        )
+    })?;
+    let code = data["code"].as_i64();
+    if status.is_success() && code == Some(0) {
+        return Ok(data);
+    }
+    let token_invalid = is_feishu_invalid_token(status, code);
+    let msg = data["msg"].as_str().unwrap_or("unknown error");
+    let message = format!("{operation}失败 ({status}, code={}): {msg}", data["code"]);
+    // Only a confirmed rejection makes it safe to create a second message.
+    let err = if (status.is_success() || status.is_client_error())
+        && !matches!(status.as_u16(), 408 | 429)
+        && code.is_some_and(|code| code != 0)
+    {
+        FeishuError::Rejected(message)
+    } else {
+        FeishuError::Other(message)
+    };
+    Err((err, token_invalid))
+}
+
+async fn feishu_api_response(resp: Response, operation: &str) -> Result<Value, FeishuError> {
+    parse_feishu_api_response(resp, operation)
+        .await
+        .map_err(|(err, _)| err)
 }
 
 struct CachedTenantToken {
     token: String,
-    expires_at: Instant,
+    expires_at: SystemTime,
 }
 
 struct FeishuOutbound {
@@ -251,15 +291,15 @@ struct FeishuOutbound {
     api_base: String,
     app_id: String,
     app_secret: String,
-    token_cache: Mutex<Option<CachedTenantToken>>,
+    token_cache: Mutex<Option<Arc<CachedTenantToken>>>,
 }
 
 impl FeishuOutbound {
-    async fn tenant_access_token(&self) -> Result<String, String> {
+    async fn tenant_access_token_arc(&self) -> Result<Arc<CachedTenantToken>, String> {
         let mut guard = self.token_cache.lock().await;
         if let Some(ref cached) = *guard {
-            if Instant::now() + Duration::from_secs(120) < cached.expires_at {
-                return Ok(cached.token.clone());
+            if SystemTime::now() + Duration::from_secs(120) < cached.expires_at {
+                return Ok(Arc::clone(cached));
             }
         }
         let url = format!(
@@ -292,11 +332,26 @@ impl FeishuOutbound {
             .ok_or("飞书响应缺少 tenant_access_token")?
             .to_string();
         let expire_secs = data.get("expire").and_then(Value::as_u64).unwrap_or(7200);
-        *guard = Some(CachedTenantToken {
-            token: token.clone(),
-            expires_at: Instant::now() + Duration::from_secs(expire_secs),
+        let cached = Arc::new(CachedTenantToken {
+            token,
+            expires_at: SystemTime::now() + Duration::from_secs(expire_secs),
         });
-        Ok(token)
+        *guard = Some(Arc::clone(&cached));
+        Ok(cached)
+    }
+
+    async fn tenant_access_token(&self) -> Result<String, String> {
+        Ok(self.tenant_access_token_arc().await?.token.clone())
+    }
+
+    async fn invalidate_token(&self, rejected: &Arc<CachedTenantToken>) {
+        let mut guard = self.token_cache.lock().await;
+        if guard
+            .as_ref()
+            .is_some_and(|cached| Arc::ptr_eq(cached, rejected))
+        {
+            *guard = None;
+        }
     }
 
     async fn call_api(
@@ -305,21 +360,33 @@ impl FeishuOutbound {
         path: &str,
         body: Option<Value>,
         operation: &str,
-    ) -> Result<Value, String> {
-        let token = self.tenant_access_token().await?;
-        let mut request = self
-            .http
-            .request(method, format!("{}{path}", self.api_base))
-            .bearer_auth(token)
-            .timeout(Duration::from_secs(20));
-        if let Some(body) = body {
-            request = request.json(&body);
+    ) -> Result<Value, FeishuError> {
+        let mut can_retry_auth = true;
+        loop {
+            let token = self
+                .tenant_access_token_arc()
+                .await
+                .map_err(FeishuError::Other)?;
+            let mut request = self
+                .http
+                .request(method.clone(), format!("{}{path}", self.api_base))
+                .bearer_auth(&token.token)
+                .timeout(Duration::from_secs(20));
+            if let Some(ref body) = body {
+                request = request.json(body);
+            }
+            let resp = send_with_rate_limit_retry(request)
+                .await
+                .map_err(|err| FeishuError::Other(format!("{operation}失败: {err}")))?;
+            match parse_feishu_api_response(resp, operation).await {
+                Ok(data) => return Ok(data),
+                Err((_, true)) if can_retry_auth => {
+                    self.invalidate_token(&token).await;
+                    can_retry_auth = false;
+                }
+                Err((err, _)) => return Err(err),
+            }
         }
-        let resp = request
-            .send()
-            .await
-            .map_err(|err| format!("{operation}失败: {err}"))?;
-        feishu_api_response(resp, operation).await
     }
 
     async fn fetch_bot_info(&self) -> Result<Value, String> {
@@ -330,9 +397,56 @@ impl FeishuOutbound {
             "获取飞书机器人信息",
         )
         .await
+        .map_err(String::from)
     }
 
-    async fn fetch_quoted_message(&self, parent_id: &str) -> Option<(String, Option<String>)> {
+    async fn load_reply(
+        &self,
+        msg: &mut ImInboundMessage,
+        parent_id: &str,
+        bot_open_id: Option<&str>,
+    ) {
+        let Some(item) = self.fetch_quoted_message(parent_id).await else {
+            return;
+        };
+        // The bot's own cards have an author even if the card body isn't readable as text.
+        let sender = item["sender"]["id"].as_str().filter(|id| !id.is_empty());
+        msg.mentioned_bot |= is_bot_id(sender, bot_open_id) || sender == Some(self.app_id.as_str());
+        msg.quoted_sender = sender.map(str::to_owned);
+        let Some(content) = item["body"]["content"]
+            .as_str()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        else {
+            return;
+        };
+        let mentions = item["mentions"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let include_media = !msg.text.trim().is_empty() && msg.pending_attachments.is_empty();
+        let text = match item["msg_type"].as_str().or(item["message_type"].as_str()) {
+            Some("post") => {
+                let (text, media, _, _) = parse_post(&content, parent_id, mentions, None);
+                if include_media {
+                    msg.pending_attachments = media;
+                }
+                text
+            }
+            Some("text") | None => {
+                render_mentions(content["text"].as_str().unwrap_or_default(), mentions, None)
+            }
+            Some(kind) if include_media => {
+                msg.pending_attachments
+                    .extend(message_resource(&content, parent_id, kind));
+                return;
+            }
+            _ => return,
+        };
+        let text = text.trim();
+        msg.quoted_text = (!text.is_empty()).then(|| text.chars().take(1200).collect());
+    }
+
+    async fn fetch_quoted_message(&self, parent_id: &str) -> Option<Value> {
         if !is_feishu_message_id(parent_id) {
             return None;
         }
@@ -344,59 +458,35 @@ impl FeishuOutbound {
         .await
         .ok()?
         .ok()?;
-        let item = response["data"]["items"].as_array()?.first()?;
-        let content: Value = serde_json::from_str(item["body"]["content"].as_str()?).ok()?;
-        let text = match item["msg_type"].as_str().or(item["message_type"].as_str()) {
-            Some("post") => {
-                let (text, _, _, _) = parse_post(&content, parent_id, &[], None);
-                [
-                    post_locale(&content)["title"].as_str().unwrap_or_default(),
-                    &text,
-                ]
-                .into_iter()
-                .filter(|part| !part.trim().is_empty())
-                .collect::<Vec<_>>()
-                .join("\n")
-            }
-            Some("text") | None => content["text"].as_str()?.to_owned(),
-            _ => return None,
-        };
-        let text = text.trim();
-        if text.is_empty() {
-            return None;
-        }
-        let sender = item["sender"]["id"]
-            .as_str()
-            .filter(|id| !id.is_empty())
-            .map(str::to_owned);
-        Some((text.chars().take(1200).collect(), sender))
+        response["data"]["items"].as_array()?.first().cloned()
     }
 
     async fn send_im_message(
         &self,
-        receive_id: &str,
+        target: &ImOutboundTarget,
         msg_type: &str,
         content_json: String,
-    ) -> Result<String, String> {
-        let receive_id_type = if receive_id.starts_with("ou_") {
-            "open_id"
-        } else if receive_id.starts_with("on_") {
-            "union_id"
+    ) -> Result<String, FeishuError> {
+        let mut body = json!({"msg_type": msg_type, "content": content_json});
+        let path = if let Some(root) = target.thread_id.as_deref() {
+            if !root.strip_prefix("om_").is_some_and(is_feishu_message_id) {
+                return Err(FeishuError::Other("无效的飞书话题根消息 ID".into()));
+            }
+            body["reply_in_thread"] = json!(true);
+            format!("/open-apis/im/v1/messages/{root}/reply")
         } else {
-            "chat_id"
+            let receive_id_type = if target.chat_id.starts_with("ou_") {
+                "open_id"
+            } else if target.chat_id.starts_with("on_") {
+                "union_id"
+            } else {
+                "chat_id"
+            };
+            body["receive_id"] = json!(target.chat_id);
+            format!("/open-apis/im/v1/messages?receive_id_type={receive_id_type}")
         };
-        let path = format!("/open-apis/im/v1/messages?receive_id_type={receive_id_type}");
         let data = self
-            .call_api(
-                Method::POST,
-                &path,
-                Some(json!({
-                    "receive_id": receive_id,
-                    "msg_type": msg_type,
-                    "content": content_json,
-                })),
-                "飞书发送消息",
-            )
+            .call_api(Method::POST, &path, Some(body), "飞书发送消息")
             .await?;
         Ok(data["data"]["message_id"]
             .as_str()
@@ -404,20 +494,24 @@ impl FeishuOutbound {
             .to_owned())
     }
 
-    async fn send_card_chunk(&self, chat_id: &str, chunk: &str) -> Result<(), String> {
+    async fn send_card_chunk(&self, target: &ImOutboundTarget, chunk: &str) -> Result<(), String> {
         let card = build_markdown_card(chunk, false, false);
-        if self
-            .send_im_message(chat_id, "interactive", card)
-            .await
-            .is_err()
-        {
-            let plain = json!({ "text": chunk }).to_string();
-            self.send_im_message(chat_id, "text", plain).await?;
+        match self.send_im_message(target, "interactive", card).await {
+            Ok(_) => Ok(()),
+            Err(FeishuError::Rejected(_)) => {
+                let plain = json!({ "text": chunk }).to_string();
+                self.send_im_message(target, "text", plain).await?;
+                Ok(())
+            }
+            Err(FeishuError::Other(err)) => Err(err),
         }
-        Ok(())
     }
 
-    async fn patch_card_message(&self, message_id: &str, card_json: String) -> Result<(), String> {
+    async fn patch_card_message(
+        &self,
+        message_id: &str,
+        card_json: String,
+    ) -> Result<(), FeishuError> {
         self.call_api(
             Method::PATCH,
             &format!("/open-apis/im/v1/messages/{message_id}"),
@@ -447,7 +541,7 @@ impl FeishuOutbound {
         card_id: &str,
         text: &str,
         sequence: i64,
-    ) -> Result<(), String> {
+    ) -> Result<(), FeishuError> {
         self.call_api(
             Method::PUT,
             &format!("/open-apis/cardkit/v1/cards/{card_id}/elements/md_body/content"),
@@ -661,7 +755,7 @@ impl ImOutboundClient for FeishuOutbound {
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
             for chunk in split_card_markdown(text) {
-                self.send_card_chunk(&target.chat_id, &chunk).await?;
+                self.send_card_chunk(target, &chunk).await?;
             }
             Ok(())
         })
@@ -680,7 +774,6 @@ impl ImOutboundClient for FeishuOutbound {
                 .as_str()
                 .filter(|kind| matches!(*kind, "image" | "file"))
                 .ok_or("飞书附件类型无效")?;
-            let token = self.tenant_access_token().await?;
             let mut url =
                 reqwest::Url::parse(&format!("{}/open-apis/im/v1/messages/", self.api_base))
                     .map_err(|err| err.to_string())?;
@@ -689,28 +782,41 @@ impl ImOutboundClient for FeishuOutbound {
                 .pop_if_empty()
                 .extend([message_id, "resources", &pending.url_or_key]);
             url.query_pairs_mut().append_pair("type", resource_type);
-            let resp = self
-                .http
-                .get(url)
-                .bearer_auth(token)
-                .timeout(Duration::from_secs(30))
-                .send()
+            let mut can_retry_auth = true;
+            let resp = loop {
+                let token = self.tenant_access_token_arc().await?;
+                let resp = send_with_rate_limit_retry(
+                    self.http
+                        .get(url.clone())
+                        .bearer_auth(&token.token)
+                        .timeout(IM_MEDIA_DOWNLOAD_TIMEOUT),
+                )
                 .await
-                .and_then(Response::error_for_status)
-                .map_err(|err| format!("飞书下载附件失败: {err}"))?;
-            let mime_type = resp
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_owned)
-                .or_else(|| pending.mime_type.clone());
+                .map_err(|err| format!("飞书下载附件失败: {}", err.without_url()))?;
+                if resp.status() == reqwest::StatusCode::UNAUTHORIZED && can_retry_auth {
+                    self.invalidate_token(&token).await;
+                    can_retry_auth = false;
+                    continue;
+                }
+                break resp;
+            };
+            if !resp.status().is_success() {
+                return Err(format!("飞书下载附件失败 (HTTP {})", resp.status()));
+            }
+            let mime_type = if resource_type == "image" {
+                Some("image/png".to_owned())
+            } else {
+                resp.headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .filter(|mime| *mime != "application/octet-stream")
+                    .map(str::to_owned)
+                    .or_else(|| pending.mime_type.clone())
+            };
             let bytes = read_response_bytes_limited(resp, IM_MAX_ATTACHMENT_BYTES).await?;
-            let saved = save_inbox_media(inbox_dir, &pending.file_name, &bytes).await?;
-            Ok(Some(ImInboundAttachment {
-                file_name: pending.file_name.clone(),
-                local_path: saved.to_string_lossy().into_owned(),
-                mime_type,
-            }))
+            save_inbound_file(inbox_dir, &pending.file_name, mime_type.as_deref(), &bytes)
+                .await
+                .map(Some)
         })
     }
 
@@ -725,15 +831,13 @@ impl ImOutboundClient for FeishuOutbound {
                 match self.create_streaming_card(preview).await {
                     Ok(card_id) => {
                         let content = json!({ "type": "card", "data": { "card_id": card_id } });
-                        self.send_im_message(&target.chat_id, "interactive", content.to_string())
+                        self.send_im_message(target, "interactive", content.to_string())
                             .await?;
                         (card_id, false)
                     }
                     Err(_) => {
                         let card = build_markdown_card(preview, false, true);
-                        let message_id = self
-                            .send_im_message(&target.chat_id, "interactive", card)
-                            .await?;
+                        let message_id = self.send_im_message(target, "interactive", card).await?;
                         (message_id, true)
                     }
                 };
@@ -741,6 +845,7 @@ impl ImOutboundClient for FeishuOutbound {
                 platform_id,
                 draft_id: 0,
                 used_fallback_message,
+                ..Default::default()
             }))
         })
     }
@@ -758,12 +863,16 @@ impl ImOutboundClient for FeishuOutbound {
             let preview = card_markdown_prefix(full_text);
             if handle.used_fallback_message {
                 let card = build_markdown_card(preview, false, true);
-                return self.patch_card_message(&handle.platform_id, card).await;
+                return self
+                    .patch_card_message(&handle.platform_id, card)
+                    .await
+                    .map_err(String::from);
             }
             // Advance before sending so an indeterminate response cannot cause sequence reuse.
             handle.draft_id += 1;
             self.update_streaming_card(&handle.platform_id, preview, handle.draft_id)
                 .await
+                .map_err(String::from)
         })
     }
 
@@ -776,30 +885,40 @@ impl ImOutboundClient for FeishuOutbound {
         Box::pin(async move {
             let chunks = split_card_markdown(final_text);
             let mut closed = Ok(());
-            let mut delivered_first = false;
-            if handle.used_fallback_message {
-                if let Some(first) = chunks.first().filter(|_| !handle.platform_id.is_empty()) {
-                    let card = build_markdown_card(first, false, false);
-                    delivered_first = self
-                        .patch_card_message(&handle.platform_id, card)
-                        .await
-                        .is_ok();
+            let updated = if handle.used_fallback_message {
+                match chunks.first().filter(|_| !handle.platform_id.is_empty()) {
+                    Some(first) => {
+                        let card = build_markdown_card(first, false, false);
+                        Some(self.patch_card_message(&handle.platform_id, card).await)
+                    }
+                    None => None,
                 }
             } else {
                 let mut sequence = handle.draft_id + 1;
-                if let Some(first) = chunks.first() {
-                    delivered_first = self
+                let updated = if let Some(first) = chunks.first() {
+                    let result = self
                         .update_streaming_card(&handle.platform_id, first, sequence)
-                        .await
-                        .is_ok();
+                        .await;
                     sequence += 1;
-                }
+                    Some(result)
+                } else {
+                    None
+                };
                 closed = self
                     .close_streaming_card(&handle.platform_id, sequence)
                     .await;
-            }
-            for chunk in chunks.iter().skip(usize::from(delivered_first)) {
-                self.send_card_chunk(&target.chat_id, chunk).await?;
+                updated
+            };
+            let skip_first = match updated {
+                Some(Ok(())) => true,
+                Some(Err(FeishuError::Other(err))) => {
+                    closed = Err(err);
+                    true
+                }
+                Some(Err(FeishuError::Rejected(_))) | None => false,
+            };
+            for chunk in chunks.iter().skip(usize::from(skip_first)) {
+                self.send_card_chunk(target, chunk).await?;
             }
             closed
         })
@@ -814,8 +933,7 @@ impl ImOutboundClient for FeishuOutbound {
         Box::pin(async move {
             let thread_key = feishu_thread_key(&target.chat_id, target.thread_id.as_deref());
             let card = build_approval_card(card_markdown_prefix(text), &thread_key, actions);
-            self.send_im_message(&target.chat_id, "interactive", card)
-                .await?;
+            self.send_im_message(target, "interactive", card).await?;
             Ok(())
         })
     }
@@ -824,7 +942,7 @@ impl ImOutboundClient for FeishuOutbound {
         &'a self,
         target: &'a ImOutboundTarget,
         file_path: &'a Path,
-        _caption: Option<&'a str>,
+        caption: Option<&'a str>,
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
             let token = self.tenant_access_token().await?;
@@ -833,18 +951,22 @@ impl ImOutboundClient for FeishuOutbound {
                 .and_then(|s| s.to_str())
                 .unwrap_or("image.png")
                 .to_string();
-            let ext = file_path
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let is_image = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif");
-            let max_bytes = if is_image {
-                IM_MAX_UPLOAD_BYTES
-            } else {
-                IM_MAX_ATTACHMENT_BYTES
-            };
-            let bytes = read_local_media(file_path, max_bytes).await?;
+            let bytes = read_local_media(file_path, IM_MAX_ATTACHMENT_BYTES).await?;
+            // Larger pictures are valid attachments even when image previews are not possible.
+            let mime = super::media_mime(file_path, &bytes);
+            let is_image = bytes.len() <= IM_MAX_UPLOAD_BYTES
+                && matches!(
+                    mime.as_str(),
+                    "image/png"
+                        | "image/jpeg"
+                        | "image/webp"
+                        | "image/gif"
+                        | "image/bmp"
+                        | "image/x-icon"
+                        | "image/vnd.microsoft.icon"
+                        | "image/tiff"
+                        | "image/heic"
+                );
             let (path, kind, key_field, form) = if is_image {
                 (
                     "/open-apis/im/v1/images",
@@ -864,13 +986,16 @@ impl ImOutboundClient for FeishuOutbound {
             };
             let form = form.part(
                 kind,
-                reqwest::multipart::Part::bytes(bytes).file_name(file_name),
+                reqwest::multipart::Part::bytes(bytes)
+                    .file_name(file_name)
+                    .mime_str(&mime)
+                    .map_err(|_| "飞书附件 MIME 类型无效")?,
             );
             let resp = self
                 .http
                 .post(format!("{}{path}", self.api_base))
                 .bearer_auth(&token)
-                .timeout(Duration::from_secs(30))
+                .timeout(IM_MEDIA_UPLOAD_TIMEOUT)
                 .multipart(form)
                 .send()
                 .await
@@ -878,10 +1003,16 @@ impl ImOutboundClient for FeishuOutbound {
             let data = feishu_api_response(resp, "飞书上传附件").await?;
             let key = data["data"][key_field]
                 .as_str()
-                .filter(|key| !key.is_empty())
+                .filter(|key| !key.trim().is_empty())
                 .ok_or_else(|| format!("飞书上传响应缺少 {key_field}"))?;
             let content = json!({ key_field: key }).to_string();
-            self.send_im_message(&target.chat_id, kind, content).await?;
+            let message_id = self.send_im_message(target, kind, content).await?;
+            if message_id.trim().is_empty() {
+                return Err(super::uncertain_delivery("飞书附件发送回执缺少 message_id"));
+            }
+            if let Some(caption) = caption.filter(|text| !text.trim().is_empty()) {
+                self.send_text(target, caption).await?;
+            }
             Ok(())
         })
     }
@@ -955,6 +1086,7 @@ pub fn spawn(
     crate::host::async_runtime::spawn(async move {
         let mut attempt = 0u32;
         let mut chat_types = ChatTypes::default();
+        let mut bot_identity: Option<(String, String)> = None;
         loop {
             if cancel.is_cancelled() {
                 break;
@@ -966,13 +1098,20 @@ pub fn spawn(
                     ImChannelStatus::Reconnecting
                 },
                 error: None,
-                bot_username: Some(runner_out.app_id.clone()),
+                bot_username: Some(
+                    bot_identity
+                        .as_ref()
+                        .map(|(_, name)| name.clone())
+                        .unwrap_or_else(|| runner_out.app_id.clone()),
+                ),
                 reconnect_attempt: attempt,
             });
+            let started = Instant::now();
             match run_feishu_session(
                 &channel_id,
                 &runner_out,
                 &mut chat_types,
+                &mut bot_identity,
                 &events_tx,
                 &cancel,
                 &mut attempt,
@@ -981,11 +1120,19 @@ pub fn spawn(
             {
                 Ok(()) => break,
                 Err(err) => {
+                    if started.elapsed() >= Duration::from_secs(60) {
+                        attempt = 0;
+                    }
                     attempt = attempt.saturating_add(1);
                     let _ = events_tx.send(AdapterEvent::Status {
                         status: ImChannelStatus::Reconnecting,
                         error: Some(err),
-                        bot_username: Some(runner_out.app_id.clone()),
+                        bot_username: Some(
+                            bot_identity
+                                .as_ref()
+                                .map(|(_, name)| name.clone())
+                                .unwrap_or_else(|| runner_out.app_id.clone()),
+                        ),
                         reconnect_attempt: attempt,
                     });
                     tokio::select! {
@@ -1008,8 +1155,9 @@ pub fn spawn(
 
 async fn run_feishu_session(
     channel_id: &str,
-    client: &FeishuOutbound,
+    client: &Arc<FeishuOutbound>,
     chat_types: &mut ChatTypes,
+    bot_identity: &mut Option<(String, String)>,
     events_tx: &mpsc::UnboundedSender<AdapterEvent>,
     cancel: &CancellationToken,
     attempt: &mut u32,
@@ -1023,12 +1171,34 @@ async fn run_feishu_session(
         return Ok(());
     };
     let (ws_url, mut ping_secs) = endpoint?;
-    let bot_info = bot_info.unwrap_or_default();
-    let bot = bot_info.get("bot").unwrap_or(&bot_info["data"]["bot"]);
-    let bot_open_id = bot["open_id"].as_str().filter(|id| !id.is_empty());
-    let bot_name = bot["app_name"]
-        .as_str()
-        .filter(|name| !name.is_empty())
+    match bot_info {
+        Ok(info) => {
+            let bot = info.get("bot").unwrap_or(&info["data"]["bot"]);
+            let open_id = bot["open_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
+            let app_name = bot["app_name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .unwrap_or(&client.app_id);
+            if let Some(open_id) = open_id {
+                *bot_identity = Some((open_id.to_owned(), app_name.to_owned()));
+            } else if bot_identity.is_none() {
+                return Err("飞书机器人信息缺少 open_id，无法识别群聊 @ 提及".into());
+            }
+        }
+        Err(err) => {
+            if bot_identity.is_none() {
+                return Err(format!("获取飞书机器人信息失败: {err}"));
+            }
+        }
+    }
+    let bot_open_id = bot_identity.as_ref().map(|(id, _)| id.as_str());
+    let bot_name = bot_identity
+        .as_ref()
+        .map(|(_, name)| name.as_str())
         .unwrap_or(&client.app_id);
     let service_id: i32 = url::Url::parse(&ws_url)
         .ok()
@@ -1043,7 +1213,6 @@ async fn run_feishu_session(
         return Ok(());
     };
     let (mut ws_sink, mut ws_source) = ws_stream?.split();
-    *attempt = 0;
     let _ = events_tx.send(AdapterEvent::Status {
         status: ImChannelStatus::Connected,
         error: None,
@@ -1084,6 +1253,7 @@ async fn run_feishu_session(
                             continue;
                         };
                         if frame.method == FRAME_METHOD_CONTROL && frame.header("type") == Some("pong") {
+                            *attempt = 0;
                             last_pong = Instant::now();
                             if let Some(new_interval) = pong_ping_interval(&frame.payload).filter(|&secs| secs != ping_secs) {
                                 ping_secs = new_interval;
@@ -1106,17 +1276,33 @@ async fn run_feishu_session(
                             .map_err(|err| format!("飞书 ACK 回包失败: {err}"))?;
                         if let Ok(payload) = payload {
                             if let Some(mut inbound) = parse_feishu_event(channel_id, &payload, bot_open_id, chat_types) {
-                                if let Some(parent_id) = payload.pointer("/event/message/parent_id")
-                                    .and_then(Value::as_str).filter(|id| !id.trim().is_empty()) {
-                                    let Some(quote) = cancel.run_until_cancelled(client.fetch_quoted_message(parent_id)).await else {
-                                        return Ok(());
-                                    };
-                                    if let Some((text, sender)) = quote {
-                                        inbound.quoted_text = Some(text);
-                                        inbound.quoted_sender = sender;
-                                    }
+                                if let Some(parent_id) = payload
+                                    .pointer("/event/message/parent_id")
+                                    .and_then(Value::as_str)
+                                    .filter(|id| !id.trim().is_empty())
+                                    .map(str::to_owned)
+                                {
+                                    // 异步拉取引用消息，避免 4 秒 HTTP 查询阻塞后续 WS 事件的 3 秒 ACK 窗口。
+                                    let client = Arc::clone(client);
+                                    let events_tx = events_tx.clone();
+                                    let cancel = cancel.clone();
+                                    let bot_open_id = bot_open_id.map(str::to_owned);
+                                    crate::host::async_runtime::spawn(async move {
+                                        if cancel
+                                            .run_until_cancelled(client.load_reply(
+                                                &mut inbound,
+                                                &parent_id,
+                                                bot_open_id.as_deref(),
+                                            ))
+                                            .await
+                                            .is_some()
+                                        {
+                                            let _ = events_tx.send(AdapterEvent::Inbound(inbound));
+                                        }
+                                    });
+                                } else {
+                                    let _ = events_tx.send(AdapterEvent::Inbound(inbound));
                                 }
-                                let _ = events_tx.send(AdapterEvent::Inbound(inbound));
                             }
                         }
                     }
@@ -1154,14 +1340,16 @@ fn is_bot_id(id: Option<&str>, bot_open_id: Option<&str>) -> bool {
 }
 
 fn mention_open_id(mention: &Value) -> Option<&str> {
-    mention["id"]["open_id"].as_str()
+    mention["id"]["open_id"]
+        .as_str()
+        .or_else(|| mention["id"].as_str())
 }
 
 fn is_at_all_mention(mention: &Value) -> bool {
     mention["key"].as_str() == Some("@_all") || mention_open_id(mention) == Some("all")
 }
 
-fn strip_bot_mentions(text: &str, mentions: &[Value], bot_open_id: &str) -> String {
+fn render_mentions(text: &str, mentions: &[Value], bot_open_id: Option<&str>) -> String {
     let mut output = String::with_capacity(text.len());
     let mut cursor = 0;
     for (position, _) in text.match_indices('@') {
@@ -1172,13 +1360,29 @@ fn strip_bot_mentions(text: &str, mentions: &[Value], bot_open_id: &str) -> Stri
             .iter()
             .filter_map(|mention| {
                 let key = mention["key"].as_str().filter(|&key| !key.is_empty())?;
-                text[position..].starts_with(key).then_some((key, mention))
+                let tail = text[position..].strip_prefix(key)?;
+                // User placeholders are numbered. An unknown @_user_12 must not become "2".
+                if key.starts_with("@_user_") && tail.starts_with(|c: char| c.is_ascii_digit()) {
+                    return None;
+                }
+                Some((key, mention))
             })
             .max_by_key(|(key, _)| key.len());
         if let Some((key, mention)) = matched {
-            if !is_at_all_mention(mention) && mention_open_id(mention) == Some(bot_open_id) {
-                output.push_str(&text[cursor..position]);
-                cursor = position + key.len();
+            output.push_str(&text[cursor..position]);
+            cursor = position + key.len();
+            if !is_at_all_mention(mention) && is_bot_id(mention_open_id(mention), bot_open_id) {
+                continue;
+            }
+            if let Some(name) = mention["name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            {
+                output.push('@');
+                output.push_str(name.trim_start_matches('@'));
+            } else {
+                output.push_str(key);
             }
         }
     }
@@ -1201,6 +1405,7 @@ fn pending_resource(
     Some(ImPendingAttachment {
         file_name: content["file_name"]
             .as_str()
+            .filter(|name| !name.trim().is_empty())
             .map(str::to_owned)
             .unwrap_or(default_name),
         mime_type: content["mime_type"].as_str().map(str::to_owned),
@@ -1209,6 +1414,21 @@ fn pending_resource(
         aes_key: None,
         extra: json!({ "message_id": message_id, "type": resource_type }),
     })
+}
+
+fn message_resource(
+    content: &Value,
+    message_id: &str,
+    msg_type: &str,
+) -> Option<ImPendingAttachment> {
+    let (kind, default_name) = match msg_type {
+        "image" => ("image", format!("feishu_{message_id}.png")),
+        "audio" => ("audio", format!("feishu_{message_id}.opus")),
+        "media" => ("video", format!("feishu_{message_id}.mp4")),
+        "file" => ("file", "feishu_attachment.bin".into()),
+        _ => return None,
+    };
+    pending_resource(content, message_id, kind, default_name)
 }
 
 fn post_locale(content: &Value) -> &Value {
@@ -1225,8 +1445,15 @@ fn parse_post(
     mentions: &[Value],
     bot_open_id: Option<&str>,
 ) -> (String, Vec<ImPendingAttachment>, bool, bool) {
-    let paragraphs = post_locale(content)["content"].as_array();
+    let locale = post_locale(content);
+    let paragraphs = locale["content"].as_array();
     let mut lines = Vec::new();
+    if let Some(title) = locale["title"]
+        .as_str()
+        .filter(|title| !title.trim().is_empty())
+    {
+        lines.push(title.to_owned());
+    }
     let mut attachments = Vec::new();
     let mut mentioned_bot = false;
     let mut is_at_all = false;
@@ -1259,14 +1486,35 @@ fn parse_post(
                         line.push_str(name.trim_start_matches('@'));
                     }
                 }
-                Some("img") => {
+                Some("img" | "media") => {
                     let index = attachments.len();
+                    let (kind, extension) = if element["tag"] == "img" {
+                        ("image", "png")
+                    } else {
+                        ("video", "mp4")
+                    };
                     attachments.extend(pending_resource(
                         element,
                         message_id,
-                        "image",
-                        format!("feishu_{message_id}_{index}.png"),
+                        kind,
+                        format!("feishu_{message_id}_{index}.{extension}"),
                     ));
+                }
+                Some("a") => {
+                    let label = element["text"].as_str().unwrap_or_default();
+                    line.push_str(label);
+                    if let Some(href) = element["href"]
+                        .as_str()
+                        .filter(|s| !s.is_empty() && *s != label)
+                    {
+                        if label.is_empty() {
+                            line.push_str(href);
+                        } else {
+                            line.push('(');
+                            line.push_str(href);
+                            line.push(')');
+                        }
+                    }
                 }
                 _ => {
                     if let Some(text) = element["text"].as_str() {
@@ -1275,18 +1523,10 @@ fn parse_post(
                 }
             }
         }
-        if !line.trim().is_empty() {
-            lines.push(line);
-        }
+        lines.push(line);
     }
     (
-        lines
-            .join(
-                "
-",
-            )
-            .trim()
-            .to_owned(),
+        lines.join("\n").trim().to_owned(),
         attachments,
         mentioned_bot,
         is_at_all,
@@ -1399,34 +1639,18 @@ fn parse_feishu_event(
         "text" => {
             allows_empty_mention = true;
             let raw = content["text"].as_str().unwrap_or_default();
-            text = match bot_open_id {
-                Some(bot) if mentioned_bot => strip_bot_mentions(raw, mentions, bot),
-                _ => raw.trim().to_owned(),
-            };
+            text = render_mentions(raw, mentions, bot_open_id);
         }
         "post" => {
             allows_empty_mention = true;
-            let (post_text, images, post_mentioned_bot, post_at_all) =
+            let (post_text, media, post_mentioned_bot, post_at_all) =
                 parse_post(&content, &message_id, mentions, bot_open_id);
             text = post_text;
-            pending_attachments = images;
+            pending_attachments = media;
             mentioned_bot |= post_mentioned_bot;
             is_at_all |= post_at_all;
         }
-        "image" | "file" | "audio" => {
-            let default_name = if msg_type == "image" {
-                format!("feishu_{message_id}.png")
-            } else {
-                "feishu_attachment.bin".into()
-            };
-            pending_attachments.extend(pending_resource(
-                &content,
-                &message_id,
-                msg_type,
-                default_name,
-            ));
-        }
-        _ => {}
+        _ => pending_attachments.extend(message_resource(&content, &message_id, msg_type)),
     }
 
     if text.is_empty()
@@ -1436,10 +1660,18 @@ fn parse_feishu_event(
         return None;
     }
 
-    let thread_id = msg["root_id"]
+    // Ordinary quotes also have a root_id. Only a native thread_id identifies
+    // a topic. Keep its root message ID as our binding key and reply endpoint.
+    let thread_id = msg["thread_id"]
         .as_str()
-        .filter(|id| !id.is_empty())
-        .map(str::to_owned);
+        .filter(|id| !id.trim().is_empty())
+        .map(|_| {
+            msg["root_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .unwrap_or(&message_id)
+                .to_owned()
+        });
     let thread_key = feishu_thread_key(&chat_id, thread_id.as_deref());
     Some(ImInboundMessage {
         pending_attachments,
@@ -1672,6 +1904,184 @@ mod tests {
     }
 
     #[test]
+    fn lark_thread_scope_distinguishes_topics_from_ordinary_quotes() {
+        let mut chats = ChatTypes::default();
+        let mut event = incoming_message("oc_group", "group", "text", json!({"text":"hello"}));
+        event["event"]["message"]["root_id"] = json!("om_root");
+        event["event"]["message"]["parent_id"] = json!("om_previous");
+        let quote = parse_feishu_event("channel", &event, None, &mut chats).unwrap();
+        assert_eq!(quote.thread_id, None);
+        assert_eq!(quote.thread_key, "fs:oc_group");
+        event["event"]["message"]["thread_id"] = json!("omt_topic");
+        let reply = parse_feishu_event("channel", &event, None, &mut chats).unwrap();
+        assert_eq!(reply.thread_id.as_deref(), Some("om_root"));
+        assert_eq!(reply.thread_key, "fs:oc_group:om_root");
+        event["event"]["message"]["message_id"] = json!("om_root");
+        event["event"]["message"]["root_id"] = json!("");
+        event["event"]["message"]["parent_id"] = json!("");
+        let root = parse_feishu_event("channel", &event, None, &mut chats).unwrap();
+        assert_eq!(root.thread_key, reply.thread_key);
+        assert_eq!(root.thread_id, reply.thread_id);
+    }
+
+    #[tokio::test]
+    async fn lark_thread_sends_never_escape_to_the_main_chat() {
+        use axum::{body::Bytes, http::Uri, Json, Router};
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let url = super::super::mock_http(Router::new().fallback(move |uri: Uri, bytes: Bytes| {
+            let tx = tx.clone();
+            async move {
+                let data = match uri.path() {
+                    "/open-apis/im/v1/files" => {
+                        let form = String::from_utf8_lossy(&bytes);
+                        assert!(form.contains("name=\"file_name\"") && form.contains("说明.pdf"));
+                        assert!(form.contains("name=\"file_type\"") && form.contains("stream"));
+                        if form.contains("reject-blank-key") {
+                            return Json(json!({"code": 0, "data":{"file_key":" "}}));
+                        }
+                        assert!(form.contains("%PDF-1.4"));
+                        json!({"file_key":"file_key"})
+                    }
+                    "/open-apis/im/v1/images" => {
+                        let form = String::from_utf8_lossy(&bytes);
+                        assert!(form.contains("name=\"image_type\"") && form.contains("message"));
+                        assert!(form.contains("name=\"image\"") && form.contains("BM-test"));
+                        json!({"image_key":"image_key"})
+                    }
+                    "/open-apis/cardkit/v1/cards" => json!({"card_id":"card_id"}),
+                    path if path.starts_with("/open-apis/cardkit/") => json!({}),
+                    _ => {
+                        let body: Value = serde_json::from_slice(&bytes).unwrap();
+                        let reject = body["msg_type"] == "interactive"
+                            && body["content"].as_str().unwrap().contains("mock-reject");
+                        let missing_id = body["receive_id"] == "oc_missing";
+                        tx.send((uri.to_string(), body)).unwrap();
+                        if reject {
+                            return Json(json!({"code": 1, "msg":"invalid card"}));
+                        }
+                        if missing_id {
+                            return Json(json!({"code":0, "data":{}}));
+                        }
+                        json!({"message_id":"om_sent"})
+                    }
+                };
+                Json(json!({"code":0,"data":data}))
+            }
+        }))
+        .await;
+        let outbound = FeishuOutbound {
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            api_base: url.as_str().trim_end_matches('/').into(),
+            app_id: String::new(),
+            app_secret: String::new(),
+            token_cache: Mutex::new(Some(Arc::new(CachedTenantToken {
+                token: "mock-tenant".into(),
+                expires_at: SystemTime::now() + Duration::from_secs(3600),
+            }))),
+        };
+        let mut target = ImOutboundTarget {
+            chat_id: "oc_group".into(),
+            thread_id: Some("om_root".into()),
+            is_group: true,
+            reply_to_message_id: Some("om_child".into()),
+            reply_token: None,
+        };
+        outbound.send_text(&target, "mock-reject").await.unwrap();
+        let handle = outbound
+            .start_stream(&target, "first")
+            .await
+            .unwrap()
+            .unwrap();
+        outbound
+            .finish_stream(&target, handle, &"x".repeat(CARD_MARKDOWN_BYTES + 1))
+            .await
+            .unwrap();
+        outbound
+            .send_approval_prompt(
+                &target,
+                "Review",
+                &[ImApprovalAction {
+                    label: "Approve".into(),
+                    payload: "approve:test".into(),
+                }],
+            )
+            .await
+            .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("说明.pdf");
+        std::fs::write(&file, b"%PDF-1.4").unwrap();
+        outbound
+            .send_media_file(&target, &file, None)
+            .await
+            .unwrap();
+        let image = temp.path().join("chart.BMP");
+        std::fs::write(&image, b"BM-test").unwrap();
+        outbound
+            .send_media_file(&target, &image, Some("图表说明"))
+            .await
+            .unwrap();
+        for kind in [
+            "interactive",
+            "text",
+            "interactive",
+            "interactive",
+            "interactive",
+            "file",
+            "image",
+            "interactive",
+        ] {
+            let (uri, body) = rx.try_recv().unwrap();
+            assert_eq!(uri, "/open-apis/im/v1/messages/om_root/reply");
+            assert_eq!(body["reply_in_thread"], true);
+            assert!(body.get("receive_id").is_none());
+            assert_eq!(body["msg_type"], kind);
+            if kind == "file" || kind == "image" {
+                let key = format!("{kind}_key");
+                let content: Value =
+                    serde_json::from_str(body["content"].as_str().unwrap()).unwrap();
+                assert_eq!(content[&key], key);
+            }
+        }
+        for invalid in [
+            "om_",
+            "omt_topic",
+            "om_../invalid",
+            "om_bad?query",
+            "om_a%2Fb",
+        ] {
+            target.thread_id = Some(invalid.into());
+            assert!(outbound.send_text(&target, "unsafe").await.is_err());
+            assert!(rx.try_recv().is_err());
+        }
+        target.thread_id = None;
+        outbound.send_text(&target, "normal").await.unwrap();
+        let (uri, body) = rx.try_recv().unwrap();
+        assert_eq!(uri, "/open-apis/im/v1/messages?receive_id_type=chat_id");
+        assert_eq!(body["receive_id"], "oc_group");
+        assert!(body.get("reply_in_thread").is_none());
+        target.chat_id = "oc_missing".into();
+        let result = outbound
+            .send_media_file(&target, &image, Some("说明"))
+            .await;
+        assert_eq!(rx.try_recv().unwrap().1["msg_type"], "image");
+        assert!(super::super::is_uncertain_delivery(&result.unwrap_err()));
+        assert!(
+            rx.try_recv().is_err(),
+            "no caption or retry after an ambiguous send"
+        );
+        std::fs::write(&file, b"%PDF-1.4 reject-blank-key").unwrap();
+        assert!(outbound
+            .send_media_file(&target, &file, None)
+            .await
+            .unwrap_err()
+            .contains("file_key"));
+        assert!(
+            rx.try_recv().is_err(),
+            "no message without an upload handle"
+        );
+    }
+
+    #[test]
     fn card_action_round_trips_the_thread_of_the_approval() {
         let card = build_approval_card(
             "Review changes",
@@ -1801,6 +2211,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn card_fallback_requires_an_explicit_rejection() {
+        use axum::{http::StatusCode, Json, Router};
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let url =
+            super::super::mock_http(Router::new().fallback(move |Json(body): Json<Value>| {
+                tx.send(body["msg_type"].clone()).unwrap();
+                async move {
+                    if body["msg_type"] == "text" {
+                        return (StatusCode::OK, Json(json!({"code":0})));
+                    }
+                    if body["receive_id"] == "rejected" {
+                        return (StatusCode::OK, Json(json!({"code":1,"msg":"invalid card"})));
+                    }
+                    (StatusCode::BAD_GATEWAY, Json(json!({})))
+                }
+            }))
+            .await;
+        let outbound = FeishuOutbound {
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            api_base: url.as_str().trim_end_matches('/').into(),
+            app_id: String::new(),
+            app_secret: String::new(),
+            token_cache: Mutex::new(Some(Arc::new(CachedTenantToken {
+                token: "mock-tenant".into(),
+                expires_at: SystemTime::now() + Duration::from_secs(3600),
+            }))),
+        };
+        let mut target = ImOutboundTarget {
+            chat_id: "rejected".into(),
+            thread_id: None,
+            is_group: true,
+            reply_to_message_id: None,
+            reply_token: None,
+        };
+        outbound.send_text(&target, "test").await.unwrap();
+        assert_eq!(rx.try_recv().unwrap(), "interactive");
+        assert_eq!(rx.try_recv().unwrap(), "text");
+        target.chat_id = "unknown".into();
+        let result = outbound.send_text(&target, "test").await;
+        assert_eq!(rx.try_recv().unwrap(), "interactive");
+        assert!(rx.try_recv().is_err());
+        assert!(result.is_err());
+
+        for used_fallback_message in [false, true] {
+            let handle = StreamHandle {
+                platform_id: "preview".into(),
+                draft_id: 0,
+                used_fallback_message,
+                ..Default::default()
+            };
+            assert!(outbound
+                .finish_stream(&target, handle, "final")
+                .await
+                .is_err());
+            // Only the existing card update and (for CardKit) close are allowed.
+            assert_eq!(rx.try_recv().unwrap(), Value::Null);
+            if !used_fallback_message {
+                assert_eq!(rx.try_recv().unwrap(), Value::Null);
+            }
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
     async fn uses_tenant_auth_for_reactions_and_quoted_message_lookups() {
         use axum::{
             http::HeaderMap,
@@ -1811,7 +2285,31 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let api_base = format!("http://{}", listener.local_addr().unwrap());
         let (requests, mut received) = mpsc::unbounded_channel();
+        let gif = BASE64
+            .decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==")
+            .unwrap();
+        let original = gif.clone();
         let app = Router::new()
+            .route(
+                "/open-apis/im/v1/messages/om_parent/resources/img_123",
+                get(move |uri: http::Uri, headers:HeaderMap| async move {
+                    assert_eq!(headers["authorization"], "Bearer mock-tenant");
+                    assert_eq!(uri.query(),Some("type=image"));
+                    original
+                })
+            )
+            .route(
+                "/open-apis/im/v1/messages/om_file/resources/file_123",
+                get(|uri: http::Uri, headers:HeaderMap| async move {
+                    assert_eq!(headers["authorization"],"Bearer mock-tenant");
+                    assert_eq!(uri.query(),Some("type=file"));
+                    ([("content-type","application/pdf")],"%PDF-1.4")
+                })
+            )
+            .route(
+                "/open-apis/im/v1/messages/om_parent/resources/img_expired",
+                get(||async {Json(json!({"code":234002, "msg":"resource expired"}))})
+            )
             .route(
                 "/open-apis/im/v1/messages/om_child/reactions",
                 post(
@@ -1820,6 +2318,19 @@ mod tests {
                         Json(json!({"code": 0}))
                     },
                 ),
+            )
+            .route(
+                "/open-apis/im/v1/messages/om_card",
+                get(|| async {Json(json!({"code":0,"data":{"items":[{
+                    "msg_type":"interactive","sender":{"id":"app","sender_type":"app"},"body":{"content":"{}"}
+                }]}}))}),
+            )
+            .route(
+                "/open-apis/im/v1/messages/om_file",
+                get(|| async {Json(json!({"code":0,"data":{"items":[{
+                    "msg_type":"file","sender":{"id":"ou_author"},
+                    "body":{"content":json!({"file_name":"周报.pdf","file_key":"file_123"}).to_string()}
+                }]}}))}),
             )
             .route(
                 "/open-apis/im/v1/messages/om_parent",
@@ -1832,7 +2343,8 @@ mod tests {
                         "sender": {"id": "ou_author"},
                         "body": {"content": json!({
                             "title": "发布记录",
-                            "content": [[{"tag": "text", "text": "已经完成"}]]
+                            "content": [[{"tag": "text", "text": "已经完成"},
+                                         {"tag":"img","image_key":"img_123"}]]
                         }).to_string()},
                     }]}}))
                 }),
@@ -1843,10 +2355,10 @@ mod tests {
             api_base,
             app_id: "app".into(),
             app_secret: "secret".into(),
-            token_cache: Mutex::new(Some(CachedTenantToken {
+            token_cache: Mutex::new(Some(Arc::new(CachedTenantToken {
                 token: "mock-tenant".into(),
-                expires_at: Instant::now() + Duration::from_secs(3600),
-            })),
+                expires_at: SystemTime::now() + Duration::from_secs(3600),
+            }))),
         };
         outbound
             .send_reaction(
@@ -1863,10 +2375,66 @@ mod tests {
         let (headers, body) = received.try_recv().unwrap();
         assert_eq!(headers["authorization"], "Bearer mock-tenant");
         assert_eq!(body, json!({"reaction_type": {"emoji_type": "Typing"}}));
+        let event = incoming_message("oc_group", "group", "text", json!({"text":"继续"}));
+        let mut msg =
+            parse_feishu_event("channel", &event, Some("ou_bot"), &mut ChatTypes::default())
+                .unwrap();
+        outbound
+            .load_reply(&mut msg, "om_parent", Some("ou_bot"))
+            .await;
+        assert!(!msg.mentioned_bot);
+        assert_eq!(msg.quoted_text.as_deref(), Some("发布记录\n已经完成"));
+        assert_eq!(msg.quoted_sender.as_deref(), Some("ou_author"));
+        assert_eq!(msg.pending_attachments.len(), 1);
+        let image = msg.pending_attachments.pop().unwrap();
+        assert_eq!(image.url_or_key, "img_123");
         assert_eq!(
-            outbound.fetch_quoted_message("om_parent").await,
-            Some(("发布记录\n已经完成".into(), Some("ou_author".into())))
+            image.extra,
+            json!({"message_id":"om_parent","type":"image"})
         );
+        let mut file_reply = msg.clone();
+        outbound.load_reply(&mut file_reply, "om_file", None).await;
+        assert_eq!(file_reply.pending_attachments.len(), 1);
+        let file = file_reply.pending_attachments.pop().unwrap();
+        assert_eq!(file.file_name, "周报.pdf");
+        assert_eq!(file.url_or_key, "file_123");
+        assert_eq!(file.extra, json!({"message_id":"om_file","type":"file"}));
+        let dir = tempfile::tempdir().unwrap();
+        let document = outbound
+            .download_pending_attachment(&file, dir.path())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(document.file_name, "周报.pdf");
+        assert_eq!(std::fs::read(document.local_path).unwrap(), b"%PDF-1.4");
+        let photo = outbound
+            .download_pending_attachment(&image, dir.path())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(photo.mime_type.as_deref(), Some("image/gif"));
+        assert!(photo.file_name.ends_with(".gif"));
+        assert_eq!(std::fs::read(photo.local_path).unwrap(), gif);
+        let mut expired = image;
+        expired.url_or_key = "img_expired".into();
+        assert!(outbound
+            .download_pending_attachment(&expired, dir.path())
+            .await
+            .is_err());
+        file_reply.text.clear();
+        outbound.load_reply(&mut file_reply, "om_file", None).await;
+        assert!(file_reply.pending_attachments.is_empty());
+        let mut own_post = msg.clone();
+        outbound
+            .load_reply(&mut own_post, "om_parent", Some("ou_author"))
+            .await;
+        assert!(own_post.mentioned_bot);
+        msg.quoted_text = None;
+        outbound
+            .load_reply(&mut msg, "om_card", Some("ou_bot"))
+            .await;
+        assert!(msg.mentioned_bot);
+        assert!(msg.quoted_text.is_none());
         assert_eq!(outbound.fetch_quoted_message("om_missing").await, None);
         server.abort();
     }
@@ -1900,6 +2468,62 @@ mod tests {
             assert!(send.to_string().len() < 30_000);
             assert!(create.to_string().len() < 30_000);
         }
+    }
+
+    #[test]
+    fn lark_post_keeps_title_line_breaks_links_and_inline_video() {
+        let mut chats = ChatTypes::default();
+        let post = json!({"zh_cn":{"title":"发布说明", "content":[
+            [{"tag":"at","user_id":"ou_bot"},{"tag":"text","text":"第一段"}],
+            [],
+            [{"tag":"a","text":"详情","href":"https://example.org/doc"},
+             {"tag":"media","file_key":"video_key","file_name":"demo.mp4"}]
+        ]}});
+        let event = incoming_message("oc_group", "group", "post", post);
+        let msg = parse_feishu_event("channel", &event, Some("ou_bot"), &mut chats).unwrap();
+        assert!(msg.mentioned_bot);
+        assert_eq!(
+            msg.text,
+            "发布说明\n第一段\n\n详情(https://example.org/doc)"
+        );
+        let [video] = msg.pending_attachments.as_slice() else {
+            panic!("missing video")
+        };
+        assert_eq!(video.file_name, "demo.mp4");
+        assert_eq!(video.url_or_key, "video_key");
+        assert_eq!(video.extra["type"], "file");
+    }
+
+    #[test]
+    fn lark_keeps_standalone_video_and_recognizable_voice_files() {
+        for (kind, extension) in [("media", ".mp4"), ("audio", ".opus")] {
+            let event = incoming_message("oc_peer", "p2p", kind, json!({"file_key": "media_key"}));
+            let msg =
+                parse_feishu_event("channel", &event, None, &mut ChatTypes::default()).unwrap();
+            let [file] = msg.pending_attachments.as_slice() else {
+                panic!("missing {kind}")
+            };
+            assert!(file.file_name.ends_with(extension));
+            assert_eq!(file.extra["type"], "file");
+        }
+    }
+
+    #[test]
+    fn lark_replaces_only_exact_mention_tokens_with_peer_names() {
+        let mut event = incoming_message(
+            "oc_group",
+            "group",
+            "text",
+            json!({"text":"@_user_1 请与 @_user_10 核对 @_user_12"}),
+        );
+        event["event"]["message"]["mentions"] = json!([
+            {"key":"@_user_1","name":"助手","id":{"open_id":"ou_bot"}},
+            {"key":"@_user_10","name":"林","id":{"open_id":"ou_peer"}}
+        ]);
+        let msg = parse_feishu_event("channel", &event, Some("ou_bot"), &mut ChatTypes::default())
+            .unwrap();
+        assert!(msg.mentioned_bot);
+        assert_eq!(msg.text, "请与 @林 核对 @_user_12");
     }
 
     #[test]
@@ -1975,5 +2599,56 @@ mod tests {
             Some(45)
         );
         assert_eq!(pong_ping_interval(br#"{"PingInterval":0}"#), None);
+    }
+
+    #[tokio::test]
+    async fn call_api_refreshes_expired_tenant_token_once() {
+        use axum::{
+            http::HeaderMap,
+            routing::{get, post},
+            Json, Router,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let token_calls = Arc::new(AtomicUsize::new(0));
+        let tc = Arc::clone(&token_calls);
+        let server = Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(move || {
+                    let tc = Arc::clone(&tc);
+                    async move {
+                        let n = tc.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({
+                            "code": 0,
+                            "tenant_access_token": format!("tok-{n}"),
+                            "expire": 7200
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/open-apis/bot/v3/info",
+                get(|headers: HeaderMap| async move {
+                    if headers.get("authorization").and_then(|v| v.to_str().ok())
+                        == Some("Bearer tok-0")
+                    {
+                        Json(json!({"code": 99991663, "msg": "token expired"}))
+                    } else {
+                        Json(json!({"code": 0, "bot": {"open_id": "ou_bot", "app_name": "Kivio"}}))
+                    }
+                }),
+            );
+        let base = super::super::mock_http(server).await;
+        let client = FeishuOutbound {
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            api_base: base.as_str().trim_end_matches('/').to_owned(),
+            app_id: "cli_test".into(),
+            app_secret: "secret".into(),
+            token_cache: Mutex::new(None),
+        };
+        let info = client.fetch_bot_info().await.unwrap();
+        assert_eq!(info["bot"]["open_id"], "ou_bot");
+        assert_eq!(token_calls.load(Ordering::SeqCst), 2);
     }
 }

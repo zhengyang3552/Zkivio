@@ -1,9 +1,11 @@
 import { memo, useMemo, useState } from 'react'
 import { useT } from '../components/i18n'
-import { Check, Copy, Gauge, GitBranch, NotebookPen, RotateCcw } from 'lucide-react'
+import { Check, Copy, Gauge, NotebookPen, RotateCcw } from 'lucide-react'
 import { IconButton } from '../components/Button'
 import { copyToClipboard } from '../utils/clipboard'
 import { estimateTokens, formatTokensK } from '../utils/tokens'
+import type { ForkConversationOptions } from './api'
+import { ForkMessageButton } from './ForkMessageButton'
 import { formatAssistantMessageTime } from './messageFormat'
 import { ReplyWithModelButton } from './ReplyWithModelButton'
 import type { MessageUsage, ModelRef } from './types'
@@ -20,7 +22,7 @@ interface AssistantMessageMetaProps {
   onRegenerate?: () => void
   onReplyWithModel?: (providerId: string, model: string) => void
   replyOccupiedModels?: ModelRef[]
-  onFork?: () => void
+  onFork?: (options?: ForkConversationOptions) => void
   onSaveToNote?: () => Promise<boolean> | boolean
 }
 
@@ -140,15 +142,7 @@ export const AssistantMessageMeta = memo(function AssistantMessageMeta({
             onSelect={onReplyWithModel}
           />
         )}
-        <IconButton
-          size="xs"
-          onClick={onFork}
-          disabled={!onFork}
-          label={t.chatMessageFork}
-          title={t.chatMessageForkHint}
-        >
-          <GitBranch size={13} strokeWidth={2} />
-        </IconButton></>}
+        <ForkMessageButton onFork={onFork} /></>}
       </div>
 
       {speed != null && (

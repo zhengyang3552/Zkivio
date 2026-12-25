@@ -138,7 +138,7 @@ impl ClientHandler for KivioClientHandler {
         &self,
         _context: NotificationContext<RoleClient>,
     ) -> impl Future<Output = ()> + Send + '_ {
-        self.tools_revision.fetch_add(1, Ordering::Relaxed);
+        self.tools_revision.fetch_add(1, Ordering::Release);
         std::future::ready(())
     }
 
@@ -496,6 +496,16 @@ pub fn is_oauth_error(err: &str) -> bool {
     trimmed.starts_with("OAUTH_REQUIRED:") || requires_oauth(trimmed)
 }
 
+/// 仅对 401/令牌失效返回 `true`，排除 `403 insufficient_scope`：
+/// 刷新已有令牌不能扩充 scope，对 `insufficient_scope` 不应空转刷新或重试。
+pub fn is_oauth_refreshable_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("insufficient scope") || lower.contains("insufficient_scope") {
+        return false;
+    }
+    is_oauth_error(err)
+}
+
 fn is_timeout(chain: &str) -> bool {
     chain.to_ascii_lowercase().contains("request timeout after")
 }
@@ -623,7 +633,9 @@ mod tests {
         let err: TestHttpError = StreamableHttpError::AuthRequired(AuthRequiredError::new(
             "Bearer realm=\"mcp\"".to_string(),
         ));
-        assert!(classify_error("connect", &err).starts_with("OAUTH_REQUIRED: "));
+        let msg = classify_error("connect", &err);
+        assert!(msg.starts_with("OAUTH_REQUIRED: "));
+        assert!(is_oauth_refreshable_error(&msg));
     }
 
     #[test]
@@ -632,7 +644,9 @@ mod tests {
         let err: TestHttpError = StreamableHttpError::UnexpectedServerResponse(Cow::Owned(
             "HTTP 401 Unauthorized: {\"error\":\"unauthorized\"}".to_string(),
         ));
-        assert!(classify_error("connect", &err).starts_with("OAUTH_REQUIRED: "));
+        let msg = classify_error("connect", &err);
+        assert!(msg.starts_with("OAUTH_REQUIRED: "));
+        assert!(is_oauth_refreshable_error(&msg));
     }
 
     #[test]
@@ -643,6 +657,9 @@ mod tests {
                 Some("files:read".to_string()),
             ));
         assert!(classify_error("connect", &err).starts_with("OAUTH_REQUIRED: "));
+        assert!(!is_oauth_refreshable_error(&classify_error(
+            "connect", &err
+        )));
     }
 
     #[test]

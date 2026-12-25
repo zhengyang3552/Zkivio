@@ -2,7 +2,7 @@ import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-li
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { environmentView, selectEnvironmentView } from '../api/environmentView'
 import { useComposerDraft } from './hooks/useComposerDraft'
-import { emptyProjectDevelopment, saveProjectDevelopment, useProjectDevelopment } from './projectDevelopment'
+import { desktopProjectModels, withHostProjectModel, emptyProjectDevelopment, saveProjectDevelopment, useProjectDevelopment } from './projectDevelopment'
 import { ProjectDevelopmentDialog } from './ProjectDevelopmentDialog'
 import { ProjectToolbar } from './dock/ProjectToolbar'
 import { useProjectRepositories } from './dock/useProjectRepositories'
@@ -22,6 +22,31 @@ afterEach(() => {
 })
 
 describe('project development preferences', () => {
+  it('publishes only model settings from the host and never mixes client scripts or other devices', () => {
+    selectEnvironmentView('mac', true)
+    const other = emptyProjectDevelopment('elsewhere')
+    other.target.agentRuntime = { kind: 'chat' }
+    saveProjectDevelopment(environmentView(), other)
+    selectEnvironmentView('win', true)
+    const win = emptyProjectDevelopment('shared')
+    win.target = { ...win.target, agentRuntime: { kind: 'builtin' }, model: 'win-model', providerId: 'win-provider', thinkingLevel: 'high' }
+    win.actions.start = 'private-command'
+    win.previewUrl = 'http://localhost:9876'
+    saveProjectDevelopment(environmentView(), win)
+    const models = desktopProjectModels(environmentView())
+    expect(models).toEqual({ shared: {
+      agentRuntime: { kind: 'builtin' }, model: 'win-model', providerId: 'win-provider', thinkingLevel: 'high',
+    } })
+    selectEnvironmentView('win')
+    const local = emptyProjectDevelopment('shared')
+    local.target.agentRuntime = { kind: 'external', externalAgentId: 'mac-cli' }
+    const project = withHostProjectModel('shared', local, models.shared)
+    expect(project?.target).toEqual(win.target)
+    expect(project?.actions.start).toBe('')
+    expect(project?.previewUrl).toBe('')
+    expect(desktopProjectModels(environmentView())).toEqual({})
+  })
+
   it('scopes draft defaults to the device and project, preserving explicit picks and the base model', () => {
     selectEnvironmentView('studio')
     const prefs = emptyProjectDevelopment('shop')

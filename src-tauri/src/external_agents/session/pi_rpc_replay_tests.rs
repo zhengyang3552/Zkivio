@@ -164,6 +164,92 @@ async fn pi_replay_survives_extension_output_and_auto_compaction_retry() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn handled_extension_compaction_finishes_without_waiting_for_a_nonexistent_run() {
+    // Pi's trigger-compact extension can finish before or after the handled response.
+    // A standalone ctx.compact() has no agent_settled, even while the RPC pipe stays open.
+    let start = r#"{"type":"compaction_start","reason":"manual"}"#;
+    let failed = r#"{"type":"compaction_end","reason":"manual","aborted":false,"errorMessage":"Nothing to compact"}"#;
+    let success = r#"{"type":"compaction_end","reason":"manual","result":{"tokensBefore":900,"estimatedTokensAfter":100}}"#;
+    let handled = r#"{"type":"response","command":"prompt","id":1,"success":true,"data":{"disposition":"handled"}}"#;
+    for (frames, compacted, continued) in [
+        (vec![start, failed, handled], false, false),
+        (
+            vec![
+                r#"{"type":"message_start","message":{"role":"custom","content":"extension context"}}"#,
+                r#"{"type":"message_end","message":{"role":"custom","content":"extension context"}}"#,
+                start,
+                handled,
+                success,
+            ],
+            true,
+            false,
+        ),
+        (
+            vec![
+                r#"{"type":"agent_start"}"#,
+                start,
+                handled,
+                success,
+                r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"continued"}}"#,
+                r#"{"type":"agent_settled","aborted":false}"#,
+            ],
+            true,
+            true,
+        ),
+        (
+            vec![
+                r#"{"type":"compaction_start","reason":"threshold"}"#,
+                handled,
+                r#"{"type":"compaction_end","reason":"threshold","result":{"tokensBefore":900,"estimatedTokensAfter":100}}"#,
+                r#"{"type":"agent_start"}"#,
+                r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"continued"}}"#,
+                r#"{"type":"agent_settled","aborted":false}"#,
+            ],
+            true,
+            true,
+        ),
+    ] {
+        let (stdout, mut peer) = tokio::io::duplex(2048);
+        peer.write_all((frames.join("\n") + "\n").as_bytes())
+            .await
+            .unwrap();
+        let mut events = Vec::new();
+        timeout(
+            Duration::from_secs(1),
+            run_pi_rpc_io(
+                &TurnDelivery::default(),
+                &mut BufReader::new(stdout).lines(),
+                &Arc::new(Mutex::new(tokio::io::sink())),
+                "/trigger-compact",
+                &[],
+                &mut |event| events.push(event),
+                None,
+                None,
+                || false,
+                true,
+            ),
+        )
+        .await
+        .expect("standalone compaction must finish on an open RPC pipe")
+        .unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, UnifiedAgentEvent::CliCompacted { .. }))
+                .count(),
+            usize::from(compacted)
+        );
+        assert_eq!(
+            events.iter().any(|event| matches!(event, UnifiedAgentEvent::TextDelta { delta } if delta == "continued")),
+            continued
+        );
+        if !compacted {
+            assert!(events.iter().any(|event| matches!(event, UnifiedAgentEvent::StatusNote { text } if text.contains("Nothing to compact"))));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn manual_compaction_abort_settles_with_or_without_a_compact_response() {
     for responsive in [true, false] {
         let (stdout, mut peer_stdout) = tokio::io::duplex(1024);

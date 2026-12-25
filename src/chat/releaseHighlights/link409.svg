@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 400" fill="none">
+  <defs>
+    <linearGradient id="kl-screen" x1="0" y1="0" x2="0.45" y2="1">
+      <stop stop-color="#0f2942" />
+      <stop offset="0.55" stop-color="#153e5c" />
+      <stop offset="1" stop-color="#1a5270" />
+    </linearGradient>
+    <linearGradient id="kl-glow" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#34d399" stop-opacity="0.32" />
+      <stop offset="1" stop-color="#38bdf8" stop-opacity="0.06" />
+    </linearGradient>
+    <linearGradient id="kl-steel" x1="0" y1="0" x2="1" y2="0">
+      <stop stop-color="#aebfd2" />
+      <stop offset="0.46" stop-color="#eff5fc" />
+      <stop offset="1" stop-color="#b5c5d9" />
+    </linearGradient>
+    <linearGradient id="kl-lane-a" x1="0" y1="0" x2="1" y2="0">
+      <stop stop-color="#10b981" />
+      <stop offset="1" stop-color="#0ea5e9" />
+    </linearGradient>
+    <linearGradient id="kl-lane-b" x1="0" y1="0" x2="1" y2="0">
+      <stop stop-color="#0ea5e9" />
+      <stop offset="1" stop-color="#2563eb" />
+    </linearGradient>
+  </defs>
+
+  <!-- Subtle floor orbit -->
+  <ellipse cx="242" cy="316" rx="220" ry="38" stroke="#96d3c2" stroke-dasharray="4 6" />
+
+  <!-- Dual multiplexed Kivio Link arcs (fast parallel non-blocking lanes) -->
+  <path d="M84 182 C92 40, 384 40, 392 186" stroke="url(#kl-lane-a)" stroke-width="2.2" stroke-dasharray="6 5" stroke-linecap="round" />
+  <path d="M104 184 C118 68, 360 68, 374 188" stroke="url(#kl-lane-b)" stroke-width="1.5" stroke-opacity="0.55" stroke-dasharray="3 5" stroke-linecap="round" />
+  <circle cx="116" cy="95" r="5" fill="#10b981" stroke="#ffffff" stroke-width="2" />
+  <circle cx="361" cy="97" r="5" fill="#2563eb" stroke="#ffffff" stroke-width="2" />
+
+  <!-- Centerpiece Studio Display (Kivio Link Hub) -->
+  <g style="filter:drop-shadow(0 12px 16px #0f383026)">
+    <path d="M228 244h56l7 47h-70z" fill="url(#kl-steel)" />
+    <rect x="211" y="289" width="90" height="6" rx="3" fill="#a2b4ca" />
+    <rect x="124" y="98" width="264" height="160" rx="12" fill="url(#kl-steel)" stroke="#9fb6ce" />
+    <rect x="124" y="97" width="264" height="146" rx="10" fill="#1b2a41" />
+    <rect x="130" y="103" width="252" height="134" rx="5" fill="url(#kl-screen)" />
+
+    <!-- Soft ambient aurora & concentric Link pulse rings inside Studio Display -->
+    <ellipse cx="256" cy="170" rx="104" ry="56" fill="url(#kl-glow)" />
+    <circle cx="256" cy="166" r="46" stroke="#5eead4" stroke-opacity="0.26" stroke-width="1.2" />
+    <circle cx="256" cy="166" r="66" stroke="#38bdf8" stroke-opacity="0.18" stroke-width="1.2" stroke-dasharray="4 4" />
+
+    <!-- Parallel high-speed stream lanes flowing through the Link Hub -->
+    <path d="M142 154 H216 M296 154 H370" stroke="#34d399" stroke-width="2.4" stroke-linecap="round" stroke-opacity="0.85" />
+    <path d="M154 166 H216 M296 166 H358" stroke="#38bdf8" stroke-width="2.4" stroke-linecap="round" stroke-opacity="0.85" />
+    <path d="M148 178 H216 M296 178 H364" stroke="#a7f3d0" stroke-width="2" stroke-linecap="round" stroke-opacity="0.55" />
+    <circle cx="182" cy="154" r="3" fill="#6ee7b7" />
+    <circle cx="332" cy="154" r="3" fill="#6ee7b7" />
+    <circle cx="196" cy="166" r="3" fill="#7dd3fc" />
+    <circle cx="318" cy="166" r="3" fill="#7dd3fc" />
+
+    <!-- Kivio Link emblem squircle at hub core -->
+    <rect x="226" y="136" width="60" height="60" rx="17" fill="#ffffff" />
+    <g transform="translate(236 146) scale(.41)" fill="#0f2439">
+      <path d="M58.95 24.69L55.38 25.45L52.2 26.58L49.0 28.25L46.31 30.16L44.12 32.05L40.08 36.14L31.11 45.61L30.9 45.92L30.96 46.28L32.43 48.05L33.7 48.95L35.33 49.41L37.1 49.14L37.99 48.7L39.05 47.86L44.2 42.7L47.29 40.1L48.96 39.06L50.82 38.22L52.45 37.69L54.27 37.34L56.17 37.26L58.07 37.36L61.26 38.21L64.65 39.95L68.04 42.54L73.43 47.46L76.15 49.62L78.69 51.13L81.22 52.12L82.75 52.47L85.46 52.73L97.65 52.72L98.0 52.58L98.92 52.25L88.95 41.16L83.91 35.35L80.56 31.91L77.41 29.37L75.27 27.98L73.14 26.87L71.02 26.01L68.33 25.2L64.31 24.57L61.87 24.51Z" />
+      <path d="M2.04 46.95L1.94 47.15L2.1 47.45L11.18 59.8L15.38 65.09L18.44 68.27L21.12 70.49L24.78 72.78L28.59 74.37L32.07 75.2L35.84 75.49L39.32 75.19L43.13 74.16L46.83 72.44L49.74 70.48L52.09 68.49L54.91 65.61L62.42 57.4L66.44 53.0L67.04 52.13L65.93 50.62L64.45 49.39L62.95 48.94L61.35 49.04L60.39 49.4L59.43 50.07L52.2 57.49L50.18 59.27L48.27 60.6L45.88 61.76L43.35 62.43L40.99 62.62L38.87 62.45L36.94 61.95L35.41 61.33L32.21 59.4L29.55 57.16L22.92 50.78L21.05 49.4L18.76 48.15L16.57 47.39L13.82 46.93Z" />
+    </g>
+
+    <!-- Status pill bar at bottom of Studio screen -->
+    <rect x="206" y="208" width="100" height="16" rx="8" fill="#0b1d30" fill-opacity="0.72" />
+    <circle cx="217" cy="216" r="3" fill="#34d399" />
+    <rect x="225" y="214" width="69" height="4" rx="2" fill="#99f6e4" fill-opacity="0.85" />
+  </g>
+
+  <!-- Front-Left MacBook (active coding session over Kivio Link) -->
+  <g style="filter:drop-shadow(0 10px 14px #0f383028)">
+    <rect x="42" y="185" width="190" height="126" rx="9" fill="#22334a" stroke="#9eb0c3" />
+    <rect x="47" y="190" width="180" height="114" rx="4" fill="#ffffff" />
+    <path d="M51 190H105V304H47V194Q47 190 51 190" fill="#eef4f9" />
+    <circle cx="57" cy="199" r="2.2" fill="#f98e7c" />
+    <circle cx="64" cy="199" r="2.2" fill="#ffd76d" />
+    <circle cx="71" cy="199" r="2.2" fill="#34d399" />
+    <rect x="52" y="213" width="47" height="11" rx="3" fill="#d1fae5" />
+    <path d="M58 218.5h5m5 0h22" stroke="#059669" stroke-width="2.6" stroke-linecap="round" />
+    <path d="M58 234h4m6 0h23M58 249h4m6 0h23M58 264h4m6 0h20" stroke="#94a8c4" stroke-width="2.8" stroke-linecap="round" />
+    <path d="M118 206h52m-52 10h82m-82 7h70" stroke="#cbd5e1" stroke-width="3.2" stroke-linecap="round" />
+    <rect x="115" y="233" width="102" height="42" rx="5.5" fill="#ecfdf5" />
+    <path d="M123 243h36m-30 8h18m5 0h30m-53 8h22m5 0h36" stroke="#0d9488" stroke-width="2.8" stroke-linecap="round" />
+    <rect x="115" y="283" width="102" height="12" rx="6" fill="#eef2f7" />
+    <circle cx="209" cy="289" r="3.8" fill="#10b981" />
+    <path d="M24 309h226q-3 11-17 11H41q-14 0-17-11" fill="url(#kl-steel)" stroke="#a6b7cd" />
+    <path d="M120 310h34" stroke="#93a7c1" stroke-width="2.8" stroke-linecap="round" />
+  </g>
+
+  <!-- Front-Right iPhone (Tailscale HTTPS QR / Mobile Direct) -->
+  <g style="filter:drop-shadow(0 10px 14px #0f38302a)">
+    <rect x="348" y="191" width="76" height="146" rx="16" fill="#ffffff" stroke="#203149" stroke-width="5" />
+    <rect x="372" y="198" width="28" height="5.5" rx="2.75" fill="#203149" />
+    <rect x="362" y="213" width="48" height="42" rx="10" fill="#ecfdf5" />
+    <path d="M370 225v-4h4M402 225v-4h-4M370 243v4h4M402 243v4h-4" stroke="#10b981" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+    <circle cx="386" cy="234" r="10.5" fill="#10b981" />
+    <path d="m381.5 234 3.2 3.2 6.2-6.8" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+    <path d="M366 268h40m-40 9h28" stroke="#b0c1d6" stroke-width="3.6" stroke-linecap="round" />
+    <rect x="362" y="289" width="48" height="21" rx="6" fill="#e0f2fe" />
+    <path d="M370 297h28m-28 5.5h18" stroke="#0284c7" stroke-width="2.8" stroke-linecap="round" />
+    <path d="M374 327h24" stroke="#203149" stroke-width="2.5" stroke-linecap="round" />
+  </g>
+</svg>

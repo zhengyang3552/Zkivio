@@ -10,7 +10,7 @@
 //!    于是「在 Kivio 里选了供应商却还是走老中转站」。所以额外物化一份只含 `{"env": …}`
 //!    的文件用 `--settings` 传进去，并把本供应商**没设的路由键补成空串**显式压掉。
 //!    聊天里选的模型按 cc-switch live 口径写入 `~/.claude/settings.json`：顶层 `model` +
-//!    `env.ANTHROPIC_MODEL`（能认出档位时再写对应 `ANTHROPIC_DEFAULT_*_MODEL`）。凭证 /
+//!    `env.ANTHROPIC_MODEL`。凭证 /
 //!    路由键仍不改用户文件。
 //! 3. **codex 的私有 `CODEX_HOME`** —— codex 的 base_url 只能来自 `config.toml`，没有
 //!    环境变量通道。物化一个私有 home（config.toml + auth.json）后注入 `CODEX_HOME`，
@@ -1974,7 +1974,7 @@ fn read_json_env_string(path: &Path, key: &str) -> Option<String> {
 }
 
 /// cc-switch 写进 Claude live `settings.json` 的模型字段：顶层 `model` + `env.ANTHROPIC_MODEL`，
-/// 能认出 opus/sonnet/haiku/fable 时再写对应 `ANTHROPIC_DEFAULT_*_MODEL`。其它键原样保留。
+/// 分档映射属于供应商配置，选模时原样保留。
 fn upsert_claude_live_model(path: &Path, model: &str) -> Result<(), String> {
     let mut root = if path.is_file() {
         let text = std::fs::read_to_string(path)
@@ -1994,17 +1994,7 @@ fn upsert_claude_live_model(path: &Path, model: &str) -> Result<(), String> {
             .and_then(|env| env.get("ANTHROPIC_MODEL"))
             .and_then(serde_json::Value::as_str)
             == Some(model);
-    let family_ok = match claude_default_env_key(model) {
-        None => true,
-        Some(key) => {
-            root.get("env")
-                .and_then(serde_json::Value::as_object)
-                .and_then(|env| env.get(key))
-                .and_then(serde_json::Value::as_str)
-                == Some(model)
-        }
-    };
-    if already && family_ok {
+    if already {
         return Ok(());
     }
     let env = root
@@ -2017,12 +2007,6 @@ fn upsert_claude_live_model(path: &Path, model: &str) -> Result<(), String> {
         "ANTHROPIC_MODEL".to_string(),
         serde_json::Value::String(model.to_string()),
     );
-    if let Some(key) = claude_default_env_key(model) {
-        env.insert(
-            key.to_string(),
-            serde_json::Value::String(model.to_string()),
-        );
-    }
     root.insert(
         "model".to_string(),
         serde_json::Value::String(model.to_string()),
@@ -2031,21 +2015,6 @@ fn upsert_claude_live_model(path: &Path, model: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?
         + "\n";
     write_private_atomic(path, &rendered)
-}
-
-fn claude_default_env_key(model: &str) -> Option<&'static str> {
-    let normalized = model.to_ascii_lowercase();
-    if normalized.contains("fable") {
-        Some("ANTHROPIC_DEFAULT_FABLE_MODEL")
-    } else if normalized.contains("haiku") {
-        Some("ANTHROPIC_DEFAULT_HAIKU_MODEL")
-    } else if normalized.contains("sonnet") {
-        Some("ANTHROPIC_DEFAULT_SONNET_MODEL")
-    } else if normalized.contains("opus") {
-        Some("ANTHROPIC_DEFAULT_OPUS_MODEL")
-    } else {
-        None
-    }
 }
 
 fn upsert_toml_toplevel_string_file(path: &Path, key: &str, value: &str) -> Result<(), String> {
@@ -5407,13 +5376,13 @@ max_context_size = 200000
     }
 
     #[test]
-    fn claude_live_model_matches_cc_switch_env_fields() {
+    fn claude_live_model_preserves_provider_family_route() {
         let root = temp_root("claude-model");
         let path = root.join("settings.json");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(
             &path,
-            r#"{"effortLevel":"high","env":{"ANTHROPIC_BASE_URL":"https://x"}}"#,
+            r#"{"effortLevel":"high","env":{"ANTHROPIC_BASE_URL":"https://x","ANTHROPIC_DEFAULT_SONNET_MODEL":"relay"}}"#,
         )
         .unwrap();
         upsert_claude_live_model(&path, "claude-sonnet-5").unwrap();
@@ -5422,10 +5391,7 @@ max_context_size = 200000
         assert_eq!(value["effortLevel"], "high");
         assert_eq!(value["env"]["ANTHROPIC_BASE_URL"], "https://x");
         assert_eq!(value["env"]["ANTHROPIC_MODEL"], "claude-sonnet-5");
-        assert_eq!(
-            value["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL"],
-            "claude-sonnet-5"
-        );
+        assert_eq!(value["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL"], "relay");
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -167,16 +167,28 @@ pub fn compute_identity_fingerprint(
             bot_id.to_string()
         }
         ImPlatform::Slack | ImPlatform::Kook => bot_token()?.to_owned(),
-        ImPlatform::Onebot => server_url()?.to_lowercase(),
+        ImPlatform::Onebot => normalize_server_url_for_fingerprint(server_url()?).to_lowercase(),
         ImPlatform::Mattermost | ImPlatform::Matrix => {
-            let url = server_url()?;
+            let url = normalize_server_url_for_fingerprint(server_url()?);
             format!("{}:{url}{}", url.len(), bot_token()?)
         }
-        ImPlatform::Imessage => options
-            .imessage_db_path
-            .as_deref()
-            .unwrap_or("default")
-            .to_owned(),
+        ImPlatform::Imessage => {
+            #[cfg(test)]
+            {
+                options
+                    .imessage_db_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("default")
+                    .to_owned()
+            }
+            #[cfg(not(test))]
+            {
+                // 生产环境始终只读取当前用户的 ~/Library/Messages/chat.db，统一指纹避免同机建出重复通道。
+                "default".to_owned()
+            }
+        }
         ImPlatform::Wechat => {
             let id = secrets
                 .wechat_ilink_bot_id
@@ -200,6 +212,19 @@ pub fn compute_identity_fingerprint(
     let digest = hasher.finalize();
     let hex: String = digest.iter().take(12).map(|b| format!("{b:02x}")).collect();
     Some(format!("{}:{hex}", platform.as_str()))
+}
+
+fn normalize_server_url_for_fingerprint(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Ok(mut url) = reqwest::Url::parse(trimmed) else {
+        return trimmed.trim_end_matches('/').to_ascii_lowercase();
+    };
+    url.set_query(None);
+    url.set_fragment(None);
+    let clean_path = url.path().trim_end_matches('/').to_owned();
+    url.set_path(&clean_path);
+    // reqwest::Url 已自动把 scheme/host 规范化为小写并去掉默认 80/443 端口；再剥离裸根路径尾斜杠。
+    url.as_str().trim_end_matches('/').to_owned()
 }
 
 /// Merge partial secret updates onto existing secrets so editing a channel without re-typing
@@ -339,7 +364,7 @@ mod tests {
                 Onebot,
                 Some("optional"),
                 None,
-                Some(" ws://BRIDGE.TEST/ONEBOT "),
+                Some(" ws://BRIDGE.TEST:80/ONEBOT/ "),
                 None
             )
         );
@@ -358,6 +383,16 @@ mod tests {
                 None,
             )
             .unwrap();
+            assert_eq!(
+                Some(original.clone()),
+                fp(
+                    platform,
+                    Some("token-a"),
+                    None,
+                    Some("HTTPS://Chat.Test:443/"),
+                    None
+                )
+            );
             assert_ne!(
                 Some(original.clone()),
                 fp(
@@ -385,6 +420,10 @@ mod tests {
         }
 
         let default = fp(Imessage, None, None, None, None).unwrap();
+        assert_eq!(
+            Some(default.clone()),
+            fp(Imessage, Some("ignored"), None, None, Some(""))
+        );
         assert_eq!(
             Some(default.clone()),
             fp(Imessage, Some("ignored"), None, None, Some("default"))

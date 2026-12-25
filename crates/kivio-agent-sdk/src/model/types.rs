@@ -610,18 +610,7 @@ impl FinishReason {
             "pause_turn" => FinishKind::PauseTurn,
             "done" => FinishKind::Done,
             "cancelled" => FinishKind::Cancelled,
-            _ if matches!(
-                raw.trim().to_ascii_lowercase().as_str(),
-                "context_exceeded"
-                    | "context_length_exceeded"
-                    | "context_window_exceeded"
-                    | "model_context_window_exceeded"
-                    | "model_context_exceeded"
-                    | "prompt_too_long"
-            ) =>
-            {
-                FinishKind::ContextOverflow
-            }
+            _ if super::error::is_context_overflow_code(raw) => FinishKind::ContextOverflow,
             _ => FinishKind::Other,
         };
         Self::new(kind, raw).with_legacy_name(raw)

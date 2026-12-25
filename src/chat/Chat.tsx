@@ -19,7 +19,7 @@ import { useSidebarLayout } from './hooks/useSidebarLayout'
 import { useConversationRunMarks } from './hooks/useConversationRunMarks'
 import { useAssistantActions } from './hooks/useAssistantActions'
 import { createChatNavigationController } from './chatNavigationController'
-import { createConversationWarmCache } from './conversationWarmCache'
+import { createConversationWindowStore } from './conversationWarmCache'
 import { EMPTY_HISTORY_DIRECTORY, isPartialConversation, mergeConversationMetadata } from './conversationHistoryWindow'
 import { keepNewerTodoState, patchTodoState } from './agentTodoState'
 import { keepNewerContextMeasurement } from './contextPanel'
@@ -38,7 +38,7 @@ import { useExternalSendQueue } from './hooks/useExternalSendQueue'
 import { useMessageQueue } from './hooks/useMessageQueue'
 import type { QueuedMessage } from './hooks/useMessageQueue'
 import { useComposerDraft } from './hooks/useComposerDraft'
-import { useProjectDevelopment } from './projectDevelopment'
+import { useProjectDevelopment, withHostProjectModel, type ProjectModels } from './projectDevelopment'
 import { useTauriEvent } from './hooks/useTauriEvent'
 import {
   getRouteConversationId,
@@ -55,6 +55,7 @@ import {
   conversationHash,
   scheduleHash,
   extensionsNavItemForView,
+  getRouteGroup,
   setHash,
 } from './chatRoutes'
 import { AsyncQuestionsContext } from './asyncQuestionsContext'
@@ -75,12 +76,15 @@ import { ThreadHandoffModal } from './ThreadHandoffModal'
 import {
   captureConversationNavigation,
   completeConversationTransition,
+  getConversationTransitionSnapshot,
+  useAwaitingInitialTarget,
   invalidateConversationTransition,
   isCurrentConversationNavigation,
 } from './conversationTransitionStore'
 import type { AssistantStreamStats, MessageListProps } from './MessageList'
 import type { InputBarProps } from './InputBar'
-import { deriveDshPresetModes, derivePermissionModes, useDetectedExternalAgents, useDshCustomPresets } from './permissionModes'
+import { useExternalAgents } from './externalRuntimeCatalog'
+import { deriveDshPresetModes, derivePermissionModes, useDshCustomPresets } from './permissionModes'
 import { ContextIndicator } from './ContextIndicator'
 import {
   agentRuntimesEqual,
@@ -89,10 +93,11 @@ import {
   chatApiFor,
   normalizeAgentRuntime,
 } from './api'
-import { loadLastAgentRuntime } from './lastAgentRuntime'
+import { desktopComposerDefaults, hostRuntime, loadLastAgentRuntime, sameComposerDefaults, usesDesktopChoices } from './lastAgentRuntime'
 import { isRemoteWebSession } from '../api/remoteBridge'
 import { loadLastModel, resolvePreferredChatModel } from '../data/chatModelPreference'
 import {
+  asThinkingLevel,
   loadLastThinkingLevel,
   loadLastWebSearchMode,
   persistLastChatModelToSettings,
@@ -139,8 +144,8 @@ import {
   resolveProviderWebSearchMode,
   type ChatHookPayload,
 } from '../api/tauri'
-import { getSettingsCached, updateSettingsCached } from '../api/settingsCache'
-import { environmentView, requireCurrentView, subscribeEnvironmentView } from '../api/environmentView'
+import { getSettingsCached, subscribeSettings, updateSettingsCached } from '../api/settingsCache'
+import { environmentReadScope, environmentView, requireCurrentView, subscribeEnvironmentView, subscribeReadScope } from '../api/environmentView'
 import { knownChatConversationRevision, recordChatConversationRevision, setExclusiveConversationIds } from '../api/chatProtocol'
 import { notifyError, publishNotice } from '../components/appNoticeStore'
 import type { SettingsShellHandle, SettingsTab } from '../settings/public/shell'
@@ -160,6 +165,7 @@ import { useRightDock } from './hooks/useRightDock'
 import { insertTextIntoComposer } from './composerInsert'
 import { draftKey, updateComposerDraft, type BotDirectReplyQuote } from './composerDraft'
 import { ChatDockTabContext, requestDockMarkdownPreview, requestDockSideAsk } from './dock/dockPreview'
+import { clearSideAskSession, migrateSideAskSession, sideAskSessionKeyFor } from './dock/sideAskStore'
 import { isTauriRuntime } from './utils'
 import { onChatImageViewerOpen, type ChatImageViewerItem } from './imageViewer'
 import {
@@ -171,7 +177,7 @@ import {
 import {
   resetGroups,
 } from './groupStreamingStore'
-import { onChatPerfProfiler, useChatPerfLongTaskProbe, useChatPerfRenderProbe } from './chatPerformanceProbe'
+import { createDeviceNavigationProbe, onChatPerfProfiler, useChatPerfLongTaskProbe, useChatPerfRenderProbe } from './chatPerformanceProbe'
 import { ChatRouteKeepAlive } from './ChatRouteKeepAlive'
 import { ChatConversationPane } from './ChatConversationPane'
 import { VoiceCallContext, useVoiceCall } from './voice/useVoiceCall'
@@ -401,6 +407,23 @@ export default function Chat(props: ChatProps) {
     })
   }, [])
   const view = useSyncExternalStore(subscribeEnvironmentView, environmentView)
+  // These belong to the native window. Switching the editor must not resize it
+  // or reinstall viewport/long-task observers.
+  const sidebarLayout = useSidebarLayout()
+  const closeDrawer = sidebarLayout.closeMobileDrawer
+  useLayoutEffect(() => { closeDrawer() }, [view, closeDrawer])
+  useChatPerfLongTaskProbe()
+  useEffect(() => { void initializeExtensions().catch(() => {}) }, [])
+  const { onContentReady } = props
+  const contentReady = useRef(false)
+  const emitReady = useCallback(() => {
+    if (contentReady.current) return
+    contentReady.current = true
+    onContentReady?.()
+  }, [onContentReady])
+  const [windows] = useState(createConversationWindowStore)
+  const [navigationProbe] = useState(createDeviceNavigationProbe)
+  useEffect(() => () => windows.clear(), [windows])
   const inbox = useDeviceInbox(!!view.environmentId)
   const pendingPanel = useRef<DeviceWorkbenchTarget | null>(null)
   const [panels, setPanels] = useState<WindowPanels>({ sidebar: null, drawerOpen: false })
@@ -414,16 +437,20 @@ export default function Chat(props: ChatProps) {
       {!usesNativeTitlebar && <div className="contents" ref={setTitlebar} />}
       <div ref={setPanelRow} className="relative flex min-h-0 w-full flex-1">
         {panels.sidebar}
-        <ChatEditor key={view.revision} {...props} pendingPanel={pendingPanel}
-          titlebar={titlebar} panelRow={panelRow} setPanels={setPanels} />
+        <ChatEditor navigationProbe={navigationProbe} windows={windows} key={view.revision} {...props} pendingPanel={pendingPanel}
+          titlebar={titlebar} panelRow={panelRow} setPanels={setPanels} sidebarLayout={sidebarLayout} onContentReady={emitReady} />
       </div>
     </div>
   </SidebarDeviceProvider></DeviceInboxContext.Provider>
 }
 
 const ChatEditor = memo(function ChatEditor({
-  lang: uiLang = 'zh', onSettingsChange, onContentReady, pendingPanel, panelRow, titlebar, setPanels,
+  lang: uiLang = 'zh', onSettingsChange, onContentReady: emitContentReady, sidebarLayout, pendingPanel, panelRow, titlebar, setPanels, windows, navigationProbe,
 }: ChatProps & {
+  onContentReady: () => void
+  sidebarLayout: ReturnType<typeof useSidebarLayout>
+  windows: ReturnType<typeof createConversationWindowStore>
+  navigationProbe: ReturnType<typeof createDeviceNavigationProbe>
   pendingPanel: { current: DeviceWorkbenchTarget | null }
   panelRow: HTMLDivElement | null
   titlebar: HTMLDivElement | null
@@ -432,13 +459,11 @@ const ChatEditor = memo(function ChatEditor({
   const [view] = useState(environmentView)
   const [chatApi] = useState(() => view.environmentId ? chatApiFor(view) : standaloneApi)
   useChatPerfRenderProbe('Chat', { view: hashPath() })
-  useChatPerfLongTaskProbe()
   const extensions = useExtensions()
   const [dockToolbarHost, setDockToolbarHost] = useState<HTMLDivElement | null>(null)
   const [imageViewerToolbarHost, setImageViewerToolbarHost] = useState<HTMLDivElement | null>(null)
   const [automationToolbarHost, setAutomationToolbarHost] = useState<HTMLDivElement | null>(null)
   const extensionId = extensionIdForPath(useExtensionPath())
-  useEffect(() => { void initializeExtensions().catch(() => {}) }, [])
   const [chatView, setChatView] = useState<ChatView>(() => {
     const path = hashPath()
     if (isChatOnboardingRoute(path)) return 'onboarding'
@@ -460,12 +485,6 @@ const ChatEditor = memo(function ChatEditor({
     return await tasksLeaveGuardRef.current?.() ?? true
   }, [])
   // 首屏就绪只发一次。初始视图是设置页则等 SettingsShell.onReady；否则挂载后即发。
-  const contentReadyEmittedRef = useRef(false)
-  const emitContentReady = useCallback(() => {
-    if (contentReadyEmittedRef.current) return
-    contentReadyEmittedRef.current = true
-    onContentReady?.()
-  }, [onContentReady])
   const initialViewIsSettingsRef = useRef(chatView === 'settings')
   useLayoutEffect(() => {
     // 初始设置页把就绪信号委托给 SettingsShell.onReady（数据就绪才可渲染）；
@@ -474,11 +493,13 @@ const ChatEditor = memo(function ChatEditor({
   }, [emitContentReady])
   const [currentConversation, setCurrentConversation] = useState<Conversation | null>(null)
   const [historyLoadError, setHistoryLoadError] = useState<{ conversationId: string; message: string } | null>(null)
-  const [warmConversationCache] = useState(() => createConversationWarmCache(chatApi.getConversationWindow))
+  const readScope = useSyncExternalStore(subscribeReadScope, environmentReadScope)
+  const warmConversationCache = useMemo(
+    () => windows.forEditor(readScope, chatApi.getConversationWindow), [windows, readScope, chatApi],
+  )
   const [resumingId, setResumingId] = useState<string | null>(null)
   const resumingIdRef = useRef<string | null>(null)
   const resuming = currentConversation !== null && currentConversation.id === resumingId
-  useEffect(() => () => warmConversationCache.clear(), [warmConversationCache])
   const [conversationRenderRequestId, setConversationRenderRequestId] = useState(0)
   /** 全局搜索跳转目标；MessageList 完成滚动后清空。 */
   const [messageFocus, setMessageFocus] = useState<{ messageId: string; reasoning?: boolean } | null>(null)
@@ -490,15 +511,23 @@ const ChatEditor = memo(function ChatEditor({
     setWidth: handleSidebarWidthChange,
     isMobileViewport,
     closeMobileDrawer,
-  } = useSidebarLayout()
+  } = sidebarLayout
   const [searchOpen, setSearchOpen] = useState(false)
   const createProjectRef = useRef<() => void>(null)
   const [selectedProject, setSelectedProject] = useState<ChatProject | null>(null)
+  useLayoutEffect(() => {
+    navigationProbe.commit(view.environmentId, currentConversation?.id, selectedProject?.id)
+  }, [navigationProbe, view, currentConversation?.id, selectedProject?.id])
   const currentConversationIsBlank = isPlainBlankConversation(currentConversation)
   const draftProjectId = currentConversation
     ? currentConversationIsBlank ? currentConversation.project_id ?? currentConversation.projectId : null
     : selectedProject?.id
-  const projectDevelopment = useProjectDevelopment(draftProjectId)
+  const localProject = useProjectDevelopment(draftProjectId)
+  const [hostProjects, setHostProjects] = useState<ProjectModels>()
+  const hostProject = draftProjectId ? hostProjects?.[draftProjectId] : undefined
+  const projectDevelopment = useMemo(() => draftProjectId
+    ? withHostProjectModel(draftProjectId, localProject, hostProject)
+    : null, [draftProjectId, localProject, hostProject])
   const [selectedSet, setSelectedSet] = useState<ChatSet | null>(null)
   // 流式高频状态已移到 streamingStore（useSyncExternalStore）。Chat 只订阅 coarse 这一片
   // （streaming/streamFrozen/cancelling/streamError，边沿才变），用于 showEmptyHero / drain 判定；
@@ -531,6 +560,7 @@ const ChatEditor = memo(function ChatEditor({
   const [generatingConversationIds, setGeneratingConversationIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   )
+  const localChoices = usesDesktopChoices()
   const supportsPopouts = view.primaryLocal && !isRemoteWebSession()
   const [popoutOwner] = useState(() => createChatPopoutOwnershipOwner(chatApi))
   const popoutConversationIds = useSyncExternalStore(popoutOwner.subscribe, popoutOwner.membership)
@@ -560,16 +590,15 @@ const ChatEditor = memo(function ChatEditor({
       agentRuntime: draftAgentRuntime,
       worktree: draftWorktree,
     },
-    setProviderId: setDraftProviderId,
-    setModel: setDraftModel,
+    applyDefaults,
     resetConversationContext: resetComposerDraftContext,
     setters: composerDraftSetters,
-  } = useComposerDraft({
+  } = useComposerDraft(() => ({
     providerId: '',
     model: '',
-    thinkingLevel: loadLastThinkingLevel(),
-    agentRuntime: loadLastAgentRuntime() ?? BUILTIN_AGENT_RUNTIME,
-  }, projectDevelopment)
+    thinkingLevel: localChoices ? loadLastThinkingLevel() : null,
+    agentRuntime: localChoices ? loadLastAgentRuntime() ?? BUILTIN_AGENT_RUNTIME : BUILTIN_AGENT_RUNTIME,
+  }), projectDevelopment)
   const [skills, setSkills] = useState<SkillMeta[]>([])
   const [devicesOpen, setDevicesOpen] = useState<{ initialBot?: BotEndpoint; inbox?: boolean } | null>(null)
   // 给只建一次的 controller 回调读当前语言用，免得把 uiLang 塞进它们的依赖而重建。
@@ -622,8 +651,6 @@ const ChatEditor = memo(function ChatEditor({
   const refreshSidebar = useCallback(() => {
     setSidebarRefreshKey((key) => key + 1)
   }, [])
-
-  useTauriEvent(api.onChatConversationsChanged, refreshSidebar, [refreshSidebar])
 
   const {
     contextState,
@@ -749,16 +776,17 @@ const ChatEditor = memo(function ChatEditor({
   // 不触碰 currentConversation/route，由调用方按场景决定。
   const dropConversationLocally = useCallback((conversationId: string) => {
     warmConversationCache.forget(conversationId)
-    forgetChatReadingPosition(conversationId)
+    forgetChatReadingPosition(conversationId, readScope)
     delete streamErrorsRef.current[conversationId]
     interactionInbox.observe({ kind: 'drop', conversationId })
     previewOwner.drop(conversationId)
     executionOwner.observe({ kind: 'drop', conversationId })
-    // 排队消息也一起剔除：会话没了，队列里那几条再没有能落到的地方（`drain` 也拿不到会话对象）。
+    // 排队消息与旁路提问临时会话一并清理，避免删除对话后遗留内存记录或后台流。
     queueCommands.clearConversation(conversationId)
+    clearSideAskSession(sideAskSessionKeyFor(conversationId))
     setOptimisticSidebarConversations((items) => items.filter((item) => item.id !== conversationId))
     syncGeneratingConversationIds()
-  }, [executionOwner, interactionInbox, previewOwner, queueCommands, syncGeneratingConversationIds, warmConversationCache])
+  }, [executionOwner, interactionInbox, previewOwner, queueCommands, readScope, syncGeneratingConversationIds, warmConversationCache])
 
   const setStreamErrorForConversation = useCallback((conversationId: string, error: string) => {
     if (view !== environmentView()) return
@@ -842,6 +870,19 @@ const ChatEditor = memo(function ChatEditor({
     readingWindowAnchor(id, previewOwner.summary(id)?.messageId), [previewOwner])
   const readDisplayWindow = useCallback((id: string) =>
     chatApi.getConversationWindow(id, readingAnchor(id), { markViewed: true }), [chatApi, readingAnchor])
+
+  useLayoutEffect(() => () => {
+    if (view === environmentView()) {
+      // StrictMode replays setup on a new editor without changing its
+      // connection. The parent owns final disposal of the window store.
+      if (readScope !== environmentReadScope()) warmConversationCache.clear()
+      return
+    }
+    const last = currentConversationRef.current
+    const stable = last && last.id !== resumingIdRef.current && !popoutOwner.owns(last.id)
+      && !executionOwner.snapshot(last.id).inFlight
+    warmConversationCache.retire(stable ? last : null)
+  }, [view, readScope, warmConversationCache, executionOwner, popoutOwner])
 
   const rememberDisplayedConversation = useCallback(() => {
     const leaving = currentConversationRef.current
@@ -995,7 +1036,9 @@ const ChatEditor = memo(function ChatEditor({
   })
   // 底栏模式胶囊：内置 Agent = Act/Goal/Plan；Kivio Chat 无此胶囊；本地 CLI = 沙盒档位。
   // CLI 没有档位时返回空表 → 胶囊隐藏。
-  const detectedExternalAgents = useDetectedExternalAgents(currentConversation?.id ?? null)
+  const { agents: detectedExternalAgents, status: agentScanStatus } = useExternalAgents(
+    currentConversation?.id ?? null, true, usesExternalRuntime ? activeAgentRuntime.externalAgentId : null,
+  )
   const activeExternalAgent = detectedExternalAgents.find((agent) => agent.id === activeAgentRuntime.externalAgentId)
   const activeAgentPlanMode = currentConversation?.agent_plan_state?.mode
     ?? currentConversation?.agentPlanState?.mode
@@ -1131,10 +1174,12 @@ const ChatEditor = memo(function ChatEditor({
     currentConversationId: () => currentConversationIdRef.current,
     knownConversationRevision: knownChatConversationRevision,
     isResumingConversation: id => resumingIdRef.current === id,
+    supportsPopouts,
     listPopouts: popoutOwner.list,
     readConversation: readDisplayWindow,
     readConversationWindow: async (conversationId, preview, anchorMessageId) => {
       if (anchorMessageId) return chatApi.getConversationWindow(conversationId, anchorMessageId, { markViewed: true })
+      if (!warmConversationCache.has(conversationId)) return readDisplayWindow(conversationId)
       const lease = captureConversationNavigation()
       const cached = await warmConversationCache.get(conversationId, chatApi.syncConversation, preview)
       if (!isCurrentConversationNavigation(lease)) throw new Error('Conversation selection changed')
@@ -1244,7 +1289,7 @@ const ChatEditor = memo(function ChatEditor({
     applyConversation, clearDisplayedConversation, clearRunMark,
     dropConversationLocally, executionOwner, markConversationRead, occupyConversationInMain, popoutOwner,
     previewOwner, readDisplayWindow, rememberDisplayedConversation, refreshSidebar, resetComposerDraftContext, resetContext, restoreStreamingPreview,
-    setStreamErrorForConversation, warmConversationCache,
+    setStreamErrorForConversation, supportsPopouts, warmConversationCache,
   ])
 
   const {
@@ -1289,7 +1334,12 @@ const ChatEditor = memo(function ChatEditor({
   const loadDefaultModel = useCallback(async () => {
     try {
       const settings = await getSettingsCached()
-      const last = loadLastModel()
+      if (view !== environmentView() || readScope !== environmentReadScope()) return
+      if (!localChoices) {
+        const projects = settings.chat?.composerDefaults?.projects
+        setHostProjects(current => JSON.stringify(current) === JSON.stringify(projects) ? current : projects)
+      }
+      const last = localChoices ? loadLastModel() : null
       const preferred = resolvePreferredChatModel({
         providers: settings.providers || [],
         last,
@@ -1307,8 +1357,11 @@ const ChatEditor = memo(function ChatEditor({
           model: settings.translatorModel || '',
         },
       })
-      setDraftProviderId(preferred.providerId)
-      setDraftModel(preferred.model)
+      applyDefaults({
+        ...preferred,
+        agentRuntime: (localChoices && loadLastAgentRuntime()) || hostRuntime(settings.chat),
+        thinkingLevel: localChoices ? loadLastThinkingLevel() : asThinkingLevel(settings.chat?.composerDefaults?.thinkingLevel),
+      })
       // 聊天里选过的模型才写回 settings，避免把 Lens/翻译回落误当成 Chat 默认。
       const stored = settings.defaultModels?.chat
       if (
@@ -1320,10 +1373,29 @@ const ChatEditor = memo(function ChatEditor({
         void persistLastChatModelToSettings(last.providerId, last.model)
       }
     } catch {
-      setDraftProviderId('dev-provider')
-      setDraftModel('dev-model')
+      // No synthetic model when the host is unavailable. The picker owns retry.
     }
-  }, [setDraftModel, setDraftProviderId])
+  }, [applyDefaults, localChoices, view, readScope])
+
+  useEffect(() => {
+    if (!localChoices || !view.environmentId) return
+    // Publish the host desktop's own choices only. Never persist a remote client's localStorage.
+    const timer = window.setTimeout(async () => {
+      if (view !== environmentView()) return
+      try {
+        const defaults = desktopComposerDefaults(loadLastThinkingLevel())
+        const settings = await getSettingsCached()
+        if (view !== environmentView()) return
+        const saved = settings.chat?.composerDefaults
+        if (!saved && !defaults.runtime && !defaults.thinkingLevel && !Object.keys(defaults.projects ?? {}).length) return
+        if (sameComposerDefaults(saved, defaults)) return
+        await updateSettingsCached(current => ({
+          ...current, chat: { ...current.chat, composerDefaults: defaults },
+        }))
+      } catch { /* A failed mirror must not block a local draft. */ }
+    }, 300)
+    return () => window.clearTimeout(timer)
+  }, [draftAgentRuntime, draftThinkingLevel, localChoices, localProject, view])
 
   const skillProjectCwdRef = useRef('')
   const skillLoadEpochRef = useRef(0)
@@ -1348,7 +1420,8 @@ const ChatEditor = memo(function ChatEditor({
 
   useEffect(() => {
     void loadDefaultModel()
-  }, [loadDefaultModel])
+    if (!localChoices) return subscribeSettings(() => { void loadDefaultModel() })
+  }, [loadDefaultModel, localChoices])
 
   const onReturnedToConversation = useCallback(() => {
     void loadSkills()
@@ -1994,16 +2067,18 @@ const ChatEditor = memo(function ChatEditor({
         && !e.shiftKey
         && chatView === 'conversation'
         && !conversationOccupied
+        && !searchOpen
+        && !activeImageViewerItem
       ) {
         const target = e.target as HTMLElement | null
-        if (target?.closest('.xterm')) return
+        if (target?.closest('.xterm') || document.querySelector('dialog[open], [role="dialog"]')) return
         e.preventDefault()
         requestDockSideAsk({ toggleIfActive: true })
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [chatView, conversationOccupied, handleNewConversation])
+  }, [activeImageViewerItem, chatView, conversationOccupied, handleNewConversation, searchOpen])
 
   const applyAssistantStreamStats = useCallback((updatedConv: Conversation) => {
     const lastAssistant = [...updatedConv.messages]
@@ -2033,6 +2108,11 @@ const ChatEditor = memo(function ChatEditor({
 
   const presentSendEvent = useCallback((event: SendPresentationEvent) => {
     if (event.kind === 'created') {
+      const createdProjectId = event.conversation.project_id ?? event.conversation.projectId ?? ''
+      migrateSideAskSession(
+        sideAskSessionKeyFor(null, createdProjectId),
+        sideAskSessionKeyFor(event.conversation.id),
+      )
       event.creation?.commit(event.conversation)
       return
     }
@@ -2101,7 +2181,9 @@ const ChatEditor = memo(function ChatEditor({
   ])
 
   // ---------- Right Dock ----------
+  const awaitingTarget = useAwaitingInitialTarget(currentConversation?.id ?? null)
   const dock = useRightDock({
+    awaitingTarget,
     conversationId: currentConversation?.id ?? null,
     projectId: currentConversation ? conversationProject?.id ?? null : selectedProject?.id ?? null,
     agentRuntimeKind: activeAgentRuntime.kind,
@@ -2147,6 +2229,9 @@ const ChatEditor = memo(function ChatEditor({
     options: SendMessageOptions = {},
   ) => {
     const target = options.conversationOverride ?? currentConversation
+    const transition = getConversationTransitionSnapshot()
+    if (!options.forceNewConversation && !options.conversationOverride && transition.loading
+      && transition.targetConversationId !== currentConversationIdRef.current) return false
     if (!options.forceNewConversation && target && resumingIdRef.current === target.id) return false
     const attachmentSkillId = options.embedded ? null : resolveSendSkillId(
       enabledSkills,
@@ -2652,31 +2737,38 @@ const ChatEditor = memo(function ChatEditor({
 
   // Resolve project metadata only after switching to the owning host. The directory
   // contains a summary, which is never used as workspace authorization.
+  const groupActions = useRef({ handleSelectProject, handleSelectSet, syncConversationRoute })
+  useLayoutEffect(() => {
+    groupActions.current = { handleSelectProject, handleSelectSet, syncConversationRoute }
+  }, [handleSelectProject, handleSelectSet, syncConversationRoute])
   useEffect(() => {
+    if (!view.primaryLocal && readScope <= 0) return
     let generation = 0
     const resolveProject = () => {
       const ticket = ++generation
       const hash = window.location.hash
-      if (!hash.startsWith('#chat?')) return
-      const params = new URLSearchParams(hash.slice(6))
-      const projectId = params.get('project')
-      const setId = params.get('set')
-      if (!projectId && !setId) return
+      const group = getRouteGroup()
+      if (!group) return
+      const { projectId, setId } = group
       const target = environmentView()
+      const lease = captureConversationNavigation()
       const current = () => generation === ticket && location.hash === hash && environmentView() === target
+        && environmentReadScope() === readScope && isCurrentConversationNavigation(lease)
       const load = async () => {
         if (projectId) {
           const project = (await chatApi.getProjects()).find(item => item.id === projectId)
           if (!project) throw new Error('Project unavailable')
-          if (current()) handleSelectProject(project)
+          if (current()) groupActions.current.handleSelectProject(project)
         } else {
           const set = (await chatApi.getSets()).find(item => item.id === setId)
           if (!set) throw new Error('Set unavailable')
-          if (current()) handleSelectSet(set)
+          if (current()) groupActions.current.handleSelectSet(set)
         }
       }
       void load().catch(() => {
-        if (current()) notifyError(uiLangRef.current === 'zh' ? '无法打开目标设备上的分组。' : 'Group unavailable on the selected device.')
+        if (!current()) return
+        groupActions.current.syncConversationRoute(null)
+        notifyError(uiLangRef.current === 'zh' ? '无法打开目标设备上的分组。' : 'Group unavailable on the selected device.')
       })
     }
     resolveProject()
@@ -2685,7 +2777,7 @@ const ChatEditor = memo(function ChatEditor({
       generation++
       window.removeEventListener('hashchange', resolveProject)
     }
-  }, [chatApi, handleSelectProject, handleSelectSet])
+  }, [chatApi, readScope, view])
 
   const openDevices = useCallback((initialBot?: BotEndpoint, inbox?: boolean) => {
     closeMobileDrawer()
@@ -2701,13 +2793,14 @@ const ChatEditor = memo(function ChatEditor({
         if (registry.getSnapshot().states[target.environmentId]?.phase !== 'connected') throw new Error('Offline')
         closeMobileDrawer()
         pendingPanel.current = target.botPanel ? target : null
+        navigationProbe.begin(target)
         openEnvironmentRoute(registry, target.environmentId, hash)
         setDevicesOpen(null)
       } catch {
         notifyError(uiLang === 'zh' ? '目标设备不可用，请重新连接。' : 'Reconnect the target device first.')
       }
     })
-  }, [closeMobileDrawer, pendingPanel, runAfterLeavingEditors, uiLang])
+  }, [closeMobileDrawer, navigationProbe, pendingPanel, runAfterLeavingEditors, uiLang])
 
   const inbox = useContext(DeviceInboxContext)
   const viewedTopic = chatView === 'conversation' && !conversationOccupied && !devicesOpen && !resuming
@@ -2968,6 +3061,7 @@ const ChatEditor = memo(function ChatEditor({
       readOnly={resuming}
       activeAgentRuntime={activeAgentRuntime}
       externalAgent={activeExternalAgent}
+      detectingAgent={agentScanStatus === 'loading'}
       draftProjectId={selectedProject?.id}
       conversation={currentConversation}
       runtimeLocked={Boolean(currentConversation?.runtime_locked) || conversationOccupied}
@@ -3029,6 +3123,7 @@ const ChatEditor = memo(function ChatEditor({
   ), [
     activeAgentRuntime,
     activeExternalAgent,
+    agentScanStatus,
     activeModel,
     activeProviderId,
     approvalPolicy,
@@ -3257,6 +3352,21 @@ const ChatEditor = memo(function ChatEditor({
           : handleReplyWithModel
       ),
       onForkMessage: handleForkMessage,
+      forkWorktreeWorkdir: (
+        conversationProject
+        && !activeBotId
+        && !(currentConversation?.set_id ?? currentConversation?.setId)
+          ? (currentConversation?.worktree?.path || repositories.selected || dockWorkdir || '')
+          : ''
+      ),
+      forkWorktreeRepository: (
+        conversationProject
+        && !activeBotId
+        && !(currentConversation?.set_id ?? currentConversation?.setId)
+        && !currentConversation?.worktree
+          ? (repositories.relative || null)
+          : null
+      ),
       onRewindMessage: handleRewindMessage,
       onDeleteMessage: handleDeleteMessage,
       messageDeleteLabel: usesExternalRuntime ? i18n[uiLang].dialogDelete : i18n[uiLang].chatMessageRemoveFromBranch,
@@ -3300,6 +3410,10 @@ const ChatEditor = memo(function ChatEditor({
     activeAgentRuntime.externalAgentId,
     activeAgentPlanMode,
     activeBotId,
+    conversationProject,
+    dockWorkdir,
+    repositories.selected,
+    repositories.relative,
   ])
 
   const cancellingInteractions = currentConversation ? executionOwner.isCancellationRequested(currentConversation.id) : false
@@ -3668,6 +3782,7 @@ const ChatEditor = memo(function ChatEditor({
             hookWarning={hookWarning}
             currentConversationId={currentConversation?.id ?? null}
             currentConversation={currentConversation}
+            onRetryConversation={navigation.retryConversation}
             onReloadConversation={(id) => { void reloadConversation(id) }}
             onDismissHookWarning={handleDismissHookWarning}
             importedHistoryStale={importedHistoryStale}
@@ -3698,6 +3813,7 @@ const ChatEditor = memo(function ChatEditor({
         {dockMounted && (
           <div className="contents">
             <RightDock
+              key={readScope}
               open={showConversationDock && dockOpen}
               toolbarInTitlebar={!usesNativeTitlebar}
               toolbarHost={usesNativeTitlebar ? null : dockToolbarHost}
@@ -3705,6 +3821,8 @@ const ChatEditor = memo(function ChatEditor({
               activeTab={dock.tab}
               openTabRequest={dock.openTabRequest}
               workdir={dockWorkdir}
+              directoryStatus={dock.directoryStatus}
+              retryDirectory={dock.retryDirectory}
               projectId={dockProjectId}
               repositories={repositories}
               lang={uiLang}
@@ -3734,6 +3852,8 @@ const ChatEditor = memo(function ChatEditor({
               onBackFromSubagent={dock.subagent.close}
               onOpenConversation={handleSidebarSelectConversation}
               onSendPrompt={handleSendInteractivePrompt}
+              chatOnly={usesChatRuntime}
+              onShownTabChange={dock.onShownTabChange}
               onToggleTab={dock.setTab}
               onOpenTabRequestHandled={dock.onOpenTabRequestHandled}
               onWidthChange={dock.setWidth}

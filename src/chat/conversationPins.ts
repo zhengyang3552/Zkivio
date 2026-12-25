@@ -9,6 +9,14 @@
  */
 export type ConversationPin = { id: string; row: number }
 
+// Editor responses can have a different order from the shell snapshot.
+export function orderGroupConversations<T extends { id: string; updated_at?: number; pinned?: boolean | null }>(
+  rows: T[], pins: ConversationPin[],
+): T[] {
+  const recent = [...rows].sort((a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0))
+  return partitionPinnedFirst(applyConversationPins(recent, pins))
+}
+
 export function applyConversationPins<T extends { id: string }>(
   timeOrdered: T[],
   pins: ConversationPin[],
@@ -42,4 +50,17 @@ export function applyConversationPins<T extends { id: string }>(
 /** 把 `id` 钉到 `row`，替换它原有的钉子。 */
 export function withPinAt(pins: ConversationPin[], id: string, row: number): ConversationPin[] {
   return [...pins.filter((pin) => pin.id !== id), { id, row }]
+}
+
+/** 置顶会话排前，同组内保持原有相对顺序（时间序 / 拖拽钉子）。 */
+export function partitionPinnedFirst<T extends { pinned?: boolean | null }>(
+  conversations: T[],
+): T[] {
+  const pinned: T[] = []
+  const rest: T[] = []
+  for (const item of conversations) {
+    if (item.pinned) pinned.push(item)
+    else rest.push(item)
+  }
+  return pinned.length === 0 ? conversations : [...pinned, ...rest]
 }

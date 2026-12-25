@@ -10,7 +10,7 @@ import {
   browserPreferencesKey, clientPreferences, clientStore, sameVersion, settingsConflict, withPreferences,
   type ClientSnapshot, type ViewVersion,
 } from './clientPreferences'
-import { environmentView, requireCurrentView, subscribeEnvironmentView } from './environmentView'
+import { environmentView, requireCurrentView, subscribeReadScope } from './environmentView'
 
 /**
  * Keep canonical host settings separate from the client-facing projection.
@@ -27,7 +27,7 @@ let nextRequestSequence = 0
 let lastAcceptedRequestSequence = 0
 let firstViewRequestSequence = 0
 
-subscribeEnvironmentView(() => {
+subscribeReadScope(() => {
   host = null
   client = null
   cached = null
@@ -153,8 +153,13 @@ export function peekSettings(): Settings | null {
 export function getSettingsSnapshotCached(): Promise<SettingsSnapshot> {
   if (cached) return Promise.resolve(cached)
   if (inflight) return inflight
-  const requestSequence = beginRequest()
-  const request = readSnapshot(requestSequence, false)
+  return startSnapshotRead(false)
+}
+
+// A navigation refresh can also satisfy the first mounted readers. Explicit
+// refreshes always start a new read, even if an older request is outstanding.
+function startSnapshotRead(notify: boolean) {
+  const request = readSnapshot(beginRequest(), notify)
     .finally(() => {
       if (inflight === request) inflight = null
     })
@@ -168,8 +173,7 @@ export async function getSettingsCached(): Promise<Settings> {
 
 /** Force an authoritative read. Failure leaves the previous cache intact. */
 export function refreshSettingsSnapshot(): Promise<SettingsSnapshot> {
-  const requestSequence = beginRequest()
-  return readSnapshot(requestSequence, true)
+  return startSnapshotRead(true)
 }
 
 export async function refreshSettings(): Promise<Settings> {

@@ -3968,7 +3968,7 @@ fn resolve_usage_anchor_reports_prompt_and_trailing() {
         test_chat_message("u2", "user", "follow-up question here", 3),
     ]);
     let provider = test_provider("openai", "OpenAI", vec!["gpt-4o"]);
-    let (total, trailing) = resolve_usage_anchor(&conv, Some(&provider));
+    let (total, trailing) = resolve_usage_anchor(&conv, &provider, &conv.model);
     // openai 无 total_tokens → input(100000) + output(100)。
     assert_eq!(total, Some(100_100), "openai anchor = input + output");
     // trailing = 锚点 assistant **之后** 的消息（新 user），> 0；锚点响应本身不算进 trailing。
@@ -3982,7 +3982,10 @@ fn resolve_usage_anchor_none_without_usage() {
         test_chat_message("a1", "assistant", "reply", 2),
     ]);
     let provider = test_provider("openai", "OpenAI", vec!["gpt-4o"]);
-    assert_eq!(resolve_usage_anchor(&conv, Some(&provider)), (None, 0));
+    assert_eq!(
+        resolve_usage_anchor(&conv, &provider, &conv.model),
+        (None, 0)
+    );
 }
 
 #[test]
@@ -4017,7 +4020,10 @@ fn resolve_usage_anchor_invalidated_on_provider_switch() {
     ]);
     // 会话切换到 anthropic：旧 openai 锚点计数口径不可比 → 作废。
     let provider = test_provider("anthropic", "Anthropic", vec!["claude"]);
-    assert_eq!(resolve_usage_anchor(&conv, Some(&provider)), (None, 0));
+    assert_eq!(
+        resolve_usage_anchor(&conv, &provider, &conv.model),
+        (None, 0)
+    );
 }
 
 #[test]
@@ -4029,7 +4035,84 @@ fn resolve_usage_anchor_invalidated_after_compaction() {
     ]);
     conv.context_state.compaction_boundaries = vec![boundary_at(10)];
     let provider = test_provider("openai", "OpenAI", vec!["gpt-4o"]);
-    assert_eq!(resolve_usage_anchor(&conv, Some(&provider)), (None, 0));
+    assert_eq!(
+        resolve_usage_anchor(&conv, &provider, &conv.model),
+        (None, 0)
+    );
+}
+
+#[test]
+fn usage_anchor_follows_the_requested_model_and_active_projection() {
+    let mut conv = test_conversation_with_messages(vec![
+        test_chat_message("u1", "user", "hi", 1),
+        assistant_with_anchor("a1", 2, 100_000),
+    ]);
+    let provider = test_provider("openai", "OpenAI", vec!["gpt-4o"]);
+    assert_eq!(
+        resolve_usage_anchor(&conv, &provider, "another-gpt"),
+        (None, 0)
+    );
+    crate::chat::session_history::ensure_migrated(&mut conv).unwrap();
+    assert_eq!(
+        resolve_usage_anchor(&conv, &provider, "gpt-4o"),
+        (Some(100_100), 0)
+    );
+    let builtin = conv.builtin_history.as_mut().unwrap();
+    let mut history = builtin.snapshot.clone().into_history();
+    history
+        .reset_context(vec![crate::chat::agent::history::RuntimeMessage::from(
+            "new context",
+        )])
+        .unwrap();
+    builtin.snapshot = history.snapshot().unwrap();
+    assert_eq!(resolve_usage_anchor(&conv, &provider, "gpt-4o"), (None, 0));
+}
+
+#[test]
+fn manual_compaction_skips_only_an_unchanged_compacted_branch_that_fits() {
+    use super::context::manual_compaction_already_current;
+    use crate::chat::agent::history::RuntimeMessage;
+    use kivio_agent_sdk::agent::{session::CompactionPlan, SessionHistory};
+
+    let mut history = SessionHistory::from(vec![RuntimeMessage::from("first request")]);
+    let original = history.active_leaf();
+    history
+        .compact(CompactionPlan {
+            covered: 0..1,
+            replacement: vec![RuntimeMessage::from("summary")],
+        })
+        .unwrap();
+    let compacted = history.active_leaf();
+    assert!(manual_compaction_already_current(&history, 5_000, 8_000));
+    assert!(!manual_compaction_already_current(&history, 5_000, 4_000));
+    history.push(RuntimeMessage::from("new task"));
+    assert!(!manual_compaction_already_current(&history, 5_000, 8_000));
+    history.switch_branch(original).unwrap();
+    assert!(!manual_compaction_already_current(&history, 5_000, 8_000));
+    history.switch_branch(compacted).unwrap();
+    assert!(manual_compaction_already_current(&history, 5_000, 8_000));
+}
+
+#[test]
+fn manual_compaction_invalidates_usage_from_the_same_second() {
+    let mut conv = test_conversation_with_summary(false);
+    conv.provider_id = "openai".into();
+    conv.model = "gpt-4o".into();
+    conv.messages[1] = assistant_with_anchor("msg_assistant_1", 5, 100_000);
+    let mut boundary = boundary_at(5);
+    boundary.source_until_message_id = "msg_assistant_1".into();
+    conv.context_state.compaction_boundaries.push(boundary);
+    let provider = test_provider("openai", "OpenAI", vec!["gpt-4o"]);
+    assert_eq!(
+        resolve_usage_anchor(&conv, &provider, &conv.model),
+        (None, 0)
+    );
+
+    conv.messages[3] = assistant_with_anchor("msg_assistant_2", 5, 800);
+    assert_eq!(
+        resolve_usage_anchor(&conv, &provider, &conv.model),
+        (Some(900), 0)
+    );
 }
 
 #[test]
@@ -4041,7 +4124,7 @@ fn resolve_usage_anchor_kept_when_compaction_precedes_anchor() {
     ]);
     conv.context_state.compaction_boundaries = vec![boundary_at(2)];
     let provider = test_provider("openai", "OpenAI", vec!["gpt-4o"]);
-    let (total, _) = resolve_usage_anchor(&conv, Some(&provider));
+    let (total, _) = resolve_usage_anchor(&conv, &provider, &conv.model);
     assert_eq!(total, Some(100_100)); // input(100000) + output(100)
 }
 
@@ -4406,6 +4489,8 @@ fn fork_saved_history_while_source_is_generating() {
             source.id.clone(),
             "anchor".into(),
             None,
+            None,
+            None,
         )
         .await
         .unwrap();
@@ -4426,6 +4511,8 @@ fn fork_saved_history_while_source_is_generating() {
             source.id.clone(),
             "unsaved-reply".into(),
             None,
+            None,
+            None,
         )
         .await
         .unwrap_err();
@@ -4435,6 +4522,155 @@ fn fork_saved_history_while_source_is_generating() {
         assert_eq!(original.goal_state, Some(goal));
         assert!(runtime.has_active_reply(&source.id));
         assert!(runtime.is_generation_active(&source.id, generation));
+    });
+}
+
+#[test]
+fn fork_conversation_with_new_worktree_supports_root_nested_and_external_cli() {
+    use crate::chat::repository::{repository, ConversationRepository};
+    use crate::chat::types::{AgentRuntimeConfig, AgentRuntimeKind, ChatProject, ChatProjectIndex};
+    use crate::host::Manager;
+    use crate::state::test_app_state;
+    use std::process::Command;
+
+    let run_git = |dir: &std::path::Path, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("git command should run");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let app_dir = temp.path().join("app");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    let repo_dir = temp.path().join("demo-repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    run_git(&repo_dir, &["config", "user.email", "test@example.com"]);
+    run_git(&repo_dir, &["config", "user.name", "Test"]);
+    std::fs::write(repo_dir.join("README.md"), "base\n").unwrap();
+    run_git(&repo_dir, &["add", "README.md"]);
+    run_git(&repo_dir, &["commit", "-m", "init"]);
+
+    let app = &crate::host::AppHandle::new(app_dir);
+    app.manage(test_app_state());
+    app.manage(ConversationRepository::default());
+
+    let project = ChatProject {
+        id: "proj_wt".into(),
+        name: "Demo".into(),
+        description: None,
+        color: None,
+        root_path: Some(repo_dir.to_string_lossy().into_owned()),
+        created_at: 1,
+        updated_at: 1,
+    };
+    crate::chat::storage::save_project_index(
+        app,
+        &ChatProjectIndex {
+            projects: vec![project],
+        },
+    )
+    .unwrap();
+
+    crate::host::async_runtime::block_on(async {
+        // 1. 非项目对话请求建独立工作树应被拒绝。
+        let mut ungrouped_seed =
+            test_conversation_with_messages(vec![test_chat_message("u0", "user", "hi", 1)]);
+        ungrouped_seed.id = "conv_ungrouped_wt_test".into();
+        let ungrouped = repository(app).create(app, ungrouped_seed).await.unwrap();
+        let err = super::mutations::chat_fork_conversation(
+            app.clone(),
+            ungrouped.id.clone(),
+            "u0".into(),
+            None,
+            Some(true),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "只有项目对话可以创建独立工作树。");
+
+        // 2. 项目内外部 CLI 对话分叉并建独立工作树：创建新目录、绑定 worktree 且更新 external_cwd。
+        let mut source = test_conversation_with_messages(vec![
+            test_chat_message("q1", "user", "plan", 1),
+            test_chat_message("a1", "assistant", "done", 2),
+        ]);
+        source.id = "conv_project_wt_source".into();
+        source.project_id = Some("proj_wt".into());
+        source.agent_runtime = AgentRuntimeConfig {
+            kind: AgentRuntimeKind::External,
+            external_agent_id: Some("codex".into()),
+            ..AgentRuntimeConfig::default()
+        };
+        let source = repository(app).create(app, source).await.unwrap();
+
+        let fork1_res = super::mutations::chat_fork_conversation(
+            app.clone(),
+            source.id.clone(),
+            "a1".into(),
+            None,
+            Some(true),
+            None,
+        )
+        .await
+        .unwrap();
+        let fork1_id = fork1_res["conversation"]["id"].as_str().unwrap();
+        let fork1 = crate::chat::storage::load_conversation(app, fork1_id).unwrap();
+        let wt1 = fork1.worktree.as_ref().expect("fork1 should have worktree");
+        let wt1_path = std::path::Path::new(&wt1.path);
+        assert!(wt1_path.is_dir());
+        assert!(wt1.branch.starts_with("kivio/"));
+        assert_eq!(fork1.external_cwd.as_deref(), Some(wt1.path.as_str()));
+        assert_eq!(
+            fork1
+                .forked_from
+                .as_ref()
+                .map(|f| f.conversation_id.as_str()),
+            Some(source.id.as_str())
+        );
+
+        // 3. 在第一个 worktree 里产生新提交后再分叉建第二个 worktree：
+        // 应落在同一个 demo-repo-worktrees 容器内（不套娃），且包含第一个 worktree 的提交。
+        std::fs::write(wt1_path.join("branch1.txt"), "from wt1\n").unwrap();
+        run_git(wt1_path, &["add", "branch1.txt"]);
+        run_git(wt1_path, &["commit", "-m", "wt1 commit"]);
+
+        let fork2_res = super::mutations::chat_fork_conversation(
+            app.clone(),
+            fork1.id.clone(),
+            "a1".into(),
+            None,
+            Some(true),
+            None,
+        )
+        .await
+        .unwrap();
+        let fork2_id = fork2_res["conversation"]["id"].as_str().unwrap();
+        let fork2 = crate::chat::storage::load_conversation(app, fork2_id).unwrap();
+        let wt2 = fork2.worktree.as_ref().expect("fork2 should have worktree");
+        let wt2_path = std::path::Path::new(&wt2.path);
+        assert!(wt2_path.is_dir());
+        assert_ne!(wt2.path, wt1.path);
+        assert_eq!(
+            wt2_path.parent().and_then(|p| p.canonicalize().ok()),
+            wt1_path.parent().and_then(|p| p.canonicalize().ok()),
+            "second worktree must share the primary repo's -worktrees sibling folder"
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt2_path.join("branch1.txt"))
+                .unwrap()
+                .trim_end(),
+            "from wt1"
+        );
     });
 }
 
@@ -4792,18 +5028,18 @@ fn usage_anchor_requires_matching_model_identity() {
         test_conversation_with_messages(vec![assistant_with_anchor("a1", 2, 30_000)]);
     let provider = test_provider("openai", "OpenAI", vec!["gpt-4o"]);
     assert_eq!(
-        resolve_usage_anchor(&conversation, Some(&provider)).0,
+        resolve_usage_anchor(&conversation, &provider, &conversation.model).0,
         Some(30_100)
     );
     conversation.model = "different-model".into();
     assert_eq!(
-        resolve_usage_anchor(&conversation, Some(&provider)),
+        resolve_usage_anchor(&conversation, &provider, &conversation.model),
         (None, 0)
     );
     conversation.model = "gpt-4o".into();
     conversation.messages[0].model = None;
     assert_eq!(
-        resolve_usage_anchor(&conversation, Some(&provider)),
+        resolve_usage_anchor(&conversation, &provider, &conversation.model),
         (None, 0)
     );
 }
@@ -4830,7 +5066,7 @@ fn display_meter_ignores_an_older_anchor_when_the_latest_request_did_not_report(
     assert_eq!(display.reported_tokens, None);
     let provider = test_provider("openai", "OpenAI", vec!["gpt-4o"]);
     assert_eq!(
-        resolve_usage_anchor(&conversation, Some(&provider)).0,
+        resolve_usage_anchor(&conversation, &provider, &conversation.model).0,
         Some(7_100)
     );
 }
@@ -4889,7 +5125,7 @@ fn returning_to_a_previous_model_does_not_restore_its_display_report() {
     assert_eq!(display.reported_tokens, None);
     let provider = test_provider("openai", "OpenAI", vec!["gpt-4o"]);
     assert_eq!(
-        resolve_usage_anchor(&conversation, Some(&provider)).0,
+        resolve_usage_anchor(&conversation, &provider, &conversation.model).0,
         Some(7_100)
     );
 }

@@ -1,4 +1,4 @@
-import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { api } from '../../api/tauri'
@@ -137,6 +137,7 @@ vi.mock('../../api/tauri', () => ({
     imCreateChannel: (...args: unknown[]) => mockCreateChannel(...args),
     imUpdateChannel: (...args: unknown[]) => mockUpdateChannel(...args),
     imTestChannel: vi.fn(),
+    openPermissionSettings: vi.fn(),
     imReconnectChannel: vi.fn(async () => SAMPLE_SNAPSHOT),
     imDeleteChannel: vi.fn(async () => {}),
     imStartFeishuQr: () => mockStartFeishuQr(),
@@ -156,7 +157,13 @@ vi.mock('../../api/tauri', () => ({
 }))
 
 describe('Settings ImChannelsTab & BotImSection', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+    delete document.documentElement.dataset.remoteWeb
+  })
+
   beforeEach(() => {
+    vi.spyOn(navigator, 'platform', 'get').mockReturnValue('MacIntel')
     emitImChanged?.(SAMPLE_SNAPSHOT)
     emitBotsChanged?.({ bots: SAMPLE_BOTS })
     mockApprovePairing.mockReset()
@@ -165,6 +172,7 @@ describe('Settings ImChannelsTab & BotImSection', () => {
     mockUpdateChannel.mockReset()
     mockUpdateChannel.mockResolvedValue(SAMPLE_SNAPSHOT.channels[0])
     vi.mocked(api.imTestChannel).mockReset().mockResolvedValue({ ok: true, message: 'Connection successful' })
+    vi.mocked(api.openPermissionSettings).mockReset().mockResolvedValue(undefined)
     mockStartFeishuQr.mockReset().mockResolvedValue({
       sessionId: 'feishu_session',
       qrSvg: '<svg aria-label="Test QR code" role="img"></svg>',
@@ -378,10 +386,10 @@ describe('Settings ImChannelsTab & BotImSection', () => {
 
     await user.click(await screen.findByRole('button', { name: 'Add Channel' }))
     await user.click(screen.getByRole('button', { name }))
-    const test = screen.getByRole('button', { name: 'Test Connection' })
+    const test = screen.getByRole('button', { name: platform === 'imessage' ? 'Request & Check Permissions' : 'Test Connection' })
     const save = screen.getByRole('button', { name: 'Create Channel' })
     if (platform === 'imessage') {
-      expect(screen.getByText(/grant Kivio Full Disk Access.*under Automation/)).toBeInTheDocument()
+      expect(screen.getByText(/Kivio Desktop.*Automation.*Full Disk Access/)).toBeInTheDocument()
       const service = screen.getByRole('button', { name: 'Send Service' })
       expect(service).toHaveTextContent('iMessage')
       await user.click(service)
@@ -435,6 +443,51 @@ describe('Settings ImChannelsTab & BotImSection', () => {
     expect(mockUpdateChannel).toHaveBeenCalledWith(channel.id, expect.objectContaining({
       secrets: { appToken: 'xapp-rotated' },
     }))
+  })
+
+  it('requests Messages access only on click, links to both privacy panes and supports a retry', async () => {
+    const user = userEvent.setup()
+    vi.mocked(api.imTestChannel).mockResolvedValueOnce({ ok: false, message: '发送：请打开自动化\n接收：已就绪' })
+    render(<ImChannelModal open lang="zh" bots={SAMPLE_BOTS} defaultPlatform="imessage" onClose={() => {}} />)
+    expect(screen.getByText(/首次.*「自动化」.*完全磁盘访问权限/)).toBeVisible()
+    expect(api.imTestChannel).not.toHaveBeenCalled()
+    const request = screen.getByRole('button', { name: '申请并检查权限' })
+    await user.click(request)
+    expect(await screen.findByRole('status')).toHaveTextContent('发送：请打开自动化 接收：已就绪')
+    expect(api.imTestChannel).toHaveBeenCalledWith(expect.objectContaining({ platform: 'imessage' }))
+    await user.click(screen.getByRole('button', { name: '打开自动化' }))
+    await user.click(screen.getByRole('button', { name: '打开完全磁盘访问权限' }))
+    expect(vi.mocked(api.openPermissionSettings).mock.calls).toEqual([['automation'], ['full-disk-access']])
+    expect(api.imTestChannel).toHaveBeenCalledTimes(1)
+    await user.click(request)
+    expect(await screen.findByText('Connection successful')).toBeVisible()
+    expect(mockCreateChannel).not.toHaveBeenCalled()
+  })
+
+  it.each(['remote', 'windows'])('keeps iMessage permission controls local on %s', async (host) => {
+    if (host === 'remote') document.documentElement.dataset.remoteWeb = '1'
+    else vi.spyOn(navigator, 'platform', 'get').mockReturnValue('Win32')
+    render(<ImChannelModal open lang="en" bots={SAMPLE_BOTS} defaultPlatform="imessage" onClose={() => {}} />)
+    expect(screen.getByText(/in Kivio Desktop on your Mac/)).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Request & Check Permissions' })).toBeDisabled()
+    expect(screen.queryByRole('button', { name: 'Open Automation' })).toBeNull()
+    expect(screen.getByRole('button', { name: 'Create Channel' })).toBeDisabled()
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Enter', metaKey: true })
+    expect(mockCreateChannel).not.toHaveBeenCalled()
+  })
+
+  it('ignores a late iMessage permission result after switching channels', async () => {
+    const user = userEvent.setup()
+    let finish!: (result: { ok: boolean; message: string }) => void
+    vi.mocked(api.imTestChannel).mockReturnValueOnce(new Promise((resolve) => { finish = resolve }))
+    render(<ImChannelModal open lang="en" bots={SAMPLE_BOTS} defaultPlatform="imessage" onClose={() => {}} />)
+    const request = screen.getByRole('button', { name: 'Request & Check Permissions' })
+    await user.click(request)
+    expect(request).toBeDisabled()
+    await user.click(screen.getByRole('button', { name: 'Slack' }))
+    await act(async () => { finish({ ok: false, message: 'permission denied' }) })
+    expect(screen.queryByText('permission denied')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Test Connection' })).toBeEnabled()
   })
 
   it('preserves iMessage settings and drops the legacy custom database path', async () => {

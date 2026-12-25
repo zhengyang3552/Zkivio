@@ -1,5 +1,5 @@
 import type { Window } from '@tauri-apps/api/window'
-import { environmentView } from '../api/environmentView'
+import { environmentView, executionPreferenceKey } from '../api/environmentView'
 import { api } from '../api/tauri'
 import { isWindows } from './platform'
 import { hashPath } from './browserRoute'
@@ -297,14 +297,14 @@ export function rememberDockWidth(width: number) {
 }
 
 export function getRememberedDockTab(): RememberedDockTab {
-  const raw = getLocalStorageItem(CHAT_DOCK_TAB_KEY)
+  const raw = getLocalStorageItem(executionPreferenceKey(CHAT_DOCK_TAB_KEY))
   return raw === 'side_ask' || raw === 'git' || raw === 'pulls' || raw === 'terminal' || raw === 'tasks' || raw === 'devices' || raw === 'preview'
     ? raw
     : 'files'
 }
 
 export function rememberDockTab(tab: RememberedDockTab) {
-  setLocalStorageItem(CHAT_DOCK_TAB_KEY, tab)
+  setLocalStorageItem(executionPreferenceKey(CHAT_DOCK_TAB_KEY), tab)
 }
 
 function loadTreeExpandedMap(): Record<string, string[]> {

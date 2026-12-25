@@ -12,16 +12,6 @@ use crate::external_agents::types::{RuntimeBuildOptions, RuntimeContext, Runtime
 
 use crate::external_agents::providers::claude::CLAUDE_BUILTIN_TIERS;
 
-/// 上一代 catalog id。旧会话可能还存着它们；仍按家族走 settings/env 覆盖，
-/// 没有覆盖时原样透传（用户当初显式选的就是这一代）。
-const LEGACY_CLAUDE_TIERS: &[&str] = &[
-    "claude-fable-5-1",
-    "claude-fable-5",
-    "claude-opus-5",
-    "claude-sonnet-5",
-    "claude-haiku-4-5-20251001",
-];
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaudeInitInfo {
     pub resolved_model: String,
@@ -172,13 +162,7 @@ pub async fn probe_claude_init(
     parse_claude_init_info(&init)
 }
 
-/// 构建 Claude 模型选单（对齐 desktop-cc-gui `get_claude_models`）。
-///
-/// - **不起进程**（`resolved_bin` / `cwd` 仅保留签名兼容；slash 探测另走 `probe_claude_init`）
-/// - 4 档 builtin + settings/env 覆盖改写 label（展示名）
-/// - 头上多一个 `default`（Kivio Auto：不传 `--model`）
-/// - `current_model`：读 `settings.json` 的 `model` / `ANTHROPIC_MODEL` /
-///    `ANTHROPIC_DEFAULT_MODEL`（不 spawn）
+/// 只读本地配置，模型列表无需额外启动 Claude。
 pub async fn detect_claude_models(
     _resolved_bin: &Path,
     _cwd: &Path,
@@ -186,224 +170,94 @@ pub async fn detect_claude_models(
     Some(build_claude_model_catalog())
 }
 
-/// 同步版，单测与 `detect_claude_models` 共用。
 fn build_claude_model_catalog() -> (Vec<RuntimeModelOption>, Option<String>) {
-    let overrides = read_claude_model_overrides();
-    let mut models = get_builtin_claude_models();
-    apply_claude_model_overrides(&mut models, &overrides);
+    let read = |path: PathBuf| -> Option<Value> {
+        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    };
+    let live = claude_config_dir().and_then(|dir| read(dir.join("settings.json")));
+    let overlay =
+        crate::external_agents::provider_profile::claude_settings_override("claude").and_then(read);
+    claude_catalog_from_settings(overlay.as_ref(), live.as_ref())
+}
 
-    // Kivio Auto 行：不传 `--model`，让 CLI 用自己的默认 / settings。
-    let mut out = vec![RuntimeModelOption {
+fn claude_catalog_from_settings(
+    overlay: Option<&Value>,
+    live: Option<&Value>,
+) -> (Vec<RuntimeModelOption>, Option<String>) {
+    let settings = |key: &str| {
+        [overlay, live]
+            .into_iter()
+            .flatten()
+            .find_map(|root| root.pointer(key)?.as_str())
+    };
+    // 供应商 overlay 的空串会主动屏蔽旧配置，按优先级取值后再过滤。
+    let env = |key: &str| {
+        settings(&format!("/env/{key}"))
+            .map(str::to_owned)
+            .or_else(|| std::env::var(key).ok())
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    };
+    let main = env("ANTHROPIC_MODEL");
+    let fallback = env("ANTHROPIC_DEFAULT_MODEL");
+    let current = settings("/model")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(main.as_deref())
+        .or(fallback.as_deref());
+    let option = |id: &str, label: &str| RuntimeModelOption {
         capabilities: None,
-        id: "default".to_string(),
-        label: "Default".to_string(),
+        id: id.to_owned(),
+        label: label.to_owned(),
         context_window_tokens: None,
-    }];
-    out.extend(models);
-
-    let current_model = claude_configured_current_model(&overrides);
-    (out, current_model)
-}
-
-/// 与 cc-gui `get_builtin_claude_models` 同形：catalog id + 展示名。
-/// runtime model 默认 = catalog id；有覆盖时由 `apply_claude_model_overrides` 改 label，
-/// 真正传给 CLI 的值在 `resolve_claude_cli_model` 里再解析一次。
-fn get_builtin_claude_models() -> Vec<RuntimeModelOption> {
-    CLAUDE_BUILTIN_TIERS
-        .iter()
-        .map(|(id, label)| RuntimeModelOption {
-            capabilities: None,
-            id: (*id).to_string(),
-            label: (*label).to_string(),
-            context_window_tokens: None,
-        })
-        .collect()
-}
-
-#[derive(Default, Clone, Debug)]
-struct ClaudeModelOverrides {
-    main: Option<String>,
-    fable: Option<String>,
-    sonnet: Option<String>,
-    opus: Option<String>,
-    haiku: Option<String>,
-}
-
-fn normalize_non_empty(input: Option<String>) -> Option<String> {
-    input.and_then(|value| {
-        let trimmed = value.trim().to_string();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed)
-        }
-    })
-}
-
-/// 读进程 env + `~/.claude/settings.json` 的 `env`（文件覆盖 env，与 cc-gui 一致）。
-fn read_claude_model_overrides() -> ClaudeModelOverrides {
-    let mut overrides = ClaudeModelOverrides {
-        main: normalize_non_empty(std::env::var("ANTHROPIC_MODEL").ok()),
-        fable: normalize_non_empty(std::env::var("ANTHROPIC_DEFAULT_FABLE_MODEL").ok()),
-        sonnet: normalize_non_empty(std::env::var("ANTHROPIC_DEFAULT_SONNET_MODEL").ok()),
-        opus: normalize_non_empty(std::env::var("ANTHROPIC_DEFAULT_OPUS_MODEL").ok()),
-        haiku: normalize_non_empty(std::env::var("ANTHROPIC_DEFAULT_HAIKU_MODEL").ok()),
     };
+    let mut models = vec![option("default", "Default")];
+    models.extend(
+        CLAUDE_BUILTIN_TIERS
+            .iter()
+            .map(|(id, label)| option(id, label)),
+    );
 
-    if let Some(file_overrides) = read_claude_model_overrides_from_settings() {
-        if file_overrides.main.is_some() {
-            overrides.main = file_overrides.main;
-        }
-        if file_overrides.fable.is_some() {
-            overrides.fable = file_overrides.fable;
-        }
-        if file_overrides.sonnet.is_some() {
-            overrides.sonnet = file_overrides.sonnet;
-        }
-        if file_overrides.opus.is_some() {
-            overrides.opus = file_overrides.opus;
-        }
-        if file_overrides.haiku.is_some() {
-            overrides.haiku = file_overrides.haiku;
-        }
-    }
-
-    overrides
-}
-
-fn read_claude_model_overrides_from_settings() -> Option<ClaudeModelOverrides> {
-    let path = claude_config_dir()?.join("settings.json");
-    let content = std::fs::read_to_string(path).ok()?;
-    let root = serde_json::from_str::<Value>(&content).ok()?;
-    let env = root.get("env")?;
-    Some(ClaudeModelOverrides {
-        main: normalize_non_empty(
-            env.get("ANTHROPIC_MODEL")
-                .and_then(|value| value.as_str())
-                .map(str::to_string),
-        ),
-        fable: normalize_non_empty(
-            env.get("ANTHROPIC_DEFAULT_FABLE_MODEL")
-                .and_then(|value| value.as_str())
-                .map(str::to_string),
-        ),
-        sonnet: normalize_non_empty(
-            env.get("ANTHROPIC_DEFAULT_SONNET_MODEL")
-                .and_then(|value| value.as_str())
-                .map(str::to_string),
-        ),
-        opus: normalize_non_empty(
-            env.get("ANTHROPIC_DEFAULT_OPUS_MODEL")
-                .and_then(|value| value.as_str())
-                .map(str::to_string),
-        ),
-        haiku: normalize_non_empty(
-            env.get("ANTHROPIC_DEFAULT_HAIKU_MODEL")
-                .and_then(|value| value.as_str())
-                .map(str::to_string),
-        ),
-    })
-}
-
-/// Infer Claude model family for ANTHROPIC_DEFAULT_* slot resolution (cc-gui).
-fn claude_model_family_key(model_id: &str) -> Option<&'static str> {
-    let normalized = model_id.to_ascii_lowercase();
-    if normalized.contains("fable") {
-        return Some("fable");
-    }
-    if normalized.contains("haiku") {
-        return Some("haiku");
-    }
-    if normalized.contains("sonnet") {
-        return Some("sonnet");
-    }
-    if normalized.contains("opus") {
-        return Some("opus");
-    }
-    None
-}
-
-fn resolve_override_for_family<'a>(
-    family: &str,
-    overrides: &'a ClaudeModelOverrides,
-) -> Option<&'a str> {
-    let tier = match family {
-        "fable" => overrides.fable.as_deref(),
-        "haiku" => overrides.haiku.as_deref(),
-        "sonnet" => overrides.sonnet.as_deref(),
-        "opus" => overrides.opus.as_deref(),
-        _ => None,
-    };
-    tier.or(overrides.main.as_deref())
-}
-
-/// 把 settings/env 映射写到展示名上（cc-gui：改 `model` + `name`，tier id 不变）。
-/// Kivio 的 `RuntimeModelOption` 只有 id/label：id 保持 catalog，label 改成映射后的 runtime id。
-fn apply_claude_model_overrides(
-    models: &mut [RuntimeModelOption],
-    overrides: &ClaudeModelOverrides,
-) {
-    let has_any = overrides.main.is_some()
-        || overrides.fable.is_some()
-        || overrides.sonnet.is_some()
-        || overrides.opus.is_some()
-        || overrides.haiku.is_some();
-    if !has_any {
-        return;
-    }
-
-    for model in models.iter_mut() {
-        let Some(family) = claude_model_family_key(&model.id) else {
+    // 档位别名可以指向同一个中转模型。只追加具体 ID，保留内置目录的名称和版本。
+    let mut current = current.map(str::to_owned);
+    let mut extra = vec![main, fallback];
+    let mut families = Vec::new();
+    for &(slug, _) in CLAUDE_BUILTIN_TIERS {
+        let Some(family) = slug.split('-').nth(1) else {
             continue;
         };
-        let Some(mapped) = resolve_override_for_family(family, overrides) else {
-            continue;
-        };
-        // 展示映射后的 runtime id（与 cc-gui 把 name 改成 mapped 一致）。
-        model.label = mapped.to_string();
-    }
-}
-
-/// 选单里存的是 catalog id（如 `claude-sonnet-5`）；真正传给 `--model` 的是
-/// 映射后的 runtime id。无映射时原样返回。
-///
-/// 对齐 cc-gui：picker 身份与 CLI 透传值分离，四档映射到同一 runtime 也不会折叠。
-pub fn resolve_claude_cli_model(selected: &str) -> String {
-    let selected = selected.trim();
-    if selected.is_empty() || selected == "default" {
-        return selected.to_string();
-    }
-    // 只对 builtin catalog id 做家族映射；用户手填 / 旧会话里的自定义 id 原样透传。
-    let is_catalog = LEGACY_CLAUDE_TIERS.contains(&selected)
-        || CLAUDE_BUILTIN_TIERS.iter().any(|(id, _)| *id == selected);
-    if !is_catalog {
-        return selected.to_string();
-    }
-    let overrides = read_claude_model_overrides();
-    if let Some(family) = claude_model_family_key(selected) {
-        if let Some(mapped) = resolve_override_for_family(family, &overrides) {
-            return mapped.to_string();
+        families.push(family);
+        let route = env(&format!(
+            "ANTHROPIC_DEFAULT_{}_MODEL",
+            family.to_ascii_uppercase()
+        ));
+        if current
+            .as_deref()
+            .is_some_and(|id| id.eq_ignore_ascii_case(family))
+        {
+            current = Some(route.as_deref().unwrap_or(slug).to_owned());
         }
+        extra.push(route);
     }
-    selected.to_string()
+    for id in extra.iter().chain([&current]).flatten() {
+        if families
+            .iter()
+            .any(|family| id.eq_ignore_ascii_case(family))
+            || models.iter().any(|model| model.id == *id)
+        {
+            continue;
+        }
+        models.push(option(id, id));
+    }
+    (models, current)
 }
 
-/// Wire model for Claude CLI: `None` = omit `--model` / skip set_model (Auto / empty).
-///
-/// Catalog ids go through settings/env mapping; non-catalog values pass through unchanged.
-/// Call this at **every** boundary that hands a model to the CLI (launch argv, set_model,
-/// reconnect) — not only at first spawn.
+/// 默认交给 CLI。启动、重连、热切换与落盘都保留显式选择的具体 ID。
 pub fn claude_wire_model(selected: Option<&str>) -> Option<String> {
-    let selected = selected.map(str::trim).filter(|s| !s.is_empty())?;
-    if selected == "default" {
-        return None;
-    }
-    let runtime = resolve_claude_cli_model(selected);
-    if runtime.is_empty() || runtime == "default" {
-        None
-    } else {
-        Some(runtime)
-    }
+    selected
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && *id != "default")
+        .map(str::to_owned)
 }
 
 /// Whether a live session must `set_model` to match `selected`.
@@ -417,73 +271,6 @@ pub fn needs_set_model(active: Option<&str>, selected: &str) -> Option<String> {
     } else {
         Some(runtime)
     }
-}
-
-/// Map Claude settings / CLI alias strings onto a curated catalog id for picker backfill.
-///
-/// Returns `None` for free-form gateway ids that are not a known family (display-only).
-pub fn map_claude_config_to_catalog_id(raw: &str) -> Option<String> {
-    let raw = raw.trim();
-    if raw.is_empty() || raw == "default" {
-        return None;
-    }
-    // 用户显式写了上一代 id：保留原值，不悄悄升到新一代。
-    if LEGACY_CLAUDE_TIERS.contains(&raw) || CLAUDE_BUILTIN_TIERS.iter().any(|(id, _)| *id == raw) {
-        return Some(raw.to_string());
-    }
-    // Bare aliases + concrete ids → current curated tier.
-    let family = claude_model_family_key(raw)?;
-    CLAUDE_BUILTIN_TIERS
-        .iter()
-        .find(|(id, _)| claude_model_family_key(id) == Some(family))
-        .map(|(id, _)| (*id).to_string())
-}
-
-/// 胶囊「当前模型」：settings.json 顶层 `model`，否则 `ANTHROPIC_MODEL`，再否则
-/// 2.1.236 的 `ANTHROPIC_DEFAULT_MODEL`（只影响新会话起点，`/model` 仍覆盖并持久化）。
-/// 能映射到 catalog 的返回 catalog id（便于 RuntimePicker 回填）；否则返回 raw 仅展示。
-/// 不 spawn CLI（cc-gui 同样不起进程）。
-fn claude_configured_current_model(overrides: &ClaudeModelOverrides) -> Option<String> {
-    let raw = if let Some(path) = claude_config_dir().map(|d| d.join("settings.json")) {
-        if let Ok(content) = std::fs::read_to_string(path) {
-            if let Ok(root) = serde_json::from_str::<Value>(&content) {
-                if let Some(model) = root
-                    .get("model")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    Some(model.to_string())
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    }
-    .or_else(|| overrides.main.clone())
-    .or_else(|| {
-        normalize_non_empty(std::env::var("ANTHROPIC_DEFAULT_MODEL").ok()).or_else(|| {
-            claude_config_dir()
-                .and_then(|dir| std::fs::read_to_string(dir.join("settings.json")).ok())
-                .and_then(|content| serde_json::from_str::<Value>(&content).ok())
-                .and_then(|root| {
-                    normalize_non_empty(
-                        root.get("env")
-                            .and_then(|env| env.get("ANTHROPIC_DEFAULT_MODEL"))
-                            .and_then(|value| value.as_str())
-                            .map(str::to_string),
-                    )
-                })
-        })
-    })?;
-
-    Some(map_claude_config_to_catalog_id(&raw).unwrap_or(raw))
 }
 
 /// Config dir Claude Code reads: `$CLAUDE_CONFIG_DIR`, else `~/.claude`.
@@ -688,170 +475,84 @@ mod tests {
             assert_eq!(models[i + 1].id, *id);
             assert_eq!(models[i + 1].label, *label);
         }
-        // Explicit old selections stay on the old model and retain provider overrides.
-        assert_eq!(
-            map_claude_config_to_catalog_id("claude-haiku-4-5-20251001").as_deref(),
-            Some("claude-haiku-4-5-20251001")
-        );
-        assert_eq!(
-            resolve_claude_cli_model("claude-haiku-4-5-20251001"),
-            "claude-haiku-4-5-20251001"
-        );
+        let legacy = "claude-haiku-4-5-20251001";
+        assert_eq!(claude_wire_model(Some(legacy)).as_deref(), Some(legacy));
         // 裸别名不得出现。
         assert!(!models.iter().any(|m| m.id == "sonnet" || m.id == "opus"));
         restore_claude_config(dir, prev);
     }
 
     #[test]
-    fn settings_overrides_rewrite_labels_keep_catalog_ids() {
+    fn global_fable_default_keeps_explicit_models_and_switches() {
         let _guard = env_lock();
-        let dir = std::env::temp_dir().join(format!(
-            "kivio-claude-override-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, prev) = isolate_claude_config();
         std::fs::write(
             dir.join("settings.json"),
-            r#"{
-              "env": {
-                "ANTHROPIC_MODEL": "MiniMax-M1[1m]",
-                "ANTHROPIC_DEFAULT_FABLE_MODEL": "kimi-k3",
-                "ANTHROPIC_DEFAULT_SONNET_MODEL": "GLM-5.1",
-                "ANTHROPIC_DEFAULT_OPUS_MODEL": "MiniMax-M4[1m]",
-                "ANTHROPIC_DEFAULT_HAIKU_MODEL": "deepseek-v4-flash"
-              }
-            }"#,
+            r#"{"env":{"ANTHROPIC_MODEL":"claude-fable-5-2"}}"#,
         )
         .unwrap();
-        let prev = std::env::var("CLAUDE_CONFIG_DIR").ok();
-        std::env::set_var("CLAUDE_CONFIG_DIR", &dir);
-        for key in [
-            "ANTHROPIC_MODEL",
-            "ANTHROPIC_DEFAULT_MODEL",
-            "ANTHROPIC_DEFAULT_FABLE_MODEL",
-            "ANTHROPIC_DEFAULT_SONNET_MODEL",
-            "ANTHROPIC_DEFAULT_OPUS_MODEL",
-            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-        ] {
-            std::env::remove_var(key);
-        }
-
-        let (models, _) = build_claude_model_catalog();
-        for (family, expected) in [
-            ("fable", "kimi-k3"),
-            ("opus", "MiniMax-M4[1m]"),
-            ("sonnet", "GLM-5.1"),
-            ("haiku", "deepseek-v4-flash"),
-        ] {
-            let id = CLAUDE_BUILTIN_TIERS
-                .iter()
-                .find(|(id, _)| claude_model_family_key(id) == Some(family))
-                .unwrap()
-                .0;
-            let tier = models.iter().find(|model| model.id == id).unwrap();
-            assert_eq!(tier.label, expected);
-            assert_eq!(resolve_claude_cli_model(id), expected);
-        }
-
-        // 传给 CLI 的是 runtime，不是 catalog id。
-        assert_eq!(resolve_claude_cli_model("claude-fable-5"), "kimi-k3");
-        assert_eq!(resolve_claude_cli_model("claude-sonnet-5"), "GLM-5.1");
-        assert_eq!(resolve_claude_cli_model("claude-opus-5"), "MiniMax-M4[1m]");
-        assert_eq!(
-            resolve_claude_cli_model("claude-haiku-4-5-20251001"),
-            "deepseek-v4-flash"
-        );
-        // 非 catalog id 原样透传。
-        assert_eq!(resolve_claude_cli_model("already-custom"), "already-custom");
-        assert_eq!(resolve_claude_cli_model("default"), "default");
-        // resolve 幂等：runtime id 再 resolve 不变。
-        assert_eq!(resolve_claude_cli_model("GLM-5.1"), "GLM-5.1");
-        // wire / needs_set_model：多轮已在 runtime 上时不再 set_model。
-        assert_eq!(
-            claude_wire_model(Some("claude-sonnet-5")).as_deref(),
-            Some("GLM-5.1")
-        );
-        assert_eq!(
-            needs_set_model(Some("GLM-5.1"), "claude-sonnet-5"),
+        let (models, current) = build_claude_model_catalog();
+        let args = crate::external_agents::providers::claude::build_claude_args(
+            &RuntimeContext {
+                extra_allowed_dirs: vec![],
+                resume_session_id: Some("resume-test".into()),
+                new_session_id: None,
+                include_partial_messages: false,
+            },
+            &RuntimeBuildOptions {
+                model: Some("claude-opus-5-5".into()),
+                reasoning: None,
+                sandbox: None,
+            },
             None,
-            "active already on mapped runtime — no set_model"
         );
         assert_eq!(
-            needs_set_model(Some("kimi-k3"), "claude-sonnet-5").as_deref(),
-            Some("GLM-5.1"),
-            "switching tiers must emit mapped runtime id"
+            crate::external_agents::providers::claude::claude_model_from_args(&args).as_deref(),
+            Some("claude-opus-5-5")
+        );
+        assert_eq!(current.as_deref(), Some("claude-fable-5-2"));
+        assert_eq!(models.len(), CLAUDE_BUILTIN_TIERS.len() + 1);
+        for &(id, label) in CLAUDE_BUILTIN_TIERS {
+            assert_eq!(models.iter().find(|m| m.id == id).unwrap().label, label);
+            assert_eq!(claude_wire_model(Some(id)).as_deref(), Some(id));
+            assert_eq!(needs_set_model(Some(id), id), None);
+        }
+        assert_eq!(
+            needs_set_model(current.as_deref(), "claude-opus-5-5").as_deref(),
+            Some("claude-opus-5-5")
         );
         assert_eq!(claude_wire_model(Some("default")), None);
         assert_eq!(claude_wire_model(None), None);
-
-        match prev {
-            Some(v) => std::env::set_var("CLAUDE_CONFIG_DIR", v),
-            None => std::env::remove_var("CLAUDE_CONFIG_DIR"),
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn map_config_aliases_to_catalog_for_picker_backfill() {
-        for (id, _) in CLAUDE_BUILTIN_TIERS {
-            let family = claude_model_family_key(id).unwrap();
-            assert_eq!(
-                map_claude_config_to_catalog_id(family).as_deref(),
-                Some(*id)
-            );
-            assert_eq!(map_claude_config_to_catalog_id(id).as_deref(), Some(*id));
-        }
-        assert_eq!(
-            map_claude_config_to_catalog_id("claude-opus-4-8"),
-            map_claude_config_to_catalog_id("opus")
-        );
-        assert_eq!(
-            map_claude_config_to_catalog_id("claude-fable-5-1").as_deref(),
-            Some("claude-fable-5-1")
-        );
-        assert_eq!(map_claude_config_to_catalog_id("my-gateway-x"), None);
-        assert_eq!(map_claude_config_to_catalog_id("default"), None);
-    }
-
-    #[test]
-    fn all_tiers_map_to_same_runtime_without_collapse() {
-        let _guard = env_lock();
-        let (dir, prev) = isolate_claude_config();
-        std::env::set_var("ANTHROPIC_DEFAULT_FABLE_MODEL", "kimi-k3");
-        std::env::set_var("ANTHROPIC_DEFAULT_SONNET_MODEL", "kimi-k3");
-        std::env::set_var("ANTHROPIC_DEFAULT_OPUS_MODEL", "kimi-k3");
-        std::env::set_var("ANTHROPIC_DEFAULT_HAIKU_MODEL", "kimi-k3");
-
-        let (models, _) = build_claude_model_catalog();
-        let tiers: Vec<_> = models
-            .iter()
-            .filter(|m| {
-                CLAUDE_BUILTIN_TIERS
-                    .iter()
-                    .any(|(id, _)| *id == m.id.as_str())
-            })
-            .collect();
-        assert_eq!(tiers.len(), CLAUDE_BUILTIN_TIERS.len());
-        assert!(tiers.iter().all(|m| m.label == "kimi-k3"));
-        // id 互不相同 —— 选中哪一档仍然可区分。
-        let mut ids = std::collections::HashSet::new();
-        for m in &tiers {
-            assert!(ids.insert(m.id.as_str()), "duplicate catalog id {}", m.id);
-        }
-
-        for key in [
-            "ANTHROPIC_DEFAULT_FABLE_MODEL",
-            "ANTHROPIC_DEFAULT_SONNET_MODEL",
-            "ANTHROPIC_DEFAULT_OPUS_MODEL",
-            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-        ] {
-            std::env::remove_var(key);
-        }
         restore_claude_config(dir, prev);
+    }
+
+    #[test]
+    fn configured_routes_are_deduplicated_and_overlay_masks_stale_routes() {
+        let _guard = env_lock();
+        let live = serde_json::json!({"model":"opus","env":{
+            "ANTHROPIC_DEFAULT_OPUS_MODEL":"stale",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL":"gateway/opus[1m]",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL":"hidden"
+        }});
+        let overlay = serde_json::json!({"env":{
+            "ANTHROPIC_DEFAULT_OPUS_MODEL":"gateway/opus[1m]",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL":"",
+            "ANTHROPIC_DEFAULT_FABLE_MODEL":"claude-fable-5-2"
+        }});
+        let (models, current) = claude_catalog_from_settings(Some(&overlay), Some(&live));
+        assert_eq!(current.as_deref(), Some("gateway/opus[1m]"));
+        assert_eq!(
+            models.iter().filter(|m| m.id == "gateway/opus[1m]").count(),
+            1
+        );
+        assert!(!models
+            .iter()
+            .any(|m| matches!(m.id.as_str(), "hidden" | "stale" | "opus")));
+        assert_eq!(claude_wire_model(current.as_deref()), current);
+        assert_eq!(
+            claude_wire_model(Some("claude-opus-5-5")).as_deref(),
+            Some("claude-opus-5-5")
+        );
     }
 
     #[test]

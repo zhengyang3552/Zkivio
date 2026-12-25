@@ -10,6 +10,7 @@ use crate::crypto::now_epoch_ms;
 pub struct ApiError {
     pub status: StatusCode,
     pub body: Box<RelayApiErrorDto>,
+    pub retry_after_secs: Option<u64>,
 }
 
 impl ApiError {
@@ -23,6 +24,7 @@ impl ApiError {
         let err_str = error.into();
         Self {
             status,
+            retry_after_secs: None,
             body: Box::new(RelayApiErrorDto {
                 code: code_str,
                 error: err_str.clone(),
@@ -71,6 +73,16 @@ impl ApiError {
 
     pub fn too_many_requests(code: &str, message: impl Into<String>) -> Self {
         Self::new(StatusCode::TOO_MANY_REQUESTS, code, code, message)
+    }
+
+    pub fn rate_limited(
+        code: &str,
+        message: impl Into<String>,
+        retry_after_secs: u64,
+    ) -> Self {
+        let mut err = Self::too_many_requests(code, message);
+        err.retry_after_secs = Some(retry_after_secs.max(1));
+        err
     }
 
     pub fn internal(message: impl Into<String>) -> Self {
@@ -152,7 +164,20 @@ impl ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let server_ms = self.body.server_time_ms.unwrap_or_else(now_epoch_ms);
+        let retry_after = self.retry_after_secs.or_else(|| {
+            matches!(
+                self.body.code.as_str(),
+                "account_tunnel_capacity" | "relay_capacity"
+            )
+            .then_some(1)
+        });
         let mut res = (self.status, Json(*self.body)).into_response();
+        if let Some(secs) = retry_after {
+            if let Ok(val) = HeaderValue::from_str(&secs.max(1).to_string()) {
+                res.headers_mut()
+                    .insert(axum::http::header::RETRY_AFTER, val);
+            }
+        }
         if let Ok(val) = HeaderValue::from_str(&server_ms.to_string()) {
             res.headers_mut().insert("x-kivio-server-time-ms", val);
         }

@@ -1,4 +1,4 @@
-import { environmentView } from '../api/environmentView'
+import { environmentReadScope, environmentView, subscribeReadScope } from '../api/environmentView'
 import { lazy, memo, Profiler, Suspense, useEffect, useRef, useState, type ProfilerOnRenderCallback, type ReactNode } from 'react'
 import { TriangleAlert, X } from 'lucide-react'
 import { BotDirectHistorySurface, BotDirectHistoryTitlebar } from './bots/BotDirectHistory'
@@ -8,7 +8,7 @@ import { DelegationOrigin } from './DelegationConversationStatus'
 import { ChatTitlebarActions } from './ChatTitlebarActions'
 import { getSharedEnvironmentRegistry, openEnvironmentRoute } from '../environment-runtime/public/index'
 import { conversationHash } from './chatRoutes'
-import { useConversationTransition } from './conversationTransitionStore'
+import { awaitingConversationBody, useConversationTransition } from './conversationTransitionStore'
 import { useStreamCoarse } from './streamingStore'
 import { useBackgroundTaskWait } from './useBackgroundTaskWait'
 import { InputBar, type InputBarProps } from './InputBar'
@@ -127,6 +127,7 @@ export interface ChatConversationPaneProps {
   hookWarning: ChatHookPayload | null
   currentConversationId: string | null
   currentConversation?: Pick<Conversation, 'id' | 'title' | 'moved_to' | 'movedTo' | 'link_origin' | 'linkOrigin'> | null
+  onRetryConversation?: (requestId: number) => void
   onReloadConversation?: (conversationId: string) => void
   onDismissHookWarning: () => void
   importedHistoryStale: boolean
@@ -170,6 +171,7 @@ export const ChatConversationPane = memo(function ChatConversationPane({
   hookWarning,
   currentConversationId,
   currentConversation = null,
+  onRetryConversation,
   onReloadConversation,
   onDismissHookWarning,
   importedHistoryStale,
@@ -191,7 +193,24 @@ export const ChatConversationPane = memo(function ChatConversationPane({
   useEffect(() => scheduleIdleTask(() => { void loadTimeline() }, 400), [])
   const [heroComposerEntered, setHeroComposerEntered] = useState(false)
   // 目标会话的数据到达前才遮挡；到达后同一个 MessageList 直接换内容，不再铺底色等排版稳定。
-  const awaitingConversation = transition.loading && transition.targetConversationId !== currentConversationId
+  // On an editor remount the route is already known before the routing effect starts its read.
+  const awaitingConversation = awaitingConversationBody(transition, currentConversationId)
+  const retry = transition.retryHint && onRetryConversation ? () => onRetryConversation(transition.requestId) : undefined
+  useEffect(() => {
+    if (!transition.retryHint || !onRetryConversation) return
+    const resume = () => onRetryConversation(transition.requestId)
+    const unsubscribe = subscribeReadScope(() => {
+      if (environmentReadScope() > 0) queueMicrotask(resume)
+    })
+    window.addEventListener('online', resume)
+    return () => {
+      unsubscribe()
+      window.removeEventListener('online', resume)
+    }
+  }, [onRetryConversation, transition.requestId, transition.retryHint])
+  const syncStatus = !awaitingConversation && (inputBarProps.draftOnly || retry) && (
+    <ConversationLoadingState lang={lang} retained onRetry={retry} />
+  )
   const { streaming, streamFrozen } = useStreamCoarse()
   const stopBackgroundWait = useBackgroundTaskWait(streaming || streamFrozen || awaitingConversation ? null : currentConversationId, lang)
   const runtimeSnapshot = useEnvironmentRuntimeSnapshot()
@@ -251,7 +270,8 @@ export const ChatConversationPane = memo(function ChatConversationPane({
             onReloadConversation?.(id)
           }}
         />
-        {showEmptyHero ? (
+        <div className="contents" {...(awaitingConversation ? { inert: '' } : {})}>
+        {showEmptyHero && awaitingConversation ? <div className="flex-1" /> : showEmptyHero ? (
           <div data-momo-region className="chat-content-inset chat-empty-hero custom-scrollbar flex flex-1 flex-col items-center px-6 pb-10">
             <div className="chat-empty-hero-stack relative z-10 w-full max-w-4xl">
               <EmptyHeroHeading
@@ -268,6 +288,7 @@ export const ChatConversationPane = memo(function ChatConversationPane({
                 style={heroComposerEntered ? undefined : { ['--chat-motion-delay' as string]: '120ms' }}
                 onAnimationEnd={() => setHeroComposerEntered(true)}
               >
+                {syncStatus}
                 <InputBar {...inputBarProps} goalSlot={goalSlot} layout="inline" />
               </div>
             </div>
@@ -323,10 +344,12 @@ export const ChatConversationPane = memo(function ChatConversationPane({
             {canUseNativeVoiceHelper && (
               <VoiceComposerOrb lang={lang} conversationId={currentConversationId} />
             )}
+            {syncStatus}
             <InputBar {...effectiveInputBarProps} goalSlot={goalSlot} onStopBackgroundWait={stopBackgroundWait} />
           </>
         )}
-        {awaitingConversation && <ConversationLoadingState />}
+        </div>
+        {awaitingConversation && <ConversationLoadingState lang={lang} onRetry={retry} />}
       </BotDirectHistorySurface>
 
       {imageViewerItem && (

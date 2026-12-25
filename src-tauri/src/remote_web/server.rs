@@ -1150,6 +1150,7 @@ fn classify_rpc_command_for_shell(
 }
 
 mod receipts;
+mod workspace;
 
 async fn execute_rpc_with_receipts<B: RemoteBackend>(
     state: &Arc<ServerState<B>>,
@@ -1258,6 +1259,20 @@ async fn rpc<B: RemoteBackend>(
         }
     }
     let command_id = request.command_id.or(header_cid);
+    // Only compress large read responses. In particular, never mix settings
+    // or credentials with caller-supplied data in a compressed response.
+    let gzip = matches!(
+        request.cmd.as_str(),
+        "get_model_database"
+            | "chat_get_conversation_window"
+            | "chat_get_conversations"
+            | "mobile_catalog"
+    ) && headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|coding| coding.trim().eq_ignore_ascii_case("gzip"));
 
     let (body, seq, deduplicated) = execute_rpc_with_receipts(
         &state,
@@ -1270,6 +1285,27 @@ async fn rpc<B: RemoteBackend>(
     .await?;
 
     let mut resp = match body {
+        RpcBody::Json(json) if gzip && json.len() >= 32 * 1024 => {
+            let bytes = tokio::task::spawn_blocking(move || {
+                use std::io::Write;
+                let mut gzip =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                gzip.write_all(json.as_bytes())?;
+                gzip.finish()
+            })
+            .await
+            .map_err(|_| ApiError::internal())?
+            .map_err(|_| ApiError::internal())?;
+            (
+                [
+                    (header::CONTENT_TYPE, "application/json"),
+                    (header::CONTENT_ENCODING, "gzip"),
+                    (header::VARY, "Accept-Encoding"),
+                ],
+                bytes,
+            )
+                .into_response()
+        }
         RpcBody::Json(json) => ([(header::CONTENT_TYPE, "application/json")], json).into_response(),
         RpcBody::Raw(bytes) => {
             ([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response()
@@ -1751,10 +1787,12 @@ async fn signed_html_preview<B: RemoteBackend>(
         .await
         .map_err(|_| ApiError::internal())?;
     let (mut parts, body) = response.into_parts();
-    parts.headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("private, max-age=1800"),
-    );
+    if parts.status == StatusCode::OK {
+        parts.headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, max-age=1800"),
+        );
+    }
     parts.headers.insert(
         HeaderName::from_static("cross-origin-resource-policy"),
         HeaderValue::from_static("cross-origin"),
@@ -1842,6 +1880,7 @@ enum ServerFrame<'a> {
         server_time_ms: i64,
         environment_id: &'a str,
         ack_window: u32,
+        workspace_watch: bool,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         direct_endpoints: Vec<ServerDirectEndpoint>,
     },
@@ -1979,10 +2018,11 @@ fn event_allowed(event: &str) -> bool {
                 | "device-notifications-changed"
                 | "usage-changed"
                 | "app-update-changed"
-                | "workspace:activity"
                 | "model-database-changed"
                 | "subagent-irc"
                 | "extensions-changed"
+                | "external-agents-updated"
+                | "external-cli-account-updated"
                 | "mcp-server-state"
         ) || PREFIXES.iter().any(|prefix| event.starts_with(prefix)))
 }
@@ -2095,6 +2135,7 @@ async fn relay<B: RemoteBackend>(
             server_time_ms: now_ms,
             environment_id: desc_svc.environment_id(),
             ack_window: DEFAULT_WS_ACK_WINDOW,
+            workspace_watch: state.app.is_some() && session.has_full_environment_access(),
             direct_endpoints,
         },
     )
@@ -2103,6 +2144,7 @@ async fn relay<B: RemoteBackend>(
     let (tx, mut host_events) = mpsc::channel(128);
     let overflow = CancellationToken::new();
     let mut listeners = EventSubscriptions::default();
+    let mut workspace_rx: Option<mpsc::Receiver<Value>> = None;
     let mut shell_sub: Option<ShellSubscriptionState> = None;
 
     loop {
@@ -2182,6 +2224,16 @@ async fn relay<B: RemoteBackend>(
                                 "serverTimeMs": ts_ms,
                             })).await?;
                         }
+                        "workspace_watch" => {
+                            // Replacing or dropping this receiver releases this socket's lease.
+                            workspace_rx = None;
+                            if let (Some(app), Ok(request)) = (&state.app, serde_json::from_value::<workspace::Request>(parsed.clone())) {
+                                if session.has_full_environment_access() {
+                                    workspace_rx = Some(workspace::subscribe(app.clone(), development::owner(session).is_some(), request));
+                                }
+                            }
+                        }
+                        "workspace_unwatch" => workspace_rx = None,
                         "listen" => {
                             let event = parsed.get("event").and_then(Value::as_str).ok_or(())?.to_owned();
                             if event == "device-notifications-changed" && !session.has_full_environment_access() {
@@ -2319,6 +2371,17 @@ async fn relay<B: RemoteBackend>(
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                 _ => return Ok(()),
             },
+            update = async {
+                match workspace_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match update {
+                    Some(message) => send_json_value(socket, &message).await?,
+                    None => workspace_rx = None,
+                }
+            }
             Some((event, payload)) = host_events.recv() => {
                 if listeners.0.contains_key(&event) {
                     send_frame(socket, ServerFrame::HostEvent { event: &event, payload }).await?;
@@ -2718,7 +2781,7 @@ mod tests {
             _reserved_creation_id: Option<String>,
         ) -> ApiResult<RpcBody> {
             let fail = cmd == "chat_get_conversation";
-            let raw = cmd == "get_model_database";
+            let raw = cmd == "get_model_database" && args.get("catalog").is_none();
             self.calls.lock().push((cmd, args.clone()));
             if fail {
                 return Err(ApiError(
@@ -2752,6 +2815,10 @@ mod tests {
 
     impl Fixture {
         async fn start(static_root: Option<PathBuf>) -> Self {
+            Self::start_with_app(static_root, false).await
+        }
+
+        async fn start_with_app(static_root: Option<PathBuf>, with_app: bool) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let gateway = Arc::new(RemoteWebGateway::load(dir.path().join("remote_web")).unwrap());
             let app = AppHandle::new(dir.path().to_owned());
@@ -2767,7 +2834,7 @@ mod tests {
                     app: app.clone(),
                 },
                 static_root,
-                None,
+                with_app.then(|| app.clone()),
                 shutdown.clone(),
             ));
             Self {
@@ -3014,6 +3081,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rpc_compresses_only_large_reads_when_requested() {
+        use std::io::Read;
+        let fixture = Fixture::start(None).await;
+        let device = fixture.device().await;
+        for (cmd, encoding, count, compressed) in [
+            ("get_model_database", "br, gzip, deflate", 10_000, true),
+            ("get_model_database", "gzip;q=0, br", 10_000, false),
+            ("chat_get_conversation_window", "gzip", 10_000, true),
+            ("chat_get_conversations", "gzip", 10_000, true),
+            ("chat_get_conversations", "gzip", 1, false),
+            ("mobile_catalog", "gzip", 10_000, true),
+            ("mobile_catalog", "gzip", 50, false),
+            ("mobile_catalog", "gzip;q=0", 10_000, false),
+            ("get_settings", "gzip", 10_000, false),
+        ] {
+            let args = json!({ "catalog": "model-name".repeat(count) });
+            let response = fixture
+                .post("/api/v1/rpc", &device)
+                .header(header::ACCEPT_ENCODING, encoding)
+                .json(&json!({ "cmd": cmd, "args": args }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+            assert_eq!(
+                response.headers().contains_key(header::CONTENT_ENCODING),
+                compressed
+            );
+            let body = response.bytes().await.unwrap();
+            let decoded = if compressed {
+                assert!(body.len() < 10_000);
+                let mut data = Vec::new();
+                flate2::read::GzDecoder::new(body.as_ref())
+                    .read_to_end(&mut data)
+                    .unwrap();
+                data
+            } else {
+                body.to_vec()
+            };
+            assert_eq!(serde_json::from_slice::<Value>(&decoded).unwrap(), args);
+        }
+    }
+
+    #[tokio::test]
     async fn rpc_checks_auth_and_origin_and_preserves_json_and_raw_results() {
         let fixture = Fixture::start(None).await;
         let path = "/api/v1/rpc";
@@ -3227,6 +3339,81 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn workspace_watch_is_scoped_to_the_socket_and_rechecks_access() {
+        use crate::chat::{
+            storage,
+            types::{ChatProject, ChatProjectIndex},
+        };
+        let fixture = Fixture::start_with_app(None, true).await;
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        let mut index = ChatProjectIndex {
+            projects: vec![ChatProject {
+                id: "p".into(),
+                name: "project".into(),
+                root_path: Some(root.to_string_lossy().into_owned()),
+                description: None,
+                color: None,
+                created_at: 0,
+                updated_at: 0,
+            }],
+        };
+        storage::save_project_index(&fixture.app, &index).unwrap();
+        let token = fixture.device().await;
+        async fn send(socket: &mut ClientSocket, data: Value) {
+            socket
+                .send(WsMessage::Text(data.to_string().into()))
+                .await
+                .unwrap();
+        }
+        let mut one = fixture
+            .connect(&fixture.ticket(&token).await, None)
+            .await
+            .unwrap();
+        let mut two = fixture
+            .connect(&fixture.ticket(&token).await, None)
+            .await
+            .unwrap();
+        for (id, socket) in [(1, &mut one), (2, &mut two)] {
+            assert_eq!(frame(socket).await["workspaceWatch"], true);
+            send(
+                socket,
+                json!({"type":"workspace_watch","id":id,"workdir":root,"paths":["src"]}),
+            )
+            .await;
+            assert_eq!(
+                frame(socket).await,
+                json!({"type":"workspace_activity","id":id,"state":"ready"})
+            );
+        }
+        send(&mut one, json!({"type":"workspace_unwatch"})).await;
+        send(&mut one, json!({"type":"ping","ts":12})).await;
+        assert_eq!(frame(&mut one).await["ts"], 12);
+        std::fs::write(root.join("src/test.txt"), "changed").unwrap();
+        assert_eq!(
+            frame(&mut two).await,
+            json!({"type":"workspace_activity","id":2,"state":"changed"})
+        );
+        send(
+            &mut one,
+            json!({"type":"workspace_watch","id":3,"workdir":root,"paths":["../other"]}),
+        )
+        .await;
+        assert_eq!(
+            frame(&mut one).await,
+            json!({"type":"workspace_activity","id":3,"state":"unavailable"})
+        );
+        index.projects.clear();
+        storage::save_project_index(&fixture.app, &index).unwrap();
+        std::fs::write(root.join("src/next.txt"), "next").unwrap();
+        assert_eq!(
+            frame(&mut two).await,
+            json!({"type":"workspace_activity","id":2,"state":"unavailable"})
+        );
     }
 
     #[tokio::test]
@@ -3540,6 +3727,10 @@ mod tests {
     #[test]
     fn event_allowlist_accepts_mcp_server_state_and_rejects_typo() {
         assert!(event_allowed("mcp-server-state"));
+        assert!(!event_allowed("workspace:activity"));
+        assert!(event_allowed("external-agents-updated"));
+        assert!(event_allowed("external-cli-account-updated"));
+        assert!(!event_allowed("external-cli-install"));
         assert!(event_allowed("device-notifications-changed"));
         assert!(!event_allowed("device-notification-open"));
         assert!(!event_allowed("mcp-server-state-changed"));

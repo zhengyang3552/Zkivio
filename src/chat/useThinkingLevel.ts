@@ -1,4 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
+import { peekSettingsSnapshot, subscribeSettingsSnapshot } from '../api/settingsCache'
+import { environmentReadScope, environmentView, subscribeReadScope } from '../api/environmentView'
 import { api, type ThinkingCapabilities } from '../api/tauri'
 import { useModelDatabase } from '../data/useModelDatabase'
 import type { ThinkingLevel } from './types'
@@ -16,6 +18,22 @@ const LABELS: Record<string, string> = {
 const DEFAULT_LEVEL: ThinkingLevel = 'high'
 // 未取到模型能力时的安全兜底（全模型通用子集）。
 const FALLBACK_LEVELS = ['low', 'medium', 'high']
+
+// Provider overrides can change the supported levels even when the model ID is unchanged.
+function hostVersion() {
+  const version = peekSettingsSnapshot()?.version
+  return version ? JSON.stringify([version.epoch, version.revision]) : null
+}
+
+const pending = new Map<string, Promise<ThinkingCapabilities>>()
+function readCapabilities(key: string, model: string, provider: string) {
+  // Only share overlapping calls. A previous visit may supply a label, never a write decision.
+  const request = pending.get(key)
+  if (request) return request
+  const next = api.thinkingCapabilitiesForModel(model, provider).finally(() => pending.delete(key))
+  pending.set(key, next)
+  return next
+}
 
 export interface ThinkingLevelOption {
   value: ThinkingLevel
@@ -54,12 +72,13 @@ export function useThinkingLevel({
   lang: 'zh' | 'en'
 }): ThinkingLevelState {
   const { revision } = useModelDatabase()
-  const capabilityKey = JSON.stringify([currentProviderId, currentModel, revision])
-  const cacheRef = useRef<Map<string, ThinkingCapabilities>>(new Map())
+  const session = useSyncExternalStore(subscribeReadScope, environmentReadScope)
+  const version = useSyncExternalStore(subscribeSettingsSnapshot, hostVersion)
+  const capabilityKey = JSON.stringify([session, environmentView().revision, version, currentProviderId, currentModel, revision])
   const [snapshot, setSnapshot] = useState<{ key: string; capabilities: ThinkingCapabilities } | null>(null)
-  const cachedCapabilities = snapshot?.key === capabilityKey
-    ? snapshot.capabilities
-    : cacheRef.current.get(capabilityKey)
+  // Drop the previous answer even if the intermediate model never replies (A → B → A).
+  if (snapshot && (!enabled || snapshot.key !== capabilityKey)) setSnapshot(null)
+  const cachedCapabilities = enabled && snapshot?.key === capabilityKey ? snapshot.capabilities : undefined
   const loaded = cachedCapabilities !== undefined
   const { levels, offMode } = cachedCapabilities ?? { levels: FALLBACK_LEVELS, offMode: 'unknown' as const }
 
@@ -69,14 +88,12 @@ export function useThinkingLevel({
     void (async () => {
       if (!currentModel) {
         const fallback: ThinkingCapabilities = { levels: FALLBACK_LEVELS, offMode: 'unknown' }
-        cacheRef.current.set(capabilityKey, fallback)
         setSnapshot({ key: capabilityKey, capabilities: fallback })
         return
       }
       try {
-        const capabilities = await api.thinkingCapabilitiesForModel(currentModel, currentProviderId)
-        if (alive) {
-          cacheRef.current.set(capabilityKey, capabilities)
+        const capabilities = await readCapabilities(capabilityKey, currentModel, currentProviderId)
+        if (alive && session === environmentReadScope()) {
           setSnapshot({ key: capabilityKey, capabilities })
         }
       } catch {
@@ -84,7 +101,7 @@ export function useThinkingLevel({
       }
     })()
     return () => { alive = false }
-  }, [enabled, capabilityKey, currentProviderId, currentModel])
+  }, [enabled, capabilityKey, currentProviderId, currentModel, session])
 
   // null（未显式设置）按默认档处理；存的档若不在当前模型的支持列表里（换模型最常见：
   // 在 gpt-5.6 选了 xhigh 再切回 gpt-5）就地收敛，UI 永远高亮一个真实存在的等级。
@@ -97,8 +114,9 @@ export function useThinkingLevel({
 
   // 收敛结果要落盘，否则按钮显示 High、请求却仍按存着的 xhigh 发出去，直接吃 provider 的 400。
   useEffect(() => {
-    if (enabled && loaded && levels.length > 0 && effective !== (value ?? DEFAULT_LEVEL)) onChange(effective)
-  }, [enabled, effective, loaded, value, levels, onChange])
+    if (!enabled || !currentModel || !loaded || session !== environmentReadScope() || version !== hostVersion()) return
+    if (levels.length > 0 && effective !== (value ?? DEFAULT_LEVEL)) onChange(effective)
+  }, [enabled, effective, loaded, value, levels, onChange, session, currentModel, version])
 
   const options = useMemo<ThinkingLevelOption[]>(
     () => [

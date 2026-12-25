@@ -11,7 +11,7 @@ export function matchesTarget(id: string, { prepared }: EnvironmentRpcSession): 
 }
 
 const workbenchReads = new Set([
-  'chat_search_conversations', 'chat_get_projects', 'chat_get_sets', 'chat_get_conversations', 'bots_get_snapshot', 'scheduled_tasks_snapshot',
+  'chat_search_conversations', 'chat_get_conversation_pins', 'chat_get_projects', 'chat_get_sets', 'chat_get_conversations', 'bots_get_snapshot', 'scheduled_tasks_snapshot',
   'market_snapshot', 'device_pending_interactions', 'chat_get_conversation_window', 'device_notifications', 'device_push_key',
 ])
 

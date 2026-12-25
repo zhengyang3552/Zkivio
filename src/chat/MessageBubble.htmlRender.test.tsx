@@ -1,7 +1,9 @@
-import { fireEvent, render, screen } from '@testing-library/react'
+import { act, fireEvent, render, screen } from '@testing-library/react'
 import { convertFileSrc } from '@tauri-apps/api/core'
 import type * as TauriCore from '@tauri-apps/api/core'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import * as runtime from '../environment-runtime/public/index'
+import { selectEnvironmentView } from '../api/environmentView'
 import { api } from '../api/tauri'
 import { MessageBubble } from './MessageBubble'
 import type { ChatMessage } from './types'
@@ -31,6 +33,34 @@ const message: ChatMessage = {
 afterEach(() => vi.restoreAllMocks())
 
 describe('HTML render timeline', () => {
+  it('shows text while a mounted remote page is waiting for its signed URL', async () => {
+    vi.mocked(convertFileSrc).mockReturnValueOnce('')
+    let finish!: (url: string) => void
+    const sign = vi.spyOn(runtime, 'resolveSignedEnvironmentAssetUrl')
+      .mockImplementation(() => new Promise(resolve => { finish = resolve }))
+    render(<MessageBubble message={message} conversationId="conv_1" />)
+    expect(screen.getByText('Final answer')).toBeVisible()
+    expect(screen.queryByTitle('Interactive chart')).toBeNull()
+    expect(sign).toHaveBeenCalledWith('render/conv_1/' + attachmentId, { protocol: 'kivio-preview' })
+    finish('https://test.invalid/preview?proof=test')
+    expect(await screen.findByTitle('Interactive chart')).toHaveAttribute('src', expect.stringContaining('proof=test'))
+  })
+
+  it('replaces a mounted page signature after reconnecting to the same host', async () => {
+    selectEnvironmentView('win', false, {})
+    vi.mocked(convertFileSrc).mockReturnValueOnce('https://test.invalid/preview?proof=first')
+      .mockReturnValueOnce('https://test.invalid/preview?proof=second')
+    const view = render(<MessageBubble message={message} conversationId="conv_1" />)
+    try {
+      expect(screen.getByTitle('Interactive chart')).toHaveAttribute('src', expect.stringContaining('proof=first'))
+      act(() => selectEnvironmentView('win', false, {}))
+      expect(screen.getByTitle('Interactive chart')).toHaveAttribute('src', expect.stringContaining('proof=second'))
+    } finally {
+      view.unmount()
+      selectEnvironmentView('', true)
+    }
+  })
+
   it('shows completed external CLI pages outside Work at their timeline position', () => {
     const open = vi.spyOn(api, 'openHtmlRender').mockResolvedValue()
     const { container } = render(<MessageBubble message={message} conversationId="conv_1" />)

@@ -246,7 +246,10 @@ textarea::-webkit-resizer {
 
 
 /* Tailwind preflight 把所有元素 margin 清零，原生模态 <dialog> 失去 margin:auto 居中，
-   会贴在窗口左上角。所有 <dialog class="kv-modal">（确认框、作品重命名等）在这里补回。 */
+   会贴在窗口左上角。所有 <dialog class="kv-modal">（确认框、作品重命名等）在这里补回。
+   注意：showModal() 下的 <dialog> 带 UA 的 height: fit-content，若直接设为纵向 flex 且无固定 height，
+   其伸缩子项须使用 flex-basis: auto（flex-auto / flex: 1 1 auto + min-height: 0），不可用 flex-basis: 0%，
+   否则 macOS WKWebView 会将子项主轴尺寸解析为 0px。 */
 dialog.kv-modal {
   margin: auto;
 }

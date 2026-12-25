@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>启用 iMessage 渠道后，Kivio 需要控制「信息」App，才能发送 Bot 的回复和附件。</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Kivio 在语音编排通话时使用麦克风。</string>
 </dict>

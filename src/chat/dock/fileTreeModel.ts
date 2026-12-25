@@ -107,23 +107,48 @@ export function applyListResponse(
   nodes: FileTreeNodes,
   path: string,
   entries: DockFsEntry[],
+  expanded?: ReadonlyArray<{ path: string; entries: DockFsEntry[] }>,
+  onMerged?: (path: string) => void,
 ): FileTreeNodes {
+  let next = mergeDirectory(nodes, path, entries, nodes)
+  if (!expanded?.length || path !== ROOT_PATH) return next
+  const completed = new Set([ROOT_PATH])
+  for (const dir of expanded) {
+    const parent = parentDirOf(dir.path)
+    if (completed.has(dir.path) || !completed.has(parent) || next[dir.path]?.kind !== 'dir' ||
+      !next[parent].children.includes(dir.path) ||
+      !dir.entries.every(entry => parentDirOf(entry.path) === dir.path)) continue
+    next = mergeDirectory(next, dir.path, dir.entries, nodes)
+    completed.add(dir.path)
+    onMerged?.(dir.path)
+  }
+  return next
+}
+
+// All changed directories in this response share one private copy. A parked
+// or currently displayed snapshot must remain untouched.
+function mergeDirectory(nodes: FileTreeNodes, path: string, entries: DockFsEntry[], original: FileTreeNodes) {
   const parent = nodes[path]
-  if (!parent) return nodes
+  if (parent?.kind !== 'dir') return nodes
 
   const sorted = sortEntries(entries)
   const nextChildren: string[] = []
-  const nextNodes: FileTreeNodes = { ...nodes }
-  let childrenChanged = false
+  // An unchanged poll should never copy the entire worktree for each directory.
+  let nextNodes: FileTreeNodes | undefined
+  const writable = () => nextNodes ??= nodes === original ? { ...nodes } : nodes
 
   for (const entry of sorted) {
     nextChildren.push(entry.path)
     const existing = nodes[entry.path]
-    if (existing && existing.kind === entry.kind) {
-      nextNodes[entry.path] = existing
-    } else {
-      nextNodes[entry.path] = createChildNode(entry)
-      childrenChanged = true
+    if (existing?.kind !== entry.kind || existing.hidden !== entry.hidden) {
+      const updated = writable()
+      if (existing?.kind === 'dir' && entry.kind !== 'dir') {
+        const replaced: string[] = []
+        collectSubtreePaths(nodes, entry.path, replaced)
+        for (const old of replaced) delete updated[old]
+      }
+      updated[entry.path] = existing?.kind === entry.kind
+        ? { ...existing, hidden: entry.hidden } : createChildNode(entry)
     }
   }
 
@@ -133,12 +158,12 @@ export function applyListResponse(
     if (nextChildSet.has(oldChild)) continue
     const doomed: string[] = []
     collectSubtreePaths(nodes, oldChild, doomed)
-    for (const doomedPath of doomed) delete nextNodes[doomedPath]
-    childrenChanged = true
+    const updated = writable()
+    for (const doomedPath of doomed) delete updated[doomedPath]
   }
 
   const parentUnchanged =
-    !childrenChanged &&
+    !nextNodes &&
     parent.loaded &&
     !parent.loading &&
     !parent.error &&
@@ -146,14 +171,15 @@ export function applyListResponse(
 
   if (parentUnchanged) return nodes
 
-  nextNodes[path] = {
+  const result = writable()
+  result[path] = {
     ...parent,
     children: nextChildren,
     loaded: true,
     loading: false,
     error: null,
   }
-  return nextNodes
+  return result
 }
 
 /** 标记某目录加载中 / 加载失败（供 hook 在请求前后打点）。 */

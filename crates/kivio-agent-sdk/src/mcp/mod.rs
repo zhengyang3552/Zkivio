@@ -31,7 +31,8 @@ mod resources;
 mod result;
 mod types;
 pub use conn::{
-    is_method_not_found, is_oauth_error, HANDSHAKE_TIMEOUT, LIST_TOOLS_TIMEOUT, PING_TIMEOUT,
+    is_method_not_found, is_oauth_error, is_oauth_refreshable_error, HANDSHAKE_TIMEOUT,
+    LIST_TOOLS_TIMEOUT, PING_TIMEOUT,
 };
 pub use registry::{
     compact_mcp_tool_id, mcp_tool_definition, sanitize_openai_tool_name, wire_mcp_tool_id,
@@ -186,6 +187,24 @@ impl McpClient {
             || self.peer.is_transport_closed()
     }
 
+    /// True while at least one request is in flight or a resource subscription is active.
+    /// Used by the idle reaper so long-running stdio calls/subscriptions are not evicted mid-flight.
+    pub fn has_active_work(&self) -> bool {
+        let in_flight = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_flight
+            > 0;
+        if in_flight {
+            return true;
+        }
+        match self.resource_subscriptions.try_lock() {
+            Ok(subs) => !subs.is_empty(),
+            Err(_) => true,
+        }
+    }
+
     pub fn child_pid(&self) -> Option<u32> {
         self.child_pid
     }
@@ -264,7 +283,7 @@ impl McpClient {
                         .map_err(|e| self.redact(format!("Invalid MCP tool: {e}")))?,
                 );
             }
-            cursor = page.next_cursor;
+            cursor = page.next_cursor.filter(|value| !value.is_empty());
             if cursor.is_none() {
                 *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(ToolCache {
                     revision,
@@ -385,9 +404,16 @@ impl McpClient {
                 biased;
                 response = &mut handle.rx => {
                     return response.unwrap_or(Err(rmcp::ServiceError::TransportClosed))
-                        .map_err(|e| McpCallFailure {
-                            message: self.redact(conn::classify_error("request", &e)),
-                            replay_safe: false,
+                        .map_err(|e| {
+                            let classified = conn::classify_error("request", &e);
+                            // HTTP 401 AuthRequired happens inside `transport.send()` before the
+                            // server invokes the tool, so refreshing OAuth and replaying is safe.
+                            let replay_safe = matches!(&e, rmcp::ServiceError::TransportSend(_))
+                                && conn::is_oauth_refreshable_error(&classified);
+                            McpCallFailure {
+                                message: self.redact(classified),
+                                replay_safe,
+                            }
                         });
                 }
                 _ = &mut closing => break "connection closed",
@@ -511,62 +537,136 @@ impl Drop for InFlight<'_> {
     }
 }
 
+fn key_looks_sensitive(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    [
+        "token",
+        "secret",
+        "key",
+        "auth",
+        "password",
+        "passwd",
+        "cookie",
+        "credential",
+        "bearer",
+        "session",
+        "jwt",
+        "pat",
+        "private",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn should_redact_value(key: &str, value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if key_looks_sensitive(key) {
+        trimmed.len() >= 3
+    } else {
+        trimmed.len() >= 8
+    }
+}
+
 fn configured_secrets(config: &McpClientConfig) -> Vec<String> {
-    let values = match &config.transport {
-        McpTransport::Stdio { env, .. } => env,
-        McpTransport::StreamableHttp { headers, .. } => headers,
-    };
-    let mut secrets: Vec<_> = values.values().filter(|v| !v.is_empty()).cloned().collect();
-    if let McpTransport::StreamableHttp { url, headers } = &config.transport {
-        if !url.trim().is_empty() {
-            secrets.push(url.trim().to_owned());
-        }
-        for (name, value) in headers {
-            if !value.trim().is_empty() {
-                secrets.push(value.trim().to_owned());
+    let mut secrets: Vec<String> = Vec::new();
+    match &config.transport {
+        McpTransport::Stdio { env, .. } => {
+            for (name, value) in env {
+                if should_redact_value(name, value) {
+                    secrets.push(value.trim().to_owned());
+                }
             }
-            if name.trim().eq_ignore_ascii_case("authorization") {
-                if let Some((_, credential)) = value.trim().split_once(' ') {
-                    if !credential.trim().is_empty() {
-                        secrets.push(credential.trim().to_owned());
+        }
+        McpTransport::StreamableHttp { url, headers } => {
+            for (name, value) in headers {
+                if should_redact_value(name, value) {
+                    secrets.push(value.trim().to_owned());
+                }
+                if name.trim().eq_ignore_ascii_case("authorization") {
+                    if let Some((_, credential)) = value.trim().split_once(' ') {
+                        let cred = credential.trim();
+                        if cred.len() >= 3 {
+                            secrets.push(cred.to_owned());
+                        }
+                    }
+                }
+            }
+            if let Ok(parsed) = reqwest::Url::parse(url) {
+                let has_url_secret = !parsed.username().is_empty()
+                    || parsed.password().is_some_and(|p| !p.is_empty())
+                    || parsed
+                        .query_pairs()
+                        .any(|(k, v)| should_redact_value(&k, &v));
+                if has_url_secret {
+                    if !url.trim().is_empty() {
+                        secrets.push(url.trim().to_owned());
+                    }
+                    secrets.push(parsed.as_str().to_owned());
+                }
+                if parsed.username().len() >= 3 {
+                    secrets.push(parsed.username().to_owned());
+                }
+                if let Some(password) = parsed.password().filter(|value| value.len() >= 3) {
+                    secrets.push(password.to_owned());
+                }
+                for (key, value) in parsed.query_pairs() {
+                    if should_redact_value(&key, &value) {
+                        secrets.push(value.into_owned());
+                    }
+                }
+                for pair in parsed
+                    .query()
+                    .into_iter()
+                    .flat_map(|query| query.split('&'))
+                {
+                    if let Some((key, value)) = pair.split_once('=') {
+                        if should_redact_value(key, value) {
+                            secrets.push(value.to_owned());
+                        }
                     }
                 }
             }
         }
-        if let Ok(url) = reqwest::Url::parse(url) {
-            secrets.push(url.as_str().to_owned());
-            if !url.username().is_empty() {
-                secrets.push(url.username().to_owned());
-            }
-            if let Some(password) = url.password().filter(|value| !value.is_empty()) {
-                secrets.push(password.to_owned());
-            }
-            secrets.extend(
-                url.query_pairs()
-                    .filter(|(_, value)| !value.is_empty())
-                    .map(|(_, value)| value.into_owned()),
-            );
-            secrets.extend(
-                url.query()
-                    .into_iter()
-                    .flat_map(|query| query.split('&'))
-                    .filter_map(|pair| {
-                        let (_, value) = pair.split_once('=')?;
-                        (!value.is_empty()).then(|| value.to_owned())
-                    }),
-            );
-        }
     }
     // Longer values first prevent a shorter credential from exposing its suffix.
-    secrets.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    secrets.dedup();
     secrets
 }
 
-fn redact(mut message: String, secrets: &[String]) -> String {
-    for secret in secrets {
-        message = message.replace(secret, "[redacted]");
+/// Single-pass left-to-right redaction so replacement text `"[redacted]"` is never
+/// re-matched by shorter secrets (preventing exponential expansion).
+fn redact(message: String, secrets: &[String]) -> String {
+    if secrets.is_empty() || message.is_empty() {
+        return message;
     }
-    message
+    let bytes = message.as_bytes();
+    let mut out = String::with_capacity(message.len());
+    let mut pos = 0;
+    let mut last_copied = 0;
+    while pos < bytes.len() {
+        if let Some(matched) = secrets
+            .iter()
+            .find(|s| !s.is_empty() && bytes[pos..].starts_with(s.as_bytes()))
+        {
+            out.push_str(&message[last_copied..pos]);
+            out.push_str("[redacted]");
+            pos += matched.len();
+            last_copied = pos;
+        } else {
+            // Advance by one UTF-8 character boundary.
+            let ch_len = message[pos..].chars().next().map_or(1, char::len_utf8);
+            pos += ch_len;
+        }
+    }
+    if last_copied == 0 {
+        return message;
+    }
+    out.push_str(&message[last_copied..]);
+    out
 }
 
 #[cfg(test)]
@@ -623,5 +723,25 @@ mod tests {
             "[redacted] [redacted]"
         );
         assert!(!format!("{config:?}").contains("secret"));
+    }
+
+    #[test]
+    fn redaction_ignores_short_non_secret_env_and_never_reexpands() {
+        let config = McpClientConfig {
+            transport: McpTransport::Stdio {
+                command: "server".into(),
+                args: Vec::new(),
+                cwd: None,
+                env: HashMap::from([
+                    ("PYTHONUNBUFFERED".into(), "1".into()),
+                    ("DEBUG".into(), "true".into()),
+                    ("TOKEN_A".into(), "red".into()),
+                    ("TOKEN_B".into(), "act".into()),
+                ]),
+            },
+        };
+        let secrets = configured_secrets(&config);
+        let msg = redact("HTTP 401 -32601 red act".into(), &secrets);
+        assert_eq!(msg, "HTTP 401 -32601 [redacted] [redacted]");
     }
 }

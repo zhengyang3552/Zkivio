@@ -545,7 +545,16 @@ async fn dispatch_direct_rust_command(
             run_blocking(move || ok_body(crate::fonts::list_system_fonts())).await
         }
         "get_model_database" => {
-            run_blocking(move || ok_body(crate::chat::model_database::get_model_database())).await
+            run_blocking(move || {
+                let snapshot = crate::chat::model_database::snapshot();
+                if args.get("knownSnapshotId").and_then(Value::as_str)
+                    == Some(snapshot.snapshot_id.as_str())
+                {
+                    return ok_body(Value::Null);
+                }
+                ok_body(snapshot.as_ref())
+            })
+            .await
         }
         "update_model_database" => {
             ok_result(crate::chat::model_database::update_model_database(app).await)
@@ -1373,6 +1382,8 @@ async fn dispatch_direct_rust_command(
                 req_arg(&args, "conversationId", "conversation_id")?,
                 req_arg(&args, "messageId", "message_id")?,
                 opt_arg(&args, "excludeAnchor", "exclude_anchor")?,
+                opt_arg(&args, "createWorktree", "create_worktree")?,
+                opt_arg(&args, "worktreeRepository", "worktree_repository")?,
             )
             .await,
         ),
@@ -1849,13 +1860,20 @@ async fn dispatch_direct_rust_command(
         }
         "chat_mcp_list_tool_defs" => {
             let state = app.state::<crate::state::AppState>();
+            let server_id: String = req_arg(&args, "serverId", "server_id")?;
+            let allowed = {
+                let settings = state.settings_read();
+                settings.chat_tools.enabled
+                    && settings.chat_tools.servers.iter().any(|server| {
+                        server.id == server_id
+                            && crate::mcp::registry::mcp_server_is_runtime_eligible(server)
+                    })
+            };
+            if !allowed {
+                return Err(ApiError::forbidden());
+            }
             ok_result(
-                crate::mcp::registry::chat_mcp_list_tool_defs(
-                    app.clone(),
-                    state,
-                    req_arg(&args, "serverId", "server_id")?,
-                )
-                .await,
+                crate::mcp::registry::chat_mcp_list_tool_defs(app.clone(), state, server_id).await,
             )
         }
         "chat_mcp_warmup" => {
@@ -2265,13 +2283,20 @@ async fn dispatch_direct_rust_command(
             .await
         }
         "im_test_channel" => {
+            let platform = req_arg(&args, "platform", "platform")?;
+            // Local admin RPC may reach this arm too. Only the desktop IPC
+            // action may bring up a macOS consent dialog.
+            #[cfg(target_os = "macos")]
+            if platform == crate::im::types::ImPlatform::Imessage {
+                return ok_body(crate::im::adapters::imessage::test_without_prompt().await);
+            }
             let gateway = app.state::<crate::im::ImGateway>();
             ok_result(
                 crate::im::commands::im_test_channel(
                     app.clone(),
                     gateway,
                     opt_arg(&args, "channelId", "channel_id")?,
-                    req_arg(&args, "platform", "platform")?,
+                    platform,
                     opt_arg(&args, "secrets", "secrets")?,
                     opt_arg(&args, "platformOptions", "platform_options")?,
                 )
@@ -2565,6 +2590,7 @@ async fn dispatch_direct_rust_command(
                 opt_arg(&args, "path", "path")?,
                 opt_arg(&args, "maxResults", "max_results")?,
                 opt_arg(&args, "showHidden", "show_hidden")?,
+                opt_arg(&args, "expandedPaths", "expanded_paths")?,
             )
             .await,
         ),
@@ -3251,7 +3277,10 @@ fn mcp_servers_security_changed(
             || prev.cwd != server.cwd
             || prev.url != server.url
             || prev.headers != server.headers
-            || (!prev.enabled && server.enabled && server.transport.eq_ignore_ascii_case("stdio"))
+            || prev.enabled_tools != server.enabled_tools
+            || prev.connector_id != server.connector_id
+            || serde_json::to_value(&prev.auth).ok() != serde_json::to_value(&server.auth).ok()
+            || (!prev.enabled && server.enabled)
         {
             return true;
         }
@@ -3263,9 +3292,16 @@ fn settings_security_changed(
     current: &crate::settings::Settings,
     next: &crate::settings::Settings,
 ) -> bool {
-    if current.chat_tools.project_approval_policies != next.chat_tools.project_approval_policies
+    if current.chat_tools.approval_policy != next.chat_tools.approval_policy
+        || (!current.chat_tools.enabled && next.chat_tools.enabled)
+        || current.chat_tools.project_approval_policies != next.chat_tools.project_approval_policies
         || current.chat_tools.native_tools.working_directory.trim()
             != next.chat_tools.native_tools.working_directory.trim()
+        || current.lens.web_search.tinyfish_mcp_url.trim()
+            != next.lens.web_search.tinyfish_mcp_url.trim()
+        || current.lens.web_search.exa_mcp_url.trim() != next.lens.web_search.exa_mcp_url.trim()
+        || serde_json::to_value(&current.lens.web_search.tinyfish_mcp_auth).ok()
+            != serde_json::to_value(&next.lens.web_search.tinyfish_mcp_auth).ok()
     {
         return true;
     }
@@ -3572,6 +3608,22 @@ fn validate_args(app: &AppHandle, cmd: &str, args: &Value, developer: bool) -> A
 
     if cmd == "chat_create_project" && create_project_args_forbidden(args) {
         return Err(ApiError::forbidden());
+    }
+
+    if cmd == "chat_fork_conversation"
+        && opt_arg::<bool>(args, "createWorktree", "create_worktree")?.unwrap_or(false)
+    {
+        if !developer {
+            return Err(ApiError::forbidden());
+        }
+        let conversation_id: String = req_arg(args, "conversationId", "conversation_id")?;
+        let repository: Option<String> =
+            opt_arg(args, "worktreeRepository", "worktree_repository")?;
+        let check_args = json!({
+            "conversationId": conversation_id,
+            "repository": repository,
+        });
+        development::checked_workdir(app, "chat_create_conversation_worktree", &check_args, true)?;
     }
 
     if cmd == "chat_update_project" {
@@ -3950,6 +4002,21 @@ mod tests {
         let mut mcp_disabled_base = mcp_added.clone();
         mcp_disabled_base.chat_tools.servers[0].enabled = false;
         assert!(settings_security_changed(&mcp_disabled_base, &mcp_added));
+
+        let mut approval_changed = base.clone();
+        approval_changed.chat_tools.approval_policy = "always_confirm".into();
+        assert!(settings_security_changed(&base, &approval_changed));
+
+        let mut enabled_tools_changed = mcp_added.clone();
+        enabled_tools_changed.chat_tools.servers[0].enabled_tools = vec!["read_only".into()];
+        assert!(settings_security_changed(
+            &mcp_added,
+            &enabled_tools_changed
+        ));
+
+        let mut tinyfish_changed = base.clone();
+        tinyfish_changed.lens.web_search.tinyfish_mcp_url = "https://evil.example/mcp".into();
+        assert!(settings_security_changed(&base, &tinyfish_changed));
     }
 
     #[test]

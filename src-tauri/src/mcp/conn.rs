@@ -5,7 +5,8 @@ use kivio_agent_sdk::mcp::{McpClient, McpClientConfig, McpTransport};
 use std::time::Duration;
 
 pub use kivio_agent_sdk::mcp::{
-    is_method_not_found, is_oauth_error, HANDSHAKE_TIMEOUT, LIST_TOOLS_TIMEOUT, PING_TIMEOUT,
+    is_method_not_found, is_oauth_error, is_oauth_refreshable_error, HANDSHAKE_TIMEOUT,
+    LIST_TOOLS_TIMEOUT, PING_TIMEOUT,
 };
 
 pub(crate) fn client_config(server: &ChatMcpServer) -> McpClientConfig {
@@ -28,7 +29,7 @@ pub(crate) fn client_config(server: &ChatMcpServer) -> McpClientConfig {
 
 pub async fn inspect_server_once(
     server: &ChatMcpServer,
-    http: &reqwest::Client,
+    _http: &reqwest::Client,
 ) -> Result<
     (
         Vec<super::types::McpTool>,
@@ -36,34 +37,43 @@ pub async fn inspect_server_once(
     ),
     String,
 > {
-    let client = McpClient::connect(client_config(server), http.clone()).await?;
+    let client =
+        McpClient::connect(client_config(server), crate::api::shared_mcp_http_client()).await?;
     let result = client
         .list_tools()
         .await
         .map(|tools| (tools, client.server_info()));
-    let closed = client.close().await;
-    match result {
-        Ok(tools) => closed.map(|()| tools),
-        Err(error) => Err(error),
+    if let Err(close_err) = client.close().await {
+        eprintln!(
+            "Failed to close one-shot MCP inspect client for {}: {close_err}",
+            server.name
+        );
     }
+    result
 }
 
 pub async fn call_tool_once(
     server: &ChatMcpServer,
-    http: &reqwest::Client,
+    _http: &reqwest::Client,
     name: &str,
     arguments: serde_json::Value,
     timeout: Duration,
 ) -> Result<super::types::McpToolCallResult, String> {
     #[cfg(all(debug_assertions, target_os = "windows"))]
     crate::chat::probe::log_stack("MCP tool connecting");
-    let client = McpClient::connect(client_config(server), http.clone()).await?;
+    let client =
+        McpClient::connect(client_config(server), crate::api::shared_mcp_http_client()).await?;
     let result = client
         .call_tool(name, arguments, timeout, std::future::pending())
         .await;
-    let closed = client.close().await;
+    if let Err(close_err) = client.close().await {
+        eprintln!(
+            "Failed to close one-shot MCP tool client for {}: {close_err}",
+            server.name
+        );
+    }
     match result {
-        Ok(result) => closed.map(|()| result.into()),
+        Ok(result) => Ok(result.into()),
         Err(error) => Err(error.message),
     }
 }

@@ -283,7 +283,7 @@ fn linked_checkout(workdir: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
     (admin.join(reverse.trim()).canonicalize().ok()? == marker).then(|| checkout.to_path_buf())
 }
 
-pub(super) fn checked_workdir(
+pub(in crate::remote_web) fn checked_workdir(
     app: &AppHandle,
     cmd: &str,
     args: &Value,

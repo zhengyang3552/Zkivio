@@ -532,3 +532,115 @@ describe('ConversationList title display', () => {
     expect(onRename).not.toHaveBeenCalled()
   })
 })
+
+describe('ConversationList forked conversation tree', () => {
+  const parent: ConversationListItem = {
+    ...conversation,
+    id: 'parent-1',
+    title: '主对话',
+    updated_at: 1000,
+  }
+  const branch1: ConversationListItem = {
+    ...conversation,
+    id: 'branch-1',
+    title: '分支对话1（分支）',
+    updated_at: 1100,
+    forked_from: { conversation_id: 'parent-1', title: '主对话' },
+    worktree: { path: '/repo-worktrees/kivio-1', branch: 'kivio/11111111' },
+  }
+  const branch2: ConversationListItem = {
+    ...conversation,
+    id: 'branch-2',
+    title: '分支对话2（分支）',
+    updated_at: 1050,
+    forked_from: { conversation_id: 'branch-1', title: '分支对话1' },
+  }
+
+  it('nests forked conversations under their root and toggles expansion via chevron', async () => {
+    const user = userEvent.setup()
+    const { container } = render(
+      <ConversationList
+        {...listProps}
+        reorder={{ scopeId: 'proj-1', draggingId: null, startDrag: vi.fn() }}
+        conversations={[parent, branch1, branch2]}
+      />,
+    )
+
+    const toggle = screen.getByRole('button', { name: '展开分支对话' })
+    expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    expect(toggle).toHaveTextContent('2')
+
+    const collapseEl = container.querySelector('.kv-fork-collapse')
+    expect(collapseEl).not.toHaveClass('is-open')
+
+    // 只有顶层分组带 data-reorder-conv，嵌套分支不参与顶层拖拽计数。
+    expect(container.querySelectorAll('[data-reorder-conv]')).toHaveLength(1)
+    expect(container.querySelectorAll('[data-nested-fork]')).toHaveLength(2)
+
+    await user.click(toggle)
+    expect(screen.getByRole('button', { name: '收起分支对话' })).toHaveAttribute('aria-expanded', 'true')
+    expect(collapseEl).toHaveClass('is-open')
+    expect(screen.getByRole('button', { name: /分支对话1/ })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /分支对话2/ })).toBeInTheDocument()
+  })
+
+  it('auto-expands the parent when an active nested branch is selected, and respects manual collapse', async () => {
+    const user = userEvent.setup()
+    const { container, rerender } = render(
+      <ConversationList
+        {...listProps}
+        conversations={[parent, branch1, branch2]}
+        currentConversationId="parent-1"
+      />,
+    )
+
+    expect(container.querySelector('.kv-fork-collapse')).not.toHaveClass('is-open')
+
+    rerender(
+      <ConversationList
+        {...listProps}
+        conversations={[parent, branch1, branch2]}
+        currentConversationId="branch-1"
+      />,
+    )
+    expect(container.querySelector('.kv-fork-collapse')).toHaveClass('is-open')
+
+    // 用户手动折叠后不应被强行重新展开，且父行应保留激活态提示当前会话位于其内部。
+    await user.click(screen.getByRole('button', { name: '收起分支对话' }))
+    expect(container.querySelector('.kv-fork-collapse')).not.toHaveClass('is-open')
+    const parentRow = screen.getByRole('button', { name: /主对话/ }).closest('.kv-conv-row')
+    expect(parentRow).toHaveClass('is-active')
+  })
+
+  it('bubbles collapsed child running status onto the parent row until expanded', async () => {
+    const user = userEvent.setup()
+    render(
+      <ConversationList
+        {...listProps}
+        conversations={[parent, branch1]}
+        generatingConversationIds={new Set(['branch-1'])}
+      />,
+    )
+
+    const parentRow = screen.getByRole('button', { name: /主对话/ }).closest('.kv-conv-row') as HTMLElement
+    expect(parentRow.querySelector('.kv-run-mark[data-running]')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: '展开分支对话' }))
+    expect(parentRow.querySelector('.kv-run-mark[data-running]')).not.toBeInTheDocument()
+    const childRow = screen.getByRole('button', { name: /分支对话1/ }).closest('.kv-conv-row') as HTMLElement
+    expect(childRow.querySelector('.kv-run-mark[data-running]')).toBeInTheDocument()
+  })
+
+  it('keeps rows flat when groupForks is false', () => {
+    const { container } = render(
+      <ConversationList
+        {...listProps}
+        groupForks={false}
+        conversations={[parent, branch1]}
+      />,
+    )
+
+    expect(container.querySelector('.kv-fork-collapse')).toBeNull()
+    expect(screen.queryByRole('button', { name: '展开分支对话' })).not.toBeInTheDocument()
+  })
+})

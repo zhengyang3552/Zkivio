@@ -18,7 +18,7 @@ use super::steering::{
     follow_up_pending, inject_follow_up_messages, inject_steering_messages, steering_pending,
 };
 use super::synthesis::{synthesis_step, SynthesisCompleted, SynthesisFlow, SynthesisOutcome};
-use super::types::{AgentRunConfig, AgentRunResult};
+use super::types::{AgentRunConfig, AgentRunResult, AgentRunStatus};
 
 /// Immutable per-run environment shared by every loop phase.
 pub(crate) struct LoopEnv<'a> {
@@ -361,19 +361,10 @@ enum Answer {
 }
 
 impl Answer {
-    fn message(&self) -> RuntimeMessage {
+    fn replay_message(&self) -> Option<RuntimeMessage> {
         match self {
-            Self::Planning(output) => RuntimeMessage::model(output.replay_message()),
-            Self::Synthesis(completed) => {
-                completed.generated_message.clone().unwrap_or_else(|| {
-                    RuntimeMessage::model(completed.replay.clone().unwrap_or_else(|| {
-                        super::stop::final_assistant_message(
-                            &completed.response,
-                            completed.response_reasoning.as_deref(),
-                        )
-                    }))
-                })
-            }
+            Self::Planning(output) => Some(RuntimeMessage::model(output.replay_message())),
+            Self::Synthesis(completed) => completed.replay.clone().map(RuntimeMessage::model),
         }
     }
 
@@ -381,19 +372,18 @@ impl Answer {
         let message = match self {
             Self::Planning(output) => RuntimeMessage::model(output.replay_message()),
             Self::Synthesis(completed) => {
+                let Some(message) = completed
+                    .generated_message
+                    .or_else(|| completed.replay.map(RuntimeMessage::model))
+                else {
+                    return;
+                };
                 if let Some(reasoning) = completed.response_reasoning.as_deref() {
                     if !reasoning.trim().is_empty() {
                         state.planning_reasoning_parts.push(reasoning.to_owned());
                     }
                 }
-                completed.generated_message.unwrap_or_else(|| {
-                    RuntimeMessage::model(completed.replay.unwrap_or_else(|| {
-                        super::stop::final_assistant_message(
-                            &completed.response,
-                            completed.response_reasoning.as_deref(),
-                        )
-                    }))
-                })
+                message
             }
         };
         state.history.push(message.clone());
@@ -475,11 +465,14 @@ async fn admit_injections(
     let mut bytes = 0usize;
     // The candidate answer is not in history yet, so sources see one copy that includes it.
     // Every append absorbs the answer first, so this copy is current while the answer is pending.
-    let candidate = answer.as_ref().map(|answer| {
-        let mut history = state.history.clone();
-        history.push(answer.message());
-        history
-    });
+    let candidate = answer
+        .as_ref()
+        .and_then(Answer::replay_message)
+        .map(|message| {
+            let mut history = state.history.clone();
+            history.push(message);
+            history
+        });
     for source in &mut injections.sources {
         if !env.host.control.active() {
             break;
@@ -678,7 +671,16 @@ async fn answer_boundary(
         return Ok(AnswerBoundary::Cancelled(answer.cancel(state)?));
     }
     let mut history = state.history.context().to_vec();
-    history.push(answer.message());
+    // The scheduling hook may continue after a policy notice. Only a real model
+    // reply can enter checkpoints, injection snapshots and subsequent requests.
+    if let Some(message) = answer.replay_message() {
+        history.push(message);
+    } else if let Answer::Synthesis(completed) = &answer {
+        history.push(RuntimeMessage::model(super::stop::final_assistant_message(
+            &completed.response,
+            completed.response_reasoning.as_deref(),
+        )));
+    }
     let decision = tokio::select! {
         biased;
         _ = env.host.control.wait_inactive() => return Ok(AnswerBoundary::Cancelled(answer.cancel(state)?)),
@@ -1031,6 +1033,14 @@ async fn run_agent_loop_inner(
 }
 
 fn record_final_message(result: AgentRunResult, state: &mut RunState) -> AgentRunResult {
+    if result.final_message.is_none()
+        && matches!(
+            result.status,
+            AgentRunStatus::Recovered | AgentRunStatus::CompactionBlocked
+        )
+    {
+        return result;
+    }
     if let Some(final_message) = result.final_message.clone().or_else(|| {
         (!result.content.is_empty() || result.reasoning.is_some()).then(|| {
             super::stop::final_assistant_message(&result.content, result.reasoning.as_deref())

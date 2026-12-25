@@ -1,4 +1,8 @@
-import { executionPreferenceKey } from '../api/environmentView'
+import { desktopProjectModels } from './projectDevelopment'
+import type { ChatConfig } from '../api/tauri'
+import { getSettingsCached } from '../api/settingsCache'
+import { isRemoteWebSession } from '../api/remoteBridge'
+import { environmentView, executionPreferenceKey } from '../api/environmentView'
 import { concreteCliModelId } from '../api/cliModelId'
 import {
   BUILTIN_AGENT_RUNTIME,
@@ -9,7 +13,7 @@ import {
 
 /**
  * 记住顶栏最后一次选的运行时（外部 CLI / 模型 / 思考档），作为欢迎页和新对话草稿。
- * 与 lastModel / lastThinkingLevel 同一口径：仅前端偏好，存 localStorage。
+ * 桌面端保留原有偏好，并将模型选择写入本机设置供远程对话读取。
  *
  * `byAgent` 按代理各记一份。切走再切回时 RuntimePicker 会发 default，
  * 没有这张表就会把上次的模型和思考档清成 Auto。
@@ -109,11 +113,60 @@ export function loadLastRuntimeForAgent(agentId: string): ExternalRuntimeSnapsho
   }
 }
 
+export function usesDesktopChoices() {
+  return environmentView().primaryLocal && !isRemoteWebSession()
+}
+
+// Share only parsed picker fields. Bot defaults, commands and project paths stay separate.
+export function desktopComposerDefaults(thinkingLevel: string | null): NonNullable<ChatConfig['composerDefaults']> {
+  const runtime = loadLastAgentRuntime()
+  const byAgent: Record<string, AgentRuntimeConfig> = {}
+  try {
+    const raw = readStoreRaw() as { byAgent?: Record<string, unknown> } | null
+    for (const [id, value] of Object.entries(raw?.byAgent ?? {})) {
+      const parsed = parseSnapshot(value)
+      if (parsed) byAgent[id] = { kind: 'external', externalAgentId: id, ...parsed }
+    }
+  } catch { /* Older clients may have no per-agent history. */ }
+  return { runtime, byAgent, thinkingLevel, projects: desktopProjectModels(environmentView()) }
+}
+
+export function sameComposerDefaults(saved: ChatConfig['composerDefaults'], next: NonNullable<ChatConfig['composerDefaults']>) {
+  if (!saved || saved.thinkingLevel !== next.thinkingLevel) return false
+  // Rust serializes optional fields as null and map entries in arbitrary order.
+  const same = (a: unknown, b: unknown) =>
+    JSON.stringify(parseLastAgentRuntime(a)) === JSON.stringify(parseLastAgentRuntime(b))
+  const projects = Object.entries(next.projects ?? {})
+  return projects.length === Object.keys(saved.projects ?? {}).length
+    && projects.every(([id, choice]) => {
+      const prior = saved.projects?.[id]
+      return prior && same(prior.agentRuntime, choice.agentRuntime) && prior.providerId === choice.providerId
+        && prior.model === choice.model && prior.thinkingLevel === choice.thinkingLevel
+    })
+    && same(saved.runtime, next.runtime)
+    && Object.keys(saved.byAgent).length === Object.keys(next.byAgent).length
+    && Object.entries(next.byAgent).every(([id, runtime]) => same(saved.byAgent[id], runtime))
+}
+
+export function hostRuntime(chat?: ChatConfig): AgentRuntimeConfig {
+  return parseLastAgentRuntime(chat?.composerDefaults?.runtime)
+    ?? parseLastAgentRuntime(chat?.defaultAgentRuntime)
+    ?? BUILTIN_AGENT_RUNTIME
+}
+
 /** With no saved choice, select a model from the CLI's current catalog before committing the runtime. */
 export async function initialExternalRuntime(
-  agentId: string, conversationId?: string | null,
+  agentId: string, target?: string | { projectId: string } | null,
 ): Promise<AgentRuntimeConfig> {
-  const snap = loadLastRuntimeForAgent(agentId)
+  const owner = environmentView()
+  let snap: ExternalRuntimeSnapshot | null
+  if (usesDesktopChoices()) {
+    snap = loadLastRuntimeForAgent(agentId)
+  } else {
+    const settings = await getSettingsCached().catch(() => null)
+    const defaults = settings?.chat?.composerDefaults
+    snap = lastRuntimeForAgentFromStore({ ...hostRuntime(settings?.chat), byAgent: defaults?.byAgent }, agentId)
+  }
   const runtime: AgentRuntimeConfig = {
     kind: 'external',
     externalAgentId: agentId,
@@ -123,9 +176,9 @@ export async function initialExternalRuntime(
     externalAgentPreset: null,
     ...snap,
   }
-  if (snap || (agentId !== 'codex' && agentId !== 'claude')) return runtime
+  if (owner !== environmentView() || snap || (agentId !== 'codex' && agentId !== 'claude')) return runtime
   try {
-    const catalog = await chatApi.detectExternalAgentModels(agentId, conversationId)
+    const catalog = await chatApi.detectExternalAgentModels(agentId, target)
     if (catalog.source === 'probed' && catalog.initialModel) {
       return { ...runtime, externalModel: catalog.initialModel }
     }

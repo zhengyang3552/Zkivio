@@ -1,5 +1,5 @@
 import { act, renderHook } from '@testing-library/react'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { AgentRuntimeConfig } from '../types'
 import { useComposerDraft } from './useComposerDraft'
 
@@ -11,6 +11,17 @@ const EXTERNAL: AgentRuntimeConfig = {
 }
 
 describe('useComposerDraft', () => {
+  it('reads initial window choices once and preserves the draft on repeated identical defaults', () => {
+    const defaults = { providerId: 'p', model: 'm', agentRuntime: EXTERNAL, thinkingLevel: null }
+    const read = vi.fn(() => defaults)
+    const { result, rerender } = renderHook(() => useComposerDraft(read))
+    const first = result.current.value
+    rerender()
+    act(() => result.current.applyDefaults({ ...defaults, agentRuntime: { ...EXTERNAL } }))
+    expect(result.current.value).toBe(first)
+    expect(read).toHaveBeenCalledOnce()
+  })
+
   it('owns the complete new-conversation draft as one state transition', () => {
     const { result } = renderHook(() => useComposerDraft({
       providerId: 'provider-a',
@@ -86,4 +97,21 @@ describe('useComposerDraft', () => {
     expect(result.current.value.providerId).toBe('provider-a')
     expect(result.current.value.model).toBe('model-a')
   })
+})
+
+it('resolves host defaults without overriding an explicit selection made during the read', () => {
+  const { result } = renderHook(() => useComposerDraft({
+    providerId: '', model: '', agentRuntime: BUILTIN, thinkingLevel: null,
+  }))
+  act(() => result.current.applyDefaults({
+    providerId: 'win', model: 'win-model', agentRuntime: EXTERNAL, thinkingLevel: 'high',
+  }))
+  expect(result.current.value).toMatchObject({ agentRuntime: EXTERNAL, model: 'win-model', thinkingLevel: 'high' })
+  act(() => {
+    result.current.setAgentRuntime(BUILTIN)
+    result.current.setThinkingLevel(null)
+    result.current.setProviderModel('other', 'other-model')
+    result.current.applyDefaults({ providerId: 'win', model: 'stale', agentRuntime: EXTERNAL, thinkingLevel: 'high' })
+  })
+  expect(result.current.value).toMatchObject({ agentRuntime: BUILTIN, model: 'other-model', thinkingLevel: null })
 })

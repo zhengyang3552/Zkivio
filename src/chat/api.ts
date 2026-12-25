@@ -1,4 +1,4 @@
-import { environmentView, type EnvironmentView } from '../api/environmentView'
+import { environmentReadScope, environmentView, type EnvironmentView } from '../api/environmentView'
 import { entityInvokeFor, invokeEntity, listen, type UnlistenFn } from '../api/environmentIpc'
 import { sessionTokenUsage } from './sessionTokenUsage'
 import { bundledExperts } from './bundledExperts'
@@ -8,12 +8,17 @@ import { estimateTokens } from '../utils/tokens'
 import { isTauriRuntime } from './utils'
 import { syncChatProtocol, type ChatSyncCheckpoint } from '../api/chatProtocol'
 import type { ChatHistoryCursor } from '../generated/chatProtocol'
-import { recordChatPerfSample } from './chatPerformanceProbe'
+import { measureChatSurface, recordChatPerfSample } from './chatPerformanceProbe'
 import { historyReferenceArtifacts, historyWindowEnd, historyWindowStart, type ConversationHistoryPage } from './conversationHistoryWindow'
 import { resolveCompactionBoundaries } from './compactionBoundary'
 import { externalCliSettingsApi } from '../api/externalCliSettings'
 import { notifyError } from '../components/appNoticeStore'
 import type { ConversationPin } from './conversationPins'
+
+export interface ForkConversationOptions {
+  createWorktree?: boolean
+  worktreeRepository?: string | null
+}
 import type {
   AgentIdentity,
   AgentRuntimeConfig,
@@ -1267,6 +1272,11 @@ export interface SidebarConversations {
   delegatedParents: Record<string, ConversationListItem>
 }
 
+// The sidebar and project route can request the same list during one commit.
+// Only share that burst. A later invalidation (especially after a mutation)
+// must start its own read even if the first network response is still pending.
+const projectReads = new WeakMap<EnvironmentView, { session: number; promise: Promise<ChatProject[]> }>()
+
 // Capture the editor lease once. Cross-device summaries use targetedCommand
 // instead. The owner comes from the authenticated endpoint, never the payload.
 export function chatApiFor(view?: EnvironmentView) {
@@ -1461,7 +1471,7 @@ export function chatApiFor(view?: EnvironmentView) {
     recordChatPerfSample({
       name: 'conversation-window-load', durationMs: performance.now() - started,
       mountedRows: 0, domNodes: 0,
-      detail: `${conversationId}:snapshotOpen=${result.read_ms.toFixed(1)}ms:prepare=${result.prepare_ms.toFixed(1)}ms:transport=${Math.max(0, performance.now() - started - result.read_ms - result.prepare_ms).toFixed(1)}ms`,
+      detail: `snapshotOpen=${result.read_ms.toFixed(1)}ms:prepare=${result.prepare_ms.toFixed(1)}ms:transport=${Math.max(0, performance.now() - started - result.read_ms - result.prepare_ms).toFixed(1)}ms`,
     })
     return {
       ...owned(result.conversation),
@@ -1595,13 +1605,20 @@ export function chatApiFor(view?: EnvironmentView) {
 
   async getProjects(): Promise<ChatProject[]> {
     if (!isTauriRuntime()) return mockChatApi.getProjects()
-    const result = await invoke<{ success: boolean; projects: ChatProject[] }>(
-      'chat_get_projects',
-    )
-    if (!result.success) {
-      throw new Error('Failed to get projects')
-    }
-    return result.projects.map(owned)
+    const owner = view ?? environmentView()
+    const session = environmentReadScope()
+    const pending = projectReads.get(owner)
+    if (pending?.session === session) return pending.promise
+    const finish = measureChatSurface('device-projects-read', null)
+    const promise = invoke<{ success: boolean; projects: ChatProject[] }>('chat_get_projects').then(result => {
+      if (!result.success) throw new Error('Failed to get projects')
+      return result.projects.map(owned)
+    }).finally(finish)
+    projectReads.set(owner, { session, promise })
+    queueMicrotask(() => {
+      if (projectReads.get(owner)?.promise === promise) projectReads.delete(owner)
+    })
+    return promise
   },
 
   async getSets(): Promise<ChatSet[]> {
@@ -2232,7 +2249,11 @@ export function chatApiFor(view?: EnvironmentView) {
   },
 
   // 对话分支（方案 B）：把源对话某消息及其之前的消息复制进一个新对话，返回新对话。不自动发送。
-  async forkConversation(conversationId: string, messageId: string): Promise<Conversation> {
+  async forkConversation(
+    conversationId: string,
+    messageId: string,
+    options?: ForkConversationOptions,
+  ): Promise<Conversation> {
     if (!isTauriRuntime()) {
       return mockChatApi.createConversation(undefined, undefined, undefined, null, null)
     }
@@ -2241,7 +2262,13 @@ export function chatApiFor(view?: EnvironmentView) {
       conversation?: Conversation
       warning?: string
       error?: string
-    }>('chat_fork_conversation', { conversationId, messageId, excludeAnchor: null })
+    }>('chat_fork_conversation', {
+      conversationId,
+      messageId,
+      excludeAnchor: null,
+      createWorktree: options?.createWorktree ?? false,
+      worktreeRepository: options?.worktreeRepository ?? null,
+    })
     if (!result.success || !result.conversation) {
       throw new Error(result.error || 'Failed to fork conversation')
     }

@@ -390,6 +390,7 @@ mod tests {
             Some(CLIENT_ID),
             Some(RESOURCE),
             None,
+            None,
         )
         .await
         .unwrap();

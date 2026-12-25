@@ -5,6 +5,7 @@ import { notifyError } from '../components/appNoticeStore'
 import { memo, useCallback, useEffect, useLayoutEffect, useImperativeHandle, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { save } from '../api/environmentDialog'
+import { api } from '../api/tauri'
 import { ChevronRight, ChevronsDownUp, ChevronsUpDown, CircleArrowUp, FolderPlus, Layers, MoreHorizontal, Plus, Settings, SquarePen } from 'lucide-react'
 import type { ChatAssistant, ChatProject, ChatSet, ConversationListItem, ConversationSearchHit } from './types'
 import { AgentIcon, ComposeIcon, ExtensionsIcon, KnowledgeIcon, MediaIcon, NotesIcon, TasksIcon, SearchNavIcon } from '../settings/public/icons'
@@ -28,11 +29,17 @@ import { getSettingsCached, peekSettingsSnapshot } from '../api/settingsCache'
 import { IconButton } from '../components/Button'
 import { Select } from '../settings/public/controls'
 import { getSharedAppUpdateStore } from '../settings/public/updates'
-import { environmentView, subscribeEnvironmentView } from '../api/environmentView'
+import { environmentReadScope, environmentView, subscribeEnvironmentView } from '../api/environmentView'
 import { chatApi as standaloneApi, chatApiFor, type SidebarConversations } from './api'
 import { applyIdOrder, moveIdToIndex } from '../utils/pointerReorder'
 import { useInsertionReorder } from '../utils/insertionReorder'
-import { applyConversationPins, withPinAt, type ConversationPin } from './conversationPins'
+import { withPinAt, type ConversationPin } from './conversationPins'
+import {
+  flattenForkGroups,
+  orderForkedGroupConversations,
+  orderForkedRecentConversations,
+  type ForkConversationGroup,
+} from './forkTree'
 import { ChatTitlebarActions } from './ChatTitlebarActions'
 import { chatTitlebarMacInsetClass, isMac, usesNativeTitlebar } from './platform'
 import { clampSidebarWidth, SIDEBAR_DEFAULT_WIDTH, getRememberedRecentHidesProjects, getRememberedRecentHidesSets, getRememberedSidebarView, getRememberedSidebarTab, rememberRecentHidesProjects, rememberRecentHidesSets, rememberSidebarView, rememberSidebarTab } from './persistence'
@@ -128,19 +135,6 @@ function conversationBelongsToProject(
 ): boolean {
   const projectId = conversationProjectId(conversation)
   return projectId ? projectId === project.id : conversation.folder === project.name
-}
-
-/** 置顶会话排前，同组内保持原有相对顺序（时间序 / 拖拽钉子）。 */
-function partitionPinnedFirst(
-  conversations: ConversationListItem[],
-): ConversationListItem[] {
-  const pinned: ConversationListItem[] = []
-  const rest: ConversationListItem[] = []
-  for (const item of conversations) {
-    if (item.pinned) pinned.push(item)
-    else rest.push(item)
-  }
-  return pinned.length === 0 ? conversations : [...pinned, ...rest]
 }
 
 function findConversationProject(
@@ -649,6 +643,8 @@ export const Sidebar = memo(function Sidebar({
   const [projects, setProjects] = useState<ChatProject[]>([])
   const [sets, setSets] = useState<ChatSet[]>([])
   // 集/项目里对话的钉住位置：group_id → 钉子表。底座仍是时间序，见 conversationPins.ts。
+  const pinScope = useRef<number | null>(null)
+  const rowScope = useRef<number | null>(null)
   const [conversationPins, setConversationPins] = useState<Record<string, ConversationPin[]>>({})
   // 置顶手势的进行中覆盖：生成中乐观行 / 列表 refetch 都不得把刚点的 PIN 冲掉。
   const [pinOverrides, setPinOverrides] = useState<Record<string, boolean>>({})
@@ -683,6 +679,7 @@ export const Sidebar = memo(function Sidebar({
 
   const [collapsedGroups, setCollapsedGroups] = useSidebarDisclosure('collapsed')
   const [expandedLists, setExpandedLists] = useSidebarDisclosure('expandedLists')
+  const [rowsReady, setRowsReady] = useState(false)
   const [groupsReady, setGroupsReady] = useState(false)
   const [loading, setLoading] = useState(true)
   const [sectionMenuAnchor, setSectionMenuAnchor] = useState<ConversationMenuAnchor | null>(null)
@@ -727,6 +724,7 @@ export const Sidebar = memo(function Sidebar({
     setSetDialogSaving(false)
     setSectionMenuAnchor(null)
     setFlatScope(initialFlatScope(flatView))
+    setRowsReady(false)
     setGroupsReady(false)
     setLoading(true)
   }
@@ -757,61 +755,76 @@ export const Sidebar = memo(function Sidebar({
   useLayoutEffect(() => {
     sidebarInputsRef.current = { selectedProject, selectedSet, onSelectProject, onSelectSet, onConversationsLoaded }
   })
-  type LoadOptions = { silent?: boolean }
+  type LoadOptions = { silent?: boolean; rowsOnly?: boolean }
+  const rowRefreshTimer = useRef<ReturnType<typeof setTimeout>>()
+  const haveGroups = useRef(false)
   const sidebarRequestRef = useRef<{ promise: Promise<void>; queued?: LoadOptions } | null>(null)
   const sidebarMountedRef = useRef(false)
   useLayoutEffect(() => {
     sidebarMountedRef.current = true
     return () => {
       sidebarMountedRef.current = false
+      clearTimeout(rowRefreshTimer.current)
+      rowRefreshTimer.current = undefined
+      haveGroups.current = false
       sidebarRequestRef.current = null
     }
   }, [view])
 
   const loadSidebarData = useCallback((options: LoadOptions = {}): Promise<void> => {
     if (!sidebarMountedRef.current || view !== environmentView()) return Promise.resolve()
+    clearTimeout(rowRefreshTimer.current)
+    rowRefreshTimer.current = undefined
     const pending = sidebarRequestRef.current
     if (pending) {
       // Mutations arriving during a read need one fresh snapshot afterwards,
       // not an unbounded number of concurrent IPC requests.
-      pending.queued = options
+      // A row event must not downgrade a queued full refresh.
+      if (!pending.queued || !options.rowsOnly) pending.queued = options
       return pending.promise
     }
     const request: { promise: Promise<void>; queued?: LoadOptions } = { promise: Promise.resolve() }
     sidebarRequestRef.current = request
-    const isCurrent = () => sidebarRequestRef.current === request && sidebarMountedRef.current
+    const isCurrent = () => sidebarRequestRef.current === request && sidebarMountedRef.current && view === environmentView()
     request.promise = (async () => {
       let next: LoadOptions | undefined = options
       while (next && isCurrent()) {
         const silent = next.silent ?? false
+        const session = environmentReadScope()
+        const rowsOnly = next.rowsOnly && haveGroups.current
         request.queued = undefined
         if (!silent) setLoading(true)
         try {
           const results = await Promise.allSettled([
             chatApi.getSidebarConversations().then(catalog => {
-              if (!isCurrent() || request.queued) return
+              if (!isCurrent() || (request.queued && !request.queued.rowsOnly)) return
+              rowScope.current = session
+              setRowsReady(true)
               setConversations(catalog.conversations)
               setDelegatedParents(catalog.delegatedParents)
-              // Keep optimistic-row handoff in the same React batch.
-              sidebarInputsRef.current.onConversationsLoaded?.()
+              // Show progress even when events arrive faster than the round trip.
+              // Only the final read can retire items created during an earlier one.
+              if (!request.queued) sidebarInputsRef.current.onConversationsLoaded?.()
               setLoading(false)
             }),
-            Promise.allSettled([
-              chatApi.getProjects(), chatApi.getSets(),
-              chatApi.getAssistants(), chatApi.getConversationPins(),
-            ]).then(([projectResult, setResult, assistantResult, pinResult]) => {
-              if (!isCurrent() || request.queued) return
+            rowsOnly ? undefined : chatApi.getAssistants().then(value => {
+              if (isCurrent() && (!request.queued || request.queued.rowsOnly)) setAssistants(value)
+            }),
+            rowsOnly ? undefined : Promise.allSettled([
+              chatApi.getProjects(), chatApi.getSets(), chatApi.getConversationPins(),
+            ]).then(([projectResult, setResult, pinResult]) => {
+              if (!isCurrent() || (request.queued && !request.queued.rowsOnly)) return
               // A failed read must not release the batch while its siblings
               // are still running, or retries can pile up behind them.
               if (projectResult.status === 'rejected') throw projectResult.reason
               if (setResult.status === 'rejected') throw setResult.reason
-              if (assistantResult.status === 'rejected') throw assistantResult.reason
               if (pinResult.status === 'rejected') throw pinResult.reason
+              haveGroups.current = true
               setGroupsReady(true)
               setProjects(projectResult.value)
               setSets(setResult.value)
+              pinScope.current = session
               setConversationPins(pinResult.value)
-              setAssistants(assistantResult.value)
               // A late response must never clear the group the user has since
               // selected using a closure from a previous navigation.
               const inputs = sidebarInputsRef.current
@@ -825,8 +838,8 @@ export const Sidebar = memo(function Sidebar({
           ])
           for (const result of results) if (result.status === 'rejected') throw result.reason
         } catch (err) {
-          console.error('Failed to load chat sidebar data:', err)
           if (isCurrent() && !request.queued) {
+            console.error('Failed to load chat sidebar data:', err)
             notifyError(`${t.chatSidebarLoadFailed}\n${err instanceof Error ? err.message : String(err)}`)
           }
         } finally {
@@ -839,6 +852,18 @@ export const Sidebar = memo(function Sidebar({
     })
     return request.promise
   }, [chatApi, t.chatSidebarLoadFailed, view])
+
+  // Keep bursts of remote run/title events local to the sidebar. A fixed
+  // window coalesces them without postponing updates during a long run.
+  useTauriEvent(api.onChatConversationsChanged, scope => {
+    if (scope !== 'rows') {
+      void loadSidebarData({ silent: true })
+    } else if (rowRefreshTimer.current === undefined) {
+      rowRefreshTimer.current = setTimeout(() => {
+        void loadSidebarData({ silent: true, rowsOnly: true })
+      }, 80)
+    }
+  }, [loadSidebarData])
 
   useEffect(() => {
     // Initial state already shows the skeleton. Subsequent invalidations keep
@@ -1253,17 +1278,15 @@ export const Sidebar = memo(function Sidebar({
   }, [conversations, delegatedParents, generatingConversationIds, sidebarOpenConversation, optimisticConversations, pinOverrides, suppressedConversationIds])
 
   const projectConversationMap = useMemo(() => {
-    const map = new Map<string, ConversationListItem[]>()
+    const map = new Map<string, ForkConversationGroup[]>()
     projects.forEach((project) => {
       const inProject = visibleConversations.filter(
         (conversation) => !isBotConversation(conversation) && conversationBelongsToProject(conversation, project),
       )
-      // 手动拖拽顺序之上，置顶会话始终压在分组顶部。
+      // 先按分叉关系收拢，再按置顶与手动钉住顺序排顶层主对话，保证预览截断与拖拽下标一致。
       map.set(
         project.id,
-        partitionPinnedFirst(
-          applyConversationPins(inProject, conversationPins[project.id] ?? []),
-        ),
+        orderForkedGroupConversations(inProject, conversationPins[project.id] ?? []),
       )
     })
     return map
@@ -1278,7 +1301,15 @@ export const Sidebar = memo(function Sidebar({
   const groupKey = (kind: 'project' | 'set', id: string) =>
     scopedEntityKey(directory.owner, kind + ':' + id)
   // Keep all project headers in place until the newly opened host is editable.
-  const groupHosts = groupsReady ? directory.devices : directory.catalog
+  const activeDevice = directory.catalog.find(host => host.environmentId === directory.owner)
+  const rememberPins = activeDevice?.rememberPins
+  useLayoutEffect(() => {
+    if (groupsReady && pinScope.current === environmentReadScope() && view.environmentId === directory.owner) {
+      rememberPins?.(conversationPins, rowScope.current === pinScope.current ? conversations : undefined)
+    }
+  }, [groupsReady, rememberPins, conversationPins, conversations, view, directory.owner])
+  const showingSummary = !!onNavigateDevice && !!activeDevice?.snapshot && (!groupsReady || !rowsReady)
+  const groupHosts = showingSummary ? directory.catalog : directory.devices
   const groupThreads = useMemo(() => groupHosts === directory.devices ? otherThreads : otherDeviceThreads(groupHosts),
     [groupHosts, directory.devices, otherThreads])
   const toggleGroup = (key: string) => (previous: Set<string>) => {
@@ -1299,7 +1330,7 @@ export const Sidebar = memo(function Sidebar({
         onToggleAll={key => setExpandedLists(toggleGroup(key))} />
     ))
   }
-  const visibleProjects = projects
+  const visibleProjects = useMemo(() => showingSummary ? [] : projects, [showingSummary, projects])
 
   // ── 侧栏分组的手动顺序（docs/adr/0004）。数组顺序就是显示顺序，时间不参与。
   // 插入线式拖拽：只有被拖那行浮起，其余行不动，目标位置画线 —— 所以不要求行高相等，
@@ -1308,7 +1339,7 @@ export const Sidebar = memo(function Sidebar({
   // 侧栏会话列表滚动条：滚动时才出现（.kv-scrollbar-autohide + .is-scrolling）
   useScrollingFlag(groupScrollRef)
   const projectIds = useMemo(() => visibleProjects.map((project) => project.id), [visibleProjects])
-  const setIds = useMemo(() => sets.map((set) => set.id), [sets])
+  const setIds = useMemo(() => showingSummary ? [] : sets.map((set) => set.id), [showingSummary, sets])
 
   const projectDrag = useInsertionReorder({
     listRef: groupScrollRef,
@@ -1328,7 +1359,7 @@ export const Sidebar = memo(function Sidebar({
   // 所以多个分组同时展开时不会互串。「最近」平铺列表不传 reorder，因此不可拖。
   const conversationDrag = useInsertionReorder({
     listRef: groupScrollRef,
-    rowSelector: '.kv-conv-row',
+    rowSelector: '[data-reorder-conv]',
     // 会话标题主要用来点击切换，给触控板按下时的轻微滑动留出余量。
     verticalDragThreshold: 12,
     onDrop: (id, toIndex, groupId) => {
@@ -1385,31 +1416,29 @@ export const Sidebar = memo(function Sidebar({
   }, [conversationDrag, projectDrag, projects, setDrag, sets, t.chatLibUntitled, visibleConversations])
 
   const setConversationMap = useMemo(() => {
-    const map = new Map<string, ConversationListItem[]>()
+    const map = new Map<string, ForkConversationGroup[]>()
     sets.forEach((set) => {
       map.set(
         set.id,
-        partitionPinnedFirst(
-          applyConversationPins(
-            visibleConversations.filter(
-              (conversation) =>
-                !isBotConversation(conversation) && (conversation.set_id ?? conversation.setId) === set.id,
-            ),
-            conversationPins[set.id] ?? [],
+        orderForkedGroupConversations(
+          visibleConversations.filter(
+            (conversation) =>
+              !isBotConversation(conversation) && (conversation.set_id ?? conversation.setId) === set.id,
           ),
+          conversationPins[set.id] ?? [],
         ),
       )
     })
     return map
   }, [conversationPins, isBotConversation, sets, visibleConversations])
 
-  // 「最近」标签：跨集/项目的全部普通对话（严格排除 Bot 对话），置顶在前、再按更新时间倒序。
+  // 「最近」标签：跨集/项目的全部普通对话（严格排除 Bot 对话），按分叉收拢后置顶在前、家族最近活跃时间倒序。
   const recentConversations = useMemo(
     () =>
-      partitionPinnedFirst(
-        visibleConversations
-          .filter((c) => !isBotConversation(c))
-          .sort((a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0)),
+      flattenForkGroups(
+        orderForkedRecentConversations(
+          visibleConversations.filter((c) => !isBotConversation(c)),
+        ),
       ),
     [isBotConversation, visibleConversations],
   )
@@ -1421,7 +1450,7 @@ export const Sidebar = memo(function Sidebar({
       value: 'linked:' + scopedEntityKey(environmentId, kind + ':' + id),
       label: (kind === 'project' ? t.chatTabProjects : t.chatSetPrefix) + ' · ' + name,
       title: name + ' · ' + host.label,
-      trailingIcon: <ProjectEnvironmentBadge project={{ id, environmentId }} />,
+      trailingIcon: <ProjectEnvironmentBadge project={{ id: `${kind}-${id}`, environmentId }} variant="emblem" />,
       target: { kind, environmentId, id },
     })
     return [
@@ -1432,8 +1461,8 @@ export const Sidebar = memo(function Sidebar({
   const flatScopeOptions = [
     { value: 'all', label: t.chatSidebarAll },
     { value: 'ungrouped', label: t.chatSidebarUngrouped },
-    ...projects.map(project => ({ value: `project:${project.id}`, label: `${t.chatTabProjects} · ${project.name}`, trailingIcon: flatView ? <ProjectEnvironmentBadge project={project} /> : null })),
-    ...sets.map(set => ({ value: `set:${set.id}`, label: `${t.chatSetPrefix} · ${set.name}`, trailingIcon: flatView ? <ProjectEnvironmentBadge project={{ id: set.id }} /> : null })),
+    ...projects.map(project => ({ value: `project:${project.id}`, label: `${t.chatTabProjects} · ${project.name}`, trailingIcon: flatView ? <ProjectEnvironmentBadge project={project} variant="emblem" /> : null })),
+    ...sets.map(set => ({ value: `set:${set.id}`, label: `${t.chatSetPrefix} · ${set.name}`, trailingIcon: flatView ? <ProjectEnvironmentBadge project={{ id: `set-${set.id}` }} variant="emblem" /> : null })),
     ...linkedScopes,
   ]
   // A removed group falls back to the full list, without changing navigation.
@@ -1442,21 +1471,34 @@ export const Sidebar = memo(function Sidebar({
   const flatSet = sets.find(set => effectiveFlatScope === `set:${set.id}`)
   const flatScopeLabel = flatProject?.name ?? flatSet?.name
     ?? (effectiveFlatScope === 'ungrouped' ? t.chatSidebarUngrouped : t.chatSidebarAll)
-  const flatConversations = recentConversations.filter(conversation => {
-    const projectId = conversationProjectId(conversation)
-      ?? projects.find(project => project.name === conversation.folder)?.id
-    const setId = conversation.set_id ?? conversation.setId
-    if (effectiveFlatScope === 'all') return true
-    if (effectiveFlatScope === 'ungrouped') return !projectId && !setId && !conversation.folder
-    return effectiveFlatScope === (setId ? `set:${setId}` : `project:${projectId}`)
-  })
-  const listedConversations = flatView
-    ? flatConversations
-    // 只影响经典视图「最近」的显示；分组列表、搜索与清空不受影响。
-    : recentConversations.filter(conversation =>
-      (!recentHidesProjects || !projects.some(project => conversationBelongsToProject(conversation, project)))
-      && (!recentHidesSets || !(conversation.set_id ?? conversation.setId)))
-  const listedDeviceThreads = otherThreads.filter(({ thread }) => flatView
+  const flatConversations = useMemo(
+    () =>
+      recentConversations.filter(conversation => {
+        const projectId = conversationProjectId(conversation)
+          ?? projects.find(project => project.name === conversation.folder)?.id
+        const setId = conversation.set_id ?? conversation.setId
+        if (effectiveFlatScope === 'all') return true
+        if (effectiveFlatScope === 'ungrouped') return !projectId && !setId && !conversation.folder
+        return effectiveFlatScope === (setId ? `set:${setId}` : `project:${projectId}`)
+      }),
+    [effectiveFlatScope, projects, recentConversations],
+  )
+  const listedConversations = useMemo(() => {
+    const scoped = flatView
+      ? flatConversations
+      // 只影响经典视图「最近」的显示；分组列表、搜索与清空不受影响。
+      : recentConversations.filter(conversation =>
+        (!recentHidesProjects || !projects.some(project => conversationBelongsToProject(conversation, project)))
+        && (!recentHidesSets || !(conversation.set_id ?? conversation.setId)))
+    return flattenForkGroups(orderForkedRecentConversations(scoped))
+  }, [flatView, flatConversations, recentConversations, recentHidesProjects, recentHidesSets, projects])
+  // Keep the authorized, navigation-only directory on screen until the editor owns its rows.
+  const recentThreads = useMemo(() => {
+    if (rowsReady || !activeDevice?.snapshot) return otherThreads
+    const owned = new Set(visibleConversations.map(item => item.id))
+    return [...otherThreads, ...otherDeviceThreads([activeDevice]).filter(row => !owned.has(row.thread.id))]
+  }, [rowsReady, activeDevice, otherThreads, visibleConversations])
+  const listedDeviceThreads = recentThreads.filter(({ thread }) => flatView
     ? effectiveFlatScope === 'all' || (effectiveFlatScope === 'ungrouped' && !thread.projectId && !thread.setId)
     : (!recentHidesProjects || !thread.projectId) && (!recentHidesSets || !thread.setId))
   const openFlatScope = (scope: string) => {
@@ -1487,6 +1529,7 @@ export const Sidebar = memo(function Sidebar({
     ? conversations.filter((conv) => !isBotConversation(conv) && conversationBelongsToProject(conv, selectedProject)).length
     : conversations.filter((conv) => !isBotConversation(conv)).length
 
+  const canShowRecent = (flatView || activeTab === 'conversations') && !!onNavigateDevice && listedDeviceThreads.length > 0
   const canShowGroups = !flatView && activeTab !== 'conversations' && directory.catalog.some(host => host.snapshot)
   const projectGroupIds = [...projectIds.map(id => groupKey('project', id)), ...groupHosts.flatMap(host =>
     host.snapshot?.projects.filter(project => project.archivedAt == null).map(project => scopedEntityKey(host.environmentId, 'project:' + project.id)) ?? [])]
@@ -1642,7 +1685,7 @@ export const Sidebar = memo(function Sidebar({
       />
 
       <div className="flex min-h-0 flex-1 flex-col" data-tauri-drag-region="false">
-        {loading && !canShowGroups ? (
+        {loading && !canShowGroups && !canShowRecent ? (
           <div className="space-y-1.5 px-1 py-3" aria-label={t.chatLoading} aria-busy="true">
             {[0, 1, 2, 3, 4, 5].map((i) => (
               <div key={i} className="kv-skeleton h-8 rounded-lg" />
@@ -1822,13 +1865,13 @@ export const Sidebar = memo(function Sidebar({
                   {deviceGroups('project', 'before')}
                   {visibleProjects.map((project) => {
                     const active = selectedProject?.id === project.id && (!selectedProject.environmentId || selectedProject.environmentId === directory.owner)
-                    const projectConversations = projectConversationMap.get(project.id) ?? []
+                    const projectGroups = projectConversationMap.get(project.id) ?? []
                     const groupId = groupKey('project', project.id)
                     const collapsedProject = collapsedGroups.has(groupId)
                     const expanded = expandedLists.has(groupId)
-                    const previewConversations = expanded
-                      ? projectConversations
-                      : projectConversations.slice(0, PROJECT_PREVIEW_LIMIT)
+                    const previewConversations = flattenForkGroups(
+                      expanded ? projectGroups : projectGroups.slice(0, PROJECT_PREVIEW_LIMIT),
+                    )
                     const isDragging = projectDrag.draggingId === project.id
                     return (
                       <div
@@ -1840,8 +1883,8 @@ export const Sidebar = memo(function Sidebar({
                         <div
                           className={`kv-sidebar-group-row group relative flex min-w-0 items-center rounded-lg ${
                             active
-                              ? 'bg-neutral-900/[0.04]'
-                              : 'hover:bg-neutral-900/[0.035]'
+                              ? 'is-active bg-[var(--theme-surface-active)]'
+                              : 'hover:bg-[var(--theme-surface-hover)]'
                           }`}
                         >
                           <button
@@ -1854,21 +1897,27 @@ export const Sidebar = memo(function Sidebar({
                                 ? 'font-semibold text-neutral-900'
                                 : 'font-medium text-neutral-600'
                             }`}
-                            title={(collapsedProject ? t.chatExpandNamed : t.chatCollapseNamed).replace('{name}', project.name)}
+                            title={
+                              activeDevice && directory.hosts.length > 1
+                                ? `${(collapsedProject ? t.chatExpandNamed : t.chatCollapseNamed).replace('{name}', project.name)} · ${activeDevice.label}`
+                                : (collapsedProject ? t.chatExpandNamed : t.chatCollapseNamed).replace('{name}', project.name)
+                            }
                             aria-expanded={!collapsedProject}
                           >
-                            {/* 文件夹开合即展开状态，不另画箭头 */}
-                            <Folder
-                              open={!collapsedProject}
-                              size={15}
-                              className="shrink-0 text-neutral-500"
-                            />
+                            {/* 文件夹开合即展开状态，不另画箭头；多设备时在文件夹右下角显示对应设备色点 */}
+                            <span className="relative inline-flex shrink-0 items-center justify-center">
+                              <Folder
+                                open={!collapsedProject}
+                                size={15}
+                                className="shrink-0 text-neutral-500"
+                              />
+                              <ProjectEnvironmentBadge project={project} />
+                            </span>
                             <span className={`min-w-0 truncate group-hover:mr-14 group-focus-within:mr-14 ${projectMenuState?.projectId === project.id ? 'mr-14' : ''}`}>
                               {project.name}
                             </span>
-                            <ProjectEnvironmentBadge project={project} />
                           </button>
-                          <div className={`absolute right-1 flex items-center transition-opacity group-has-[.project-device]:right-8 group-hover:opacity-100 group-focus-within:opacity-100 ${projectMenuState?.projectId === project.id ? '' : 'opacity-0'}`}>
+                          <div className={`absolute right-1 flex items-center transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 ${projectMenuState?.projectId === project.id ? '' : 'opacity-0'}`}>
                             <IconButton
                               size="sm"
                               data-no-drag
@@ -1928,13 +1977,13 @@ export const Sidebar = memo(function Sidebar({
                         />
                       )}
 
-                      {!collapsedProject && projectConversations.length > PROJECT_PREVIEW_LIMIT && (
+                      {!collapsedProject && projectGroups.length > PROJECT_PREVIEW_LIMIT && (
                         <button
                           type="button"
                           onClick={() => {
                             setExpandedLists(toggleGroup(groupId))
                           }}
-                          className="ml-5 rounded-md px-1.5 py-0.5 text-left text-[13px] font-medium text-neutral-400 transition-colors hover:bg-neutral-900/[0.035] hover:text-neutral-600 dark:text-neutral-500"
+                          className="ml-5 rounded-md px-1.5 py-0.5 text-left text-[13px] font-medium text-neutral-400 transition-colors hover:bg-[var(--theme-surface-hover)] hover:text-neutral-600 dark:text-neutral-500"
                         >
                           {expanded ? t.chatShowLess : t.chatShowMore}
                         </button>
@@ -1955,21 +2004,21 @@ export const Sidebar = memo(function Sidebar({
                     <button
                       type="button"
                       onClick={openCreateSetDialog}
-                      className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1 text-left text-[13px] text-neutral-400 transition-colors hover:bg-neutral-900/[0.035] hover:text-neutral-600 dark:text-neutral-500"
+                      className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1 text-left text-[13px] text-neutral-400 transition-colors hover:bg-[var(--theme-surface-hover)] hover:text-neutral-600 dark:text-neutral-500"
                     >
                       <Plus size={14} strokeWidth={2} className="shrink-0" />
                       {t.chatNewSet}
                     </button>
                   ) : (
-                    sets.map((set) => {
+                    !showingSummary && sets.map((set) => {
                       const active = selectedSet?.id === set.id && (!selectedSet.environmentId || selectedSet.environmentId === directory.owner)
-                      const setConversations = setConversationMap.get(set.id) ?? []
+                      const setGroups = setConversationMap.get(set.id) ?? []
                       const groupId = groupKey('set', set.id)
                       const collapsedSet = collapsedGroups.has(groupId)
                       const expanded = expandedLists.has(groupId)
-                      const previewConversations = expanded
-                        ? setConversations
-                        : setConversations.slice(0, PROJECT_PREVIEW_LIMIT)
+                      const previewConversations = flattenForkGroups(
+                        expanded ? setGroups : setGroups.slice(0, PROJECT_PREVIEW_LIMIT),
+                      )
                       const isDragging = setDrag.draggingId === set.id
                       return (
                         <div
@@ -1979,10 +2028,10 @@ export const Sidebar = memo(function Sidebar({
                           className={`kv-sidebar-group${isDragging ? ' is-dragging' : ''}`}
                         >
                           <div
-                            className={`kv-sidebar-group-row group flex min-w-0 items-center rounded-lg ${
+                            className={`kv-sidebar-group-row group relative flex min-w-0 items-center rounded-lg ${
                               active
-                                ? 'bg-neutral-900/[0.04]'
-                                : 'hover:bg-neutral-900/[0.035]'
+                                ? 'is-active bg-[var(--theme-surface-active)]'
+                                : 'hover:bg-[var(--theme-surface-hover)]'
                             }`}
                           >
                             <button
@@ -1995,7 +2044,11 @@ export const Sidebar = memo(function Sidebar({
                                   ? 'font-semibold text-neutral-900'
                                   : 'font-medium text-neutral-600'
                               }`}
-                              title={(collapsedSet ? t.chatExpandNamed : t.chatCollapseNamed).replace('{name}', set.name)}
+                              title={
+                                activeDevice && directory.hosts.length > 1
+                                  ? `${(collapsedSet ? t.chatExpandNamed : t.chatCollapseNamed).replace('{name}', set.name)} · ${activeDevice.label}`
+                                  : (collapsedSet ? t.chatExpandNamed : t.chatCollapseNamed).replace('{name}', set.name)
+                              }
                               aria-expanded={!collapsedSet}
                             >
                               <ChevronRight
@@ -2005,44 +2058,45 @@ export const Sidebar = memo(function Sidebar({
                                   collapsedSet ? '' : 'rotate-90'
                                 }`}
                               />
-                              <Layers
-                                size={15}
-                                strokeWidth={1.75}
-                                className={`shrink-0 ${set.color ? '' : 'text-neutral-500'}`}
-                                style={set.color ? { color: set.color } : undefined}
-                              />
-                              <span className="min-w-0 truncate">{set.name}</span>
+                              <span className="relative inline-flex shrink-0 items-center justify-center">
+                                <Layers
+                                  size={15}
+                                  strokeWidth={1.75}
+                                  className={`shrink-0 ${set.color ? '' : 'text-neutral-500'}`}
+                                  style={set.color ? { color: set.color } : undefined}
+                                />
+                                <ProjectEnvironmentBadge project={{ id: `set-${set.id}` }} />
+                              </span>
+                              <span className={`min-w-0 truncate group-hover:mr-14 group-focus-within:mr-14 ${setMenuState?.setId === set.id ? 'mr-14' : ''}`}>{set.name}</span>
                             </button>
-                            <IconButton
-                              size="sm"
-                              data-no-drag
-                              onClick={(e) => {
-                                e.stopPropagation()
-                                openSetMenu(set.id, e.currentTarget)
-                              }}
-                              className={`shrink-0 transition-opacity ${
-                                setMenuState?.setId === set.id ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
-                              }`}
-                              label={t.chatSetActions}
-                            >
-                              <MoreHorizontal size={15} />
-                            </IconButton>
-                            <IconButton
-                              size="sm"
-                              onClick={(e) => {
-                                e.stopPropagation()
-                                setCollapsedGroups((previous) => {
-                                  const next = new Set(previous)
-                                  next.delete(groupId)
-                                  return next
-                                })
-                                onSelectSet(set)
-                              }}
-                              className="mr-1 shrink-0 opacity-0 transition-opacity group-hover:opacity-100"
-                              label={t.chatNewChatInSet}
-                            >
-                              <SquarePen size={15} strokeWidth={1.75} />
-                            </IconButton>
+                            <div className={`absolute right-1 flex items-center transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 ${setMenuState?.setId === set.id ? '' : 'opacity-0'}`}>
+                              <IconButton
+                                size="sm"
+                                data-no-drag
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  openSetMenu(set.id, e.currentTarget)
+                                }}
+                                label={t.chatSetActions}
+                              >
+                                <MoreHorizontal size={15} />
+                              </IconButton>
+                              <IconButton
+                                size="sm"
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  setCollapsedGroups((previous) => {
+                                    const next = new Set(previous)
+                                    next.delete(groupId)
+                                    return next
+                                  })
+                                  onSelectSet(set)
+                                }}
+                                label={t.chatNewChatInSet}
+                              >
+                                <SquarePen size={15} strokeWidth={1.75} />
+                              </IconButton>
+                            </div>
                           </div>
 
                           {!collapsedSet && previewConversations.length > 0 && (
@@ -2075,13 +2129,13 @@ export const Sidebar = memo(function Sidebar({
                             />
                           )}
 
-                          {!collapsedSet && setConversations.length > PROJECT_PREVIEW_LIMIT && (
+                          {!collapsedSet && setGroups.length > PROJECT_PREVIEW_LIMIT && (
                             <button
                               type="button"
                               onClick={() => {
                                 setExpandedLists(toggleGroup(groupId))
                               }}
-                              className="ml-5 rounded-md px-1.5 py-0.5 text-left text-[13px] font-medium text-neutral-400 transition-colors hover:bg-neutral-900/[0.035] hover:text-neutral-600 dark:text-neutral-500"
+                              className="ml-5 rounded-md px-1.5 py-0.5 text-left text-[13px] font-medium text-neutral-400 transition-colors hover:bg-[var(--theme-surface-hover)] hover:text-neutral-600 dark:text-neutral-500"
                             >
                               {expanded ? t.chatShowLess : t.chatShowMore}
                             </button>
@@ -2116,6 +2170,8 @@ export const Sidebar = memo(function Sidebar({
               {listedConversations.length > 0 || listedDeviceThreads.length > 0 ? (
                 <div className="mt-1.5">
                     <ConversationList
+                      key={directory.owner}
+                      activeDevice={activeDevice}
                       conversations={listedConversations}
                       deviceThreads={listedDeviceThreads}
                       onNavigateDevice={onNavigateDevice}
@@ -2245,6 +2301,7 @@ export const Sidebar = memo(function Sidebar({
     {searchOpen && (
       <ConversationSearchDialog
         devices={directory.devices}
+        allDeviceIds={deviceOrder}
         onNavigateDevice={onNavigateDevice}
         conversations={visibleConversations}
         currentConversationId={currentConversationId}

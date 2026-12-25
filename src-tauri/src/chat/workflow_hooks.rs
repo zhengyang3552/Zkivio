@@ -1,7 +1,6 @@
 //! Awaited workflow hooks. Legacy `hooks.rs` remains an observational channel.
 //! Input follows Claude/Codex event envelopes; decisions never bypass host approval.
 use crate::chat::agent::history::RuntimeMessage;
-use crate::chat::model::ModelRole;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, path::PathBuf, process::Stdio, time::Duration};
@@ -597,10 +596,10 @@ pub(crate) fn inject_context(
     if context.is_empty() {
         return None;
     }
-    let message = RuntimeMessage::text(
-        ModelRole::User,
-        format!("[Workflow hook context]\n{}", context.join("\n\n")),
-    );
+    let message = crate::chat::agent_preparation::context_message(format!(
+        "[Workflow hook context]\n{}",
+        context.join("\n\n")
+    ));
     messages.push(message.clone());
     Some(message)
 }
@@ -608,6 +607,7 @@ pub(crate) fn inject_context(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chat::model::ModelRole;
     #[test]
     fn hook_context_appends_without_changing_cached_prefix() {
         let mut messages = vec![

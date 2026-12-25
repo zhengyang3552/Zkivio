@@ -109,6 +109,10 @@ for line in sys.stdin:
             rpc = connect_mcp(mcp)
             for index, text in enumerate(['**Report** with provider receipt', '**Report** without provider receipt']):
                 args = dict(message=text)
+                if index == 1:
+                    staged = rpc('tools/call', dict(name='tool_call',arguments=dict(name='kivio_attachment_prepare_upload',arguments=dict(name='report.pdf',data_base64='JVBERi0xLjQ='))), 5)['result']
+                    assert not staged['isError'], staged
+                    args['attachment_ids'] = [staged['structuredContent']['id']]
                 name = 'mcp__Kivio-server__send_to_user'
                 if index == 0:
                     send(dict(method='session/update', params=dict(sessionId=native, update=dict(
@@ -473,6 +477,30 @@ fn kivio_user_messages_are_saved_with_or_without_an_acp_receipt() {
                     "**Report** without provider receipt"
                 ]
             );
+            let user = reloaded
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == "user")
+                .unwrap();
+            let delivered = crate::chat::commands::send::im_turn_outcome(
+                &json!({"conversation": reloaded}),
+                &user.id,
+                |_| panic!("history lookup"),
+            )
+            .unwrap();
+            let crate::chat::commands::send::ImSendOutcome::Sent {
+                reply_text,
+                artifacts,
+            } = delivered
+            else {
+                panic!()
+            };
+            for text in messages {
+                assert_eq!(reply_text.matches(text).count(), 1);
+            }
+            assert_eq!(artifacts.len(), 1);
+            assert_eq!(artifacts[0].name, "report.pdf");
             assert!(answer
                 .segments
                 .iter()
@@ -2606,6 +2634,8 @@ fn first_history_handoff_keeps_prefix_when_unsent_config_failure_resumes_empty_n
                 app.clone(),
                 "conv_history_source".into(),
                 "prefix-answer".into(),
+                None,
+                None,
                 None,
             )
             .await

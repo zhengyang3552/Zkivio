@@ -40,13 +40,23 @@ export function subscribeModelDatabase(listener: () => void) {
 }
 let db: Record<string, DbEntry>
 let dbKeys: string[]
-const normalizedExact = new Map<string, string>()
+let normalizedExact = new Map<string, string>()
 let normalizedEntries: { orig: string; norm: string }[]
 
+// Navigation can restore the exact same snapshot. Keep its prepared search
+// index alive only while the snapshot itself is retained.
+const indexes = new WeakMap<ModelDatabaseSnapshot, {
+  db: typeof db; dbKeys: string[]; normalizedExact: typeof normalizedExact; normalizedEntries: typeof normalizedEntries
+}>()
 function rebuildDatabase() {
+  const previous = indexes.get(snapshot)
+  if (previous) {
+    ({ db, dbKeys, normalizedExact, normalizedEntries } = previous)
+    return
+  }
   db = Object.fromEntries(Object.entries(snapshot.database).filter(([key]) => key !== '_meta')) as Record<string, DbEntry>
   dbKeys = Object.keys(db)
-  normalizedExact.clear()
+  normalizedExact = new Map()
   normalizedEntries = dbKeys
     .map((orig) => {
       const norm = normalizeSep(orig)
@@ -55,6 +65,13 @@ function rebuildDatabase() {
     })
     // 按归一化键长降序预排：前缀/包含匹配命中第一条即最长，无需每次 matchModel 分配和排序数组。
     .sort((a, b) => b.norm.length - a.norm.length)
+  indexes.set(snapshot, { db, dbKeys, normalizedExact, normalizedEntries })
+}
+
+export function resetModelDatabase(known?: ModelDatabaseSnapshot) {
+  snapshot = known ?? { revision: -1, version: '', database: {} }
+  rebuildDatabase()
+  for (const listener of listeners) listener()
 }
 
 export function applyModelDatabaseSnapshot(next: ModelDatabaseSnapshot) {

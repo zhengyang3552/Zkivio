@@ -5,6 +5,7 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
+import { selectEnvironmentView } from '/src/api/environmentView.ts';
 import { MessageList } from '/src/chat/MessageList.tsx';
 import { createChatPerformanceFixture, createLongRunningChatFixture } from '/src/chat/performanceFixtures.ts';
 import { createStreamPreviewOwner } from '/src/chat/streamPreviewOwner.ts';
@@ -14,6 +15,7 @@ import 'streamdown/styles.css';
 
 globalThis.__KIVIO_CHAT_PERF__ = true;
 const owner = createStreamPreviewOwner();
+const sessions = { mac: {}, win: {} };
 const fixtures = Object.fromEntries(['F1','F2','F3','F4','F5'].map(id => [id, createChatPerformanceFixture(id)]));
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 const summarize = values => {
@@ -40,6 +42,12 @@ function Harness() {
   const [mount, setMount] = React.useState(0);
   const [, refresh] = React.useReducer(value => value + 1, 0);
   window.chatAcceptance = {
+    switchDevice(host) {
+      flushSync(() => {
+        selectEnvironmentView(host, host === 'mac', sessions[host]);
+        setMount(value => value + 1);
+      });
+    },
     show(next) { owner.drop(id); owner.activate(next); flushSync(() => setId(next)); },
     resize() { flushSync(() => setNarrow(value => !value)); },
     reset: resetChatPerfProbeForTests,

@@ -1,3 +1,4 @@
+import { selectEnvironmentView } from '../api/environmentView'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, expect, it, vi } from 'vitest'
 import { ExternalCliAccount } from './ExternalCliAccount'
@@ -27,6 +28,17 @@ const get = vi.mocked(externalCliSettingsApi.getExternalCliAccount)
 beforeEach(() => {
   get.mockReset()
   vi.mocked(peekSettings).mockReset().mockReturnValue(null)
+})
+
+it('reserves the quota slot during remote CLI detection without reading an unverified account', () => {
+  selectEnvironmentView('win', false, {})
+  try {
+    render(<ExternalCliAccount agent={undefined} selectedAgentId="antigravity" />)
+    expect(screen.getByRole('status', { name: '正在读取额度' })).toBeInTheDocument()
+    expect(get).not.toHaveBeenCalled()
+  } finally {
+    selectEnvironmentView('', true)
+  }
 })
 
 it.each(['fallback', 'unavailable'] as const)('skips the quota request when account support is %s', (account) => {
@@ -132,6 +144,29 @@ it('renders a newer shared snapshot without requesting another probe', async () 
   await act(async () => listener('event-cli'))
   expect(screen.queryByRole('button', { name: 'CLI 账号与额度' })).toBeNull()
   expect(get).toHaveBeenLastCalledWith('event-cli', 'c1', 'automatic')
+})
+
+it('coalesces quota notices while preserving a logout during a slow read', async () => {
+  const id = 'burst-cli'
+  const reading: Account = {
+    agentId: id, account: null, credits: null, unavailable: null, checkedAt: 123,
+    windows: [{ name: 'five_hour', usedPercent: 10, resetsAt: null, windowDurationMins: 300 }],
+  }
+  get.mockResolvedValueOnce(reading)
+  render(<ExternalCliAccount agent={{ id, name: 'Burst CLI', capabilities }} conversation={{ id: 'chat', folder: 'Work' }} />)
+  expect(await screen.findByRole('button', { name: 'CLI 账号与额度' })).toHaveAttribute('title', '剩余 90%')
+  const notify = vi.mocked(onExternalCliAccountUpdated).mock.calls[0][0]
+  let finish!: (value: Account) => void
+  get.mockClear().mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    .mockResolvedValueOnce(null).mockResolvedValue({ ...reading, windows: [], unavailable: 'Sign-in required' })
+  const burst = () => { for (let i = 0; i < 10; i++) notify(id) }
+  await act(async () => burst())
+  expect(get).toHaveBeenCalledTimes(1)
+  await act(async () => burst())
+  expect(get).toHaveBeenCalledTimes(1)
+  await act(async () => finish(reading))
+  expect(get.mock.calls.map(([, , mode]) => mode)).toEqual(['cached', 'cached', 'automatic'])
+  expect(screen.queryByRole('button', { name: 'CLI 账号与额度' })).toBeNull()
 })
 
 it('shows the saved global account and shares its in-flight refresh across entry points', async () => {
@@ -277,4 +312,102 @@ it('uses opacity ring loading instead of box-shadow pulse on the quota svg durin
     await pending
   })
   expect(svg).not.toHaveClass('kv-ring-loading')
+})
+
+it('drops the previous device account immediately even for identical project and CLI IDs', async () => {
+  const agent = { id: 'same-cli', name: 'Shared CLI', capabilities }
+  const reading = (usedPercent: number): Account => ({
+    agentId: agent.id, account: null, credits: null, unavailable: null, checkedAt: 123,
+    windows: [{ name: 'Weekly', usedPercent, resetsAt: null, windowDurationMins: 10080 }],
+  })
+  let finish!: (account: Account) => void
+  get.mockResolvedValueOnce(reading(11)).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+  const view = render(<ExternalCliAccount agent={agent} draftProjectId="shared" />)
+  try {
+    await screen.findByTitle('剩余 89%')
+    act(() => selectEnvironmentView('windows'))
+    expect(screen.queryByTitle('剩余 89%')).toBeNull()
+    await waitFor(() => expect(get).toHaveBeenCalledTimes(2))
+    await act(async () => finish(reading(88)))
+    await screen.findByTitle('剩余 12%')
+    get.mockResolvedValueOnce(reading(66))
+    act(() => selectEnvironmentView('windows', false, {}))
+    expect(screen.queryByTitle('剩余 12%')).toBeNull()
+    await screen.findByTitle('剩余 34%')
+  } finally {
+    view.unmount()
+    selectEnvironmentView('', true)
+  }
+})
+
+it('reads the device cache first even when the target CLI was already verified', async () => {
+  selectEnvironmentView('win', false, {})
+  get.mockResolvedValueOnce({
+    agentId: 'codex', account: null, credits: null, unavailable: null, checkedAt: 123,
+    windows: [{ name: 'Weekly', usedPercent: 10, resetsAt: null, windowDurationMins: 10080 }],
+  })
+  const view = render(<ExternalCliAccount selectedAgentId="codex" agent={{ id: 'codex', name: 'Codex', capabilities }} draftProjectId="a" />)
+  try {
+    expect(screen.getByLabelText('正在读取额度')).toBeVisible()
+    await screen.findByTitle('剩余 90%')
+    expect(get.mock.calls).toEqual([['codex', { projectId: 'a' }, 'cached']])
+  } finally {
+    view.unmount()
+    selectEnvironmentView('', true)
+  }
+})
+
+it.each(['cached', 'login changed', 'timeout'] as const)('overlaps a returning host quota read with CLI verification (%s)', async scenario => {
+  const agent = { id: 'antigravity', name: 'Antigravity', capabilities }
+  const win = {}
+  const quota = (usedPercent: number): Account => ({
+    agentId: agent.id, account: null, credits: null, unavailable: null, checkedAt: 123,
+    windows: [{ name: 'Weekly', usedPercent, resetsAt: null, windowDurationMins: 10080 }],
+  })
+  const title = (verified: boolean) => (
+    <ExternalCliAccount selectedAgentId={agent.id} agent={verified ? agent : undefined} draftProjectId="same" />
+  )
+  selectEnvironmentView('win', false, win)
+  get.mockResolvedValueOnce(quota(10))
+  const initial = render(title(true))
+  await screen.findByTitle('剩余 90%')
+  initial.unmount()
+  selectEnvironmentView('mac', true, {})
+  selectEnvironmentView('win', false, win)
+
+  get.mockClear().mockResolvedValue(quota(60))
+  if (scenario === 'timeout') {
+    vi.useFakeTimers()
+    get.mockReturnValueOnce(new Promise(() => {}))
+  } else get.mockResolvedValueOnce(quota(30))
+  const view = render(title(false))
+  try {
+    await act(async () => {})
+    expect(get.mock.calls).toEqual([[agent.id, { projectId: 'same' }, 'cached']])
+    expect(screen.queryByRole('button')).toBeNull()
+    if (scenario === 'login changed') {
+      act(() => vi.mocked(onExternalCliAccountUpdated).mock.calls[0][0](agent.id))
+    }
+    view.rerender(title(true))
+    if (scenario === 'timeout') {
+      await act(async () => vi.advanceTimersByTimeAsync(2_000))
+      vi.useRealTimers()
+    }
+    await screen.findByTitle(scenario === 'cached' ? '剩余 70%' : '剩余 40%')
+    const modes = {
+      cached: ['cached'],
+      'login changed': ['cached', 'cached'],
+      timeout: ['cached', 'automatic'],
+    }
+    expect(get.mock.calls.map(call => call[2])).toEqual(modes[scenario])
+    view.rerender(title(false))
+    get.mockClear()
+    await act(async () => selectEnvironmentView('win', false, {}))
+    expect(get).not.toHaveBeenCalled()
+    expect(screen.queryByRole('button')).toBeNull()
+  } finally {
+    vi.useRealTimers()
+    view.unmount()
+    selectEnvironmentView('', true)
+  }
 })

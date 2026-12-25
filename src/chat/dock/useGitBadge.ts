@@ -1,9 +1,10 @@
 // 按设备和工作目录共享 Git 快照、watcher 和兜底轮询；无消费者时释放缓存。
 import { useCallback, useSyncExternalStore } from 'react'
-import { environmentView, subscribeEnvironmentView } from '../../api/environmentView'
+import { environmentReadScope, environmentView, subscribeEnvironmentView, subscribeReadScope } from '../../api/environmentView'
 import { dockApi } from './api'
 import { gitStatusSignature } from './gitReviewModel'
 import type { GitDiffStat, GitRepoState } from '../../api/dockContracts'
+import { pollVisibleWorkspace } from './workspacePolling'
 import { workspaceActivity } from './workspaceActivity'
 
 export type GitBadge = {
@@ -30,12 +31,12 @@ class GitBadgeStore {
   private signature = gitStatusSignature(null)
   private listeners = new Map<() => void, boolean>()
   private unsubscribe: (() => void) | null = null
-  private timer: ReturnType<typeof setInterval> | null = null
+  private stopPolling?: () => void
   private inFlight: Promise<void> | null = null
   private pending = false
   private epoch = 0
 
-  constructor(private workdir: string, private key: string, private owner: ReturnType<typeof environmentView>) {}
+  constructor(private workdir: string, private key: string, private owner: ReturnType<typeof environmentView>, private session: number) {}
 
   getSnapshot = (): Snapshot => this.snapshot
 
@@ -62,7 +63,11 @@ class GitBadgeStore {
         if (event.fs || event.git || event.truncated) void this.refresh({ silent: true })
       })
       if (!workspaceActivity.isAvailable()) {
-        this.timer = setInterval(() => void this.refresh({ silent: true }), 10_000)
+        this.stopPolling = pollVisibleWorkspace(async () => {
+          const before = this.snapshot
+          await this.refresh({ silent: true })
+          return this.snapshot !== before
+        })
       }
       void this.refresh()
     } else if (!hadDiff && includeDiffStat && this.snapshot.state && !this.snapshot.diffStat) {
@@ -76,8 +81,8 @@ class GitBadgeStore {
         if (this.listeners.size) return
         this.unsubscribe?.()
         this.unsubscribe = null
-        if (this.timer !== null) clearInterval(this.timer)
-        this.timer = null
+        this.stopPolling?.()
+        this.stopPolling = undefined
         this.pending = false
         this.epoch += 1
         this.snapshot = EMPTY
@@ -95,13 +100,13 @@ class GitBadgeStore {
     // 延迟到微任务：同轮挂载两个消费者/批量文件事件只查询一次。
     this.inFlight = Promise.resolve().then(async () => {
       try {
-        while (this.pending && this.listeners.size && environmentView() === this.owner) {
+        while (this.pending && this.listeners.size && environmentView() === this.owner && environmentReadScope() === this.session) {
           this.pending = false
           const epoch = this.epoch
           const includeDiffStat = this.wantsDiff()
           try {
             const next = await dockApi.gitSnapshot(this.workdir, includeDiffStat)
-            if (epoch !== this.epoch || !this.listeners.size || environmentView() !== this.owner) continue
+            if (epoch !== this.epoch || !this.listeners.size || environmentView() !== this.owner || environmentReadScope() !== this.session) continue
             this.publish({
               state: next.state,
               diffStat: this.wantsDiff() ? next.diffStat : null,
@@ -131,19 +136,20 @@ class GitBadgeStore {
 }
 
 export function useGitBadge(workdir: string, includeDiffStat = false): GitBadge {
+  const session = useSyncExternalStore(subscribeReadScope, environmentReadScope)
   const owner = useSyncExternalStore(subscribeEnvironmentView, environmentView, environmentView)
-  const key = JSON.stringify([owner.environmentId, owner.revision, workdir])
+  const key = JSON.stringify([owner.environmentId, owner.revision, session, workdir])
   // 仅在 React 提交订阅时创建缓存；放弃的并发 render 不留下仓库条目。
   const subscribe = useCallback(
     (listener: () => void) => {
       let store = stores.get(key)
       if (!store) {
-        store = new GitBadgeStore(workdir, key, owner)
+        store = new GitBadgeStore(workdir, key, owner, session)
         stores.set(key, store)
       }
       return store.subscribe(listener, includeDiffStat)
     },
-    [workdir, includeDiffStat, key, owner],
+    [workdir, includeDiffStat, key, owner, session],
   )
   const getSnapshot = useCallback(() => stores.get(key)?.getSnapshot() ?? EMPTY, [key])
   const refresh = useCallback(

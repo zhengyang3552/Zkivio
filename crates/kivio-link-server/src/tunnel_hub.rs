@@ -9,17 +9,59 @@ use kivio_link_proto::{
     TUNNEL_IDLE_PING_INTERVAL_SECS, TUNNEL_PROTOCOL_VERSION,
 };
 use parking_lot::{Mutex, RwLock};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::future::{poll_fn, Future};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{ready, Context, Poll};
 use std::time::Duration;
 use tokio::sync::{mpsc, Notify};
+use tokio::time::Instant;
+use uuid::Uuid;
 
+use crate::capacity::{Account, Busy, Capacity, Reservation};
 use crate::crypto::now_epoch_ms;
-use crate::db::LinkDatabase;
+use crate::db::{LinkDatabase, VerifiedEnvironmentCredential};
 use crate::error::ApiError;
+
+// Legacy hosts ignore response window updates. Allow one full host outbound
+// queue (256 x 64 KiB) per reader, then reset only the stalled stream.
+// A frame cap also bounds tiny events. Keep a final slot for disconnect/reset.
+const MAX_QUEUED_BYTES: usize = 16 * 1024 * 1024;
+const MAX_QUEUED_EVENTS: usize = 1024;
+const IDLE_INTERVALS: usize = 3;
+const IDLE_TIMEOUT: Duration =
+    Duration::from_secs(TUNNEL_IDLE_PING_INTERVAL_SECS * IDLE_INTERVALS as u64);
+
+// Queue entries own their reservations. Dropping a session, removing a
+// stream before its reader drains, and cancelling a blocked send are all safe.
+struct Queued<T> {
+    item: T,
+    _bytes: Option<Reservation>,
+}
+
+impl<T> Queued<T> {
+    // Fixed-size relay control messages use the bounded channel's reserved slots.
+    fn control(item: T) -> Self {
+        Self { item, _bytes: None }
+    }
+
+    fn data(item: T, bytes: usize, account: &Account) -> Result<Self, Busy> {
+        let size = bytes.saturating_add(std::mem::size_of::<Self>());
+        Ok(Self {
+            item,
+            _bytes: Some(account.enqueue(size)?),
+        })
+    }
+}
+
+fn header_bytes(headers: &[(String, String)]) -> usize {
+    headers
+        .iter()
+        .map(|(key, value)| key.len() + value.len() + std::mem::size_of::<(String, String)>())
+        .sum()
+}
 
 #[derive(Debug)]
 pub enum InboundStreamEvent {
@@ -48,11 +90,30 @@ pub enum InboundStreamEvent {
     Reset {
         reason: String,
     },
+    Overloaded,
     TunnelClosed,
+}
+
+impl InboundStreamEvent {
+    fn queued_bytes(&self) -> usize {
+        match self {
+            Self::HttpResponseBody { data, .. } | Self::WsFrame { data, .. } => data.len(),
+            Self::HttpResponseStart { headers, .. } => header_bytes(headers),
+            Self::WsOpenAck {
+                headers,
+                selected_subprotocol,
+                ..
+            } => header_bytes(headers) + selected_subprotocol.as_ref().map_or(0, String::len),
+            Self::WsClose { reason, .. } => reason.as_ref().map_or(0, String::len),
+            Self::Reset { reason } => reason.len(),
+            _ => 0,
+        }
+    }
 }
 
 #[derive(Debug)]
 struct StreamFlowState {
+    queued_bytes: AtomicUsize,
     window: Mutex<StreamWindow>,
     notify: Notify,
     closed: AtomicBool,
@@ -61,15 +122,24 @@ struct StreamFlowState {
 impl StreamFlowState {
     fn new(initial_window: u32) -> Self {
         Self {
+            queued_bytes: AtomicUsize::new(0),
             window: Mutex::new(StreamWindow::new(initial_window)),
             notify: Notify::new(),
             closed: AtomicBool::new(false),
         }
     }
 
-    fn credit_send(&self, delta: u32) {
-        let _ = self.window.lock().credit_send_window(delta);
+    fn credit_send(&self, delta: u32) -> bool {
+        let mut window = self.window.lock();
+        if delta == 0 || delta > DEFAULT_INITIAL_STREAM_WINDOW - window.send_available() {
+            return false;
+        }
+        if window.credit_send_window(delta).is_err() {
+            return false;
+        }
+        drop(window);
         self.notify.notify_waiters();
+        true
     }
 
     fn mark_closed(&self) {
@@ -83,7 +153,7 @@ impl StreamFlowState {
 }
 
 struct RegisteredStream {
-    inbound_tx: mpsc::UnboundedSender<InboundStreamEvent>,
+    inbound_tx: mpsc::Sender<Queued<InboundStreamEvent>>,
     flow: Arc<StreamFlowState>,
 }
 
@@ -91,7 +161,11 @@ pub struct TunnelSession {
     pub environment_id: String,
     pub user_id: String,
     pub generation: i64,
-    outbound_tx: mpsc::Sender<TunnelFrame>,
+    account: Account,
+    tunnel_slot: Arc<Reservation>,
+    // Serialize health reads for this authenticated generation only.
+    pub(crate) last_health: tokio::sync::Mutex<Option<Instant>>,
+    outbound_tx: mpsc::Sender<Queued<TunnelFrame>>,
     shutdown_tx: mpsc::Sender<()>,
     next_stream_id: AtomicU32,
     streams: Mutex<HashMap<u32, RegisteredStream>>,
@@ -110,31 +184,50 @@ impl std::fmt::Debug for TunnelSession {
 pub struct ActiveTunnelStream {
     pub stream_id: u32,
     session: Arc<TunnelSession>,
-    inbound_rx: mpsc::UnboundedReceiver<InboundStreamEvent>,
+    inbound_rx: mpsc::Receiver<Queued<InboundStreamEvent>>,
+    pending_credit: Option<Pin<Box<dyn Future<Output = InboundStreamEvent> + Send + Sync>>>,
     flow: Arc<StreamFlowState>,
     finished_cleanly: bool,
+    _stream_slot: Reservation,
+    delivering: Option<Reservation>,
 }
 
 impl Drop for ActiveTunnelStream {
     fn drop(&mut self) {
-        self.session.remove_stream(self.stream_id);
-        if !self.finished_cleanly && !self.session.is_closed() {
-            let _ = self.session.outbound_tx.try_send(TunnelFrame::StreamReset {
-                stream_id: self.stream_id,
-                reason: "stream_dropped".to_string(),
-            });
+        if self.session.remove_stream(self.stream_id)
+            && !self.finished_cleanly
+            && !self.session.is_closed()
+        {
+            let _ = self
+                .session
+                .outbound_tx
+                .try_send(Queued::control(TunnelFrame::StreamReset {
+                    stream_id: self.stream_id,
+                    reason: "stream_dropped".to_string(),
+                }));
         }
     }
 }
 
 impl ActiveTunnelStream {
     pub fn poll_recv_event(&mut self, cx: &mut Context<'_>) -> Poll<Option<InboundStreamEvent>> {
-        let Poll::Ready(maybe_evt) = self.inbound_rx.poll_recv(cx) else {
-            return Poll::Pending;
-        };
-        let Some(evt) = maybe_evt else {
+        if let Some(pending) = &mut self.pending_credit {
+            let evt = ready!(pending.as_mut().poll(cx));
+            self.pending_credit = None;
+            return Poll::Ready(Some(evt));
+        }
+        // Retain the charge while the client socket is writing, including
+        // cancelled select polls and a blocked return-window update.
+        self.delivering = None;
+        let Some(entry) = ready!(self.inbound_rx.poll_recv(cx)) else {
             return Poll::Ready(None);
         };
+        let evt = entry.item;
+        let bytes = evt.queued_bytes();
+        self.delivering = entry._bytes;
+        if self.delivering.is_some() {
+            self.flow.queued_bytes.fetch_sub(bytes, Ordering::Relaxed);
+        }
         match &evt {
             InboundStreamEvent::HttpResponseStart {
                 end_stream: true, ..
@@ -144,71 +237,52 @@ impl ActiveTunnelStream {
             }
             | InboundStreamEvent::WsClose { .. }
             | InboundStreamEvent::Reset { .. }
-            | InboundStreamEvent::TunnelClosed => {
-                self.finished_cleanly = true;
+            | InboundStreamEvent::Overloaded
+            | InboundStreamEvent::TunnelClosed => self.finished_cleanly = true,
+            InboundStreamEvent::HttpResponseBody { .. } | InboundStreamEvent::WsFrame { .. }
+                if bytes > 0 && !self.flow.closed.load(Ordering::SeqCst) =>
+            {
+                if let Some(delta_bytes) = self.flow.record_consumed(bytes) {
+                    let update = TunnelFrame::StreamWindowUpdate {
+                        stream_id: self.stream_id,
+                        delta_bytes,
+                    };
+                    let tx = &self.session.outbound_tx;
+                    match tx.try_send(Queued::control(update)) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            return Poll::Ready(Some(InboundStreamEvent::TunnelClosed))
+                        }
+                        Err(mpsc::error::TrySendError::Full(update)) => {
+                            // A lost credit can stall the host forever. Keep both the event and
+                            // its send future on this stream across cancelled select! polls.
+                            let tx = tx.clone();
+                            self.pending_credit = Some(Box::pin(async move {
+                                if tx.send(update).await.is_ok() {
+                                    evt
+                                } else {
+                                    InboundStreamEvent::TunnelClosed
+                                }
+                            }));
+                            return self.poll_recv_event(cx);
+                        }
+                    }
+                }
             }
             _ => {}
-        }
-        let consumed_len = match &evt {
-            InboundStreamEvent::HttpResponseBody { data, .. }
-            | InboundStreamEvent::WsFrame { data, .. } => data.len(),
-            _ => 0,
-        };
-        if consumed_len > 0 {
-            if let Some(delta) = self.flow.record_consumed(consumed_len) {
-                let _ = self
-                    .session
-                    .outbound_tx
-                    .try_send(TunnelFrame::StreamWindowUpdate {
-                        stream_id: self.stream_id,
-                        delta_bytes: delta,
-                    });
-            }
         }
         Poll::Ready(Some(evt))
     }
 
     pub async fn recv(&mut self) -> Option<InboundStreamEvent> {
-        let evt = self.inbound_rx.recv().await?;
-        match &evt {
-            InboundStreamEvent::HttpResponseStart {
-                end_stream: true, ..
-            }
-            | InboundStreamEvent::HttpResponseBody {
-                end_stream: true, ..
-            }
-            | InboundStreamEvent::WsClose { .. }
-            | InboundStreamEvent::Reset { .. }
-            | InboundStreamEvent::TunnelClosed => {
-                self.finished_cleanly = true;
-            }
-            _ => {}
-        }
-        let consumed_len = match &evt {
-            InboundStreamEvent::HttpResponseBody { data, .. }
-            | InboundStreamEvent::WsFrame { data, .. } => data.len(),
-            _ => 0,
-        };
-        if consumed_len > 0 {
-            if let Some(delta) = self.flow.record_consumed(consumed_len) {
-                let _ = self
-                    .session
-                    .outbound_tx
-                    .send(TunnelFrame::StreamWindowUpdate {
-                        stream_id: self.stream_id,
-                        delta_bytes: delta,
-                    })
-                    .await;
-            }
-        }
-        Some(evt)
+        poll_fn(|cx| self.poll_recv_event(cx)).await
     }
 
     pub async fn send_http_request_body_chunk(
         &self,
         mut data: &[u8],
         end_stream: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), TunnelDispatchError> {
         if data.is_empty() {
             return self
                 .session
@@ -220,7 +294,10 @@ impl ActiveTunnelStream {
                 .await;
         }
         while !data.is_empty() {
-            let budget = self.acquire_send_budget(data.len()).await?;
+            let budget = self
+                .acquire_send_budget(data.len())
+                .await
+                .map_err(TunnelDispatchError::Protocol)?;
             let (chunk, rest) = data.split_at(budget);
             data = rest;
             let is_last = data.is_empty() && end_stream;
@@ -239,11 +316,21 @@ impl ActiveTunnelStream {
         &self,
         frame_kind: WsTunnelFrameKind,
         data: Vec<u8>,
-    ) -> Result<(), String> {
+    ) -> Result<(), TunnelDispatchError> {
+        // Unlike HTTP chunks, one WS message must be sent atomically. Its
+        // own credit cannot arrive until the host has received it in full.
+        if data.len() > DEFAULT_INITIAL_STREAM_WINDOW as usize {
+            return Err(TunnelDispatchError::Protocol(
+                "WebSocket message exceeds the tunnel stream window".to_string(),
+            ));
+        }
         if !data.is_empty() {
             let mut remaining = data.len();
             while remaining > 0 {
-                let granted = self.acquire_send_budget(remaining).await?;
+                let granted = self
+                    .acquire_send_budget(remaining)
+                    .await
+                    .map_err(TunnelDispatchError::Protocol)?;
                 remaining -= granted;
             }
         }
@@ -257,23 +344,25 @@ impl ActiveTunnelStream {
     }
 
     pub async fn send_ws_close(&mut self, code: Option<u16>, reason: Option<String>) {
-        self.finished_cleanly = true;
-        let _ = self
+        // The WebSocket close payload is bounded to 125 bytes by the transport.
+        self.finished_cleanly = self
             .session
-            .send_frame(TunnelFrame::WsClose {
+            .outbound_tx
+            .send(Queued::control(TunnelFrame::WsClose {
                 stream_id: self.stream_id,
                 code,
                 reason,
-            })
-            .await;
+            }))
+            .await
+            .is_ok();
     }
 
     async fn acquire_send_budget(&self, wanted: usize) -> Result<usize, String> {
         loop {
+            let notified = self.flow.notify.notified();
             if self.flow.closed.load(Ordering::SeqCst) || self.session.is_closed() {
                 return Err("tunnel stream closed while awaiting flow-control window".to_string());
             }
-            let notified = self.flow.notify.notified();
             {
                 let mut guard = self.flow.window.lock();
                 let granted = guard.consume_send_budget(wanted);
@@ -293,16 +382,25 @@ impl TunnelSession {
         self.closed.load(Ordering::SeqCst)
     }
 
-    pub fn open_stream(self: &Arc<Self>) -> Result<ActiveTunnelStream, String> {
-        if self.is_closed() {
-            return Err("tunnel session is closed".to_string());
-        }
+    pub fn open_stream(self: &Arc<Self>) -> Result<ActiveTunnelStream, TunnelDispatchError> {
+        self.register_stream(self.account.stream().map_err(TunnelDispatchError::Busy)?)
+    }
+
+    fn register_stream(
+        self: &Arc<Self>,
+        slot: Reservation,
+    ) -> Result<ActiveTunnelStream, TunnelDispatchError> {
         let mut guard = self.streams.lock();
-        let mut stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
-        if stream_id == 0 {
-            stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+        if self.is_closed() {
+            return Err(TunnelDispatchError::Offline);
         }
-        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+        let stream_id = loop {
+            let id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+            if id != 0 && !guard.contains_key(&id) {
+                break id;
+            }
+        };
+        let (inbound_tx, inbound_rx) = mpsc::channel(MAX_QUEUED_EVENTS + 1);
         let flow = Arc::new(StreamFlowState::new(DEFAULT_INITIAL_STREAM_WINDOW));
         guard.insert(
             stream_id,
@@ -317,138 +415,246 @@ impl TunnelSession {
             stream_id,
             session: Arc::clone(self),
             inbound_rx,
+            pending_credit: None,
             flow,
             finished_cleanly: false,
+            _stream_slot: slot,
+            delivering: None,
         })
     }
 
-    pub async fn send_frame(&self, frame: TunnelFrame) -> Result<(), String> {
+    pub async fn send_frame(&self, frame: TunnelFrame) -> Result<(), TunnelDispatchError> {
+        let bytes = match &frame {
+            TunnelFrame::HttpRequestStart {
+                headers,
+                path_and_query,
+                method,
+                ..
+            } => header_bytes(headers) + path_and_query.len() + method.len(),
+            TunnelFrame::WsOpen {
+                headers,
+                path_and_query,
+                subprotocols,
+                ..
+            } => {
+                header_bytes(headers)
+                    + path_and_query.len()
+                    + subprotocols.iter().map(String::len).sum::<usize>()
+            }
+            _ => frame.payload_len(),
+        };
+        let entry = Queued::data(frame, bytes, &self.account).map_err(TunnelDispatchError::Busy)?;
         self.outbound_tx
-            .send(frame)
+            .send(entry)
             .await
-            .map_err(|_| "tunnel connection closed".to_string())
+            .map_err(|_| TunnelDispatchError::Offline)
     }
 
-    fn remove_stream(&self, stream_id: u32) {
+    fn remove_stream(&self, stream_id: u32) -> bool {
         if let Some(reg) = self.streams.lock().remove(&stream_id) {
             reg.flow.mark_closed();
+            return true;
         }
+        false
     }
 
-    fn handle_inbound_frame(&self, frame: TunnelFrame) {
-        match frame {
-            TunnelFrame::Hello { .. } | TunnelFrame::Pong { .. } => {}
+    /// Only frames understood by the relay and addressed to a live stream
+    /// count as activity. Application Ping/Pong freshness is checked by the socket.
+    fn handle_inbound_frame(&self, frame: TunnelFrame) -> bool {
+        let stream_id = frame.stream_id();
+        let event = match frame {
             TunnelFrame::Ping { seq, sent_at_ms } => {
-                let _ = self.outbound_tx.try_send(TunnelFrame::Pong {
-                    seq,
-                    sent_at_ms,
-                    echoed_at_ms: now_epoch_ms(),
-                });
+                let _ = self
+                    .outbound_tx
+                    .try_send(Queued::control(TunnelFrame::Pong {
+                        seq,
+                        sent_at_ms,
+                        echoed_at_ms: now_epoch_ms(),
+                    }));
+                return true;
             }
             TunnelFrame::HttpResponseStart {
-                stream_id,
                 status,
                 headers,
                 end_stream,
-            } => {
-                let tx = self
-                    .streams
-                    .lock()
-                    .get(&stream_id)
-                    .map(|r| r.inbound_tx.clone());
-                if let Some(tx) = tx {
-                    let _ = tx.send(InboundStreamEvent::HttpResponseStart {
-                        status,
-                        headers,
-                        end_stream,
-                    });
-                }
-            }
-            TunnelFrame::HttpResponseBody {
-                stream_id,
-                data,
+                ..
+            } => InboundStreamEvent::HttpResponseStart {
+                status,
+                headers,
                 end_stream,
-            } => {
-                let tx = self
-                    .streams
-                    .lock()
-                    .get(&stream_id)
-                    .map(|r| r.inbound_tx.clone());
-                if let Some(tx) = tx {
-                    let _ = tx.send(InboundStreamEvent::HttpResponseBody { data, end_stream });
-                }
-            }
+            },
+            TunnelFrame::HttpResponseBody {
+                data, end_stream, ..
+            } => InboundStreamEvent::HttpResponseBody { data, end_stream },
             TunnelFrame::WsOpenAck {
-                stream_id,
                 status,
                 selected_subprotocol,
                 headers,
-            } => {
-                let tx = self
-                    .streams
-                    .lock()
-                    .get(&stream_id)
-                    .map(|r| r.inbound_tx.clone());
-                if let Some(tx) = tx {
-                    let _ = tx.send(InboundStreamEvent::WsOpenAck {
-                        status,
-                        selected_subprotocol,
-                        headers,
-                    });
-                }
-            }
+                ..
+            } => InboundStreamEvent::WsOpenAck {
+                status,
+                selected_subprotocol,
+                headers,
+            },
             TunnelFrame::WsFrame {
-                stream_id,
-                frame_kind,
-                data,
-            } => {
-                let tx = self
+                frame_kind, data, ..
+            } => InboundStreamEvent::WsFrame { frame_kind, data },
+            TunnelFrame::WsClose { code, reason, .. } => {
+                InboundStreamEvent::WsClose { code, reason }
+            }
+            TunnelFrame::StreamReset { reason, .. } => InboundStreamEvent::Reset { reason },
+            TunnelFrame::StreamWindowUpdate { delta_bytes, .. } => {
+                return self
                     .streams
                     .lock()
                     .get(&stream_id)
-                    .map(|r| r.inbound_tx.clone());
-                if let Some(tx) = tx {
-                    let _ = tx.send(InboundStreamEvent::WsFrame { frame_kind, data });
-                }
+                    .is_some_and(|reg| reg.flow.credit_send(delta_bytes));
             }
-            TunnelFrame::WsClose {
-                stream_id,
-                code,
-                reason,
-            } => {
-                let reg = self.streams.lock().remove(&stream_id);
-                if let Some(reg) = reg {
-                    reg.flow.mark_closed();
-                    let _ = reg.inbound_tx.send(InboundStreamEvent::WsClose { code, reason });
-                }
-            }
-            TunnelFrame::StreamWindowUpdate {
-                stream_id,
-                delta_bytes,
-            } => {
-                if stream_id == 0 {
-                    return;
-                }
-                let flow = self
-                    .streams
-                    .lock()
-                    .get(&stream_id)
-                    .map(|r| Arc::clone(&r.flow));
-                if let Some(flow) = flow {
-                    flow.credit_send(delta_bytes);
-                }
-            }
-            TunnelFrame::StreamReset { stream_id, reason } => {
-                let reg = self.streams.lock().remove(&stream_id);
-                if let Some(reg) = reg {
-                    reg.flow.mark_closed();
-                    let _ = reg.inbound_tx.send(InboundStreamEvent::Reset { reason });
-                }
-            }
-            // Host-originated HttpRequest* / WsOpen are unused on outbound host -> relay sockets.
-            TunnelFrame::HttpRequestStart { .. }
+            TunnelFrame::Hello { .. }
+            | TunnelFrame::Pong { .. }
+            | TunnelFrame::HttpRequestStart { .. }
             | TunnelFrame::HttpRequestBody { .. }
-            | TunnelFrame::WsOpen { .. } => {}
+            | TunnelFrame::WsOpen { .. } => return false,
+        };
+        let mut streams = self.streams.lock();
+        let Some(reg) = streams.get(&stream_id) else {
+            return false;
+        };
+        let terminal = matches!(
+            event,
+            InboundStreamEvent::WsClose { .. } | InboundStreamEvent::Reset { .. }
+        );
+        let size = event.queued_bytes();
+        let room = (terminal || reg.inbound_tx.capacity() > 1)
+            && reg
+                .flow
+                .queued_bytes
+                .load(Ordering::Relaxed)
+                .saturating_add(size)
+                <= MAX_QUEUED_BYTES;
+        let entry = room
+            .then(|| Queued::data(event, size, &self.account).ok())
+            .flatten();
+        if let Some(entry) = entry {
+            reg.flow.queued_bytes.fetch_add(size, Ordering::Relaxed);
+            let _ = reg.inbound_tx.try_send(entry);
+            if terminal {
+                reg.flow.mark_closed();
+                streams.remove(&stream_id);
+            }
+        } else {
+            reg.flow.mark_closed();
+            let reason = "downstream_backlog".to_owned();
+            let _ = reg
+                .inbound_tx
+                .try_send(Queued::control(InboundStreamEvent::Overloaded));
+            streams.remove(&stream_id);
+            let _ = self
+                .outbound_tx
+                .try_send(Queued::control(TunnelFrame::StreamReset {
+                    stream_id,
+                    reason,
+                }));
+        }
+        true
+    }
+
+    async fn drive_socket(
+        &self,
+        mut ws_sink: impl futures::Sink<AxumWsMessage> + Unpin,
+        mut ws_stream: impl Stream<Item = Result<AxumWsMessage, axum::Error>> + Unpin,
+        mut outbound_rx: mpsc::Receiver<Queued<TunnelFrame>>,
+        mut shutdown_rx: mpsc::Receiver<()>,
+    ) {
+        // Poll both halves independently. A slow upload must not prevent a
+        // response, a credit update or a superseding connection from arriving.
+        let interval = Duration::from_secs(TUNNEL_IDLE_PING_INTERVAL_SECS);
+        let probes = Mutex::new(VecDeque::with_capacity(IDLE_INTERVALS));
+        let writer = async {
+            let mut ping = tokio::time::interval_at(Instant::now() + interval, interval);
+            ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut seq = 0;
+            loop {
+                let frame = tokio::select! {
+                    _ = ping.tick() => {
+                        seq += 1;
+                        let sent_at_ms = now_epoch_ms();
+                        let mut pending = probes.lock();
+                        if pending.len() == IDLE_INTERVALS {
+                            pending.pop_front();
+                        }
+                        pending.push_back((seq, sent_at_ms));
+                        Queued::control(TunnelFrame::Ping { seq, sent_at_ms })
+                    }
+                    next = outbound_rx.recv() => match next {
+                        Some(frame) => frame,
+                        None => break,
+                    },
+                };
+                let msg = AxumWsMessage::Binary(Bytes::from(frame.item.encode_binary()));
+                if !matches!(
+                    tokio::time::timeout(IDLE_TIMEOUT, ws_sink.send(msg)).await,
+                    Ok(Ok(()))
+                ) {
+                    break;
+                }
+            }
+        };
+        let reader = async {
+            let deadline = tokio::time::sleep(IDLE_TIMEOUT);
+            tokio::pin!(deadline);
+            let mut last_ping = None;
+            loop {
+                // A busy stream of malformed packets must not starve the timer.
+                let next = tokio::select! {
+                    biased;
+                    _ = &mut deadline => break,
+                    next = ws_stream.next() => next,
+                };
+                let Some(Ok(msg)) = next else { break };
+                let parsed = match msg {
+                    AxumWsMessage::Binary(bytes) => TunnelFrame::decode_ws_message(true, &bytes),
+                    AxumWsMessage::Text(text) => {
+                        TunnelFrame::decode_ws_message(false, text.as_bytes())
+                    }
+                    // Axum responds to WebSocket control pings automatically.
+                    AxumWsMessage::Ping(_) | AxumWsMessage::Pong(_) => continue,
+                    AxumWsMessage::Close(_) => break,
+                };
+                let active = match parsed {
+                    Ok(TunnelFrame::Pong {
+                        seq, sent_at_ms, ..
+                    }) => {
+                        let mut pending = probes.lock();
+                        if let Some(i) = pending.iter().position(|p| *p == (seq, sent_at_ms)) {
+                            pending.drain(..=i);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    Ok(frame @ TunnelFrame::Ping { seq, sent_at_ms }) => {
+                        self.handle_inbound_frame(frame);
+                        let stamp = (seq, sent_at_ms);
+                        if last_ping.is_some_and(|prev| prev >= stamp) {
+                            continue;
+                        }
+                        last_ping = Some(stamp);
+                        true
+                    }
+                    Ok(frame) => self.handle_inbound_frame(frame),
+                    Err(_) => false,
+                };
+                if active {
+                    deadline.as_mut().reset(Instant::now() + IDLE_TIMEOUT);
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = shutdown_rx.recv() => {}
+            _ = writer => {}
+            _ = reader => {}
         }
     }
 
@@ -457,7 +663,9 @@ impl TunnelSession {
         let drained: Vec<(u32, RegisteredStream)> = self.streams.lock().drain().collect();
         for (_, reg) in drained {
             reg.flow.mark_closed();
-            let _ = reg.inbound_tx.send(InboundStreamEvent::TunnelClosed);
+            let _ = reg
+                .inbound_tx
+                .try_send(Queued::control(InboundStreamEvent::TunnelClosed));
         }
         let _ = self.shutdown_tx.try_send(());
     }
@@ -465,7 +673,29 @@ impl TunnelSession {
 
 #[derive(Debug, Default, Clone)]
 pub struct TunnelHub {
+    pub(crate) capacity: Arc<Capacity>,
     sessions: Arc<RwLock<HashMap<String, Arc<TunnelSession>>>>,
+    upgrading: Arc<Mutex<HashMap<String, Uuid>>>,
+}
+
+/// Order authenticated attempts before their HTTP upgrades complete. Axum
+/// drops the callback on a failed upgrade, releasing only that attempt.
+pub(crate) struct PendingUpgrade {
+    upgrading: Arc<Mutex<HashMap<String, Uuid>>>,
+    id: Uuid,
+    cred: VerifiedEnvironmentCredential,
+    account: Account,
+    tunnel_slot: Arc<Reservation>,
+    update_restart: bool,
+}
+
+impl Drop for PendingUpgrade {
+    fn drop(&mut self) {
+        let mut upgrading = self.upgrading.lock();
+        if upgrading.get(&self.cred.environment_id) == Some(&self.id) {
+            upgrading.remove(&self.cred.environment_id);
+        }
+    }
 }
 
 impl TunnelHub {
@@ -501,28 +731,78 @@ impl TunnelHub {
     }
 
     pub fn disconnect_environment(&self, environment_id: &str) {
+        self.upgrading.lock().remove(environment_id);
         if let Some(old) = self.sessions.write().remove(environment_id) {
             old.close_all_streams();
         }
     }
 
-    /// Registers a newly upgraded host WebSocket tunnel and drives its read/write/heartbeat loop until disconnect.
-    pub async fn run_host_tunnel_socket(
+    pub(crate) fn begin_upgrade(
         &self,
-        db: LinkDatabase,
-        environment_id: String,
-        user_id: String,
-        generation: i64,
-        ws: WebSocket,
-        on_ready: impl FnOnce(Arc<TunnelSession>),
-    ) {
-        let (outbound_tx, mut outbound_rx) = mpsc::channel::<TunnelFrame>(512);
-        let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
+        cred: VerifiedEnvironmentCredential,
+        update_restart: bool,
+    ) -> Result<PendingUpgrade, Busy> {
+        let account = self.capacity.account(&cred.user_id);
+        // A replacement for the same device must still work at capacity.
+        let tunnel_slot = match self.get(&cred.environment_id) {
+            Some(old) if old.user_id == cred.user_id => old.tunnel_slot.clone(),
+            _ => Arc::new(account.tunnel()?),
+        };
+        let id = Uuid::new_v4();
+        self.upgrading
+            .lock()
+            .insert(cred.environment_id.clone(), id);
+        Ok(PendingUpgrade {
+            account,
+            tunnel_slot,
+            upgrading: self.upgrading.clone(),
+            id,
+            cred,
+            update_restart,
+        })
+    }
 
+    fn register(&self, session: Arc<TunnelSession>) -> bool {
+        // HTTP upgrades can finish out of order after a network change.
+        let mut sessions = self.sessions.write();
+        if sessions
+            .get(&session.environment_id)
+            .is_some_and(|cur| cur.generation >= session.generation)
+        {
+            return false;
+        }
+        let old = sessions.insert(session.environment_id.clone(), session);
+        drop(sessions);
+        if let Some(prev) = old {
+            prev.close_all_streams();
+        }
+        true
+    }
+
+    fn activate(
+        &self,
+        db: &LinkDatabase,
+        upgrade: PendingUpgrade,
+        outbound_tx: mpsc::Sender<Queued<TunnelFrame>>,
+        shutdown_tx: mpsc::Sender<()>,
+    ) -> Option<Arc<TunnelSession>> {
+        // Serialize the authorization recheck and publication with competing
+        // upgrades and unlink. No network I/O while holding the lock.
+        let upgrading = self.upgrading.lock();
+        let cred = &upgrade.cred;
+        if upgrading.get(&cred.environment_id) != Some(&upgrade.id) {
+            return None;
+        }
+        let generation = db
+            .claim_tunnel_connect_generation(cred, upgrade.update_restart)
+            .ok()??;
         let session = Arc::new(TunnelSession {
-            environment_id: environment_id.clone(),
-            user_id: user_id.clone(),
+            environment_id: cred.environment_id.clone(),
+            user_id: cred.user_id.clone(),
             generation,
+            account: upgrade.account.clone(),
+            tunnel_slot: upgrade.tunnel_slot.clone(),
+            last_health: Default::default(),
             outbound_tx,
             shutdown_tx,
             next_stream_id: AtomicU32::new(1),
@@ -530,102 +810,55 @@ impl TunnelHub {
             closed: AtomicBool::new(false),
         });
 
-        // Replace any superseded socket from an earlier generation.
-        if let Some(prev) = self
-            .sessions
-            .write()
-            .insert(environment_id.clone(), Arc::clone(&session))
-        {
-            prev.close_all_streams();
-        }
-
-        // Queue initial Hello frame.
-        let _ = session
-            .send_frame(TunnelFrame::Hello {
+        // Advertise the receive window before the session is visible to callers.
+        session
+            .outbound_tx
+            .try_send(Queued::control(TunnelFrame::Hello {
                 protocol_version: TUNNEL_PROTOCOL_VERSION,
-                environment_id: environment_id.clone(),
+                environment_id: session.environment_id.clone(),
                 generation,
                 initial_stream_window: DEFAULT_INITIAL_STREAM_WINDOW,
-            })
-            .await;
+                response_flow_control: true,
+            }))
+            .ok()?;
+        self.register(session.clone()).then_some(session)
+    }
 
+    pub(crate) async fn run_host_tunnel_socket(
+        &self,
+        db: LinkDatabase,
+        upgrade: PendingUpgrade,
+        ws: WebSocket,
+        on_ready: impl FnOnce(Arc<TunnelSession>),
+    ) {
+        let (outbound_tx, outbound_rx) = mpsc::channel::<Queued<TunnelFrame>>(512);
+        let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>(1);
+        let Some(session) = self.activate(&db, upgrade, outbound_tx, shutdown_tx) else {
+            return;
+        };
         on_ready(Arc::clone(&session));
 
-        let (mut ws_sink, mut ws_stream) = ws.split();
-        let ping_seq = AtomicU64::new(1);
-        let mut ping_interval =
-            tokio::time::interval(Duration::from_secs(TUNNEL_IDLE_PING_INTERVAL_SECS));
-        ping_interval.tick().await; // skip immediate tick
-
-        loop {
-            tokio::select! {
-                _ = shutdown_rx.recv() => {
-                    let _ = ws_sink.close().await;
-                    break;
-                }
-                maybe_out = outbound_rx.recv() => {
-                    let Some(frame) = maybe_out else {
-                        break;
-                    };
-                    let bin = frame.encode_binary();
-                    if ws_sink.send(AxumWsMessage::Binary(Bytes::from(bin))).await.is_err() {
-                        break;
-                    }
-                }
-                _ = ping_interval.tick() => {
-                    let seq = ping_seq.fetch_add(1, Ordering::Relaxed);
-                    let ping = TunnelFrame::Ping {
-                        seq,
-                        sent_at_ms: now_epoch_ms(),
-                    };
-                    if ws_sink
-                        .send(AxumWsMessage::Binary(Bytes::from(ping.encode_binary())))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-                maybe_in = ws_stream.next() => {
-                    let Some(Ok(msg)) = maybe_in else {
-                        break;
-                    };
-                    match msg {
-                        AxumWsMessage::Binary(bytes) => {
-                            if let Ok(frame) = TunnelFrame::decode_ws_message(true, &bytes) {
-                                session.handle_inbound_frame(frame);
-                            }
-                        }
-                        AxumWsMessage::Text(text) => {
-                            if let Ok(frame) = TunnelFrame::decode_ws_message(false, text.as_bytes()) {
-                                session.handle_inbound_frame(frame);
-                            }
-                        }
-                        AxumWsMessage::Ping(payload) => {
-                            if ws_sink.send(AxumWsMessage::Pong(payload)).await.is_err() {
-                                break;
-                            }
-                        }
-                        AxumWsMessage::Pong(_) => {}
-                        AxumWsMessage::Close(_) => {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
+        let (ws_sink, ws_stream) = ws.split();
+        session
+            .drive_socket(ws_sink, ws_stream, outbound_rx, shutdown_rx)
+            .await;
         session.close_all_streams();
         {
             let mut guard = self.sessions.write();
             if guard
-                .get(&environment_id)
-                .is_some_and(|cur| cur.generation == generation)
+                .get(&session.environment_id)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &session))
             {
-                guard.remove(&environment_id);
+                guard.remove(&session.environment_id);
+            } else {
+                return;
             }
         }
-        let _ = db.mark_tunnel_disconnected_if_generation(&user_id, &environment_id, generation);
+        let _ = db.mark_tunnel_disconnected_if_generation(
+            &session.user_id,
+            &session.environment_id,
+            session.generation,
+        );
     }
 
     /// Sends an internal JSON POST request (e.g., `/api/v1/cloud/mint` or `/api/v1/cloud/health`)
@@ -668,9 +901,13 @@ impl TunnelHub {
         let Some(session) = self.get(environment_id) else {
             return Err(TunnelDispatchError::Offline);
         };
-        let mut stream = session
-            .open_stream()
-            .map_err(|_| TunnelDispatchError::Offline)?;
+        // A full set of long-lived client sockets cannot occupy the
+        // short-lived pool for signed health, mint and webhook exchanges.
+        let slot = session
+            .account
+            .internal()
+            .map_err(TunnelDispatchError::Busy)?;
+        let mut stream = session.register_stream(slot)?;
 
         let fut = async {
             let end_on_start = body.is_empty();
@@ -682,17 +919,14 @@ impl TunnelHub {
                     headers,
                     end_stream: end_on_start,
                 })
-                .await
-                .map_err(|_| TunnelDispatchError::Offline)?;
+                .await?;
             if !end_on_start {
-                stream
-                    .send_http_request_body_chunk(&body, true)
-                    .await
-                    .map_err(TunnelDispatchError::Protocol)?;
+                stream.send_http_request_body_chunk(&body, true).await?;
             }
 
             let mut status: Option<u16> = None;
             let mut out = Vec::new();
+            let mut buffered: Option<Reservation> = None;
             while let Some(evt) = stream.recv().await {
                 match evt {
                     InboundStreamEvent::HttpResponseStart {
@@ -711,10 +945,22 @@ impl TunnelHub {
                                 "internal tunnel response exceeded 4 MiB cap".to_string(),
                             ));
                         }
-                        out.extend_from_slice(&data);
+                        if !data.is_empty() {
+                            if let Some(charge) = stream.delivering.take() {
+                                if let Some(total) = buffered.as_mut() {
+                                    total.merge(charge);
+                                } else {
+                                    buffered = Some(charge);
+                                }
+                            }
+                            out.extend_from_slice(&data);
+                        }
                         if end_stream {
                             break;
                         }
+                    }
+                    InboundStreamEvent::Overloaded => {
+                        return Err(TunnelDispatchError::ResponseBusy)
                     }
                     InboundStreamEvent::Reset { reason } => {
                         return Err(TunnelDispatchError::Protocol(reason));
@@ -741,9 +987,34 @@ impl TunnelHub {
 
 #[derive(Debug)]
 pub enum TunnelDispatchError {
+    Busy(Busy),
+    // The host may already have executed a write. The client must check
+    // the original receipt rather than treating this as an admission failure.
+    ResponseBusy,
     Offline,
     Timeout,
     Protocol(String),
+}
+
+impl From<TunnelDispatchError> for ApiError {
+    fn from(err: TunnelDispatchError) -> Self {
+        match err {
+            TunnelDispatchError::Busy(busy) => busy.into(),
+            TunnelDispatchError::ResponseBusy => ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "tunnel_response_busy",
+                "tunnel_response_busy",
+                "Host result unavailable. Check the original receipt.",
+            ),
+            TunnelDispatchError::Offline => {
+                ApiError::tunnel_unavailable("tunnel_down", None, "Host tunnel closed.")
+            }
+            TunnelDispatchError::Timeout => ApiError::tunnel_timeout("Tunnel request timed out."),
+            TunnelDispatchError::Protocol(reason) => {
+                ApiError::tunnel_unavailable("origin_unreachable", None, reason)
+            }
+        }
+    }
 }
 
 /// Streams a live HTTP response body from an `ActiveTunnelStream` directly into an Axum `Body`.
@@ -788,6 +1059,13 @@ impl Stream for TunnelHttpResponseStream {
                             return Poll::Ready(Some(Ok(Bytes::from(data))));
                         }
                     }
+                    InboundStreamEvent::Overloaded => {
+                        self.done = true;
+                        return Poll::Ready(Some(Err(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionReset,
+                            "downstream_backlog",
+                        ))));
+                    }
                     InboundStreamEvent::Reset { reason } => {
                         self.done = true;
                         return Poll::Ready(Some(Err(std::io::Error::new(
@@ -816,11 +1094,8 @@ pub async fn forward_streaming_http_over_tunnel(
     path_and_query: String,
     headers: Vec<(String, String)>,
     req_body: Body,
-    offline_reason: Option<String>,
 ) -> Result<Response, ApiError> {
-    let mut tunnel_stream = session.open_stream().map_err(|_| {
-        ApiError::tunnel_unavailable("tunnel_down", offline_reason.clone(), "Host tunnel offline.")
-    })?;
+    let mut tunnel_stream = session.open_stream()?;
     let stream_id = tunnel_stream.stream_id;
 
     session
@@ -831,31 +1106,31 @@ pub async fn forward_streaming_http_over_tunnel(
             headers,
             end_stream: false,
         })
+        .await?;
+
+    // The host receives the complete upload before starting a response.
+    let mut body_stream = req_body.into_data_stream();
+    while let Some(chunk_res) = tokio::time::timeout(IDLE_TIMEOUT, body_stream.next())
         .await
         .map_err(|_| {
-            ApiError::tunnel_unavailable(
-                "tunnel_down",
-                offline_reason.clone(),
-                "Host tunnel closed.",
+            ApiError::new(
+                StatusCode::REQUEST_TIMEOUT,
+                "upload_idle",
+                "upload_idle",
+                "Request body stalled.",
             )
-        })?;
-
-    // Stream request body chunks concurrently while waiting for response start (supports full-duplex HTTP).
-    let mut body_stream = req_body.into_data_stream();
-    while let Some(chunk_res) = body_stream.next().await {
-        let chunk =
-            chunk_res.map_err(|e| ApiError::bad_request("invalid_body", e.to_string()))?;
+        })?
+    {
+        let chunk = chunk_res.map_err(|e| ApiError::bad_request("invalid_body", e.to_string()))?;
         if !chunk.is_empty() {
             tunnel_stream
                 .send_http_request_body_chunk(&chunk, false)
-                .await
-                .map_err(|e| ApiError::tunnel_unavailable("tunnel_down", None, e))?;
+                .await?;
         }
     }
     tunnel_stream
         .send_http_request_body_chunk(&[], true)
-        .await
-        .map_err(|e| ApiError::tunnel_unavailable("tunnel_down", None, e))?;
+        .await?;
 
     // Await HttpResponseStart
     let start_evt = tokio::time::timeout(Duration::from_secs(60), tunnel_stream.recv())
@@ -899,6 +1174,7 @@ pub async fn forward_streaming_http_over_tunnel(
             *response.headers_mut() = header_map;
             Ok(response)
         }
+        InboundStreamEvent::Overloaded => Err(TunnelDispatchError::ResponseBusy.into()),
         InboundStreamEvent::Reset { reason } => Err(ApiError::tunnel_unavailable(
             "origin_unreachable",
             None,
@@ -917,6 +1193,14 @@ pub async fn bridge_client_websocket_over_tunnel(
     mut client_ws: WebSocket,
     mut tunnel_stream: ActiveTunnelStream,
 ) {
+    // A stalled reader can otherwise hold a retired session and its queued
+    // frames forever, even after the host has already reconnected.
+    async fn send_to_client(ws: &mut WebSocket, msg: AxumWsMessage) -> bool {
+        matches!(
+            tokio::time::timeout(IDLE_TIMEOUT, ws.send(msg)).await,
+            Ok(Ok(()))
+        )
+    }
     loop {
         tokio::select! {
             maybe_client = client_ws.recv() => {
@@ -973,7 +1257,7 @@ pub async fn bridge_client_websocket_over_tunnel(
             }
             maybe_tunnel = tunnel_stream.recv() => {
                 let Some(evt) = maybe_tunnel else {
-                    let _ = client_ws.send(AxumWsMessage::Close(None)).await;
+                    send_to_client(&mut client_ws, AxumWsMessage::Close(None)).await;
                     break;
                 };
                 match evt {
@@ -987,7 +1271,7 @@ pub async fn bridge_client_websocket_over_tunnel(
                             WsTunnelFrameKind::Ping => AxumWsMessage::Ping(Bytes::from(data)),
                             WsTunnelFrameKind::Pong => AxumWsMessage::Pong(Bytes::from(data)),
                         };
-                        if client_ws.send(out_msg).await.is_err() {
+                        if !send_to_client(&mut client_ws, out_msg).await {
                             break;
                         }
                     }
@@ -996,11 +1280,11 @@ pub async fn bridge_client_websocket_over_tunnel(
                             code: c,
                             reason: reason.unwrap_or_default().into(),
                         });
-                        let _ = client_ws.send(AxumWsMessage::Close(cf)).await;
+                        send_to_client(&mut client_ws, AxumWsMessage::Close(cf)).await;
                         break;
                     }
-                    InboundStreamEvent::Reset { .. } | InboundStreamEvent::TunnelClosed => {
-                        let _ = client_ws.send(AxumWsMessage::Close(None)).await;
+                    InboundStreamEvent::Overloaded | InboundStreamEvent::Reset { .. } | InboundStreamEvent::TunnelClosed => {
+                        send_to_client(&mut client_ws, AxumWsMessage::Close(None)).await;
                         break;
                     }
                     _ => {}
@@ -1026,4 +1310,488 @@ pub fn is_hop_by_hop_header(name: &str) -> bool {
             | "sec-websocket-extensions"
             | "sec-websocket-accept"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::FutureExt;
+
+    fn link(db: &LinkDatabase, id: &str) -> VerifiedEnvironmentCredential {
+        let url = crate::PublicUrlConfig::parse("http://127.0.0.1:8080").unwrap();
+        let token = db
+            .upsert_environment_link_and_credential(
+                "user",
+                id,
+                id,
+                "key",
+                &url.environment_endpoint(id),
+                false,
+                true,
+                false,
+                &serde_json::json!({"label":id}),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        db.verify_environment_credential(&token).unwrap().unwrap()
+    }
+
+    fn activate(
+        hub: &TunnelHub,
+        db: &LinkDatabase,
+        pending: PendingUpgrade,
+    ) -> Option<mpsc::Receiver<Queued<TunnelFrame>>> {
+        let (tx, mut rx) = mpsc::channel(8);
+        let session = hub.activate(db, pending, tx, mpsc::channel(1).0)?;
+        assert!(
+            matches!(rx.try_recv().map(|entry| entry.item), Ok(TunnelFrame::Hello { generation, .. }) if generation==session.generation)
+        );
+        Some(rx)
+    }
+
+    #[test]
+    fn aborted_superseded_and_revoked_upgrades_cannot_publish_a_connection() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = LinkDatabase::open(&temp.path().join("link.sqlite")).unwrap();
+        let hub = TunnelHub::new();
+        let cred = link(&db, "host");
+        let old = hub.begin_upgrade(cred.clone(), false).unwrap();
+        let newer = hub.begin_upgrade(cred.clone(), false).unwrap();
+        assert!(activate(&hub, &db, old).is_none());
+        let _rx = activate(&hub, &db, newer).unwrap();
+        let current = hub.get("host").unwrap();
+        assert_eq!(current.generation, 1);
+        drop(hub.begin_upgrade(cred.clone(), false).unwrap());
+        assert!(hub.upgrading.lock().is_empty());
+        assert_eq!(
+            db.list_environments_for_user("user").unwrap()[0].generation,
+            1
+        );
+        assert!(!current.is_closed());
+        let rotated = hub.begin_upgrade(cred.clone(), false).unwrap();
+        let fresh = link(&db, "host");
+        assert!(activate(&hub, &db, rotated).is_none());
+        assert!(!current.is_closed());
+        let revoked = hub.begin_upgrade(fresh, false).unwrap();
+        db.unlink_environment("user", "host").unwrap();
+        assert!(activate(&hub, &db, revoked).is_none());
+        hub.disconnect_environment("host");
+        assert!(current.is_closed());
+        assert_eq!(hub.active_count(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn discovery_limits_parallel_probes_and_rechecks_links_at_the_shared_deadline() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = crate::ServerConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            temp.path().join("db"),
+            temp.path().join("key"),
+            crate::PublicUrlConfig::parse("http://127.0.0.1:8080").unwrap(),
+        );
+        let db = LinkDatabase::open(&config.db_path).unwrap();
+        let signer = crate::CloudMintSigner::load_or_generate(&config.signing_key_path).unwrap();
+        let state = crate::AppState::new(config, signer, db.clone());
+        let hub = &state.tunnel_hub;
+        let mut out = Vec::new();
+        for host in ["a", "b", "c", "d", "e", "f"] {
+            let pending = hub.begin_upgrade(link(&db, host), false).unwrap();
+            out.push(activate(hub, &db, pending).unwrap());
+        }
+        let discovery = crate::routes::discover_environments(&state, "user");
+        tokio::pin!(discovery);
+        assert!(discovery.as_mut().now_or_never().is_none());
+        assert_eq!(out.iter().filter(|rx| !rx.is_empty()).count(), 4);
+        db.unlink_environment("user", "a").unwrap();
+        hub.disconnect_environment("a");
+        hub.disconnect_environment("b");
+        tokio::time::advance(Duration::from_secs(3)).await;
+        let items = discovery.now_or_never().unwrap().unwrap().environments;
+        assert_eq!(items.len(), 5);
+        assert!(!items.iter().any(|r| r.environment_id == "a"));
+        assert_eq!(
+            items
+                .iter()
+                .find(|r| r.environment_id == "b")
+                .unwrap()
+                .status,
+            "offline"
+        );
+        assert_eq!(items.iter().filter(|r| r.status == "online").count(), 4);
+        for item in items {
+            assert_eq!(item.descriptor.unwrap()["label"], item.environment_id);
+            if let Some(s) = hub.get(&item.environment_id) {
+                assert!(s.streams.lock().is_empty());
+            }
+        }
+    }
+
+    fn session() -> (Arc<TunnelSession>, mpsc::Receiver<Queued<TunnelFrame>>) {
+        let (outbound_tx, rx) = mpsc::channel(1);
+        let (shutdown_tx, _) = mpsc::channel(1);
+        let account = Arc::new(Capacity::default()).account("test");
+        let session = Arc::new(TunnelSession {
+            tunnel_slot: Arc::new(account.tunnel().unwrap()),
+            account,
+            last_health: Default::default(),
+            environment_id: "test".into(),
+            user_id: "test".into(),
+            generation: 1,
+            outbound_tx,
+            shutdown_tx,
+            next_stream_id: AtomicU32::new(1),
+            streams: Mutex::new(HashMap::new()),
+            closed: AtomicBool::new(false),
+        });
+        (session, rx)
+    }
+
+    #[test]
+    fn full_account_can_replace_an_existing_tunnel_but_not_add_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = LinkDatabase::open(&temp.path().join("link.sqlite")).unwrap();
+        let hub = TunnelHub::new();
+        let cred = link(&db, "host");
+        let pending = hub.begin_upgrade(cred.clone(), false).unwrap();
+        let _rx = activate(&hub, &db, pending).unwrap();
+        let account = hub.capacity.account("user");
+        let mut slots = Vec::new();
+        while let Ok(slot) = account.tunnel() {
+            slots.push(slot);
+        }
+        assert!(matches!(
+            hub.begin_upgrade(link(&db, "extra"), false),
+            Err(Busy::Account)
+        ));
+        let replacement = hub.begin_upgrade(cred, false).unwrap();
+        let _new_rx = activate(&hub, &db, replacement).unwrap();
+        assert_eq!(hub.get("host").unwrap().generation, 2);
+        drop(slots);
+        hub.disconnect_environment("host");
+        assert_eq!(hub.capacity.snapshot().reserved_tunnels, 0);
+    }
+
+    #[tokio::test]
+    async fn dropped_queue_cancelled_upload_and_slow_reader_return_all_capacity() {
+        let (session, mut rx) = session();
+        let total = session.account.capacity();
+        let stream = session.open_stream().unwrap();
+        let id = stream.stream_id;
+        session.handle_inbound_frame(TunnelFrame::HttpResponseBody {
+            stream_id: id,
+            data: vec![42; 8192],
+            end_stream: false,
+        });
+        session.handle_inbound_frame(TunnelFrame::StreamReset {
+            stream_id: id,
+            reason: "cancelled".into(),
+        });
+        // The reader still owns the undelivered bytes after deregistration.
+        assert!(total.snapshot().queued_bytes >= 8192);
+        drop(stream);
+        assert_eq!(total.snapshot().queued_bytes, 0);
+        let stream = session.open_stream().unwrap();
+        stream
+            .send_http_request_body_chunk(&[3; 2048], false)
+            .await
+            .unwrap();
+        let reserved = total.snapshot().queued_bytes;
+        assert!(reserved >= 2048);
+        assert!(stream
+            .send_http_request_body_chunk(&[7; 2048], false)
+            .now_or_never()
+            .is_none());
+        assert_eq!(total.snapshot().queued_bytes, reserved);
+        drop(rx.recv().await);
+        assert_eq!(total.snapshot().queued_bytes, 0);
+        drop(stream);
+        assert_eq!(total.snapshot().active_streams, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_request_body_cannot_pin_a_stream_forever() {
+        let (session, mut out) = session();
+        let request = forward_streaming_http_over_tunnel(
+            session.clone(),
+            "POST".into(),
+            "/".into(),
+            vec![],
+            Body::from_stream(futures::stream::pending::<Result<Bytes, std::io::Error>>()),
+        );
+        tokio::pin!(request);
+        assert!(request.as_mut().now_or_never().is_none());
+        let _ = out.recv().await.unwrap();
+        tokio::time::advance(IDLE_TIMEOUT).await;
+        assert_eq!(
+            request.await.unwrap_err().status,
+            StatusCode::REQUEST_TIMEOUT
+        );
+        assert!(session.streams.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_response_rejected_after_dispatch_is_not_an_offline_or_unstarted_write() {
+        let hub = TunnelHub::new();
+        let (host, mut frames) = session();
+        hub.register(host.clone());
+        let exchange = hub.dispatch_buffered_http(
+            "test",
+            "POST",
+            "/hook",
+            vec![],
+            vec![],
+            Duration::from_secs(2),
+        );
+        tokio::pin!(exchange);
+        assert!(exchange.as_mut().now_or_never().is_none());
+        let TunnelFrame::HttpRequestStart { stream_id, .. } = frames.recv().await.unwrap().item
+        else {
+            panic!("missing start")
+        };
+        let guard = host.account.enqueue(32 * 1024 * 1024).unwrap();
+        host.handle_inbound_frame(TunnelFrame::HttpResponseStart {
+            stream_id,
+            status: 200,
+            headers: vec![],
+            end_stream: true,
+        });
+        let outcome = exchange.await.unwrap_err();
+        assert!(matches!(outcome, TunnelDispatchError::ResponseBusy));
+        assert_eq!(
+            ApiError::from(outcome).status,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(matches!(
+            frames.recv().await.unwrap().item,
+            TunnelFrame::StreamReset { .. }
+        ));
+        let mut stream = host.open_stream().unwrap();
+        stream.send_ws_close(Some(1000), None).await;
+        assert!(matches!(
+            frames.recv().await.unwrap().item,
+            TunnelFrame::WsClose { .. }
+        ));
+        drop(guard);
+    }
+
+    #[test]
+    fn late_socket_upgrade_cannot_replace_a_newer_tunnel() {
+        let hub = TunnelHub::new();
+        let (mut current, _) = session();
+        Arc::get_mut(&mut current).unwrap().generation = 2;
+        assert!(hub.register(current.clone()));
+        assert!(!hub.register(session().0));
+        assert!(!current.is_closed());
+        assert!(Arc::ptr_eq(&hub.get("test").unwrap(), &current));
+    }
+
+    #[tokio::test]
+    async fn blocked_upload_does_not_stop_inbound_data_or_shutdown() {
+        let (mut session, out) = session();
+        let (shutdown, close) = mpsc::channel(1);
+        Arc::get_mut(&mut session).unwrap().shutdown_tx = shutdown;
+        let mut stream = session.open_stream().unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        let (started, mut sending) = mpsc::channel(1);
+        let sink = futures::sink::unfold((), move |_, _| {
+            started.try_send(()).unwrap();
+            std::future::pending::<Result<(), ()>>()
+        });
+        let source = futures::stream::poll_fn(|cx| rx.poll_recv(cx));
+        session
+            .send_frame(TunnelFrame::Ping {
+                seq: 1,
+                sent_at_ms: 0,
+            })
+            .await
+            .unwrap();
+        let drive = session.drive_socket(sink, source, out, close);
+        tokio::pin!(drive);
+        tokio::select! {
+            _ = &mut drive => panic!("socket closed before upload"),
+            Some(()) = sending.recv() => {}
+        }
+        let response = TunnelFrame::HttpResponseStart {
+            stream_id: stream.stream_id,
+            status: 200,
+            headers: vec![],
+            end_stream: true,
+        };
+        tx.try_send(Ok(AxumWsMessage::Binary(response.encode_binary().into())))
+            .unwrap();
+        assert!(drive.as_mut().now_or_never().is_none());
+        assert!(matches!(
+            stream.recv().now_or_never(),
+            Some(Some(InboundStreamEvent::HttpResponseStart {
+                status: 200,
+                ..
+            }))
+        ));
+        session.close_all_streams();
+        assert!(drive.as_mut().now_or_never().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_deadline_only_moves_for_live_protocol_traffic() {
+        let (session, out) = session();
+        let (_shutdown, close) = mpsc::channel(1);
+        let (tx, mut rx) = mpsc::channel(8);
+        let source = futures::stream::poll_fn(|cx| rx.poll_recv(cx));
+        let (sink, mut sent) = futures::channel::mpsc::unbounded();
+        let drive = session.drive_socket(sink, source, out, close);
+        tokio::pin!(drive);
+        assert!(drive.as_mut().now_or_never().is_none());
+        tokio::time::advance(Duration::from_secs(25)).await;
+        assert!(drive.as_mut().now_or_never().is_none());
+        let Some(AxumWsMessage::Binary(msg)) = sent.next().now_or_never().unwrap() else {
+            panic!("missing relay ping");
+        };
+        let TunnelFrame::Ping { seq, sent_at_ms } = TunnelFrame::decode_binary(&msg).unwrap()
+        else {
+            panic!("expected a relay ping");
+        };
+        // The first probe reply can legitimately arrive after a newer Ping.
+        tokio::time::advance(Duration::from_secs(30)).await;
+        let pong = TunnelFrame::Pong {
+            seq,
+            sent_at_ms,
+            echoed_at_ms: sent_at_ms,
+        };
+        let reply = AxumWsMessage::Binary(pong.encode_binary().into());
+        tx.try_send(Ok(reply.clone())).unwrap();
+        assert!(drive.as_mut().now_or_never().is_none());
+        tokio::time::advance(Duration::from_secs(74)).await;
+        assert!(drive.as_mut().now_or_never().is_none());
+        // Keep compatibility with old hosts that send their own application Ping.
+        let ping = TunnelFrame::Ping {
+            seq: 1,
+            sent_at_ms: 1000,
+        };
+        tx.try_send(Ok(AxumWsMessage::Text(
+            serde_json::to_string(&ping).unwrap().into(),
+        )))
+        .unwrap();
+        assert!(drive.as_mut().now_or_never().is_none());
+        tokio::time::advance(Duration::from_secs(74)).await;
+        for msg in [
+            reply,
+            AxumWsMessage::Text("broken".into()),
+            AxumWsMessage::Ping(Bytes::new()),
+            AxumWsMessage::Pong(Bytes::new()),
+            AxumWsMessage::Binary(ping.encode_binary().into()),
+            AxumWsMessage::Binary(
+                TunnelFrame::StreamWindowUpdate {
+                    stream_id: 999,
+                    delta_bytes: 42,
+                }
+                .encode_binary()
+                .into(),
+            ),
+        ] {
+            tx.try_send(Ok(msg)).unwrap();
+        }
+        assert!(drive.as_mut().now_or_never().is_none());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(
+            drive.as_mut().now_or_never().is_some(),
+            "invalid traffic kept the tunnel alive"
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_ws_message_does_not_wait_for_credit_it_cannot_receive() {
+        let (session, mut out) = session();
+        let stream = session.open_stream().unwrap();
+        let data = vec![42; DEFAULT_INITIAL_STREAM_WINDOW as usize + 1];
+        assert!(matches!(
+            stream
+                .send_ws_frame(WsTunnelFrameKind::Binary, data)
+                .now_or_never(),
+            Some(Err(_))
+        ));
+        assert!(out.try_recv().is_err());
+        assert_eq!(
+            stream.flow.window.lock().send_available(),
+            DEFAULT_INITIAL_STREAM_WINDOW
+        );
+    }
+
+    #[tokio::test]
+    async fn congested_outbox_preserves_body_and_window_credit() {
+        let (session, mut out) = session();
+        let stream = session.open_stream().unwrap();
+        let id = stream.stream_id;
+        let mut body = TunnelHttpResponseStream::new(stream, false);
+        session.handle_inbound_frame(TunnelFrame::Ping {
+            seq: 1,
+            sent_at_ms: 0,
+        });
+        let delta = DEFAULT_INITIAL_STREAM_WINDOW / 2;
+        for i in 1..=2 {
+            session.handle_inbound_frame(TunnelFrame::HttpResponseBody {
+                stream_id: id,
+                data: vec![i; delta as usize / 2],
+                end_stream: false,
+            });
+        }
+        assert_eq!(body.next().await.unwrap().unwrap()[0], 1);
+        // Cancel one poll while the return path is full.
+        let chunk = body.next().now_or_never();
+        assert!(matches!(
+            out.try_recv().map(|entry| entry.item),
+            Ok(TunnelFrame::Pong { seq: 1, .. })
+        ));
+        let delivered = chunk.unwrap_or_else(|| body.next().now_or_never().unwrap());
+        assert_eq!(delivered.unwrap().unwrap()[0], 2);
+        assert_eq!(
+            out.try_recv().unwrap().item,
+            TunnelFrame::StreamWindowUpdate {
+                stream_id: id,
+                delta_bytes: delta,
+            }
+        );
+        assert!(body.next().now_or_never().is_none());
+        assert!(out.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn stalled_legacy_download_resets_only_its_own_stream() {
+        let (session, mut out) = session();
+        let slow = session.open_stream().unwrap();
+        let mut fast = session.open_stream().unwrap();
+        for _ in 0..=256 {
+            session.handle_inbound_frame(TunnelFrame::HttpResponseBody {
+                stream_id: slow.stream_id,
+                data: vec![0; 64 * 1024],
+                end_stream: false,
+            });
+        }
+        assert!(
+            matches!(out.try_recv().map(|entry| entry.item), Ok(TunnelFrame::StreamReset { stream_id, .. }) if stream_id == slow.stream_id)
+        );
+        session.handle_inbound_frame(TunnelFrame::Ping {
+            seq: 2,
+            sent_at_ms: 0,
+        });
+        assert!(matches!(
+            out.try_recv().map(|entry| entry.item),
+            Ok(TunnelFrame::Pong { seq: 2, .. })
+        ));
+        session.handle_inbound_frame(TunnelFrame::WsFrame {
+            stream_id: fast.stream_id,
+            frame_kind: WsTunnelFrameKind::Text,
+            data: vec![42],
+        });
+        assert!(
+            matches!(fast.recv().await, Some(InboundStreamEvent::WsFrame {data, ..}) if data == [42])
+        );
+        let mut body = TunnelHttpResponseStream::new(slow, false);
+        while let Some(chunk) = body.next().await {
+            if chunk.is_err() {
+                return;
+            }
+        }
+        panic!("a truncated response must not be treated as complete");
+    }
 }

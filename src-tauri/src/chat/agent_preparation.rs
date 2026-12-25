@@ -143,6 +143,13 @@ pub struct PreparedChatPrompt {
     pub context: String,
 }
 
+/// Host context uses the user role on the wire but is not the user's question.
+pub(crate) fn context_message(text: String) -> RuntimeMessage {
+    let mut message = RuntimeMessage::text(ModelRole::User, text);
+    message.source.insert("_host_context".into(), true.into());
+    message
+}
+
 /// Append a changed full snapshot after the current user turn. Its text survives
 /// model-message persistence and replay, so reopening does not rewrite a prefix.
 pub(crate) fn append_runtime_context(
@@ -167,7 +174,7 @@ pub(crate) fn append_runtime_context(
     if previous.as_deref() == Some(content.as_str()) {
         return None;
     }
-    let message = RuntimeMessage::text(ModelRole::User, content);
+    let message = context_message(content);
     messages.push(message.clone());
     Some(message)
 }

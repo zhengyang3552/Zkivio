@@ -9,6 +9,7 @@ pub mod auth;
 pub mod cli;
 pub mod commands;
 pub mod crypto;
+pub mod discovery;
 pub mod environment;
 mod machine;
 pub mod ownership;

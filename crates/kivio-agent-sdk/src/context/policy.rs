@@ -27,6 +27,34 @@ pub struct BudgetDecision {
     pub trigger: &'static str,
     pub rapid_refills: u32,
 }
+
+fn post_compaction_limit(budget: usize) -> usize {
+    budget.saturating_mul(9) / 10
+}
+
+/// Room for history on the main request, independent of the summarizer's model.
+/// A custom threshold can trigger early without proportionally shrinking the tail.
+pub struct HistoryBudget<'a> {
+    pub(super) request: usize,
+    pub(super) limit: usize,
+    pub(super) estimate: &'a (dyn Fn(&[Value]) -> usize + Sync),
+}
+
+impl<'a> HistoryBudget<'a> {
+    pub fn new(
+        request_budget: usize,
+        threshold: usize,
+        schema_tokens: usize,
+        estimate: &'a (dyn Fn(&[Value]) -> usize + Sync),
+    ) -> Self {
+        Self {
+            request: request_budget.saturating_sub(schema_tokens),
+            limit: post_compaction_limit(threshold).saturating_sub(schema_tokens),
+            estimate,
+        }
+    }
+}
+
 impl BudgetState {
     pub fn new(
         failures: u32,
@@ -94,7 +122,9 @@ impl BudgetState {
             && (force || rapid_refills < 3);
         BudgetDecision {
             summarize,
-            blocked: hard_pressure || (!force && rapid_refills >= 3 && before >= budget),
+            // Frequent refills pause speculative summaries. Crossing the early
+            // threshold alone says nothing about whether the request can fit.
+            blocked: hard_pressure,
             before,
             budget,
             trigger: if force || hard_pressure {
@@ -106,7 +136,7 @@ impl BudgetState {
         }
     }
     pub fn accepts(&self, before: usize, after: usize, budget: usize) -> bool {
-        after < before && after <= budget.saturating_mul(9) / 10
+        after < before && after <= post_compaction_limit(budget)
     }
     pub fn failed(&mut self) {
         self.failures = self.failures.saturating_add(1);
@@ -154,10 +184,12 @@ impl BudgetContextPolicy {
         }
     }
     fn estimate(&self, history: &[RuntimeMessage]) -> usize {
-        let messages = export_history(history);
+        self.estimate_messages(&export_history(history))
+    }
+    fn estimate_messages(&self, messages: &[Value]) -> usize {
         self.projection.as_ref().map_or_else(
-            || estimate_request_tokens(&messages, &self.model),
-            |p| p.estimate_request_tokens(&messages, &self.model),
+            || estimate_request_tokens(messages, &self.model),
+            |p| p.estimate_request_tokens(messages, &self.model),
         )
     }
 }
@@ -224,18 +256,23 @@ impl SessionPolicy for BudgetContextPolicy {
                 return Ok(result);
             }
             progress.compaction("started", Some(decision.trigger), None);
-            match summarize_history(
+            match summarize_history_with_budget(
                 self.runtime.as_ref(),
                 &self.summary,
                 &view,
-                run.tools,
                 Some(Box::pin(control.wait_inactive())),
                 Some(progress),
                 self.projection.as_deref(),
+                Some(HistoryBudget::new(
+                    request_context_budget(self.window, self.max_output_tokens),
+                    decision.budget,
+                    schemas,
+                    &|messages| self.estimate_messages(messages),
+                )),
             )
             .await
             {
-                CompactOutcome::Compacted(plan, _) => {
+                Ok(Some((plan, _))) => {
                     let mut projected = run.history.to_vec();
                     projected.splice(plan.covered.clone(), plan.replacement.clone());
                     prune_runtime_images(&mut projected, IMAGE_BYTES_BUDGET);
@@ -249,17 +286,15 @@ impl SessionPolicy for BudgetContextPolicy {
                         progress.compaction("failed", Some(decision.trigger), None);
                     }
                 }
-                CompactOutcome::Failed => {
+                Err(kind) if kind != crate::model::ModelErrorKind::Cancelled => {
                     self.state.failed();
                     progress.compaction("failed", Some(decision.trigger), None);
                 }
-                CompactOutcome::Cancelled => {
+                Err(_) => {
                     progress.compaction("interrupted", Some(decision.trigger), None);
                     result.blocked = false;
                 }
-                CompactOutcome::Skipped => {
-                    progress.compaction("skipped", Some(decision.trigger), None)
-                }
+                Ok(None) => progress.compaction("skipped", Some(decision.trigger), None),
             }
             result.blocked &= control.active();
             Ok(result)
@@ -293,5 +328,45 @@ impl SessionPolicy for BudgetContextPolicy {
         if self.candidate.take().is_some() {
             progress.compaction(phase, None, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rapid_refills_pause_early_compaction_but_do_not_turn_a_threshold_into_a_limit() {
+        let mut state = BudgetState::default();
+        state.applied(3, 2);
+        let history = [
+            RuntimeMessage::from("task"),
+            RuntimeMessage::text(crate::model::ModelRole::Assistant, "answer"),
+        ];
+        let run = ContextSnapshot {
+            history: &history,
+            tools: &[],
+            last_step_usage: None,
+            runtime_len_at_last_call: 0,
+            initial_anchor_valid: false,
+            completed_tool_rounds: 4,
+        };
+        let assess = |reason, full| {
+            state.assess(
+                reason,
+                &run,
+                64_000,
+                4096,
+                Some(8_000),
+                "openai_responses",
+                full,
+                false,
+            )
+        };
+        let soft = assess(ContextReason::BeforeRequest, 9_000);
+        assert!(!soft.summarize);
+        assert!(!soft.blocked);
+        assert!(assess(ContextReason::BeforeRequest, 61_000).blocked);
+        assert!(assess(ContextReason::Overflow, 9_000).summarize);
     }
 }

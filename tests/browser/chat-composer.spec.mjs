@@ -37,8 +37,21 @@ test('keeps the effort fill and knob on the previewed step while dragging in eit
   await page.evaluate(async () => {
     const { api } = await import('/src/api/tauri.ts')
     api.thinkingCapabilitiesForModel = async () => ({ levels: ['low', 'medium', 'high', 'max'], offMode: 'unsupported' })
+    // A failed settings read no longer invents a default provider. Give the
+    // picker a real selection before testing model-specific effort controls.
+    const { refreshSettingsSnapshot } = await import('/src/api/settingsCache.ts')
+    api.getSettings = async () => ({
+      version: { epoch: 'effort', revision: 1 },
+      settings: {
+        chatTools: { nativeTools: {} }, chat: {},
+        providers: [{ id: 'mock', name: 'Test host', enabled: true, enabledModels: ['adjustable'], availableModels: [] }],
+      },
+    })
+    await refreshSettingsSnapshot()
   })
   await page.getByRole('radio', { name: 'Kivio Agent', exact: true }).click()
+  await page.getByRole('button', { name: /adjustable/i }).first().click()
+  await page.locator('.kv-agent-picker > button').click()
   const track = page.locator('.kv-effort__track')
   const step = name => track.getByRole('menuitemradio', { name, exact: true })
   await expect(step('High')).toBeChecked()

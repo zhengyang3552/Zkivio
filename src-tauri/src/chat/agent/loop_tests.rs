@@ -2300,6 +2300,8 @@ async fn tool_image_follow_up_recovery_keeps_question_and_language() {
     ]);
     let state = test_app_state();
     let mut config = test_run_config(&state, &server.base_url);
+    config.runtime_context = Some("workspace metadata".into());
+    config.bot_turn_context = Some("bot metadata".into());
     // Real user messages can also have mixed text/image parts.
     config.runtime_messages[1] = serde_json::json!({"role":"user", "content":[
         {"type":"text", "text":"有GLM的官方群吗？"}
@@ -2315,6 +2317,8 @@ async fn tool_image_follow_up_recovery_keeps_question_and_language() {
     let bodies = server.captured_bodies();
     assert_eq!(bodies.len(), 3);
     let recovery: Value = serde_json::from_str(&bodies[2]).unwrap();
+    assert!(bodies[0].contains("workspace metadata") && bodies[0].contains("bot metadata"));
+    assert!(!bodies[2].contains("workspace metadata") && !bodies[2].contains("bot metadata"));
     assert!(
         recovery["messages"][1]["content"]
             .as_str()
@@ -2326,6 +2330,55 @@ async fn tool_image_follow_up_recovery_keeps_question_and_language() {
         .as_str()
         .unwrap()
         .contains("zh-CN"));
+}
+
+/// Before a real answer arrives the only assistant message is the read call.
+/// System, user and runtime context can also be present on the next request.
+fn assert_read_pair_without_answer(messages: &[Value]) {
+    let mut replay = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| message["role"] == "assistant" || message["role"] == "tool");
+    let (index, call) = replay.next().expect("read call");
+    assert_eq!(call["role"], "assistant");
+    assert_eq!(call["tool_calls"].as_array().unwrap().len(), 1);
+    assert_eq!(call["tool_calls"][0]["id"], "call_read");
+    assert_eq!(call["tool_calls"][0]["function"]["name"], "read");
+    let (next, output) = replay.next().expect("read result");
+    assert_eq!(next, index + 1);
+    assert_eq!(output["role"], "tool");
+    assert_eq!(output["tool_call_id"], "call_read");
+    assert_eq!(output["content"], "result:read");
+    assert!(
+        replay.next().is_none(),
+        "unexpected model history: {messages:?}"
+    );
+}
+
+fn assert_display_only_failure(result: &PresentedRunResult, host: &TestHost, kind: &str) {
+    let card = result.degraded.as_ref().expect("terminal failure card");
+    assert_eq!(card.kind, kind);
+    assert!(!card.text.is_empty());
+    assert!(!card.text.contains("result:read"));
+    assert_eq!(result.stream_outcome, "recovered");
+    assert_eq!(result.content, card.text);
+    assert_eq!(result.tool_records.len(), 1);
+    assert_eq!(result.tool_records[0].id, "call_read");
+    assert_eq!(result.tool_records[0].status, ToolCallStatus::Success);
+    assert!(result.segments.iter().any(|segment| {
+        segment.kind == ChatMessageSegmentKind::Text
+            && segment.text.as_deref() == Some(card.text.as_str())
+    }));
+    assert!(!host
+        .recorded_deltas()
+        .iter()
+        .any(|delta| delta.delta == card.text));
+    assert_read_pair_without_answer(&result.api_messages);
+    assert!(!result
+        .api_messages
+        .iter()
+        .filter_map(crate::chat::model::openai_message_text_content)
+        .any(|text| text.contains(&card.text)));
 }
 
 #[tokio::test]
@@ -2343,41 +2396,9 @@ async fn run_loop_stream_synthesis_failure_preserves_tool_records_with_fallback(
         .await
         .expect("synthesis failure after tool records must not bubble Err");
 
-    // 框架恢复:合成被拒(400)后不再吐静态"失败"文案,而是用已收集的工具结果兜底。
-    let card = result.degraded.as_ref().expect("terminal failure card");
-    assert_eq!(card.kind, "invalid_request");
-    let recovered = card.text.clone();
-    assert!(!recovered.contains("result:read"));
-    assert_eq!(result.stream_outcome, "recovered");
-    assert_eq!(result.content, recovered);
-    assert_eq!(result.tool_records.len(), 1);
-    assert_eq!(result.tool_records[0].id, "call_read");
-    assert!(matches!(
-        result.tool_records[0].status,
-        ToolCallStatus::Success
-    ));
-
-    // assistant tool_calls message + tool result + final recovered message.
-    assert_eq!(result.api_messages.len(), 3);
+    assert_display_only_failure(&result, &host, "invalid_request");
     assert_eq!(
-        result.api_messages[2]
-            .get("content")
-            .and_then(Value::as_str),
-        Some(recovered.as_str())
-    );
-
-    assert!(!host
-        .recorded_deltas()
-        .iter()
-        .any(|delta| delta.delta == recovered));
-
-    // 错误卡片要拿到**供应商的原话**，而不是只有"模型调用失败"这句分类话术。
-    let degraded = result
-        .degraded
-        .expect("degrade path must attach a card payload");
-    assert_eq!(degraded.kind, "invalid_request");
-    assert_eq!(
-        degraded.detail.as_deref(),
+        result.degraded.unwrap().detail.as_deref(),
         Some("400 Bad Request - mock synthesis failure (attempt 1/1)"),
         "raw provider error must survive into the card"
     );
@@ -3438,23 +3459,28 @@ async fn recovery_followed_by_success_drops_stale_degraded_card() {
     assert_eq!(result.stream_outcome, "completed");
     assert_eq!(result.content, "final answer");
     assert!(result.degraded.is_none());
-    assert_eq!(server.captured_bodies().len(), 3);
-    let recovery_note = result
-        .api_messages
-        .iter()
-        .filter(|message| message["role"] == "assistant")
-        .filter_map(crate::chat::model::openai_message_text_content)
-        .find(|text| text.contains("请求被拒绝"))
-        .expect("recovery reason is available to the next model step");
-    assert!(!recovery_note.contains("result:read"));
-    assert!(!result
-        .segments
-        .iter()
-        .any(|segment| segment.text.as_deref() == Some(recovery_note.as_str())));
-    assert!(!host
-        .recorded_deltas()
-        .iter()
-        .any(|delta| delta.delta == recovery_note));
+    let bodies = server.captured_bodies();
+    assert_eq!(bodies.len(), 3);
+    let continued: Value = serde_json::from_str(&bodies[2]).unwrap();
+    assert_read_pair_without_answer(continued["messages"].as_array().unwrap());
+    assert!(bodies[2].contains("Continue working"));
+    assert_eq!(executor.events(), ["start:read", "finish:read"]);
+    let (answer, replay) = result.api_messages.split_last().unwrap();
+    assert_read_pair_without_answer(replay);
+    assert_eq!(answer["role"], "assistant");
+    assert_eq!(answer["content"], "final answer");
+    let stored = serde_json::to_string(&result.api_messages).unwrap();
+    let deltas = host.recorded_deltas();
+    for error in ["请求被拒绝", "temporary failure"] {
+        assert!(!bodies[2].contains(error));
+        assert!(!stored.contains(error));
+        assert!(!result
+            .segments
+            .iter()
+            .filter_map(|segment| segment.text.as_deref())
+            .any(|text| text.contains(error)));
+        assert!(!deltas.iter().any(|delta| delta.delta.contains(error)));
+    }
     assert!(result.tool_records.iter().any(|r| r.id == "call_read"));
 }
 
@@ -3727,10 +3753,7 @@ async fn run_loop_length_truncated_tool_calls_fail_whole_batch() {
     assert_eq!(result.stream_outcome, "completed");
 }
 
-/// Layer2 compaction: when the history is over budget, a summary request fires
-/// first and the next provider request carries the summary instead of the old
-/// history; the summary itself stays out of persisted api_messages, and the
-/// compacted full history is returned via `compacted_history` (R3).
+/// The mandatory images exceed the main window even if all history is removed.
 #[tokio::test]
 async fn run_loop_rejects_compaction_when_retained_images_exceed_request_budget() {
     let server = MockModelServer::start(vec![
@@ -3774,15 +3797,12 @@ async fn run_loop_rejects_compaction_when_retained_images_exceed_request_budget(
     );
     assert_eq!(
         *host.compaction_phases.lock().unwrap(),
-        vec!["started", "failed"]
+        vec!["started", "skipped"]
     );
-    let bodies = server.captured_bodies();
-    assert_eq!(
-        bodies.len(),
-        1,
-        "unsafe original history must not reach planning"
+    assert!(
+        server.captured_bodies().is_empty(),
+        "neither the futile summary nor the oversized original request may be sent"
     );
-    assert!(bodies[0].contains("context summarization assistant"));
     assert!(result.compaction_summary.is_none());
     assert_eq!(result.stream_outcome, "compaction_blocked");
 }
@@ -4204,9 +4224,7 @@ async fn run_loop_under_budget_sends_messages_untouched() {
     assert!(bodies[1].contains(&"A".repeat(600)));
 }
 
-/// Fallback D: streamed synthesis returns an empty answer after tool results;
-/// the loop substitutes the bilingual fallback and completes normally
-/// (stream_outcome "completed", not "error").
+/// Fallback D: empty synthesis after a successful tool round shows a recovery card.
 #[tokio::test]
 async fn run_loop_stream_synthesis_empty_output_uses_fallback_and_completes() {
     let server = MockModelServer::start(vec![
@@ -4224,31 +4242,12 @@ async fn run_loop_stream_synthesis_empty_output_uses_fallback_and_completes() {
         .await
         .expect("empty synthesis with tool records must not bubble Err");
 
-    let card = result.degraded.as_ref().expect("terminal failure card");
-    assert_eq!(card.kind, "empty_response");
-    let recovered = card.text.clone();
-    assert!(!recovered.contains("result:read"));
-    assert_eq!(result.stream_outcome, "recovered");
-    assert_eq!(result.content, recovered);
-    assert_eq!(result.tool_records.len(), 1);
-    assert!(matches!(
-        result.tool_records[0].status,
-        ToolCallStatus::Success
-    ));
-
+    assert_display_only_failure(&result, &host, "empty_response");
     assert!(result.segments.iter().any(|segment| {
         segment.kind == ChatMessageSegmentKind::Text
             && segment.phase == ChatMessageSegmentPhase::Synthesis
-            && segment.text.as_deref() == Some(recovered.as_str())
+            && segment.text.as_deref() == Some(result.content.as_str())
     }));
-    assert_eq!(
-        result
-            .api_messages
-            .last()
-            .and_then(|message| message.get("content"))
-            .and_then(Value::as_str),
-        Some(recovered.as_str())
-    );
 }
 
 /// Fallback E: non-streamed synthesis request fails (HTTP 400) after a
@@ -4258,6 +4257,7 @@ async fn run_loop_nonstream_synthesis_failure_preserves_tool_records_with_fallba
     let server = MockModelServer::start(vec![
         MockResponse::Sse(planning_tool_call_sse_events()),
         MockResponse::Status(400, r#"{"error":"mock synthesis failure"}"#.to_string()),
+        final_answer_sse("continued"),
     ]);
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
@@ -4268,29 +4268,26 @@ async fn run_loop_nonstream_synthesis_failure_preserves_tool_records_with_fallba
         .await
         .expect("non-stream synthesis failure after tool records must not bubble Err");
 
-    let card = result.degraded.as_ref().expect("terminal failure card");
-    assert_eq!(card.kind, "invalid_request");
-    let recovered = card.text.clone();
-    assert!(!recovered.contains("result:read"));
-    assert_eq!(result.stream_outcome, "recovered");
-    assert_eq!(result.content, recovered);
-    assert_eq!(result.tool_records.len(), 1);
-    assert!(matches!(
-        result.tool_records[0].status,
-        ToolCallStatus::Success
-    ));
-    assert!(!host
-        .recorded_deltas()
-        .iter()
-        .any(|delta| delta.delta == recovered));
-    assert_eq!(
-        result
-            .api_messages
-            .last()
-            .and_then(|message| message.get("content"))
-            .and_then(Value::as_str),
-        Some(recovered.as_str())
-    );
+    assert_display_only_failure(&result, &host, "invalid_request");
+    assert_eq!(server.captured_bodies().len(), 2);
+
+    // A new turn replays the completed tool round even after a terminal failure.
+    let mut next = test_run_config(&state, &server.base_url);
+    next.runtime_messages.extend(result.api_messages);
+    next.runtime_messages
+        .push(serde_json::json!({"role":"user","content":"Continue working"}));
+    let continued = run_agent_loop(next, &Arc::new(TestHost::default()), &executor)
+        .await
+        .unwrap();
+    assert_eq!(continued.content, "continued");
+    assert_eq!(executor.events(), ["start:read", "finish:read"]);
+    let bodies = server.captured_bodies();
+    assert_eq!(bodies.len(), 3);
+    let request: Value = serde_json::from_str(&bodies[2]).unwrap();
+    assert_read_pair_without_answer(request["messages"].as_array().unwrap());
+    assert!(bodies[2].contains("Continue working"));
+    assert!(!bodies[2].contains(&result.content));
+    assert!(!bodies[2].contains("mock synthesis failure"));
 }
 
 /// Overflow recovery (success): non-stream synthesis fails with a 400 that
@@ -4523,26 +4520,11 @@ async fn run_loop_nonstream_synthesis_empty_output_uses_fallback() {
         .await
         .expect("non-stream empty synthesis with tool records must not bubble Err");
 
-    let card = result.degraded.as_ref().expect("terminal failure card");
-    assert_eq!(card.kind, "empty_response");
-    let recovered = card.text.clone();
-    assert!(!recovered.contains("result:read"));
-    assert_eq!(result.stream_outcome, "recovered");
-    assert_eq!(result.content, recovered);
+    assert_display_only_failure(&result, &host, "empty_response");
     assert_eq!(result.reasoning.as_deref(), Some("synthesis reasoning"));
-    assert_eq!(result.tool_records.len(), 1);
-
-    let final_message = result.api_messages.last().expect("final api message");
-    assert_eq!(
-        final_message.get("content").and_then(Value::as_str),
-        Some(recovered.as_str())
-    );
-    assert_eq!(
-        final_message
-            .get("reasoning_content")
-            .and_then(Value::as_str),
-        Some("synthesis reasoning")
-    );
+    assert!(!serde_json::to_string(&result.api_messages)
+        .unwrap()
+        .contains("synthesis reasoning"));
 }
 
 fn responses_text(text: &str, reasoning: Option<Value>) -> MockResponse {
@@ -5489,11 +5471,9 @@ fn tool_round_history() -> Vec<Value> {
     ]
 }
 
-/// ZCode sends the run's tools with the summary request, so providers accept the
-/// tool-call history (Anthropic requires definitions for tool_use blocks) and the
-/// prompt cache can be reused. Without definitions the history travels as text.
+/// Archived tool calls are data. They must never become executable in a summary.
 #[tokio::test]
-async fn zcode_summary_request_carries_run_tools_or_text_history() {
+async fn summary_is_isolated_from_live_tools_and_native_messages() {
     for with_tools in [true, false] {
         let server = MockModelServer::start(vec![MockResponse::Sse(vec![
             long_summary_sse_tagged("handoff"),
@@ -5529,43 +5509,43 @@ async fn zcode_summary_request_carries_run_tools_or_text_history() {
             crate::chat::context_policy::CompactOutcome::Compacted(..)
         ));
         let body: Value = serde_json::from_str(&server.captured_bodies()[0]).unwrap();
-        if with_tools {
-            assert!(body["tools"]
-                .as_array()
-                .is_some_and(|tools| !tools.is_empty()));
-            assert!(
-                body.to_string().contains("old_call"),
-                "structured tool history kept"
-            );
-        } else {
-            assert!(body.get("tools").is_none());
-            let text = body.to_string();
-            assert!(
-                !text.contains("old_call"),
-                "no tool_call ids without definitions"
-            );
-            assert!(text.contains("[Tool call] read"));
-            assert!(text.contains("[Tool result]\\nold tool output"));
-        }
+        assert!(body.get("tools").is_none());
+        assert_ne!(body["tool_choice"], "auto");
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert!(messages[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("context summarization assistant"));
+        assert_eq!(messages[1]["role"], "user");
+        let text = messages[1]["content"].as_str().unwrap();
+        assert!(text.contains("[Tool call] read"));
+        assert!(text.contains("[Tool result]\nold tool output"));
+        assert!(!text.contains("latest work"));
+        assert!(messages
+            .iter()
+            .all(|m| m.get("tool_calls").is_none() && m.get("tool_call_id").is_none()));
     }
 }
 
-/// A provider without tool support rejects the definitions. The summary retries once
-/// with the history as text instead of failing (and feeding the circuit breaker).
 #[tokio::test]
-async fn zcode_summary_retries_without_tools_when_provider_rejects_them() {
+async fn responses_summary_recovers_from_a_dropped_stream_without_installing_partial_text() {
     let server = MockModelServer::start(vec![
-        MockResponse::Status(400, r#"{"error":{"message":"tools not supported"}}"#.into()),
-        MockResponse::Sse(vec![long_summary_sse_tagged("handoff"), "[DONE]".into()]),
+        MockResponse::SseInterrupt(vec![
+            serde_json::json!({"type":"response.output_text.delta","delta":"PARTIAL_HANDOFF"})
+                .to_string(),
+        ]),
+        responses_text("COMPLETE_HANDOFF", None),
     ]);
     let state = test_app_state();
-    let config = test_run_config(&state, &server.base_url);
+    let mut config = test_run_config(&state, &server.base_url);
+    config.provider.api_format = "openai_responses".into();
     let outcome = crate::chat::context_policy::summarize_history(
         &state,
         &config.provider,
         &config.model,
         &tool_round_history(),
-        true,
+        false,
         &config
             .tools
             .iter()
@@ -5578,15 +5558,68 @@ async fn zcode_summary_retries_without_tools_when_provider_rejects_them() {
         None,
     )
     .await;
-    assert!(matches!(
-        outcome,
-        crate::chat::context_policy::CompactOutcome::Compacted(..)
-    ));
-    let bodies = server.captured_bodies();
-    assert_eq!(bodies.len(), 2);
-    let retry: Value = serde_json::from_str(&bodies[1]).unwrap();
-    assert!(retry.get("tools").is_none());
-    assert!(retry.to_string().contains("[Tool call] read"));
+    let compaction::CompactOutcome::Compacted(history, summary) = outcome else {
+        panic!("a dropped summary stream must be retried within the transport budget");
+    };
+    assert_eq!(summary, "COMPLETE_HANDOFF");
+    assert!(!serde_json::to_string(&history)
+        .unwrap()
+        .contains("PARTIAL_HANDOFF"));
+    assert_eq!(server.captured_bodies().len(), 2);
+}
+
+#[tokio::test]
+async fn gpt_responses_overflow_retries_once_with_only_the_compacted_history_and_live_tools() {
+    use serde_json::json;
+    for terminal in [
+        json!({"type":"response.failed","response":{"error":{"code":"server_error","message":"Your input exceeds the context window of this model"}}}),
+        json!({"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"context_length_exceeded"}}}),
+    ] {
+        let server = MockModelServer::start(vec![
+            MockResponse::Sse(vec![
+                json!({"type":"response.output_text.delta","delta":"FAILED_ATTEMPT"}).to_string(),
+                terminal.to_string(),
+            ]),
+            responses_text("ONLY_SUMMARY", None),
+            responses_text("continued current question", None),
+        ]);
+        let state = test_app_state();
+        let mut config = test_run_config(&state, &server.base_url);
+        config.provider.api_format = "openai_responses".into();
+        config.retry_attempts = 2;
+        config.runtime_messages = tool_round_history();
+        config
+            .runtime_messages
+            .push(json!({"role":"user","content":"current question"}));
+        let result = run_agent_loop(
+            config,
+            &Arc::new(TestHost::default()),
+            &Arc::new(RecordingExecutor::default()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.content, "continued current question");
+        let bodies = server.captured_bodies();
+        assert_eq!(bodies.len(), 3);
+        let summary: Value = serde_json::from_str(&bodies[1]).unwrap();
+        assert!(summary["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("context summarization assistant"));
+        assert!(summary.get("tools").is_none());
+        assert_eq!(summary["input"].as_array().unwrap().len(), 1);
+        assert_eq!(summary["input"][0]["role"], "user");
+        assert!(bodies[1].contains("old tool output"));
+        assert!(!bodies[1].contains("current question"));
+        let resumed: Value = serde_json::from_str(&bodies[2]).unwrap();
+        assert!(resumed["tools"]
+            .as_array()
+            .is_some_and(|tools| !tools.is_empty()));
+        assert_eq!(bodies[2].matches("current question").count(), 1);
+        assert_eq!(bodies[2].matches("ONLY_SUMMARY").count(), 1);
+        assert!(!bodies[2].contains("old tool output"));
+        assert!(bodies.iter().all(|b| !b.contains("FAILED_ATTEMPT")));
+    }
 }
 
 /// Both manual and automatic overflow retries retain the oldest facts in the
@@ -6043,6 +6076,88 @@ async fn manual_compaction_skips_expansion_without_replacing_history() {
 }
 
 #[tokio::test]
+async fn plain_chat_overflow_below_the_usual_tail_recovers_once() {
+    for rejection in [
+        MockResponse::Status(400, "maximum context length exceeded".into()),
+        MockResponse::Sse(vec![
+            r#"{"choices":[{"delta":{"content":"UNFINISHED"},"finish_reason":"context_length_exceeded"}]}"#.into(),
+            "[DONE]".into(),
+        ]),
+    ] {
+        let server = MockModelServer::start(vec![
+            rejection,
+            MockResponse::Sse(vec![long_summary_sse_tagged("HANDOFF"), "[DONE]".into()]),
+            final_answer_sse("continued"),
+        ]);
+        let state = test_app_state();
+        let mut config = test_run_config(&state, &server.base_url);
+        config.tools.clear();
+        config.runtime_messages.extend([
+            serde_json::json!({"role":"assistant","content":"old answer ".repeat(1600)}),
+            serde_json::json!({"role":"user","content":"current question"}),
+        ]);
+        let result = run_agent_loop(
+            config, &Arc::new(TestHost::default()), &Arc::new(RecordingExecutor::default()),
+        ).await.unwrap();
+        assert_eq!(result.content, "continued");
+        let bodies = server.captured_bodies();
+        assert_eq!(bodies.len(), 3);
+        assert!(bodies[1].contains("old answer"));
+        assert!(!bodies[1].contains("current question"));
+        assert!(bodies[2].contains("HANDOFF"));
+        assert_eq!(bodies[2].matches("current question").count(), 1);
+        assert!(!bodies[2].contains("old answer"));
+        assert!(bodies.iter().all(|body| !body.contains("UNFINISHED")));
+    }
+}
+
+#[tokio::test]
+async fn compaction_fits_the_main_model_when_the_summary_model_is_larger() {
+    use serde_json::json;
+    let server = MockModelServer::start(vec![
+        MockResponse::Sse(vec![long_summary_sse_tagged("HANDOFF"), "[DONE]".into()]),
+        final_answer_sse("continued"),
+    ]);
+    let state = test_app_state();
+    let mut config = test_run_config(&state, &server.base_url);
+    use_large_summary_model(&mut config);
+    config.provider.model_overrides.insert(
+        "test-model".into(),
+        crate::settings::ModelInfo {
+            context_window: Some(12_000),
+            ..Default::default()
+        },
+    );
+    config.tools.clear();
+    config.runtime_messages[0]["content"] = json!("project rules ".repeat(900));
+    for turn in 0..8 {
+        config.runtime_messages.extend([
+            json!({"role":"assistant","content":format!("answer-{turn} {}", "log ".repeat(2800))}),
+            json!({"role":"user","content":format!("question-{turn}")}),
+        ]);
+    }
+    let result = run_agent_loop(
+        config,
+        &Arc::new(TestHost::default()),
+        &Arc::new(RecordingExecutor::default()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.stream_outcome, "completed");
+    assert_eq!(result.content, "continued");
+    let bodies = server.captured_bodies();
+    assert_eq!(bodies.len(), 2);
+    assert!(bodies[0].contains("answer-0"));
+    assert!(!bodies[0].contains("question-7"));
+    assert!(!bodies[0].contains("project rules"));
+    assert!(bodies[1].contains("project rules"));
+    assert!(bodies[1].contains("HANDOFF"));
+    assert!(bodies[1].contains("answer-7"));
+    assert_eq!(bodies[1].matches("question-7").count(), 1);
+    assert!(!bodies[1].contains("answer-0"));
+}
+
+#[tokio::test]
 async fn automatic_compaction_rejects_insufficient_headroom() {
     let server = MockModelServer::start(vec![
         MockResponse::Sse(vec![
@@ -6072,12 +6187,15 @@ async fn automatic_compaction_rejects_insufficient_headroom() {
     assert_eq!(result.stream_outcome, "compaction_blocked");
     assert!(result.compaction_summary.is_none());
     assert!(result.compacted_history.is_none());
-    assert_eq!(
-        server.captured_bodies().len(),
-        1,
-        "rejected compaction must not dispatch the oversized original history"
+    assert!(
+        server.captured_bodies().is_empty(),
+        "the mandatory tail leaves no room for even a minimal summary"
     );
-    assert_eq!(host.auto_compact_failures("conversation"), 1);
+    assert_eq!(host.auto_compact_failures("conversation"), 0);
+    assert_eq!(
+        *host.compaction_phases.lock().unwrap(),
+        vec!["started", "skipped"]
+    );
 }
 
 #[tokio::test]
@@ -6537,6 +6655,17 @@ async fn issue_62_second_review_open_breaker_allows_bounded_recovery() {
             assert_eq!(*host.auto_compact_failures.lock().unwrap(), 0);
         } else {
             assert_eq!(result.stream_outcome, "compaction_blocked");
+            let card = result
+                .degraded
+                .as_ref()
+                .expect("the user must see the summary failure");
+            assert_eq!(card.kind, "invalid_request");
+            assert!(card.reason.contains("摘要模型认证失败"));
+            assert_eq!(result.content, card.reason);
+            assert!(!result
+                .api_messages
+                .iter()
+                .any(|m| m.to_string().contains("摘要模型认证失败")));
             assert_eq!(
                 server.captured_bodies().len(),
                 1,

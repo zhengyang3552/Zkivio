@@ -279,16 +279,90 @@ fn fs_list_impl(
     Ok(FsListResponse { entries, has_more })
 }
 
+// The root response stays readable by older clients. Missing branches always
+// fall back to the regular single-directory call (including its error handling).
+#[derive(Debug, Serialize)]
+pub struct FsTreeListing {
+    #[serde(flatten)]
+    root: FsListResponse,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expanded: Option<Vec<ExpandedDirectory>>,
+}
+
+#[derive(Debug, Serialize)]
+struct ExpandedDirectory {
+    path: String,
+    #[serde(flatten)]
+    listing: FsListResponse,
+}
+
+fn list_expanded(
+    wd: &Path,
+    root: &FsListResponse,
+    paths: Vec<String>,
+    limit: Option<usize>,
+    show_hidden: Option<bool>,
+) -> Vec<ExpandedDirectory> {
+    const MAX_DIRS: usize = 16;
+    let mut remaining_entries = 2_000;
+    let mut remaining_bytes = 384 * 1024;
+    let mut visible = HashSet::new();
+    let mut result = Vec::new();
+    let dirs = |listing: &FsListResponse| {
+        listing
+            .entries
+            .iter()
+            .filter(|e| e.kind == "dir")
+            .map(|e| e.path.clone())
+            .collect::<Vec<_>>()
+    };
+    visible.extend(dirs(root));
+    // Only walk immediate children actually returned by the previous level.
+    // Each child also goes through the same canonical path checks as a manual click.
+    for path in paths.into_iter().take(MAX_DIRS) {
+        if remaining_entries == 0 || remaining_bytes == 0 {
+            break;
+        }
+        if path.len() > 4096 || path.trim() != path || !visible.remove(&path) {
+            continue;
+        }
+        let Ok(listing) = fs_list_impl(wd, Some(path.clone()), limit, show_hidden) else {
+            continue;
+        };
+        if listing.entries.len() > remaining_entries {
+            continue;
+        }
+        let dir = ExpandedDirectory { path, listing };
+        let Ok(encoded) = serde_json::to_vec(&dir) else {
+            continue;
+        };
+        if encoded.len() + 1 > remaining_bytes {
+            break;
+        }
+        remaining_bytes -= encoded.len() + 1;
+        remaining_entries -= dir.listing.entries.len();
+        visible.extend(dirs(&dir.listing));
+        result.push(dir);
+    }
+    result
+}
+
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_fs_list(
     workdir: String,
     path: Option<String>,
     max_results: Option<usize>,
     show_hidden: Option<bool>,
-) -> Result<FsListResponse, String> {
+    expanded_paths: Option<Vec<String>>,
+) -> Result<FsTreeListing, String> {
     crate::host::async_runtime::spawn_blocking(move || {
         let wd = canonicalize_workdir(&workdir)?;
-        fs_list_impl(&wd, path, max_results, show_hidden)
+        let is_root = path.as_deref().unwrap_or_default().is_empty();
+        let root = fs_list_impl(&wd, path, max_results, show_hidden)?;
+        let expanded = expanded_paths
+            .filter(|_| is_root)
+            .map(|paths| list_expanded(&wd, &root, paths, max_results, show_hidden));
+        Ok(FsTreeListing { root, expanded })
     })
     .await
     .map_err(|e| format!("dock_fs_list join: {e}"))?
@@ -1374,6 +1448,69 @@ mod tests {
         assert!(err.contains("越出工作目录"), "unexpected error: {err}");
         fs::remove_dir_all(&workdir).ok();
         fs::remove_dir_all(&outside).ok();
+    }
+
+    #[tokio::test]
+    async fn expanded_listing_only_reads_visible_children_and_preserves_legacy_shape() {
+        let wd = temp_workdir("expanded");
+        fs::create_dir_all(wd.join("src/a/b")).unwrap();
+        fs::create_dir_all(wd.join(".private")).unwrap();
+        fs::create_dir_all(wd.join("closed/sub")).unwrap();
+        fs::write(wd.join("src/a/b/file"), b"x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(wd.parent().unwrap(), wd.join("outside")).unwrap();
+        let read = |paths| {
+            dock_fs_list(
+                wd.to_string_lossy().into_owned(),
+                None,
+                None,
+                Some(false),
+                paths,
+            )
+        };
+        let original = serde_json::to_value(read(None).await.unwrap()).unwrap();
+        assert!(original.get("expanded").is_none());
+        let paths = [
+            "src",
+            "outside",
+            ".private",
+            "../",
+            "C:/foreign",
+            "closed/sub",
+            "src/a",
+            "src",
+            "src/a/b",
+        ];
+        let tree = read(Some(paths.into_iter().map(String::from).collect()))
+            .await
+            .unwrap();
+        let data = serde_json::to_value(tree).unwrap();
+        assert_eq!(data["entries"], original["entries"]);
+        assert_eq!(data["hasMore"], original["hasMore"]);
+        let expanded = data["expanded"].as_array().unwrap();
+        assert_eq!(expanded.len(), 3);
+        assert_eq!(expanded[2]["path"], "src/a/b");
+        assert_eq!(expanded[2]["entries"][0]["path"], "src/a/b/file");
+        fs::remove_dir_all(wd).ok();
+    }
+
+    #[test]
+    fn expanded_listing_bounds_work_and_skips_missing_children() {
+        let wd = temp_workdir("expanded-budget");
+        let paths: Vec<_> = (0..24).map(|n| format!("D{n}")).collect();
+        for name in &paths {
+            fs::create_dir(wd.join(name)).unwrap();
+        }
+        let root = fs_list_impl(&wd, None, None, None).unwrap();
+        assert_eq!(
+            list_expanded(&wd, &root, paths.clone(), None, None).len(),
+            16
+        );
+        fs::remove_dir(wd.join("D0")).unwrap();
+        let remaining = list_expanded(&wd, &root, paths, None, None);
+        assert_eq!(remaining.len(), 15);
+        assert_eq!(remaining[0].path, "D1");
+        fs::remove_dir_all(wd).ok();
     }
 
     #[test]

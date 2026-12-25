@@ -1,6 +1,6 @@
 import type { ExecutionEnvironmentDescriptor } from '../api/environmentContracts'
 import { observeServerTime } from './clock'
-import type { EnvironmentId } from './model'
+import { ConnectionTransientError, type EnvironmentId } from './model'
 import { waitUntilScrollIdle } from './scrollIdle'
 import type { EnvironmentRpcSession } from './session'
 import {
@@ -19,7 +19,9 @@ import {
 import type { EnvironmentSupervisor } from './supervisor'
 
 export const CACHE_RESUME_MAX_AGE_MS = 12 * 60 * 60 * 1000
-export const SHELL_SYNC_WATCHDOG_TIMEOUT_MS = 30_000
+export const SHELL_SYNC_WATCHDOG_TIMEOUT_MS = 5_000
+const SHELL_READ_TIMEOUT_MS = 10_000
+const SHELL_RETRY_DELAY_MS = 1_000
 
 export type EnvironmentShellStatus = 'empty' | 'cached' | 'synchronizing' | 'live'
 
@@ -579,15 +581,22 @@ export class EnvironmentShellController {
         ? this.state.snapshot.snapshotSequence
         : undefined
     const query = resumeFrom !== undefined ? `?resumeFrom=${resumeFrom}` : ''
+    const timeout = setTimeout(() => request.abort(new DOMException('Shell read timed out', 'TimeoutError')), SHELL_READ_TIMEOUT_MS)
     try {
       const res = await targetSession.fetchAuthorized(`/api/v1/shell${query}`, { signal: request.signal })
-      if (request.signal.aborted) return
-      if (!res.ok) throw new Error(`Shell HTTP sync failed (${res.status})`)
+      request.signal.throwIfAborted()
+      if (!res.ok) {
+        const detail = `Shell HTTP sync failed (${res.status})`
+        if ([408, 500, 502, 503, 504].includes(res.status)) {
+          throw new ConnectionTransientError({ reason: 'transport', detail, httpStatus: res.status })
+        }
+        throw new Error(detail)
+      }
       const body: unknown = await res.json()
-      if (request.signal.aborted) return
+      request.signal.throwIfAborted()
       if (!isRecord(body) ||
           (body.mode !== 'events' && body.mode !== 'changes' && body.mode !== 'snapshot') ||
-          (body.mode === 'snapshot' && !isRecord(body.snapshot))) {
+          (body.mode === 'snapshot' && !isRecord(body.snapshot)) || body.synchronized === false) {
         throw new Error('Invalid shell response')
       }
       if (body.environmentId && body.environmentId !== this.environmentId) {
@@ -609,8 +618,11 @@ export class EnvironmentShellController {
       this.httpSync = null
       this.applyItems(items, effectiveIdentity, targetSession)
     } catch (err) {
+      if (this.httpSync !== request || targetSession !== this.verifiedSession) return
+      if (request.signal.reason?.name === 'TimeoutError') throw request.signal.reason
       if (!request.signal.aborted) throw err
     } finally {
+      clearTimeout(timeout)
       if (this.httpSync === request) this.httpSync = null
     }
   }
@@ -786,6 +798,11 @@ export class EnvironmentShellController {
     }
 
     this.awaitingSynchronized = waiting
+    // Partial events received after a failed bootstrap are not a recovery.
+    // Keep the warning and explicit retry action until the stream catches up.
+    if (waiting && initial.error) {
+      next = { ...next, status: initial.status, error: initial.error }
+    }
     if (!waiting) {
       this.clearWatchdog()
       this.httpSync?.abort()
@@ -804,29 +821,42 @@ export class EnvironmentShellController {
     this.publish(next)
   }
 
-  private armWatchdog(session: EnvironmentRpcSession, attemptId: number): void {
+  /** An explicit refresh may retry a failed subscription without replacing the socket. */
+  retrySynchronization(): void {
+    const session = this.verifiedSession
+    if (!session || !this.state.error || this.httpSync || this.disposed) return
+    this.publish({ ...this.state, status: 'synchronizing', error: null })
+    this.armWatchdog(session, this.attemptId, 'refresh')
+  }
+
+  private armWatchdog(
+    session: EnvironmentRpcSession,
+    attemptId: number,
+    mode: 'initial' | 'retry' | 'refresh' = 'initial',
+  ): void {
     this.clearWatchdog()
+    const pending = () => !this.disposed && this.awaitingSynchronized &&
+      this.verifiedSession === session && this.attemptId === attemptId
     this.watchdogTimer = setTimeout(() => {
-      if (
-        this.disposed ||
-        !this.awaitingSynchronized ||
-        this.activeSession !== session ||
-        this.attemptId !== attemptId
-      ) {
-        return
-      }
-      // Fallback to HTTP `/api/v1/shell` if WS `subscribe_shell` stalled
+      this.watchdogTimer = null
+      if (!pending()) return
       void this.syncViaHttp(session).catch((err) => {
-        if (this.awaitingSynchronized && this.activeSession === session && this.attemptId === attemptId) {
-          this.awaitingSynchronized = false
-          this.publish({
-            ...this.state,
-            status: this.state.snapshot ? 'cached' : 'empty',
-            error: err instanceof Error ? err.message : 'Could not synchronize environment shell.',
-          })
+        if (!pending() || this.watchdogTimer !== null || this.httpSync) return
+        const transient = err instanceof ConnectionTransientError || err instanceof TypeError ||
+          (err instanceof DOMException && ['NetworkError', 'TimeoutError'].includes(err.name))
+        if (transient && mode !== 'retry') {
+          this.armWatchdog(session, attemptId, 'retry')
+          return
         }
+        // A late synchronized marker can still recover this session. Deltas
+        // alone cannot establish that the cached directory is current.
+        this.publish({
+          ...this.state,
+          status: this.state.snapshot ? 'cached' : 'empty',
+          error: err instanceof Error ? err.message : 'Could not synchronize environment shell.',
+        })
       })
-    }, SHELL_SYNC_WATCHDOG_TIMEOUT_MS)
+    }, mode === 'initial' ? SHELL_SYNC_WATCHDOG_TIMEOUT_MS : mode === 'retry' ? SHELL_RETRY_DELAY_MS : 0)
   }
 
   private clearWatchdog(): void {

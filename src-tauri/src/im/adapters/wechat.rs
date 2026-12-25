@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aes::cipher::{generic_array::GenericArray, BlockDecrypt, BlockEncrypt, KeyInit};
 use aes::Aes128;
@@ -19,14 +19,14 @@ use parking_lot::Mutex;
 use rand::Rng;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    platform_https_url, read_response_bytes_limited, save_inbox_media, ws::backoff_delay,
-    AdapterEvent, BoxFuture, ChannelRuntimeContext, ImOutboundClient, IM_MAX_ATTACHMENT_BYTES,
+    platform_https_url, read_response_bytes_limited, save_pending_attachment, uncertain_delivery,
+    ws::backoff_delay, AdapterEvent, BoxFuture, ChannelRuntimeContext, ImOutboundClient,
+    IM_MAX_ATTACHMENT_BYTES, IM_MEDIA_DOWNLOAD_TIMEOUT, IM_MEDIA_UPLOAD_TIMEOUT,
 };
 use crate::im::format::{markdown_to_plain_text, render_qr_svg, split_markdown_chunks};
 use crate::im::types::{
@@ -41,8 +41,14 @@ const CHANNEL_VERSION: &str = "1.0.2";
 const CURSOR_KEY: &str = "get_updates_buf";
 const SESSION_EXPIRED: &str = "微信登录会话已过期（errcode=-14），请重新扫码登录";
 const POLL_TIMEOUT: Duration = Duration::from_secs(45);
+const POLL_HEADROOM: Duration = Duration::from_secs(10);
+const QR_POLL_TIMEOUT: Duration = Duration::from_secs(40);
 const TOKEN_CACHE_CAPACITY: usize = 512;
 const MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
+
+fn compute_poll_timeout(server_hold_ms: i64) -> Duration {
+    Duration::from_millis(server_hold_ms.clamp(5_000, 60_000) as u64) + POLL_HEADROOM
+}
 
 fn validate_wechat_base_url(raw: &str) -> Result<String, String> {
     let invalid = || "微信 iLink 地址必须使用受信任的 HTTPS 域名".to_string();
@@ -87,24 +93,38 @@ struct WechatOutbound {
     bot_token: String,
     bot_id: String,
     session_expired: AtomicBool,
-    /// Cached `typing_ticket` per user ID.
-    typing_tickets: Mutex<TokenCache>,
+    typing_tickets: Mutex<TokenCache<TypingTicket>>,
     /// Cached latest `context_token` per `chat_id` for replies & active-window pushes.
     context_tokens: Mutex<TokenCache>,
 }
 
-#[derive(Default)]
-struct TokenCache {
-    entries: HashMap<String, (String, u64)>,
+#[derive(Clone)]
+struct TypingTicket {
+    context_token: String,
+    ticket: String,
+    expires: Instant,
+}
+
+struct TokenCache<T = String> {
+    entries: HashMap<String, (T, u64)>,
     revision: u64,
 }
 
-impl TokenCache {
-    fn get(&self, user_id: &str) -> Option<String> {
+impl<T> Default for TokenCache<T> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            revision: 0,
+        }
+    }
+}
+
+impl<T: Clone> TokenCache<T> {
+    fn get(&self, user_id: &str) -> Option<T> {
         self.entries.get(user_id).map(|(token, _)| token.clone())
     }
 
-    fn insert(&mut self, user_id: &str, token: &str) {
+    fn insert(&mut self, user_id: &str, token: impl Into<T>) {
         if self.entries.len() == TOKEN_CACHE_CAPACITY && !self.entries.contains_key(user_id) {
             if let Some((oldest, _)) = self
                 .entries
@@ -150,6 +170,7 @@ impl WechatOutbound {
         path: &str,
         payload: Value,
         operation: &str,
+        uncertain_on_ambiguous: bool,
     ) -> Result<Value, String> {
         let response = self
             .post(path)?
@@ -157,16 +178,53 @@ impl WechatOutbound {
             .json(&payload)
             .send()
             .await
-            .map_err(|err| format!("{operation}失败: {}", err.without_url()))?;
+            .map_err(|err| {
+                let uncertain = uncertain_on_ambiguous && !err.is_connect() && !err.is_builder();
+                let reason = format!("{operation}失败: {}", err.without_url());
+                if uncertain {
+                    uncertain_delivery(reason)
+                } else {
+                    reason
+                }
+            })?;
         let status = response.status();
-        let body: Value = response.json().await.unwrap_or(Value::Null);
-        let ret = body["ret"].as_i64().unwrap_or(0);
-        let errcode = body["errcode"].as_i64().unwrap_or(0);
+        let invalid = || format!("{operation}响应无效 (HTTP {status})");
+        let bytes = response.bytes().await.map_err(|_| {
+            if uncertain_on_ambiguous {
+                uncertain_delivery(invalid())
+            } else {
+                invalid()
+            }
+        })?;
+        // iLink can acknowledge a send with an empty 2xx body.
+        let body: Value = if bytes.is_empty() && status.is_success() {
+            json!({})
+        } else {
+            serde_json::from_slice(&bytes).map_err(|_| {
+                if uncertain_on_ambiguous
+                    && (status == reqwest::StatusCode::REQUEST_TIMEOUT || status.is_server_error())
+                {
+                    uncertain_delivery(invalid())
+                } else {
+                    invalid()
+                }
+            })?
+        };
+        if !body.is_object() {
+            return Err(invalid());
+        }
+        let ret = ilink_code(&body["ret"]).ok_or_else(invalid)?;
+        let errcode = ilink_code(&body["errcode"]).ok_or_else(invalid)?;
         if !status.is_success() || ret != 0 || errcode != 0 {
             let message = body["errmsg"].as_str().unwrap_or("unknown");
-            return Err(format!(
-                "{operation}失败 (HTTP {status}, ret={ret}, errcode={errcode}): {message}"
-            ));
+            let reason =
+                format!("{operation}失败 (HTTP {status}, ret={ret}, errcode={errcode}): {message}");
+            if uncertain_on_ambiguous
+                && (status == reqwest::StatusCode::REQUEST_TIMEOUT || status.is_server_error())
+            {
+                return Err(uncertain_delivery(reason));
+            }
+            return Err(reason);
         }
         Ok(body)
     }
@@ -192,13 +250,22 @@ impl WechatOutbound {
                 "base_info": { "channel_version": CHANNEL_VERSION },
             }),
             "微信发送消息",
+            true,
         )
         .await?;
         Ok(())
     }
 
+    fn cached_typing_ticket(&self, user_id: &str, context_token: &str) -> Option<String> {
+        self.typing_tickets
+            .lock()
+            .get(user_id)
+            .filter(|entry| entry.context_token == context_token && entry.expires > Instant::now())
+            .map(|entry| entry.ticket)
+    }
+
     async fn fetch_typing_ticket(&self, user_id: &str, context_token: &str) -> Option<String> {
-        if let Some(existing) = self.typing_tickets.lock().get(user_id) {
+        if let Some(existing) = self.cached_typing_ticket(user_id, context_token) {
             return Some(existing);
         }
         let resp = self
@@ -216,8 +283,18 @@ impl WechatOutbound {
             .error_for_status()
             .ok()?;
         let data: Value = resp.json().await.ok()?;
+        if ilink_code(&data["ret"])? != 0 || ilink_code(&data["errcode"])? != 0 {
+            return None;
+        }
         let ticket = data.get("typing_ticket").and_then(nonempty_string)?;
-        self.typing_tickets.lock().insert(user_id, ticket);
+        self.typing_tickets.lock().insert(
+            user_id,
+            TypingTicket {
+                context_token: context_token.to_owned(),
+                ticket: ticket.to_owned(),
+                expires: Instant::now() + Duration::from_secs(60),
+            },
+        );
         Some(ticket.to_string())
     }
 
@@ -286,7 +363,9 @@ impl ImOutboundClient for WechatOutbound {
 
     fn stop_typing<'a>(&'a self, target: &'a ImOutboundTarget) -> BoxFuture<'a, ()> {
         Box::pin(async move {
-            let ticket = self.typing_tickets.lock().get(&target.chat_id);
+            let ticket = self
+                .context_token(target)
+                .and_then(|token| self.cached_typing_ticket(&target.chat_id, &token));
             if let Some(ticket) = ticket {
                 self.set_typing(&target.chat_id, &ticket, 2).await;
             }
@@ -302,38 +381,24 @@ impl ImOutboundClient for WechatOutbound {
         Box::pin(async move {
             let context_token = self.required_context_token(target)?;
             let cdn_http = self.cdn_http.as_ref().map_err(Clone::clone)?;
-            let file = tokio::fs::File::open(path)
-                .await
-                .map_err(|err| format!("读取微信附件失败: {err}"))?;
-            let mut bytes = Vec::new();
-            file.take((MAX_UPLOAD_BYTES + 1) as u64)
-                .read_to_end(&mut bytes)
-                .await
-                .map_err(|err| format!("读取微信附件失败: {err}"))?;
+            let mut bytes = super::read_local_media(path, MAX_UPLOAD_BYTES).await?;
             let rawsize = bytes.len();
-            if rawsize > MAX_UPLOAD_BYTES {
-                return Err("微信附件超过 10 MiB 上传上限".into());
-            }
-            let rawfilemd5 = lowercase_hex(&md5(&bytes));
+            let rawfilemd5 = media_md5_hex(&bytes);
             let filekey = lowercase_hex(&rand::random::<[u8; 16]>());
             let aes_key = rand::random::<[u8; 16]>();
             let aes_key_hex = lowercase_hex(&aes_key);
             let ciphertext_size = rawsize + (16 - rawsize % 16);
-            let is_image = path
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| {
-                    matches!(
-                        extension.to_ascii_lowercase().as_str(),
-                        "png" | "jpg" | "jpeg" | "webp" | "gif"
-                    )
-                });
+            let media_type = match super::media_mime(path, &bytes).as_str() {
+                "image/png" | "image/jpeg" | "image/webp" | "image/gif" => 1,
+                "video/mp4" => 2,
+                _ => 3,
+            };
             let upload = self
                 .post_json(
                     "/ilink/bot/getuploadurl",
                     json!({
                         "filekey": filekey,
-                        "media_type": if is_image { 1 } else { 3 },
+                        "media_type": media_type,
                         "to_user_id": target.chat_id,
                         "rawsize": rawsize,
                         "rawfilemd5": rawfilemd5,
@@ -343,13 +408,14 @@ impl ImOutboundClient for WechatOutbound {
                         "base_info": { "channel_version": CHANNEL_VERSION },
                     }),
                     "获取微信附件上传地址",
+                    false,
                 )
                 .await?;
             let upload_url = wechat_upload_url(&upload, &filekey)?;
             encrypt_aes_128_ecb_pkcs7(&mut bytes, &aes_key);
             let response = cdn_http
                 .post(upload_url)
-                .timeout(Duration::from_secs(30))
+                .timeout(IM_MEDIA_UPLOAD_TIMEOUT)
                 .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
                 .body(bytes)
                 .send()
@@ -369,8 +435,10 @@ impl ImOutboundClient for WechatOutbound {
                 "aes_key": BASE64_STANDARD.encode(aes_key_hex.as_bytes()),
                 "encrypt_type": 1,
             });
-            let item = if is_image {
+            let item = if media_type == 1 {
                 json!({"type": 2, "image_item": {"media": media, "mid_size": ciphertext_size}})
+            } else if media_type == 2 {
+                json!({"type": 5, "video_item": {"media": media, "video_size": ciphertext_size}})
             } else {
                 let file_name = path
                     .file_name()
@@ -392,33 +460,50 @@ impl ImOutboundClient for WechatOutbound {
         inbox_dir: &'a Path,
     ) -> BoxFuture<'a, Result<Option<ImInboundAttachment>, String>> {
         Box::pin(async move {
-            let key = pending
-                .aes_key
-                .as_deref()
-                .and_then(decode_wechat_aes_key)
-                .ok_or("无效的微信附件 AES 密钥")?;
-            let query = url::form_urlencoded::byte_serialize(pending.url_or_key.as_bytes())
-                .collect::<String>();
+            let key = match pending.aes_key.as_deref() {
+                None if pending.kind == "image" => None,
+                Some(value) => Some(decode_wechat_aes_key(value).ok_or("无效的微信附件 AES 密钥")?),
+                None => return Err("微信附件缺少 AES 密钥".into()),
+            };
+            let url = if pending.url_or_key.starts_with("https://") {
+                wechat_cdn_url(&pending.url_or_key).ok_or("无效的微信 CDN HTTPS 下载地址")?
+            } else {
+                reqwest::Url::parse_with_params(
+                    &format!("{ILINK_CDN_BASE}/download"),
+                    [("encrypted_query_param", pending.url_or_key.as_str())],
+                )
+                .map_err(|_| "无效的微信 CDN 下载地址")?
+            };
             let cdn_http = self.cdn_http.as_ref().map_err(Clone::clone)?;
             let resp = cdn_http
-                .get(format!(
-                    "{ILINK_CDN_BASE}/download?encrypted_query_param={query}"
-                ))
-                .timeout(Duration::from_secs(30))
+                .get(url)
+                .timeout(IM_MEDIA_DOWNLOAD_TIMEOUT)
                 .send()
                 .await
                 .map_err(|e| format!("微信附件下载失败: {}", e.without_url()))?;
             if !resp.status().is_success() {
                 return Err(format!("微信附件下载失败 (HTTP {})", resp.status()));
             }
-            let encrypted = read_response_bytes_limited(resp, IM_MAX_ATTACHMENT_BYTES).await?;
-            let plaintext = decrypt_aes_128_ecb_pkcs7(&encrypted, &key)?;
-            let saved = save_inbox_media(inbox_dir, &pending.file_name, &plaintext).await?;
-            Ok(Some(ImInboundAttachment {
-                file_name: pending.file_name.clone(),
-                local_path: saved.to_string_lossy().into_owned(),
-                mime_type: pending.mime_type.clone(),
-            }))
+            // PKCS#7 adds a complete block to a file exactly at the plaintext limit.
+            let limit = IM_MAX_ATTACHMENT_BYTES + if key.is_some() { 16 } else { 0 };
+            let bytes = read_response_bytes_limited(resp, limit).await?;
+            let plaintext = match key {
+                Some(key) => decrypt_aes_128_ecb_pkcs7(&bytes, &key)?,
+                None => bytes,
+            };
+            if key.is_none()
+                && !super::detected_media_mime(&plaintext)
+                    .is_some_and(|mime| mime.starts_with("image/"))
+            {
+                return Err("微信 CDN 未返回有效图片".into());
+            }
+            if pending.extra["file_size"]
+                .as_u64()
+                .is_some_and(|size| size != plaintext.len() as u64)
+            {
+                return Err("微信文件解密后大小与原始消息不符".into());
+            }
+            save_pending_attachment(pending, inbox_dir, &plaintext).await
         })
     }
 }
@@ -487,18 +572,26 @@ pub async fn poll_qr_login(
     };
     let encoded = url::form_urlencoded::byte_serialize(qrcode_token.as_bytes()).collect::<String>();
     let url = format!("{base}/ilink/bot/get_qrcode_status?qrcode={encoded}");
+    let pending_result = || ImQrPollResult {
+        status: "pending".into(),
+        message: Some("请使用手机微信扫描二维码…".into()),
+        secrets: None,
+        platform_options: None,
+        suggested_name: None,
+    };
     let resp = match http
         .get(&url)
         .header("iLink-App-ClientVersion", "1")
-        .timeout(Duration::from_secs(20))
+        .timeout(QR_POLL_TIMEOUT)
         .send()
         .await
     {
         Ok(r) => r,
+        Err(e) if e.is_timeout() => return pending_result(),
         Err(e) => {
             return ImQrPollResult {
                 status: "error".into(),
-                message: Some(format!("查询微信扫码状态失败: {e}")),
+                message: Some(format!("查询微信扫码状态失败: {}", e.without_url())),
                 secrets: None,
                 platform_options: None,
                 suggested_name: None,
@@ -507,6 +600,7 @@ pub async fn poll_qr_login(
     };
     let data: Value = match resp.json().await {
         Ok(v) => v,
+        Err(e) if e.is_timeout() => return pending_result(),
         Err(e) => {
             return ImQrPollResult {
                 status: "error".into(),
@@ -603,10 +697,25 @@ pub async fn poll_qr_login(
     }
 }
 
+fn ilink_code(value: &Value) -> Option<i64> {
+    if value.is_null() {
+        Some(0)
+    } else {
+        ilink_number(value)
+    }
+}
+
+fn decode_ilink_code<'de, D: serde::Deserializer<'de>>(de: D) -> Result<i64, D::Error> {
+    ilink_code(&Value::deserialize(de)?)
+        .ok_or_else(|| serde::de::Error::custom("无效的 iLink 状态码"))
+}
+
 #[derive(Deserialize)]
 struct GetUpdates {
-    ret: Option<i64>,
-    errcode: Option<i64>,
+    #[serde(default, deserialize_with = "decode_ilink_code")]
+    ret: i64,
+    #[serde(default, deserialize_with = "decode_ilink_code")]
+    errcode: i64,
     errmsg: Option<String>,
     longpolling_timeout_ms: Option<i64>,
     get_updates_buf: Option<String>,
@@ -615,7 +724,7 @@ struct GetUpdates {
 
 impl GetUpdates {
     fn session_expired(&self) -> bool {
-        self.ret == Some(-14) || self.errcode == Some(-14)
+        self.ret == -14 || self.errcode == -14
     }
 }
 
@@ -668,8 +777,8 @@ async fn decode_get_updates(resp: reqwest::Response) -> Result<GetUpdates, PollE
         return Err(PollError::Retry(message));
     }
     let data = data.map_err(|e| PollError::Retry(format!("解析微信长轮询响应失败: {e}")))?;
-    let ret = data.ret.unwrap_or(0);
-    let code = data.errcode.unwrap_or(0);
+    let ret = data.ret;
+    let code = data.errcode;
     if ret != 0 || code != 0 {
         return Err(PollError::Retry(format!(
             "微信长轮询失败 (ret={ret}, errcode={code}): {}",
@@ -829,7 +938,15 @@ async fn run_wechat_polling(
             set_status(ImChannelStatus::Connected, None, 0);
         }
         if let Some(timeout_ms) = data.longpolling_timeout_ms {
-            poll_timeout = Duration::from_millis(timeout_ms.clamp(5_000, 60_000) as u64);
+            poll_timeout = compute_poll_timeout(timeout_ms);
+        }
+        // The gateway persists cursor events in queue order. Never skip the
+        // current batch on restart by publishing its cursor first.
+        for item in data.msgs.unwrap_or_default() {
+            if let Some(inbound) = parse_wechat_message(channel_id, &item, &outbound.context_tokens)
+            {
+                let _ = events_tx.send(AdapterEvent::Inbound(inbound));
+            }
         }
         if let Some(next) = data
             .get_updates_buf
@@ -840,12 +957,6 @@ async fn run_wechat_polling(
                 key: CURSOR_KEY.into(),
                 value: cursor.clone(),
             });
-        }
-        for item in data.msgs.unwrap_or_default() {
-            if let Some(inbound) = parse_wechat_message(channel_id, &item, &outbound.context_tokens)
-            {
-                let _ = events_tx.send(AdapterEvent::Inbound(inbound));
-            }
         }
     }
 
@@ -858,19 +969,19 @@ fn nonempty_string(value: &Value) -> Option<&str> {
     value.as_str().map(str::trim).filter(|s| !s.is_empty())
 }
 
-fn is_trusted_wechat_cdn_host(host: &str) -> bool {
-    [".weixin.qq.com", ".wechat.com", ".qpic.cn"]
-        .iter()
-        .any(|suffix| host.ends_with(suffix))
+fn wechat_cdn_url(raw: &str) -> Option<reqwest::Url> {
+    platform_https_url(raw).filter(|url| {
+        url.host_str().is_some_and(|host| {
+            [".weixin.qq.com", ".wechat.com", ".qpic.cn"]
+                .iter()
+                .any(|suffix| host.ends_with(suffix))
+        })
+    })
 }
 
 fn wechat_upload_url(upload: &Value, filekey: &str) -> Result<reqwest::Url, String> {
     if let Some(full_url) = nonempty_string(&upload["upload_full_url"]) {
-        let invalid = "无效的微信 CDN HTTPS 上传地址";
-        let url = platform_https_url(full_url)
-            .filter(|url| url.host_str().is_some_and(is_trusted_wechat_cdn_host))
-            .ok_or(invalid)?;
-        return Ok(url);
+        return wechat_cdn_url(full_url).ok_or_else(|| "无效的微信 CDN HTTPS 上传地址".into());
     }
     let param = nonempty_string(&upload["upload_param"]).ok_or("微信 iLink 未返回附件上传地址")?;
     reqwest::Url::parse_with_params(
@@ -880,18 +991,75 @@ fn wechat_upload_url(upload: &Value, filekey: &str) -> Result<reqwest::Url, Stri
     .map_err(|_| "无效的微信 CDN 上传地址".into())
 }
 
-fn quoted_wechat_item(reference: &Value) -> Option<String> {
+fn ilink_number(value: &Value) -> Option<i64> {
+    value
+        .as_i64()
+        .or_else(|| value.as_str()?.trim().parse().ok())
+}
+
+fn quoted_wechat_item(reference: &Value) -> Option<(String, Option<String>)> {
     let item = &reference["message_item"];
     let text = nonempty_string(&item["text_item"]["text"])
+        .or_else(|| nonempty_string(&item["voice_item"]["text"]))
         .or_else(|| nonempty_string(&reference["title"]))
-        .or_else(|| match item["type"].as_i64() {
+        .or_else(|| match ilink_number(&item["type"]) {
             Some(2) => Some("[图片]"),
             Some(3) => Some("[语音]"),
             Some(4) => Some("[文件]"),
             Some(5) => Some("[视频]"),
             _ => None,
         })?;
-    Some(text.chars().take(1200).collect())
+    let sender = nonempty_string(&item["from_user_id"]).map(str::to_owned);
+    Some((text.chars().take(1200).collect(), sender))
+}
+
+fn wechat_media(item: &Value, msg_id: &str, index: usize) -> Option<ImPendingAttachment> {
+    let (kind, extension, mime) = match ilink_number(&item["type"])? {
+        2 => ("image", "jpg", Some("image/jpeg")),
+        3 => {
+            let (extension, mime) = match ilink_number(&item["voice_item"]["encode_type"]) {
+                Some(5) => ("amr", Some("audio/amr")),
+                Some(6) => ("silk", None),
+                Some(7) => ("mp3", Some("audio/mpeg")),
+                Some(8) => ("ogg", Some("audio/ogg")),
+                _ => ("bin", None),
+            };
+            ("voice", extension, mime)
+        }
+        4 => ("file", "bin", None),
+        5 => ("video", "mp4", Some("video/mp4")),
+        _ => return None,
+    };
+    let details = item.get(format!("{kind}_item"))?;
+    let media = details.get("media")?;
+    let url_or_key = nonempty_string(&media["full_url"])
+        .and_then(wechat_cdn_url)
+        .map(String::from)
+        .or_else(|| {
+            nonempty_string(&media["encrypt_query_param"])
+                .or_else(|| nonempty_string(&media["encrypted_query_param"]))
+                .map(str::to_owned)
+        })?;
+    let aes_key =
+        nonempty_string(&details["aeskey"]).or_else(|| nonempty_string(&media["aes_key"]));
+    if aes_key.is_none() && kind != "image" {
+        return None;
+    }
+    Some(ImPendingAttachment {
+        file_name: nonempty_string(&details["file_name"]).map_or_else(
+            || format!("wx_{kind}_{msg_id}_{index}.{extension}"),
+            str::to_string,
+        ),
+        mime_type: mime.map(str::to_string),
+        url_or_key,
+        aes_key: aes_key.map(str::to_string),
+        kind: kind.into(),
+        extra: if kind == "file" {
+            json!({"file_size":ilink_number(&details["len"])})
+        } else {
+            Value::Null
+        },
+    })
 }
 
 fn parse_wechat_message(
@@ -900,8 +1068,10 @@ fn parse_wechat_message(
     context_tokens: &Mutex<TokenCache>,
 ) -> Option<ImInboundMessage> {
     // Only handle inbound user messages (`message_type == 1`), ignore bot echoes (`2`).
-    let msg_type = msg.get("message_type").and_then(Value::as_i64).unwrap_or(1);
-    if msg_type != 1 {
+    if msg
+        .get("message_type")
+        .is_some_and(|value| ilink_number(value) != Some(1))
+    {
         return None;
     }
     let from_user = msg
@@ -912,17 +1082,11 @@ fn parse_wechat_message(
     if from_user.is_empty() {
         return None;
     }
-    let msg_id = msg
-        .get("message_id")
-        .and_then(|v| {
-            v.as_str()
-                .map(str::to_string)
-                .or_else(|| v.as_i64().map(|n| n.to_string()))
-        })
-        .or_else(|| {
-            msg.get("seq")
-                .and_then(Value::as_i64)
-                .map(|n| n.to_string())
+    let msg_id = ["message_id", "msg_id", "seq"]
+        .into_iter()
+        .find_map(|key| match &msg[key] {
+            Value::Number(n) if n.is_u64() || n.is_i64() => Some(n.to_string()),
+            value => nonempty_string(value).map(str::to_owned),
         })
         .unwrap_or_else(|| Uuid::new_v4().to_string());
     let context_token = msg
@@ -935,71 +1099,28 @@ fn parse_wechat_message(
 
     let mut texts = Vec::new();
     let mut pending_attachments = Vec::new();
-    let mut quoted_text = None;
+    let mut quote = None;
     if let Some(items) = msg.get("item_list").and_then(Value::as_array) {
         for (index, item) in items.iter().enumerate() {
-            if quoted_text.is_none() {
-                quoted_text = quoted_wechat_item(&item["ref_msg"]);
+            if quote.is_none() {
+                quote = quoted_wechat_item(&item["ref_msg"]);
             }
-            let (kind, extension, mime) = match item.get("type").and_then(Value::as_i64) {
-                Some(1) => {
-                    if let Some(text) = item.pointer("/text_item/text").and_then(nonempty_string) {
-                        texts.push(text);
-                    }
-                    continue;
-                }
-                Some(2) => ("image", "jpg", Some("image/jpeg")),
-                Some(3) => {
-                    if let Some(text) = item.pointer("/voice_item/text").and_then(nonempty_string) {
-                        texts.push(text);
-                        continue;
-                    }
-                    let (extension, mime) = match item
-                        .pointer("/voice_item/encode_type")
-                        .and_then(Value::as_i64)
-                    {
-                        Some(5) => ("amr", Some("audio/amr")),
-                        Some(6) => ("silk", None),
-                        Some(7) => ("mp3", Some("audio/mpeg")),
-                        Some(8) => ("ogg", Some("audio/ogg")),
-                        _ => ("bin", None),
-                    };
-                    ("voice", extension, mime)
-                }
-                Some(4) => ("file", "bin", None),
-                Some(5) => ("video", "mp4", Some("video/mp4")),
-                _ => continue,
+            let text = match ilink_number(&item["type"]) {
+                Some(1) => nonempty_string(&item["text_item"]["text"]),
+                Some(3) => nonempty_string(&item["voice_item"]["text"]),
+                _ => None,
             };
-            let Some(details) = item.get(format!("{kind}_item")) else {
-                continue;
-            };
-            let Some(media) = details.get("media") else {
-                continue;
-            };
-            let query = media
-                .get("encrypt_query_param")
-                .and_then(nonempty_string)
-                .or_else(|| media.get("encrypted_query_param").and_then(nonempty_string));
-            let aes_key = details
-                .get("aeskey")
-                .and_then(nonempty_string)
-                .or_else(|| media.get("aes_key").and_then(nonempty_string));
-            if let (Some(query), Some(aes_key)) = (query, aes_key) {
-                pending_attachments.push(ImPendingAttachment {
-                    file_name: details
-                        .get("file_name")
-                        .and_then(nonempty_string)
-                        .map_or_else(
-                            || format!("wx_{kind}_{msg_id}_{index}.{extension}"),
-                            str::to_string,
-                        ),
-                    mime_type: mime.map(str::to_string),
-                    url_or_key: query.to_string(),
-                    aes_key: Some(aes_key.to_string()),
-                    kind: kind.into(),
-                    extra: Value::Null,
-                });
+            if let Some(text) = text {
+                texts.push(text);
+            } else if let Some(media) = wechat_media(item, &msg_id, index) {
+                pending_attachments.push(media);
             }
+        }
+        // Only a real reply can request its quoted file. Prefer newly attached media.
+        if !texts.is_empty() && pending_attachments.is_empty() {
+            pending_attachments.extend(items.iter().enumerate().find_map(|(index, item)| {
+                wechat_media(&item["ref_msg"]["message_item"], &msg_id, index)
+            }));
         }
     }
 
@@ -1008,6 +1129,9 @@ fn parse_wechat_message(
         return None;
     }
 
+    let (quoted_text, quoted_sender) = quote
+        .map(|(text, sender)| (Some(text), sender))
+        .unwrap_or_default();
     Some(ImInboundMessage {
         pending_attachments,
         channel_id: channel_id.to_string(),
@@ -1020,7 +1144,7 @@ fn parse_wechat_message(
         mentioned_bot: true,
         is_at_all: false,
         quoted_text,
-        quoted_sender: None,
+        quoted_sender,
         sender_id: from_user,
         sender_name: None,
         text,
@@ -1032,7 +1156,7 @@ fn parse_wechat_message(
 
 // ===== WeChat CDN AES-128-ECB + PKCS7 =====
 
-fn lowercase_hex(bytes: &[u8]) -> String {
+pub(super) fn lowercase_hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut encoded = String::with_capacity(bytes.len() * 2);
     for &byte in bytes {
@@ -1042,7 +1166,12 @@ fn lowercase_hex(bytes: &[u8]) -> String {
     encoded
 }
 
-// RFC 1321. iLink requires this digest as the plaintext file checksum.
+// iLink, WeCom and QQ require the MD5 of the original media before transport encoding.
+pub(super) fn media_md5_hex(bytes: &[u8]) -> String {
+    lowercase_hex(&md5(bytes))
+}
+
+// RFC 1321.
 fn md5(bytes: &[u8]) -> [u8; 16] {
     const SHIFTS: [[u32; 4]; 4] = [
         [7, 12, 17, 22],
@@ -1168,8 +1297,57 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn send_text_cleans_markdown_and_checks_both_ilink_error_codes() {
+    async fn poll_delivers_the_batch_before_advancing_the_cursor() {
         use axum::{routing::post, Json, Router};
+        let url = super::super::mock_http(Router::new().route(
+            "/ilink/bot/getupdates",
+            post(|Json(body): Json<Value>| async move {
+                if body["get_updates_buf"] == "next" {
+                    return Json(json!({"ret": -14}));
+                }
+                Json(json!({"get_updates_buf": "next", "msgs": [
+                    {"message_id": 1, "from_user_id": "user", "item_list": [{"type":1, "text_item":{"text":"a"}}]},
+                    {"message_id": 2, "from_user_id": "user", "item_list": [{"type":1, "text_item":{"text":"b"}}]}
+                ]}))
+            }),
+        )).await;
+        let outbound = WechatOutbound {
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            cdn_http: Ok(reqwest::Client::new()),
+            base_url: Ok(url.as_str().trim_end_matches('/').into()),
+            bot_token: String::new(),
+            bot_id: String::new(),
+            session_expired: AtomicBool::new(false),
+            typing_tickets: Mutex::default(),
+            context_tokens: Mutex::default(),
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run_wechat_polling(
+                &outbound,
+                "channel",
+                String::new(),
+                &tx,
+                &CancellationToken::new(),
+            ),
+        )
+        .await
+        .unwrap();
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                AdapterEvent::Inbound(msg) => events.push(msg.text),
+                AdapterEvent::CursorUpdate { value, .. } if !value.is_empty() => events.push(value),
+                _ => {}
+            }
+        }
+        assert_eq!(events, ["a", "b", "next"]);
+    }
+
+    #[tokio::test]
+    async fn send_text_cleans_markdown_and_checks_both_ilink_error_codes() {
+        use axum::{response::IntoResponse, routing::post, Json, Router};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
@@ -1180,10 +1358,17 @@ mod tests {
                 let response = match body["msg"]["item_list"][0]["text_item"]["text"].as_str() {
                     Some("ret error") => json!({"ret": -1, "errcode": 0, "errmsg": "denied"}),
                     Some("errcode error") => json!({"ret": 0, "errcode": -2, "errmsg": "denied"}),
+                    Some("string error") => {
+                        json!({"ret": "0", "errcode": "-3", "errmsg": "denied"})
+                    }
+                    Some("invalid status") => json!({"ret": "unknown"}),
+                    Some("invalid body") => Value::Null,
+                    Some("empty success") => return ().into_response(),
+                    Some("invalid JSON") => return "not json".into_response(),
                     _ => json!({"ret": 0, "errcode": 0}),
                 };
                 tx.send(body).unwrap();
-                Json(response)
+                Json(response).into_response()
             }),
         );
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -1220,9 +1405,17 @@ mod tests {
             "Report\n\nReady\n\n• Name: Build · Status: Green"
         );
         assert!(rx.try_recv().is_err());
-        for (text, code) in [("ret error", "ret=-1"), ("errcode error", "errcode=-2")] {
+        for (text, code) in [
+            ("ret error", "ret=-1"),
+            ("errcode error", "errcode=-2"),
+            ("string error", "errcode=-3"),
+        ] {
             let error = outbound.send_text(&target, text).await.unwrap_err();
             assert!(error.contains(code) && error.contains("denied"), "{error}");
+        }
+        outbound.send_text(&target, "empty success").await.unwrap();
+        for text in ["invalid body", "invalid status", "invalid JSON"] {
+            assert!(outbound.send_text(&target, text).await.is_err());
         }
     }
 
@@ -1264,6 +1457,44 @@ mod tests {
         ] {
             assert_eq!(lowercase_hex(&md5(input.as_bytes())), expected);
         }
+    }
+
+    #[test]
+    fn ilink_replays_keep_alternate_or_unsigned_ids_and_ignore_string_bot_echoes() {
+        let cache = Mutex::default();
+        let mut input = json!({"from_user_id":"peer","msg_id":"abc","item_list":[
+            {"type":1,"text_item":{"text":"hello"}}
+        ]});
+        for _ in 0..2 {
+            assert_eq!(
+                parse_wechat_message("wx", &input, &cache)
+                    .unwrap()
+                    .platform_message_id,
+                "abc"
+            );
+        }
+        input["message_id"] = json!(u64::MAX);
+        assert_eq!(
+            parse_wechat_message("wx", &input, &cache)
+                .unwrap()
+                .platform_message_id,
+            u64::MAX.to_string()
+        );
+        input["message_type"] = json!("2");
+        assert!(parse_wechat_message("wx", &input, &cache).is_none());
+    }
+
+    #[test]
+    fn ilink_preserves_string_item_types_and_quoted_sender_and_voice_transcript() {
+        let input = json!({"from_user_id":"peer","message_id":"id","item_list":[
+            {"type":"1","text_item":{"text":"继续"},"ref_msg":{"message_item":{
+                "type":"3","from_user_id":"author","voice_item":{"text":"原始语音"}
+            }}}
+        ]});
+        let msg = parse_wechat_message("wx", &input, &Mutex::default()).unwrap();
+        assert_eq!(msg.quoted_text.as_deref(), Some("原始语音"));
+        assert_eq!(msg.quoted_sender.as_deref(), Some("author"));
+        assert_eq!(msg.text, "继续");
     }
 
     #[test]
@@ -1351,12 +1582,35 @@ mod tests {
                 [("x-encrypted-param", "signed-download")]
             },
         );
+        let png = BASE64_STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC")
+            .unwrap();
+        let photo = png.clone();
+        let inbound_key = *b"0123456789abcdef";
+        let mut encrypted_file = b"abc".to_vec();
+        encrypt_aes_128_ecb_pkcs7(&mut encrypted_file, &inbound_key);
         let app = Router::new()
             .route("/ilink/bot/getuploadurl", api_handler.clone())
             .route("/ilink/bot/sendmessage", api_handler.clone())
             .route("/ilink/bot/getconfig", api_handler.clone())
             .route("/ilink/bot/sendtyping", api_handler)
             .route("/signed-upload", cdn_handler.clone())
+            .route(
+                "/c2c/download",
+                axum::routing::get(move |uri: Uri, headers: HeaderMap| async move {
+                    assert_eq!(uri.query(), Some("encrypted_query_param=a%2Bb%2F%3D"));
+                    assert!(!headers.contains_key("authorization"));
+                    encrypted_file
+                }),
+            )
+            .route(
+                "/signed-download",
+                axum::routing::get(move |uri: Uri, headers: HeaderMap| async move {
+                    assert_eq!(uri.query(), Some("signature=a%2Bb"));
+                    assert!(!headers.contains_key("authorization"));
+                    photo
+                }),
+            )
             .route("/c2c/upload", cdn_handler);
         let server = tokio::spawn(
             axum_server::from_tcp_rustls(listener, config).serve(app.into_make_service()),
@@ -1382,10 +1636,48 @@ mod tests {
             reply_to_message_id: None,
             reply_token: Some("inbound-context".into()),
         };
-        let png = BASE64_STANDARD
-            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC")
-            .unwrap();
         let dir = tempfile::tempdir().unwrap();
+        let incoming = parse_wechat_message(
+            "im",
+            &json!({
+                "from_user_id":"recipient","message_id":123,"item_list":[
+                    {"type":2,"image_item":{"media":{
+                        "full_url":format!("https://{cdn_host}/signed-download?signature=a%2Bb"),
+                        "encrypt_query_param":"must-not-use"
+                    }}},
+                    {"type":4,"file_item":{"file_name":"周报.txt","len":"3","media":{
+                        "encrypt_query_param":"a+b/=", "aes_key":BASE64_STANDARD.encode(inbound_key)
+                    }}},
+                    {"type":4,"file_item":{"file_name":"损坏.txt","len":"4","media":{
+                        "encrypt_query_param":"a+b/=", "aes_key":BASE64_STANDARD.encode(inbound_key)
+                    }}}
+                ]
+            }),
+            &Mutex::default(),
+        )
+        .unwrap();
+        let received = outbound
+            .download_pending_attachment(&incoming.pending_attachments[0], dir.path())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received.mime_type.as_deref(), Some("image/png"));
+        assert!(received.file_name.ends_with(".png"));
+        assert_eq!(std::fs::read(received.local_path).unwrap(), png);
+        let file = outbound
+            .download_pending_attachment(&incoming.pending_attachments[1], dir.path())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(file.file_name, "周报.txt");
+        assert_eq!(std::fs::read(file.local_path).unwrap(), b"abc");
+        assert!(
+            outbound
+                .download_pending_attachment(&incoming.pending_attachments[2], dir.path())
+                .await
+                .is_err(),
+            "the decrypted file must match the declared plaintext length"
+        );
         for (name, bytes, digest, size, media_type, item_type, reply_token, caption) in [
             (
                 "t2i-card.PNG",
@@ -1398,7 +1690,17 @@ mod tests {
                 Some("说明"),
             ),
             (
-                "test.txt",
+                "demo.MP4",
+                b"abc".as_slice(),
+                "900150983cd24fb0d6963f7d28e17f72",
+                16,
+                2,
+                5,
+                None,
+                None,
+            ),
+            (
+                "笔记.txt",
                 b"abc".as_slice(),
                 "900150983cd24fb0d6963f7d28e17f72",
                 16,
@@ -1472,6 +1774,8 @@ mod tests {
             });
             let expected_item = if media_type == 1 {
                 json!({"type": item_type, "image_item": {"media": media, "mid_size": size}})
+            } else if media_type == 2 {
+                json!({"type": item_type, "video_item": {"media": media, "video_size": size}})
             } else {
                 json!({"type": item_type, "file_item": {"media": media, "file_name": name, "len": "3"}})
             };
@@ -1487,17 +1791,18 @@ mod tests {
             }
         }
         assert!(api.try_recv().is_err() && cdn.try_recv().is_err());
-        let oversized = dir.path().join("oversized.png");
-        std::fs::File::create(&oversized)
-            .unwrap()
-            .set_len(10 * 1024 * 1024 + 1)
-            .unwrap();
-        assert!(outbound
-            .send_media_file(&target, &oversized, None)
-            .await
-            .unwrap_err()
-            .contains("10 MiB"));
-        assert!(api.try_recv().is_err() && cdn.try_recv().is_err());
+        let invalid = dir.path().join("invalid.png");
+        for length in [0, MAX_UPLOAD_BYTES as u64 + 1] {
+            std::fs::File::create(&invalid)
+                .unwrap()
+                .set_len(length)
+                .unwrap();
+            assert!(outbound
+                .send_media_file(&target, &invalid, None)
+                .await
+                .is_err());
+            assert!(api.try_recv().is_err() && cdn.try_recv().is_err());
+        }
 
         outbound.send_typing(&target).await;
         outbound.stop_typing(&target).await;
@@ -1510,6 +1815,29 @@ mod tests {
             assert_eq!(body["typing_ticket"], "ticket");
             assert_eq!(body["status"], status);
         }
+        target.reply_token = Some("new-context".into());
+        outbound.send_typing(&target).await;
+        let (uri, _, body) = api.try_recv().unwrap();
+        assert_eq!(uri.path(), "/ilink/bot/getconfig");
+        assert_eq!(body["context_token"], "new-context");
+        assert_eq!(api.try_recv().unwrap().0.path(), "/ilink/bot/sendtyping");
+        outbound.send_typing(&target).await;
+        assert_eq!(api.try_recv().unwrap().0.path(), "/ilink/bot/sendtyping");
+        target.reply_token = Some("old-context".into());
+        outbound.stop_typing(&target).await;
+        assert!(api.try_recv().is_err());
+        target.reply_token = Some("new-context".into());
+        outbound
+            .typing_tickets
+            .lock()
+            .entries
+            .get_mut("recipient")
+            .unwrap()
+            .0
+            .expires = Instant::now();
+        outbound.send_typing(&target).await;
+        assert_eq!(api.try_recv().unwrap().0.path(), "/ilink/bot/getconfig");
+        assert_eq!(api.try_recv().unwrap().0.path(), "/ilink/bot/sendtyping");
         server.abort();
     }
     #[test]
@@ -1553,6 +1881,7 @@ mod tests {
         for body in [
             json!({"ret": -14, "errcode": 0}),
             json!({"ret": 0, "errcode": -14, "msgs": null}),
+            json!({"ret": "0", "errcode": "-14"}),
         ] {
             for status in [200, 403] {
                 let result = decode_get_updates(response(status, body.clone())).await;
@@ -1575,6 +1904,52 @@ mod tests {
         assert!(decode_get_updates(response(200, json!({"msgs": []})))
             .await
             .is_ok());
+        assert!(
+            decode_get_updates(response(200, json!({"ret": "0", "msgs": []})))
+                .await
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn ilink_accepts_full_cdn_urls_and_unencrypted_images_including_replies() {
+        let url = "https://novac2c.cdn.weixin.qq.com/c2c/download?signature=a%2Bb";
+        let photo = json!({"type": 2, "image_item": {"media": {"full_url":url}}});
+        let parsed = parse_wechat_message("im", &json!({
+            "from_user_id": "user", "message_id": 42, "item_list": [
+                {"type": 1, "text_item":{"text":"查看附件"}, "ref_msg":{"message_item":photo}},
+                {"type": 4, "file_item":{"file_name":"notes.txt", "media":{"full_url":url, "aes_key":"key"}}},
+                {"type": 2, "image_item":{"media":{"encrypt_query_param":"plain"}}},
+                {"type": 2, "image_item":{"media":{"full_url":"https://example.org/untrusted"}}}
+            ]
+        }), &Mutex::default()).unwrap();
+        assert_eq!(parsed.pending_attachments.len(), 2);
+        assert_eq!(parsed.pending_attachments[0].file_name, "notes.txt");
+        assert_eq!(parsed.pending_attachments[1].aes_key, None);
+        let quoted = parse_wechat_message(
+            "im",
+            &json!({
+                "from_user_id": "user", "message_id": 43, "item_list": [
+                    {"type": 1, "text_item":{"text":"解释这张图"}, "ref_msg":{"message_item":photo}}
+                ]
+            }),
+            &Mutex::default(),
+        )
+        .unwrap();
+        assert_eq!(quoted.quoted_text.as_deref(), Some("[图片]"));
+        assert_eq!(quoted.pending_attachments.len(), 1);
+        assert_eq!(quoted.pending_attachments[0].kind, "image");
+        assert!(quoted.pending_attachments[0].aes_key.is_none());
+        assert!(parse_wechat_message(
+            "im",
+            &json!({
+                "from_user_id": "user", "message_id": 44, "item_list": [
+                    {"type": 1, "text_item":{"text":" "}, "ref_msg":{"message_item":photo}}
+                ]
+            }),
+            &Mutex::default()
+        )
+        .is_none());
     }
 
     #[test]
@@ -1663,5 +2038,42 @@ mod tests {
                 "accepted {untrusted}"
             );
         }
+    }
+
+    #[test]
+    fn poll_timeout_adds_headroom_above_server_hold() {
+        assert_eq!(compute_poll_timeout(35_000), Duration::from_secs(45));
+        assert_eq!(compute_poll_timeout(1_000), Duration::from_secs(15));
+        assert_eq!(compute_poll_timeout(120_000), Duration::from_secs(70));
+    }
+
+    #[tokio::test]
+    async fn send_message_5xx_marks_delivery_uncertain() {
+        use axum::{http::StatusCode, routing::post, Router};
+
+        let url = super::super::mock_http(Router::new().route(
+            "/ilink/bot/sendmessage",
+            post(|| async { (StatusCode::BAD_GATEWAY, r#"{"ret":-1,"errmsg":"upstream"}"#) }),
+        ))
+        .await;
+        let outbound = WechatOutbound {
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            cdn_http: Ok(reqwest::Client::new()),
+            base_url: Ok(url.as_str().trim_end_matches('/').to_owned()),
+            bot_token: String::new(),
+            bot_id: String::new(),
+            session_expired: AtomicBool::new(false),
+            typing_tickets: Mutex::default(),
+            context_tokens: Mutex::default(),
+        };
+        let target = ImOutboundTarget {
+            chat_id: "recipient".into(),
+            thread_id: None,
+            is_group: false,
+            reply_to_message_id: None,
+            reply_token: Some("ctx".into()),
+        };
+        let err = outbound.send_text(&target, "hello").await.unwrap_err();
+        assert!(super::super::is_uncertain_delivery(&err), "{err}");
     }
 }

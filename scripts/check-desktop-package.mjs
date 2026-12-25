@@ -32,6 +32,8 @@ export function checkVersions(root, expectedVersion) {
   }
   assert.equal(config.bundle.windows.wix?.version, undefined, 'MSI must inherit the app version')
   assert.ok(config.bundle.macOS?.signingIdentity?.trim(), 'macOS signing identity must be explicit')
+  assert.ok(config.bundle.macOS.entitlements?.trim(), 'macOS entitlements must be configured')
+  assert.equal(config.bundle.macOS.hardenedRuntime, true, 'macOS hardened runtime must stay enabled')
   return config
 }
 
@@ -39,10 +41,18 @@ export function checkMacApp(appDirectory, identifier) {
   assert.ok(lstatSync(path.join(appDirectory, 'Contents/_CodeSignature/CodeResources')).isFile(),
     'macOS application bundle signature is missing')
   execFileSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', '--verbose=2', appDirectory], { stdio: 'pipe' })
-  const bundleId = execFileSync('/usr/libexec/PlistBuddy', ['-c', 'Print :CFBundleIdentifier',
-    path.join(appDirectory, 'Contents/Info.plist')], { encoding: 'utf8' }).trim()
-  assert.equal(bundleId, identifier, 'macOS bundle identifier must match the app configuration')
+  const info = path.join(appDirectory, 'Contents/Info.plist')
+  const readString = key => execFileSync('/usr/bin/plutil',
+    ['-extract', key, 'raw', '-expect', 'string', '-o', '-', info], { encoding: 'utf8', stdio: 'pipe' }).trim()
+  assert.equal(readString('CFBundleIdentifier'), identifier, 'macOS bundle identifier must match the app configuration')
   execFileSync('/usr/bin/codesign', ['--verify', '-R', `=identifier "${identifier}"`, appDirectory], { stdio: 'pipe' })
+  assert.ok(readString('NSAppleEventsUsageDescription'), 'Missing NSAppleEventsUsageDescription for Messages automation')
+  const signed = execFileSync('/usr/bin/codesign', ['--display', '--entitlements', '-', '--xml', appDirectory], { stdio: 'pipe' })
+  const entitlements = signed.length
+    ? JSON.parse(execFileSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', '-'], { input: signed, encoding: 'utf8' }))
+    : {}
+  assert.equal(entitlements['com.apple.security.automation.apple-events'], true,
+    'macOS signature must enable com.apple.security.automation.apple-events')
 }
 
 function manifest(directory, prefix = '') {

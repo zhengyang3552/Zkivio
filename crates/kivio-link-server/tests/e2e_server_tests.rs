@@ -99,6 +99,7 @@ async fn connect_simulated_host_tunnel(
         TunnelFrame::Hello {
             environment_id,
             generation,
+            response_flow_control: true,
             ..
         } => {
             assert_eq!(environment_id, ctx.env_id);
@@ -114,6 +115,7 @@ async fn connect_simulated_host_tunnel(
             std::collections::HashMap::new();
         let mut open_ws_streams: std::collections::HashSet<u32> =
             std::collections::HashSet::new();
+        let mut awaiting_credit = None;
 
         loop {
             tokio::select! {
@@ -142,6 +144,36 @@ async fn connect_simulated_host_tunnel(
                                 echoed_at_ms: chrono::Utc::now().timestamp_millis(),
                             };
                             let _ = ws.send(TungMessage::Binary(pong.encode_binary().into())).await;
+                        }
+                        TunnelFrame::HttpRequestStart { stream_id, path_and_query, .. }
+                            if path_and_query == "/api/v1/windowed" =>
+                        {
+                            // Fill one download window, then serve other streams while waiting
+                            // for the relay to return all of the consumed bytes.
+                            awaiting_credit = Some((stream_id, DEFAULT_INITIAL_STREAM_WINDOW));
+                            let start = TunnelFrame::HttpResponseStart {
+                                stream_id, status: 200, headers: vec![], end_stream: false,
+                            };
+                            ws.send(TungMessage::Binary(start.encode_binary().into())).await.unwrap();
+                            for _ in 0..DEFAULT_INITIAL_STREAM_WINDOW as usize / MAX_TUNNEL_CHUNK_BYTES {
+                                let chunk = TunnelFrame::HttpResponseBody {
+                                    stream_id, data: vec![42; MAX_TUNNEL_CHUNK_BYTES], end_stream: false,
+                                };
+                                ws.send(TungMessage::Binary(chunk.encode_binary().into())).await.unwrap();
+                            }
+                        }
+                        TunnelFrame::StreamWindowUpdate { stream_id, delta_bytes } => {
+                            if let Some((id, remaining)) = &mut awaiting_credit {
+                                if *id != stream_id { continue; }
+                                *remaining = remaining.checked_sub(delta_bytes).unwrap();
+                                if *remaining == 0 {
+                                    awaiting_credit = None;
+                                    let last = TunnelFrame::HttpResponseBody {
+                                        stream_id, data: vec![43], end_stream: true,
+                                    };
+                                    ws.send(TungMessage::Binary(last.encode_binary().into())).await.unwrap();
+                                }
+                            }
                         }
                         TunnelFrame::HttpRequestStart {
                             stream_id,
@@ -935,12 +967,25 @@ async fn full_e2e_auth_dpop_broker_subpath_tunnel_ws_reaper_host_requests_and_we
         "kivio.v1"
     );
 
+    let response = http
+        .get(format!(
+            "{}api/v1/windowed",
+            connect_res.endpoint.http_base_url
+        ))
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .unwrap();
     client_ws
         .send(TungMessage::Text(r#"{"_tag":"Ping"}"#.into()))
         .await
         .unwrap();
     let pong_msg = client_ws.next().await.unwrap().unwrap();
     assert!(pong_msg.into_text().unwrap().contains("\"Pong\""));
+    let received = response.bytes().await.unwrap();
+    assert_eq!(received.len(), DEFAULT_INITIAL_STREAM_WINDOW as usize + 1);
+    assert!(received[..received.len() - 1].iter().all(|&b| b == 42));
+    assert_eq!(received.last(), Some(&43));
 
     let big_binary = vec![0xABu8; 90_000]; // larger than 64 KiB chunk size -> exercises flow control
     client_ws
@@ -1742,26 +1787,62 @@ async fn status_and_web_console_routes_and_zero_pii_invariants() {
     }
 
     // Direct 127.0.0.1 loopback requests (no proxy headers, e.g. SSH tunnel) succeed with 200
-    let admin_html_res = http.get(format!("{root_base}/admin")).send().await.unwrap();
+    // and must NEVER emit wildcard CORS headers (`Access-Control-Allow-Origin`) even with an Origin header.
+    let admin_html_res = http
+        .get(format!("{root_base}/admin"))
+        .header("Origin", "https://evil.example")
+        .send()
+        .await
+        .unwrap();
     assert_eq!(admin_html_res.status(), 200);
+    assert!(
+        admin_html_res
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none(),
+        "/admin must never emit Access-Control-Allow-Origin"
+    );
     assert!(admin_html_res
         .text()
         .await
         .unwrap()
         .contains("Kivio Link 内部运维管理后台"));
 
-    let admin_overview: serde_json::Value = http
+    let admin_overview_res = http
         .get(format!("{root_base}/api/v1/admin/overview"))
+        .header("Origin", "https://evil.example")
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
+    assert_eq!(admin_overview_res.status(), 200);
+    assert!(
+        admin_overview_res
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none(),
+        "/api/v1/admin/overview must never emit Access-Control-Allow-Origin"
+    );
+    let admin_overview: serde_json::Value = admin_overview_res.json().await.unwrap();
     assert_eq!(admin_overview["totalUsers"], 1);
     assert_eq!(admin_overview["totalLinkedEnvironments"], 1);
     assert_eq!(admin_overview["status"]["activeTunnels"], 1);
     assert_eq!(admin_overview["environments"][0]["online"], true);
+
+    // Public client API routes must still emit CORS headers for Desktop Tauri & Remote Web.
+    let status_cors_res = http
+        .get(format!("{sub_base}/api/v1/status"))
+        .header("Origin", "https://kivio.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(status_cors_res.status(), 200);
+    assert_eq!(
+        status_cors_res
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("*")
+    );
 
     // 4. Disconnect simulated tunnel and confirm `activeTunnels` drops back to 0
     let _ = stop_tunnel.send(()).await;
@@ -1775,6 +1856,61 @@ async fn status_and_web_console_routes_and_zero_pii_invariants() {
         .await
         .unwrap();
     assert_eq!(after.active_tunnels, 0);
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn public_auth_routes_enforce_per_ip_rate_limit_with_retry_after() {
+    let dir = TempDir::new().unwrap();
+    let cfg = ServerConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        dir.path().join("private/relay.sqlite"),
+        dir.path().join("private/signing.json"),
+        PublicUrlConfig::parse("http://127.0.0.1:0").unwrap(),
+    );
+    let server = start_server(cfg).await.unwrap();
+    let base = format!("http://{}", server.local_addr);
+    let http = reqwest::Client::new();
+
+    for idx in 0..30 {
+        let res = http
+            .post(format!("{base}/oauth/device"))
+            .header("X-Real-IP", "198.51.100.77")
+            .json(&serde_json::json!({ "client_id": "kivio-mobile" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200, "request #{idx} within limit should succeed");
+    }
+
+    let throttled = http
+        .post(format!("{base}/oauth/device"))
+        .header("X-Real-IP", "198.51.100.77")
+        .json(&serde_json::json!({ "client_id": "kivio-mobile" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(throttled.status(), 429);
+    let retry_after: u64 = throttled
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse().ok())
+        .expect("429 response must include integer Retry-After header");
+    assert!((1..=60).contains(&retry_after));
+    let err_body: serde_json::Value = throttled.json().await.unwrap();
+    assert_eq!(err_body["code"], "auth_rate_limited");
+
+    // Different IP stays unaffected by the first IP's burst.
+    let other_ip = http
+        .post(format!("{base}/oauth/device"))
+        .header("X-Real-IP", "198.51.100.88")
+        .json(&serde_json::json!({ "client_id": "kivio-mobile" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other_ip.status(), 200);
 
     server.shutdown().await;
 }

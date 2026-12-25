@@ -162,10 +162,9 @@ impl ImStore {
         let previous_bot_id = current.bot_id.clone();
         let wechat_credentials_changed =
             current.platform == ImPlatform::Wechat && next_fingerprint.is_some();
-        let wechat_account_changed = wechat_credentials_changed
-            && next_fingerprint
-                .as_ref()
-                .is_some_and(|fingerprint| fingerprint != &current.identity_fingerprint);
+        let account_changed = next_fingerprint
+            .as_ref()
+            .is_some_and(|fingerprint| fingerprint != &current.identity_fingerprint);
         if let Some(bot_id) = patch
             .bot_id
             .as_deref()
@@ -263,22 +262,26 @@ impl ImStore {
             ],
         )
         .map_err(|e| format!("update im_channel: {e}"))?;
-        if current.bot_id != previous_bot_id || wechat_account_changed {
+        if current.bot_id != previous_bot_id || account_changed {
             delete_thread_bindings_for_channel(&tx, id)?;
         }
-        if wechat_credentials_changed {
+        // Cursors, upstream IDs and pending challenges belong to the connected account.
+        if account_changed {
+            tx.execute("DELETE FROM im_dedup WHERE channel_id = ?1", params![id])
+                .map_err(|e| format!("clear previous IM account messages: {e}"))?;
+        }
+        if account_changed || wechat_credentials_changed {
+            tx.execute("DELETE FROM im_cursors WHERE channel_id = ?1", params![id])
+                .map_err(|e| format!("reset IM cursors: {e}"))?;
+            tx.execute("DELETE FROM im_pairings WHERE channel_id = ?1", params![id])
+                .map_err(|e| format!("clear IM pairings: {e}"))?;
+        }
+        if wechat_credentials_changed && !account_changed {
             tx.execute(
                 "UPDATE im_thread_bindings SET last_reply_token = NULL WHERE channel_id = ?1",
                 params![id],
             )
             .map_err(|e| format!("clear old WeChat reply tokens: {e}"))?;
-            tx.execute(
-                "DELETE FROM im_cursors WHERE channel_id = ?1 AND key = 'get_updates_buf'",
-                params![id],
-            )
-            .map_err(|e| format!("reset WeChat cursor: {e}"))?;
-            tx.execute("DELETE FROM im_pairings WHERE channel_id = ?1", params![id])
-                .map_err(|e| format!("clear WeChat pairings: {e}"))?;
         }
         tx.commit()
             .map_err(|e| format!("commit im_channel update: {e}"))?;
@@ -414,15 +417,8 @@ impl ImStore {
         Ok(())
     }
 
-    pub fn get_latest_binding_for_chat(
-        &self,
-        channel_id: &str,
-        chat_id: &str,
-    ) -> Result<Option<ImThreadBinding>, String> {
-        self.latest_binding_for_channel(channel_id, Some(chat_id))
-    }
-
-    pub fn latest_binding_for_channel(
+    /// An unset push destination means the latest direct chat, never an implicit group.
+    pub fn proactive_binding(
         &self,
         channel_id: &str,
         chat_id: Option<&str>,
@@ -432,7 +428,7 @@ impl ImStore {
             "SELECT channel_id, external_thread_key, conversation_id, last_chat_id,
                     last_sender_id, last_reply_token, is_group, updated_at
              FROM im_thread_bindings
-             WHERE channel_id = ?1 AND (?2 IS NULL OR last_chat_id = ?2)
+             WHERE channel_id = ?1 AND ((?2 IS NULL AND is_group = 0) OR last_chat_id = ?2)
              ORDER BY updated_at DESC, rowid DESC
              LIMIT 1",
             params![channel_id, chat_id],
@@ -1096,6 +1092,42 @@ mod tests {
         assert_eq!(loaded.last_reply_token.as_deref(), Some("ctx_tok_1"));
     }
     #[test]
+    fn replacing_the_channel_account_detaches_old_routing_and_deduplication() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ImStore::open(dir.path().to_owned()).unwrap();
+        let mut channel = sample_channel("im", "bot", "telegram:1");
+        channel.platform = ImPlatform::Telegram;
+        store.insert_channel(&channel).unwrap();
+        store
+            .upsert_thread_binding(&ImThreadBinding {
+                channel_id: "im".into(),
+                external_thread_key: "tg:123".into(),
+                conversation_id: "previous".into(),
+                last_chat_id: "123".into(),
+                last_sender_id: "sender".into(),
+                last_reply_token: Some("1".into()),
+                is_group: false,
+                updated_at: now_secs(),
+            })
+            .unwrap();
+        assert!(store.mark_message_seen("im", "123:1"));
+        store.set_cursor("im", "tg_offset", "12");
+        let change = |fp: &str| {
+            store
+                .update_channel("im", &Default::default(), Some(Some(fp.into())))
+                .unwrap()
+        };
+        change("telegram:1");
+        assert!(store.get_thread_binding("im", "tg:123").unwrap().is_some());
+        assert!(!store.mark_message_seen("im", "123:1"));
+        assert_eq!(store.get_cursor("im", "tg_offset").as_deref(), Some("12"));
+        change("telegram:2");
+        assert!(store.get_thread_binding("im", "tg:123").unwrap().is_none());
+        assert!(store.mark_message_seen("im", "123:1"));
+        assert!(store.get_cursor("im", "tg_offset").is_none());
+    }
+
+    #[test]
     fn pairing_cooldown_keeps_latest_reply_context_after_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
@@ -1155,6 +1187,16 @@ mod tests {
             .allowed_senders
             .contains(&"guest".into()));
         assert!(store.approve_pairing(&first.code).unwrap().is_none());
+        msg.sender_id = "another".into();
+        let pending = store.create_or_reuse_pairing(&msg).unwrap().unwrap();
+        store
+            .update_channel(
+                "im_1",
+                &Default::default(),
+                Some(Some("new-account".into())),
+            )
+            .unwrap();
+        assert!(store.approve_pairing(&pending.code).unwrap().is_none());
     }
 
     #[test]
@@ -1195,7 +1237,7 @@ mod tests {
     }
 
     #[test]
-    fn latest_binding_for_chat_never_borrows_another_chats_reply_token() {
+    fn proactive_push_defaults_to_direct_chat_and_never_borrows_another_chats_token() {
         let dir = tempfile::tempdir().unwrap();
         let store = ImStore::open(dir.path().to_path_buf()).unwrap();
         store
@@ -1217,23 +1259,32 @@ mod tests {
         }
 
         assert!(store
-            .get_latest_binding_for_chat("im_1", "missing")
+            .proactive_binding("im_1", Some("missing"))
             .unwrap()
             .is_none());
         let binding = store
-            .get_latest_binding_for_chat("im_1", "direct")
+            .proactive_binding("im_1", Some("direct"))
             .unwrap()
             .unwrap();
         assert_eq!(binding.last_reply_token.as_deref(), Some("direct"));
         assert!(!binding.is_group);
         assert_eq!(
             store
-                .latest_binding_for_channel("im_1", None)
+                .proactive_binding("im_1", None)
                 .unwrap()
                 .unwrap()
                 .last_chat_id,
-            "group"
+            "direct"
         );
+        assert!(
+            store
+                .proactive_binding("im_1", Some("group"))
+                .unwrap()
+                .unwrap()
+                .is_group
+        );
+        store.delete_thread_binding("im_1", "direct").unwrap();
+        assert!(store.proactive_binding("im_1", None).unwrap().is_none());
     }
 
     #[test]

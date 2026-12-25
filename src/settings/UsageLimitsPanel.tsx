@@ -1,3 +1,4 @@
+import { subscribeEnvironmentView } from '../api/environmentView'
 import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { CircleAlert, Clock, RefreshCw, Ticket, X } from 'lucide-react'
@@ -32,6 +33,12 @@ let rosterCheckedAt = 0
 let rosterRequest: Promise<void> | undefined
 let rosterEvents: Promise<unknown> | undefined
 
+subscribeEnvironmentView(() => {
+  rosterCheckedAt = 0
+  rosterRequest = undefined
+  publishRoster({ agents: null, failed: false })
+})
+
 function publishRoster(next: AgentRoster) {
   roster = next
   rosterListeners.forEach(listener => listener())
@@ -46,13 +53,14 @@ function detectAgents(force = false): Promise<void> {
   if (rosterRequest) return rosterRequest
   if (!force && roster.agents && Date.now() - rosterCheckedAt < ROSTER_RECHECK_MS) return Promise.resolve()
   const previous = roster
-  rosterRequest = externalCliSettingsApi.detectExternalAgents(force).then(agents => {
+  const request = externalCliSettingsApi.detectExternalAgents(force).then(agents => {
     if (roster === previous) receiveAgents(agents)
   }).catch(error => {
     if (roster === previous) publishRoster({ ...previous, failed: true })
     throw error
-  }).finally(() => { rosterRequest = undefined })
-  return rosterRequest
+  }).finally(() => { if (rosterRequest === request) rosterRequest = undefined })
+  rosterRequest = request
+  return request
 }
 
 function subscribeRoster(listener: () => void) {

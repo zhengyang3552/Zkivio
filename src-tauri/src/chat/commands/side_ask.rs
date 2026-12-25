@@ -10,8 +10,11 @@ use crate::chat::model::{
     generate_request_from_openai_messages, stream_with_chat_provider, GenerateOptions,
     GenerateRequestContext, ModelError, StreamPart, StreamSink,
 };
-use crate::chat::model_metadata::model_can_generate_images_directly;
-use crate::chat::ChatMessage;
+use crate::chat::model_metadata::{
+    chat_max_output_tokens_on_wire, model_can_generate_images_directly,
+    thinking_capabilities_for_model, ThinkingOffMode,
+};
+use crate::chat::{ChatMessage, Conversation};
 use crate::settings::{ModelProvider, SessionModel, Settings};
 use crate::state::AppState;
 
@@ -25,7 +28,6 @@ const MAX_USER_TURN_CHARS: usize = 8_000;
 const MAX_RECENT_TURNS: usize = 10;
 const MAX_SIDE_ASK_HISTORY_TURNS: usize = 20;
 const MAX_SIDE_ASK_HISTORY_CHARS: usize = 32_000;
-const SIDE_ASK_MAX_OUTPUT_TOKENS: u32 = 4_096;
 
 #[derive(Clone, Default)]
 struct SideAskCancelHandle {
@@ -179,54 +181,100 @@ fn is_usable_side_ask_model(provider: &ModelProvider, model: &str) -> bool {
     !model.trim().is_empty() && !model_can_generate_images_directly(provider, model)
 }
 
+fn provider_selectable_models(provider: &ModelProvider) -> &[String] {
+    if !provider.enabled_models.is_empty() {
+        &provider.enabled_models
+    } else {
+        &provider.available_models
+    }
+}
+
 fn resolve_side_ask_model(
     settings: &Settings,
     explicit_provider_id: Option<&str>,
     explicit_model: Option<&str>,
     session: Option<SessionModel<'_>>,
 ) -> Option<(ModelProvider, String)> {
-    let try_pair = |provider_id: &str, model: &str| -> Option<(ModelProvider, String)> {
-        let pid = provider_id.trim();
-        let mid = model.trim();
-        if pid.is_empty() || mid.is_empty() {
-            return None;
-        }
-        let provider = settings.get_provider(pid)?;
-        if !provider.enabled || !is_usable_side_ask_model(provider, mid) {
-            return None;
-        }
-        Some((provider.clone(), mid.to_string()))
-    };
+    let try_pair =
+        |provider_id: &str, model: &str, require_auth: bool| -> Option<(ModelProvider, String)> {
+            let pid = provider_id.trim();
+            let mid = model.trim();
+            if pid.is_empty() || mid.is_empty() {
+                return None;
+            }
+            let provider = settings.get_provider(pid)?;
+            if !provider.enabled || !is_usable_side_ask_model(provider, mid) {
+                return None;
+            }
+            if require_auth && !provider.authentication_ready() {
+                return None;
+            }
+            Some((provider.clone(), mid.to_string()))
+        };
 
+    // 显式指定的模型保留认证报错反馈，不静默替换成别的模型。
     if let (Some(pid), Some(mid)) = (explicit_provider_id, explicit_model) {
-        if let Some(found) = try_pair(pid, mid) {
+        if let Some(found) = try_pair(pid, mid, false) {
             return Some(found);
         }
     }
 
-    if let Some(sess) = session {
-        if let Some(found) = try_pair(sess.provider_id, sess.model) {
-            return Some(found);
-        }
-    }
-
+    // 自动回退链先找已启用且认证就绪的模型，避免命中未配 Key 的启用服务商而阻断后续可用服务商。
     let (default_pid, default_model) = settings.effective_chat_model();
-    if let Some(found) = try_pair(&default_pid, &default_model) {
-        return Some(found);
-    }
-
-    for provider in &settings.providers {
-        if !provider.enabled {
-            continue;
+    for require_auth in [true, false] {
+        if let Some(sess) = session {
+            if let Some(found) = try_pair(sess.provider_id, sess.model, require_auth) {
+                return Some(found);
+            }
         }
-        for model in &provider.enabled_models {
-            if is_usable_side_ask_model(provider, model) {
-                return Some((provider.clone(), model.clone()));
+        if let Some(found) = try_pair(&default_pid, &default_model, require_auth) {
+            return Some(found);
+        }
+        for provider in &settings.providers {
+            if !provider.enabled || (require_auth && !provider.authentication_ready()) {
+                continue;
+            }
+            for model in provider_selectable_models(provider) {
+                if is_usable_side_ask_model(provider, model) {
+                    return Some((provider.clone(), model.clone()));
+                }
             }
         }
     }
 
     None
+}
+
+fn select_side_ask_context_messages<'a>(
+    snapshot: &'a Conversation,
+    source_message_id: Option<&str>,
+) -> Vec<&'a ChatMessage> {
+    let explicit_source_id = source_message_id.map(str::trim).filter(|id| !id.is_empty());
+    let clear_start = snapshot.context_clear_start_index();
+    snapshot
+        .messages
+        .iter()
+        .enumerate()
+        .filter(|(idx, message)| {
+            let readable = message.degraded.is_none()
+                && !matches!(message.stream_outcome.as_deref(), Some("error" | "failed"))
+                && !crate::bots::types::is_bot_kickoff_message(&message.content)
+                && !message.id.starts_with("subagent-result-")
+                && !message.content.trim_start().starts_with("<subagent-report")
+                && !message
+                    .irc_message
+                    .as_ref()
+                    .is_some_and(|irc| irc.observation);
+            if !readable {
+                return false;
+            }
+            let is_explicit_source = explicit_source_id.is_some_and(|id| message.id == id);
+            is_explicit_source
+                || (*idx >= clear_start
+                    && !super::context::group_answer_excluded_from_context(snapshot, message))
+        })
+        .map(|(_, message)| message)
+        .collect()
 }
 
 fn build_conversation_context<'a>(
@@ -251,7 +299,9 @@ fn build_conversation_context<'a>(
         .filter(|id| !id.is_empty())
         .and_then(|id| visible.iter().position(|(_, msg)| msg.id == id))
         .or_else(|| {
-            let needle = quoted_text.map(str::trim).filter(|s| s.len() >= 4)?;
+            let needle = quoted_text
+                .map(str::trim)
+                .filter(|s| s.chars().count() >= 4)?;
             visible
                 .iter()
                 .rposition(|(_, msg)| msg.content.contains(needle))
@@ -454,6 +504,10 @@ fn build_openai_messages(
         kept_rev.push((role, content));
     }
     kept_rev.reverse();
+    // 滑动窗口截断后若以 assistant 开头，Anthropic / Gemini 会报 400；剥离前导孤立 assistant。
+    while kept_rev.first().is_some_and(|(role, _)| *role != "user") {
+        kept_rev.remove(0);
+    }
 
     let mut messages = Vec::with_capacity(kept_rev.len() + 1);
     messages.push(serde_json::json!({
@@ -475,6 +529,7 @@ struct SideAskStreamSink<F> {
     cancel: SideAskCancelHandle,
     full: String,
     reasoning: String,
+    finish_kind: Option<kivio_agent_sdk::model::FinishKind>,
 }
 
 impl<F: FnMut(SideAskStreamEvent) + Send> SideAskStreamSink<F> {
@@ -485,6 +540,7 @@ impl<F: FnMut(SideAskStreamEvent) + Send> SideAskStreamSink<F> {
             cancel,
             full: String::new(),
             reasoning: String::new(),
+            finish_kind: None,
         }
     }
 }
@@ -528,6 +584,9 @@ impl<F: FnMut(SideAskStreamEvent) + Send> StreamSink for SideAskStreamSink<F> {
                     provider_id: None,
                     model: None,
                 });
+            }
+            StreamPart::Finish { reason, .. } => {
+                self.finish_kind = Some(reason.kind);
             }
             _ => {}
         }
@@ -625,13 +684,28 @@ where
     };
 
     let cancel_token = cancel_handle.token.clone();
+    // 复用主聊天模型元数据：按模型真实输出上限下发，支持思考强度旋钮的模型优先取 low/最低档以兼顾速度与完整度。
+    let thinking_caps = thinking_capabilities_for_model(Some(&provider), &model);
+    let thinking_level = (thinking_caps.off_mode != ThinkingOffMode::NotApplicable)
+        .then(|| {
+            thinking_caps
+                .levels
+                .iter()
+                .find(|level| *level == "low")
+                .or_else(|| thinking_caps.levels.first())
+                .cloned()
+        })
+        .flatten();
+    let max_tokens =
+        chat_max_output_tokens_on_wire(Some(&provider), &model, settings.chat.max_output_tokens);
     let request = generate_request_from_openai_messages(
         &model,
         openai_messages,
         None,
         GenerateOptions {
             thinking_enabled: true,
-            max_tokens: SIDE_ASK_MAX_OUTPUT_TOKENS,
+            thinking_level,
+            max_tokens,
             ..Default::default()
         },
         "Chat side ask",
@@ -656,15 +730,26 @@ where
         Ok(output) if sink.reasoning.is_empty() => output.reasoning.clone().unwrap_or_default(),
         _ => sink.reasoning.clone(),
     };
+    let finish_kind = sink.finish_kind.or_else(|| {
+        stream_outcome
+            .as_ref()
+            .ok()
+            .and_then(|output| output.finish_reason.as_ref().map(|r| r.kind))
+    });
     drop(sink);
 
     match stream_outcome {
         Ok(_) => {
+            let reason = if finish_kind == Some(kivio_agent_sdk::model::FinishKind::Length) {
+                "length"
+            } else {
+                "done"
+            };
             emit_event(SideAskStreamEvent {
                 request_id: request_id.to_string(),
                 kind: "done",
                 delta: None,
-                reason: Some("done".to_string()),
+                reason: Some(reason.to_string()),
                 full: Some(full_text.clone()),
                 reasoning: Some(reasoning_text.clone()),
                 error: None,
@@ -673,7 +758,7 @@ where
             });
             Ok(SideAskStreamResult {
                 request_id: request_id.to_string(),
-                reason: "done".to_string(),
+                reason: reason.to_string(),
                 content: full_text,
                 reasoning: reasoning_text,
                 provider_id: provider.id,
@@ -760,9 +845,11 @@ pub(crate) async fn chat_side_ask_stream(
             };
             if let Some(snapshot) = snapshot_res {
                 if crate::chat::voice_orchestrator::is_brain_conversation(&snapshot) {
-                    return Err(
-                        "The voice orchestrator conversation cannot be read by Side Ask".into(),
-                    );
+                    return Err(localize(
+                        &language,
+                        "语音编排对话不支持旁路提问读取",
+                        "The voice orchestrator conversation cannot be read by Side Ask",
+                    ));
                 }
                 if request.include_conversation_context {
                     let latest_quote = request
@@ -770,25 +857,10 @@ pub(crate) async fn chat_side_ask_stream(
                         .iter()
                         .rev()
                         .find_map(|m| m.quoted_text.as_deref());
-                    let messages = snapshot
-                        .messages
-                        .iter()
-                        .skip(snapshot.context_clear_start_index())
-                        .filter(|message| {
-                            !super::context::group_answer_excluded_from_context(&snapshot, message)
-                                && message.degraded.is_none()
-                                && !matches!(
-                                    message.stream_outcome.as_deref(),
-                                    Some("error" | "failed")
-                                )
-                                && !crate::bots::types::is_bot_kickoff_message(&message.content)
-                                && !message.id.starts_with("subagent-result-")
-                                && !message.content.trim_start().starts_with("<subagent-report")
-                                && !message
-                                    .irc_message
-                                    .as_ref()
-                                    .is_some_and(|irc| irc.observation)
-                        });
+                    let messages = select_side_ask_context_messages(
+                        &snapshot,
+                        request.source_message_id.as_deref(),
+                    );
                     conversation_context = build_conversation_context(
                         messages,
                         request.source_message_id.as_deref(),
@@ -1111,5 +1183,246 @@ mod tests {
             .expect("should fall back to enabled provider");
         assert_eq!(resolved.0.id, "enabled-p");
         assert_eq!(resolved.1, "m2");
+    }
+
+    #[test]
+    fn sliding_history_budget_always_starts_with_user_role() {
+        // 10 Q&A pairs + 1 new user question = 21 turns (odd, ending with user).
+        // Taking MAX_SIDE_ASK_HISTORY_TURNS (20) leaves index 1 (assistant) at the front,
+        // which must be stripped so Anthropic/Gemini do not reject the request with 400.
+        let turns: Vec<SideAskTurnInput> = (0..21)
+            .map(|i| SideAskTurnInput {
+                role: if i % 2 == 0 { "user" } else { "assistant" }.to_string(),
+                content: format!("turn-{i}"),
+                quoted_text: None,
+            })
+            .collect();
+        let built = build_openai_messages("sys".to_string(), &turns, "en");
+        assert_eq!(built[0]["role"], "system");
+        assert_eq!(built[1]["role"], "user");
+        assert_eq!(built[1]["content"], "turn-2");
+        assert_eq!(built.last().unwrap()["content"], "turn-20");
+
+        // Char-budget truncation stopping on an assistant message must also strip the orphan assistant.
+        let budgeted = vec![
+            SideAskTurnInput {
+                role: "user".to_string(),
+                content: "u0".to_string(),
+                quoted_text: None,
+            },
+            SideAskTurnInput {
+                role: "assistant".to_string(),
+                content: "a".repeat(7_500),
+                quoted_text: None,
+            },
+            SideAskTurnInput {
+                role: "user".to_string(),
+                content: "b".repeat(7_500),
+                quoted_text: None,
+            },
+            SideAskTurnInput {
+                role: "assistant".to_string(),
+                content: "c".repeat(7_500),
+                quoted_text: None,
+            },
+            SideAskTurnInput {
+                role: "user".to_string(),
+                content: "d".repeat(7_500),
+                quoted_text: None,
+            },
+            SideAskTurnInput {
+                role: "assistant".to_string(),
+                content: "e".repeat(7_500),
+                quoted_text: None,
+            },
+            SideAskTurnInput {
+                role: "user".to_string(),
+                content: "latest".to_string(),
+                quoted_text: None,
+            },
+        ];
+        let built_budget = build_openai_messages("sys".to_string(), &budgeted, "en");
+        assert_eq!(built_budget[1]["role"], "user");
+        assert_eq!(built_budget.last().unwrap()["content"], "latest");
+    }
+
+    #[test]
+    fn resolve_side_ask_model_skips_unauthenticated_provider_and_falls_back_to_available_models() {
+        let mut settings = Settings::default();
+        let mut unauth_oauth = crate::settings::ProviderRequestConfig::default();
+        unauth_oauth.oauth = Some(crate::provider_oauth::OAuthConfig {
+            provider: "openai_codex".to_string(),
+            credential_id: None,
+            requires_reauthorization: false,
+            project_id: None,
+        });
+        settings.providers.push(ModelProvider {
+            id: "unauth-p".to_string(),
+            name: "Unauth".to_string(),
+            api_keys: Vec::new(),
+            api_key_legacy: None,
+            base_url: "https://example.com/v1".to_string(),
+            available_models: vec!["m-unauth".to_string()],
+            enabled_models: vec!["m-unauth".to_string()],
+            api_format: "openai".to_string(),
+            enabled: true,
+            model_overrides: HashMap::new(),
+            compress_request_body: false,
+            request: unauth_oauth,
+            active_key_index: 0,
+            disabled_key_indices: Vec::new(),
+        });
+        settings.providers.push(ModelProvider {
+            id: "avail-only-p".to_string(),
+            name: "AvailableOnly".to_string(),
+            api_keys: vec!["sk-ok".to_string()],
+            api_key_legacy: None,
+            base_url: "https://example.com/v1".to_string(),
+            available_models: vec!["m-avail".to_string()],
+            enabled_models: Vec::new(),
+            api_format: "openai".to_string(),
+            enabled: true,
+            model_overrides: HashMap::new(),
+            compress_request_body: false,
+            request: Default::default(),
+            active_key_index: 0,
+            disabled_key_indices: Vec::new(),
+        });
+
+        let resolved = resolve_side_ask_model(&settings, None, None, None)
+            .expect("should skip unauthenticated provider and pick available_models fallback");
+        assert_eq!(resolved.0.id, "avail-only-p");
+        assert_eq!(resolved.1, "m-avail");
+    }
+
+    #[test]
+    fn explicit_source_message_survives_context_clear_and_group_selection_filter() {
+        let mut snapshot: Conversation = serde_json::from_value(serde_json::json!({
+            "id": "conv-ctx",
+            "title": "Test",
+            "provider_id": "",
+            "model": "",
+            "messages": [],
+            "created_at": 1,
+            "updated_at": 1
+        }))
+        .expect("deserialize conversation");
+
+        let old_msg = test_message("m-before-clear", "assistant", "Old message before clear");
+        let mut group_selected = test_message("m-grp-a", "assistant", "Selected group answer");
+        group_selected.group_id = Some("g1".to_string());
+        let mut group_other = test_message("m-grp-b", "assistant", "Alternative group answer");
+        group_other.group_id = Some("g1".to_string());
+        let latest = test_message("m-latest", "user", "Latest question");
+
+        snapshot.messages = vec![old_msg, group_selected, group_other, latest];
+        snapshot.context_state.clear_boundaries.push(
+            crate::chat::types::ContextClearBoundaryRecord {
+                id: "cb-1".to_string(),
+                source_until_message_id: "m-before-clear".to_string(),
+                created_at: 1,
+            },
+        );
+        snapshot
+            .group_selections
+            .insert("g1".to_string(), "m-grp-a".to_string());
+
+        // Without explicit source_message_id, both pre-clear and non-selected group answer are excluded.
+        let default_ids: Vec<&str> = select_side_ask_context_messages(&snapshot, None)
+            .into_iter()
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(default_ids, vec!["m-grp-a", "m-latest"]);
+
+        // Explicit source_message_id on pre-clear message keeps it.
+        let pre_clear_ids: Vec<&str> =
+            select_side_ask_context_messages(&snapshot, Some("m-before-clear"))
+                .into_iter()
+                .map(|m| m.id.as_str())
+                .collect();
+        assert!(pre_clear_ids.contains(&"m-before-clear"));
+
+        // Explicit source_message_id on non-selected multi-answer card keeps it.
+        let alt_group_ids: Vec<&str> = select_side_ask_context_messages(&snapshot, Some("m-grp-b"))
+            .into_iter()
+            .map(|m| m.id.as_str())
+            .collect();
+        assert!(alt_group_ids.contains(&"m-grp-b"));
+    }
+
+    #[tokio::test]
+    async fn reports_length_reason_when_provider_finishes_due_to_token_limit() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let body = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Partial answer\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).expect("write sse");
+        });
+
+        let mut settings = Settings::default();
+        settings.providers.push(ModelProvider {
+            id: "mock-p".to_string(),
+            name: "Mock".to_string(),
+            api_keys: vec!["sk-test".to_string()],
+            api_key_legacy: None,
+            base_url: format!("http://{addr}/v1"),
+            available_models: vec!["mock-model".to_string()],
+            enabled_models: vec!["mock-model".to_string()],
+            api_format: "openai".to_string(),
+            enabled: true,
+            model_overrides: HashMap::new(),
+            compress_request_body: false,
+            request: Default::default(),
+            active_key_index: 0,
+            disabled_key_indices: Vec::new(),
+        });
+        settings.default_models.chat.provider_id = "mock-p".to_string();
+        settings.default_models.chat.model = "mock-model".to_string();
+
+        let tmp = std::env::temp_dir().join(format!("kivio-side-ask-len-{}", uuid::Uuid::new_v4()));
+        let state = AppState::new_headless(settings.clone(), tmp.clone());
+
+        let mut events: Vec<SideAskStreamEvent> = Vec::new();
+        let turns = vec![SideAskTurnInput {
+            role: "user".to_string(),
+            content: "Explain everything".to_string(),
+            quoted_text: None,
+        }];
+
+        let result = run_side_ask_stream_with_emitter(
+            &state,
+            &settings,
+            "req-length-1",
+            "conv-1",
+            None,
+            "",
+            None,
+            None,
+            &turns,
+            None,
+            |ev| events.push(ev),
+        )
+        .await
+        .expect("stream should complete");
+
+        server.join().expect("server thread");
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        assert_eq!(result.reason, "length");
+        assert!(events
+            .iter()
+            .any(|e| e.kind == "done" && e.reason.as_deref() == Some("length")));
     }
 }

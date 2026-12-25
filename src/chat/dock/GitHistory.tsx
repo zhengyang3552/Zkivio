@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { insertTextIntoComposer } from '../composerInsert'
 import { IconButton } from '../../components/Button'
 import { GitBranch, Loader2, MessageSquarePlus, X } from 'lucide-react'
@@ -9,6 +9,7 @@ import { DiffView } from './DiffView'
 import { FixedVirtualList } from './FixedVirtualList'
 import { GRAPH_COLORS, layoutGitGraph, type GraphRow } from './gitGraph'
 import { relativeTime } from './gitReviewModel'
+import { pollVisibleWorkspace } from './workspacePolling'
 import { workspaceActivity } from './workspaceActivity'
 import type { GitCommitItem, GitDiffResult } from '../../api/dockContracts'
 
@@ -41,7 +42,6 @@ export function GitHistory({ workdir, lang, active, refreshKey }: { workdir: str
   const [file, setFile] = useState<string | null>(null)
   const [fileDiff, setFileDiff] = useState<GitDiffResult | null>(null)
   const [fileError, setFileError] = useState('')
-  const request = useRef(0)
 
   useEffect(() => {
     setCommits([]); setSelected(null); setLimit(50); setHasMore(false)
@@ -55,31 +55,50 @@ export function GitHistory({ workdir, lang, active, refreshKey }: { workdir: str
       clearTimeout(timer)
       timer = setTimeout(() => setRevision((value) => value + 1), 250)
     })
-    const poll = !workspaceActivity.isAvailable() ? setInterval(() => setRevision((value) => value + 1), 10_000) : undefined
-    return () => { unsubscribe(); clearTimeout(timer); clearInterval(poll) }
+    return () => { unsubscribe(); clearTimeout(timer) }
   }, [workdir, active])
 
   useEffect(() => {
-    if (!active) return
-    const epoch = ++request.current
+    if (!active || !workdir) return
     let cancelled = false
-    setLoading(true); setError('')
+    let previous: GitCommitItem[] | undefined
+    let stop: (() => void) | undefined
+    setLoading(true)
+    setError('')
     // Reload the visible prefix so a new commit cannot shift skip offsets between pages.
-    void (async () => {
-      const result: GitCommitItem[] = []
-      let more = false
-      while (result.length < limit) {
-        const page = await dockApi.gitLog(workdir, Math.min(1000, limit - result.length), result.length, allBranches)
-        if (cancelled || request.current !== epoch) return
-        result.push(...page.commits)
-        more = page.hasMore
-        if (!more || !page.commits.length) break
+    async function load() {
+      try {
+        const result: GitCommitItem[] = []
+        let more = false
+        while (result.length < limit) {
+          const page = await dockApi.gitLog(workdir, Math.min(1000, limit - result.length), result.length, allBranches)
+          if (cancelled) return false
+          result.push(...page.commits)
+          more = page.hasMore
+          if (!more || !page.commits.length) break
+        }
+        const changed = !previous || result.length !== previous.length || result.some((item, i) => {
+          const old = previous![i]
+          return item.sha !== old.sha || item.refs.length !== old.refs.length || item.refs.some((ref, j) => ref !== old.refs[j])
+        })
+        if (changed) {
+          previous = result
+          setCommits(result)
+        }
+        setHasMore(more)
+        setError('')
+        return changed
+      } catch (err) {
+        if (!cancelled) setError(String(err))
+        return false
       }
-      setCommits(result); setHasMore(more)
-    })().catch((err: unknown) => {
-      if (!cancelled) setError(String(err))
-    }).finally(() => { if (!cancelled) setLoading(false) })
-    return () => { cancelled = true }
+    }
+    void load().then(() => {
+      if (cancelled) return
+      setLoading(false)
+      if (!workspaceActivity.isAvailable()) stop = pollVisibleWorkspace(load)
+    })
+    return () => { cancelled = true; stop?.() }
   }, [workdir, allBranches, limit, active, refreshKey, revision])
 
   useEffect(() => {

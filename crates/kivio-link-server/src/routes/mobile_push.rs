@@ -1,6 +1,8 @@
 //! Installation routing for signed, sealed mobile notifications. The existing
 //! host outbox remains responsible for durable, bounded retries and read checks.
 mod apns;
+#[cfg(test)]
+mod isolation_tests;
 use super::{authenticate_environment_bearer, authenticate_user, AppState};
 use crate::{crypto::now_epoch_secs, db::StoredEnvironmentLink, error::ApiError, signer};
 use axum::{
@@ -100,7 +102,7 @@ impl Route {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize)]
 struct Vault {
     schema: u8,
     vapid: String,
@@ -211,6 +213,16 @@ fn path(state: &AppState) -> PathBuf {
 }
 
 impl Registry {
+    fn read<T>(
+        &mut self,
+        state: &AppState,
+        action: impl FnOnce(&Vault) -> Result<T, ApiError>,
+    ) -> Result<T, ApiError> {
+        // A stale route is a normal read miss. Keep the loaded vault even on
+        // rejection since a read cannot have changed any user's registration.
+        self.edit(state, |file| Ok((action(file), false)))?
+    }
+
     fn edit<T>(
         &mut self,
         state: &AppState,
@@ -218,8 +230,10 @@ impl Registry {
     ) -> Result<T, ApiError> {
         let path = path(state);
         let mut changed = false;
-        let mut file = if let Some(existing) = &self.cache {
-            existing.clone()
+        // Move the cached vault into this transaction. On an edit or write
+        // failure, discard partial changes and reload the last atomic commit.
+        let mut file = if let Some(existing) = self.cache.take() {
+            existing
         } else if path.try_exists().map_err(|_| unavailable())? {
             signer::set_file_0600(&path).map_err(|_| unavailable())?;
             let bytes = std::fs::read(&path).map_err(|_| unavailable())?;
@@ -272,70 +286,80 @@ pub(super) async fn configure(
     let canonical = format!("/api/v1/environments/{environment}/mobile-push");
     let (session, _, proof) = authenticate_user(&state, &headers, "POST", &canonical)?;
     let device = proof.ok_or_else(invalid)?.thumbprint;
-    let link = state
-        .db
-        .get_environment_link_for_user(&session.user.user_id, &environment)
-        .map_err(|_| unavailable())?
-        .ok_or_else(disabled)?;
-    // New providers require their own token custody and verified sender, never
-    // reinterpret an APNs or FCM token as a UnifiedPush URL.
-    let base = configured();
-    let supported = match request.channel.as_str() {
-        "unifiedPush" => base.is_some(),
-        "apns" => apns::Config::load(&state).is_some_and(|c| c.accepts(&request)),
-        _ => false,
-    };
-    if (!link.notifications_enabled || !supported) && request.action != "remove" {
-        return Ok(Json(json!({"available":false})));
-    }
-    let response = tokio::task::spawn_blocking(move || {
-        let mut registry = state.mobile.lock();
-        registry.edit(&state, |file| match request.action.as_str() {
-            "status" => {
-                let registration = file.routes.iter().find(|r| {
-                    r.matches(&link, &device)
-                        && r.channel == request.channel
-                        && Some(&r.id) == request.route.as_ref()
-                        && match r.channel.as_str() {
-                            "unifiedPush" => base
-                                .as_ref()
-                                .is_some_and(|u| endpoint(u, &r.endpoint).is_ok()),
-                            "apns" => {
-                                Some(&r.bundle_id) == request.bundle_id.as_ref()
-                                    && Some(&r.environment_kind) == request.environment.as_ref()
+    let response = state
+        .with_mobile(move |state, registry| {
+            let link = state
+                .db
+                .get_environment_link_for_user(&session.user.user_id, &environment)
+                .map_err(|_| unavailable())?
+                .ok_or_else(disabled)?;
+            // New providers require their own token custody and verified sender, never
+            // reinterpret an APNs or FCM token as a UnifiedPush URL.
+            let base = configured();
+            let supported = match request.channel.as_str() {
+                "unifiedPush" => base.is_some(),
+                "apns" => apns::Config::load(state).is_some_and(|c| c.accepts(&request)),
+                _ => false,
+            };
+            if (!link.notifications_enabled || !supported) && request.action != "remove" {
+                return Ok(json!({"available":false}));
+            }
+            registry.edit(state, |file| match request.action.as_str() {
+                "status" => {
+                    let registration = file.routes.iter().find(|r| {
+                        r.matches(&link, &device)
+                            && r.channel == request.channel
+                            && Some(&r.id) == request.route.as_ref()
+                            && match r.channel.as_str() {
+                                "unifiedPush" => base
+                                    .as_ref()
+                                    .is_some_and(|u| endpoint(u, &r.endpoint).is_ok()),
+                                "apns" => {
+                                    Some(&r.bundle_id) == request.bundle_id.as_ref()
+                                        && Some(&r.environment_kind) == request.environment.as_ref()
+                                }
+                                _ => false,
                             }
-                            _ => false,
-                        }
-                });
-                let mut response = json!({"available": true, "registered": registration.is_some(), "maxLeaseSeconds":MAX_LEASE, "leaseUntil":registration.map(|r| r.expires * 1000)});
-                if request.channel == "unifiedPush" {
-                    response["publicKey"] = json!(B64.encode(file.key()?.public_key()));
+                    });
+                    let mut response = json!({
+                        "available": true, "registered": registration.is_some(),
+                        "maxLeaseSeconds": MAX_LEASE,
+                        "leaseUntil": registration.map(|r| r.expires * 1000),
+                    });
+                    if request.channel == "unifiedPush" {
+                        response["publicKey"] = json!(B64.encode(file.key()?.public_key()));
+                    }
+                    Ok((response, false))
                 }
-                Ok((response, false))
-            }
-            "register" => {
-                let raw = request.endpoint.as_deref().ok_or_else(invalid)?;
-                let url = match request.channel.as_str() {
-                    "unifiedPush" => endpoint(&base.ok_or_else(disabled)?, raw)?.to_string(),
-                    "apns" if apns::valid_device(raw) => raw.to_owned(),
-                    _ => return Err(invalid()),
-                };
-                let ttl = request.lease.filter(|x| *x > 0).ok_or_else(invalid)?;
-                let now=now_epoch_secs();
-                let route = file.register(&link, &device, url, &request, ttl, now)?;
-                Ok((json!({"available":true, "route":route, "maxLeaseSeconds":MAX_LEASE,"leaseUntil":(now+ttl.min(MAX_LEASE))*1000}), true))
-            }
-            "remove" => {
-                let id = request.route.ok_or_else(invalid)?;
-                file.routes
-                    .retain(|r| r.id != id || !r.matches(&link, &device));
-                Ok((json!({"removed":true}), true))
-            }
-            _ => Err(invalid()),
+                "register" => {
+                    let raw = request.endpoint.as_deref().ok_or_else(invalid)?;
+                    let url = match request.channel.as_str() {
+                        "unifiedPush" => endpoint(&base.ok_or_else(disabled)?, raw)?.to_string(),
+                        "apns" if apns::valid_device(raw) => raw.to_owned(),
+                        _ => return Err(invalid()),
+                    };
+                    let ttl = request.lease.filter(|x| *x > 0).ok_or_else(invalid)?;
+                    let now = now_epoch_secs();
+                    let route = file.register(&link, &device, url, &request, ttl, now)?;
+                    Ok((
+                        json!({
+                            "available": true, "route": route, "maxLeaseSeconds": MAX_LEASE,
+                            "leaseUntil": (now + ttl.min(MAX_LEASE)) * 1000,
+                        }),
+                        true,
+                    ))
+                }
+                "remove" => {
+                    let id = request.route.ok_or_else(invalid)?;
+                    let previous = file.routes.len();
+                    file.routes
+                        .retain(|r| r.id != id || !r.matches(&link, &device));
+                    Ok((json!({"removed":true}), file.routes.len() != previous))
+                }
+                _ => Err(invalid()),
+            })
         })
-    })
-    .await
-    .map_err(|_| unavailable())??;
+        .await?;
     Ok(Json(response))
 }
 
@@ -373,6 +397,12 @@ fn vapid(key: &EcdsaKeyPair, audience: &str, now: i64) -> Result<String, ApiErro
     ))
 }
 
+struct Delivery {
+    request: reqwest::RequestBuilder,
+    key: (String, String),
+    expires: i64,
+}
+
 pub(super) async fn publish(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -401,89 +431,110 @@ pub(super) async fn publish(
     {
         return Err(invalid());
     }
-    let ttl = (event.iat + event.ttl - now).min(300);
-    if ttl <= 0 {
-        return Ok(StatusCode::NO_CONTENT);
-    }
-    let link = state
-        .db
-        .get_environment_link_for_user(&credential.user_id, &event.environment_id)
-        .map_err(|_| unavailable())?
-        .ok_or_else(disabled)?;
-    if !link.notifications_enabled
-        || link.environment_public_key != credential.environment_public_key
-    {
-        return Err(disabled());
-    }
-    let tp = host_key_thumbprint(&link.environment_public_key).ok_or_else(invalid)?;
-    if !state
-        .db
-        .consume_proof_jti(&format!("push:{tp}"), &event.jti, event.iat, event.exp + 61)
-        .map_err(|_| unavailable())?
-    {
-        return Err(invalid());
-    }
-    let body = B64.decode(&event.ciphertext).map_err(|_| invalid())?;
-    if !(103..=4096).contains(&body.len()) {
-        return Err(invalid());
-    }
-    let base = configured();
-    let key = (event.route.clone(), event.notice.clone());
-    let request = {
-        let mut registry = state.mobile.lock();
-        let option = registry.edit(&state, |file| {
-            let device = file
-                .routes
-                .iter()
-                .find(|r| r.id == event.route && r.matches(&link, &event.device))
-                .ok_or_else(disabled)?;
-            if device.delivered.iter().any(|(id, _)| id == &event.notice) {
-                return Ok((None, false));
+    let delivery = state
+        .with_mobile(move |state, registry| {
+            // Check expiry and the current binding after waiting for the vault.
+            let now = now_epoch_secs();
+            let ttl = (event.iat + event.ttl - now).min(300);
+            if event.exp <= now || ttl <= 0 {
+                return Ok(None);
             }
-            let sender = match device.channel.as_str() {
-                "unifiedPush" => {
-                    let target = endpoint(&base.ok_or_else(disabled)?, &device.endpoint)?;
-                    let auth = vapid(&file.key()?, &target.origin().ascii_serialization(), now)?;
-                    Some(
-                        state
-                            .http_client
-                            .post(target)
-                            .header("Authorization", auth)
-                            .header("Content-Type", "application/octet-stream")
-                            .header("Content-Encoding", "aes128gcm")
-                            .header("TTL", ttl.to_string())
-                            .header("Topic", notice.simple().to_string())
-                            .body(body),
-                    )
+            let link = state
+                .db
+                .get_environment_link_for_user(&credential.user_id, &event.environment_id)
+                .map_err(|_| unavailable())?
+                .ok_or_else(disabled)?;
+            if !link.notifications_enabled
+                || link.environment_public_key != credential.environment_public_key
+            {
+                return Err(disabled());
+            }
+            let tp = host_key_thumbprint(&link.environment_public_key).ok_or_else(invalid)?;
+            if !state
+                .db
+                .consume_proof_jti(&format!("push:{tp}"), &event.jti, event.iat, event.exp + 61)
+                .map_err(|_| unavailable())?
+            {
+                return Err(invalid());
+            }
+            let body = B64.decode(&event.ciphertext).map_err(|_| invalid())?;
+            if !(103..=4096).contains(&body.len()) {
+                return Err(invalid());
+            }
+            let base = configured();
+            let key = (event.route.clone(), event.notice.clone());
+            let option = registry.read(state, |file| {
+                let device = file
+                    .routes
+                    .iter()
+                    .find(|r| r.id == event.route && r.matches(&link, &event.device))
+                    .ok_or_else(disabled)?;
+                if device.delivered.iter().any(|(id, _)| id == &event.notice) {
+                    return Ok(None);
                 }
-                "apns" => None,
-                _ => return Err(disabled()),
+                let sender = match device.channel.as_str() {
+                    "unifiedPush" => {
+                        let target = endpoint(&base.ok_or_else(disabled)?, &device.endpoint)?;
+                        let auth =
+                            vapid(&file.key()?, &target.origin().ascii_serialization(), now)?;
+                        Some(
+                            state
+                                .http_client
+                                .post(target)
+                                .header("Authorization", auth)
+                                .header("Content-Type", "application/octet-stream")
+                                .header("Content-Encoding", "aes128gcm")
+                                .header("TTL", ttl.to_string())
+                                .header("Topic", notice.simple().to_string())
+                                .body(body),
+                        )
+                    }
+                    "apns" => None,
+                    _ => return Err(disabled()),
+                };
+                Ok(Some((device.clone(), sender)))
+            })?;
+            let Some((device, req)) = option else {
+                return Ok(None);
             };
-            Ok((Some((device.clone(), sender)), false))
-        })?;
-        let Some((device, req)) = option else {
-            return Ok(StatusCode::NO_CONTENT);
-        };
-        let request = if let Some(request) = req {
-            request
-        } else {
-            apns::Config::load(&state).ok_or_else(disabled)?.request(
-                &state.http_client,
-                &mut registry.apple,
-                &device,
-                &event,
-                now,
-                ttl,
-            )?
-        };
-        registry.busy.retain(|_, deadline| *deadline > now);
-        if registry.busy.contains_key(&key) {
-            return Ok(StatusCode::SERVICE_UNAVAILABLE);
-        }
-        registry
-            .busy
-            .insert(key.clone(), now + SEND_TIMEOUT as i64 + 2);
-        request
+            let request = if let Some(request) = req {
+                request
+            } else {
+                apns::Config::load(state).ok_or_else(disabled)?.request(
+                    &state.http_client,
+                    &mut registry.apple,
+                    &device,
+                    &event,
+                    now,
+                    ttl,
+                )?
+            };
+            registry.busy.retain(|_, deadline| *deadline > now);
+            if registry.busy.contains_key(&key) {
+                return Err(ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "mobile_push_in_progress",
+                    "mobile_push_in_progress",
+                    "Notification already in progress.",
+                ));
+            }
+            registry
+                .busy
+                .insert(key.clone(), now + SEND_TIMEOUT as i64 + 2);
+            Ok(Some(Delivery {
+                request,
+                key,
+                expires: now + ttl,
+            }))
+        })
+        .await?;
+    let Some(Delivery {
+        request,
+        key,
+        expires,
+    }) = delivery
+    else {
+        return Ok(StatusCode::NO_CONTENT);
     };
     let delivered = request
         .timeout(std::time::Duration::from_secs(SEND_TIMEOUT))
@@ -508,66 +559,119 @@ pub(super) async fn publish(
         Ok(reply) => Some(reply.status()),
         Err(_) => None,
     };
-    let mut registry = state.mobile.lock();
-    registry.busy.remove(&key);
-    let status = status.ok_or_else(unavailable)?;
-    if status.is_success() || matches!(status, StatusCode::GONE | StatusCode::NOT_FOUND) {
-        registry.edit(&state, |file| {
-            if status.is_success() {
-                if let Some(device) = file.routes.iter_mut().find(|r| r.id == event.route) {
-                    device.delivered.retain(|(_, until)| *until > now);
-                    if device.delivered.len() >= 512 {
-                        device.delivered.remove(0);
+    state
+        .with_mobile(move |state, registry| {
+            registry.busy.remove(&key);
+            let status = status.ok_or_else(unavailable)?;
+            if status.is_success() || matches!(status, StatusCode::GONE | StatusCode::NOT_FOUND) {
+                registry.edit(state, |file| {
+                    let (id, notice) = key;
+                    let Some(index) = file.routes.iter().position(|r| r.id == id) else {
+                        return Ok(((), false));
+                    };
+                    if status.is_success() {
+                        let delivered = &mut file.routes[index].delivered;
+                        let now = now_epoch_secs();
+                        delivered.retain(|(_, until)| *until > now);
+                        if delivered.len() >= 512 {
+                            delivered.remove(0);
+                        }
+                        delivered.push((notice, expires));
+                    } else {
+                        file.routes.remove(index);
                     }
-                    device.delivered.push((event.notice, now + ttl));
+                    Ok(((), true))
+                })?;
+                if status.is_success() {
+                    return Ok(StatusCode::NO_CONTENT);
                 }
-            } else {
-                file.routes.retain(|r| r.id != event.route);
+                return Ok(StatusCode::GONE);
             }
-            Ok(((), true))
-        })?;
-        if status.is_success() {
-            return Ok(StatusCode::NO_CONTENT);
-        }
-        return Ok(StatusCode::GONE);
-    }
-    Ok(
-        if status.is_server_error()
-            || matches!(
-                status,
-                StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT
+            Ok(
+                if status.is_server_error()
+                    || matches!(
+                        status,
+                        StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT
+                    )
+                {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::BAD_REQUEST
+                },
             )
-        {
-            StatusCode::SERVICE_UNAVAILABLE
-        } else {
-            StatusCode::BAD_REQUEST
-        },
-    )
+        })
+        .await
 }
 
 impl AppState {
-    pub(crate) async fn prune_mobile_routes(self: &Arc<Self>) {
-        if !path(self).exists() {
-            return;
-        }
+    // Wait asynchronously before scheduling disk work. A busy vault can use
+    // one blocking worker, and the HTTP send must happen outside this guard.
+    async fn with_mobile<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl FnOnce(&AppState, &mut Registry) -> Result<T, ApiError> + Send + 'static,
+    ) -> Result<T, ApiError> {
         let state = self.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = state.mobile.lock().edit(&state, |file| {
-                let previous = file.routes.len();
-                file.routes.retain(|r| {
-                    match state
-                        .db
-                        .get_environment_link_for_user(&r.account, &r.environment)
-                    {
-                        Ok(Some(link)) => r.matches(&link, &r.device) && link.notifications_enabled,
-                        Ok(None) => false,
-                        Err(_) => true,
+        let mut registry = self.mobile.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || work(&state, &mut registry))
+            .await
+            .map_err(|_| unavailable())?
+    }
+
+    pub(super) async fn prune_mobile_environment(
+        self: &Arc<Self>,
+        account: String,
+        environment: String,
+    ) {
+        let _ = self
+            .with_mobile(move |state, registry| {
+                if !path(state).exists() {
+                    return Ok(());
+                }
+                // A different registration can win the race with unlink/disable.
+                let link = state
+                    .db
+                    .get_environment_link_for_user(&account, &environment)
+                    .map_err(|_| unavailable())?
+                    .filter(|link| link.notifications_enabled);
+                registry.edit(state, |file| {
+                    let previous = file.routes.len();
+                    file.routes.retain(|route| {
+                        route.account != account
+                            || route.environment != environment
+                            || link
+                                .as_ref()
+                                .is_some_and(|active| route.matches(active, &route.device))
+                    });
+                    Ok(((), previous != file.routes.len()))
+                })
+            })
+            .await;
+    }
+
+    pub(crate) async fn prune_mobile_routes(self: &Arc<Self>) {
+        let _ = self
+            .with_mobile(|state, registry| {
+                if !path(state).exists() {
+                    return Ok(());
+                }
+                registry.edit(state, |file| {
+                    let previous = file.routes.len();
+                    if previous == 0 {
+                        return Ok(((), false));
                     }
-                });
-                Ok(((), previous != file.routes.len()))
-            });
-        })
-        .await;
+                    let links = state.db.notification_links().map_err(|_| unavailable())?;
+                    file.routes.retain(|route| {
+                        links
+                            .get(&(route.account.clone(), route.environment.clone()))
+                            .is_some_and(|link| {
+                                link.environment_public_key == route.host
+                                    && link.linked_at == route.linked_at
+                            })
+                    });
+                    Ok(((), previous != file.routes.len()))
+                })
+            })
+            .await;
     }
 }
 

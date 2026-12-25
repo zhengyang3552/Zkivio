@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use crate::chat::agent_preparation as agent_prepare;
 use crate::chat::context_policy::{
-    decay_warning_for, estimate_messages_tokens, summarize_runtime_history, SUMMARY_OUTPUT_TOKENS,
+    decay_warning_for, estimate_request_tokens, summarize_runtime_history, SUMMARY_OUTPUT_TOKENS,
 };
 use crate::chat::model::openai_messages_from_model_messages;
 use crate::chat::model_metadata::{chat_max_output_tokens_for_model, context_window_for_model};
@@ -283,6 +283,9 @@ async fn finalize_local_context_change(
             Err(err) => return Err(crate::chat::repository::repository_error(err)),
         }
     };
+    state
+        .chat_runtime()
+        .set_auto_compact_failures(conversation_id, 0);
     if generation.is_none() {
         state.invalidate_chat_context_notifications(conversation_id);
     }
@@ -509,16 +512,39 @@ pub(super) fn measure_request_segments(
 /// 对齐 `crate::chat::model::context_usage::effective_context_tokens` 的锚点口径。
 pub(super) fn resolve_usage_anchor(
     conversation: &Conversation,
-    provider: Option<&ModelProvider>,
+    provider: &ModelProvider,
+    model: &str,
 ) -> (Option<u64>, usize) {
-    let Some(provider) = provider else {
-        return (None, 0);
-    };
     let api_format = provider.api_format.as_str();
-    // 压缩边界失效（R4）：锚点消息生成后若发生过压缩（自动/手动），其记录的 token 数反映的是压缩前的
-    // 完整历史，与压缩后实际发送的 prompt 不再可比——锚点作废。取最晚一次压缩时刻，任何时间戳 ≤ 该时刻的
-    // assistant 锚点都视为失真（run 内自动压缩后仍会生成更晚的 assistant，其 anchor_usage 是压缩后调用
-    // 值、时间戳晚于边界，不受影响）。
+    // Only requests on the active branch after its last projection change
+    // saw the context we are about to extend. UI timestamps can outlive a reset.
+    let current_entries = conversation.builtin_history.as_ref().map(|builtin| {
+        builtin
+            .snapshot
+            .history()
+            .active_path()
+            .into_iter()
+            .rev()
+            .take_while(|entry| {
+                matches!(
+                    entry.kind,
+                    kivio_agent_sdk::agent::SessionEntryKind::Message(_)
+                )
+            })
+            .map(|entry| entry.id)
+            .collect::<std::collections::HashSet<_>>()
+    });
+    let clear_until = conversation.context_clear_until_index();
+    // 时间戳只有秒级精度。同秒内按摘要覆盖的消息位置区分压缩前后的用量。
+    // 旧版 run 内压缩的 replay 还会包含压缩后新生成的最后一条回复。
+    let through = summary_boundary_index(conversation);
+    let includes_post_compaction_reply = active_summary(conversation)
+        .is_some_and(|summary| summary.replay.is_some())
+        && conversation
+            .context_state
+            .compaction_boundaries
+            .last()
+            .is_some_and(|boundary| matches!(boundary.trigger.as_str(), "agent_loop" | "reactive"));
     let latest_compaction_at = conversation
         .context_state
         .compaction_boundaries
@@ -532,35 +558,26 @@ pub(super) fn resolve_usage_anchor(
         .rev()
         .find_map(|(idx, message)| {
             if message.role != "assistant"
+                || message.degraded.is_some()
+                || matches!(
+                    message.stream_outcome.as_deref(),
+                    Some("error" | "cancelled" | "compaction_blocked")
+                )
                 || group_answer_excluded_from_context(conversation, message)
+                || clear_until.is_some_and(|clear_idx| idx <= clear_idx)
             {
                 return None;
             }
-            if conversation
-                .context_clear_until_index()
-                .is_some_and(|clear_idx| idx <= clear_idx)
+            if let (Some(builtin), Some(entries)) =
+                (&conversation.builtin_history, &current_entries)
             {
-                return None;
+                let binding = builtin.bindings.get(&message.id)?.as_ref()?;
+                if !entries.contains(&binding.last) {
+                    return None;
+                }
             }
-            if active_summary(conversation)
-                .and_then(|s| s.replay.as_ref())
-                .and_then(|r| {
-                    conversation
-                        .messages
-                        .iter()
-                        .position(|m| m.id == r.through_message_id)
-                })
-                .is_some_and(|end| {
-                    idx < end
-                        || (idx == end
-                            && !conversation
-                                .context_state
-                                .compaction_boundaries
-                                .last()
-                                .is_some_and(|boundary| {
-                                    matches!(boundary.trigger.as_str(), "agent_loop" | "reactive")
-                                }))
-                })
+            if through
+                .is_some_and(|end| idx < end || (idx == end && !includes_post_compaction_reply))
             {
                 return None;
             }
@@ -568,7 +585,7 @@ pub(super) fn resolve_usage_anchor(
             // Missing identity in legacy records cannot prove that a model switch
             // preserved the tokenizer/context. Wait for a fresh reported request.
             if message.provider_id.as_deref() != Some(provider.id.as_str())
-                || message.model.as_deref() != Some(conversation.model.as_str())
+                || message.model.as_deref() != Some(model)
             {
                 return None;
             }
@@ -586,6 +603,8 @@ pub(super) fn resolve_usage_anchor(
             // trailing = 锚点消息**之后**的消息（锚点消息本身的 output 已计入 total，故 idx+1..）。
             let trailing = conversation.messages[idx + 1..]
                 .iter()
+                .filter(|message| !group_answer_excluded_from_context(conversation, message))
+                .filter(|message| message.degraded.is_none() || !message.tool_calls.is_empty())
                 .map(crate::chat::context_policy::estimate_chat_message_tokens)
                 .sum();
             (Some(total), trailing)
@@ -746,6 +765,22 @@ pub(super) fn compute_context_state(
     }
 }
 
+/// Like Pi, avoid rewriting a just-completed summary. Allow another cut
+/// after a model switch when the projected history exceeds the new budget.
+pub(super) fn manual_compaction_already_current(
+    history: &kivio_agent_sdk::agent::SessionHistory,
+    before: usize,
+    budget: usize,
+) -> bool {
+    before <= budget
+        && history.active_path().last().is_some_and(|entry| {
+            matches!(
+                entry.kind,
+                kivio_agent_sdk::agent::SessionEntryKind::Compaction { .. }
+            )
+        })
+}
+
 /// Manual compaction of the whole live history. Returns `false` when no shorter context
 /// can be produced. The summary and exact remaining body are persisted together by
 /// the conversation CAS.
@@ -756,14 +791,6 @@ pub(super) async fn compress_conversation_context(
 ) -> Result<bool, String> {
     crate::chat::session_history::ensure_migrated(conversation)?;
     let settings = state.settings_read().clone();
-    let (provider_id, model) =
-        settings.effective_compression_model_for_session(Some(crate::settings::SessionModel {
-            provider_id: &conversation.provider_id,
-            model: &conversation.model,
-        }));
-    let provider = settings
-        .get_provider(&provider_id)
-        .ok_or("Compression provider not found")?;
     // Do not reopen historical videos for a summary. Image projection happens
     // only on the summary request copy, leaving retained recent images intact.
     // Plan indices must address canonical entries even when one entry expands into
@@ -772,6 +799,29 @@ pub(super) async fn compress_conversation_context(
     history.set_system_prompt("");
     let runtime_messages =
         project_canonical_history(Some(app), &conversation.id, history.context(), false)?;
+    let main = settings.get_provider(&conversation.provider_id);
+    let window = context_window_for_model(main, &conversation.model).0;
+    let max_output = crate::chat::model_metadata::chat_max_output_tokens_on_wire(
+        main,
+        &conversation.model,
+        settings.chat.max_output_tokens,
+    );
+    let history_budget = kivio_agent_sdk::context::request_context_budget(window, max_output);
+    let hard_limit = kivio_agent_sdk::context::hard_context_limit(window, max_output);
+    let estimate = |input: &[Value]| estimate_request_tokens(input, main, &conversation.model);
+    let measure = |messages: &[_]| estimate(&crate::chat::agent::history::export_history(messages));
+    let before = measure(&runtime_messages);
+    if manual_compaction_already_current(&history, before, history_budget) {
+        return Ok(false);
+    }
+    let (provider_id, model) =
+        settings.effective_compression_model_for_session(Some(crate::settings::SessionModel {
+            provider_id: &conversation.provider_id,
+            model: &conversation.model,
+        }));
+    let provider = settings
+        .get_provider(&provider_id)
+        .ok_or("Compression provider not found")?;
     let until = conversation
         .messages
         .last()
@@ -784,7 +834,12 @@ pub(super) async fn compress_conversation_context(
         &model,
         &runtime_messages,
         false,
-        &[],
+        Some(kivio_agent_sdk::context::HistoryBudget::new(
+            history_budget,
+            history_budget,
+            0,
+            &estimate,
+        )),
         chat_max_output_tokens_for_model(Some(provider), &model).unwrap_or(SUMMARY_OUTPUT_TOKENS),
         &conversation.id,
         &until,
@@ -792,28 +847,32 @@ pub(super) async fn compress_conversation_context(
         None,
     )
     .await;
-    let (before, after, text) = match outcome {
-        kivio_agent_sdk::context::CompactOutcome::Compacted(plan, text) => {
-            history.compact(plan.clone())?;
-            conversation
-                .builtin_history
-                .as_mut()
-                .expect("Migrated history")
-                .snapshot = history.snapshot()?;
-            let mut projected = runtime_messages;
-            let before =
-                estimate_messages_tokens(&crate::chat::agent::history::export_history(&projected));
-            projected.splice(plan.covered, plan.replacement);
-            let after =
-                estimate_messages_tokens(&crate::chat::agent::history::export_history(&projected));
-            (before, after, text)
-        }
-        kivio_agent_sdk::context::CompactOutcome::Skipped => return Ok(false),
-        kivio_agent_sdk::context::CompactOutcome::Cancelled
-        | kivio_agent_sdk::context::CompactOutcome::Failed => {
-            return Err("上下文压缩失败，原有历史保持不变".into())
+    let too_large = "保留的内容仍超出当前模型的上下文窗口，原有历史保持不变。请缩短输入、减少附件或换用更大窗口的模型。";
+    let (plan, text) = match outcome {
+        Ok(Some((plan, text))) => (plan, text),
+        Ok(None) if before > hard_limit => return Err(too_large.into()),
+        Ok(None) => return Ok(false),
+        Err(crate::chat::model::ModelErrorKind::Cancelled) => return Err("压缩已停止".into()),
+        Err(kind) => {
+            return Err(crate::chat::recovery_policy::summary_failure_card(
+                kind,
+                &crate::settings::resolve_chat_language(&settings),
+            )
+            .reason)
         }
     };
+    let mut projected = runtime_messages;
+    projected.splice(plan.covered.clone(), plan.replacement.iter().cloned());
+    let after = measure(&projected);
+    if after > hard_limit {
+        return Err(too_large.into());
+    }
+    history.compact(plan)?;
+    conversation
+        .builtin_history
+        .as_mut()
+        .expect("Migrated history")
+        .snapshot = history.snapshot()?;
     let created_at = chrono::Local::now().timestamp();
     let source_ids = accumulate_source_ids(conversation, &until);
     let ledger = crate::chat::file_ledger::build_for_boundary(conversation, &until);

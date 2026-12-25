@@ -11,6 +11,20 @@ const METADATA = {
   currentWebview: { label: 'chat', windowLabel: 'chat' },
 }
 
+// A partial shell row cannot replace the authoritative sidebar row. These
+// events need that list only. Pins use conversation.patched, and recovery,
+// group changes and unknown events deliberately keep the full refresh.
+const rowChanges = new Set([
+  'conversation.run_started', 'conversation.run_completed', 'conversation.run_failed', 'conversation.run_cancelled',
+  'conversation.approval_requested', 'conversation.consent_requested', 'conversation.input_requested',
+  'conversation.subagent_updated', 'conversation.subagent_activity', 'conversation.title_updated',
+  'conversation.goal_updated', 'conversation.plan_updated', 'conversation.todo_updated', 'conversation.updated',
+])
+export function sidebarChangeScope(event: Record<string, unknown>): 'rows' | null {
+  return event.aggregateKind === 'conversation' && typeof event.eventType === 'string' &&
+    rowChanges.has(event.eventType) ? 'rows' : null
+}
+
 export type RemoteConnectionStatus = 'connecting' | 'connected' | 'reconnecting'
 
 export class RemoteHttpError extends Error {
@@ -97,6 +111,35 @@ export interface BoundHostSession {
   subscribeFrames(listener: (frame: Record<string, unknown>) => void): () => void
 }
 
+// Editor listeners move together. The previous socket may stay open for the sidebar.
+export function createEditorEventRelay(listeners: ReadonlyMap<string, unknown>) {
+  let session: BoundHostSession | null = null
+  const active = new Set<string>()
+  function listen(event: string) {
+    if (!session || event.startsWith('tauri://') || active.has(event)) return
+    active.add(event)
+    session.sendFrame({ type: 'listen', event })
+  }
+  return {
+    listen,
+    attach(next: BoundHostSession | null) {
+      if (next === session) return
+      for (const event of active) session?.sendFrame({ type: 'unlisten', event })
+      active.clear()
+      session = next
+      if (next) for (const event of listeners.keys()) listen(event)
+    },
+    remove(event: string) {
+      // React may immediately mount the replacement editor in the same commit.
+      const owner = session
+      queueMicrotask(() => {
+        if (session !== owner || listeners.has(event) || !active.delete(event)) return
+        session?.sendFrame({ type: 'unlisten', event })
+      })
+    },
+  }
+}
+
 export interface EditorSessionSource {
   getEditorOwner(): string
   getEditorSession(): BoundHostSession | null
@@ -110,6 +153,18 @@ export interface EditorSessionSource {
     session: BoundHostSession,
   ): Promise<void>
 }
+
+// Multiple components mount together (including when a connection comes
+// back). Only join identical reads from the same editor and caller lifetime.
+// Drop at settlement or on any command, so explicit refreshes still go live.
+const startupReads = new Set([
+  'get_settings', 'chat_get_conversation_window', 'chat_get_assistants', 'chat_get_conversation_pins',
+  'chat_get_conversations', 'chat_get_sets', 'chat_detect_external_agents', 'chat_skills_list',
+  'chat_thinking_capabilities_for_model', 'dock_resolve_cwd', 'dock_capabilities', 'bots_get_snapshot',
+])
+const bursts = new WeakMap<BoundHostSession, Map<string, {
+  signal: AbortSignal; until: number; promise: Promise<unknown>
+}>>()
 
 /** Capture the target before waiting for a connection. Neither route upgrades
  * nor opening a different entity may redirect an existing command. */
@@ -125,28 +180,45 @@ export async function invokeEnvironmentRpc(
   const session = source.getEditorSession() ?? await source.waitForEditorSession(signal)
   requireCurrentView(target, session.environmentId)
   if (signal.aborted) throw new DOMException('Aborted', 'AbortError')
-  // Building a DPoP proof or a local IPC signature can yield before fetch.
-  // Invalidate the pending request even on an A → B → A round trip.
-  const request = new AbortController()
-  const abort = () => request.abort()
-  const unsubscribe = subscribeEnvironmentView(abort)
-  signal.addEventListener('abort', abort, { once: true })
-  try {
-    const result = await session.invokeRpc(cmd, args, {
-      ...(commandId ? { commandId } : {}),
-      signal: request.signal,
+  if (commandId) bursts.delete(session)
+  if (!commandId && startupReads.has(cmd)) {
+    let reads = bursts.get(session)
+    if (!reads) bursts.set(session, reads = new Map())
+    const key = JSON.stringify([target.revision, cmd, args])
+    const previous = reads.get(key)
+    if (previous?.signal === signal && previous.until > performance.now()) return previous.promise
+    const promise = dispatch().finally(() => {
+      if (reads.get(key)?.promise === promise) reads.delete(key)
     })
-    requireCurrentView(target)
-    if (source.prewarmRpcAssets) await source.prewarmRpcAssets(cmd, args, result, session)
-    requireCurrentView(target)
-    return result
-  } catch (error) {
-    // A late error can itself contain a complete conversation or settings snapshot.
-    requireCurrentView(target)
-    throw error
-  } finally {
-    unsubscribe()
-    signal.removeEventListener('abort', abort)
+    reads.set(key, { signal, until: performance.now() + 64, promise })
+    return promise
+  }
+  return dispatch()
+
+  async function dispatch() {
+    // Building a DPoP proof or a local IPC signature can yield before fetch.
+    // Invalidate the pending request even on an A → B → A round trip.
+    const request = new AbortController()
+    const abort = () => request.abort()
+    const unsubscribe = subscribeEnvironmentView(abort)
+    signal.addEventListener('abort', abort, { once: true })
+    try {
+      const result = await session.invokeRpc(cmd, args, {
+        ...(commandId ? { commandId } : {}),
+        signal: request.signal,
+      })
+      requireCurrentView(target)
+      if (source.prewarmRpcAssets) await source.prewarmRpcAssets(cmd, args, result, session)
+      requireCurrentView(target)
+      return result
+    } catch (error) {
+      // A late error can itself contain a complete conversation or settings snapshot.
+      requireCurrentView(target)
+      throw error
+    } finally {
+      unsubscribe()
+      signal.removeEventListener('abort', abort)
+    }
   }
 }
 
@@ -505,6 +577,7 @@ export function installRemoteTauriBridge({
   }
   const callbacks = new Map<number, { callback: Callback; once: boolean }>()
   const listeners = new Map<string, Set<number>>()
+  const eventRelay = createEditorEventRelay(listeners)
   let callbackId = 0
   const channels = new Map<number, { id: number; index: number; conversationId: string | null }>()
   let socket: WebSocket | undefined
@@ -573,7 +646,7 @@ export function installRemoteTauriBridge({
         if (aggKind === 'bot') {
           dispatch('bots-changed', null)
         } else {
-          dispatch('chat-conversations-changed', null)
+          dispatch('chat-conversations-changed', sidebarChangeScope(ev))
         }
         break
       }
@@ -585,21 +658,19 @@ export function installRemoteTauriBridge({
 
   function syncBoundSession() {
     if (!sessionSource || disposed || lifetime.signal.aborted) return
-    selectEnvironmentView(sessionSource.getEditorOwner())
     const next = sessionSource.getEditorSession()
+    selectEnvironmentView(sessionSource.getEditorOwner(), false, next)
     if (next === attachedSession) return
     unsubSessionFrames?.()
     unsubSessionFrames = undefined
     attachedSession = next
+    eventRelay.attach(next)
     if (!next) {
       onStatusChange(hasConnected ? 'reconnecting' : 'connecting')
       return
     }
     if (next.serverVersion) appVersion = next.serverVersion
     onStatusChange('connected')
-    for (const event of listeners.keys()) {
-      if (!event.startsWith('tauri://')) next.sendFrame({ type: 'listen', event })
-    }
     const target = environmentView()
     unsubSessionFrames = next.subscribeFrames(frame => {
       if (target === environmentView() && attachedSession === next && !disposed) handleInboundFrame(frame)
@@ -622,6 +693,7 @@ export function installRemoteTauriBridge({
     unsubSessionSource?.()
     unsubSessionSource = undefined
     attachedSession = null
+    eventRelay.attach(null)
     window.clearTimeout(reconnect)
     window.clearInterval(heartbeat)
     window.clearTimeout(probeTimer)
@@ -808,7 +880,8 @@ export function installRemoteTauriBridge({
     unregisterCallback(id)
     if (ids.size > 0) return
     listeners.delete(event)
-    if (!event.startsWith('tauri://')) send({ type: 'unlisten', event })
+    if (sessionSource) eventRelay.remove(event)
+    else if (!event.startsWith('tauri://')) send({ type: 'unlisten', event })
   }
 
   async function invoke(cmd: string, input: unknown = EMPTY_ARGS): Promise<unknown> {
@@ -866,7 +939,8 @@ export function installRemoteTauriBridge({
           throw new Error('Invalid Remote Web event listener')
         }
         const ids = listeners.get(event) ?? new Set<number>()
-        if (!ids.size && !event.startsWith('tauri://')) send({ type: 'listen', event })
+        if (sessionSource) eventRelay.listen(event)
+        else if (!ids.size && !event.startsWith('tauri://')) send({ type: 'listen', event })
         ids.add(handler)
         listeners.set(event, ids)
         return handler

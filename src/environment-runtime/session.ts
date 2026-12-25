@@ -1,4 +1,4 @@
-import { readRpcResult, UnconfirmedCommandError, type ReportedDirectEndpoint } from '../api/environmentContracts'
+import { InvalidRpcResultError, readRpcResult, UnconfirmedCommandError, type ReportedDirectEndpoint } from '../api/environmentContracts'
 import type { EnvironmentAuthorizationService } from './authorization'
 import { recordServerClock } from './clock'
 import { joinBaseUrlPath } from './hostClassification'
@@ -34,13 +34,14 @@ export interface SessionHelloPayload {
   readonly serverTimeMs?: number
   readonly directEndpoints?: ReadonlyArray<ReportedDirectEndpoint>
   readonly ackWindow?: number
+  readonly workspaceWatch?: boolean
 }
 
 /**
  * Freeze-safe idle-only client ping state machine (`withIdleOnlyClientPings`).
  *
  * CRITICAL INVARIANT:
- * A ping timeout is ONLY armed AFTER a `{"_tag":"Ping"}` frame has actually been sent.
+ * A ping timeout is armed only after a probe has actually been sent.
  * If background tab throttling or mobile suspension freezes timers for minutes, no Ping
  * was sent before wakeup, so waking up sends a Ping first rather than falsely killing a healthy socket!
  */
@@ -48,6 +49,7 @@ export class IdleOnlyClientPingController {
   private lastInboundMs: number
   private firstPingSentMs: number | null = null
   private lastPingSentMs: number | null = null
+  private usedWakeGrace = false
   private timer: ReturnType<typeof setTimeout> | null = null
   private stopped = false
 
@@ -55,14 +57,14 @@ export class IdleOnlyClientPingController {
   private readonly pingTimeoutMs: number
   private readonly probeReplyWindowMs: number
   private readonly now: () => number
-  private readonly sendPing: () => void
+  private readonly sendPing: (fresh: boolean) => void
   private readonly onPingTimeout: () => void
 
   constructor(options: {
     readonly pingIntervalMs?: number
     readonly pingTimeoutMs?: number
     readonly now?: () => number
-    readonly sendPing: () => void
+    readonly sendPing: (fresh: boolean) => void
     readonly onPingTimeout: () => void
   }) {
     this.pingIntervalMs = options.pingIntervalMs ?? DEFAULT_PING_INTERVAL_MS
@@ -84,6 +86,7 @@ export class IdleOnlyClientPingController {
     this.lastInboundMs = this.now()
     this.firstPingSentMs = null
     this.lastPingSentMs = null
+    this.usedWakeGrace = false
     this.scheduleNext()
   }
 
@@ -96,6 +99,16 @@ export class IdleOnlyClientPingController {
     }
     const now = this.now()
     if (this.firstPingSentMs !== null) {
+      // A timer suspended with a probe in flight can run before queued
+      // responses on wake. Grant one fresh window until we hear back.
+      if (!this.usedWakeGrace && this.lastPingSentMs !== null &&
+          now - this.lastPingSentMs > this.pingTimeoutMs + this.pingIntervalMs) {
+        this.usedWakeGrace = true
+        this.firstPingSentMs = this.lastPingSentMs = now
+        this.sendPing(true)
+        this.scheduleNext()
+        return
+      }
       const timeoutAt = Math.max(
         this.lastInboundMs + this.pingTimeoutMs,
         this.firstPingSentMs + this.probeReplyWindowMs,
@@ -108,7 +121,7 @@ export class IdleOnlyClientPingController {
       const nextPingAt = (this.lastPingSentMs ?? this.firstPingSentMs) + this.pingIntervalMs
       if (now >= nextPingAt) {
         this.lastPingSentMs = now
-        this.sendPing()
+        this.sendPing(false)
       }
       this.scheduleNext()
       return
@@ -118,7 +131,7 @@ export class IdleOnlyClientPingController {
     if (now >= nextPingAt) {
       this.firstPingSentMs = now
       this.lastPingSentMs = now
-      this.sendPing()
+      this.sendPing(true)
     }
     this.scheduleNext()
   }
@@ -225,6 +238,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+// Keep relay capacity for navigation, file reads and commands. Only
+// independent, read-only background queries enter this queue.
+const backgroundReads = new Set([
+  'chat_skills_list', 'chat_mcp_list_tools', 'chat_get_assistants', 'bots_get_snapshot',
+  'chat_get_pending_delegation_parents', 'scheduled_tasks_snapshot', 'dock_git_snapshot',
+  'dock_git_branches', 'dock_project_repositories', 'get_model_database',
+])
+
 export interface OpenRpcSessionOptions {
   readonly prepared: PreparedConnection
   readonly auth: EnvironmentAuthorizationService
@@ -247,10 +268,32 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
   let currentHttpAuth = prepared.httpAuthorization
   let inboundFrames = 0
   let awaitingReply = false
+  const activeReads = new Set<AbortController>()
+  let running = 0
+  let background = 0
+  const waiting = new Set<() => void>()
+  function takeSlot(cmd: string, signal: AbortSignal) {
+    const catalog = cmd === 'get_model_database'
+    return new Promise<void>((resolve, reject) => {
+      const start = () => {
+        if (!signal.aborted && (background >= 2 || (catalog && running > 0))) return
+        waiting.delete(start)
+        signal.removeEventListener('abort', start)
+        if (signal.aborted) return reject(new DOMException('Aborted', 'AbortError'))
+        background++
+        running++
+        resolve()
+      }
+      waiting.add(start)
+      signal.addEventListener('abort', start, { once: true })
+      start()
+    })
+  }
   let closed = false
   let opened = false
   let pingTimedOut = false
   let probeCounter = 0
+  let idleProbeId: string | undefined
   let lastAppliedSequence: number | undefined
   let openingSubscription: string | undefined
 
@@ -303,6 +346,8 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
   const finishWithFailure = (error: ConnectionAttemptError, byClient = false) => {
     if (closed) return
     closed = true
+    for (const read of activeReads) read.abort()
+    activeReads.clear()
     pingController.stop()
     openingSubscription = undefined
     ackTracker.clearAll()
@@ -326,9 +371,15 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
 
   const pingController = new IdleOnlyClientPingController({
     pingIntervalMs: options.pingIntervalMs,
-    pingTimeoutMs: options.pingTimeoutMs,
+    // A tunnel multiplexes large HTTP replies and WebSocket pongs. Keep
+    // probing, but tolerate one additional timeout window on that hop.
+    pingTimeoutMs: options.pingTimeoutMs ?? (via === 'relay' ? DEFAULT_PING_TIMEOUT_MS * 2 : undefined),
     now: options.monotonicNow,
-    sendPing: () => sendRaw(CLIENT_PING_FRAME),
+    sendPing: fresh => {
+      if (!readySettled) return sendRaw(CLIENT_PING_FRAME)
+      if (fresh || !idleProbeId) idleProbeId = `idle-${++probeCounter}`
+      sendRaw(JSON.stringify({ _tag: 'ServerProbe', type: 'probe', probeId: idleProbeId, id: idleProbeId }))
+    },
     onPingTimeout: () => {
       pingTimedOut = true
       finishWithFailure(
@@ -374,7 +425,10 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
           : typeof frame.id === 'string'
             ? frame.id
             : undefined
-      if (probeId && pendingProbes.has(probeId)) {
+      if (probeId && probeId === idleProbeId) {
+        idleProbeId = undefined
+        pingController.recordInbound()
+      } else if (probeId && pendingProbes.has(probeId)) {
         const matched = pendingProbes.get(probeId)!
         pendingProbes.delete(probeId)
         if (serverTimeMs !== undefined) {
@@ -434,6 +488,7 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
         environmentId: reportedEnvId ?? prepared.environmentId,
         serverTimeMs,
         directEndpoints,
+        ...(frame.workspaceWatch === true ? { workspaceWatch: true } : {}),
         ackWindow: typeof frame.ackWindow === 'number' ? frame.ackWindow : undefined,
       })
     }
@@ -477,17 +532,17 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
 
   socket.onmessage = (event) => {
     if (closed || typeof event.data !== 'string') return
-    inboundFrames += 1
-    awaitingReply = pendingProbes.size > 0
-    pingController.recordInbound()
-
     let parsed: unknown
     try {
       parsed = JSON.parse(event.data)
     } catch {
       return
     }
-    if (!isRecord(parsed)) return
+    if (!isRecord(parsed) || (typeof parsed.type !== 'string' && typeof parsed._tag !== 'string')) return
+    inboundFrames += 1
+    awaitingReply = pendingProbes.size > 0
+    // Traffic can postpone the first idle probe, but never acknowledge it.
+    if (!idleProbeId) pingController.recordInbound()
 
     // Reassemble multi-part frames when server chunks large payloads
     if (parsed._tag === 'FramePart' && typeof parsed.partId === 'string') {
@@ -564,12 +619,28 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
     for (const [k, v] of Object.entries(authHeaders)) {
       headers.set(k, v)
     }
-    return fetchFn(url, {
-      ...init,
-      method,
-      headers,
-      redirect: 'error',
-      ...(authorization.kind === 'SameOriginCookie' ? { credentials: 'same-origin' } : {}),
+    try {
+      return await fetchFn(url, {
+        ...init,
+        method,
+        headers,
+        redirect: 'error',
+        ...(authorization.kind === 'SameOriginCookie' ? { credentials: 'same-origin' } : {}),
+      })
+    } catch (error) {
+      if (!init.signal?.aborted && isNetworkFailure(error)) throw transportFailure()
+      throw error
+    }
+  }
+
+  function isNetworkFailure(error: unknown) {
+    return (error instanceof TypeError && !(error instanceof InvalidRpcResultError))
+      || (error instanceof DOMException && (error.name === 'NetworkError' || error.name === 'TimeoutError'))
+  }
+
+  function transportFailure(httpStatus?: number) {
+    return new ConnectionTransientError({
+      reason: 'transport', detail: '暂时无法连接到目标设备。', hop: 'server', via, httpStatus,
     })
   }
 
@@ -585,9 +656,15 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
     let res: Response | undefined
     try {
       res = await fetchAuthorized('/api/v1/rpc', { method: 'POST', headers, body: payload, signal })
-      if (res.ok) return (await readRpcResult(res)) as T
+      if (res.ok) {
+        const result = await readRpcResult(res)
+        if (!commandId && !checkingReceipt && closed) throw new DOMException('Connection closed', 'AbortError')
+        return result as T
+      }
     } catch (error) {
       if (checkingReceipt && !signal?.aborted) throw new UnconfirmedCommandError()
+      // A response stream can also disconnect after successful headers.
+      if (!commandId && res?.ok && !signal?.aborted && isNetworkFailure(error)) throw transportFailure()
       if (!commandId || signal?.aborted || (error instanceof DOMException && error.name === 'AbortError' && !res)) throw error
       // A dropped body is just as ambiguous as a dropped response header.
       res = undefined
@@ -602,6 +679,9 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
       return requestRpc<T>(lookup, signal, undefined, true)
     }
     if (!res) throw new Error('无法连接到目标设备')
+    if (!commandId && !checkingReceipt && !signal?.aborted && [408, 502, 503, 504].includes(res.status)) {
+      throw transportFailure(res.status)
+    }
     const errData: unknown = await res.json().catch(() => null)
     const detail = isRecord(errData) && 'error' in errData ? errData.error : `RPC HTTP ${res.status}`
     // An earlier token may have expired during in-place renewal. Its delayed
@@ -625,7 +705,8 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
     if ((commandId || checkingReceipt) && res.status === 409) {
       throw new UnconfirmedCommandError(typeof detail === 'string' ? detail : undefined)
     }
-    throw detail instanceof Error ? detail : new Error(typeof detail === 'string' ? detail : JSON.stringify(detail))
+    const error = detail instanceof Error ? detail : new Error(typeof detail === 'string' ? detail : JSON.stringify(detail))
+    throw Object.assign(error, { status: res.status })
   }
 
   return {
@@ -715,7 +796,31 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
       rpcOptions?: { readonly commandId?: string; readonly signal?: AbortSignal },
     ): Promise<T> {
       const commandId = rpcOptions?.commandId
-      return requestRpc<T>(JSON.stringify({ cmd, args, commandId }), rpcOptions?.signal, commandId)
+      // Receipt-bearing commands have their own delivery/lookup semantics.
+      const caller = rpcOptions?.signal
+      if (commandId) return requestRpc<T>(JSON.stringify({ cmd, args, commandId }), caller, commandId)
+      if (closed || caller?.aborted) throw new DOMException('Aborted', 'AbortError')
+      const read = new AbortController()
+      const signal = read.signal
+      const abort = () => read.abort()
+      activeReads.add(read)
+      caller?.addEventListener('abort', abort, { once: true })
+      const queued = via === 'relay' && backgroundReads.has(cmd)
+      let admitted = false
+      try {
+        if (queued) await takeSlot(cmd, signal)
+        else running++
+        admitted = true
+        return await requestRpc<T>(JSON.stringify({ cmd, args, commandId }), signal, commandId)
+      } finally {
+        caller?.removeEventListener('abort', abort)
+        activeReads.delete(read)
+        if (admitted) {
+          running--
+          if (queued) background--
+          if (!closed) for (const start of waiting) start()
+        }
+      }
     },
     fetchAuthorized,
     close() {

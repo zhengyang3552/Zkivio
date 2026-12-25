@@ -1,3 +1,4 @@
+import { takeEditorPreload } from './editorPreload'
 import { editorOwner, subscribeEditorOwner } from './navigation'
 import { bindEmbeddedHost } from './embeddedHost'
 import { matchesTarget } from './targetedCommand'
@@ -5,9 +6,11 @@ import { convertFileSrc as nativeConvertFileSrc, invoke as nativeInvoke } from '
 import { listen as nativeListen, type EventCallback, type EventName, type Options } from '@tauri-apps/api/event'
 import { bindDesktopIpc, type DesktopIpc } from '../api/environmentIpc'
 import {
+  createEditorEventRelay,
   generateRpcCommandId,
   invokeEnvironmentRpc,
   isMutatingRpcCommand,
+  sidebarChangeScope,
   type BoundHostSession,
   type EditorSessionSource,
 } from '../api/remoteBridge'
@@ -100,6 +103,9 @@ class SignedEnvironmentAssetCache {
     if (cached && cached.expiresAt > now + SIGNED_ASSET_REFRESH_SKEW_MS) {
       return cached.url
     }
+    // Timeline pages request a signature on mount. Do not block text on a
+    // whole window of pages or mount an iframe with an unsigned fallback.
+    if (protocol === 'kivio-preview' && path.startsWith('render/')) return null
     void this.sign(session, path, { protocol }).catch(() => {})
     if (cached && cached.expiresAt > now) {
       return cached.url
@@ -126,65 +132,8 @@ class SignedEnvironmentAssetCache {
     }
     if (cmd === 'bots_open_page_preview' && isRecord(result) && typeof result.id === 'string') {
       await this.sign(session, result.id, { protocol: 'kivio-preview' }).catch(() => {})
-      return
-    }
-    if (
-      (cmd === 'chat_get_conversation' ||
-        cmd === 'chat_get_conversation_window' ||
-        cmd === 'chat_get_conversation_page') &&
-      isRecord(result)
-    ) {
-      const conv = isRecord(result.conversation) ? result.conversation : null
-      const convId =
-        typeof conv?.id === 'string'
-          ? conv.id
-          : typeof _args.conversationId === 'string'
-            ? _args.conversationId
-            : null
-      const messages = Array.isArray(conv?.messages)
-        ? conv.messages
-        : Array.isArray(result.messages)
-          ? result.messages
-          : []
-      if (!convId || messages.length === 0) return
-
-      const renderPaths = new Set<string>()
-      for (const msg of messages) {
-        if (!isRecord(msg)) continue
-        const toolCalls = Array.isArray(msg.toolCalls)
-          ? msg.toolCalls
-          : Array.isArray(msg.tool_calls)
-            ? msg.tool_calls
-            : []
-        for (const tc of toolCalls) {
-          if (!isRecord(tc)) continue
-          const sc = isRecord(tc.structuredContent)
-            ? tc.structuredContent
-            : isRecord(tc.structured_content)
-              ? tc.structured_content
-              : null
-          if (!sc || sc.type !== 'html_render') continue
-          const attId =
-            typeof sc.attachmentId === 'string'
-              ? sc.attachmentId
-              : typeof sc.attachment_id === 'string'
-                ? sc.attachment_id
-                : null
-          if (attId) {
-            renderPaths.add(`render/${convId}/${attId}`)
-          }
-        }
-      }
-      if (renderPaths.size > 0) {
-        await Promise.allSettled(
-          Array.from(renderPaths).map((rp) =>
-            this.sign(session, rp, { protocol: 'kivio-preview' }),
-          ),
-        )
-      }
     }
   }
-
 }
 
 // Signatures are bound to the connection which requested them. Reusing an
@@ -214,11 +163,49 @@ function wrapRpcSession(
   if (!matchesTarget(environmentId, session)) return null
   const existing = wrappers.get(session)
   if (existing) return existing
+  // Only reuse a complete response from this authenticated session on
+  // re-entry. A live, unchanged projects array is an invalidation token,
+  // never the source of workspace permissions or project settings.
+  let projects: { version: object; view: object; expires: number; result: unknown } | undefined
+  const projectVersion = () => {
+    const shell = registry.getShellController(environmentId)?.getState()
+    return shell?.status === 'live' ? shell.snapshot?.projects : undefined
+  }
+  let projectRead = 0
   const bound: BoundHostSession = {
     environmentId,
     httpBaseUrl: session.prepared.httpBaseUrl,
     serverVersion: session.prepared.descriptor?.serverVersion,
-    invokeRpc: (cmd, args, options) => session.invokeRpc(cmd, args, options),
+    async invokeRpc(cmd, args, options) {
+      const list = cmd === 'chat_get_projects' && !options?.commandId && !Object.keys(args).length
+      const view = environmentView()
+      const version = list && projectVersion()
+      if (options?.commandId) {
+        projects = undefined
+        projectRead++
+      }
+      const preload = !options?.commandId && takeEditorPreload(registry, session, cmd, args)
+      if (!preload && version && projects?.version === version && projects.view !== view && projects.expires > Date.now()) {
+        projects.view = view
+        return projects.result
+      }
+      const ticket = list ? ++projectRead : 0
+      if (list) projects = undefined
+      let result: unknown
+      if (preload) {
+        result = await preload
+        if (options?.signal?.aborted || editorOwner(registry) !== environmentId ||
+          registry.getSupervisor(environmentId)?.getSession() !== session) {
+          throw new DOMException('Editor changed', 'AbortError')
+        }
+      }
+      result ??= await session.invokeRpc(cmd, args, options)
+      if (version && ticket === projectRead && view === environmentView() && !options?.signal?.aborted
+        && projectVersion() === version && isRecord(result) && result.success && Array.isArray(result.projects)) {
+        projects = { version, view, result, expires: Date.now() + 30_000 }
+      }
+      return result
+    },
     sendFrame: (frame) => session.sendFrame(frame),
     subscribeFrames(listener) {
       // Both bridges refresh their lists via RPC. A recovery snapshot or HTTP
@@ -441,6 +428,7 @@ const PRIMARY_HOST_COMMANDS = new Set([
 ])
 
 const DESKTOP_LOCAL_ONLY_EXACT = new Set([
+  'open_permission_settings',
   'remote_web_copy_master_token',
   'kivio_client_store_read',
   'kivio_client_store_write',
@@ -492,6 +480,8 @@ const DESKTOP_LOCAL_ONLY_PREFIXES = [
 ]
 
 const DESKTOP_ALWAYS_LOCAL_EVENTS = new Set([
+  // Each remote notification feed owns its own subscription, even off screen.
+  'device-notifications-changed',
   'kivio-link-changed',
   'kivio-link-host-changed',
   'remote-web-changed',
@@ -526,6 +516,7 @@ export function installDesktopMultiEnvironmentBridge(
   const sessionSource = createRegistrySessionSource(registry)
   const lifetime = new AbortController()
   const eventSubscribers = new Map<string, Map<number, EventCallback<unknown>>>()
+  const eventRelay = createEditorEventRelay(eventSubscribers)
   // Native listener IDs are private to Tauri's unlisten closure.
   let nextSyntheticId = -1
   const remoteChannels = new Map<string | null, (payload: unknown) => void>()
@@ -546,9 +537,9 @@ export function installDesktopMultiEnvironmentBridge(
   function syncEditorSession() {
     const snap = registry.getSnapshot()
     const currentEnvId = editorOwner(registry)
-    selectEnvironmentView(currentEnvId, snap.primaryLocalEnvironmentId === currentEnvId)
     const isLocal = registry.isEmbeddedPrimaryLocal(currentEnvId)
     const nextSession = isLocal ? null : sessionSource.getEditorSession()
+    selectEnvironmentView(currentEnvId, snap.primaryLocalEnvironmentId === currentEnvId, isLocal ? registry : nextSession)
 
     const envChanged = lastEditorOwner !== null && lastEditorOwner !== currentEnvId
     const sessionReady = lastEditorOwner !== null && nextSession !== null && nextSession !== attachedSession
@@ -558,12 +549,8 @@ export function installDesktopMultiEnvironmentBridge(
       unsubFrames?.()
       unsubFrames = null
       attachedSession = nextSession
+      eventRelay.attach(nextSession)
       if (nextSession) {
-        for (const event of eventSubscribers.keys()) {
-          if (!isDesktopAlwaysLocalEvent(event)) {
-            nextSession.sendFrame({ type: 'listen', event })
-          }
-        }
         const target = environmentView()
         unsubFrames = nextSession.subscribeFrames((frame) => {
           if (target !== environmentView() || nextSession !== attachedSession || registry.isEmbeddedPrimaryLocal(editorOwner(registry)) || lifetime.signal.aborted) return
@@ -586,7 +573,7 @@ export function installDesktopMultiEnvironmentBridge(
               if (ev.aggregateKind === 'bot') {
                 dispatchSyntheticEvent('bots-changed', null)
               } else {
-                dispatchSyntheticEvent('chat-conversations-changed', null)
+                dispatchSyntheticEvent('chat-conversations-changed', sidebarChangeScope(ev))
               }
               break
             }
@@ -609,7 +596,7 @@ export function installDesktopMultiEnvironmentBridge(
 
   async function listen<T>(event: EventName, handler: EventCallback<T>, options?: Options) {
     if (isDesktopAlwaysLocalEvent(event)) return nativeListen(event, handler, options)
-    const stop = await nativeListen<T>(event, message => {
+    const native = nativeListen<T>(event, message => {
       if (lifetime.signal.aborted) return
       if (registry.isEmbeddedPrimaryLocal(editorOwner(registry))) handler(message)
       else if (event === 'kivio-settings-changed' && primaryId && registry.isEmbeddedPrimaryLocal(primaryId)) {
@@ -617,25 +604,29 @@ export function installDesktopMultiEnvironmentBridge(
         void refreshSettingsSnapshot().catch(() => {})
       }
     }, options)
-    if (lifetime.signal.aborted) {
-      stop()
-      return () => {}
-    }
+    let stop: (() => void) | undefined
     const id = nextSyntheticId--
     const subscribers = eventSubscribers.get(event) ?? new Map<number, EventCallback<unknown>>()
     subscribers.set(id, handler as EventCallback<unknown>)
     eventSubscribers.set(event, subscribers)
-    if (subscribers.size === 1) attachedSession?.sendFrame({ type: 'listen', event })
+    eventRelay.listen(event)
     const unlisten = () => {
       if (!subscribers.delete(id)) return
       lifetime.signal.removeEventListener('abort', unlisten)
       if (!subscribers.size) {
         eventSubscribers.delete(event)
-        attachedSession?.sendFrame({ type: 'unlisten', event })
+        eventRelay.remove(event)
       }
-      return stop()
+      stop?.()
     }
     lifetime.signal.addEventListener('abort', unlisten, { once: true })
+    try {
+      stop = await native
+    } catch (error) {
+      unlisten()
+      throw error
+    }
+    if (lifetime.signal.aborted) stop()
     return unlisten
   }
 
@@ -707,6 +698,7 @@ export function installDesktopMultiEnvironmentBridge(
   return () => {
     if (lifetime.signal.aborted) return
     lifetime.abort()
+    eventRelay.attach(null)
     unsubFrames?.()
     unsubSource()
     unsubRegistry()

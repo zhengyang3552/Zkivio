@@ -1,0 +1,477 @@
+/* Scale each v4.0.9 illustration as one 480 × 400 composition, matching scenes408 rhythm. */
+.rh409 {
+  --wash: #cce3ff;
+  container-type: size;
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  color: #202b40;
+  background:
+    radial-gradient(#314b7412 0.8px, transparent 1px) center / 16px 16px,
+    radial-gradient(ellipse at 65% 24%, #ffffffcb, transparent 75%),
+    linear-gradient(155deg, #fafbff, var(--wash));
+}
+
+.rh409-frame {
+  position: relative;
+  font-size: min(3.125cqw, 3.75cqh);
+  width: 32em;
+  height: 26.6667em;
+  line-height: 1.45;
+}
+
+.rh409-frame svg.lucide {
+  width: 1.16em;
+  height: 1.16em;
+  flex: none;
+  stroke-width: 1.85;
+}
+
+.rh409-paper {
+  position: absolute;
+  border-radius: 1.2em;
+  border: 1px solid #22345110;
+  background: #ffffff;
+  box-shadow:
+    0 1em 2.4em #23375517,
+    0 0.2em 0.5em #2337550b;
+}
+
+.rh409-row {
+  display: flex;
+  align-items: center;
+  gap: 0.55em;
+}
+
+.rh409-frame strong {
+  font-weight: 650;
+}
+
+/* ── 1. Branches & Worktrees (tilted branch list + crisp foreground popover + pointer) ── */
+.rh409-branches {
+  --wash: #d2e2ff;
+}
+
+.rh409-branch-sheet {
+  top: 2em;
+  left: 2.3em;
+  width: 19.8em;
+  padding: 1.35em 1.4em 1.5em;
+  transform: rotate(-4.5deg);
+}
+
+.rh409-branch-sheet > strong {
+  display: block;
+  font-size: 1.22em;
+  margin-bottom: 0.75em;
+}
+
+.rh409-branch-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35em;
+  font-size: 0.86em;
+  font-weight: 600;
+  color: #5b6b84;
+  margin-bottom: 0.55em;
+}
+
+.rh409-branch-kids {
+  margin-left: 0.55em;
+  padding-left: 0.85em;
+  border-left: 2px solid #d5dff0;
+  display: grid;
+  gap: 0.48em;
+}
+
+.rh409-branch-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.52em 0.75em;
+  border-radius: 0.65em;
+  background: #f5f7fb;
+  font-size: 0.92em;
+  font-weight: 500;
+}
+
+.rh409-branch-item.is-active {
+  background: #eaf2ff;
+  color: #1e4fd6;
+  font-weight: 600;
+}
+
+.rh409-wt-pill {
+  padding: 0.14em 0.52em;
+  border-radius: 0.45em;
+  background: #d6e6ff;
+  color: #1942b5;
+  font: 600 0.82em/1.35 ui-monospace, monospace;
+}
+
+.rh409-fork-pop {
+  top: 12.2em;
+  right: 1.9em;
+  width: 17.6em;
+  padding: 0.85em;
+  box-shadow:
+    0 1.35em 3em #1e356d2a,
+    0 0.25em 0.75em #1e356d12;
+}
+
+.rh409-fork-choice {
+  display: flex;
+  align-items: center;
+  gap: 0.65em;
+  padding: 0.7em 0.8em;
+  border-radius: 0.72em;
+  font-size: 0.94em;
+  font-weight: 550;
+}
+
+.rh409-fork-choice.is-selected {
+  margin-top: 0.25em;
+  background: #e9f0ff;
+  color: #1c47c4;
+  font-weight: 650;
+}
+
+.rh409-fork-choice .lucide-check {
+  margin-left: auto;
+}
+
+.rh409-pointer {
+  position: absolute;
+  right: 1.6em;
+  bottom: -0.75em;
+  width: 2.25em !important;
+  height: 2.25em !important;
+  color: #20243b;
+  stroke: #ffffff;
+  filter: drop-shadow(0 2px 3px #12102933);
+}
+
+/* ── 2. LAN & Tailscale Direct Link (SVG illustration + top live badge) ── */
+.rh409-direct {
+  --wash: #c6f2e2;
+}
+
+.rh409-direct img {
+  width: 100%;
+  height: 100%;
+}
+
+.rh409-live-pill {
+  position: absolute;
+  top: 1.25em;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 0.55em;
+  padding: 0.5em 1.12em;
+  border-radius: 2em;
+  background: #ffffff;
+  box-shadow: 0 0.35em 1.2em #1258421c;
+  color: #0f674e;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.rh409-live-pill i {
+  width: 0.62em;
+  height: 0.62em;
+  border-radius: 50%;
+  background: #10b981;
+  box-shadow: 0 0 0 0.25em #dcfce7;
+}
+
+.rh409-link-tag {
+  position: absolute;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.38em;
+  padding: 0.34em 0.75em;
+  border-radius: 2em;
+  background: #ffffffeb;
+  border: 1px solid #0f766e18;
+  box-shadow: 0 0.3em 0.9em #0f524016;
+  font-size: 0.78em;
+  font-weight: 650;
+  color: #135d4b;
+  white-space: nowrap;
+}
+
+.rh409-link-tag svg.lucide {
+  width: 1.05em;
+  height: 1.05em;
+  color: #0d9488;
+}
+
+.rh409-link-tag--left {
+  top: 6.4em;
+  left: 1.9em;
+}
+
+.rh409-link-tag--right {
+  top: 6.4em;
+  right: 1.9em;
+}
+
+/* ── 3. Multi-Device Emblems (tilted folder-dot card + tilted resumed session card) ── */
+.rh409-emblems {
+  --wash: #ffe1b8;
+}
+
+.rh409-folders-card {
+  top: 1.55em;
+  left: 2.7em;
+  width: 16.8em;
+  padding: 1.25em 1.4em 1.55em;
+  transform: rotate(-5.5deg);
+}
+
+.rh409-emblem-trio {
+  display: flex;
+  justify-content: center;
+  gap: 0.65em;
+  margin-bottom: 0.9em;
+}
+
+.rh409-folders-card > strong {
+  display: block;
+  text-align: center;
+  font-size: 1.18em;
+  margin-bottom: 0.75em;
+}
+
+.rh409-folder-row {
+  display: flex;
+  align-items: center;
+  gap: 0.62em;
+  padding: 0.54em 0.78em;
+  border-radius: 0.65em;
+  background: #fff7ec;
+  color: #7c3a0d;
+  font-size: 0.93em;
+  font-weight: 550;
+}
+
+.rh409-folder-row + .rh409-folder-row {
+  margin-top: 0.46em;
+}
+
+.rh409-folder-icon {
+  position: relative;
+  display: inline-flex;
+  color: #9a5824;
+}
+
+.rh409-folder-dot {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1.8px #fff7ec;
+}
+
+.rh409-folder-host {
+  margin-left: auto;
+  font-size: 0.84em;
+  color: #9a643a;
+}
+
+.rh409-resume-sheet {
+  top: 16.8em;
+  right: 2em;
+  width: 19.6em;
+  padding: 1.02em 1.28em;
+  transform: rotate(3.5deg);
+}
+
+.rh409-resume-sheet p {
+  margin: 0.52em 0;
+  font-size: 0.96em;
+}
+
+.rh409-ok-line {
+  display: flex;
+  align-items: center;
+  gap: 0.45em;
+  font-size: 0.85em;
+  font-weight: 600;
+  color: #157664;
+}
+
+/* ── 4. Long Chats Auto-Compaction & File Delivery (clean timeline + foreground card) ── */
+.rh409-compact {
+  --wash: #cddafa;
+}
+
+.rh409-chat-card {
+  top: 1.9em;
+  left: 2.1em;
+  width: 24.4em;
+  padding: 1.15em 1.3em 1.4em;
+}
+
+.rh409-chat-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 0.85em;
+}
+
+.rh409-meter-pill {
+  padding: 0.22em 0.68em;
+  border-radius: 2em;
+  background: #e1f8ec;
+  color: #146347;
+  font-size: 0.82em;
+  font-weight: 650;
+}
+
+.rh409-old-turns {
+  display: grid;
+  gap: 0.35em;
+  padding: 0.55em 0.75em;
+  border-radius: 0.72em;
+  background: #f4f6fb;
+  color: #707e96;
+  font-size: 0.86em;
+}
+
+.rh409-fold-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45em;
+  margin: 0.72em 0;
+  padding: 0.36em 0.82em;
+  border-radius: 2em;
+  background: #e8f0ff;
+  color: #2250b8;
+  font-size: 0.85em;
+  font-weight: 650;
+}
+
+.rh409-live-reply {
+  font-size: 0.95em;
+  color: #1f2b42;
+  font-weight: 500;
+}
+
+.rh409-delivery-card {
+  top: 15.2em;
+  right: 1.9em;
+  width: 19.4em;
+  padding: 1.05em 1.25em;
+  box-shadow:
+    0 1.25em 2.8em #1e376e24,
+    0 0.25em 0.7em #1e376e10;
+}
+
+.rh409-file-pill {
+  display: flex;
+  align-items: center;
+  gap: 0.55em;
+  margin: 0.62em 0;
+  padding: 0.54em 0.76em;
+  border-radius: 0.68em;
+  background: #f2f6ff;
+  color: #1f47ad;
+  font-size: 0.9em;
+  font-weight: 600;
+}
+
+.rh409-quote-link {
+  display: flex;
+  align-items: center;
+  gap: 0.45em;
+  font-size: 0.84em;
+  font-weight: 600;
+  color: #295cba;
+}
+
+/* ── 5. Messaging & Remote MCP OAuth (floating icon constellation + bottom card) ── */
+.rh409-mcp-im {
+  --wash: #ded3ff;
+}
+
+.rh409-constellation {
+  padding-top: 2em;
+}
+
+.rh409-constellation > div {
+  display: flex;
+  justify-content: center;
+  gap: 0.68em;
+  margin-bottom: 0.68em;
+}
+
+.rh409-tile {
+  display: grid;
+  place-items: center;
+  width: 3.45em;
+  height: 3.45em;
+  border-radius: 0.98em;
+  border: 1px solid #22345110;
+  background: #ffffff;
+  box-shadow: 0 0.4em 0.9em #33226814;
+}
+
+.rh409-tile img {
+  width: 62%;
+  height: 62%;
+  object-fit: contain;
+}
+
+.rh409-oauth-banner {
+  top: 12.1em;
+  right: 2.3em;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.48em;
+  padding: 0.56em 1.05em;
+  border-radius: 2em;
+  background: #ffffff;
+  box-shadow: 0 0.45em 1.2em #3625721c;
+  color: #4f35b8;
+  font-size: 0.9em;
+  font-weight: 650;
+}
+
+.rh409-bot-card {
+  position: absolute;
+  left: 2.2em;
+  top: 16.4em;
+  display: flex;
+  align-items: flex-start;
+  gap: 0.72em;
+}
+
+.rh409-bot-mascot {
+  width: 2.55em;
+  height: 2.55em;
+  flex: none;
+}
+
+.rh409-bot-bubble {
+  position: static;
+  max-width: 23.2em;
+  border-top-left-radius: 0.25em;
+  padding: 0.88em 1.22em 1.05em;
+}
+
+.rh409-bot-bubble strong {
+  color: #4c35b5;
+  font-size: 0.9em;
+}
+
+.rh409-bot-bubble p {
+  margin: 0.34em 0 0;
+  font-size: 0.95em;
+}

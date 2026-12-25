@@ -9,6 +9,7 @@ use crate::chat::slash_commands::{builtin_goal_command, BuiltinGoalCommand};
 use crate::chat::storage::conversation_attachments_dir;
 use crate::chat::Attachment;
 use crate::chat::{ChatMessage, Conversation, ToolCallRecord, ToolCallStatus};
+use crate::mcp::types::ChatToolArtifact;
 use crate::state::AppState;
 
 use super::catalog::strip_transcripts_for_frontend;
@@ -244,7 +245,9 @@ pub(crate) async fn send_user_message_when_idle(
         QueuedReply::Completed(completed) => {
             let no_change = options.silent_on_no_change && is_no_change(completed.text);
             if no_change {
-                let assistant_id = completed.message_id.ok_or("Missing silent reply ID")?;
+                let assistant_id = completed.message["id"]
+                    .as_str()
+                    .ok_or("Missing silent reply ID")?;
                 let revision = retract_silent_turn(
                     app,
                     conversation_id,
@@ -272,7 +275,7 @@ pub(crate) async fn send_user_message_when_idle(
             }
             Ok(QueuedSendOutcome::Sent {
                 user_message_id,
-                assistant_message_id: completed.message_id.map(str::to_owned),
+                assistant_message_id: completed.message["id"].as_str().map(str::to_owned),
                 reply_text: completed.text.to_owned(),
                 usage: completed.usage,
                 no_change,
@@ -361,6 +364,15 @@ async fn retract_silent_turn(
     Ok(latest.revision)
 }
 
+pub(crate) enum ImSendOutcome {
+    Sent {
+        reply_text: String,
+        artifacts: Vec<ChatToolArtifact>,
+    },
+    Cancelled,
+    Interrupted,
+}
+
 /// Backend-initiated user send from an external IM channel, supporting downloaded inbound
 /// attachment paths and waiting cleanly until the target Bot conversation is idle.
 pub(crate) async fn send_im_user_message_when_idle<T>(
@@ -368,21 +380,22 @@ pub(crate) async fn send_im_user_message_when_idle<T>(
     conversation_id: &str,
     content: String,
     attachments: Vec<String>,
+    isolated_thread: bool,
     cancelled: tokio_util::sync::CancellationToken,
     on_acquired: impl FnOnce() -> Option<T>,
-) -> Result<QueuedSendOutcome, String> {
+) -> Result<ImSendOutcome, String> {
     let state = app.state::<AppState>();
     let send_reservation = tokio::select! {
         biased;
-        _ = cancelled.cancelled() => return Ok(QueuedSendOutcome::Cancelled),
+        _ = cancelled.cancelled() => return Ok(ImSendOutcome::Cancelled),
         reservation = ChatSendReservation::acquire_when_idle(state.inner(), conversation_id) => reservation,
     };
     if cancelled.is_cancelled() {
-        return Ok(QueuedSendOutcome::Cancelled);
+        return Ok(ImSendOutcome::Cancelled);
     }
     // Drop the IM registration before releasing the conversation reservation.
     let Some(_turn) = on_acquired() else {
-        return Ok(QueuedSendOutcome::Cancelled);
+        return Ok(ImSendOutcome::Cancelled);
     };
     let user_message_id = format!("msg_{}", Uuid::new_v4());
     let reply = send_backend_user_message(
@@ -398,16 +411,176 @@ pub(crate) async fn send_im_user_message_when_idle<T>(
         Default::default(),
     )
     .await?;
-    match queued_turn_reply(&reply, &user_message_id)? {
-        QueuedReply::Completed(completed) => Ok(QueuedSendOutcome::Sent {
-            user_message_id,
-            assistant_message_id: completed.message_id.map(str::to_owned),
+    let app = app.clone();
+    let conversation_id = conversation_id.to_owned();
+    crate::host::async_runtime::spawn_blocking(move || {
+        im_turn_outcome(&reply, &user_message_id, |id| {
+            // Home can include other IM users and the desktop owner's history.
+            if !isolated_thread {
+                return None;
+            }
+            crate::chat::artifacts::resolve(&app, &conversation_id, id).ok()
+        })
+    })
+    .await
+    .map_err(|_| "读取本轮附件失败".to_string())?
+}
+
+pub(crate) fn im_turn_outcome(
+    reply: &serde_json::Value,
+    user_message_id: &str,
+    mut resolve_presented: impl FnMut(&str) -> Option<ChatToolArtifact>,
+) -> Result<ImSendOutcome, String> {
+    use serde::Deserialize;
+    let QueuedReply::Completed(completed) = queued_turn_reply(reply, user_message_id)? else {
+        return Ok(ImSendOutcome::Interrupted);
+    };
+    // The selected assistant may have generated files without a tool event.
+    // Intermediate tool events can also belong to a discarded attempt.
+    let message = completed.message;
+    // Only first-party, successfully staged messages belong to the current
+    // user. Provider receipts, like other MCP output, are not public replies.
+    let tools = message["tool_calls"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| t["status"] == "success");
+    let user_message = |tool: &serde_json::Value| {
+        tool["name"] == "send_to_user"
+            && tool["source"] == "mcp"
+            && tool["server_id"] == crate::app_mcp::SERVER_NAME
+            && tool["structured_content"]["kivioMessage"].is_string()
+    };
+    if completed.text.trim() == crate::bots::connector::SILENT_NO_REPLY_TOKEN {
+        return Ok(ImSendOutcome::Sent {
             reply_text: completed.text.to_owned(),
-            usage: completed.usage,
-            no_change: false,
-        }),
-        QueuedReply::Interrupted => Ok(QueuedSendOutcome::Interrupted),
+            artifacts: Vec::new(),
+        });
     }
+    let presentation = |tool: &serde_json::Value| {
+        tool["name"] == "present_artifacts"
+            && tool["source"] == "native"
+            && tool["structured_content"]["type"] == "artifact_presentation"
+    };
+    let messages = std::iter::once(completed.text).chain(tools.clone().filter_map(|tool| {
+        let output = &tool["structured_content"];
+        if user_message(tool) {
+            output["kivioMessage"].as_str()
+        } else if presentation(tool) && output["mode"] == "preview" {
+            output["caption"].as_str()
+        } else {
+            None
+        }
+    }));
+    let links: Vec<_> = messages
+        .clone()
+        .flat_map(crate::im::format::reply_file_links)
+        .collect();
+    let mut presented = Vec::new();
+    for tool in tools.clone().filter(|tool| presentation(tool)) {
+        let output = &tool["structured_content"];
+        if output["type"] == "artifact_presentation" {
+            for id in output
+                .get("artifactIds")
+                .or_else(|| output.get("artifact_ids"))
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+            {
+                if output["mode"] != "prepare"
+                    || links.iter().any(|link| link.matches(Some(id), None))
+                {
+                    presented.push(id);
+                }
+            }
+        }
+    }
+    let mut artifacts = Vec::new();
+    let mut selected = std::collections::HashSet::new();
+    let mut add = |value: &serde_json::Value| {
+        if let Ok(artifact) = ChatToolArtifact::deserialize(value) {
+            if artifact
+                .id
+                .as_ref()
+                .is_none_or(|id| selected.insert(id.clone()))
+            {
+                artifacts.push(artifact);
+            }
+        }
+    };
+    for value in message["artifacts"].as_array().into_iter().flatten() {
+        add(value);
+    }
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap_or_default();
+        let canonical =
+            crate::mcp::types::canonical_tool_name(name.rsplit("__").next().unwrap_or(name));
+        let deliver = user_message(tool)
+            || (name == "mixer_generate_image" && tool["source"] == "mixer")
+            || (presentation(tool) && tool["structured_content"]["mode"] != "prepare");
+        for value in tool["artifacts"].as_array().into_iter().flatten() {
+            let id = value["id"].as_str();
+            // A read can return a previous turn's ID. An explicit presentation
+            // of it must still pass the conversation isolation check below.
+            if deliver
+                || (!matches!(canonical, "read" | "read_image")
+                    && (id.is_some_and(|id| presented.contains(&id))
+                        || links
+                            .iter()
+                            .any(|link| link.matches(id, value["path"].as_str()))))
+            {
+                add(value);
+            }
+        }
+    }
+    // Only a successful native presentation can select an existing artifact.
+    let mut missing = 0;
+    for id in presented {
+        if selected.insert(id.to_owned()) {
+            match resolve_presented(id) {
+                Some(artifact) => artifacts.push(artifact),
+                None => missing += 1,
+            }
+        }
+    }
+    if links.len() > 1 {
+        artifacts.sort_by_key(|a| {
+            links
+                .iter()
+                .position(|link| link.matches(a.id.as_deref(), a.path.as_deref()))
+                .unwrap_or(usize::MAX)
+        });
+    }
+    // Compare what the user will see, after removing internal attachment links.
+    // Keep the final answer first to preserve any prefix streamed to the chat.
+    let mut reply_text = String::new();
+    for message in messages {
+        let visible = crate::im::format::attachment_reply_text(message, &artifacts);
+        let text = visible.trim();
+        if text.is_empty()
+            || reply_text == text
+            || reply_text.split("\n\n").any(|p| p.trim() == text)
+        {
+            continue;
+        }
+        if !reply_text.is_empty() {
+            reply_text.push_str("\n\n");
+        }
+        reply_text.push_str(text);
+    }
+    if missing > 0 {
+        if !reply_text.trim().is_empty() {
+            reply_text.push_str("\n\n");
+        }
+        reply_text.push_str(&format!(
+            "有 {missing} 个附件无法在当前会话中读取，请重新生成或上传。"
+        ));
+    }
+    Ok(ImSendOutcome::Sent {
+        reply_text,
+        artifacts,
+    })
 }
 
 #[cfg(test)]
@@ -554,7 +727,7 @@ pub(crate) fn automation_turn_outcome(
 }
 
 struct QueuedCompletedMessage<'a> {
-    message_id: Option<&'a str>,
+    message: &'a serde_json::Value,
     text: &'a str,
     usage: Option<crate::chat::model::ModelUsage>,
 }
@@ -569,7 +742,7 @@ fn completed_message<'a>(
     text: &'a str,
 ) -> QueuedCompletedMessage<'a> {
     QueuedCompletedMessage {
-        message_id: message["id"].as_str(),
+        message,
         text,
         usage: serde_json::from_value(message["usage"].clone()).ok(),
     }
@@ -628,18 +801,18 @@ fn queued_turn_reply_with_selection<'a>(
         {
             continue;
         }
-        let Some(text) = message["content"]
+        let text = message["content"].as_str().unwrap_or_default();
+        let selected = message["group_id"]
             .as_str()
-            .filter(|text| !text.trim().is_empty())
-        else {
+            .is_some_and(|group| conversation["group_selections"][group] == message["id"]);
+        // A selected branch can be an image-only answer. Never substitute a
+        // different branch's text or files just because its text is nonempty.
+        if selected {
+            return Ok(QueuedReply::Completed(completed_message(message, text)));
+        }
+        if text.trim().is_empty() {
             completed_without_text.get_or_insert(message);
             continue;
-        };
-        if message["group_id"]
-            .as_str()
-            .is_some_and(|group| conversation["group_selections"][group] == message["id"])
-        {
-            return Ok(QueuedReply::Completed(completed_message(message, text)));
         }
         if first.is_none() || latest {
             first = Some(completed_message(message, text));

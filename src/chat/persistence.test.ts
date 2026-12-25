@@ -15,6 +15,7 @@ import {
   SIDEBAR_MAX_WIDTH,
   SIDEBAR_MIN_WIDTH,
 } from './persistence'
+import { selectEnvironmentView } from '../api/environmentView'
 import { decodeConversationRouteId } from './routeCodec'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn().mockResolvedValue(undefined) }))
@@ -77,6 +78,21 @@ describe('normalizeStoredChatRoute', () => {
 })
 
 describe('right dock tab persistence', () => {
+  it('restores the active tab independently for remote and primary editors', () => {
+    window.localStorage.clear()
+    try {
+      selectEnvironmentView('mac', true)
+      rememberDockTab('git')
+      selectEnvironmentView('win', false)
+      expect(getRememberedDockTab()).toBe('files')
+      rememberDockTab('tasks')
+      selectEnvironmentView('mac', true)
+      expect(getRememberedDockTab()).toBe('git')
+      selectEnvironmentView('win', false)
+      expect(getRememberedDockTab()).toBe('tasks')
+    } finally { selectEnvironmentView('', true) }
+  })
+
   it('falls back to files for the removed trajectory / Pi sessions keys', () => {
     window.localStorage.clear()
     window.localStorage.setItem('kivio-chat-dock-tab', 'trajectory')

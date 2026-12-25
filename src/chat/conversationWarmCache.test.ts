@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { createConversationWarmCache } from './conversationWarmCache'
+import { createConversationWarmCache, createConversationWindowStore } from './conversationWarmCache'
 import type { ChatHistoryCursor } from '../generated/chatProtocol'
 import type { Conversation } from './types'
 
@@ -129,4 +129,84 @@ it('bounds the combined payload including nested tool arguments and rejects a si
   remember('oversized', 13 * 1024 * 1024)
   expect((await cache.get('oversized', replayCurrent, display))?.id).toBeUndefined()
   cache.clear()
+})
+
+it('restores only a bounded, settled window from the same live session', async () => {
+  const windows = createConversationWindowStore()
+  const read = vi.fn(async (id: string) => windowFor(id))
+  const mac = windows.forEditor(1, read)
+  const win = windows.forEditor(2, read)
+  const display = vi.fn()
+  mac.retire(windowFor('same-id'))
+  expect(await win.get('same-id', replayCurrent, display)).toBeNull()
+  win.remember(windowFor('running'), undefined, () => true)
+  win.retire({ ...windowFor('full'), history_start: undefined })
+  expect(read).not.toHaveBeenCalled()
+  expect(await win.get('running', replayCurrent, display)).toBeNull()
+  expect(await win.get('full', replayCurrent, display)).toBeNull()
+  expect(display).not.toHaveBeenCalled()
+  const resume = vi.fn(replayCurrent)
+  const result = windows.forEditor(1, read).get('same-id', resume, display)
+  expect(display).toHaveBeenCalledWith(windowFor('same-id'))
+  expect((await result)?.id).toBe('same-id')
+  expect(resume).toHaveBeenCalledWith('same-id', { source: 'first', revision: 1 })
+  windows.clear()
+})
+
+it('reserves the selected device’s bytes when parking a different host with the same id', async () => {
+  const windows = createConversationWindowStore()
+  const mac = windows.forEditor(1, async id => windowFor(id))
+  const win = windows.forEditor(2, async id => windowFor(id))
+  const large = { ...windowFor('same'), title: 'x'.repeat(7 * 1024 * 1024) }
+  mac.remember(windowFor('small'))
+  mac.remember(large)
+  const selected = await mac.get('same', replayCurrent, () => win.remember({ ...large }))
+  expect(selected?.id).toBe('same')
+  expect(await win.get('same', replayCurrent, vi.fn())).toBeNull()
+  expect((await mac.get('small', replayCurrent, vi.fn()))?.id).toBe('small')
+  windows.clear()
+})
+
+it('shares four slots across 100 changes of editor and releases all timers', async () => {
+  vi.useFakeTimers()
+  const windows = createConversationWindowStore()
+  const read = vi.fn(async (id: string) => windowFor(id))
+  for (let index = 0; index < 100; index++) {
+    const scope = 1 + index % 2
+    const editor = windows.forEditor(scope, read)
+    editor.retire(windowFor(String(index)))
+    expect(vi.getTimerCount()).toBeLessThanOrEqual(4)
+  }
+  const shown = vi.fn()
+  for (let index = 0; index < 100; index++) {
+    const editor = windows.forEditor(1 + index % 2, read)
+    await editor.get(String(index), replayCurrent, shown)
+  }
+  expect(shown.mock.calls.map(([window]) => window.id)).toEqual(['96', '97', '98', '99'])
+  expect(read).not.toHaveBeenCalled()
+  windows.clear()
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it.each([50, 150, 300])('previews the right host before a simulated %i ms resume', async delay => {
+  vi.useFakeTimers()
+  const windows = createConversationWindowStore()
+  const read = vi.fn(async (id: string) => windowFor(id))
+  const mac = windows.forEditor(1, read)
+  const win = windows.forEditor(2, read)
+  mac.retire({ ...windowFor('same'), title: 'Mac' })
+  win.retire({ ...windowFor('same'), title: 'Win' })
+  const shown = vi.fn()
+  let confirmed = false
+  const restoring = windows.forEditor(2, read).get('same', async (id, after) => {
+    await new Promise(resolve => setTimeout(resolve, delay))
+    confirmed = true
+    return replayCurrent(id, after)
+  }, shown)
+  expect(shown).toHaveBeenCalledWith(expect.objectContaining({ title: 'Win' }))
+  expect(confirmed).toBe(false)
+  await vi.advanceTimersByTimeAsync(delay)
+  expect((await restoring)?.title).toBe('Win')
+  expect(confirmed).toBe(true)
+  windows.clear()
 })

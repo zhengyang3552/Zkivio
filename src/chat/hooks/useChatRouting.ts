@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react'
+import { useCallback, useLayoutEffect, useRef, useState, type MutableRefObject } from 'react'
 import {
   conversationHash,
   getRouteConversationId,
@@ -73,7 +73,9 @@ export function useChatRouting({
   const syncKnowledgeCenterRoute = useCallback(() => syncNonConversationRoute('#chat/knowledge'), [syncNonConversationRoute])
   const syncNotesRoute = useCallback(() => syncNonConversationRoute('#chat/notes'), [syncNonConversationRoute])
 
-  useEffect(() => {
+  // Start the selected thread before passive catalog reads. No network
+  // response is awaited during layout.
+  useLayoutEffect(() => {
     const loadFromRoute = () => {
       acceptedHashRef.current = window.location.hash
       const path = hashPath()

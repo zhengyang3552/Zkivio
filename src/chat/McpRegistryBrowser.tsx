@@ -24,7 +24,7 @@ import {
 
 type Props = {
   existingServers: ChatMcpServer[]
-  onInstall: (server: ChatMcpServer) => void
+  onInstall: (server: ChatMcpServer) => void | boolean | Promise<void | boolean>
 }
 
 type ConfigState = { card: McpRegistryCard; draft: McpRegistryInstallDraft; values: Record<string, string> }
@@ -57,6 +57,7 @@ export function McpRegistryBrowser({ existingServers, onInstall }: Props) {
   useEffect(() => {
     const reqId = ++reqSeq.current
     setLoading(true)
+    setLoadingMore(false)
     setLoadError('')
     setError('')
     setItems([])
@@ -98,10 +99,12 @@ export function McpRegistryBrowser({ existingServers, onInstall }: Props) {
   }, [cursor, loadingMore, source, query])
 
   const commitServer = useCallback(
-    (draft: McpRegistryInstallDraft, cardId: string) => {
+    async (draft: McpRegistryInstallDraft, cardId: string) => {
       const unique = withUniqueMcpServerId(draft, existingServers)
-      onInstall(unique.server)
+      const outcome = await onInstall(unique.server)
+      if (outcome === false) return false
       setInstalledIds((prev) => new Set(prev).add(cardId))
+      return true
     },
     [existingServers, onInstall],
   )
@@ -123,7 +126,7 @@ export function McpRegistryBrowser({ existingServers, onInstall }: Props) {
           setConfig({ card: resolved, draft, values })
           return
         }
-        commitServer(draft, card.id)
+        await commitServer(draft, card.id)
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err))
       } finally {
@@ -140,11 +143,19 @@ export function McpRegistryBrowser({ existingServers, onInstall }: Props) {
       .every((input) => (config.values[mcpRegistryConfigInputKey(input)] ?? '').trim())
   }, [config])
 
-  const submitConfig = useCallback(() => {
+  const submitConfig = useCallback(async () => {
     if (!config) return
-    const ready = applyMcpRegistryInstallConfig(config.draft, config.values)
-    commitServer(ready, config.card.id)
-    setConfig(null)
+    setBusyId(config.card.id)
+    setError('')
+    try {
+      const ready = applyMcpRegistryInstallConfig(config.draft, config.values)
+      const ok = await commitServer(ready, config.card.id)
+      if (ok) setConfig(null)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusyId(null)
+    }
   }, [config, commitServer])
 
   return (
@@ -221,7 +232,7 @@ export function McpRegistryBrowser({ existingServers, onInstall }: Props) {
                       <div className="mt-1 truncate font-mono text-[11px] text-neutral-400 dark:text-neutral-500">{card.sourceId}</div>
                     </div>
                     <div className="flex shrink-0 items-center gap-1">
-                      {card.detailUrl && (
+                      {card.detailUrl && /^https?:\/\//i.test(card.detailUrl) && (
                         <span className="opacity-0 transition-opacity duration-[var(--kv-dur-fast)] focus-within:opacity-100 group-hover:opacity-100">
                           <IconButton size="sm" variant="ghost" onClick={() => void api.openExternal(card.detailUrl!)} label={t.chatMcpHomepage}>
                             <ExternalLink size={13} />
@@ -261,7 +272,7 @@ export function McpRegistryBrowser({ existingServers, onInstall }: Props) {
                       })}
                       <div className="flex justify-end gap-2 pt-1">
                         <Button size="sm" variant="ghost" onClick={() => setConfig(null)}>{t.cancel}</Button>
-                        <Button size="sm" onClick={submitConfig} disabled={!configReady}>{t.chatMcpAdd}</Button>
+                        <Button size="sm" onClick={() => void submitConfig()} disabled={!configReady || busyId === config.card.id}>{t.chatMcpAdd}</Button>
                       </div>
                     </div>
                   )}

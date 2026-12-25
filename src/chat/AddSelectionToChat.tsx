@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { MessageCircleQuestion, TextQuote } from 'lucide-react'
 import { insertIntoComposer } from './composerInsert'
 import { canRequestDockSideAsk, requestDockSideAsk } from './dock/dockPreview'
 import { isMac } from './platform'
@@ -37,6 +38,7 @@ export function AddSelectionToChat({ containerEl, lang }: { containerEl: HTMLEle
   const stateRef = useRef(state)
   stateRef.current = state
   const barRef = useRef<HTMLDivElement>(null)
+  const [measuredWidth, setMeasuredWidth] = useState<number>(BAR_FALLBACK_WIDTH)
   const t = i18n[lang]
 
   const clearSelectionAndHide = useCallback(() => {
@@ -74,10 +76,14 @@ export function AddSelectionToChat({ containerEl, lang }: { containerEl: HTMLEle
         setState(null)
         return
       }
-      const anchor = sel.anchorNode
-      const el = anchor instanceof Element ? anchor : anchor?.parentElement ?? null
-      const inMessage = el?.closest('[data-message-id]')
-      if (!inMessage || !containerEl.contains(inMessage)) {
+      const nodeMessage = (node: Node | null): Element | null => {
+        const el = node instanceof Element ? node : node?.parentElement ?? null
+        const hit = el?.closest('[data-message-id]') ?? null
+        return hit && containerEl.contains(hit) ? hit : null
+      }
+      // 同时兼容从消息外部边缘反向拖入气泡的选区，优先取 anchor 所在消息，否则回退 focus。
+      const inMessage = nodeMessage(sel.anchorNode) ?? nodeMessage(sel.focusNode)
+      if (!inMessage) {
         setState(null)
         return
       }
@@ -131,7 +137,9 @@ export function AddSelectionToChat({ containerEl, lang }: { containerEl: HTMLEle
     }
     const onKeyDown = (event: KeyboardEvent) => {
       if (!stateRef.current) return
-      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return
+      // macOS 上仅认 Command（避免误劫持系统 Ctrl+E/Ctrl+L）；其他平台允许 Ctrl/Meta。
+      const mod = isMac ? (event.metaKey && !event.ctrlKey) : (event.ctrlKey || event.metaKey)
+      if (!mod || event.altKey || event.shiftKey) return
       const key = event.key.toLowerCase()
       if (key === 'l') {
         event.preventDefault()
@@ -163,9 +171,17 @@ export function AddSelectionToChat({ containerEl, lang }: { containerEl: HTMLEle
     }
   }, [containerEl, handleQuote, handleSideAsk])
 
+  useLayoutEffect(() => {
+    if (!state) return
+    const nextWidth = barRef.current?.offsetWidth
+    if (nextWidth && nextWidth !== measuredWidth) {
+      setMeasuredWidth(nextWidth)
+    }
+  }, [state, lang, measuredWidth])
+
   if (!state) return null
 
-  const barWidth = barRef.current?.offsetWidth || BAR_FALLBACK_WIDTH
+  const barWidth = barRef.current?.offsetWidth || measuredWidth || BAR_FALLBACK_WIDTH
   const preferredLeft = state.anchorX - 18
   const maxLeft = Math.max(VIEWPORT_MARGIN, window.innerWidth - barWidth - VIEWPORT_MARGIN)
   const left = Math.min(Math.max(VIEWPORT_MARGIN, preferredLeft), maxLeft)
@@ -194,6 +210,7 @@ export function AddSelectionToChat({ containerEl, lang }: { containerEl: HTMLEle
         aria-keyshortcuts={isMac ? 'Meta+L' : 'Control+L'}
         onClick={handleQuote}
       >
+        <TextQuote size={13} strokeWidth={1.85} className="kv-selection-bar__icon" aria-hidden="true" />
         <span className="kv-selection-bar__label">{t.chatSelectionQuote}</span>
         <kbd className="kv-selection-bar__kbd">{quoteShortcut}</kbd>
       </button>
@@ -206,6 +223,7 @@ export function AddSelectionToChat({ containerEl, lang }: { containerEl: HTMLEle
             aria-keyshortcuts={isMac ? 'Meta+E' : 'Control+E'}
             onClick={handleSideAsk}
           >
+            <MessageCircleQuestion size={13} strokeWidth={1.85} className="kv-selection-bar__icon" aria-hidden="true" />
             <span className="kv-selection-bar__label">{t.chatSelectionSideAsk}</span>
             <kbd className="kv-selection-bar__kbd">{sideAskShortcut}</kbd>
           </button>

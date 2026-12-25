@@ -1,6 +1,9 @@
 import { ErrorNotice } from '../components/AppNotice'
 import { Button } from '../components/Button'
-import { chatApi } from './api'
+import { chatApi, type ForkConversationOptions } from './api'
+import { useDockCapabilities } from './dock/useDockCapabilities'
+import { useGitBadge } from './dock/useGitBadge'
+import { ForkWorktreeContext, type ForkWorktreeConfig } from './forkWorktreeContext'
 import { notifyError } from '../components/appNoticeStore'
 import {
   memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore,
@@ -100,9 +103,10 @@ import {
 } from './messageNavigationStore'
 import { createLiveRowModel } from './liveRowModel'
 import { useLiveRowMeasurement } from './hooks/useLiveRowMeasurement'
+import { environmentReadScope, subscribeReadScope } from '../api/environmentView'
 import { useChatWidthLayout } from './hooks/useChatWidthLayout'
 import {
-  captureLiveReadingPosition, readingGroupRowKey, resolveChatReadingBlock,
+  captureLiveReadingPosition, readingGroupRowKey, readingPositionKey, resolveChatReadingBlock,
   recallChatReadingPosition, rememberChatReadingPosition, type ChatReadingBlock, type ChatReadingPosition,
 } from './chatReadingPosition'
 import { EMPTY_HISTORY_ARTIFACTS, EMPTY_HISTORY_DIRECTORY } from './conversationHistoryWindow'
@@ -162,7 +166,11 @@ export interface MessageListProps {
   onReplyWithModel?: (messageId: string, providerId: string, model: string) => Promise<void>
   sessionProviderId?: string
   sessionModel?: string
-  onForkMessage?: (messageId: string) => Promise<void>
+  onForkMessage?: (messageId: string, options?: ForkConversationOptions) => Promise<void>
+  /** 项目对话的工作目录；非空且为可写 Git 仓库时，建分支按钮提供同步创建独立工作树选项。 */
+  forkWorktreeWorkdir?: string
+  /** 多仓项目下当前选中的子仓库相对路径。 */
+  forkWorktreeRepository?: string | null
   onRewindMessage?: (messageId: string) => Promise<void>
   onDeleteMessage?: (messageId: string) => Promise<void>
   messageDeleteLabel?: string
@@ -776,10 +784,10 @@ function streamErrorDegraded(error: string, t: I18n): DegradedAnswer {
       || normalized.includes('without terminal')
       || normalized.includes('stream ended')
       ? 'timeout'
-      : normalized.includes('context') || normalized.includes('上下文')
-        ? 'context_overflow'
-        : /\brate[\s_-]*limit(?:ed|ing|s)?(?=[^a-z0-9]|$)|\bquota\b|\b429\b|too many requests|限流|配额/.test(normalized)
-          ? 'rate_limited'
+      : /\brate[\s_-]*limit(?:ed|ing|s)?(?=[^a-z0-9]|$)|\bquota\b|\b429\b|too many requests|tokens per min|限流|配额/.test(normalized)
+        ? 'rate_limited'
+        : /context(?:[ _-](?:length|window))?[ _-](?:exceeded|overflow|too long)|maximum context length|exceeds (?:the )?context window|prompt[_ ]too[_ ]long|上下文(?:长度)?(?:超出|超过|过长|超长)/.test(normalized)
+          ? 'context_overflow'
           : 'unknown'
   const reason = kind === 'timeout'
     ? t.chatMsgStreamDisconnected
@@ -1010,6 +1018,8 @@ function MessageListBase({
   sessionProviderId = '',
   sessionModel = '',
   onForkMessage,
+  forkWorktreeWorkdir = '',
+  forkWorktreeRepository = null,
   onRewindMessage,
   onDeleteMessage,
   messageDeleteLabel,
@@ -1036,6 +1046,15 @@ function MessageListBase({
   onFocusHistoryMessage,
 }: MessageListProps) {
   const delegationProjection = useDelegationProjection(conversationId ?? null)
+  const { state: forkGitState } = useGitBadge(forkWorktreeWorkdir)
+  const forkDockRights = useDockCapabilities(forkWorktreeWorkdir)
+  const forkWorktreeConfig = useMemo<ForkWorktreeConfig | null>(() => {
+    if (!forkWorktreeWorkdir || !forkDockRights.gitWrite || forkGitState?.status !== 'ready') return null
+    return {
+      dirty: forkGitState.entries.length > 0,
+      repository: forkWorktreeRepository ?? null,
+    }
+  }, [forkWorktreeWorkdir, forkDockRights.gitWrite, forkGitState, forkWorktreeRepository])
   // The turn rail reads its full directory only when the reader uses it. Keep
   // the window anchors available while a request is pending or superseded.
   const [railInterest, setRailInterest] = useState<string | null>(null)
@@ -1920,10 +1939,12 @@ function MessageListBase({
     [historyItems, settledTimeline],
   )
   const hasWideGroups = multiAnswerViewMode === 'columns' && (Boolean(liveGroup) || hasHistoryGroup)
-  const layoutKey = `${conversationId ?? 'empty'}:${contentWidth}:${multiAnswerViewMode}`
+  const readingScope = useSyncExternalStore(subscribeReadScope, environmentReadScope)
+  const readingKey = conversationId ? readingPositionKey(conversationId, readingScope) : null
+  const layoutKey = `${readingKey ?? 'empty'}:${contentWidth}:${multiAnswerViewMode}`
   const rememberedReadingPosition = useMemo(
-    () => conversationId ? recallChatReadingPosition(conversationId) : null,
-    [conversationId],
+    () => conversationId ? recallChatReadingPosition(conversationId, readingScope) : null,
+    [conversationId, readingScope],
   )
   const animateLiveEntrance = !liveItem || rememberedReadingPosition?.following !== false
     || rememberedReadingPosition.rowKey !== readingRowKey(liveItem)
@@ -2031,8 +2052,8 @@ function MessageListBase({
     }
   }, [])
   const initialMeasurementsCache = useMemo(
-    () => restoreMeasurementSnapshot(conversationId, layoutKey, measurementRevision),
-    [conversationId, layoutKey, measurementRevision],
+    () => restoreMeasurementSnapshot(readingKey, layoutKey, measurementRevision),
+    [readingKey, layoutKey, measurementRevision],
   )
   // Start the first virtual range at the reading position. Mounting the top
   // of a long history just to unmount it when the viewport attaches parses
@@ -2375,10 +2396,10 @@ function MessageListBase({
           rowOffset: anchor ? scrollTop - anchor.start : 0,
           scrollTop,
           layoutKey,
-        })
+        }, readingScope)
       }
       saveMeasurementSnapshot(
-        conversationId,
+        readingKey,
         layoutKey,
         measurementRevision,
         virtualizer.takeSnapshot(),
@@ -4042,6 +4063,7 @@ function MessageListBase({
         <ScrollFollowingContext.Provider value={followContext}>
         <OpenDelegatedConversation.Provider value={onOpenConversation}>
         <DelegationProjectionContext.Provider value={delegationProjection}>
+        <ForkWorktreeContext.Provider value={forkWorktreeConfig}>
         <BotDirectReceiptOwners.Provider value={botDirectReceiptOwners}>
         <BotDirectReplyTargets.Provider value={botDirectReplyTargets}>
         <BotWorkRequestTargets.Provider value={botWorkRequestTargets}>
@@ -4056,6 +4078,7 @@ function MessageListBase({
         </BotWorkRequestTargets.Provider>
         </BotDirectReplyTargets.Provider>
         </BotDirectReceiptOwners.Provider>
+        </ForkWorktreeContext.Provider>
         </DelegationProjectionContext.Provider>
         </OpenDelegatedConversation.Provider>
         </ScrollFollowingContext.Provider>

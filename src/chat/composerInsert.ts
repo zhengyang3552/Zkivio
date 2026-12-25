@@ -15,8 +15,11 @@ export function onComposerInsert(cb: Listener): () => void {
   }
 }
 
-export function insertIntoComposer(text: string): void {
-  listeners[listeners.length - 1]?.(text)
+export function insertIntoComposer(text: string): boolean {
+  const target = listeners[listeners.length - 1]
+  if (!target) return false
+  target(text)
+  return true
 }
 
 // 文本直插信道（Right Dock「插入 @ 引用」等）：与上面的引用卡片信道并列，

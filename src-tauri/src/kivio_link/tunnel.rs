@@ -18,9 +18,11 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::Utc;
 use futures::{SinkExt, StreamExt};
 use parking_lot::Mutex;
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as WsMessage};
 use tokio_util::sync::CancellationToken;
 use tower_service::Service;
@@ -43,6 +45,9 @@ pub const UPDATE_RESTART_MARKER_FILE: &str = "update_restart.json";
 pub const RELAY_CLIENTS_DIR: &str = "relay-clients";
 pub const UPDATE_RESTART_TTL_MS: i64 = 60_000;
 pub const INITIAL_TUNNEL_STREAM_WINDOW: u32 = 262_144;
+const TUNNEL_HEARTBEAT: Duration = Duration::from_secs(25);
+const TUNNEL_IDLE_LIMIT: Duration = TUNNEL_HEARTBEAT.saturating_mul(3);
+const TUNNEL_HANDSHAKE_LIMIT: Duration = Duration::from_secs(15);
 
 /// Marker extension injected on HTTP requests dispatched in-process from the authenticated
 /// outbound `Kivio Link` reverse tunnel so `server.rs` trusts `X-Kivio-Original-Url` /
@@ -63,6 +68,8 @@ pub enum TunnelFrame {
         environment_id: String,
         generation: i64,
         initial_stream_window: u32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        response_flow_control: bool,
     },
     #[serde(rename_all = "camelCase")]
     Ping { seq: u64, sent_at_ms: i64 },
@@ -217,15 +224,22 @@ impl TunnelFrame {
                 environment_id,
                 generation,
                 initial_stream_window,
+                response_flow_control,
             } => (
                 1,
                 0,
-                json!({
-                    "protocolVersion": protocol_version,
-                    "environmentId": environment_id,
-                    "generation": generation,
-                    "initialStreamWindow": initial_stream_window,
-                }),
+                {
+                    let mut hello = json!({
+                        "protocolVersion": protocol_version,
+                        "environmentId": environment_id,
+                        "generation": generation,
+                        "initialStreamWindow": initial_stream_window,
+                    });
+                    if *response_flow_control {
+                        hello["responseFlowControl"] = json!(true);
+                    }
+                    hello
+                },
                 Vec::new(),
             ),
             Self::Ping { seq, sent_at_ms } => (
@@ -411,6 +425,7 @@ impl TunnelFrame {
                 protocol_version: meta["protocolVersion"].as_u64().unwrap_or(1) as u32,
                 environment_id: str_field("environmentId"),
                 generation: meta["generation"].as_i64().unwrap_or(0),
+                response_flow_control: meta["responseFlowControl"].as_bool().unwrap_or(false),
                 initial_stream_window: meta["initialStreamWindow"]
                     .as_u64()
                     .unwrap_or(INITIAL_TUNNEL_STREAM_WINDOW as u64)
@@ -927,6 +942,27 @@ struct RelayMintRequestClaims {
 }
 
 #[derive(Default)]
+struct TunnelRetry {
+    failures: u8,
+}
+
+impl TunnelRetry {
+    fn next_delay(&mut self) -> Duration {
+        let ceiling = Duration::from_secs((1u64 << self.failures.min(5)).min(30));
+        self.failures = self.failures.saturating_add(1);
+        rand::thread_rng().gen_range(ceiling / 2..=ceiling)
+    }
+
+    // An immediate upgrade/close loop must still back off. Only a peer that
+    // keeps exchanging frames for a heartbeat earns a fresh retry budget.
+    fn received(&mut self, connected_at: Instant) {
+        if self.failures > 0 && connected_at.elapsed() >= TUNNEL_HEARTBEAT {
+            self.failures = 0;
+        }
+    }
+}
+
+#[derive(Default)]
 struct ConnectorRuntime {
     tunnel_connected: bool,
     tunnel_generation: Option<i64>,
@@ -1033,7 +1069,9 @@ impl KivioLinkHostConnector {
         if let Some(cancel) = cancel {
             cancel.cancel();
         }
-        self.runtime.lock().tunnel_connected = false;
+        let mut rt = self.runtime.lock();
+        rt.tunnel_connected = false;
+        rt.tunnel_generation = None;
     }
 
     pub fn snapshot(&self) -> KivioLinkHostSnapshot {
@@ -1305,10 +1343,7 @@ impl KivioLinkHostConnector {
                 input.cloud_token.as_deref(),
                 Some(self.descriptor_service.environment_id()),
             ) {
-                let client = reqwest::Client::builder()
-                    .timeout(Duration::from_secs(10))
-                    .build()
-                    .ok();
+                let client = build_relay_http_client(&prev.relay_url, Duration::from_secs(10)).ok();
                 if let Some(client) = client {
                     let _ = client
                         .delete(format!(
@@ -1621,13 +1656,14 @@ impl KivioLinkHostConnector {
         if !local && target.scheme() != "https" {
             return None;
         }
-        let mut builder = reqwest::Client::builder()
-            .timeout(Duration::from_secs(12))
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never());
-        if local {
-            builder = builder.no_proxy();
+        let builder = if local {
+            reqwest::Client::builder().no_proxy()
+        } else {
+            crate::network_proxy::client_builder()
         }
+        .timeout(Duration::from_secs(12))
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never());
         Some(
             builder
                 .build()
@@ -1766,7 +1802,7 @@ impl KivioLinkHostConnector {
             }
         };
         let mut rx = self.reconcile_tx.subscribe();
-        let mut backoff = Duration::from_secs(1);
+        let mut retry = TunnelRetry::default();
 
         loop {
             if cancel.is_cancelled() {
@@ -1786,7 +1822,7 @@ impl KivioLinkHostConnector {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
                     _ = rx.changed() => {
-                        backoff = Duration::from_secs(1);
+                        retry = TunnelRetry::default();
                         continue;
                     }
                 }
@@ -1799,7 +1835,7 @@ impl KivioLinkHostConnector {
                         Ok(Some(linked_cfg)) => {
                             let _ = self.save_config(linked_cfg);
                             self.notify_snapshot_changed();
-                            backoff = Duration::from_secs(1);
+                            retry = TunnelRetry::default();
                             continue;
                         }
                         Ok(None) => {}
@@ -1821,28 +1857,31 @@ impl KivioLinkHostConnector {
                 }
             }
 
-            // 2. Connect outbound multiplexed reverse tunnel!
-            match self.run_single_tunnel_session(&cfg, &cancel, &mut rx).await {
-                Ok(()) => {
-                    backoff = Duration::from_secs(1);
-                }
-                Err(err) => {
-                    {
-                        let mut rt = self.runtime.lock();
-                        rt.tunnel_connected = false;
-                        rt.last_error = Some(err);
-                    }
-                    self.notify_snapshot_changed();
-                    tokio::select! {
-                        _ = cancel.cancelled() => break,
-                        _ = rx.changed() => {
-                            backoff = Duration::from_secs(1);
-                        }
-                        _ = tokio::time::sleep(backoff) => {
-                            backoff = (backoff * 2).min(Duration::from_secs(30));
-                        }
-                    }
-                }
+            // A config change or shutdown interrupts the entire attempt, including
+            // DNS, the handshake and blocked writes. Dropping the session also
+            // releases per-stream response windows.
+            let result = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                _ = rx.changed() => Ok(()),
+                result = self.run_single_tunnel_session(&cfg, &mut retry) => result,
+            };
+            let failed = result.is_err();
+            {
+                let mut rt = self.runtime.lock();
+                rt.tunnel_connected = false;
+                rt.tunnel_generation = None;
+                rt.last_error = result.err();
+            }
+            self.notify_snapshot_changed();
+            if !failed {
+                retry = TunnelRetry::default();
+                continue;
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = rx.changed() => retry = TunnelRetry::default(),
+                _ = tokio::time::sleep(retry.next_delay()) => {}
             }
         }
         self.runtime.lock().tunnel_connected = false;
@@ -1920,8 +1959,7 @@ impl KivioLinkHostConnector {
     async fn run_single_tunnel_session(
         &self,
         cfg: &StoredCloudLinkConfig,
-        cancel: &CancellationToken,
-        reconcile_rx: &mut watch::Receiver<u64>,
+        retry: &mut TunnelRetry,
     ) -> Result<(), String> {
         let Some(cred) = cfg.environment_credential.as_deref() else {
             return Ok(());
@@ -1966,17 +2004,49 @@ impl KivioLinkHostConnector {
                 .map_err(|_| "invalid tunnel proof header".to_owned())?,
         );
 
-        let (ws_stream, _) = tokio::time::timeout(
-            Duration::from_secs(15),
-            tokio_tungstenite::connect_async(request),
-        )
-        .await
-        .map_err(|_| format!("connect timeout to {ws_url}"))?
-        .map_err(|e| format!("tunnel connect failed: {e}"))?;
+        // The HTTP upgrade alone does not prove that this relay has accepted
+        // the correct environment or negotiated the response window.
+        let (ws_sink, mut ws_source, generation, initial) =
+            tokio::time::timeout(TUNNEL_HANDSHAKE_LIMIT, async {
+                let (socket, _) = crate::network_proxy::connect_websocket(request)
+                    .await
+                    .map_err(|err| format!("tunnel connect failed: {err}"))?;
+                let (mut sink, mut source) = socket.split();
+                send_tunnel_frame(
+                    &mut sink,
+                    &TunnelFrame::Hello {
+                        protocol_version: 1,
+                        environment_id: env_id.clone(),
+                        generation: 0,
+                        initial_stream_window: INITIAL_TUNNEL_STREAM_WINDOW,
+                        response_flow_control: true,
+                    },
+                )
+                .await?;
+                let TunnelFrame::Hello {
+                    protocol_version: 1,
+                    environment_id,
+                    generation,
+                    initial_stream_window,
+                    response_flow_control,
+                } = read_tunnel_frame(&mut source).await?
+                else {
+                    return Err("expected tunnel hello".to_string());
+                };
+                if environment_id != env_id {
+                    return Err("unexpected tunnel environment".to_string());
+                }
+                let initial = response_flow_control.then_some(initial_stream_window.max(1));
+                Ok((sink, source, generation, initial))
+            })
+            .await
+            .map_err(|_| "tunnel handshake timed out".to_string())??;
+        let connected_at = Instant::now();
 
         let (router, local_ws_port, internal_ws_secret) = {
             let mut rt = self.runtime.lock();
             rt.tunnel_connected = true;
+            rt.tunnel_generation = Some(generation);
             rt.last_error = None;
             (
                 rt.local_router.clone(),
@@ -2007,172 +2077,211 @@ impl KivioLinkHostConnector {
             });
         }
 
-        let (mut ws_sink, mut ws_source) = ws_stream.split();
-        let (out_tx, mut out_rx) = mpsc::channel::<TunnelFrame>(256);
-
-        send_tunnel_frame(
-            &mut ws_sink,
-            &TunnelFrame::Hello {
-                protocol_version: 1,
-                environment_id: env_id.clone(),
-                generation: 0,
-                initial_stream_window: INITIAL_TUNNEL_STREAM_WINDOW,
-            },
-        )
-        .await?;
-
-        let mut http_streams: HashMap<u32, PendingInboundHttp> = HashMap::new();
-        let mut ws_streams: HashMap<u32, mpsc::Sender<TunnelFrame>> = HashMap::new();
-        let mut ping_seq = 0u64;
-        let mut ping_interval = tokio::time::interval(Duration::from_secs(25));
-        ping_interval.tick().await;
-
-        let res = loop {
-            tokio::select! {
-                _ = cancel.cancelled() => break Ok(()),
-                _ = reconcile_rx.changed() => break Ok(()),
-                _ = ping_interval.tick() => {
-                    ping_seq += 1;
-                    let frame = TunnelFrame::Ping {
-                        seq: ping_seq,
-                        sent_at_ms: Utc::now().timestamp_millis(),
-                    };
-                    if send_tunnel_frame(&mut ws_sink, &frame).await.is_err() {
-                        break Err("tunnel ping write failed".into());
-                    }
-                }
-                Some(out_frame) = out_rx.recv() => {
-                    if send_tunnel_frame(&mut ws_sink, &out_frame).await.is_err() {
-                        break Err("tunnel outbound frame write failed".into());
-                    }
-                }
-                incoming = ws_source.next() => {
-                    let Some(msg) = incoming else {
-                        break Err("tunnel socket EOF".into());
-                    };
-                    let msg = msg.map_err(|e| format!("tunnel read error: {e}"))?;
-                    let Some(frame) = TunnelFrame::decode_ws_message(&msg)? else {
-                        continue;
-                    };
-                    match frame {
-                        TunnelFrame::Hello { generation, .. } => {
-                            self.runtime.lock().tunnel_generation = Some(generation);
-                        }
-                        TunnelFrame::Ping { seq, sent_at_ms } => {
-                            let _ = out_tx.try_send(TunnelFrame::Pong {
+        let (out_tx, out_rx) = mpsc::channel::<TunnelFrame>(256);
+        let responses = Mutex::new(ResponseWindows {
+            initial,
+            ..Default::default()
+        });
+        // Read and write concurrently. A slow upload must not hide peer activity,
+        // credit updates or a reset for a different stream.
+        let reader = async {
+            let mut http_streams: HashMap<u32, PendingInboundHttp> = HashMap::new();
+            let mut ws_streams: HashMap<u32, mpsc::Sender<TunnelFrame>> = HashMap::new();
+            loop {
+                let frame = read_tunnel_frame(&mut ws_source).await?;
+                retry.received(connected_at);
+                match frame {
+                    TunnelFrame::Ping { seq, sent_at_ms } => {
+                        out_tx
+                            .send(TunnelFrame::Pong {
                                 seq,
                                 sent_at_ms,
                                 echoed_at_ms: Some(Utc::now().timestamp_millis()),
-                            });
-                        }
-                        TunnelFrame::Pong { .. } | TunnelFrame::StreamWindowUpdate { .. } => {}
-                        TunnelFrame::HttpRequestStart {
-                            stream_id,
+                            })
+                            .await
+                            .map_err(|_| "tunnel writer stopped")?;
+                    }
+                    TunnelFrame::Pong { .. } => {}
+                    TunnelFrame::StreamWindowUpdate {
+                        stream_id,
+                        delta_bytes,
+                    } => {
+                        responses.lock().replenish(stream_id, delta_bytes);
+                    }
+                    TunnelFrame::HttpRequestStart {
+                        stream_id,
+                        method,
+                        path_and_query,
+                        headers,
+                        end_stream,
+                    } => {
+                        let request = PendingInboundHttp {
                             method,
                             path_and_query,
                             headers,
-                            end_stream,
-                        } => {
+                            body: Vec::new(),
+                        };
+                        if end_stream {
+                            spawn_local_http_forward(
+                                router.clone(),
+                                out_tx.clone(),
+                                stream_id,
+                                request,
+                                responses.lock().open(stream_id),
+                            );
+                        } else {
+                            http_streams.insert(stream_id, request);
+                        }
+                    }
+                    TunnelFrame::HttpRequestBody {
+                        stream_id,
+                        end_stream,
+                        ..
+                    } => {
+                        let chunk = frame.payload_bytes()?;
+                        if !chunk.is_empty() {
+                            out_tx
+                                .send(TunnelFrame::StreamWindowUpdate {
+                                    stream_id,
+                                    delta_bytes: chunk.len() as u32,
+                                })
+                                .await
+                                .map_err(|_| "tunnel writer stopped")?;
+                        }
+                        if let Some(mut pending) = http_streams.remove(&stream_id) {
+                            pending.body.extend_from_slice(&chunk);
                             if end_stream {
                                 spawn_local_http_forward(
                                     router.clone(),
                                     out_tx.clone(),
                                     stream_id,
-                                    method,
-                                    path_and_query,
-                                    headers,
-                                    Vec::new(),
+                                    pending,
+                                    responses.lock().open(stream_id),
                                 );
                             } else {
-                                http_streams.insert(
-                                    stream_id,
-                                    PendingInboundHttp {
-                                        method,
-                                        path_and_query,
-                                        headers,
-                                        body: Vec::new(),
-                                    },
-                                );
+                                http_streams.insert(stream_id, pending);
                             }
                         }
-                        TunnelFrame::HttpRequestBody {
-                            stream_id,
-                            end_stream,
-                            ..
-                        } => {
-                            let chunk = frame.payload_bytes()?;
-                            if !chunk.is_empty() {
-                                let _ = out_tx.try_send(TunnelFrame::StreamWindowUpdate {
-                                    stream_id,
-                                    delta_bytes: chunk.len() as u32,
-                                });
-                            }
-                            if let Some(mut pending) = http_streams.remove(&stream_id) {
-                                pending.body.extend_from_slice(&chunk);
-                                if end_stream {
-                                    spawn_local_http_forward(
-                                        router.clone(),
-                                        out_tx.clone(),
-                                        stream_id,
-                                        pending.method,
-                                        pending.path_and_query,
-                                        pending.headers,
-                                        pending.body,
-                                    );
-                                } else {
-                                    http_streams.insert(stream_id, pending);
-                                }
-                            }
-                        }
-                        TunnelFrame::WsOpen {
+                    }
+                    TunnelFrame::WsOpen {
+                        stream_id,
+                        path_and_query,
+                        headers,
+                        subprotocols,
+                    } => {
+                        let (stream_tx, stream_rx) = mpsc::channel(128);
+                        ws_streams.insert(stream_id, stream_tx);
+                        spawn_local_ws_forward(
+                            local_ws_port,
+                            internal_ws_secret.clone(),
+                            out_tx.clone(),
+                            stream_rx,
                             stream_id,
                             path_and_query,
                             headers,
                             subprotocols,
-                        } => {
-                            let (stream_tx, stream_rx) = mpsc::channel(128);
-                            ws_streams.insert(stream_id, stream_tx);
-                            spawn_local_ws_forward(
-                                local_ws_port,
-                                internal_ws_secret.clone(),
-                                out_tx.clone(),
-                                stream_rx,
-                                stream_id,
-                                path_and_query,
-                                headers,
-                                subprotocols,
-                            );
-                        }
-                        TunnelFrame::WsFrame { stream_id, .. } => {
-                            if let Some(tx) = ws_streams.get(&stream_id) {
-                                let len = frame.payload_bytes().map(|b| b.len()).unwrap_or(0);
-                                if len > 0 {
-                                    let _ = out_tx.try_send(TunnelFrame::StreamWindowUpdate {
+                        );
+                    }
+                    TunnelFrame::WsFrame { stream_id, .. } => {
+                        if let Some(tx) = ws_streams.get(&stream_id) {
+                            let len = frame.payload_bytes()?.len();
+                            // A stopped local consumer must not stall every other stream.
+                            if tx.try_send(frame).is_err() {
+                                ws_streams.remove(&stream_id);
+                                out_tx
+                                    .send(TunnelFrame::StreamReset {
+                                        stream_id,
+                                        reason: "local_websocket_unavailable".into(),
+                                    })
+                                    .await
+                                    .map_err(|_| "tunnel writer stopped")?;
+                            } else if len > 0 {
+                                out_tx
+                                    .send(TunnelFrame::StreamWindowUpdate {
                                         stream_id,
                                         delta_bytes: len as u32,
-                                    });
-                                }
-                                let _ = tx.send(frame).await;
+                                    })
+                                    .await
+                                    .map_err(|_| "tunnel writer stopped")?;
                             }
                         }
-                        TunnelFrame::WsClose { stream_id, .. } => {
-                            if let Some(tx) = ws_streams.remove(&stream_id) {
-                                let _ = tx.send(frame).await;
-                            }
-                        }
-                        TunnelFrame::StreamReset { stream_id, .. } => {
-                            http_streams.remove(&stream_id);
-                            ws_streams.remove(&stream_id);
-                        }
-                        _ => {}
                     }
+                    TunnelFrame::WsClose { stream_id, .. } => {
+                        ws_streams.remove(&stream_id);
+                    }
+                    TunnelFrame::StreamReset { stream_id, .. } => {
+                        http_streams.remove(&stream_id);
+                        responses.lock().active.remove(&stream_id);
+                        ws_streams.remove(&stream_id);
+                    }
+                    _ => {}
                 }
             }
         };
+        tokio::select! {
+            result = write_tunnel_frames(ws_sink, out_rx, &responses) => result,
+            result = reader => result,
+        }
+    }
+}
 
-        self.runtime.lock().tunnel_connected = false;
-        self.notify_snapshot_changed();
-        res
+async fn read_tunnel_frame<S>(source: &mut S) -> Result<TunnelFrame, String>
+where
+    S: futures::Stream<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    tokio::time::timeout(TUNNEL_IDLE_LIMIT, async {
+        while let Some(msg) = source.next().await {
+            let msg = msg.map_err(|err| format!("tunnel read error: {err}"))?;
+            if let Some(frame) = TunnelFrame::decode_ws_message(&msg)? {
+                return Ok(frame);
+            }
+        }
+        Err("tunnel socket EOF".to_owned())
+    })
+    .await
+    .map_err(|_| "tunnel heartbeat timed out".to_owned())?
+}
+
+async fn write_tunnel_frames<S>(
+    mut sink: S,
+    mut out_rx: mpsc::Receiver<TunnelFrame>,
+    responses: &Mutex<ResponseWindows>,
+) -> Result<(), String>
+where
+    S: futures::Sink<WsMessage> + Unpin,
+    S::Error: std::fmt::Display,
+{
+    let mut seq = 0;
+    let mut ping = tokio::time::interval_at(Instant::now() + TUNNEL_HEARTBEAT, TUNNEL_HEARTBEAT);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        let frame = tokio::select! {
+            _ = ping.tick() => {
+                seq += 1;
+                TunnelFrame::Ping { seq, sent_at_ms: Utc::now().timestamp_millis() }
+            }
+            next = out_rx.recv() => match next {
+                Some(frame) => frame,
+                None => return Ok(()),
+            },
+        };
+        match &frame {
+            TunnelFrame::HttpResponseStart {
+                stream_id,
+                end_stream: true,
+                ..
+            }
+            | TunnelFrame::HttpResponseBody {
+                stream_id,
+                end_stream: true,
+                ..
+            }
+            | TunnelFrame::StreamReset { stream_id, .. } => {
+                responses.lock().active.remove(stream_id);
+            }
+            _ => {}
+        }
+        send_tunnel_frame(&mut sink, &frame).await?;
     }
 }
 
@@ -2189,21 +2298,26 @@ where
     S::Error: std::fmt::Display,
 {
     let bin = frame.encode_binary()?;
-    sink.send(WsMessage::Binary(bin.into()))
+    tokio::time::timeout(TUNNEL_IDLE_LIMIT, sink.send(WsMessage::Binary(bin.into())))
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|_| "tunnel write timed out".to_owned())?
+        .map_err(|e| format!("tunnel write failed: {e}"))
 }
 
 fn spawn_local_http_forward(
     mut router: Router,
     out_tx: mpsc::Sender<TunnelFrame>,
     stream_id: u32,
-    method: String,
-    path_and_query: String,
-    headers: Vec<[String; 2]>,
-    body_bytes: Vec<u8>,
+    request: PendingInboundHttp,
+    credit: watch::Receiver<u64>,
 ) {
     tokio::spawn(async move {
+        let PendingInboundHttp {
+            method,
+            path_and_query,
+            headers,
+            body: body_bytes,
+        } = request;
         let path = if path_and_query.starts_with('/') {
             path_and_query
         } else {
@@ -2237,91 +2351,127 @@ fn spawn_local_http_forward(
             Err(infallible) => match infallible {},
         };
 
-        let status = resp.status().as_u16();
-        let resp_headers: Vec<[String; 2]> = resp
-            .headers()
-            .iter()
-            .filter_map(|(k, v)| Some([k.as_str().to_owned(), v.to_str().ok()?.to_owned()]))
-            .collect();
-
-        let mut body_stream = resp.into_body().into_data_stream();
-        let first_chunk = body_stream.next().await;
-        match first_chunk {
-            None => {
-                let _ = out_tx
-                    .send(TunnelFrame::HttpResponseStart {
-                        stream_id,
-                        status,
-                        headers: resp_headers,
-                        end_stream: true,
-                    })
-                    .await;
-            }
-            Some(Ok(first_bytes)) => {
-                let _ = out_tx
-                    .send(TunnelFrame::HttpResponseStart {
-                        stream_id,
-                        status,
-                        headers: resp_headers,
-                        end_stream: false,
-                    })
-                    .await;
-                let mut prev = first_bytes.to_vec();
-                while let Some(next_item) = body_stream.next().await {
-                    match next_item {
-                        Ok(next_bytes) => {
-                            if !prev.is_empty() {
-                                for piece in prev.chunks(64 * 1024) {
-                                    if out_tx
-                                        .send(TunnelFrame::http_response_body(
-                                            stream_id,
-                                            piece.to_vec(),
-                                            false,
-                                        ))
-                                        .await
-                                        .is_err()
-                                    {
-                                        return;
-                                    }
-                                }
-                            }
-                            prev = next_bytes.to_vec();
-                        }
-                        Err(_) => break,
-                    }
-                }
-                let chunks: Vec<&[u8]> = if prev.is_empty() {
-                    vec![&[]]
-                } else {
-                    prev.chunks(64 * 1024).collect()
-                };
-                let last_idx = chunks.len() - 1;
-                for (idx, piece) in chunks.into_iter().enumerate() {
-                    if out_tx
-                        .send(TunnelFrame::http_response_body(
-                            stream_id,
-                            piece.to_vec(),
-                            idx == last_idx,
-                        ))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-            }
-            Some(Err(_)) => {
-                let _ = out_tx
-                    .send(TunnelFrame::HttpResponseStart {
-                        stream_id,
-                        status: 502,
-                        headers: vec![],
-                        end_stream: true,
-                    })
-                    .await;
-            }
+        // A reset cancels delivery, never the already-dispatched command.
+        // In particular, the host must finish recording write receipts.
+        let mut lifetime = credit.clone();
+        tokio::select! {
+            biased;
+            _ = lifetime.wait_for(|_| false) => {}
+            _ = forward_http_response(resp, out_tx, stream_id, credit) => {}
         }
     });
+}
+
+// Cumulative byte allowance. A dropped sender means a reset or tunnel loss.
+// Older relays can lose updates, so require an explicit opt-in from Hello.
+#[derive(Default)]
+struct ResponseWindows {
+    initial: Option<u32>,
+    active: HashMap<u32, watch::Sender<u64>>,
+}
+
+impl ResponseWindows {
+    fn open(&mut self, id: u32) -> watch::Receiver<u64> {
+        let (tx, rx) = watch::channel(self.initial.map_or(u64::MAX, u64::from));
+        self.active.insert(id, tx);
+        rx
+    }
+
+    fn replenish(&self, id: u32, bytes: u32) {
+        if let Some(tx) = self.active.get(&id) {
+            tx.send_modify(|total| *total = total.saturating_add(u64::from(bytes)));
+        }
+    }
+}
+
+async fn forward_http_response(
+    resp: axum::response::Response,
+    out: mpsc::Sender<TunnelFrame>,
+    stream_id: u32,
+    mut credit: watch::Receiver<u64>,
+) {
+    use axum::body::HttpBody;
+    use http_body_util::BodyExt;
+
+    let (parts, mut body) = resp.into_parts();
+    let headers = parts
+        .headers
+        .iter()
+        .filter_map(|(k, v)| Some([k.as_str().to_owned(), v.to_str().ok()?.to_owned()]))
+        .collect();
+    let empty = body.is_end_stream();
+    if out
+        .send(TunnelFrame::HttpResponseStart {
+            stream_id,
+            status: parts.status.as_u16(),
+            headers,
+            end_stream: empty,
+        })
+        .await
+        .is_err()
+        || empty
+    {
+        return;
+    }
+
+    let mut sent = 0u64;
+    while let Some(frame) = body.frame().await {
+        let Ok(frame) = frame else {
+            let _ = out
+                .send(TunnelFrame::StreamReset {
+                    stream_id,
+                    reason: "response_read_failed".into(),
+                })
+                .await;
+            return;
+        };
+        let Ok(mut data) = frame.into_data() else {
+            continue;
+        };
+        while !data.is_empty() {
+            let ready = tokio::time::timeout(
+                Duration::from_secs(60),
+                credit.wait_for(|total| *total > sent),
+            )
+            .await
+            .map(|result| result.map(|total| *total));
+            let allowance = match ready {
+                Ok(Ok(total)) => total - sent,
+                Ok(Err(_)) => return,
+                Err(_) => {
+                    let _ = out
+                        .send(TunnelFrame::StreamReset {
+                            stream_id,
+                            reason: "response_window_timeout".into(),
+                        })
+                        .await;
+                    return;
+                }
+            };
+            let len = data.len().min(allowance.min(64 * 1024) as usize);
+            let piece = data.split_to(len);
+            let end_stream = data.is_empty() && body.is_end_stream();
+            // The outbound socket always uses binary framing. Avoid making
+            // a second, base64-encoded copy of every response chunk.
+            if out
+                .send(TunnelFrame::HttpResponseBody {
+                    stream_id,
+                    raw_bytes: Some(piece.to_vec()),
+                    data_base64: String::new(),
+                    end_stream,
+                })
+                .await
+                .is_err()
+                || end_stream
+            {
+                return;
+            }
+            sent += len as u64;
+        }
+    }
+    let _ = out
+        .send(TunnelFrame::http_response_body(stream_id, Vec::new(), true))
+        .await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2417,8 +2567,10 @@ fn spawn_local_ws_forward(
                 let (mut local_sink, mut local_source) = local_ws.split();
                 loop {
                     tokio::select! {
-                        Some(frame) = in_rx.recv() => match frame {
-                            TunnelFrame::WsFrame { ref frame_kind, .. } => {
+                        _ = out_tx.closed() => break,
+                        next = in_rx.recv() => match next {
+                            Some(frame) => {
+                                let TunnelFrame::WsFrame { ref frame_kind, .. } = frame else { continue };
                                 let Ok(bytes) = frame.payload_bytes() else { break };
                                 let msg = match frame_kind.as_str() {
                                     "text" => match String::from_utf8(bytes) {
@@ -2433,11 +2585,10 @@ fn spawn_local_ws_forward(
                                     break;
                                 }
                             }
-                            TunnelFrame::WsClose { .. } => {
+                            None => {
                                 let _ = local_sink.send(WsMessage::Close(None)).await;
                                 break;
                             }
-                            _ => {}
                         },
                         local_msg = local_source.next() => match local_msg {
                             Some(Ok(WsMessage::Text(text))) => {
@@ -2513,10 +2664,12 @@ fn build_relay_http_client(base_url: &str, timeout: Duration) -> Result<reqwest:
         || lower.starts_with("https://localhost")
         || lower.starts_with("http://[::1]")
         || lower.starts_with("https://[::1]");
-    let mut builder = reqwest::Client::builder().timeout(timeout);
-    if is_loopback {
-        builder = builder.no_proxy();
+    let builder = if is_loopback {
+        reqwest::Client::builder().no_proxy()
+    } else {
+        crate::network_proxy::client_builder()
     }
+    .timeout(timeout);
     builder
         .build()
         .map_err(|e| format!("build HTTP client: {e}"))
@@ -2604,6 +2757,185 @@ fn _keep_descriptor_import(_: &ExecutionEnvironmentDescriptor) {}
 mod tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn only_a_healthy_connection_resets_the_capped_retry_delay() {
+        let mut retry = TunnelRetry::default();
+        for cap_secs in [1, 2, 4, 8, 16, 30, 30] {
+            let cap = Duration::from_secs(cap_secs);
+            assert!((cap / 2..=cap).contains(&retry.next_delay()));
+            // Repeated brief connections must not defeat exponential backoff.
+            let connected_at = Instant::now();
+            tokio::time::advance(Duration::from_secs(2)).await;
+            retry.received(connected_at);
+        }
+        let connected_at = Instant::now();
+        tokio::time::advance(Duration::from_secs(25)).await;
+        retry.received(connected_at);
+        assert!((Duration::from_millis(500)..=Duration::from_secs(1)).contains(&retry.next_delay()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn blocked_tunnel_writer_expires_even_when_the_reader_is_busy() {
+        let mut sink = Box::pin(futures::sink::unfold((), |_, _: WsMessage| {
+            std::future::pending::<Result<(), String>>()
+        }));
+        let start = Instant::now();
+        let err = send_tunnel_frame(
+            &mut sink,
+            &TunnelFrame::Ping {
+                seq: 1,
+                sent_at_ms: 0,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "tunnel write timed out");
+        assert_eq!(start.elapsed(), Duration::from_secs(75));
+    }
+
+    #[tokio::test]
+    async fn silent_relay_expires_even_when_host_can_still_write_pings() {
+        let dir = tempfile::tempdir().unwrap();
+        let desc = Arc::new(
+            EnvironmentDescriptorService::new(dir.path().to_path_buf(), "Test host".into())
+                .unwrap(),
+        );
+        let auth = Arc::new(EnvironmentAuthStore::load_or_init(dir.path()).unwrap());
+        let connector = KivioLinkHostConnector::load(dir.path().to_path_buf(), desc, auth).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        *connector.config.lock() = StoredCloudLinkConfig {
+            enabled: true,
+            relay_url: format!("http://{addr}"),
+            environment_credential: Some("test-credential".into()),
+            ..Default::default()
+        };
+        connector.attach_local_server(Router::new(), None);
+        let _relay = tokio::time::timeout(Duration::from_secs(4), async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut relay = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let hello = relay.next().await.unwrap().unwrap();
+            let Some(TunnelFrame::Hello { environment_id, .. }) =
+                TunnelFrame::decode_ws_message(&hello).unwrap()
+            else {
+                panic!("expected client hello");
+            };
+            assert!(
+                !connector.runtime.lock().tunnel_connected,
+                "a WebSocket upgrade alone is not an accepted tunnel"
+            );
+            send_tunnel_frame(
+                &mut relay,
+                &TunnelFrame::Hello {
+                    protocol_version: 1,
+                    environment_id,
+                    initial_stream_window: INITIAL_TUNNEL_STREAM_WINDOW,
+                    generation: 8,
+                    response_flow_control: false,
+                },
+            )
+            .await
+            .unwrap();
+            while connector.runtime.lock().tunnel_generation != Some(8) {
+                tokio::task::yield_now().await;
+            }
+            relay
+        })
+        .await
+        .expect("loopback relay handshake");
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(74)).await;
+        assert!(connector.runtime.lock().tunnel_connected);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while connector.runtime.lock().tunnel_connected {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("silent peer must be disconnected after three heartbeat periods");
+        connector.shutdown();
+    }
+
+    #[tokio::test]
+    async fn slow_http_reader_does_not_block_another_stream_and_reset_releases_waiters() {
+        use axum::response::IntoResponse;
+        let mut windows = ResponseWindows {
+            initial: Some(4),
+            ..Default::default()
+        };
+        let (tx, mut rx) = mpsc::channel(12);
+        let slow = tokio::spawn(forward_http_response(
+            "abcdefghij".into_response(),
+            tx.clone(),
+            1,
+            windows.open(1),
+        ));
+        assert!(matches!(
+            rx.recv().await,
+            Some(TunnelFrame::HttpResponseStart { stream_id: 1, .. })
+        ));
+        assert_eq!(rx.recv().await.unwrap().payload_bytes().unwrap(), b"abcd");
+        forward_http_response("ok".into_response(), tx, 2, windows.open(2)).await;
+        assert!(matches!(
+            rx.recv().await,
+            Some(TunnelFrame::HttpResponseStart { stream_id: 2, .. })
+        ));
+        assert_eq!(rx.recv().await.unwrap().payload_bytes().unwrap(), b"ok");
+        windows.replenish(1, 3);
+        assert_eq!(rx.recv().await.unwrap().payload_bytes().unwrap(), b"efg");
+        windows.active.remove(&1);
+        tokio::time::timeout(Duration::from_secs(1), slow)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn old_relay_can_finish_a_large_response_without_credit_updates() {
+        use axum::response::IntoResponse;
+        let mut windows = ResponseWindows::default();
+        let (tx, mut rx) = mpsc::channel(12);
+        let bytes = vec![8u8; INITIAL_TUNNEL_STREAM_WINDOW as usize + 1];
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            forward_http_response(bytes.clone().into_response(), tx, 5, windows.open(5)),
+        )
+        .await
+        .unwrap();
+        let mut delivered = Vec::new();
+        let mut ended = false;
+        while let Some(frame) = rx.recv().await {
+            assert!(!ended);
+            ended = matches!(
+                frame,
+                TunnelFrame::HttpResponseBody {
+                    end_stream: true,
+                    ..
+                }
+            );
+            delivered.extend(frame.payload_bytes().unwrap());
+        }
+        assert!(ended);
+        assert_eq!(delivered, bytes);
+    }
+
+    #[test]
+    fn hello_negotiates_http_response_credit_only_when_advertised() {
+        for enabled in [true, false] {
+            let mut json = json!({"type":"hello", "protocolVersion":1, "environmentId":"a",
+                "generation":1, "initialStreamWindow":262144});
+            if enabled {
+                json["responseFlowControl"] = json!(true);
+            }
+            let frame: TunnelFrame = serde_json::from_value(json).unwrap();
+            let decoded = TunnelFrame::decode_binary(&frame.encode_binary().unwrap()).unwrap();
+            let decoded = serde_json::to_value(decoded).unwrap();
+            assert_eq!(decoded["responseFlowControl"] == true, enabled);
+        }
+    }
+
     #[test]
     fn tunnel_frame_binary_v1_and_json_roundtrip_all_13_variants() {
         let frames = vec![
@@ -2612,6 +2944,7 @@ mod tests {
                 environment_id: "env-1".into(),
                 generation: 7,
                 initial_stream_window: 262_144,
+                response_flow_control: true,
             },
             TunnelFrame::Ping {
                 seq: 9,

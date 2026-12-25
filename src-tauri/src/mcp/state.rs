@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -27,6 +27,12 @@ struct McpToolSnapshot {
 /// outer lock cannot accidentally be held across a handshake or RPC await.
 pub(crate) struct McpRuntimeState {
     sessions: Mutex<HashMap<String, McpSessionHandle>>,
+    /// Live stdio MCP child PIDs tracked independently of `sessions`, so shutdown fallback
+    /// `kill_mcp_children_now()` still finds running process groups even after `drain_sessions()`.
+    active_pids: StdMutex<HashSet<u32>>,
+    /// Per-server/endpoint single-flight locks preventing concurrent OAuth token refreshes from
+    /// submitting the same rotating `refresh_token` twice.
+    refresh_locks: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
     tool_snapshots: StdMutex<HashMap<String, McpToolSnapshot>>,
     tool_snapshot_path: PathBuf,
 }
@@ -37,9 +43,44 @@ impl McpRuntimeState {
         let tool_snapshots = load_tool_snapshots(&tool_snapshot_path);
         Self {
             sessions: Mutex::new(HashMap::new()),
+            active_pids: StdMutex::new(HashSet::new()),
+            refresh_locks: StdMutex::new(HashMap::new()),
             tool_snapshots: StdMutex::new(tool_snapshots),
             tool_snapshot_path,
         }
+    }
+
+    pub(crate) fn register_child_pid(&self, pid: u32) {
+        self.active_pids
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(pid);
+    }
+
+    pub(crate) fn unregister_child_pid(&self, pid: u32) {
+        self.active_pids
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&pid);
+    }
+
+    pub(crate) fn take_active_pids(&self) -> Vec<u32> {
+        self.active_pids
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .drain()
+            .collect()
+    }
+
+    pub(crate) fn refresh_lock(&self, key: &str) -> Arc<Mutex<()>> {
+        let mut locks = self
+            .refresh_locks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        locks
+            .entry(key.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     pub(crate) async fn get_or_insert_session<F>(&self, server_id: &str, create: F) -> SessionLookup
@@ -100,15 +141,20 @@ impl McpRuntimeState {
         self.sessions.lock().await.remove(server_id)
     }
 
-    pub(crate) async fn remove_sessions(
+    pub(crate) async fn remove_session_if_same(
         &self,
-        server_ids: &[String],
-    ) -> Vec<(String, McpSessionHandle)> {
+        server_id: &str,
+        expected: &McpSessionHandle,
+    ) -> Option<McpSessionHandle> {
         let mut sessions = self.sessions.lock().await;
-        server_ids
-            .iter()
-            .filter_map(|id| sessions.remove(id).map(|session| (id.clone(), session)))
-            .collect()
+        if sessions
+            .get(server_id)
+            .is_some_and(|current| Arc::ptr_eq(current, expected))
+        {
+            sessions.remove(server_id)
+        } else {
+            None
+        }
     }
 
     pub(crate) async fn drain_sessions(&self) -> Vec<(String, McpSessionHandle)> {

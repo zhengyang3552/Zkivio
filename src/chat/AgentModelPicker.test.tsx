@@ -1,4 +1,9 @@
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { selectEnvironmentView } from '../api/environmentView'
+import { useExternalAgents } from './externalRuntimeCatalog'
+import { onExternalAgentsUpdated } from '../api/externalCliSettings'
+import { useBuiltinModelCatalog } from './builtinModelCatalog'
+import { getSettingsCached, peekSettings } from '../api/settingsCache'
+import { act, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { AgentModelPicker, type AgentModelPickerProps } from './AgentModelPicker'
 import { LAST_AGENT_RUNTIME_KEY } from './lastAgentRuntime'
@@ -9,7 +14,9 @@ const detectModels = vi.fn()
 const detectAgents = vi.fn()
 const { thinkingCapabilitiesForModel } = vi.hoisted(() => ({ thinkingCapabilitiesForModel: vi.fn() }))
 
+vi.mock('../api/externalCliSettings', () => ({ onExternalAgentsUpdated: vi.fn(async () => () => {}) }))
 vi.mock('./api', () => ({
+  BUILTIN_AGENT_RUNTIME: { kind: 'builtin' },
   chatApi: {
     detectExternalAgents: (...args: unknown[]) => detectAgents(...args),
     detectExternalAgentModels: (...args: unknown[]) => detectModels(...args),
@@ -19,10 +26,13 @@ vi.mock('../api/tauri', () => ({
   api: { getSettings: () => Promise.resolve({ providers: [] }), thinkingCapabilitiesForModel },
 }))
 vi.mock('../api/settingsCache', () => ({
-  getSettingsCached: async () => ({
+  peekSettings: vi.fn(() => null),
+  peekSettingsSnapshot: vi.fn(() => null),
+  subscribeSettingsSnapshot: () => () => {},
+  getSettingsCached: vi.fn(async () => ({
     providers: [{ id: 'p1', name: 'Provider One', enabled: true, enabledModels: ['m1', 'm2'], availableModels: [] }],
     favoriteModels: [],
-  }),
+  })),
   subscribeSettings: () => () => {},
   setFavoriteModelsCached: vi.fn(),
 }))
@@ -82,6 +92,164 @@ beforeEach(() => {
 })
 
 describe('AgentModelPicker · external CLI models and effort', () => {
+  it('shows a known CLI display name even before its first scan on the device', () => {
+    const view = renderPicker({ readOnly: true, agentRuntime: { ...runtime, externalAgentId: 'antigravity' } })
+    expect(trigger()).toHaveAccessibleName(/Antigravity CLI/)
+    view.unmount()
+  })
+
+  it('keeps the device label and confirmed CLI name on return while a fresh scan is pending', async () => {
+    const win = {}
+    selectEnvironmentView('win', false, win)
+    const props = { conversationId: 'saved-cli', agentRuntime: { ...runtime, externalModel: 'custom-model' } }
+    detectAgents.mockResolvedValueOnce([{ id: 'cursor', name: 'Windows CLI', available: true }])
+    detectModels.mockResolvedValue({ models: [{ id: 'custom-model', label: 'Friendly Model' }], source: 'probed', reasoningOptions: [] })
+    const first = renderPicker(props)
+    try {
+      await waitFor(() => expect(trigger().getAttribute('aria-label') ?? trigger().title).toContain('Windows CLI'))
+      first.unmount()
+      selectEnvironmentView('mac', true, {})
+      selectEnvironmentView('win', false, win)
+      detectAgents.mockReturnValue(new Promise(() => {}))
+      const back = renderPicker(props)
+      expect(trigger().getAttribute('aria-label') ?? trigger().title).toContain('Windows CLI')
+      back.unmount()
+    } finally { selectEnvironmentView('', true) }
+  })
+
+  it('shows only Windows providers and uses its CLI model even if the client remembered a different one', async () => {
+    selectEnvironmentView('win')
+    localStorage.setItem(LAST_AGENT_RUNTIME_KEY + ':win', JSON.stringify({
+      kind: 'external', externalAgentId: 'claude', externalModel: 'old-client',
+    }))
+    const settings = {
+      providers: [{ id: 'p1', name: 'Windows Provider', enabledModels: ['windows-model'], availableModels: [] }],
+      chat: { composerDefaults: { byAgent: { claude: { externalModel: 'windows-cli', externalReasoning: 'high' } } } },
+    }
+    vi.mocked(getSettingsCached).mockResolvedValueOnce(settings as never).mockResolvedValueOnce(settings as never)
+    detectAgents.mockResolvedValue([{ id: 'claude', name: 'Windows CLI', available: true, models: [] }])
+    const view = renderPicker({ deviceLabel: 'Windows PC', model: 'windows-model' })
+    try {
+      openPicker()
+      await screen.findByText('Windows Provider')
+      expect(panel()).not.toHaveTextContent('Provider One')
+      fireEvent.click(await screen.findByRole('radio', { name: /Windows CLI/ }))
+      await waitFor(() => expect(view.props.onRuntimeChange).toHaveBeenCalledWith(expect.objectContaining({
+        externalAgentId: 'claude', externalModel: 'windows-cli', externalReasoning: 'high',
+      })))
+    } finally {
+      view.unmount()
+      localStorage.removeItem(LAST_AGENT_RUNTIME_KEY + ':win')
+      selectEnvironmentView('', true)
+    }
+  })
+
+  it('shares one machine scan and one update subscription across permission controls, picker and quick navigation', async () => {
+    selectEnvironmentView('windows', false, {})
+    const updates = vi.mocked(onExternalAgentsUpdated)
+    const stop = vi.fn()
+    updates.mockClear().mockResolvedValueOnce(stop)
+    detectAgents.mockResolvedValue([{ id: 'codex', name: 'Windows CLI', available: true }])
+    const controls = renderHook(({ id }) => useExternalAgents(id), { initialProps: { id: 'one' } })
+    const picker = renderPicker({ conversationId: 'one' })
+    try {
+      await act(async () => {})
+      controls.rerender({ id: 'two' })
+      picker.rerenderWith({ conversationId: 'two' })
+      await act(async () => {})
+      expect(detectAgents).toHaveBeenCalledTimes(1)
+      expect(updates).toHaveBeenCalledTimes(1)
+      const publish = updates.mock.calls[0][0]
+      act(() => publish([{ id: 'pi', name: 'Updated CLI', available: true }] as never))
+      expect(controls.result.current.agents[0].id).toBe('pi')
+      openPicker()
+      expect(screen.getByRole('radio', { name: 'Updated CLI' })).toBeVisible()
+      picker.unmount()
+      expect(stop).not.toHaveBeenCalled()
+      await act(async () => controls.result.current.retry())
+      expect(detectAgents).toHaveBeenLastCalledWith(true, 'two')
+      controls.unmount()
+      await act(async () => {})
+      expect(stop).toHaveBeenCalledOnce()
+    } finally {
+      controls.unmount()
+      picker.unmount()
+      selectEnvironmentView('', true)
+    }
+  })
+
+  it('retains a newer host CLI scan when its old disk snapshot arrives last', async () => {
+    let finish!: (value: unknown[]) => void
+    detectAgents.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    renderPicker()
+    openPicker()
+    const publish = vi.mocked(onExternalAgentsUpdated).mock.calls.at(-1)![0]
+    act(() => publish([{ id: 'claude', name: 'Fresh CLI', available: true, models: [] }] as never))
+    await act(async () => finish([{ id: 'codex', name: 'Old CLI', available: true, models: [] }]))
+    expect(screen.getByRole('radio', { name: /Fresh CLI/ })).toBeVisible()
+    expect(screen.queryByRole('radio', { name: /Old CLI/ })).toBeNull()
+  })
+
+  it('offers a retry instead of a preview provider when the host cannot return settings', async () => {
+    vi.mocked(getSettingsCached).mockRejectedValueOnce(new Error('offline'))
+    renderPicker({ deviceLabel: 'Windows PC' })
+    openPicker()
+    const retry = await screen.findByRole('button', { name: /重试|Retry/ })
+    expect(panel()).not.toHaveTextContent('Preview')
+    fireEvent.click(retry)
+    await waitFor(() => expect(panel()).toHaveTextContent('Provider One'))
+  })
+
+  it('opens a fresh CLI catalog without another probe and previews it only on the same connection', async () => {
+    const session = {}
+    const props: Partial<AgentModelPickerProps> = {
+      agentRuntime: { kind: 'external', externalAgentId: 'antigravity' },
+      draftProjectId: 'same',
+    }
+    selectEnvironmentView('win', false, session)
+    detectModels.mockResolvedValue({ models: [{ id: 'atlas', label: 'Win Atlas' }], reasoningOptions: [], source: 'probed' })
+    try {
+      const first = renderPicker(props)
+      await act(async () => {})
+      openPicker()
+      expect(panel()).toHaveTextContent('Win Atlas')
+      await act(async () => {})
+      expect(detectModels).toHaveBeenCalledTimes(1)
+      first.unmount()
+      detectModels.mockImplementation(() => new Promise(() => {}))
+      selectEnvironmentView('mac', true, {})
+      selectEnvironmentView('win', false, session)
+      const back = renderPicker(props)
+      openPicker()
+      expect(panel()).toHaveTextContent('Win Atlas')
+      // A warm preview is already in memory. Go directly to the host's final read.
+      expect(detectModels.mock.calls.at(-1)?.[3]).toBeUndefined()
+      back.unmount()
+      selectEnvironmentView('win', false, {})
+      const replaced = renderPicker(props)
+      openPicker()
+      expect(panel()).not.toHaveTextContent('Win Atlas')
+      replaced.unmount()
+    } finally {
+      act(() => selectEnvironmentView('', true))
+    }
+  })
+
+  it('shows the execution device and probes the draft project until a conversation owns the working directory', async () => {
+    detectModels.mockResolvedValue({ models: [], reasoningOptions: [], source: 'probed' })
+    const view = renderPicker({
+      agentRuntime: { kind: 'external', externalAgentId: 'antigravity' },
+      draftProjectId: 'project-win', deviceLabel: 'Windows PC',
+    })
+    expect(trigger()).toHaveAccessibleName(/Windows PC/)
+    expect(trigger()).not.toHaveTextContent('Windows PC')
+    await waitFor(() => expect(detectModels.mock.calls[0]?.[1]).toEqual({ projectId: 'project-win' }))
+    openPicker()
+    expect(within(panel()).getByTestId('agent-picker-device-emblem')).toHaveAccessibleName('Windows PC')
+    view.rerenderWith({ conversationId: 'saved' })
+    await waitFor(() => expect(detectModels.mock.calls.at(-1)?.[1]).toBe('saved'))
+  })
+
   it('OpenCode exposes each model’s variants, supports Auto, and clears effort for models without variants', async () => {
     const onExternalModelChange = vi.fn()
     const selected: AgentRuntimeConfig = { kind: 'external', externalAgentId: 'opencode', externalModel: 'custom/reasoner', externalReasoning: 'low' }
@@ -749,6 +917,53 @@ describe('AgentModelPicker · 切换代理', () => {
 })
 
 describe('AgentModelPicker · built-in models and thinking level', () => {
+  it('previews a verified project label only on the same host session before settings arrive', async () => {
+    const win = {}
+    selectEnvironmentView('win', false, win)
+    const props = { agentRuntime: builtin, draftProjectId: 'repo', deviceLabel: 'Windows' }
+    const first = renderPicker(props)
+    try {
+      await waitFor(() => expect(trigger()).toHaveAccessibleName(/Provider One.*m1/))
+      first.unmount()
+      selectEnvironmentView('mac', true, {})
+      selectEnvironmentView('win', false, win)
+      vi.mocked(getSettingsCached).mockReturnValueOnce(new Promise(() => {}))
+      const back = renderPicker({ ...props, model: '', providerId: '' })
+      expect(trigger()).toHaveAccessibleName(/Provider One.*m1/)
+      openPicker()
+      expect(screen.queryByRole('button', { name: 'm1' })).toBeNull()
+      back.unmount()
+      selectEnvironmentView('win', false, {})
+      const other = renderPicker({ ...props, model: '', providerId: '' })
+      expect(trigger()).not.toHaveAccessibleName(/Provider One.*m1/)
+      other.unmount()
+    } finally { selectEnvironmentView('', true) }
+  })
+
+  it('uses the current host settings on the first render without another async lookup', () => {
+    const cached = {
+      providers: [{ id: 'win', name: 'Windows', enabled: true, enabledModels: ['m1'], availableModels: [] }],
+      favoriteModels: ['win:m1'],
+    } as unknown as NonNullable<ReturnType<typeof peekSettings>>
+    vi.mocked(peekSettings).mockReturnValue(cached)
+    vi.mocked(getSettingsCached).mockClear()
+    const states: string[] = []
+    const view = renderHook(() => {
+      const catalog = useBuiltinModelCatalog('win')
+      states.push(catalog.status)
+      return catalog
+    })
+    try {
+      expect(new Set(states)).toEqual(new Set(['ready']))
+      expect(view.result.current.currentProvider?.name).toBe('Windows')
+      expect(view.result.current.favoriteEntries[0]?.model).toBe('m1')
+      expect(getSettingsCached).not.toHaveBeenCalled()
+    } finally {
+      view.unmount()
+      vi.mocked(peekSettings).mockReturnValue(null)
+    }
+  })
+
   it.each([
     { model: 'adjustable', levels: ['low', 'high'], expected: 'High' },
     { model: 'nonadjustable', levels: [], expected: null },
@@ -766,6 +981,40 @@ describe('AgentModelPicker · built-in models and thinking level', () => {
     expect(effort()).toBe(expected)
     revisit.rerenderWith({ readOnly: false })
     expect(effort()).toBe(expected)
+  })
+
+  it('shares pending capability reads but never uses an older visit to rewrite the new selection', async () => {
+    const changed = vi.fn()
+    let resolve!: (value: unknown) => void
+    thinkingCapabilitiesForModel.mockImplementationOnce(() => new Promise(done => { resolve = done }))
+    const first = renderPicker({ model: 'returning' })
+    first.unmount()
+    const view = renderPicker({ model: 'returning', onThinkingLevelChange: changed })
+    expect(thinkingCapabilitiesForModel).toHaveBeenCalledTimes(1)
+    await act(async () => resolve({ levels: ['high'], offMode: 'supported' }))
+    thinkingCapabilitiesForModel.mockReturnValueOnce(new Promise(() => {}))
+    await act(async () => view.rerenderWith({ model: 'other' }))
+    thinkingCapabilitiesForModel.mockReturnValueOnce(new Promise(() => {}))
+    await act(async () => view.rerenderWith({ model: 'returning', thinkingLevel: 'xhigh' }))
+    expect(changed).not.toHaveBeenCalled()
+    expect(trigger()).toHaveTextContent('XHigh')
+  })
+
+  it('drops remembered model capabilities when a connection to the same device is replaced', async () => {
+    selectEnvironmentView('win', false, {})
+    thinkingCapabilitiesForModel.mockResolvedValueOnce({ levels: ['high'], offMode: 'unsupported' })
+    const view = renderPicker({ conversationId: 'same-id' })
+    try {
+      await waitFor(() => expect(trigger()).toHaveTextContent('High'))
+      thinkingCapabilitiesForModel.mockReturnValueOnce(new Promise(() => {}))
+      act(() => selectEnvironmentView('win', false, {}))
+      expect(trigger()).not.toHaveTextContent('High')
+      expect(thinkingCapabilitiesForModel).toHaveBeenCalledTimes(2)
+      expect(view.props.onThinkingLevelChange).not.toHaveBeenCalled()
+    } finally {
+      view.unmount()
+      selectEnvironmentView('', true)
+    }
   })
 
   it('keeps the selected built-in effort visible during replay and normalizes after verification', async () => {

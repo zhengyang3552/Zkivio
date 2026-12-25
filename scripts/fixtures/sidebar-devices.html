@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="zh">
+<head><meta charset="utf-8"><title>Sidebar device positions</title></head>
+<body>
+<div id="root" class="px-1" style="width:100vw;height:100vh;background:var(--theme-surface)"></div>
+<script type="module">
+import React from 'react'
+import { createRoot } from 'react-dom/client'
+import { ConversationList } from '/src/chat/ConversationList.tsx'
+import { otherDeviceThreads } from '/src/chat/useSidebarDevices.ts'
+import { normalizeShellSnapshot } from '/src/environment-runtime/public/index.ts'
+import '/src/styles/app.css'
+import { applyThemeSettings } from '/src/theme/theme.ts'
+
+applyThemeSettings({ theme: 'light', themeColor: 'neutral' })
+const hosts = ['MacBook', 'Windows'].map((label, index) => {
+  const conversations = ['修改导航和侧边栏的布局与间距', '查看项目文件', '检查构建日志'].map((title, i) => ({
+    id: String(i), title: title + (index ? ' B' : ' A'), updated_at: 50 - 2 * i - index, created_at: 1,
+    project_id: 'project', agent_runtime: i === 1 ? { kind: 'builtin' }
+      : { kind: 'external', externalAgentId: i === 0 ? 'codex' : 'claude' },
+  }))
+  const projects = [{ id: 'project', name: index ? 'Studio' : 'Kivio' }]
+  return {
+    environmentId: label, label, machine: index ? 'desktop' : 'laptop', ready: true,
+    conversations, projects, snapshot: normalizeShellSnapshot({ projects, threads: conversations.map(c => ({
+      id: c.id, title: c.title, projectId: c.project_id, updatedAt: c.updated_at, extra: c,
+    })) }),
+  }
+})
+const root = createRoot(document.getElementById('root'))
+const cardLayout = new URLSearchParams(location.search).has('cards')
+function show(index) {
+  const host = hosts[index]
+  root.render(React.createElement(ConversationList, {
+    key: index, compact: true, lang: 'zh', cardLayout, showFolderLabel: true,
+    activeDevice: host, projects: host?.projects ?? [], sets: [], conversations: host?.conversations ?? [],
+    deviceThreads: otherDeviceThreads(hosts.filter(h => h !== host)), onNavigateDevice: () => {},
+  }))
+}
+window.showDevice = show
+show(0)
+</script>
+</body></html>

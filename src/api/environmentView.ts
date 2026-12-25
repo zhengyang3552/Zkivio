@@ -27,10 +27,33 @@ export function subscribeEnvironmentView(listener: () => void): () => void {
   return () => { listeners.delete(listener) }
 }
 
-export function selectEnvironmentView(environmentId: string, primaryLocal = false): void {
-  if (view.environmentId === environmentId && view.primaryLocal === primaryLocal) return
-  view = { environmentId, primaryLocal, revision: view.revision + 1 }
-  for (const listener of [...listeners]) listener()
+// A connected host may outlive its editor. Reuse display data only for the
+// same verified session. The opaque serial neither retains nor exposes credentials.
+const sessions = new WeakMap<object, { environmentId: string; scope: number }>()
+let serial = 0
+let scope = 0
+const scopeListeners = new Set<() => void>()
+export function environmentReadScope() { return scope }
+export function subscribeReadScope(listener: () => void) {
+  scopeListeners.add(listener)
+  return () => { scopeListeners.delete(listener) }
+}
+
+export function selectEnvironmentView(environmentId: string, primaryLocal = false, session?: object | null): void {
+  const changed = view.environmentId !== environmentId || view.primaryLocal !== primaryLocal
+  let nextScope = -(view.revision + Number(changed))
+  if (session) {
+    const known = sessions.get(session)
+    nextScope = known?.environmentId === environmentId ? known.scope : ++serial
+    sessions.set(session, { environmentId, scope: nextScope })
+  }
+  if (!changed && scope === nextScope) return
+  scope = nextScope
+  if (changed) {
+    view = { environmentId, primaryLocal, revision: view.revision + 1 }
+  }
+  for (const listener of [...scopeListeners]) listener()
+  if (changed) for (const listener of [...listeners]) listener()
 }
 
 export function requireCurrentView(target: EnvironmentView, environmentId = target.environmentId): void {

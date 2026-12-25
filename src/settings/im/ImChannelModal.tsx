@@ -13,7 +13,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react'
-import { api } from '../../api/tauri'
+import { api, isTauriRuntime } from '../../api/tauri'
 import type { BotSummary } from '../../api/botContracts'
 import {
   IM_PLATFORMS,
@@ -32,6 +32,7 @@ import {
 import { Button, IconButton } from '../../components/Button'
 import type { Lang } from '../../components/i18n'
 import { Input, Select, TextArea, Toggle } from '../public/controls'
+import { getPlatform } from '../utils'
 import { ImPlatformBadge, ImPlatformGlyph } from './ImPlatformIcon'
 import { imErrorMessage, needsWechatRescan } from './imStore'
 import './im.css'
@@ -459,6 +460,10 @@ export function ImChannelModal({
   if (!open) return null
 
   const meta = getImPlatformMeta(platform)
+  const macUnavailable = meta.macOnly && (remoteWeb || !isTauriRuntime() || getPlatform() !== 'macos')
+  const guide = macUnavailable
+    ? (zh ? '请在 Mac 本机的 Kivio Desktop 中配置 iMessage 并申请权限。' : 'Set up iMessage and request access in Kivio Desktop on your Mac.')
+    : (zh ? meta.zhGuide : meta.enGuide)
   const segmentedReply = isImSegmentationEnabled(platform, interaction.segmentedReply)
   const stripTrailingPeriod = interaction.stripTrailingPeriod
     ?? (platform === 'wechat' || platform === 'qq' || platform === 'onebot' || platform === 'imessage')
@@ -581,8 +586,18 @@ export function ImChannelModal({
     return conversationOptions
   }
 
+  const openPrivacyPane = async (kind: 'automation' | 'full-disk-access') => {
+    const generation = formGenRef.current
+    setFormError(null)
+    try {
+      await api.openPermissionSettings(kind)
+    } catch (err) {
+      if (formGenRef.current === generation) setFormError(imErrorMessage(err, zh))
+    }
+  }
+
   const handleTest = async () => {
-    if (testing) return
+    if (testing || macUnavailable) return
     const secrets = buildSecrets()
     const error = connectionError(secrets)
     setFormError(null)
@@ -609,7 +624,7 @@ export function ImChannelModal({
   }
 
   const handleSave = async () => {
-    if (saving) return
+    if (saving || macUnavailable) return
     if (!botId) {
       setFormError(zh ? '请先选择一个目标 Bot' : 'Please select a target Bot')
       return
@@ -767,7 +782,7 @@ export function ImChannelModal({
           )}
           <div className="kv-im-guide-box">
             {meta.macOnly && <ShieldAlert size={14} className="mt-0.5 shrink-0" aria-hidden="true" />}
-            <span>{zh ? meta.zhGuide : meta.enGuide}</span>
+            <span>{guide}</span>
           </div>
         </div>
 
@@ -1095,10 +1110,29 @@ export function ImChannelModal({
 
           <div className="space-y-2 border-t border-[var(--theme-surface-border)]/70 pt-2.5">
             <div className="flex flex-wrap items-center gap-2">
-              <Button size="sm" variant="ghost" disabled={testing} onClick={() => void handleTest()}>
-                {testing ? <Loader2 size={12.5} className="animate-spin" /> : <Wifi size={12.5} />}
-                <span>{zh ? '测试连接' : 'Test Connection'}</span>
-              </Button>
+              {platform === 'imessage' ? (
+                <>
+                  <Button size="sm" disabled={testing || macUnavailable} onClick={() => void handleTest()}>
+                    {testing ? <Loader2 size={13} className="animate-spin" /> : <ShieldCheck size={13} />}
+                    {zh ? '申请并检查权限' : 'Request & Check Permissions'}
+                  </Button>
+                  {!macUnavailable && (
+                    <>
+                      <Button size="sm" variant="ghost" onClick={() => void openPrivacyPane('automation')}>
+                        {zh ? '打开自动化' : 'Open Automation'}
+                      </Button>
+                      <Button size="sm" variant="ghost" onClick={() => void openPrivacyPane('full-disk-access')}>
+                        {zh ? '打开完全磁盘访问权限' : 'Open Full Disk Access'}
+                      </Button>
+                    </>
+                  )}
+                </>
+              ) : (
+                <Button size="sm" variant="ghost" disabled={testing} onClick={() => void handleTest()}>
+                  {testing ? <Loader2 size={12.5} className="animate-spin" /> : <Wifi size={12.5} />}
+                  <span>{zh ? '测试连接' : 'Test Connection'}</span>
+                </Button>
+              )}
               {connectionInUse && (
                 <p className="m-0 text-[11.5px] text-[var(--text-muted)]">
                   {zh ? '同一凭据仅支持一个客户端连接，测试可能影响当前连接。'
@@ -1564,7 +1598,7 @@ export function ImChannelModal({
           <Button
             size="sm"
             variant="primary"
-            disabled={saving || !botId}
+            disabled={saving || !botId || macUnavailable}
             onClick={() => void handleSave()}
           >
             {saving ? <RefreshCw size={12.5} className="animate-spin" /> : null}

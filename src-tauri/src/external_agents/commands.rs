@@ -196,7 +196,13 @@ fn merge_custom_models(
 fn model_snapshot_key(agent_id: &str, cwd_key: &str) -> String {
     use sha2::{Digest, Sha256};
     // Configurations may contain secrets; persist only their digest, never the configuration.
-    let identity = serde_json::json!([agent_id, cwd_key, super::overrides::agent_config(agent_id)]);
+    // 旧 Claude 快照的显示名可能全部被默认模型覆盖，不能作为离线回退。
+    let catalog = if agent_id == "claude" {
+        "claude:concrete-v2"
+    } else {
+        agent_id
+    };
+    let identity = serde_json::json!([catalog, cwd_key, super::overrides::agent_config(agent_id)]);
     format!("{:x}", Sha256::digest(identity.to_string().as_bytes()))
 }
 

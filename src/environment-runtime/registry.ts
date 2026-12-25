@@ -129,6 +129,7 @@ export class EnvironmentRegistry {
   private discoveryTimer?: ReturnType<typeof setTimeout>
   private discovering = false
   private discoveryFailed = false
+  private lastForegroundProbe = -Infinity
 
   private get cloudSession() {
     return this.account?.credentials ?? null
@@ -338,7 +339,8 @@ export class EnvironmentRegistry {
 
     if (typeof window !== 'undefined') {
       window.addEventListener('online', this.onNetworkChange)
-      window.addEventListener('focus', this.discover)
+      window.addEventListener('focus', this.onVisibilityChange)
+      window.addEventListener('pageshow', this.onVisibilityChange)
       window.addEventListener('offline', this.onNetworkChange)
       if (!safeIsTauriRuntime()) window.addEventListener('storage', this.onBrowserStorage)
       document.addEventListener('visibilitychange', this.onVisibilityChange)
@@ -409,6 +411,11 @@ export class EnvironmentRegistry {
 
   private readonly onVisibilityChange = () => {
     if (document.visibilityState === 'visible') {
+      // Restoring a desktop window can emit pageshow, visibility and focus
+      // together, or just focus. Check one time per foreground burst.
+      const now = Date.now()
+      if (now >= this.lastForegroundProbe && now - this.lastForegroundProbe < 5_000) return
+      this.lastForegroundProbe = now
       this.discover()
       this.broadcastWakeup('application-active-probe')
     }
@@ -1223,7 +1230,8 @@ export class EnvironmentRegistry {
     this.snapshotCache = null
     if (typeof window !== 'undefined') {
       window.removeEventListener('online', this.onNetworkChange)
-      window.removeEventListener('focus', this.discover)
+      window.removeEventListener('focus', this.onVisibilityChange)
+      window.removeEventListener('pageshow', this.onVisibilityChange)
       window.removeEventListener('offline', this.onNetworkChange)
       window.removeEventListener('storage', this.onBrowserStorage)
       document.removeEventListener('visibilitychange', this.onVisibilityChange)

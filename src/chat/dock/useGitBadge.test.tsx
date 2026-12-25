@@ -154,11 +154,15 @@ describe('Git badges resource sharing', () => {
     expect(mocks.gitSnapshot).toHaveBeenCalledTimes(1)
     await act(async () => vi.advanceTimersByTime(10_000))
     expect(mocks.gitSnapshot).toHaveBeenCalledTimes(2)
+    await act(async () => { await vi.advanceTimersByTimeAsync(50_000) })
+    expect(mocks.gitSnapshot).toHaveBeenCalledTimes(3)
+    await act(async () => { window.dispatchEvent(new Event('focus')) })
+    expect(mocks.gitSnapshot).toHaveBeenCalledTimes(4)
     view.unmount()
     await act(async () => {})
     expect(mocks.listeners.size).toBe(0)
-    await act(async () => vi.advanceTimersByTime(20_000))
-    expect(mocks.gitSnapshot).toHaveBeenCalledTimes(2)
+    await act(async () => vi.advanceTimersByTime(60_000))
+    expect(mocks.gitSnapshot).toHaveBeenCalledTimes(4)
   })
 
   it('adds diff statistics when the diff consumer arrives during a branch query', async () => {

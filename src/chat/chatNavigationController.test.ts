@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { ConnectionTransientError } from '../environment-runtime/public/index'
 import { createChatNavigationController } from './chatNavigationController'
 import { getConversationTransitionSnapshot, invalidateConversationTransition } from './conversationTransitionStore'
 import type { Conversation } from './types'
@@ -112,6 +113,35 @@ function setup(withWindow = false, newDraftTarget?: () => { projectId: string })
 }
 
 describe('chat navigation controller', () => {
+  it('does not retry the old host after leaving and reopening the same conversation id', async () => {
+    vi.useFakeTimers()
+    try {
+      const old = setup(true)
+      old.ownership.resolve(new Set())
+      const first = old.controller.selectConversation('same')
+      await old.windowStarted.promise
+      const interrupted = old.windowReads.get('same')!
+      interrupted.reject(new ConnectionTransientError({ reason: 'transport', detail: 'offline' }))
+      await vi.advanceTimersByTimeAsync(100)
+      invalidateConversationTransition()
+      const next = setup(true)
+      next.ownership.resolve(new Set())
+      const second = next.controller.loadRouteConversation('same')
+      await next.windowStarted.promise
+      next.windowReads.get('same')!.resolve({ ...conversation('same'), messages: [
+        { id: 'new', role: 'user', timestamp: 1, content: 'fresh' },
+      ] })
+      await second
+      await vi.advanceTimersByTimeAsync(500)
+      expect(old.windowReads.get('same')).toBe(interrupted)
+      await first
+      expect(old.errors).toEqual([])
+      expect(old.shown).toEqual([])
+      expect(next.shown).toEqual(['same'])
+      expect(getConversationTransitionSnapshot().retryHint).toBeUndefined()
+    } finally { vi.useRealTimers() }
+  })
+
   it('does not refocus an old result after a newer same-conversation hit was shown', async () => {
     const state = setup()
     state.setCurrent({

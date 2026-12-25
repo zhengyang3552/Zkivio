@@ -1033,6 +1033,9 @@ pub fn run() {
             kivio_link::commands::kivio_preview_tunnels_list,
             kivio_link::commands::kivio_preview_tunnel_open,
             kivio_link::commands::kivio_preview_tunnel_close,
+            kivio_link::commands::kivio_tailscale_status,
+            kivio_link::commands::kivio_tailscale_serve_set,
+            kivio_link::commands::kivio_discover_nearby_devices,
             kivio_link::commands::host_resources_snapshot,
             kivio_link::commands::remote_sign_asset_url,
         ];

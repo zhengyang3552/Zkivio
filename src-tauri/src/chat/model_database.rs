@@ -18,6 +18,8 @@ const MAX_BYTES: usize = 4 * 1024 * 1024;
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Snapshot {
+    // A host restart resets revision and can pick up new user overrides.
+    pub snapshot_id: String,
     pub revision: u64,
     pub version: String,
     pub database: Map<String, Value>,
@@ -178,6 +180,7 @@ impl Snapshot {
             })
             .collect();
         Self {
+            snapshot_id: uuid::Uuid::new_v4().to_string(),
             revision,
             version,
             database,
@@ -304,6 +307,12 @@ mod tests {
         assert_eq!(updated.exact_norm["new-2-1"], "new-2.1");
         assert_eq!(old.database["sample-1"]["contextWindow"], 100);
         assert_eq!(updated.revision, 1);
+        assert_eq!(updated.snapshot_id, store.snapshot().snapshot_id);
+        assert_ne!(old.snapshot_id, updated.snapshot_id);
+        assert_ne!(
+            DatabaseStore::load(&bundled, None).snapshot().snapshot_id,
+            old.snapshot_id
+        );
         assert_eq!(
             DatabaseStore::load(&bundled, Some(dir.path()))
                 .snapshot()

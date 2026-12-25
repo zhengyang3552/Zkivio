@@ -1363,7 +1363,7 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
         // 真实用量锚点：run 首次压缩检查前，用上一轮落盘 usage 把上下文占用锚定到 provider 实报值
         // （对齐 pi/opencode 的 ground-truth 口径，避免字符估算低估导致压缩过晚/超窗）。
         let (initial_anchor_total_tokens, initial_anchor_trailing_estimate) =
-            resolve_usage_anchor(conversation, Some(&provider));
+            resolve_usage_anchor(conversation, &provider, &resolved_model);
         state.chat_runtime().seed_context_measurement(
             &conversation.id,
             conversation.context_state.lifecycle_id,
@@ -1570,7 +1570,7 @@ fn finish_prepared_reply<'a, 'state: 'a>(
                 let error = partial
                     .degraded
                     .as_ref()
-                    .and_then(|card| card.detail.clone())
+                    .map(|card| card.detail.clone().unwrap_or_else(|| card.reason.clone()))
                     .unwrap_or_else(|| cause.to_string());
                 (*partial, Some(error))
             }

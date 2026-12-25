@@ -8,14 +8,19 @@ use kivio_agent_sdk::{
         control::AgentRunHandle,
         events::{AgentEvent, AgentEventKind, EventDelivery},
         provider_runtime::{ModelCall, ModelOutputSink, ModelRuntime, ProviderFuture},
-        recovery::{RecoveryDecision, RecoveryInput, RecoverySnapshot},
+        recovery::{RecoveryDecision, RecoveryFailure, RecoveryInput, RecoverySnapshot},
         run_agent_loop,
-        session::{NoSessionPolicy, PolicyFuture, RunSnapshot, SessionPolicy, TurnDecision},
+        session::{
+            CompactionPlan, ContextPreparation, ContextReason, ContextSnapshot, ContextUpdate,
+            NoSessionPolicy, PolicyFuture, PolicyProgress, RunSnapshot, SessionPolicy,
+            TurnDecision,
+        },
         types::{AgentRunResult, AgentRunStatus},
-        AgentRunError, InjectionSources,
+        AgentRunError, InjectionSources, RuntimeMessage,
     },
     model::{
-        FinishReason, GenerateOutput, ModelError, ModelErrorKind, ModelUsage, PendingToolCall,
+        FinishReason, GenerateOutput, ModelError, ModelErrorKind, ModelRole, ModelUsage,
+        PendingToolCall,
     },
 };
 use std::{
@@ -72,6 +77,62 @@ fn tool() -> GenerateOutput {
 }
 async fn run(model: &Model, policy: &mut dyn SessionPolicy) -> AgentRunResult {
     run_observed(model, policy).await.0
+}
+
+fn assert_notice_is_display_only(result: &AgentRunResult) {
+    assert!(result
+        .segments
+        .iter()
+        .any(|s| s.text.as_deref() == Some(&result.content)));
+    assert_only_tool_round_replays(result);
+}
+
+fn assert_only_tool_round_replays(result: &AgentRunResult) {
+    assert_eq!(result.tool_records.len(), 1);
+    let restored = result.history.snapshot().unwrap().into_history();
+    let replay = &restored.context()[2..];
+    assert_eq!(
+        replay.len(),
+        2,
+        "only the tool call and result should replay"
+    );
+    assert_eq!(replay, result.generated_history.as_slice());
+    let wire = kivio_agent_sdk::agent::history::export_history(replay);
+    assert_eq!(wire[0]["tool_calls"][0]["id"], "echo-1");
+    assert_eq!(wire[1]["tool_call_id"], "echo-1");
+    assert!(replay[1].text_content().contains("partial work"));
+}
+
+#[tokio::test]
+async fn blocked_after_tool_use_keeps_the_notice_out_of_replay() {
+    struct BlockAfterTool;
+    impl SessionPolicy for BlockAfterTool {
+        fn prepare_context<'a>(
+            &'a mut self,
+            _: ContextReason,
+            run: ContextSnapshot<'a>,
+            _: AgentRunHandle,
+            _: &'a dyn PolicyProgress,
+        ) -> PolicyFuture<'a, Result<ContextPreparation, String>> {
+            Box::pin(async move {
+                Ok(ContextPreparation {
+                    blocked: run.completed_tool_rounds > 0,
+                    update: None,
+                })
+            })
+        }
+
+        fn context_blocked(&mut self, _: RecoverySnapshot<'_>) -> String {
+            "context blocked".into()
+        }
+    }
+    let mut planned = tool();
+    planned.reasoning = Some("plan".into());
+    let model = Model::new(vec![Ok(planned)]);
+    let result = run(&model, &mut BlockAfterTool).await;
+    assert_eq!(result.status, AgentRunStatus::CompactionBlocked);
+    assert_eq!(result.content, "context blocked");
+    assert_notice_is_display_only(&result);
 }
 
 #[tokio::test]
@@ -336,14 +397,11 @@ async fn recovered_answer_continuation_keeps_facts_but_discards_notice_segments(
             .segments
             .iter()
             .any(|s| s.text.as_deref() == Some("temporary failure notice")));
-        assert_eq!(
-            result
-                .generated_history
-                .iter()
-                .filter(|m| m.text_content() == "temporary failure notice")
-                .count(),
-            1
-        );
+        assert!(!result
+            .generated_history
+            .iter()
+            .chain(result.history.context())
+            .any(|m| m.text_content() == "temporary failure notice"));
         assert!(result
             .generated_history
             .iter()
@@ -384,6 +442,18 @@ async fn model_written_recovery_survives_continuation_even_when_it_matches_polic
         .segments
         .iter()
         .any(|s| s.text.as_deref() == Some("temporary failure notice")));
+    for history in [
+        result.generated_history.as_slice(),
+        result.history.context(),
+    ] {
+        assert_eq!(
+            history
+                .iter()
+                .filter(|m| m.text_content() == "temporary failure notice")
+                .count(),
+            1
+        );
+    }
 }
 
 #[tokio::test]
@@ -800,38 +870,354 @@ async fn synthesis_length_stop_with_streamed_reasoning_discards_attempt_before_r
     );
 }
 
-#[tokio::test]
-async fn truncation_recovery_retry_preserves_non_truncation_error_kind() {
-    use kivio_agent_sdk::agent::session::{
-        ContextPreparation, ContextReason, ContextSnapshot, ContextUpdate, PolicyProgress,
-        SessionPolicy,
-    };
-    struct CompactingPolicy;
-    impl SessionPolicy for CompactingPolicy {
-        fn prepare_context<'a>(
-            &'a mut self,
-            reason: ContextReason,
-            run: ContextSnapshot<'a>,
-            _: AgentRunHandle,
-            _: &'a dyn PolicyProgress,
-        ) -> PolicyFuture<'a, Result<ContextPreparation, String>> {
-            Box::pin(async move {
-                if matches!(reason, ContextReason::Overflow) {
-                    let mut compacted = run.history.to_vec();
-                    compacted.push(kivio_agent_sdk::agent::RuntimeMessage::text(
-                        kivio_agent_sdk::model::ModelRole::Developer,
-                        "compacted summary",
-                    ));
-                    return Ok(ContextPreparation {
-                        update: Some(ContextUpdate::SendView(compacted)),
-                        blocked: false,
-                    });
+#[derive(Default)]
+struct CompactingPolicy {
+    attempts: usize,
+    skip: bool,
+    recovery_error: Option<ModelErrorKind>,
+}
+impl SessionPolicy for CompactingPolicy {
+    fn prepare_context<'a>(
+        &'a mut self,
+        reason: ContextReason,
+        _: ContextSnapshot<'a>,
+        _: AgentRunHandle,
+        _: &'a dyn PolicyProgress,
+    ) -> PolicyFuture<'a, Result<ContextPreparation, String>> {
+        Box::pin(async move {
+            if matches!(reason, ContextReason::Overflow) {
+                self.attempts += 1;
+                if self.skip {
+                    return Ok(ContextPreparation::default());
                 }
-                Ok(ContextPreparation::default())
+                return Ok(ContextPreparation {
+                    update: Some(ContextUpdate::Compacted(CompactionPlan {
+                        covered: 1..2,
+                        replacement: vec![RuntimeMessage::text(ModelRole::User, "summary")],
+                    })),
+                    blocked: false,
+                });
+            }
+            Ok(ContextPreparation::default())
+        })
+    }
+
+    fn recover(&mut self, run: RecoverySnapshot<'_>, error: &ModelError) -> RecoveryDecision {
+        if error.kind == ModelErrorKind::EmptyResponse {
+            assert!(error.message.contains("finish_reason=Stop"));
+            assert!(error.message.contains("text_chars=0"));
+            if run
+                .last_step_usage
+                .and_then(|usage| usage.output_tokens)
+                .is_some_and(|tokens| tokens > 0)
+            {
+                assert!(error.message.contains("reasoning_chars=8"));
+                return RecoveryDecision::Retry(RecoveryInput::Reduced(run.history.to_vec()));
+            }
+            return RecoveryDecision::Complete("empty response".into());
+        }
+        assert_eq!(error.kind, ModelErrorKind::ContextOverflow);
+        RecoveryDecision::Retry(RecoveryInput::CompactCurrent)
+    }
+
+    fn recovery_failed(&mut self, _: RecoverySnapshot<'_>, failure: RecoveryFailure<'_>) -> String {
+        if let RecoveryFailure::Error(error) = failure {
+            self.recovery_error = Some(error.kind);
+            if error.kind == ModelErrorKind::TruncationRecoveryFailed {
+                return "recovery truncated".into();
+            }
+            if error.kind == ModelErrorKind::EmptyResponse {
+                return "empty response".into();
+            }
+        }
+        "overflow persisted".into()
+    }
+}
+
+fn overflow_error() -> ModelError {
+    ModelError::from_provider_http(
+        400,
+        "maximum context length exceeded",
+        "context too long".into(),
+    )
+}
+
+#[tokio::test]
+async fn plain_overflow_compacts_and_resumes_the_latest_question() {
+    let model = Model::new(vec![Err(overflow_error()), Ok(text("resumed"))]);
+    let mut history = support::initial_history();
+    history.push(RuntimeMessage::text(ModelRole::User, "latest question"));
+    let mut config = support::config(&model, history);
+    config.tools.clear();
+    let mut policy = CompactingPolicy::default();
+    let result = run_agent_loop(
+        config,
+        &support::Host,
+        Arc::new(support::EchoTool::new(true)),
+        &mut policy,
+        &mut InjectionSources::new(),
+        &|_: &AgentEvent<'_>| EventDelivery::Accepted,
+        support::handle(&Arc::new(support::Control::default())),
+    )
+    .await
+    .unwrap();
+    assert_eq!(policy.attempts, 1);
+    assert_eq!(model.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(result.history.context()[1].text_content(), "summary");
+    assert_eq!(
+        result.history.context()[2].text_content(),
+        "latest question"
+    );
+    assert_eq!(result.content, "resumed");
+    assert_eq!(
+        result.history.context().last().unwrap().text_content(),
+        "resumed"
+    );
+}
+
+#[tokio::test]
+async fn overflow_finish_discards_partial_text_before_retrying() {
+    struct Overflow;
+    impl ModelRuntime for Overflow {
+        fn generate<'a>(
+            &'a self,
+            call: ModelCall,
+            sink: &'a mut dyn ModelOutputSink,
+        ) -> ProviderFuture<'a, Result<GenerateOutput, ModelError>> {
+            Box::pin(async move {
+                sink.request_started(&call);
+                if call.history[1].text_content() == "summary" {
+                    return Ok(text("complete"));
+                }
+                sink.emit(kivio_agent_sdk::model::StreamPart::TextDelta {
+                    delta: "partial answer".into(),
+                })?;
+                let mut out = text("partial answer");
+                out.finish_reason = Some(FinishReason::from_openai("context_window_exceeded"));
+                out.usage = Some(ModelUsage {
+                    input_tokens: Some(8000),
+                    ..Default::default()
+                });
+                Ok(out)
             })
         }
     }
+    for with_tools in [false, true] {
+        let mut config = support::config(&Overflow, support::initial_history());
+        if !with_tools {
+            config.tools.clear();
+        }
+        let mut policy = CompactingPolicy::default();
+        let discarded = AtomicUsize::new(0);
+        let result = run_agent_loop(
+            config,
+            &support::Host,
+            Arc::new(support::EchoTool::new(true)),
+            &mut policy,
+            &mut InjectionSources::new(),
+            &|event: &AgentEvent<'_>| {
+                if let AgentEventKind::AttemptDiscarded { text_chars, .. } = &event.kind {
+                    discarded.fetch_add(*text_chars as usize, Ordering::SeqCst);
+                }
+                EventDelivery::Accepted
+            },
+            support::handle(&Arc::new(support::Control::default())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.content, "complete");
+        assert_eq!(policy.attempts, 1);
+        assert_eq!(discarded.load(Ordering::SeqCst), "partial answer".len());
+        assert_eq!(result.usage.unwrap().input_tokens, Some(8000));
+        assert!(!result
+            .history
+            .context()
+            .iter()
+            .any(|m| m.text_content().contains("partial answer")));
+    }
+}
 
+fn context_failures() -> [Result<GenerateOutput, ModelError>; 2] {
+    let mut length = text("partial");
+    length.finish_reason = Some(FinishReason::from_openai("length"));
+    length.usage = Some(ModelUsage {
+        output_tokens: Some(10),
+        ..Default::default()
+    });
+    [Err(overflow_error()), Ok(length)]
+}
+
+#[tokio::test]
+async fn empty_planning_after_compaction_reports_failure_without_retry() {
+    for first_failure in context_failures() {
+        let mut empty = text("");
+        empty.finish_reason = Some(FinishReason::from_openai("stop"));
+        let model = Model::new(vec![first_failure, Ok(empty)]);
+        let executor = Arc::new(support::EchoTool::new(true));
+        let mut policy = CompactingPolicy::default();
+        let err = run_agent_loop(
+            support::config(&model, support::initial_history()),
+            &support::Host,
+            executor.clone(),
+            &mut policy,
+            &mut InjectionSources::new(),
+            &|_: &AgentEvent<'_>| EventDelivery::Accepted,
+            support::handle(&Arc::new(support::Control::default())),
+        )
+        .await
+        .expect_err("empty planning after compaction must end the step");
+        let AgentRunError::Failed {
+            cause: kivio_agent_sdk::agent::AgentFailure::Model { source, .. },
+            partial,
+        } = err
+        else {
+            panic!("expected model failure, got {err:?}");
+        };
+        assert_eq!(source.kind, ModelErrorKind::EmptyResponse);
+        assert!(source.message.contains("finish_reason=Stop"));
+        assert!(source.message.contains("text_chars=0"));
+        assert!(partial.generated_history.is_empty());
+        assert_eq!(policy.attempts, 1);
+        assert_eq!(model.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(executor.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn empty_planning_after_compaction_keeps_tool_results_without_retry() {
+    for first_failure in context_failures() {
+        for reasoning_only in [false, true] {
+            let mut empty = text("");
+            empty.finish_reason = Some(FinishReason::from_openai("stop"));
+            if reasoning_only {
+                empty.reasoning = Some("thinking".into());
+                empty.usage = Some(ModelUsage {
+                    output_tokens: Some(2),
+                    ..Default::default()
+                });
+            }
+            let model = Model::new(vec![Ok(tool()), first_failure.clone(), Ok(empty)]);
+            let mut policy = CompactingPolicy::default();
+            let result = run(&model, &mut policy).await;
+            assert_eq!(policy.attempts, 1);
+            assert_eq!(model.calls.load(Ordering::SeqCst), 3);
+            assert_eq!(result.status, AgentRunStatus::Recovered);
+            assert_eq!(result.content, "empty response");
+            assert_eq!(
+                policy.recovery_error,
+                reasoning_only.then_some(ModelErrorKind::EmptyResponse)
+            );
+            assert_notice_is_display_only(&result);
+        }
+    }
+}
+
+#[tokio::test]
+async fn repeated_overflow_after_tool_use_shares_a_single_retry() {
+    for first_failure in context_failures() {
+        let model = Model::new(vec![
+            Ok(tool()),
+            first_failure,
+            Err(overflow_error()),
+            Ok(text("unexpected retry")),
+        ]);
+        let mut policy = CompactingPolicy::default();
+        let result = run(&model, &mut policy).await;
+        assert_eq!(policy.attempts, 1);
+        assert_eq!(model.calls.load(Ordering::SeqCst), 3);
+        assert_eq!(result.tool_records.len(), 1);
+        assert_eq!(result.content, "overflow persisted");
+        assert_notice_is_display_only(&result);
+    }
+}
+
+#[tokio::test]
+async fn skipped_compaction_can_drop_tools_but_does_not_repeat_a_tool_free_request() {
+    for already_tool_free in [false, true] {
+        let mut responses = vec![Ok(tool())];
+        if already_tool_free {
+            responses.push(Err(ModelError::with_kind(
+                "unsupported tools",
+                ModelErrorKind::ToolsUnsupported,
+            )));
+        }
+        responses.push(Err(overflow_error()));
+        let mut partial = text("unfinished synthesis");
+        partial.finish_reason = Some(FinishReason::from_openai("prompt_too_long"));
+        responses.push(Ok(partial));
+        let model = Model::new(responses);
+        let mut policy = CompactingPolicy {
+            skip: true,
+            ..Default::default()
+        };
+        let result = run(&model, &mut policy).await;
+        assert_eq!(policy.attempts, 1);
+        assert_eq!(model.calls.load(Ordering::SeqCst), 3);
+        assert_eq!(result.tool_records.len(), 1);
+        assert_eq!(result.content, "overflow persisted");
+        assert_notice_is_display_only(&result);
+    }
+}
+
+#[tokio::test]
+async fn collected_recovery_rejects_truncated_output_without_another_request() {
+    let mut partial = text("unfinished synthesis");
+    partial.finish_reason = Some(FinishReason::from_openai("length"));
+    partial.usage = Some(ModelUsage {
+        output_tokens: Some(10),
+        ..Default::default()
+    });
+    let model = Model::new(vec![Ok(tool()), Err(overflow_error()), Ok(partial)]);
+    let mut policy = CompactingPolicy {
+        skip: true,
+        ..Default::default()
+    };
+    let (result, deltas) = run_observed(&model, &mut policy).await;
+    assert_eq!(policy.attempts, 1);
+    assert_eq!(model.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        policy.recovery_error,
+        Some(ModelErrorKind::TruncationRecoveryFailed)
+    );
+    assert_eq!(result.content, "recovery truncated");
+    assert_eq!(result.usage.as_ref().unwrap().output_tokens, Some(10));
+    assert!(!deltas.concat().contains("unfinished synthesis"));
+    assert_notice_is_display_only(&result);
+}
+
+#[tokio::test]
+async fn collected_recovery_cancellation_preserves_tools_without_a_failure_card() {
+    let mut cancelled = text("unfinished synthesis");
+    cancelled.cancelled = true;
+    let mut stopped = text("unfinished synthesis");
+    stopped.finish_reason = Some(FinishReason::from_openai("cancelled"));
+    for response in [
+        Ok(cancelled),
+        Ok(stopped),
+        Err(ModelError::with_kind(
+            "cancelled",
+            ModelErrorKind::Cancelled,
+        )),
+    ] {
+        let model = Model::new(vec![Ok(tool()), Err(overflow_error()), response]);
+        let mut policy = CompactingPolicy {
+            skip: true,
+            ..Default::default()
+        };
+        let (result, deltas) = run_observed(&model, &mut policy).await;
+        assert_eq!(policy.attempts, 1);
+        assert_eq!(model.calls.load(Ordering::SeqCst), 3);
+        assert_eq!(policy.recovery_error, None);
+        assert_eq!(result.status, AgentRunStatus::Cancelled);
+        assert!(result.content.is_empty());
+        assert!(!deltas.concat().contains("unfinished synthesis"));
+        assert!(!result.segments.iter().any(|s| s.kind == ContentKind::Text));
+        assert_only_tool_round_replays(&result);
+    }
+}
+
+#[tokio::test]
+async fn truncation_recovery_retry_preserves_non_truncation_error_kind() {
     let mut recoverable_length = GenerateOutput::text("partial".into(), None);
     recoverable_length.finish_reason = Some(FinishReason::from_openai("length"));
     recoverable_length.usage = Some(ModelUsage {
@@ -854,7 +1240,7 @@ async fn truncation_recovery_retry_preserves_non_truncation_error_kind() {
         config,
         &support::Host,
         Arc::new(support::EchoTool::new(true)),
-        &mut CompactingPolicy,
+        &mut CompactingPolicy::default(),
         &mut InjectionSources::new(),
         &|_: &AgentEvent<'_>| EventDelivery::Accepted,
         support::handle(&control),

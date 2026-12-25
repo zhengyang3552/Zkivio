@@ -258,6 +258,32 @@ async function readHistory(page, id) {
   return before
 }
 
+test('the same conversation id on two devices restores each independent reading position', async ({ page }) => {
+  await page.goto(fixture)
+  await page.waitForFunction(() => window.chatAcceptance)
+  const switchDevice = host => page.evaluate(host => window.chatAcceptance.switchDevice(host), host)
+  await switchDevice('mac')
+  await show(page, 'F2')
+  await page.mouse.move(12, 350)
+  const readAt = async fraction => {
+    const bottom = await readingPosition(page)
+    expect(bottom.gap).toBeLessThanOrEqual(2)
+    await page.mouse.wheel(0, -Math.floor(bottom.top * fraction))
+    await page.getByRole('button', { name: '回到底部' }).waitFor()
+    return readingPosition(page)
+  }
+  const mac = await readAt(0.5)
+  await switchDevice('win')
+  const win = await readAt(0.25)
+  expect(mac.messageId).not.toBe(win.messageId)
+  for (const [host, saved] of [['mac', mac], ['win', win]]) {
+    await switchDevice(host)
+    const restored = await readingPosition(page)
+    expect(restored.messageId).toBe(saved.messageId)
+    expect(Math.abs(restored.y - saved.y)).toBeLessThanOrEqual(2)
+  }
+})
+
 for (const id of ['F1', 'F2']) {
   for (const resize of [false, true]) {
     test(`${id} returns to the same visible row and offset${resize ? ' after a width change' : ''}`, async ({ page }) => {

@@ -67,22 +67,42 @@ export function adoptFreshPluginManagedServers<T extends { id: string; connector
   return out
 }
 
+function stableRecordSignature(record?: Record<string, string>): string {
+  if (!record) return ''
+  return Object.keys(record)
+    .sort()
+    .map((key) => `${key}=${record[key] ?? ''}`)
+    .join('\0')
+}
+
 function pluginManagedSignature(server: {
   id: string
+  name?: string
   connectorId?: string | null
   enabled?: boolean
   command?: string
   args?: string[]
   url?: string
   transport?: string
+  cwd?: string | null
+  enabledTools?: string[]
+  env?: Record<string, string>
+  headers?: Record<string, string>
+  auth?: unknown
 }): string {
   return [
     server.id,
+    server.name ?? '',
     server.connectorId ?? '',
     server.enabled === false ? '0' : '1',
     server.command ?? '',
     (server.args ?? []).join('\0'),
     server.url ?? '',
     server.transport ?? '',
+    server.cwd ?? '',
+    (server.enabledTools ?? []).join('\0'),
+    stableRecordSignature(server.env),
+    stableRecordSignature(server.headers),
+    server.auth ? JSON.stringify(server.auth) : '',
   ].join('\n')
 }

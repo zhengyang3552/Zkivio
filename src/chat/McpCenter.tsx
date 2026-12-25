@@ -53,6 +53,41 @@ import {
 
 type TestFeedback = { ok: boolean; message: string; icons?: McpIconImage[] }
 type OAuthClientDraft = { clientId: string; clientSecret?: string; scopesText?: string }
+type ServerFormDraft = {
+  name?: string
+  url?: string
+  command?: string
+  argsText?: string
+  envText?: string
+  headersText?: string
+}
+
+function draftToServerUpdates(draft: ServerFormDraft): Partial<ChatMcpServer> {
+  const updates: Partial<ChatMcpServer> = {}
+  if (draft.name !== undefined) updates.name = draft.name
+  if (draft.url !== undefined) updates.url = draft.url
+  if (draft.command !== undefined) updates.command = draft.command
+  if (draft.argsText !== undefined) updates.args = textToArgs(draft.argsText)
+  if (draft.envText !== undefined) updates.env = textToEnv(draft.envText)
+  if (draft.headersText !== undefined) updates.headers = textToEnv(draft.headersText)
+  return updates
+}
+
+function applyServerDraft(server: ChatMcpServer, draft: ServerFormDraft | undefined): ChatMcpServer {
+  if (!draft) return server
+  const updates = draftToServerUpdates(draft)
+  if (updates.url !== undefined && updates.url !== server.url) {
+    const baseHeaders = updates.headers ?? server.headers
+    const headers = Object.fromEntries(Object.entries(baseHeaders).filter(([key]) => key.toLowerCase() !== 'authorization'))
+    return { ...server, ...updates, auth: undefined, headers }
+  }
+  return { ...server, ...updates }
+}
+
+function bearerAuthHeader(rawToken: string): string {
+  const token = rawToken.trim()
+  return /^bearer /i.test(token) ? token : `Bearer ${token}`
+}
 
 function packageCredentialKeys(server: ChatMcpServer) {
   return Object.keys(server.env).filter((key) => /_(KEY|TOKEN|SECRET|PASSWORD)$/.test(key))
@@ -79,6 +114,7 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
   const [oauthClients, setOauthClients] = useState<Record<string, OAuthClientDraft>>({})
   const [oauthAppOpen, setOauthAppOpen] = useState<Record<string, boolean>>({})
   const [packageHeaders, setPackageHeaders] = useState<Record<string, string>>({})
+  const [serverDrafts, setServerDrafts] = useState<Record<string, ServerFormDraft>>({})
   const [testFeedback, setTestFeedback] = useState<Record<string, TestFeedback>>({})
   const [cliScan, setCliScan] = useState<CliImportScan | null>(null)
   const [cliScanning, setCliScanning] = useState(false)
@@ -87,6 +123,9 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
   const [query, setQuery] = useState('')
   const [modelAllowDraft, setModelAllowDraft] = useState<string | null>(null)
   const settingsRef = useRef<Settings | null>(null)
+  const serverDraftsRef = useRef<Record<string, ServerFormDraft>>({})
+  const draftTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({})
+  const saveChainRef = useRef<Promise<unknown>>(Promise.resolve())
 
   const chatTools = settings?.chatTools
   const servers = useMemo(() => chatTools?.servers ?? [], [chatTools?.servers])
@@ -264,35 +303,99 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
     })
   }
 
-  // 变更服务器：先读后端 fresh（保住后端 OAuth 刷新过的 token），再按 id 施加改动后整存。
-  const mutateServers = useCallback(async (fn: (servers: ChatMcpServer[]) => ChatMcpServer[], preserveManaged = true) => {
-    try {
-      const saved = await updateSettingsCached((fresh) => {
-        const prevServers = fresh.chatTools.servers
-        const editedServers = fn(prevServers)
-        const nextServers = preserveManaged ? preservePluginManagedServers(prevServers, editedServers) : editedServers
-        return { ...fresh, chatTools: { ...fresh.chatTools, servers: nextServers } }
-      })
-      settingsRef.current = saved
-      setSettings(saved)
-      return true
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-      return false
-    }
+  // 变更服务器：按 FIFO 队列串行化写入，先读后端 fresh（保住后端 OAuth 刷新过的 token），
+  // 再按 id 施加改动后整存，避免快速输入触发并发 CAS 冲突。
+  const mutateServers = useCallback((fn: (servers: ChatMcpServer[]) => ChatMcpServer[], preserveManaged = true): Promise<boolean> => {
+    const task = saveChainRef.current.then(async () => {
+      try {
+        const saved = await updateSettingsCached((fresh) => {
+          const prevServers = fresh.chatTools.servers
+          const editedServers = fn(prevServers)
+          const nextServers = preserveManaged ? preservePluginManagedServers(prevServers, editedServers) : editedServers
+          return { ...fresh, chatTools: { ...fresh.chatTools, servers: nextServers } }
+        })
+        settingsRef.current = saved
+        setSettings(saved)
+        return true
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err))
+        return false
+      }
+    })
+    saveChainRef.current = task.catch(() => {})
+    return task
   }, [])
 
   const updateServer = useCallback((id: string, updates: Partial<ChatMcpServer>) => {
     setTestFeedback(prev => { const next = { ...prev }; delete next[id]; return next })
-    void mutateServers((list) => list.map((s) => {
+    return mutateServers((list) => list.map((s) => {
       if (s.id !== id) return s
       if (updates.url !== undefined && updates.url !== s.url) {
-        const headers = Object.fromEntries(Object.entries(s.headers).filter(([key]) => key.toLowerCase() !== 'authorization'))
+        const baseHeaders = updates.headers ?? s.headers
+        const headers = Object.fromEntries(Object.entries(baseHeaders).filter(([key]) => key.toLowerCase() !== 'authorization'))
         return { ...s, ...updates, auth: undefined, headers }
       }
       return { ...s, ...updates }
     }))
   }, [mutateServers])
+
+  const clearServerDraftFields = useCallback((id: string, fields?: Array<keyof ServerFormDraft>) => {
+    const existing = serverDraftsRef.current[id]
+    if (!existing) return
+    if (!fields) {
+      delete serverDraftsRef.current[id]
+    } else {
+      const nextDraft = { ...existing }
+      for (const field of fields) delete nextDraft[field]
+      if (Object.keys(nextDraft).length === 0) delete serverDraftsRef.current[id]
+      else serverDraftsRef.current[id] = nextDraft
+    }
+    setServerDrafts({ ...serverDraftsRef.current })
+  }, [])
+
+  const flushServerDraft = useCallback((id: string, clearFields?: Array<keyof ServerFormDraft>): Promise<boolean> => {
+    const timer = draftTimersRef.current[id]
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      delete draftTimersRef.current[id]
+    }
+    const draft = serverDraftsRef.current[id]
+    if (clearFields) clearServerDraftFields(id, clearFields)
+    if (!draft || Object.keys(draft).length === 0) return Promise.resolve(true)
+    return updateServer(id, draftToServerUpdates(draft))
+  }, [clearServerDraftFields, updateServer])
+
+  const editServerField = useCallback((id: string, field: keyof ServerFormDraft, value: string) => {
+    setTestFeedback(prev => {
+      if (!(id in prev)) return prev
+      const next = { ...prev }
+      delete next[id]
+      return next
+    })
+    const nextDraft: ServerFormDraft = { ...serverDraftsRef.current[id], [field]: value }
+    serverDraftsRef.current[id] = nextDraft
+    setServerDrafts({ ...serverDraftsRef.current })
+    const existingTimer = draftTimersRef.current[id]
+    if (existingTimer !== undefined) clearTimeout(existingTimer)
+    draftTimersRef.current[id] = setTimeout(() => {
+      delete draftTimersRef.current[id]
+      const currentDraft = serverDraftsRef.current[id]
+      if (currentDraft && Object.keys(currentDraft).length > 0) {
+        void updateServer(id, draftToServerUpdates(currentDraft))
+      }
+    }, 120)
+  }, [updateServer])
+
+  useEffect(() => () => {
+    for (const [id, timer] of Object.entries(draftTimersRef.current)) {
+      clearTimeout(timer)
+      delete draftTimersRef.current[id]
+      const draft = serverDraftsRef.current[id]
+      if (draft && Object.keys(draft).length > 0) {
+        void updateServer(id, draftToServerUpdates(draft))
+      }
+    }
+  }, [updateServer])
 
   const updatePackageCredential = useCallback((id: string, credential: { headers: Record<string, string> } | { envKey: string; value: string }) => {
     return mutateServers((servers) => servers.map((server) => {
@@ -300,9 +403,13 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
       if ('headers' in credential && server.transport === 'streamable_http') {
         if (!server.auth?.accessToken) return { ...server, headers: credential.headers }
         const hasBearerOverride = Object.keys(credential.headers).some((key) => key.toLowerCase() === 'authorization')
-        return hasBearerOverride
-          ? { ...server, headers: credential.headers, auth: { kind: '', accessToken: '', scopes: server.auth.scopes, redirectUri: server.auth.redirectUri } }
-          : { ...server, headers: { ...credential.headers, Authorization: `Bearer ${server.auth.accessToken}` } }
+        if (hasBearerOverride) {
+          return { ...server, headers: credential.headers, auth: { kind: '', accessToken: '', scopes: server.auth.scopes, redirectUri: server.auth.redirectUri } }
+        }
+        const cleanedHeaders = Object.fromEntries(
+          Object.entries(credential.headers).filter(([key]) => key.toLowerCase() !== 'authorization'),
+        )
+        return { ...server, headers: { ...cleanedHeaders, Authorization: bearerAuthHeader(server.auth.accessToken) } }
       }
       if ('envKey' in credential && server.transport === 'stdio' && packageCredentialKeys(server).includes(credential.envKey)) {
         return { ...server, env: { ...server.env, [credential.envKey]: credential.value } }
@@ -316,13 +423,13 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
   const toggleServerEnabled = useCallback((id: string, enabled: boolean) => {
     const current = settingsRef.current?.chatTools?.servers?.find((s) => s.id === id)
     if (current && isPluginManagedServer(current)) return
-    void mutateServers((list) => list.map((s) => (s.id === id ? { ...s, enabled } : s))).then(() => {
-      if (enabled) void api.chatMcpWarmup([id])
+    void mutateServers((list) => list.map((s) => (s.id === id ? { ...s, enabled } : s))).then((saved) => {
+      if (saved && enabled) void api.chatMcpWarmup([id])
     })
   }, [mutateServers])
 
   const handleInstall = useCallback((server: ChatMcpServer) => {
-    void mutateServers((list) => [...list, server])
+    return mutateServers((list) => [...list, server])
   }, [mutateServers])
 
   const handleImportJson = useCallback(async () => {
@@ -372,7 +479,8 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
     const all = [...cliScan.claude.servers, ...cliScan.codex.servers, ...cliScan.opencode.servers, ...cliScan.pi.servers]
     const chosen = all.filter((server) => cliSelected.has(server.id))
     if (chosen.length === 0) return
-    await mutateServers((list) => [...list, ...chosen])
+    const saved = await mutateServers((list) => [...list, ...chosen])
+    if (!saved) return
     setCliImportDone(t.chatMcpCliImportDone.replace('{n}', String(chosen.length)))
     setCliScan(null)
     setCliSelected(new Set())
@@ -381,53 +489,73 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
 
   const handleTest = useCallback(async (server: ChatMcpServer) => {
     if (!chatTools) return
-    setTestingId(server.id)
+    const targetServer = applyServerDraft(server, serverDraftsRef.current[server.id])
+    void flushServerDraft(server.id)
+    setTestingId(targetServer.id)
     setTestFeedback((prev) => {
       const next = { ...prev }
-      delete next[server.id]
+      delete next[targetServer.id]
       return next
     })
     try {
-      const result = await api.chatMcpTestServer(server, chatTools.toolTimeoutMs)
-      const current = settingsRef.current?.chatTools.servers.find(item => item.id === server.id)
-      if (!current || current.url !== server.url || current.command !== server.command
-        || current.transport !== server.transport || current.args.join('\0') !== server.args.join('\0')) return
+      const result = await api.chatMcpTestServer(targetServer, chatTools.toolTimeoutMs)
+      const latestEntry = buildInstalledMcpList(
+        settingsRef.current?.chatTools.servers ?? [],
+        settingsRef.current?.lens?.webSearch,
+      ).find((item) => item.server.id === targetServer.id)
+      const current = latestEntry
+        ? applyServerDraft(latestEntry.server, serverDraftsRef.current[targetServer.id])
+        : undefined
+      if (!current || current.url !== targetServer.url || current.command !== targetServer.command
+        || current.transport !== targetServer.transport || current.args.join('\0') !== targetServer.args.join('\0')) return
       setTestFeedback((prev) => ({
         ...prev,
-        [server.id]: result.success
+        [targetServer.id]: result.success
           ? { ok: true, message: t.chatMcpTestConnected.replace('{n}', String(result.tools.length)), icons: result.icons }
           : { ok: false, message: result.error || t.chatMcpTestFailed },
       }))
     } catch (err) {
-      setTestFeedback((prev) => ({ ...prev, [server.id]: { ok: false, message: err instanceof Error ? err.message : String(err) } }))
+      setTestFeedback((prev) => ({ ...prev, [targetServer.id]: { ok: false, message: err instanceof Error ? err.message : String(err) } }))
     } finally {
       setTestingId(null)
     }
-  }, [chatTools, t])
+  }, [chatTools, flushServerDraft, t])
+
+  const isManualOauthAuth = (auth?: ChatMcpServer['auth']) => Boolean(auth && !auth.dynamicClient)
 
   // OAuth applications are scoped to this server URL, not just its editable row id.
   const oauthClientFor = (server: ChatMcpServer): OAuthClientDraft =>
-    oauthClients[`${server.id}:${server.url}`] ?? {
+    oauthClients[`${server.id}:${server.url}`] ?? (isManualOauthAuth(server.auth) ? {
       clientId: server.auth?.clientId ?? '',
       clientSecret: server.auth?.clientSecret,
       scopesText: server.auth?.scopes?.join(' '),
-    }
+    } : {
+      clientId: '',
+      clientSecret: undefined,
+      scopesText: undefined,
+    })
 
   // OAuth 授权复用连接器的已注册应用 / DCR + PKCE 流程。
   const handleOauth = useCallback(async (entry: McpInstalledEntry) => {
-    const server = entry.server
+    if (entry.kind === 'websearch' && entry.server.id !== TINYFISH_MCP_ID) return
+    await flushServerDraft(entry.server.id)
+    const server = applyServerDraft(entry.server, serverDraftsRef.current[entry.server.id])
     const url = (server.url || '').trim()
     if (!url) return
     setOauthId(server.id)
     try {
       const draft = oauthClients[`${server.id}:${server.url}`]
-      const client: McpOAuthClient | undefined = draft ? {
-        clientId: draft.clientId.trim(), clientSecret: draft.clientSecret,
-        scopes: draft.scopesText?.trim() ? draft.scopesText.trim().split(/\s+/) : undefined,
+      const hasDraft = Boolean(draft && (draft.clientId.trim() || draft.clientSecret?.trim() || draft.scopesText?.trim()))
+      const manualAuth = isManualOauthAuth(server.auth) ? server.auth : undefined
+      const client: McpOAuthClient | undefined = draft ? (
+        hasDraft || server.auth?.redirectUri ? {
+          clientId: draft.clientId.trim(), clientSecret: draft.clientSecret,
+          scopes: draft.scopesText?.trim() ? draft.scopesText.trim().split(/\s+/) : undefined,
+          redirectUri: server.auth?.redirectUri,
+        } : undefined
+      ) : (!isBuiltinGithubOAuth(url) && (manualAuth?.clientId || server.auth?.redirectUri || manualAuth?.scopes?.length) ? {
+        clientId: manualAuth?.clientId ?? '', clientSecret: manualAuth?.clientSecret, scopes: manualAuth?.scopes,
         redirectUri: server.auth?.redirectUri,
-      } : (!isBuiltinGithubOAuth(url) && (server.auth?.clientId || server.auth?.redirectUri || server.auth?.scopes?.length) ? {
-        clientId: server.auth.clientId ?? '', clientSecret: server.auth.clientSecret, scopes: server.auth.scopes,
-        redirectUri: server.auth.redirectUri,
       } : undefined)
       const authed = await connectOAuth({ url, name: server.name, client })
       if (!authed) return
@@ -477,7 +605,7 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
     } finally {
       setOauthId(null)
     }
-  }, [connectOAuth, handleTest, oauthClients, t])
+  }, [connectOAuth, flushServerDraft, handleTest, oauthClients, t])
 
   const lockedNote = (kind: McpInstalledKind) =>
     kind === 'plugin' ? t.chatMcpPluginNote
@@ -512,9 +640,15 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
       danger: true,
     })
     if (!ok) return
+    const timer = draftTimersRef.current[server.id]
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      delete draftTimersRef.current[server.id]
+    }
+    clearServerDraftFields(server.id)
     setExpandedId((current) => (current === server.id ? null : current))
     void mutateServers((list) => list.filter((s) => s.id !== server.id))
-  }, [mutateServers, t])
+  }, [clearServerDraftFields, mutateServers, t])
 
   const handleStartCliImport = useCallback(() => {
     setView('import')
@@ -535,14 +669,20 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
 
   const renderServerRow = (entry: McpInstalledEntry, idx: number) => {
     const { server, kind, manageLocked } = entry
+    const draft = serverDrafts[server.id]
     const expanded = expandedId === server.id
     const isHttp = server.transport === 'streamable_http'
+    const supportsOauth = isHttp && !(kind === 'websearch' && server.id !== TINYFISH_MCP_ID)
     const feedback = testFeedback[server.id]
     const tag = sourceTag(kind)
     const note = lockedNote(kind)
     const status = statusView(server)
-    const address = isHttp ? server.url : [server.command, ...server.args].filter(Boolean).join(' ')
-    const oauthKey = `${server.id}:${server.url}`
+    const displayName = draft?.name ?? server.name
+    const displayUrl = draft?.url ?? server.url
+    const displayCommand = draft?.command ?? server.command
+    const displayArgs = draft?.argsText !== undefined ? textToArgs(draft.argsText) : server.args
+    const address = isHttp ? displayUrl : [displayCommand, ...displayArgs].filter(Boolean).join(' ')
+    const oauthKey = `${server.id}:${displayUrl}`
     const headerDraft = packageHeaders[server.id]
     const actions = (
       <div className="kv-mcp-actions">
@@ -550,7 +690,7 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
           {testingId === server.id && <Loader2 size={12} className="animate-spin" />}
           {t.chatMcpTestConnection}
         </Button>
-        {isHttp && (
+        {supportsOauth && (
           <Button size="sm" variant="ghost" onClick={() => void handleOauth(entry)} disabled={oauthId !== null}>
             {oauthId === server.id && <Loader2 size={12} className="animate-spin" />}
             {t.chatMcpOauthAuthorize}
@@ -578,7 +718,14 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
             type="button"
             className="kv-mcp-row-main"
             aria-expanded={expanded}
-            onClick={() => setExpandedId(expanded ? null : server.id)}
+            onClick={() => {
+              if (expanded) {
+                void flushServerDraft(server.id, ['name', 'url', 'command', 'argsText', 'envText', 'headersText'])
+                setExpandedId(null)
+              } else {
+                setExpandedId(server.id)
+              }
+            }}
             data-tauri-drag-region="false"
           >
             <span className="kv-mcp-row-icon">
@@ -587,7 +734,7 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
             </span>
             <span className="kv-mcp-row-text">
               <span className="kv-mcp-row-title">
-                <strong>{server.name}</strong>
+                <strong>{displayName}</strong>
                 <span className="kv-skill-chip">{isHttp ? 'HTTP' : 'stdio'}</span>
                 {tag && <span className="kv-skill-chip">{tag}</span>}
               </span>
@@ -603,7 +750,7 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
               checked={server.enabled}
               disabled={manageLocked}
               onChange={(enabled) => toggleServerEnabled(server.id, enabled)}
-              ariaLabel={manageLocked ? note : t.chatMcpEnableNamed.replace('{name}', server.name)}
+              ariaLabel={manageLocked ? note : t.chatMcpEnableNamed.replace('{name}', displayName)}
             />
           </span>
         </div>
@@ -649,13 +796,20 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
               <div className="kv-mcp-form">
                 <label className="kv-mcp-field">
                   {t.chatMcpName}
-                  <Input value={server.name} onChange={(name) => updateServer(server.id, { name })} />
+                  <Input
+                    value={draft?.name ?? server.name}
+                    onChange={(name) => editServerField(server.id, 'name', name)}
+                    onBlur={() => void flushServerDraft(server.id, ['name'])}
+                  />
                 </label>
                 <div className="kv-mcp-field">
                   {t.chatMcpTransport}
                   <Select
                     value={isHttp ? 'streamable_http' : 'stdio'}
-                    onChange={(transport) => updateServer(server.id, { transport })}
+                    onChange={(transport) => {
+                      void flushServerDraft(server.id)
+                      void updateServer(server.id, { transport })
+                    }}
                     ariaLabel={t.chatMcpTransport}
                     options={[{ value: 'stdio', label: t.chatMcpTransportStdio }, { value: 'streamable_http', label: t.chatMcpTransportHttp }]}
                   />
@@ -664,34 +818,67 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
                   <>
                     <label className="kv-mcp-field is-wide">
                       URL
-                      <Input mono value={server.url} onChange={(url) => updateServer(server.id, { url })} placeholder="https://example.com/mcp" />
+                      <Input
+                        mono
+                        value={draft?.url ?? server.url}
+                        onChange={(url) => editServerField(server.id, 'url', url)}
+                        onBlur={() => void flushServerDraft(server.id, ['url'])}
+                        placeholder="https://example.com/mcp"
+                      />
                     </label>
                     <label className="kv-mcp-field is-wide">
                       {t.chatMcpHeadersLabel}
-                      <TextArea mono rows={2} maxRows={8} value={envToText(server.headers)} onChange={(text) => updateServer(server.id, { headers: textToEnv(text) })} />
+                      <TextArea
+                        mono
+                        rows={2}
+                        maxRows={8}
+                        value={draft?.headersText ?? envToText(server.headers)}
+                        onChange={(text) => editServerField(server.id, 'headersText', text)}
+                        onBlur={() => void flushServerDraft(server.id, ['headersText'])}
+                      />
                     </label>
                   </>
                 ) : (
                   <>
                     <label className="kv-mcp-field is-wide">
                       {t.chatMcpCommand}
-                      <Input mono value={server.command} onChange={(command) => updateServer(server.id, { command })} placeholder="npx" />
+                      <Input
+                        mono
+                        value={draft?.command ?? server.command}
+                        onChange={(command) => editServerField(server.id, 'command', command)}
+                        onBlur={() => void flushServerDraft(server.id, ['command'])}
+                        placeholder="npx"
+                      />
                     </label>
                     <label className="kv-mcp-field">
                       {t.chatMcpArgsLabel}
-                      <TextArea mono rows={2} maxRows={8} value={argsToText(server.args)} onChange={(text) => updateServer(server.id, { args: textToArgs(text) })} />
+                      <TextArea
+                        mono
+                        rows={2}
+                        maxRows={8}
+                        value={draft?.argsText ?? argsToText(server.args)}
+                        onChange={(text) => editServerField(server.id, 'argsText', text)}
+                        onBlur={() => void flushServerDraft(server.id, ['argsText'])}
+                      />
                     </label>
                     <label className="kv-mcp-field">
                       {t.chatMcpEnvLabel}
-                      <TextArea mono rows={2} maxRows={8} value={envToText(server.env)} onChange={(text) => updateServer(server.id, { env: textToEnv(text) })} />
+                      <TextArea
+                        mono
+                        rows={2}
+                        maxRows={8}
+                        value={draft?.envText ?? envToText(server.env)}
+                        onChange={(text) => editServerField(server.id, 'envText', text)}
+                        onBlur={() => void flushServerDraft(server.id, ['envText'])}
+                      />
                     </label>
                   </>
                 )}
               </div>
             )}
-            {isHttp && (
+            {supportsOauth && (
               <>
-                {isBuiltinGithubOAuth(server.url) && <p className="kv-mcp-note">{t.chatMcpGithubBuiltin}</p>}
+                {isBuiltinGithubOAuth(displayUrl) && <p className="kv-mcp-note">{t.chatMcpGithubBuiltin}</p>}
                 <details
                   className="kv-mcp-oauth"
                   open={oauthAppOpen[oauthKey] ?? false}
@@ -700,7 +887,7 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
                     setOauthAppOpen((prev) => prev[oauthKey] === open ? prev : { ...prev, [oauthKey]: open })
                   }}
                 >
-                  <summary>{isBuiltinGithubOAuth(server.url) ? t.chatMcpOauthAdvancedApp : t.chatMcpOauthApp}</summary>
+                  <summary>{isBuiltinGithubOAuth(displayUrl) ? t.chatMcpOauthAdvancedApp : t.chatMcpOauthApp}</summary>
                   <p className="kv-mcp-note mb-2.5">{t.chatMcpOauthAppHint}</p>
                   {server.auth?.redirectUri && <code className="kv-skill-detail-path">{server.auth.redirectUri}</code>}
                   <div className="kv-mcp-oauth-fields">
@@ -881,8 +1068,6 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
             </div>
           </div>
         )}
-
-        {cliImportDone && <div className="kv-center-done">{cliImportDone}</div>}
       </section>
     </div>
   )
@@ -928,6 +1113,7 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
           />
 
           {error && <ErrorNotice message={error} />}
+          {cliImportDone && <div className="kv-center-done mb-3">{cliImportDone}</div>}
 
           {view === 'store' ? (
             <div key="store" className="chat-motion-tab-in flex min-h-[420px] flex-col">

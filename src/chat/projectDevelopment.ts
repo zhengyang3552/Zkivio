@@ -1,3 +1,4 @@
+import type { ChatConfig } from '../api/tauri'
 import { useMemo, useSyncExternalStore } from 'react'
 import { environmentView, requireCurrentView, subscribeEnvironmentView, type EnvironmentView } from '../api/environmentView'
 import type { ScheduledTaskTarget } from '../api/scheduledTaskContracts'
@@ -23,8 +24,9 @@ export function emptyProjectDevelopment(projectId: string): ProjectDevelopment {
 
 // These are explicit client choices. In particular, never execute scripts supplied
 // by a checkout (including a freshly switched branch) or import them into preferences.
+const projectPrefix = 'kivio.project.development.v1:'
 function storageKey(owner: EnvironmentView, projectId: string) {
-  return 'kivio.project.development.v1:' + JSON.stringify([owner.environmentId, projectId])
+  return projectPrefix + JSON.stringify([owner.environmentId, projectId])
 }
 
 const listeners = new Set<() => void>()
@@ -43,6 +45,40 @@ function read(key: string) {
     return key ? window.localStorage.getItem(key) : null
   } catch {
     return null
+  }
+}
+
+export type ProjectModels = NonNullable<NonNullable<ChatConfig['composerDefaults']>['projects']>
+
+// A host publishes only the picker fields for its own projects. Scripts and preview
+// URLs are always client-local, even when both devices have the same project ID.
+export function desktopProjectModels(owner: EnvironmentView): ProjectModels {
+  requireCurrentView(owner)
+  const projects: ProjectModels = Object.create(null)
+  if (!owner.primaryLocal || !owner.environmentId) return projects
+  const prefix = projectPrefix + '[' + JSON.stringify(owner.environmentId) + ','
+  const storage = window.localStorage
+  for (let index = 0; index < storage.length; index++) {
+    const key = storage.key(index)
+    if (!key?.startsWith(prefix)) continue
+    try {
+      const { target } = JSON.parse(read(key) ?? 'null') as ProjectDevelopment
+      if (target.kind !== 'newConversation' || !target.agentRuntime || !target.projectId
+        || key !== storageKey(owner, target.projectId)) continue
+      const { agentRuntime, providerId, model, thinkingLevel } = target
+      projects[target.projectId] = {
+        agentRuntime, providerId: providerId ?? null, model: model ?? null, thinkingLevel: thinkingLevel ?? null,
+      }
+    } catch { /* Skip malformed preferences for this project only. */ }
+  }
+  return projects
+}
+
+export function withHostProjectModel(projectId: string, local: ProjectDevelopment | null, choice?: ProjectModels[string]) {
+  if (!choice) return local
+  return {
+    ...(local ?? emptyProjectDevelopment(projectId)),
+    target: { ...choice, projectId, kind: 'newConversation' as const },
   }
 }
 

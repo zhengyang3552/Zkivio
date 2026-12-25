@@ -70,4 +70,21 @@ describe('adoptFreshPluginManagedServers', () => {
     const draft = [plugin, user]
     expect(adoptFreshPluginManagedServers(draft, [{ ...plugin }, user])).toBe(draft)
   })
+
+  it('adopts updated headers, env, and auth on plugin-managed rows', () => {
+    const pluginWithCreds = {
+      ...plugin,
+      headers: { Authorization: 'Bearer old' },
+      env: { API_KEY: 'old' },
+    }
+    const freshWithCreds = {
+      ...plugin,
+      headers: { Authorization: 'Bearer new' },
+      env: { API_KEY: 'new' },
+    }
+    expect(adoptFreshPluginManagedServers([pluginWithCreds, user], [freshWithCreds, user])).toEqual([
+      freshWithCreds,
+      user,
+    ])
+  })
 })

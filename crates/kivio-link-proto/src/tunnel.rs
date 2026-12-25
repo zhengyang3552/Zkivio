@@ -61,6 +61,10 @@ pub enum TunnelFrame {
         environment_id: String,
         generation: i64,
         initial_stream_window: u32,
+        /// A relay that reliably credits consumed HTTP response bytes.
+        /// Missing on older relays, which may discard window updates.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        response_flow_control: bool,
     },
     #[serde(rename_all = "camelCase")]
     Ping { seq: u64, sent_at_ms: i64 },
@@ -169,6 +173,8 @@ struct BinaryHelloMeta {
     environment_id: String,
     generation: i64,
     initial_stream_window: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    response_flow_control: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -300,12 +306,14 @@ impl TunnelFrame {
                 environment_id,
                 generation,
                 initial_stream_window,
+                response_flow_control,
             } => {
                 let meta = serde_json::to_vec(&BinaryHelloMeta {
                     protocol_version: *protocol_version,
                     environment_id: environment_id.clone(),
                     generation: *generation,
                     initial_stream_window: *initial_stream_window,
+                    response_flow_control: *response_flow_control,
                 })
                 .expect("serialize Hello meta");
                 pack_binary(TAG_HELLO, 0, &meta, &[])
@@ -483,6 +491,7 @@ impl TunnelFrame {
                     environment_id: m.environment_id,
                     generation: m.generation,
                     initial_stream_window: m.initial_stream_window,
+                    response_flow_control: m.response_flow_control,
                 })
             }
             TAG_PING => {

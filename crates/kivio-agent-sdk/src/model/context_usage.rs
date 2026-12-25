@@ -31,7 +31,8 @@ pub fn anchor_total_tokens(usage: &ModelUsage, api_format: &str) -> Option<u64> 
                 .saturating_add(usage.cache_creation_input_tokens.unwrap_or(0)),
         )
     } else {
-        usage.total_tokens.or_else(|| {
+        // Some OpenAI-compatible relays emit zero even with both counts populated.
+        usage.total_tokens.filter(|total| *total > 0).or_else(|| {
             usage
                 .input_tokens
                 .map(|input| input.saturating_add(usage.output_tokens.unwrap_or(0)))
@@ -172,6 +173,15 @@ mod tests {
         let mut u = usage(Some(100_000), Some(50_000), None);
         u.total_tokens = Some(100_500);
         assert_eq!(anchor_total_tokens(&u, "openai_chat"), Some(100_500));
+    }
+
+    #[test]
+    fn openai_overflow_anchor_ignores_zero_placeholder_total() {
+        let mut u = usage(Some(100_000), Some(50_000), None);
+        u.total_tokens = Some(0);
+        for format in ["openai_chat", "openai_responses"] {
+            assert_eq!(anchor_total_tokens(&u, format), Some(100_100));
+        }
     }
 
     #[test]

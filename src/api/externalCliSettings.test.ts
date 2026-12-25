@@ -1,3 +1,4 @@
+import { environmentView, selectEnvironmentView } from './environmentView'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
@@ -12,6 +13,37 @@ describe('external CLI settings transport', () => {
   beforeEach(() => {
     vi.mocked(invoke).mockReset()
     vi.mocked(isTauriRuntime).mockReset().mockReturnValue(true)
+  })
+
+  it('isolates overlapping CLI and model reads and aborts a retired snapshot refresh', async () => {
+    let finish!: () => void
+    const gate = new Promise<void>(resolve => { finish = resolve })
+    const staleSnapshot = vi.fn()
+    vi.mocked(invoke).mockImplementation(async cmd => {
+      const id = environmentView().environmentId
+      if (id === 'mac') await gate
+      return cmd === 'chat_detect_external_agents'
+        ? { agents: [{ id }] }
+        : { models: [{ id, label: id }], refreshing: id === 'mac' }
+    })
+    selectEnvironmentView('mac', true)
+    try {
+      const old = Promise.allSettled([
+        externalCliSettingsApi.detectExternalAgents(false),
+        externalCliSettingsApi.detectExternalAgentModels('codex', null, false, staleSnapshot),
+      ])
+      selectEnvironmentView('win')
+      const agents = externalCliSettingsApi.detectExternalAgents(false)
+      const models = externalCliSettingsApi.detectExternalAgentModels('codex', null)
+      finish()
+      expect(await agents).toEqual([{ id: 'win' }])
+      expect((await models).models[0].id).toBe('win')
+      expect(await old).toMatchObject(Array(2).fill({ status: 'rejected', reason: { name: 'AbortError' } }))
+      expect(staleSnapshot).not.toHaveBeenCalled()
+      expect(invoke).toHaveBeenCalledTimes(4)
+    } finally {
+      selectEnvironmentView('', true)
+    }
   })
 
   it('keeps browser preview fallbacks local without calling native commands', async () => {

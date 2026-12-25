@@ -1,6 +1,7 @@
 import { memo, useMemo, useState, type CSSProperties, type ReactNode } from 'react'
 import { Check, Columns2, Square, Trash2 } from 'lucide-react'
 import type { ChatMessage, ChatToolArtifact, ModelRef } from './types'
+import type { ForkConversationOptions } from './api'
 import type { ChatReadingBlock } from './chatReadingPosition'
 import { MessageBubble } from './MessageBubble'
 import { ReasoningPreviewContext } from './reasoningPreview'
@@ -45,7 +46,7 @@ interface MessageGroupProps {
   onRegenerateMessage?: (messageId: string) => Promise<void>
   onReplyWithModel?: (messageId: string, providerId: string, model: string) => Promise<void>
   replyOccupiedModels?: ModelRef[]
-  onForkMessage?: (messageId: string) => Promise<void>
+  onForkMessage?: (messageId: string, options?: ForkConversationOptions) => Promise<void>
   onDeleteMessage?: (messageId: string) => Promise<void>
   deleteLabel?: string
   onSaveMessageToNote?: (messageId: string) => Promise<boolean>
@@ -137,7 +138,7 @@ function GroupColumnView({
   onRegenerateMessage?: (messageId: string) => Promise<void>
   onReplyWithModel?: (messageId: string, providerId: string, model: string) => Promise<void>
   replyOccupiedModels?: ModelRef[]
-  onForkMessage?: (messageId: string) => Promise<void>
+  onForkMessage?: (messageId: string, options?: ForkConversationOptions) => Promise<void>
   onDeleteMessage?: (messageId: string) => Promise<void>
   onSaveMessageToNote?: (messageId: string) => Promise<boolean>
   outlineEligible?: boolean

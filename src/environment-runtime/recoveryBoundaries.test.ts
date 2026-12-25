@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { EnvironmentAuthorizationService } from './authorization'
 import { createMemoryCredentialVault } from './clientStore'
 import type { ConnectionDriver, EnvironmentConnectionLease } from './driver'
-import type { PreparedConnection } from './model'
+import { ConnectionBlockedError, type PreparedConnection } from './model'
 import { openEnvironmentRpcSession, type WebSocketLike } from './session'
 import { BACKOFF_RESET_AFTER_MS, EnvironmentSupervisor } from './supervisor'
 
@@ -46,6 +46,67 @@ function connected(fetchImpl: typeof fetch = vi.fn()) {
 describe('network recovery and route selection', () => {
   beforeEach(() => { vi.useFakeTimers() })
   afterEach(() => { vi.useRealTimers() })
+
+  it('lets a healthy high-latency Link resume without any extra HTTP traffic or replacement', async () => {
+    const live = connected()
+    const connect = vi.fn<ConnectionDriver['connect']>().mockResolvedValue(live)
+    const checkHost = vi.fn<ConnectionDriver['checkHost']>().mockResolvedValue('answered')
+    const supervisor = new EnvironmentSupervisor({ entry: relay, driver: {
+      connect, checkHost, preflight: async () => 'silent',
+    } })
+    try {
+      await vi.advanceTimersByTimeAsync(0)
+      const wakes = [supervisor.wakeup('application-active-probe'), supervisor.wakeup('application-active-probe')]
+      await vi.advanceTimersByTimeAsync(1_200)
+      const probe = JSON.parse(vi.mocked(live.socket.send).mock.calls[0]![0])
+      live.socket.onmessage?.({ data: JSON.stringify({ type: 'probe_ack', probeId: probe.probeId }) })
+      await Promise.all(wakes)
+      expect(checkHost).not.toHaveBeenCalled()
+      expect(connect).toHaveBeenCalledOnce()
+      expect(supervisor.getState().confirmedResumes).toBe(1)
+    } finally {
+      supervisor.dispose()
+    }
+  })
+
+  it('does not retry a permission refusal on focus or Wi-Fi changes', async () => {
+    const connect = vi.fn<ConnectionDriver['connect']>().mockRejectedValue(
+      new ConnectionBlockedError({ reason: 'permission', detail: 'denied' }),
+    )
+    const supervisor = new EnvironmentSupervisor({ entry: relay, driver: {
+      connect, checkHost: async () => 'silent', preflight: async () => 'silent',
+    } })
+    try {
+      await vi.advanceTimersByTimeAsync(0)
+      await supervisor.wakeup('application-active-probe')
+      supervisor.setNetworkStatus('offline')
+      supervisor.setNetworkStatus('online')
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(connect).toHaveBeenCalledOnce()
+      expect(supervisor.getState().phase).toBe('blocked')
+      supervisor.retryNow()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(connect).toHaveBeenCalledTimes(2)
+    } finally {
+      supervisor.dispose()
+    }
+  })
+
+  it('bounds repeated Link failures and avoids unbounded backoff for active hosts', async () => {
+    const connect = vi.fn<ConnectionDriver['connect']>().mockRejectedValue(new Error('lost connection'))
+    const supervisor = new EnvironmentSupervisor({ entry: relay, random: () => 1, driver: {
+      connect, checkHost: async () => 'silent', preflight: async () => 'silent',
+    } })
+    try {
+      await vi.advanceTimersByTimeAsync(0)
+      for (const ms of [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]) {
+        expect(supervisor.getState().retryAt! - Date.now()).toBe(ms)
+        await vi.advanceTimersByTimeAsync(ms)
+      }
+    } finally {
+      supervisor.dispose()
+    }
+  })
 
   it('races a replacement after going online even if the frozen relay socket never fires close', async () => {
     const old = connected()

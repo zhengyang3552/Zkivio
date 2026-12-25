@@ -101,6 +101,7 @@ vi.mock('../../api/tauri', () => ({
 }))
 
 vi.mock('../../api/externalCliSettings', () => ({
+  onExternalAgentsUpdated: vi.fn(async () => () => {}),
   externalCliSettingsApi: {
     detectExternalAgents: vi.fn(async () => [
       {
@@ -225,7 +226,10 @@ describe('BotsWorkbench', () => {
       for (const [index, row] of Array.from(rows).entries()) {
         expect(row.querySelector('.kv-bot-row-actions')).toBeInTheDocument()
         expect(row.querySelector('.kv-bot-avatar-momo')).toHaveStyle({ height: '22px' })
-        expect(row.querySelector('[role="img"]')).toHaveAttribute('title', catalog[index].label)
+        expect(row.querySelector('[role="img"]')).toBeNull()
+        const button = row.querySelector('button[aria-description]')
+        expect(button).toHaveAttribute('aria-description', catalog[index].label)
+        expect(button?.getAttribute('title')).toContain(catalog[index].label)
       }
     }
     checkRows()

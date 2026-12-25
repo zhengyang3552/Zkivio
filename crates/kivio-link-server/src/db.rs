@@ -5,6 +5,7 @@ use kivio_link_proto::{
 };
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -73,6 +74,11 @@ pub struct VerifiedEnvironmentCredential {
     pub environment_id: String,
     pub environment_public_key: String,
     pub user_id: String,
+}
+
+pub(crate) struct NotificationLink {
+    pub environment_public_key: String,
+    pub linked_at: String,
 }
 
 #[derive(Debug, Clone)]
@@ -207,8 +213,8 @@ pub struct HeldWebhookRow {
 impl LinkDatabase {
     pub fn open(path: &Path) -> Result<Self, String> {
         ensure_parent_dir_0700(path)?;
-        let conn = Connection::open(path)
-            .map_err(|e| format!("open SQLite {}: {e}", path.display()))?;
+        let conn =
+            Connection::open(path).map_err(|e| format!("open SQLite {}: {e}", path.display()))?;
         #[cfg(unix)]
         if path.exists() {
             use std::os::unix::fs::PermissionsExt;
@@ -265,6 +271,8 @@ impl LinkDatabase {
                 created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_link_auth_sessions_user ON link_auth_sessions (user_id);
+            CREATE INDEX IF NOT EXISTS idx_link_auth_sessions_expires
+                ON link_auth_sessions (expires_at_epoch);
 
             CREATE TABLE IF NOT EXISTS link_oauth_codes (
                 code_hash TEXT PRIMARY KEY,
@@ -278,6 +286,8 @@ impl LinkDatabase {
                 consumed_at TEXT,
                 created_at TEXT NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS idx_link_oauth_codes_expires
+                ON link_oauth_codes (expires_at_epoch);
 
             CREATE TABLE IF NOT EXISTS link_oauth_device_grants (
                 device_code_hash TEXT PRIMARY KEY,
@@ -290,6 +300,8 @@ impl LinkDatabase {
                 created_at TEXT NOT NULL,
                 approved_at TEXT
             );
+            CREATE INDEX IF NOT EXISTS idx_link_oauth_device_grants_expires
+                ON link_oauth_device_grants (expires_at_epoch);
 
             CREATE TABLE IF NOT EXISTS link_environment_credentials (
                 credential_id TEXT PRIMARY KEY,
@@ -342,6 +354,13 @@ impl LinkDatabase {
             CREATE INDEX IF NOT EXISTS idx_link_allocations_env
                 ON link_managed_endpoint_allocations (environment_id);
 
+            CREATE INDEX IF NOT EXISTS idx_link_allocations_idle
+                ON link_managed_endpoint_allocations (disconnected_epoch)
+                WHERE tunnel_released_at IS NULL AND disconnected_epoch IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_link_allocations_never
+                ON link_managed_endpoint_allocations (created_epoch)
+                WHERE tunnel_released_at IS NULL AND ready_at IS NULL;
+
             CREATE TABLE IF NOT EXISTS link_host_requests (
                 request_id TEXT PRIMARY KEY,
                 environment_id TEXT NOT NULL,
@@ -362,6 +381,8 @@ impl LinkDatabase {
                 ON link_host_requests (address_digest, status);
             CREATE INDEX IF NOT EXISTS idx_link_host_requests_env_key
                 ON link_host_requests (environment_id, host_key_thumbprint, status);
+            CREATE INDEX IF NOT EXISTS idx_link_host_requests_expires
+                ON link_host_requests (expires_at_epoch);
 
             CREATE TABLE IF NOT EXISTS link_dpop_proofs (
                 thumbprint TEXT NOT NULL,
@@ -400,6 +421,9 @@ impl LinkDatabase {
             );
             CREATE INDEX IF NOT EXISTS idx_link_held_webhooks_env_hook
                 ON link_held_webhooks (environment_id, hook_id, seq);
+
+            CREATE INDEX IF NOT EXISTS idx_link_held_webhooks_expiry
+                ON link_held_webhooks (expires_at_epoch);
 
             CREATE TABLE IF NOT EXISTS oauth_states (
                 state_hash TEXT PRIMARY KEY,
@@ -963,6 +987,38 @@ impl LinkDatabase {
         Ok(a + b)
     }
 
+    pub fn prune_expired_auth_and_grants(&self, now_epoch: i64) -> Result<usize, String> {
+        let cutoff = now_epoch - 60;
+        let conn = self.conn.lock();
+        let grants = conn
+            .execute(
+                "DELETE FROM link_oauth_device_grants WHERE expires_at_epoch < ?1",
+                params![cutoff],
+            )
+            .map_err(|e| format!("prune link_oauth_device_grants: {e}"))?;
+        let codes = conn
+            .execute(
+                "DELETE FROM link_oauth_codes WHERE expires_at_epoch < ?1",
+                params![cutoff],
+            )
+            .map_err(|e| format!("prune link_oauth_codes: {e}"))?;
+        let sessions = conn
+            .execute(
+                "DELETE FROM link_auth_sessions
+                 WHERE expires_at_epoch < ?1
+                   AND (revoked_at IS NOT NULL OR COALESCE(refresh_expires_at_epoch, expires_at_epoch) < ?1)",
+                params![cutoff],
+            )
+            .map_err(|e| format!("prune link_auth_sessions: {e}"))?;
+        let host_requests = conn
+            .execute(
+                "DELETE FROM link_host_requests WHERE expires_at_epoch < ?1",
+                params![cutoff],
+            )
+            .map_err(|e| format!("prune link_host_requests: {e}"))?;
+        Ok(grants + codes + sessions + host_requests)
+    }
+
     pub fn issue_session(
         &self,
         user_id: &str,
@@ -1389,6 +1445,8 @@ impl LinkDatabase {
                 hold_webhooks_while_offline = excluded.hold_webhooks_while_offline,
                 cached_descriptor_json = excluded.cached_descriptor_json,
                 created_by_device_id = COALESCE(excluded.created_by_device_id, link_environment_links.created_by_device_id),
+                created_at = CASE WHEN link_environment_links.revoked_at IS NOT NULL
+                                  THEN excluded.created_at ELSE link_environment_links.created_at END,
                 revoked_at = NULL,
                 updated_at = excluded.updated_at",
             params![
@@ -1556,9 +1614,37 @@ impl LinkDatabase {
         Ok(out)
     }
 
+    // A sweep checks all registered phones at once. Do not join allocations
+    // or parse cached host descriptors for each notification route.
+    pub(crate) fn notification_links(
+        &self,
+    ) -> Result<HashMap<(String, String), NotificationLink>, String> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT user_id, environment_id, environment_public_key, created_at
+             FROM link_environment_links
+             WHERE revoked_at IS NULL AND notifications_enabled != 0",
+            )
+            .map_err(|e| format!("prepare notification links: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    (row.get(0)?, row.get(1)?),
+                    NotificationLink {
+                        environment_public_key: row.get(2)?,
+                        linked_at: row.get(3)?,
+                    },
+                ))
+            })
+            .map_err(|e| format!("query notification links: {e}"))?;
+        rows.collect::<rusqlite::Result<_>>()
+            .map_err(|e| format!("read notification links: {e}"))
+    }
+
     pub fn update_cached_descriptor(
         &self,
-        environment_id: &str,
+        link: &StoredEnvironmentLink,
         descriptor: &serde_json::Value,
     ) -> Result<(), String> {
         let encoded =
@@ -1568,8 +1654,21 @@ impl LinkDatabase {
         conn.execute(
             "UPDATE link_environment_links
              SET cached_descriptor_json = ?1, updated_at = ?2
-             WHERE environment_id = ?3 AND revoked_at IS NULL",
-            params![encoded, now, environment_id],
+             WHERE environment_id = ?3 AND user_id = ?4 AND environment_public_key = ?5
+               AND revoked_at IS NULL AND EXISTS (
+                 SELECT 1 FROM link_managed_endpoint_allocations
+                 WHERE environment_id = ?3 AND user_id = ?4 AND generation = ?6
+                   AND ready_at = ?7 AND disconnected_at IS NULL
+             )",
+            params![
+                encoded,
+                now,
+                link.environment_id,
+                link.user_id,
+                link.environment_public_key,
+                link.generation,
+                link.ready_at
+            ],
         )
         .map_err(|e| format!("update cached descriptor: {e}"))?;
         Ok(())
@@ -1683,62 +1782,47 @@ impl LinkDatabase {
         Ok(changed > 0)
     }
 
-    /// Increments `generation` under optimistic lock when a host tunnel connects, clearing `tunnel_released_at`
-    /// and `disconnected_at`, and optionally recording a 1-minute `update-restart` handoff window.
+    /// After WebSocket upgrade, atomically recheck the exact authorization and
+    /// advance the generation. A failed upgrade must leave a live tunnel intact.
     pub fn claim_tunnel_connect_generation(
         &self,
-        user_id: &str,
-        environment_id: &str,
+        cred: &VerifiedEnvironmentCredential,
         update_restart: bool,
-    ) -> Result<i64, String> {
-        let mut conn = self.conn.lock();
-        let tx = conn
-            .transaction()
-            .map_err(|e| format!("begin tunnel connect tx: {e}"))?;
+    ) -> Result<Option<i64>, String> {
         let now = now_iso();
         let now_epoch = now_epoch_secs();
-        let restart_until = if update_restart {
-            Some(now_epoch + 60)
-        } else {
-            None
-        };
-        let tunnel_name = format!("kvl-{}", &sha256_b64url(environment_id)[..16]);
-
-        tx.execute(
-            "INSERT INTO link_managed_endpoint_allocations (
-                user_id, environment_id, tunnel_name, ready_at, disconnected_at, disconnected_epoch,
-                update_restart_until_epoch, generation, tunnel_released_at, created_at, created_epoch, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5, 1, NULL, ?4, ?6, ?4)
-             ON CONFLICT (user_id, environment_id) DO UPDATE SET
-                ready_at = excluded.ready_at,
-                disconnected_at = NULL,
-                disconnected_epoch = NULL,
-                update_restart_until_epoch = excluded.update_restart_until_epoch,
-                generation = link_managed_endpoint_allocations.generation + 1,
-                tunnel_released_at = NULL,
-                updated_at = excluded.updated_at",
-            params![
-                user_id,
-                environment_id,
-                tunnel_name,
-                now,
-                restart_until,
-                now_epoch
-            ],
-        )
-        .map_err(|e| format!("increment tunnel generation: {e}"))?;
-
-        let generation: i64 = tx
+        let restart_until = update_restart.then_some(now_epoch + 60);
+        // Linking reserves the allocation. Unlinking deletes it and revokes
+        // the credential, so an old socket cannot recreate it after unlink.
+        let conn = self.conn.lock();
+        let mut claim = conn
+            .prepare_cached(
+                "UPDATE link_managed_endpoint_allocations
+             SET ready_at = ?1, disconnected_at = NULL, disconnected_epoch = NULL,
+                 update_restart_until_epoch = ?2, generation = generation + 1,
+                 tunnel_released_at = NULL, updated_at = ?1
+             WHERE user_id = ?3 AND environment_id = ?4 AND EXISTS (
+                 SELECT 1 FROM link_environment_credentials c JOIN link_environment_links l
+                   ON l.environment_id = c.environment_id
+                  AND l.environment_public_key = c.environment_public_key
+                 WHERE l.user_id = ?3 AND l.environment_id = ?4 AND c.credential_id = ?5
+                   AND c.revoked_at IS NULL AND l.revoked_at IS NULL
+             ) RETURNING generation",
+            )
+            .map_err(|e| format!("prepare tunnel claim: {e}"))?;
+        claim
             .query_row(
-                "SELECT generation FROM link_managed_endpoint_allocations
-                 WHERE user_id = ?1 AND environment_id = ?2",
-                params![user_id, environment_id],
+                params![
+                    now,
+                    restart_until,
+                    cred.user_id,
+                    cred.environment_id,
+                    cred.credential_id
+                ],
                 |r| r.get(0),
             )
-            .map_err(|e| format!("read tunnel generation: {e}"))?;
-        tx.commit()
-            .map_err(|e| format!("commit tunnel generation: {e}"))?;
-        Ok(generation)
+            .optional()
+            .map_err(|e| format!("claim tunnel generation: {e}"))
     }
 
     /// Records tunnel disconnect ONLY if `generation` matches (optimistic lock prevents stale socket teardown
@@ -1757,84 +1841,44 @@ impl LinkDatabase {
                 "UPDATE link_managed_endpoint_allocations
                  SET disconnected_at = ?1, disconnected_epoch = ?2, updated_at = ?1
                  WHERE user_id = ?3 AND environment_id = ?4 AND generation = ?5",
-                params![
-                    now,
-                    now_epoch,
-                    user_id,
-                    environment_id,
-                    expected_generation
-                ],
+                params![now, now_epoch, user_id, environment_id, expected_generation],
             )
             .map_err(|e| format!("mark tunnel disconnected: {e}"))?;
         Ok(changed > 0)
     }
 
-    /// Background reaper: marks disconnected tunnels (idle >= `idle_grace_secs` outside `update_restart` window)
-    /// and never-connected allocations (>= `never_connected_grace_secs`) with `tunnel_released_at`
-    /// using optimistic `generation` CAS while keeping the allocation row intact.
+    /// Select and release at most 250 allocations in the same SQLite write.
+    /// A concurrent reconnect either clears eligibility first or claims a
+    /// newer generation afterwards. Neither can release a live tunnel.
     pub fn reap_idle_tunnels(
         &self,
         now_epoch: i64,
         idle_grace_secs: i64,
         never_connected_grace_secs: i64,
     ) -> Result<usize, String> {
-        let idle_cutoff = now_epoch - idle_grace_secs;
-        let never_cutoff = now_epoch - never_connected_grace_secs;
-        let candidates: Vec<(String, String, i64)> = {
-            let conn = self.conn.lock();
-            let mut stmt = conn
-                .prepare(
-                    "SELECT user_id, environment_id, generation
-                     FROM link_managed_endpoint_allocations
-                     WHERE tunnel_released_at IS NULL
-                       AND (
-                         (disconnected_epoch IS NOT NULL
-                          AND disconnected_epoch <= ?1
-                          AND (update_restart_until_epoch IS NULL OR update_restart_until_epoch <= ?2))
-                         OR
-                         (ready_at IS NULL AND created_epoch <= ?3)
-                       )
-                     LIMIT 250",
-                )
-                .map_err(|e| format!("prepare reaper scan: {e}"))?;
-            let rows = stmt
-                .query_map(params![idle_cutoff, now_epoch, never_cutoff], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                })
-                .map_err(|e| format!("query reaper scan: {e}"))?;
-            let mut list = Vec::new();
-            for row in rows {
-                list.push(row.map_err(|e| format!("read reaper candidate: {e}"))?);
-            }
-            list
-        };
-
-        if candidates.is_empty() {
-            return Ok(0);
-        }
-
-        let now = now_iso();
-        let conn = self.conn.lock();
-        let mut reaped = 0usize;
-        for (uid, env_id, gen) in candidates {
-            let updated = conn
-                .execute(
-                    "UPDATE link_managed_endpoint_allocations
-                     SET tunnel_released_at = ?1,
-                         generation = generation + 1,
-                         updated_at = ?1
-                     WHERE user_id = ?2
-                       AND environment_id = ?3
-                       AND generation = ?4
-                       AND tunnel_released_at IS NULL",
-                    params![now, uid, env_id, gen],
-                )
-                .map_err(|e| format!("CAS reap tunnel allocation: {e}"))?;
-            if updated > 0 {
-                reaped += 1;
-            }
-        }
-        Ok(reaped)
+        self.conn
+            .lock()
+            .execute(
+                "UPDATE link_managed_endpoint_allocations
+             SET tunnel_released_at = ?1, generation = generation + 1, updated_at = ?1
+             WHERE rowid IN (
+                 SELECT rowid FROM link_managed_endpoint_allocations
+                 WHERE tunnel_released_at IS NULL
+                   AND disconnected_epoch <= ?2
+                   AND (update_restart_until_epoch IS NULL OR update_restart_until_epoch <= ?3)
+                 UNION ALL
+                 SELECT rowid FROM link_managed_endpoint_allocations
+                 WHERE tunnel_released_at IS NULL AND ready_at IS NULL AND created_epoch <= ?4
+                 LIMIT 250
+             )",
+                params![
+                    now_iso(),
+                    now_epoch - idle_grace_secs,
+                    now_epoch,
+                    now_epoch - never_connected_grace_secs
+                ],
+            )
+            .map_err(|e| format!("reap idle allocations: {e}"))
     }
 
     // -----------------------------------------------------------------------
@@ -1982,7 +2026,10 @@ impl LinkDatabase {
         Ok(HostRequestCreateOutcome::Created(created))
     }
 
-    pub fn get_host_request(&self, request_id: &str) -> Result<Option<StoredHostRequestRow>, String> {
+    pub fn get_host_request(
+        &self,
+        request_id: &str,
+    ) -> Result<Option<StoredHostRequestRow>, String> {
         let conn = self.conn.lock();
         conn.query_row(
             "SELECT request_id, environment_id, environment_public_key, host_key_thumbprint,
@@ -2424,7 +2471,7 @@ impl LinkDatabase {
     ) -> Result<Vec<HeldWebhookRow>, String> {
         let conn = self.conn.lock();
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT seq, delivery_id, environment_id, hook_id, subpath, query, method,
                         headers_json, body, received_at
                  FROM link_held_webhooks
@@ -2435,7 +2482,11 @@ impl LinkDatabase {
             .map_err(|e| format!("prepare peek held webhooks: {e}"))?;
         let rows = stmt
             .query_map(
-                params![environment_id, now_epoch, i64::try_from(limit).unwrap_or(50)],
+                params![
+                    environment_id,
+                    now_epoch,
+                    i64::try_from(limit).unwrap_or(50)
+                ],
                 |r| {
                     let headers_str: String = r.get(7)?;
                     let headers: Vec<(String, String)> =
@@ -2464,8 +2515,11 @@ impl LinkDatabase {
 
     pub fn delete_held_webhook(&self, seq: i64) -> Result<(), String> {
         let conn = self.conn.lock();
-        conn.execute("DELETE FROM link_held_webhooks WHERE seq = ?1", params![seq])
-            .map_err(|e| format!("delete held webhook: {e}"))?;
+        conn.execute(
+            "DELETE FROM link_held_webhooks WHERE seq = ?1",
+            params![seq],
+        )
+        .map_err(|e| format!("delete held webhook: {e}"))?;
         Ok(())
     }
 
@@ -2700,4 +2754,141 @@ fn map_host_request_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredHostReq
         expires_at_epoch: r.get(12)?,
         decided_at: r.get(13)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notifications_keep_active_renewals_but_reject_old_bindings_after_relink() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = LinkDatabase::open(&temp.path().join("link.sqlite")).unwrap();
+        let endpoint = crate::PublicUrlConfig::parse("http://127.0.0.1:8080").unwrap();
+        let link = |id: &str| {
+            db.upsert_environment_link_and_credential(
+                id,
+                id,
+                id,
+                "key",
+                &endpoint.environment_endpoint(id),
+                true,
+                true,
+                false,
+                &serde_json::json!({"label": id}),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        };
+        link("alice");
+        link("bob");
+        db.conn.lock().execute(
+            "UPDATE link_environment_links SET created_at = '2025-01-01T00:00:00Z' WHERE user_id = 'alice'",
+            [],
+        ).unwrap();
+        let alice = ("alice".to_string(), "alice".to_string());
+        let original = db.notification_links().unwrap()[&alice].linked_at.clone();
+        link("alice");
+        assert_eq!(db.notification_links().unwrap()[&alice].linked_at, original);
+
+        let links = db.list_environments_for_user("alice").unwrap();
+        assert!(db.unlink_environment("alice", "alice").unwrap());
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].environment_id, "alice");
+        assert!(db.list_environments_for_user("alice").unwrap().is_empty());
+        let bob = db.list_environments_for_user("bob").unwrap().pop().unwrap();
+        let notifications = db.notification_links().unwrap();
+        assert_eq!(notifications.len(), 1);
+        let current = &notifications[&(bob.user_id, bob.environment_id)];
+        assert_eq!(current.environment_public_key, bob.environment_public_key);
+        assert_eq!(current.linked_at, bob.linked_at);
+        link("alice");
+        assert_ne!(db.notification_links().unwrap()[&alice].linked_at, original);
+    }
+
+    #[test]
+    fn sweep_releases_only_expired_tunnels_in_bounded_batches() {
+        let db = LinkDatabase::open(Path::new(":memory:")).unwrap();
+        db.conn
+            .lock()
+            .execute_batch(
+                "WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM n WHERE i<255)
+             INSERT INTO link_managed_endpoint_allocations
+                (user_id, environment_id, tunnel_name, ready_at, disconnected_epoch,
+                 update_restart_until_epoch, generation, created_at, created_epoch, updated_at)
+             SELECT 'user', i, i,
+                    CASE WHEN i <= 253 THEN 'ready' END,
+                    CASE WHEN i <= 252 THEN 100 END,
+                    CASE WHEN i = 252 THEN 300 END,
+                    1, 'then', CASE WHEN i = 255 THEN 199 ELSE 100 END, 'then' FROM n;",
+            )
+            .unwrap();
+        assert_eq!(db.reap_idle_tunnels(200, 60, 60).unwrap(), 250);
+        assert_eq!(db.reap_idle_tunnels(200, 60, 60).unwrap(), 2);
+        assert_eq!(db.reap_idle_tunnels(200, 60, 60).unwrap(), 0);
+        assert_eq!(db.reap_idle_tunnels(299, 60, 60).unwrap(), 1);
+        assert_eq!(db.reap_idle_tunnels(300, 60, 60).unwrap(), 1);
+        let live: String = db
+            .conn
+            .lock()
+            .query_row(
+                "SELECT environment_id FROM link_managed_endpoint_allocations
+             WHERE tunnel_released_at IS NULL AND generation = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(live, "253");
+    }
+
+    #[test]
+    fn prune_expired_auth_and_grants_cleans_only_expired_rows() {
+        let db = LinkDatabase::open(Path::new(":memory:")).unwrap();
+        let now = 1_700_000_000_i64;
+        let expired = now - 120;
+        let active = now + 600;
+        {
+            let conn = db.conn.lock();
+            conn.execute_batch(&format!(
+                "INSERT INTO link_oauth_device_grants
+                    (device_code_hash, user_code, client_id, scope, status, expires_at_epoch, created_at)
+                 VALUES
+                    ('dg_old', 'OLD1-OLD1', 'cli', 's', 'pending', {expired}, 't'),
+                    ('dg_new', 'NEW1-NEW1', 'cli', 's', 'pending', {active}, 't');
+                 INSERT INTO link_oauth_codes
+                    (code_hash, user_id, client_id, code_challenge, code_challenge_method, scope, expires_at_epoch, created_at)
+                 VALUES
+                    ('pc_old', 'u1', 'cli', 'ch', 'S256', 's', {expired}, 't'),
+                    ('pc_new', 'u1', 'cli', 'ch', 'S256', 's', {active}, 't');
+                 INSERT INTO link_auth_sessions
+                    (session_id, user_id, access_token_hash, refresh_token_hash, scope, expires_at_epoch, refresh_expires_at_epoch, revoked_at, created_at)
+                 VALUES
+                    ('s_dead', 'u1', 'at1', 'rt1', 's', {expired}, {expired}, NULL, 't'),
+                    ('s_revoked', 'u1', 'at2', 'rt2', 's', {expired}, {active}, 'revoked', 't'),
+                    ('s_refreshable', 'u1', 'at3', 'rt3', 's', {expired}, {active}, NULL, 't'),
+                    ('s_live', 'u1', 'at4', 'rt4', 's', {active}, {active}, NULL, 't');
+                 INSERT INTO link_host_requests
+                    (request_id, environment_id, environment_public_key, host_key_thumbprint, address_digest,
+                     managed_tunnels_enabled, reported_json, status, created_at, last_seen_at, expires_at, expires_at_epoch)
+                 VALUES
+                    ('hr_old', 'e1', 'pk', 'th', 'ad', 1, '{{}}', 'pending', 't', 't', 't', {expired}),
+                    ('hr_new', 'e2', 'pk', 'th', 'ad', 1, '{{}}', 'pending', 't', 't', 't', {active});"
+            ))
+            .unwrap();
+        }
+
+        let removed = db.prune_expired_auth_and_grants(now).unwrap();
+        assert_eq!(removed, 5);
+
+        let conn = db.conn.lock();
+        let count = |table: &str| -> i64 {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(count("link_oauth_device_grants"), 1);
+        assert_eq!(count("link_oauth_codes"), 1);
+        assert_eq!(count("link_auth_sessions"), 2);
+        assert_eq!(count("link_host_requests"), 1);
+    }
 }

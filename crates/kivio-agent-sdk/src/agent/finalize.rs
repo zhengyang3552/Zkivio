@@ -66,6 +66,9 @@ impl RunResultBuilder {
     }
 
     fn push_api_message(&self, generated_api_messages: &mut Vec<RuntimeMessage>) {
+        if self.outcome == super::types::AgentRunStatus::CompactionBlocked {
+            return;
+        }
         if self.outcome == super::types::AgentRunStatus::Cancelled
             && self.content.is_empty()
             && self.api_reasoning.as_deref().is_none_or(str::is_empty)

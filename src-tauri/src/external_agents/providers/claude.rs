@@ -206,17 +206,11 @@ pub fn build_claude_args(
     // Claude Code 注入自己进程、盖掉继承来的同名变量（那份文件通常已被 cc-switch 写满）。
     // 这份只含 `{"env": …}` 的覆盖文件才是压得住的一层，见 `provider_profile` 模块头。
     args.extend(crate::external_agents::provider_profile::claude_overlay_args());
-    if let Some(model) = options
-        .model
-        .as_ref()
-        .filter(|m| *m != "default" && !m.is_empty())
+    if let Some(model) =
+        crate::external_agents::session::claude_init::claude_wire_model(options.model.as_deref())
     {
-        // catalog id（claude-sonnet-5）→ settings/env 映射后的 runtime id（cc-gui 同款）。
-        let runtime = crate::external_agents::session::claude_init::resolve_claude_cli_model(model);
-        if !runtime.is_empty() && runtime != "default" {
-            args.push("--model".to_string());
-            args.push(runtime);
-        }
+        args.push("--model".to_string());
+        args.push(model);
     }
     // 档位 → flag 的映射交给 `claude_thinking_args`：并非每一档都是 `--effort`
     // （「关闭思考」走 `--thinking disabled`）。

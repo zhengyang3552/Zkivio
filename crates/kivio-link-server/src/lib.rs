@@ -1,3 +1,4 @@
+pub mod capacity;
 pub mod config;
 pub mod console;
 pub mod crypto;
@@ -62,12 +63,17 @@ pub async fn start_server(config: ServerConfig) -> Result<RunningLinkServer, Str
         loop {
             interval.tick().await;
             let now = crate::crypto::now_epoch_secs();
-            let _ = reaper_state
-                .db
-                .reap_idle_tunnels(now, idle_grace, never_grace);
-            let _ = reaper_state.db.prune_expired_proofs(now);
-            let _ = reaper_state.db.prune_expired_webhooks(now);
-            let _ = reaper_state.db.prune_expired_oauth_ephemerals(now);
+            reaper_state.tunnel_hub.capacity.prune();
+            reaper_state.auth_rate_limiter.prune();
+            let db = reaper_state.db.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = db.reap_idle_tunnels(now, idle_grace, never_grace);
+                let _ = db.prune_expired_proofs(now);
+                let _ = db.prune_expired_webhooks(now);
+                let _ = db.prune_expired_oauth_ephemerals(now);
+                let _ = db.prune_expired_auth_and_grants(now);
+            })
+            .await;
             reaper_state.prune_mobile_routes().await;
         }
     });

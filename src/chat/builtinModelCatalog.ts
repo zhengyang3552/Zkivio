@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useMemo, useState, type RefObject } from 'react'
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore, type RefObject } from 'react'
+import { environmentReadScope, subscribeReadScope } from '../api/environmentView'
 import { type ModelProvider } from '../api/tauri'
-import { getSettingsCached, setFavoriteModelsCached, subscribeSettings } from '../api/settingsCache'
+import { getSettingsCached, peekSettings, setFavoriteModelsCached, subscribeSettings } from '../api/settingsCache'
 import { isProviderEnabled } from '../settings/public/providers'
-import { createProviderRequestDraft } from '../settings/public/providerDraft'
 
 /** 收藏键：providerId 无冒号，model 可能含冒号 → 只按首个冒号切分。 */
 export const favKey = (providerId: string, model: string) => `${providerId}:${model}`
@@ -16,6 +16,8 @@ const parseFavKey = (key: string): { providerId: string; model: string } | null 
 }
 
 export interface BuiltinModelCatalog {
+  status: 'loading' | 'ready' | 'failed'
+  retry: () => void
   providers: ModelProvider[]
   visibleProviders: { provider: ModelProvider; models: string[] }[]
   currentProvider: ModelProvider | undefined
@@ -25,42 +27,49 @@ export interface BuiltinModelCatalog {
 }
 
 /** 内置服务商与收藏：读设置缓存并订阅更新，收藏乐观写回。 */
-export function useBuiltinModelCatalog(currentProviderId: string, currentModel: string): BuiltinModelCatalog {
-  const [providers, setProviders] = useState<ModelProvider[]>([])
-  const [favorites, setFavorites] = useState<string[]>([])
-
+export function useBuiltinModelCatalog(currentProviderId: string): BuiltinModelCatalog {
+  const session = useSyncExternalStore(subscribeReadScope, environmentReadScope)
+  const [loadedSession, setLoadedSession] = useState(session)
+  const cached = peekSettings()
+  const [providers, setProviders] = useState<ModelProvider[]>(() => cached?.providers ?? [])
+  const [favorites, setFavorites] = useState<string[]>(() => cached?.favoriteModels ?? [])
+  const [status, setStatus] = useState<BuiltinModelCatalog['status']>(cached ? 'ready' : 'loading')
+  if (loadedSession !== session) {
+    setLoadedSession(session)
+    setProviders(cached?.providers ?? [])
+    setFavorites(cached?.favoriteModels ?? [])
+    setStatus(cached ? 'ready' : 'loading')
+  }
   const loadSettings = useCallback(async () => {
+    if (session !== environmentReadScope()) return
+    const existing = peekSettings()
+    if (!existing) setStatus('loading')
     try {
-      const settings = await getSettingsCached()
+      const settings = existing ?? await getSettingsCached()
+      if (session !== environmentReadScope()) return
       setProviders(settings.providers || [])
       setFavorites(settings.favoriteModels || [])
+      setStatus('ready')
     } catch (err) {
+      if (session !== environmentReadScope()) return
       console.error('Failed to load providers:', err)
-      setProviders([
-        {
-          id: currentProviderId || 'dev-provider',
-          name: 'Preview',
-          apiKeys: [],
-          baseUrl: '',
-          availableModels: currentModel ? [currentModel] : ['dev-model'],
-          enabledModels: currentModel ? [currentModel] : ['dev-model'],
-          enabled: true,
-          apiFormat: 'openai_chat',
-          request: createProviderRequestDraft(),
-        },
-      ])
+      setProviders([])
+      setFavorites([])
+      setStatus('failed')
     }
-  }, [currentModel, currentProviderId])
+  }, [session])
 
   useEffect(() => {
     loadSettings()
     // 设置页自动保存（无保存按钮）与返回聊天视图是并发的：挂载时那次读可能拿到落盘
     // 回包前的旧快照。订阅缓存更新，保存完成后立即拿到新 providers/收藏。
     return subscribeSettings((settings) => {
+      if (session !== environmentReadScope()) return
       setProviders(settings.providers || [])
       setFavorites(settings.favoriteModels || [])
+      setStatus('ready')
     })
-  }, [loadSettings])
+  }, [loadSettings, session])
 
   const activeProviders = useMemo(() => providers.filter(isProviderEnabled), [providers])
   // 只显示有可选模型的服务商，避免没配置模型的服务商变成空的分组标题。
@@ -88,6 +97,7 @@ export function useBuiltinModelCatalog(currentProviderId: string, currentModel: 
 
   const toggleFavorite = useCallback(
     (providerId: string, model: string) => {
+      if (session !== environmentReadScope()) return
       const key = favKey(providerId, model)
       const next = favorites.includes(key)
         ? favorites.filter((k) => k !== key)
@@ -95,14 +105,15 @@ export function useBuiltinModelCatalog(currentProviderId: string, currentModel: 
       const previous = favorites
       setFavorites(next) // 乐观更新
       setFavoriteModelsCached(next).catch((err) => {
+        if (session !== environmentReadScope()) return
         console.error('Failed to save favorite models:', err)
         setFavorites(previous) // 回滚
       })
     },
-    [favorites],
+    [favorites, session],
   )
 
-  return { providers, visibleProviders, currentProvider, favorites, favoriteEntries, toggleFavorite }
+  return { status, retry: loadSettings, providers, visibleProviders, currentProvider, favorites, favoriteEntries, toggleFavorite }
 }
 
 /**

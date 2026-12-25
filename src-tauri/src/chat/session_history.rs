@@ -1398,6 +1398,48 @@ pub(crate) fn truncate_before(conversation: &mut Conversation, ui_id: &str) -> R
     Ok(())
 }
 
+/// A retry can stay at the current leaf only when the original question is
+/// still present and the path after it contains no answer, tool or reset.
+fn only_compactions_after_question(
+    history: &SessionHistory,
+    target: Option<EntryId>,
+    question: EntryRange,
+) -> bool {
+    if question.first != question.last
+        || target != Some(question.last)
+        || history.active_leaf() == target
+        || history.origins().last().map(|origin| origin.entry_id) != target
+    {
+        return false;
+    }
+    history
+        .active_path()
+        .into_iter()
+        .rev()
+        .take_while(|entry| entry.id != question.last)
+        .all(|entry| matches!(entry.kind, SessionEntryKind::Compaction { .. }))
+}
+
+/// Manual compaction uses the last visible message as its timeline anchor.
+/// A display-only failure disappears on retry, but the question remains.
+fn move_compaction_anchor(state: &mut ConversationContextState, removed: &str, question: &str) {
+    if let Some(summary) = &mut state.summary {
+        if summary.source_until_message_id == removed {
+            summary.source_until_message_id = question.into();
+            summary.source_message_ids.retain(|id| id != removed);
+            state.compressed_message_count = summary.source_message_ids.len();
+        }
+    }
+    for boundary in &mut state.compaction_boundaries {
+        if boundary.source_until_message_id == removed {
+            boundary.source_until_message_id = question.into();
+        }
+        if boundary.display_after_message_id.as_deref() == Some(removed) {
+            boundary.display_after_message_id = Some(question.into());
+        }
+    }
+}
+
 pub(crate) fn prepare_regenerate(
     conversation: &mut Conversation,
     ui_id: &str,
@@ -1440,11 +1482,32 @@ pub(crate) fn prepare_regenerate(
     let mut history = state.snapshot.clone().into_history();
     let range = state.bindings.get(ui_id).copied().flatten();
     let parent = message_parent(&candidate, ui_id)?;
-    history.switch_branch(if user && new_content.is_none() {
+    let target = if user && new_content.is_none() {
         Some(range.ok_or("User message has no model entry")?.last)
     } else {
         parent
-    })?;
+    };
+    let retry_question = candidate.messages[..keep]
+        .last()
+        .filter(|question| {
+            question.role == "user"
+                && new_content.is_none()
+                && current_turn
+                && candidate.messages[keep..].len() <= 1
+                && reports.is_empty()
+        })
+        .filter(|question| {
+            state
+                .bindings
+                .get(&question.id)
+                .copied()
+                .flatten()
+                .is_some_and(|range| only_compactions_after_question(&history, target, range))
+        })
+        .map(|question| question.id.clone());
+    if retry_question.is_none() {
+        history.switch_branch(target)?;
+    }
     let report_facts: Vec<_> = reports
         .iter()
         .map(|message| {
@@ -1457,6 +1520,9 @@ pub(crate) fn prepare_regenerate(
         .collect::<Result<_, _>>()?;
     // 改写提问会覆盖原文，旧分支是找回它的唯一途径。
     let previous_leaf = archive_discarded_tail(&mut candidate, keep, new_content.is_some())?;
+    if let (Some(question), Some(removed)) = (retry_question, candidate.messages.get(keep)) {
+        move_compaction_anchor(&mut candidate.context_state, &removed.id, &question);
+    }
     candidate.messages.truncate(keep);
     let state = candidate.builtin_history.as_mut().expect("Migrated");
     if let Some(content) = new_content {
@@ -1854,6 +1920,97 @@ mod tests {
         assert_eq!(archived(&edited), 1);
         truncate_before(&mut edited, "u1").unwrap();
         assert_eq!(archived(&edited), 2);
+    }
+
+    #[test]
+    fn retry_keeps_compaction_after_an_unanswered_question() {
+        for manual in [false, true] {
+            let mut chat = conversation(json!([
+                message("u1", "user", "old question"),
+                message("a1", "assistant", "old answer"),
+                message("u2", "user", "latest question"),
+            ]));
+            ensure_migrated(&mut chat).unwrap();
+            let mut run = history(&chat).unwrap();
+            let anchor = run.active_leaf();
+            let mut notice = message("e", "assistant", "context blocked");
+            notice["stream_outcome"] = json!("compaction_blocked");
+            chat.messages.push(serde_json::from_value(notice).unwrap());
+            let plan = CompactionPlan {
+                covered: 1..3,
+                replacement: vec![RuntimeMessage::text(ModelRole::User, "summary")],
+            };
+            if manual {
+                commit_completed_run(&mut chat, "e", &run, anchor, true).unwrap();
+                run.compact(plan).unwrap();
+                chat.builtin_history.as_mut().unwrap().snapshot = run.snapshot().unwrap();
+            } else {
+                run.compact(plan).unwrap();
+                commit_completed_run(&mut chat, "e", &run, anchor, true).unwrap();
+            }
+            let (until, trigger, ids) = if manual {
+                ("e", "manual", vec!["u1", "a1", "u2", "e"])
+            } else {
+                ("u2", "agent_loop", vec!["u1", "a1", "u2"])
+            };
+            chat.context_state.summary = Some(
+                serde_json::from_value(json!({
+                    "id":"s", "content":"summary", "source_until_message_id":until,
+                    "source_message_ids":ids,
+                    "token_estimate_before":100, "token_estimate_after":10, "created_at":2,
+                }))
+                .unwrap(),
+            );
+            chat.context_state.compaction_boundaries.push(
+                serde_json::from_value(json!({
+                    "id":"b", "source_until_message_id":until, "display_after_message_id":until,
+                    "summary_content":"summary", "trigger":trigger,
+                    "token_estimate_before":100, "token_estimate_after":10, "created_at":2,
+                }))
+                .unwrap(),
+            );
+            for target in ["u2", "e"] {
+                let mut retry: Conversation =
+                    serde_json::from_value(serde_json::to_value(&chat).unwrap()).unwrap();
+                prepare_regenerate(&mut retry, target, None).unwrap();
+                assert_eq!(texts(&retry), ["summary", "latest question"]);
+                assert_eq!(retry.messages.len(), 3);
+                let summary = active_summary(&retry).unwrap();
+                assert_eq!(summary.source_until_message_id, "u2");
+                assert_eq!(summary.source_message_ids, ["u1", "a1", "u2"]);
+                let boundary = &retry.context_state.compaction_boundaries[0];
+                assert_eq!(boundary.source_until_message_id, "u2");
+                assert_eq!(boundary.display_after_message_id.as_deref(), Some("u2"));
+            }
+        }
+    }
+
+    #[test]
+    fn retry_drops_compaction_when_the_question_is_edited_or_replaced() {
+        for (edit, end) in [(Some("edited"), 3), (None, 4)] {
+            let mut chat = conversation(json!([
+                message("u1", "user", "old question"),
+                message("a1", "assistant", "old answer"),
+                message("u2", "user", "latest question"),
+            ]));
+            ensure_migrated(&mut chat).unwrap();
+            let mut run = history(&chat).unwrap();
+            run.compact(CompactionPlan {
+                covered: 1..end,
+                replacement: vec![RuntimeMessage::text(ModelRole::User, "summary")],
+            })
+            .unwrap();
+            chat.builtin_history.as_mut().unwrap().snapshot = run.snapshot().unwrap();
+            prepare_regenerate(&mut chat, "u2", edit).unwrap();
+            assert_eq!(
+                texts(&chat),
+                [
+                    "old question",
+                    "old answer",
+                    edit.unwrap_or("latest question")
+                ]
+            );
+        }
     }
 
     #[test]

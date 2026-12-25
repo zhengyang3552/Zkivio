@@ -101,6 +101,7 @@ const SOURCE_BADGE: Record<string, { zh: string; en: string; cls: string }> = {
   chat_aux_video: { zh: '视频分析', en: 'Video analysis', cls: 'bg-pink-500/10 text-pink-600 dark:text-pink-300' },
   chat_image_generation: { zh: '绘图', en: 'Image', cls: 'bg-rose-500/10 text-rose-600 dark:text-rose-300' },
   chat_prompt_optimize: { zh: '优化', en: 'Rewrite', cls: 'bg-lime-500/10 text-lime-600 dark:text-lime-300' },
+  chat_side_ask: { zh: '旁路', en: 'Side Ask', cls: 'bg-indigo-500/10 text-indigo-600 dark:text-indigo-300' },
   translator: { zh: '翻译', en: 'Translate', cls: 'bg-amber-500/10 text-warning' },
   screenshot_translation: { zh: '截图', en: 'Shot', cls: 'bg-violet-500/10 text-violet-600 dark:text-violet-300' },
   lens: { zh: 'Lens', en: 'Lens', cls: 'bg-cyan-500/10 text-cyan-600 dark:text-cyan-300' },

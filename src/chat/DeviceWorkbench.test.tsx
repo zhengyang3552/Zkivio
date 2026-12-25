@@ -2,32 +2,36 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   botCommands, buildCrossMachineProjectGroups, getSharedEnvironmentRegistry, invokeOnEnvironment, normalizeShellSnapshot,
-  type EnvironmentRegistry, type ShellSnapshot,
+  preloadEditor, type EnvironmentRegistry, type ShellSnapshot,
 } from '../environment-runtime/public/index'
+import { observeDeviceWorkbench, type DeviceDirectory } from './DeviceWorkbenchData'
 import { DeviceWorkbench } from './DeviceWorkbench'
 import { createDeviceInbox, DeviceInboxContext } from './deviceNotifications'
 
 vi.mock('../environment-runtime/public/index', async importOriginal => ({
   ...await importOriginal<typeof import('../environment-runtime/public/index')>(),
   botCommands: vi.fn(),
+  preloadEditor: vi.fn(),
   getSharedEnvironmentRegistry: vi.fn(),
   invokeOnEnvironment: vi.fn(),
 }))
 
 const request = { conversationId: 'topic', runId: 'run', interactionId: 'tool', kind: 'approval' }
 
-function catalog(sameNames = false) {
+function catalog(sameNames = false, session: object = {}) {
   let notify = () => {}
   let update = () => {}
   let remote: ShellSnapshot = normalizeShellSnapshot({
     projects: [{ id: 'repo', name: 'Mac project', root_path: '/private/work/web' }],
     bots: [{ id: 'bot', name: 'Editor', homeConversationId: 'topic', needsYouCount: 1, avatar: '🌿' },
       ...(sameNames ? [{ id: 'bot2', name: 'Editor', homeConversationId: 'other' }] : [])],
-    threads: [{ id: 'topic', title: 'Shared' }],
+    threads: [{ id: 'topic', title: 'Shared', projectId: 'repo' }],
   })
+  let failed = false
   const controller = {
     subscribe: (listener: () => void) => { update = listener; return () => { update = () => {} } },
-    getState: () => ({ snapshot: remote, status: connected ? 'live' : 'cached' }),
+    getState: () => ({ snapshot: remote, status: connected && !failed ? 'live' : 'cached', error: failed ? 'failed' : null }),
+    retrySynchronization: vi.fn(() => { failed = false; update() }),
     getSnapshotTime: () => 1712345678000,
   }
   let connected = true
@@ -35,7 +39,6 @@ function catalog(sameNames = false) {
   let blocked = false
   const mac = { target: { label: 'Mac', environmentId: 'mac' }, enabled: true }
   const primary = { target: { label: sameNames ? 'Mac' : 'PC', environmentId: 'pc' }, enabled: true }
-  const session = {}
   const registry = {
     subscribe: (listener: () => void) => { notify = listener; return () => { notify = () => {} } },
     getSnapshot: () => ({ entries: paired ? [primary, mac] : [primary], states: { mac: { phase: blocked ? 'blocked' : 'connected' } } }),
@@ -45,6 +48,8 @@ function catalog(sameNames = false) {
   }
   vi.mocked(getSharedEnvironmentRegistry).mockReturnValue(registry as unknown as EnvironmentRegistry)
   return {
+    failSync() { failed = true; update() },
+    retry: controller.retrySynchronization,
     offline() { connected = false; notify() },
     remove() { paired = false; notify() },
     block() { blocked = true; notify() },
@@ -85,6 +90,80 @@ describe('Device workbench', () => {
   })
   afterEach(() => { cleanup(); vi.resetAllMocks() })
 
+  it('distinguishes a missed probe from a failed directory and retries only on manual refresh', async () => {
+    const probe = vi.fn().mockRejectedValueOnce(new Error('timeout')).mockResolvedValue(undefined)
+    const devices = catalog(false, {
+      prepared: { target: { kind: 'KivioLink' } }, ready: Promise.resolve({}), probe,
+    })
+    open()
+    await screen.findByText(/Probe unanswered · Link/)
+    act(() => devices.failSync())
+    await screen.findByText(/Directory sync failed. Refresh to retry · Link/)
+    expect(devices.retry).not.toHaveBeenCalled()
+    fireEvent.click(button(/Refresh/))
+    await screen.findByText(/Link · \d+ ms/)
+    expect(devices.retry).toHaveBeenCalledOnce()
+  })
+
+  it('shows the actual route, host version and latency only for an active workbench session', async () => {
+    const probe = vi.fn().mockResolvedValue(undefined)
+    const devices = catalog(false, {
+      prepared: { target: { kind: 'KivioLink' }, descriptor: { serverVersion: '4.0.6' } },
+      ready: Promise.resolve({ workspaceWatch: true }), probe,
+    })
+    const sidebar = observeDeviceWorkbench(getSharedEnvironmentRegistry(), () => {}, 'sidebar')
+    sidebar.dispose()
+    expect(probe).not.toHaveBeenCalled()
+    open()
+    const route = await screen.findByText(/Link · 4\.0\.6 · \d+ ms/)
+    expect(route.closest('[title]')?.getAttribute('title')).toContain('Live file updates')
+    expect(probe).toHaveBeenCalledOnce()
+    act(() => devices.offline())
+    expect(screen.queryByText(/Link · 4\.0\.6/)).toBeNull()
+  })
+
+  it('ignores a measurement returned after the device went offline', async () => {
+    let done!: () => void
+    const probe = vi.fn(() => new Promise<void>(resolve => { done = resolve }))
+    const devices = catalog(false, {
+      prepared: { target: { kind: 'Direct' }, descriptor: { serverVersion: '4.0.7' } },
+      ready: Promise.resolve({}), probe,
+    })
+    open()
+    await screen.findByText('Direct · 4.0.7')
+    await waitFor(() => expect(probe).toHaveBeenCalledOnce())
+    await act(async () => { devices.offline(); done() })
+    expect(screen.queryByText(/4\.0\.7/)).toBeNull()
+  })
+
+  it('reads row positions once per background session and ignores late results after an edit or disconnect', async () => {
+    const fixture = catalog()
+    let finish!: () => void
+    vi.mocked(invokeOnEnvironment).mockImplementation((async (id: string, cmd: string) => {
+      if (cmd !== 'chat_get_conversation_pins') return read(id, cmd)
+      return new Promise<unknown>(resolve => { finish = () => resolve({ success: true, pins: { repo: [{ id: 'topic', row: 0 }] } }) })
+    }) as typeof invokeOnEnvironment)
+    let hosts: DeviceDirectory[] = []
+    const observer = observeDeviceWorkbench(getSharedEnvironmentRegistry(), value => { hosts = value }, 'sidebar')
+    const mac = () => hosts.find(host => host.environmentId === 'mac')!
+    try {
+      const remember = mac().rememberPins!
+      const edited = { repo: [{ id: 'topic', row: 3 }] }
+      remember(edited, [{ id: 'topic', updated_at: 222, pinned: false }])
+      expect(mac().snapshot?.threads[0]).toMatchObject({ updatedAt: 222, pinned: false })
+      fixture.rename()
+      expect(mac().snapshot?.threads[0].updatedAt).not.toBe(222)
+      finish()
+      await act(async () => {})
+      expect(mac().conversationPins).toEqual(edited)
+      expect(vi.mocked(invokeOnEnvironment).mock.calls.filter(([, cmd]) => cmd === 'chat_get_conversation_pins'))
+        .toEqual([['mac', 'chat_get_conversation_pins', {}]])
+      fixture.offline()
+      remember(edited)
+      expect(mac().conversationPins).toBeUndefined()
+    } finally { observer.dispose() }
+  })
+
   it('opens the right host from a notification, folds duplicate pending rows and only marks matching results', async () => {
     catalog()
     const center = createDeviceInbox()
@@ -108,6 +187,29 @@ describe('Device workbench', () => {
     fireEvent.click(button(/^Mark as read$/))
     await waitFor(() => expect(mark).toHaveBeenCalledTimes(1))
     expect(mark).toHaveBeenCalledWith('pc', ['event'])
+  })
+
+  it('preloads a likely destination on sustained hover and keyboard focus without navigating', async () => {
+    catalog()
+    const navigate = open()
+    const project = await screen.findByRole('button', { name: /^Mac project/ })
+    vi.useFakeTimers()
+    try {
+      fireEvent.pointerEnter(project)
+      vi.advanceTimersByTime(80)
+      fireEvent.pointerLeave(project)
+      vi.advanceTimersByTime(300)
+      expect(preloadEditor).not.toHaveBeenCalled()
+      fireEvent.pointerEnter(project)
+      vi.advanceTimersByTime(120)
+      expect(preloadEditor).toHaveBeenCalledWith('mac')
+      fireEvent.focus(project)
+      vi.advanceTimersByTime(120)
+      expect(preloadEditor).toHaveBeenCalledTimes(2)
+      expect(navigate).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('routes colliding IDs to their own host, keeps projects independent and subscribes to background changes', async () => {

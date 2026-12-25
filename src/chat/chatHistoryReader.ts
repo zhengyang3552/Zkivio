@@ -1,5 +1,11 @@
+import { ConnectionTransientError } from '../environment-runtime/public/index'
 import type { Conversation } from './types'
 import { isPartialConversation, mergeConversationHistoryPage, type ConversationHistoryPage } from './conversationHistoryWindow'
+
+export function isInterruptedConversationRead(error: unknown): boolean {
+  return error instanceof ConnectionTransientError
+    && (error.reason === 'transport' || error.reason === 'network' || error.reason === 'timeout')
+}
 
 /** A page or anchor read belongs to the view that requested it. Both desktop
  * windows validate its revision and discard late replies after navigation. */
@@ -20,9 +26,22 @@ export function createChatHistoryReader(ports: {
     read: (conversationId: string) => Promise<Conversation>,
     isCurrent: () => boolean,
     show: (conversation: Conversation) => void,
+    options?: { retryInterrupted: boolean },
   ): Promise<'shown' | 'superseded' | 'changed'> => {
+    let canRetry = options?.retryInterrupted
     for (let attempt = 0; attempt < 3; attempt++) {
-      const conversation = await read(conversationId)
+      let conversation: Conversation
+      try {
+        conversation = await read(conversationId)
+      } catch (error) {
+        // One extra read per navigation, regardless of how often the revision advances.
+        if (!canRetry || !isInterruptedConversationRead(error)) throw error
+        canRetry = false
+        if (!isCurrent()) return 'superseded'
+        await new Promise(resolve => setTimeout(resolve, 350))
+        if (!isCurrent()) return 'superseded'
+        conversation = await read(conversationId)
+      }
       if (!isCurrent()) return 'superseded'
       if ((conversation.revision ?? 0) >= (ports.knownConversationRevision?.(conversationId) ?? 0)) {
         show(conversation)

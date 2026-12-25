@@ -3,7 +3,7 @@ pub mod chatgpt_plan;
 
 use serde_json::Value;
 
-use super::error::provider_error_code;
+use super::error::{provider_error_code, provider_error_payload};
 use super::usage::model_usage_from_openai_value;
 use super::{
     parse_tool_arguments, responses_input_with_replay, stream_read_error, BuiltinWebSearch,
@@ -1609,7 +1609,17 @@ fn handle_responses_stream_event(
     state: &mut ResponsesStreamState,
     sink: &mut (dyn StreamSink + Send),
 ) -> Result<Option<ModelError>, ModelError> {
-    let event_type = value.get("type").and_then(Value::as_str).unwrap_or("");
+    let event_type = match value.get("type").and_then(Value::as_str) {
+        // Some relays use a completion envelope (or none) for a provider failure.
+        Some("response.completed" | "response.incomplete" | "response.done") | None
+            if responses_error_payload(value).is_some() =>
+        {
+            "error"
+        }
+        // Codex relays can put the same terminal response in a response.done event.
+        Some("response.done") if !state.chatgpt_plan => "response.completed",
+        other => other.unwrap_or(""),
+    };
     match event_type {
         "response.refusal.delta" | "response.refusal.done" => {
             let snapshot = event_type.ends_with(".done");
@@ -1779,9 +1789,13 @@ fn handle_responses_stream_event(
         }
         "response.completed" | "response.incomplete" => {
             if let Some(response) = value.get("response") {
-                if let Some(error) = responses_terminal_error(response) {
-                    return Ok(Some(error));
-                }
+                let status = match responses_terminal_status(
+                    response,
+                    event_type == "response.incomplete",
+                ) {
+                    Ok(status) => status,
+                    Err(error) => return Ok(Some(error)),
+                };
                 if let Some(usage) = model_usage_from_openai_value(response) {
                     if let Some(input_tokens) = usage.input_tokens {
                         sink.emit(StreamPart::ContextUsage {
@@ -1839,13 +1853,13 @@ fn handle_responses_stream_event(
                             finish_refusal_parts(state, item, sink)?;
                         }
                         if item["type"] == "function_call" {
-                            state.read_tool_item(item, response["status"] == "completed", sink)?;
+                            state.read_tool_item(item, status == Some("completed"), sink)?;
                         } else if item["type"] == "reasoning" {
                             state.preserve_reasoning_item(item);
                         }
                     }
                 }
-                if let Some(status) = response.get("status").and_then(Value::as_str) {
+                if let Some(status) = status {
                     state.finish_reason = Some(responses_finish_reason(
                         status,
                         response,
@@ -1864,7 +1878,12 @@ fn handle_responses_stream_event(
             let nested = responses_error_payload(value);
             let code = nested
                 .and_then(provider_error_code)
-                .or_else(|| value["code"].as_str().map(str::to_string));
+                .or_else(|| value["code"].as_str().map(str::to_string))
+                .or_else(|| {
+                    value["response"]["incomplete_details"]["reason"]
+                        .as_str()
+                        .map(str::to_string)
+                });
             let payload = nested.unwrap_or(value);
             let diagnostic = if state.chatgpt_plan {
                 format!("ChatGPT Responses error: {payload}")
@@ -1987,21 +2006,14 @@ fn output_from_responses_payload(
     label: &str,
     deepseek: bool,
 ) -> Result<GenerateOutput, ModelError> {
-    // DeepSeek / OpenAI Responses 成功体带 `"error": null`，不能当成失败。
-    match value.get("error") {
-        None | Some(Value::Null) => {}
-        Some(error) if error.as_object().is_some_and(|obj| obj.is_empty()) => {}
-        Some(error) => {
-            let code = provider_error_code(error);
-            return Err(ModelError::from_provider_payload(
-                code.as_deref(),
-                format!("{label}: {}", responses_error_message(error)),
-            ));
-        }
+    if let Some(error) = provider_error_payload(value) {
+        let code = provider_error_code(error);
+        return Err(ModelError::from_provider_payload(
+            code.as_deref(),
+            format!("{label}: {}", responses_error_message(error)),
+        ));
     }
-    if let Some(error) = responses_terminal_error(value) {
-        return Err(error);
-    }
+    let status = responses_terminal_status(value, false)?;
     let output = value
         .get("output")
         .and_then(Value::as_array)
@@ -2016,7 +2028,7 @@ fn output_from_responses_payload(
         match item.get("type").and_then(Value::as_str) {
             Some("message") => text.extend(message_text_parts(item)),
             Some("function_call") => {
-                if !function_item_is_complete(item) && value["status"] != "incomplete" {
+                if !function_item_is_complete(item) && status != Some("incomplete") {
                     return Err(ModelError::new(format!(
                         "{label}: unfinished function_call in final response"
                     )));
@@ -2072,10 +2084,8 @@ fn output_from_responses_payload(
     }
 
     let usage = model_usage_from_openai_value(value);
-    let finish_reason = value
-        .get("status")
-        .and_then(Value::as_str)
-        .map(|status| responses_finish_reason(status, value, !tool_calls.is_empty()));
+    let finish_reason =
+        status.map(|status| responses_finish_reason(status, value, !tool_calls.is_empty()));
 
     Ok(GenerateOutput {
         text,
@@ -2314,24 +2324,28 @@ fn finish_refusal_parts(
     Ok(())
 }
 
-fn responses_terminal_error(response: &Value) -> Option<ModelError> {
-    let status = response["status"].as_str()?;
-    let reason = response["incomplete_details"]["reason"]
-        .as_str()
-        .unwrap_or(status);
-    if !matches!(status, "incomplete" | "failed" | "cancelled")
-        || (status == "incomplete" && reason == "max_output_tokens")
-    {
-        return None;
-    }
-    let kind = match (status, reason) {
-        (_, "content_filter") => ModelErrorKind::ContentModeration,
-        ("cancelled", _) => ModelErrorKind::Cancelled,
-        _ => ModelErrorKind::Other,
+fn responses_terminal_status(
+    response: &Value,
+    incomplete_event: bool,
+) -> Result<Option<&str>, ModelError> {
+    let detail = response["incomplete_details"]["reason"].as_str();
+    let status = match response["status"].as_str() {
+        // Compatible JSON responses may omit status, but never accept partial
+        // output as a complete assistant turn when the relay reports a reason.
+        None | Some("completed") if incomplete_event || detail.is_some() => "incomplete",
+        None => return Ok(None),
+        Some(status) => status,
     };
-    let mut error = ModelError::with_kind(format!("Responses {status}: {reason}"), kind);
-    error.provider_code = Some(reason.into());
-    Some(error)
+    let reason = detail.unwrap_or(status);
+    if status == "completed" || (status == "incomplete" && reason == "max_output_tokens") {
+        return Ok(Some(status));
+    }
+    let mut error =
+        ModelError::from_provider_payload(Some(reason), format!("Responses {status}: {reason}"));
+    if status == "cancelled" {
+        error.kind = ModelErrorKind::Cancelled;
+    }
+    Err(error)
 }
 
 fn responses_finish_reason(status: &str, response: &Value, has_tool_calls: bool) -> FinishReason {
@@ -2397,10 +2411,7 @@ fn responses_error_message(error: &Value) -> String {
 /// `message` 放在顶层；部分中转把 `error` 直接写成字符串。三条都要读到，否则缺终态
 /// 的那条文案会变成笼统的 "Responses stream failed"，无法正确识别可重试错误。
 fn responses_error_payload(value: &Value) -> Option<&Value> {
-    value
-        .get("response")
-        .and_then(|response| response.get("error"))
-        .or_else(|| value.get("error"))
+    provider_error_payload(&value["response"]).or_else(|| provider_error_payload(value))
 }
 
 fn responses_stream_error_text(value: &Value) -> String {
@@ -2421,6 +2432,7 @@ fn responses_stream_error_text(value: &Value) -> String {
     value
         .get("message")
         .and_then(Value::as_str)
+        .or_else(|| value["response"]["incomplete_details"]["reason"].as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|message| match value.get("code").and_then(Value::as_str) {
@@ -3579,6 +3591,68 @@ mod tests {
             output.finish_reason.as_ref().map(FinishReason::legacy_name),
             Some("stop")
         );
+    }
+
+    #[test]
+    fn gpt_relay_incomplete_details_without_status_prevent_accepting_partial_output() {
+        let response = serde_json::json!({
+            "incomplete_details":{"reason":"context_length_exceeded"},
+            "output":[{"type":"message","content":[{"type":"output_text","text":"partial"}]}]
+        });
+        let event = serde_json::json!({"type":"response.incomplete","response":response});
+        for result in [
+            decode_responses_body(&response.to_string(), "fixture", "gpt"),
+            output_from_sse_body(&format!("data: {event}\n\n"), false, "gpt"),
+        ] {
+            let error = result.unwrap_err();
+            assert_eq!(error.kind, ModelErrorKind::ContextOverflow);
+            assert!(!error.is_retryable_stream_error());
+        }
+        let done = serde_json::json!({"type":"response.done","response":{
+            "status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}
+        }});
+        let output = output_from_sse_body(&format!("data: {done}\n\n"), false, "gpt").unwrap();
+        assert_eq!(output.finish_reason.unwrap().kind, FinishKind::Length);
+    }
+
+    #[test]
+    fn gpt_relay_nonfinal_status_is_not_a_completed_summary() {
+        for status in ["in_progress", "queued"] {
+            let response = serde_json::json!({
+                "status":status,
+                "output":[{"type":"message","content":[{"type":"output_text","text":"partial"}]}]
+            });
+            let event = serde_json::json!({"type":"response.completed","response":response});
+            for result in [
+                decode_responses_body(&response.to_string(), "fixture", "gpt"),
+                output_from_sse_body(&format!("data: {event}\n\n"), false, "gpt"),
+            ] {
+                let error = result.unwrap_err();
+                assert_eq!(error.provider_code.as_deref(), Some(status));
+                assert!(!error.is_retryable_stream_error());
+            }
+        }
+    }
+
+    #[test]
+    fn responses_overflow_survives_failed_incomplete_and_relay_events() {
+        for event in [
+            serde_json::json!({"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"context_length_exceeded"}}}),
+            serde_json::json!({"type":"response.failed","response":{"status":"failed","error":null,"incomplete_details":{"reason":"prompt_too_long"}}}),
+            serde_json::json!({"type":"response.failed","response":{"error":{"code":"context_window_exceeded"}}}),
+            serde_json::json!({"type":"response.failed","response":{"error":{"code":"server_error","message":"Your input exceeds the context window of this model"}}}),
+            serde_json::json!({"type":"response.completed","response":{"status":"failed","error":{"code":"context_length_exceeded"}}}),
+            serde_json::json!({"type":"response.done","response":{"status":"failed","error":{"code":"context_length_exceeded"}}}),
+            serde_json::json!({"error":{"code":"context_length_exceeded"}}),
+        ] {
+            let body = format!("data: {event}\n\n");
+            let err = output_from_sse_body(&body, false, "gpt").unwrap_err();
+            assert_eq!(err.kind, ModelErrorKind::ContextOverflow, "{event}");
+            assert!(!err.is_retryable_stream_error(), "{event}");
+        }
+        let response = serde_json::json!({"status":"incomplete","incomplete_details":{"reason":"model_context_window_exceeded"}});
+        let err = output_from_responses(&response, "{}", "GPT").unwrap_err();
+        assert_eq!(err.kind, ModelErrorKind::ContextOverflow);
     }
 
     /// Both official top-level error codes and nested relay codes preserve

@@ -1,27 +1,32 @@
 use axum::body::Body;
 use axum::extract::ws::WebSocketUpgrade;
-use axum::extract::{FromRequestParts, Path, Query, Request, State};
+use axum::extract::{ConnectInfo, FromRequestParts, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, post};
 use axum::{Json, Router};
 use base64::Engine;
 use bytes::Bytes;
+use futures::StreamExt;
 use kivio_link_proto::*;
 use parking_lot::Mutex;
 use serde::Deserialize;
 use std::collections::HashSet;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
 use tower_http::cors::{Any, CorsLayer};
 use url::Url;
 use uuid::Uuid;
 
+use crate::capacity::{AuthLimitBucket, AuthRateLimiter};
 use crate::config::ServerConfig;
 use crate::crypto::{future_iso_secs, now_epoch_ms, now_epoch_secs, now_iso};
 use crate::db::{
     AuthenticatedUserSession, DevicePollOutcome, HostRequestCreateOutcome, LinkDatabase,
-    VerifiedEnvironmentCredential,
+    StoredEnvironmentLink, VerifiedEnvironmentCredential,
 };
 use crate::error::ApiError;
 use crate::signer::CloudMintSigner;
@@ -31,9 +36,13 @@ use crate::tunnel_hub::{
 };
 
 mod mobile_push;
+#[cfg(test)]
+mod password_tests;
 
 pub struct AppState {
-    mobile: Mutex<mobile_push::Registry>,
+    mobile: Arc<tokio::sync::Mutex<mobile_push::Registry>>,
+    password_slots: Arc<Semaphore>,
+    pub auth_rate_limiter: AuthRateLimiter,
     pub config: ServerConfig,
     pub signer: CloudMintSigner,
     pub db: LinkDatabase,
@@ -67,9 +76,14 @@ fn build_oauth_http_client() -> reqwest::Client {
 
 impl AppState {
     pub fn new(config: ServerConfig, signer: CloudMintSigner, db: LinkDatabase) -> Arc<Self> {
+        // Reserve CPU for existing tunnels even during a password sign-in burst.
+        let password_jobs =
+            std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1));
         Arc::new(Self {
             config,
-            mobile: Mutex::new(mobile_push::Registry::default()),
+            mobile: Arc::default(),
+            password_slots: Arc::new(Semaphore::new(password_jobs)),
+            auth_rate_limiter: AuthRateLimiter::default(),
             signer,
             db,
             tunnel_hub: TunnelHub::new(),
@@ -78,6 +92,45 @@ impl AppState {
             started_instant: Instant::now(),
             draining_hook_envs: Mutex::new(HashSet::new()),
         })
+    }
+
+    pub(crate) async fn db_job<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&LinkDatabase) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, ApiError> {
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || work(&db))
+            .await
+            .map_err(|_| ApiError::internal("Database worker interrupted."))?
+            .map_err(ApiError::internal)
+    }
+
+    async fn password_job<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&LinkDatabase) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, ApiError> {
+        // Do not queue password bodies while the CPU budget is exhausted. A
+        // disconnected client cannot release its permit until PBKDF2 finishes.
+        let permit = self
+            .password_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "password_auth_busy",
+                    "password_auth_busy",
+                    "Password authentication is busy. Please try again shortly.",
+                )
+            })?;
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            work(&db)
+        })
+        .await
+        .map_err(|_| ApiError::internal("Password authentication interrupted."))?
+        .map_err(ApiError::internal)
     }
 
     /// Builds a strictly redacted public status snapshot (zero emails, zero environment IDs, zero PII).
@@ -101,18 +154,12 @@ impl AppState {
 
 pub fn build_router(state: Arc<AppState>) -> Router {
     let prefix = state.config.public_url.path_prefix.clone();
-    let base = core_routes(Arc::clone(&state));
-    let router = if prefix.is_empty() {
-        base
-    } else {
-        base.nest(&prefix, core_routes(Arc::clone(&state)))
-    };
-
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
         .allow_headers(Any)
         .expose_headers([
+            header::RETRY_AFTER,
             header::HeaderName::from_static("x-kivio-server-time-ms"),
             header::HeaderName::from_static("x-kivio-link-expires-at"),
             header::HeaderName::from_static("x-kivio-command-sequence"),
@@ -120,10 +167,120 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             header::HeaderName::from_static("x-kivio-tunnel-port-refused"),
         ]);
 
-    router.layer(cors)
+    let base = mounted_routes(Arc::clone(&state), cors.clone());
+    if prefix.is_empty() {
+        base
+    } else {
+        base.nest(&prefix, mounted_routes(state, cors))
+    }
+}
+
+fn mounted_routes(state: Arc<AppState>, cors: CorsLayer) -> Router {
+    core_routes(Arc::clone(&state))
+        .layer(cors)
+        // Loopback-only operator routes stay outside wildcard CORS so unrelated browser tabs
+        // cannot cross-origin read localhost/SSH-tunnel admin telemetry.
+        .merge(admin_routes(state))
+}
+
+fn admin_routes(state: Arc<AppState>) -> Router {
+    Router::new()
+        // Private loopback-only Operator Admin Dashboard (strictly 404 when reverse-proxied)
+        .route("/admin", get(crate::console::handle_admin_page))
+        .route("/admin/", get(crate::console::handle_admin_page))
+        .route(
+            "/api/v1/admin/overview",
+            get(crate::console::handle_admin_overview),
+        )
+        .with_state(state)
+}
+
+fn extract_client_ip_key(headers: &HeaderMap, peer_addr: Option<SocketAddr>) -> String {
+    let trust_forwarded = peer_addr.map_or(true, |addr| addr.ip().is_loopback());
+    if trust_forwarded {
+        if let Some(ip) = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<IpAddr>().ok())
+        {
+            return ip.to_string();
+        }
+        if let Some(ip) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|raw| {
+                raw.rsplit(',')
+                    .map(str::trim)
+                    .find_map(|part| part.parse::<IpAddr>().ok())
+            })
+        {
+            return ip.to_string();
+        }
+    }
+    peer_addr
+        .map(|addr| addr.ip().to_string())
+        .unwrap_or_else(|| "loopback".to_string())
+}
+
+async fn enforce_auth_rate_limit(
+    state: Arc<AppState>,
+    bucket: AuthLimitBucket,
+    req: Request,
+    next: Next,
+) -> Response {
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0);
+    let key = extract_client_ip_key(req.headers(), peer);
+    if let Err(retry_after_secs) = state.auth_rate_limiter.check(&key, bucket) {
+        return ApiError::rate_limited(
+            "auth_rate_limited",
+            "Too many authentication requests. Please retry shortly.",
+            retry_after_secs,
+        )
+        .into_response();
+    }
+    next.run(req).await
+}
+
+async fn enforce_auth_write_rate_limit(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    enforce_auth_rate_limit(state, AuthLimitBucket::AuthWrite, req, next).await
+}
+
+async fn enforce_auth_token_rate_limit(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    enforce_auth_rate_limit(state, AuthLimitBucket::Token, req, next).await
 }
 
 fn core_routes(state: Arc<AppState>) -> Router {
+    let public_auth_write_routes = Router::new()
+        .route("/api/v1/auth/google/start", get(handle_google_oauth_start))
+        .route("/api/v1/auth/github/start", get(handle_github_oauth_start))
+        .route("/api/v1/auth/register", post(handle_register))
+        .route("/api/v1/auth/login", post(handle_login))
+        .route("/oauth/device", post(handle_oauth_device))
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            enforce_auth_write_rate_limit,
+        ))
+        .with_state(Arc::clone(&state));
+
+    let public_auth_token_routes = Router::new()
+        .route("/oauth/token", post(handle_oauth_token))
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            enforce_auth_token_rate_limit,
+        ))
+        .with_state(Arc::clone(&state));
+
     Router::new()
         // Minimal client device-login confirmation card (zero server metrics, zero public console)
         .route("/device", get(crate::console::handle_device_auth_page))
@@ -136,36 +293,23 @@ fn core_routes(state: Arc<AppState>) -> Router {
             "/oauth/device/verify/",
             get(crate::console::handle_device_auth_page),
         )
-        // Private loopback-only Operator Admin Dashboard (strictly 404 when reverse-proxied)
-        .route("/admin", get(crate::console::handle_admin_page))
-        .route("/admin/", get(crate::console::handle_admin_page))
-        .route(
-            "/api/v1/admin/overview",
-            get(crate::console::handle_admin_overview),
-        )
         .route("/api/v1/health", get(handle_health))
         .route("/api/v1/status", get(handle_status))
         // Account & OAuth CLI / Device / PKCE / Google & GitHub OAuth 2.0 auth
         .route("/api/v1/auth/providers", get(handle_auth_providers))
-        .route("/api/v1/auth/google/start", get(handle_google_oauth_start))
         .route(
             "/api/v1/auth/google/callback",
             get(handle_google_oauth_callback),
         )
-        .route("/api/v1/auth/github/start", get(handle_github_oauth_start))
         .route(
             "/api/v1/auth/github/callback",
             get(handle_github_oauth_callback),
         )
         .route("/api/v1/auth/exchange", post(handle_oauth_exchange))
-        .route("/api/v1/auth/register", post(handle_register))
-        .route("/api/v1/auth/login", post(handle_login))
         .route("/api/v1/auth/me", get(handle_me))
         .route("/api/v1/auth/pkce/authorize", post(handle_pkce_authorize))
         .route("/oauth/authorize", post(handle_pkce_authorize))
-        .route("/oauth/device", post(handle_oauth_device))
         .route("/oauth/device/approve", post(handle_oauth_device_approve))
-        .route("/oauth/token", post(handle_oauth_token))
         // Environment link, discovery & DPoP bootstrap broker
         .route(
             "/api/v1/environments/link-challenge",
@@ -243,6 +387,8 @@ fn core_routes(state: Arc<AppState>) -> Router {
             any(handle_webhook_subpath),
         )
         .with_state(state)
+        .merge(public_auth_write_routes)
+        .merge(public_auth_token_routes)
 }
 
 // ---------------------------------------------------------------------------
@@ -594,10 +740,12 @@ async fn handle_google_oauth_start(
         ));
     };
 
+    let user_code = query.user_code;
     let created = state
-        .db
-        .create_oauth_state("google", query.user_code.as_deref(), OAUTH_STATE_TTL_SECS)
-        .map_err(ApiError::internal)?;
+        .db_job(move |db| {
+            db.create_oauth_state("google", user_code.as_deref(), OAUTH_STATE_TTL_SECS)
+        })
+        .await?;
     let redirect_uri = format!(
         "{}/api/v1/auth/google/callback",
         state.config.public_url.relay_issuer
@@ -852,10 +1000,12 @@ async fn handle_github_oauth_start(
         ));
     };
 
+    let user_code = query.user_code;
     let created = state
-        .db
-        .create_oauth_state("github", query.user_code.as_deref(), OAUTH_STATE_TTL_SECS)
-        .map_err(ApiError::internal)?;
+        .db_job(move |db| {
+            db.create_oauth_state("github", user_code.as_deref(), OAUTH_STATE_TTL_SECS)
+        })
+        .await?;
     let redirect_uri = format!(
         "{}/api/v1/auth/github/callback",
         state.config.public_url.relay_issuer
@@ -1150,10 +1300,11 @@ async fn handle_oauth_exchange(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let req: OAuthExchangeRequest = decode_json_or_form(&headers, &body)?;
+    let now = now_epoch_secs();
+    let code = req.code;
     let user = state
-        .db
-        .consume_oauth_exchange_code(&req.code, now_epoch_secs())
-        .map_err(ApiError::internal)?
+        .db_job(move |db| db.consume_oauth_exchange_code(&code, now))
+        .await?
         .ok_or_else(|| {
             ApiError::oauth_error(
                 StatusCode::BAD_REQUEST,
@@ -1162,15 +1313,17 @@ async fn handle_oauth_exchange(
             )
         })?;
 
+    let uid = user.user_id.clone();
     let issued = state
-        .db
-        .issue_session(
-            &user.user_id,
-            None,
-            DEFAULT_SESSION_SCOPE,
-            DEFAULT_CONSOLE_SESSION_TTL_SECS,
-        )
-        .map_err(ApiError::internal)?;
+        .db_job(move |db| {
+            db.issue_session(
+                &uid,
+                None,
+                DEFAULT_SESSION_SCOPE,
+                DEFAULT_CONSOLE_SESSION_TTL_SECS,
+            )
+        })
+        .await?;
 
     let mut resp = Json(AuthTokenResponse {
         user,
@@ -1200,9 +1353,10 @@ async fn handle_register(
     }
     let req: RegisterRequest = decode_json_or_form(&headers, &body)?;
     let user = match state
-        .db
-        .register_user(&req.email, &req.password, req.display_name.as_deref())
-        .map_err(ApiError::internal)?
+        .password_job(move |db| {
+            db.register_user(&req.email, &req.password, req.display_name.as_deref())
+        })
+        .await?
     {
         Ok(u) => u,
         Err("invalid_email") => {
@@ -1227,15 +1381,17 @@ async fn handle_register(
         Err(other) => return Err(ApiError::bad_request(other, "Registration failed.")),
     };
 
+    let uid = user.user_id.clone();
     let issued = state
-        .db
-        .issue_session(
-            &user.user_id,
-            None,
-            DEFAULT_SESSION_SCOPE,
-            DEFAULT_CONSOLE_SESSION_TTL_SECS,
-        )
-        .map_err(ApiError::internal)?;
+        .db_job(move |db| {
+            db.issue_session(
+                &uid,
+                None,
+                DEFAULT_SESSION_SCOPE,
+                DEFAULT_CONSOLE_SESSION_TTL_SECS,
+            )
+        })
+        .await?;
 
     Ok((
         StatusCode::CREATED,
@@ -1262,22 +1418,23 @@ async fn handle_login(
     }
     let req: LoginRequest = decode_json_or_form(&headers, &body)?;
     let user = state
-        .db
-        .authenticate_user(&req.email, &req.password)
-        .map_err(ApiError::internal)?
+        .password_job(move |db| db.authenticate_user(&req.email, &req.password))
+        .await?
         .ok_or_else(|| {
             ApiError::unauthorized("invalid_credentials", "Invalid email or password.")
         })?;
 
+    let uid = user.user_id.clone();
     let issued = state
-        .db
-        .issue_session(
-            &user.user_id,
-            None,
-            DEFAULT_SESSION_SCOPE,
-            DEFAULT_CONSOLE_SESSION_TTL_SECS,
-        )
-        .map_err(ApiError::internal)?;
+        .db_job(move |db| {
+            db.issue_session(
+                &uid,
+                None,
+                DEFAULT_SESSION_SCOPE,
+                DEFAULT_CONSOLE_SESSION_TTL_SECS,
+            )
+        })
+        .await?;
 
     Ok(Json(AuthTokenResponse {
         user,
@@ -1340,15 +1497,13 @@ async fn handle_oauth_device(
     body: Bytes,
 ) -> Result<Json<DeviceAuthResponse>, ApiError> {
     let req: DeviceAuthRequest = decode_json_or_form(&headers, &body)?;
-    let client_id = req.client_id.as_deref().unwrap_or("kivio-cli");
+    let client_id = req.client_id.unwrap_or_else(|| "kivio-cli".to_string());
     let scope = req
         .scope
-        .as_deref()
-        .unwrap_or("environment:connect environment:status");
+        .unwrap_or_else(|| "environment:connect environment:status".to_string());
     let (device_code, user_code, expires_in) = state
-        .db
-        .create_device_grant(client_id, scope)
-        .map_err(ApiError::internal)?;
+        .db_job(move |db| db.create_device_grant(&client_id, &scope))
+        .await?;
     let verification_uri = format!("{}/device", state.config.public_url.relay_issuer);
     let verification_uri_complete = format!("{verification_uri}?user_code={user_code}");
     Ok(Json(DeviceAuthResponse {
@@ -1397,18 +1552,18 @@ async fn handle_oauth_token(
         "urn:ietf:params:oauth:grant-type:device_code" => {
             let dpop =
                 verify_optional_dpop_on_token_endpoint(&state, &headers, "/oauth/token", None)?;
-            let Some(device_code) = req.device_code.as_deref() else {
+            let Some(device_code) = req.device_code else {
                 return Err(ApiError::oauth_error(
                     StatusCode::BAD_REQUEST,
                     "invalid_request",
                     "device_code is required.",
                 ));
             };
-            match state
-                .db
-                .poll_device_grant(device_code, now)
-                .map_err(ApiError::internal)?
-            {
+            let dpop_jkt = dpop.map(|d| d.thumbprint);
+            let outcome = state
+                .db_job(move |db| db.poll_device_grant(&device_code, now))
+                .await?;
+            match outcome {
                 DevicePollOutcome::AuthorizationPending => Err(ApiError::oauth_error(
                     StatusCode::BAD_REQUEST,
                     "authorization_pending",
@@ -1426,14 +1581,10 @@ async fn handle_oauth_token(
                 )),
                 DevicePollOutcome::Approved { user_id, scope } => {
                     let issued = state
-                        .db
-                        .issue_session(
-                            &user_id,
-                            dpop.as_ref().map(|d| d.thumbprint.as_str()),
-                            &scope,
-                            3600,
-                        )
-                        .map_err(ApiError::internal)?;
+                        .db_job(move |db| {
+                            db.issue_session(&user_id, dpop_jkt.as_deref(), &scope, 3600)
+                        })
+                        .await?;
                     Ok(Json(OAuthTokenResponse {
                         access_token: issued.access_token,
                         token_type: issued.token_type,
@@ -1448,25 +1599,26 @@ async fn handle_oauth_token(
         "authorization_code" => {
             let dpop =
                 verify_optional_dpop_on_token_endpoint(&state, &headers, "/oauth/token", None)?;
-            let (Some(code), Some(verifier)) =
-                (req.code.as_deref(), req.code_verifier.as_deref())
-            else {
+            let (Some(code), Some(verifier)) = (req.code, req.code_verifier) else {
                 return Err(ApiError::oauth_error(
                     StatusCode::BAD_REQUEST,
                     "invalid_request",
                     "code and code_verifier are required.",
                 ));
             };
+            let client_id = req.client_id;
+            let redirect_uri = req.redirect_uri;
             let (user_id, scope) = state
-                .db
-                .consume_pkce_code(
-                    code,
-                    verifier,
-                    req.client_id.as_deref(),
-                    req.redirect_uri.as_deref(),
-                    now,
-                )
-                .map_err(ApiError::internal)?
+                .db_job(move |db| {
+                    db.consume_pkce_code(
+                        &code,
+                        &verifier,
+                        client_id.as_deref(),
+                        redirect_uri.as_deref(),
+                        now,
+                    )
+                })
+                .await?
                 .ok_or_else(|| {
                     ApiError::oauth_error(
                         StatusCode::BAD_REQUEST,
@@ -1474,15 +1626,10 @@ async fn handle_oauth_token(
                         "Invalid, expired, or mismatched PKCE authorization code.",
                     )
                 })?;
+            let dpop_jkt = dpop.map(|d| d.thumbprint);
             let issued = state
-                .db
-                .issue_session(
-                    &user_id,
-                    dpop.as_ref().map(|d| d.thumbprint.as_str()),
-                    &scope,
-                    3600,
-                )
-                .map_err(ApiError::internal)?;
+                .db_job(move |db| db.issue_session(&user_id, dpop_jkt.as_deref(), &scope, 3600))
+                .await?;
             Ok(Json(OAuthTokenResponse {
                 access_token: issued.access_token,
                 token_type: issued.token_type,
@@ -1495,17 +1642,17 @@ async fn handle_oauth_token(
         "refresh_token" => {
             let dpop =
                 verify_optional_dpop_on_token_endpoint(&state, &headers, "/oauth/token", None)?;
-            let Some(rt) = req.refresh_token.as_deref() else {
+            let Some(rt) = req.refresh_token else {
                 return Err(ApiError::oauth_error(
                     StatusCode::BAD_REQUEST,
                     "invalid_request",
                     "refresh_token is required.",
                 ));
             };
+            let dpop_jkt = dpop.map(|d| d.thumbprint);
             let issued = state
-                .db
-                .exchange_refresh_token(rt, dpop.as_ref().map(|d| d.thumbprint.as_str()), now)
-                .map_err(ApiError::internal)?
+                .db_job(move |db| db.exchange_refresh_token(&rt, dpop_jkt.as_deref(), now))
+                .await?
                 .ok_or_else(|| {
                     ApiError::oauth_error(
                         StatusCode::BAD_REQUEST,
@@ -1523,7 +1670,7 @@ async fn handle_oauth_token(
             }))
         }
         "urn:ietf:params:oauth:grant-type:token-exchange" => {
-            let Some(subject_token) = req.subject_token.as_deref() else {
+            let Some(subject_token) = req.subject_token else {
                 return Err(ApiError::oauth_error(
                     StatusCode::BAD_REQUEST,
                     "invalid_request",
@@ -1540,17 +1687,17 @@ async fn handle_oauth_token(
                 ApiError::unauthorized("invalid_dpop", "DPoP proof header is required.")
             })?;
             let subj_session = state
-                .db
-                .verify_access_token(subject_token, now)
-                .map_err(ApiError::internal)?
+                .db_job(move |db| db.verify_access_token(&subject_token, now))
+                .await?
                 .ok_or_else(|| {
                     ApiError::unauthorized("invalid_bearer", "Invalid subject_token.")
                 })?;
-            let scope = req.scope.as_deref().unwrap_or(&subj_session.scope);
+            let scope = req.scope.unwrap_or_else(|| subj_session.scope.clone());
+            let uid = subj_session.user.user_id;
+            let dpop_jkt = dpop.thumbprint;
             let issued = state
-                .db
-                .issue_session(&subj_session.user.user_id, Some(&dpop.thumbprint), scope, 3600)
-                .map_err(ApiError::internal)?;
+                .db_job(move |db| db.issue_session(&uid, Some(&dpop_jkt), &scope, 3600))
+                .await?;
             Ok(Json(OAuthTokenResponse {
                 access_token: issued.access_token,
                 token_type: "DPoP".to_string(),
@@ -1808,19 +1955,30 @@ async fn handle_environment_link(
     Ok(Json(resp))
 }
 
-async fn probe_live_host_health(
-    state: &AppState,
-    user_id: &str,
-    environment_id: &str,
-    environment_public_key: &str,
-) -> Option<serde_json::Value> {
+const DISCOVERY_BUDGET: Duration = Duration::from_secs(3);
+
+async fn probe_live_host_health(state: &AppState, row: &StoredEnvironmentLink) -> Option<()> {
+    let environment_id = row.environment_id.as_str();
+    let session = state.tunnel_hub.get(environment_id)?;
+    if session.user_id != row.user_id || session.generation != row.generation {
+        return None;
+    }
+    // Concurrent desktop and mobile refreshes share a successful signed
+    // check on this tunnel. Each caller still reloads its own authorized list.
+    let mut last = session.last_health.lock().await;
+    if session.is_closed() {
+        return None;
+    }
+    if last.is_some_and(|at| at.elapsed() < Duration::from_secs(5)) {
+        return Some(());
+    }
     let now = now_epoch_secs();
     let nonce = Uuid::new_v4().to_string();
     let expected_host_iss = env_issuer(environment_id);
     let claims = HealthRequestClaims {
         iss: state.config.public_url.relay_issuer.clone(),
         aud: expected_host_iss.clone(),
-        sub: user_id.to_string(),
+        sub: row.user_id.clone(),
         jti: Uuid::new_v4().to_string(),
         iat: now,
         exp: now + 120,
@@ -1841,7 +1999,7 @@ async fn probe_live_host_health(
             "/api/v1/cloud/health",
             Vec::new(),
             payload,
-            Duration::from_secs(3),
+            DISCOVERY_BUDGET,
         )
         .await
         .ok()?;
@@ -1850,20 +2008,27 @@ async fn probe_live_host_health(
     }
     let decoded: CloudHealthHttpResponse = serde_json::from_slice(&bytes).ok()?;
     let opts = JwtVerifyOptions::new(
-        environment_public_key,
+        &row.environment_public_key,
         HEALTH_RESPONSE_TYP,
         &expected_host_iss,
         &state.config.public_url.relay_issuer,
         now_epoch_secs(),
     );
     let verified: HealthResponseClaims = verify_ed25519_jwt(&decoded.proof, &opts).ok()?;
-    if verified.environment_id != environment_id || verified.request_nonce != nonce {
+    if verified.environment_id != environment_id
+        || verified.request_nonce != nonce
+        || session.is_closed()
+    {
         return None;
     }
-    let _ = state
-        .db
-        .update_cached_descriptor(environment_id, &decoded.descriptor);
-    Some(decoded.descriptor)
+    if row.cached_descriptor.as_ref() != Some(&decoded.descriptor) {
+        state
+            .db
+            .update_cached_descriptor(row, &decoded.descriptor)
+            .ok()?;
+    }
+    *last = Some(tokio::time::Instant::now());
+    Some(())
 }
 
 async fn handle_list_environments(
@@ -1871,25 +2036,51 @@ async fn handle_list_environments(
     headers: HeaderMap,
 ) -> Result<Json<ListEnvironmentsResponse>, ApiError> {
     let (session, _, _) = authenticate_user(&state, &headers, "GET", "/api/v1/environments")?;
-    let rows = state
-        .db
-        .list_environments_for_user(&session.user.user_id)
-        .map_err(ApiError::internal)?;
+    discover_environments(&state, &session.user.user_id)
+        .await
+        .map(Json)
+}
+
+pub(crate) async fn discover_environments(
+    state: &AppState,
+    user_id: &str,
+) -> Result<ListEnvironmentsResponse, ApiError> {
+    let list = || {
+        state
+            .db
+            .list_environments_for_user(user_id)
+            .map_err(ApiError::internal)
+    };
+    let mut rows = list()?;
+    if rows
+        .iter()
+        .any(|row| state.tunnel_hub.get(&row.environment_id).is_some())
+    {
+        // One shared deadline instead of one timeout per computer. Dropping
+        // unfinished probes resets their individual streams, never the tunnel.
+        let probes = futures::stream::iter(rows).for_each_concurrent(4, |row| async move {
+            probe_live_host_health(state, &row).await;
+        });
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep(DISCOVERY_BUDGET) => {}
+            _ = probes => {}
+        }
+        // Revocation, handoff or a disconnect might have happened mid-probe.
+        rows = list()?;
+    }
 
     let mut environments = Vec::with_capacity(rows.len());
     for row in rows {
         let checked_at = now_iso();
-        let live_tunnel = state.tunnel_hub.get(&row.environment_id);
-        let (status, descriptor, offline_reason, endpoint_failure) = if live_tunnel.is_some() {
-            let fresh_desc = probe_live_host_health(
-                &state,
-                &session.user.user_id,
-                &row.environment_id,
-                &row.environment_public_key,
-            )
-            .await
-            .or(row.cached_descriptor);
-            ("online".to_string(), fresh_desc, None, None)
+        let live = state
+            .tunnel_hub
+            .get(&row.environment_id)
+            .is_some_and(|session| {
+                session.user_id == row.user_id && session.generation == row.generation
+            });
+        let (status, offline_reason, endpoint_failure) = if live {
+            ("online".to_string(), None, None)
         } else {
             let reason = row
                 .tunnel_released_at
@@ -1897,7 +2088,6 @@ async fn handle_list_environments(
                 .map(|_| "tunnel_released".to_string());
             (
                 "offline".to_string(),
-                row.cached_descriptor,
                 reason,
                 Some("tunnel_down".to_string()),
             )
@@ -1910,7 +2100,7 @@ async fn handle_list_environments(
             status,
             linked_at: row.linked_at,
             checked_at,
-            descriptor,
+            descriptor: row.cached_descriptor,
             offline_reason,
             endpoint_failure,
             generation: row.generation,
@@ -1918,7 +2108,7 @@ async fn handle_list_environments(
         });
     }
 
-    Ok(Json(ListEnvironmentsResponse { environments }))
+    Ok(ListEnvironmentsResponse { environments })
 }
 
 async fn handle_unlink_environment(
@@ -1934,7 +2124,9 @@ async fn handle_unlink_environment(
         .map_err(ApiError::internal)?;
     if removed {
         state.tunnel_hub.disconnect_environment(&environment_id);
-        state.prune_mobile_routes().await;
+        state
+            .prune_mobile_environment(session.user.user_id, environment_id)
+            .await;
     }
     Ok(Json(OkResponse { ok: true }))
 }
@@ -1979,7 +2171,9 @@ async fn handle_environment_preferences(
         })?;
 
     if !notifications_enabled {
-        state.prune_mobile_routes().await;
+        if let Some(account) = user_id_filter {
+            state.prune_mobile_environment(account, environment_id).await;
+        }
     }
     Ok(Json(EnvironmentPreferencesResponse {
         ok: true,
@@ -2081,6 +2275,7 @@ async fn handle_environment_connect(
         .await
     {
         Ok(res) => res,
+        Err(err @ (TunnelDispatchError::ResponseBusy | TunnelDispatchError::Busy(_))) => return Err(err.into()),
         Err(TunnelDispatchError::Offline) => {
             return Err(ApiError::tunnel_unavailable(
                 "tunnel_down",
@@ -2690,36 +2885,23 @@ async fn handle_tunnel_connect(
         ));
     }
 
-    let generation = state
-        .db
-        .claim_tunnel_connect_generation(
-            &cred.user_id,
-            &cred.environment_id,
-            verified.update_restart,
-        )
-        .map_err(ApiError::internal)?;
+    let drain_env = cred.environment_id.clone();
+    let upgrade = state
+        .tunnel_hub
+        .begin_upgrade(cred, verified.update_restart)?;
 
-    let state_for_ws = Arc::clone(&state);
-    let env_id = cred.environment_id;
-    let user_id = cred.user_id;
-
+    // The default 128 KiB is allocated per connection even for idle devices.
+    // Read buffers can grow for large frames. Keep the wire format unchanged.
+    let ws = ws.read_buffer_size(8 * 1024);
     Ok(ws.on_upgrade(move |socket| async move {
-        let drain_state = Arc::clone(&state_for_ws);
-        let drain_env = env_id.clone();
-        state_for_ws
+        let drain_state = Arc::clone(&state);
+        state
             .tunnel_hub
-            .run_host_tunnel_socket(
-                state_for_ws.db.clone(),
-                env_id,
-                user_id,
-                generation,
-                socket,
-                move |_ready_session| {
-                    tokio::spawn(async move {
-                        drain_held_webhooks(&drain_state, &drain_env).await;
-                    });
-                },
-            )
+            .run_host_tunnel_socket(state.db.clone(), upgrade, socket, move |_ready_session| {
+                tokio::spawn(async move {
+                    drain_held_webhooks(&drain_state, &drain_env).await;
+                });
+            })
             .await;
     }))
 }
@@ -2792,16 +2974,14 @@ async fn proxy_to_environment_tunnel(
     subpath: String,
     req: Request,
 ) -> Result<Response, ApiError> {
-    let link = state
-        .db
-        .get_active_link_by_environment(&environment_id)
-        .map_err(ApiError::internal)?;
-    let offline_reason = link
-        .as_ref()
-        .and_then(|l| l.tunnel_released_at.as_ref())
-        .map(|_| "tunnel_released".to_string());
-
     let Some(session) = state.tunnel_hub.get(&environment_id) else {
+        // Only the offline response needs the stored release reason.
+        let offline_reason = state
+            .db
+            .get_active_link_by_environment(&environment_id)
+            .map_err(ApiError::internal)?
+            .and_then(|link| link.tunnel_released_at)
+            .map(|_| "tunnel_released".to_string());
         return Err(ApiError::tunnel_unavailable(
             "tunnel_down",
             offline_reason,
@@ -2838,13 +3018,11 @@ async fn proxy_to_environment_tunnel(
             .await
             .map_err(|e| ApiError::bad_request("invalid_websocket_upgrade", e.to_string()))?;
 
-        let mut tunnel_stream = session.open_stream().map_err(|_| {
-            ApiError::tunnel_unavailable(
-                "tunnel_down",
-                offline_reason.clone(),
-                "Host tunnel closed.",
-            )
-        })?;
+        let ws_upgrade = ws_upgrade
+            .read_buffer_size(8 * 1024)
+            .max_message_size(DEFAULT_INITIAL_STREAM_WINDOW as usize)
+            .max_frame_size(DEFAULT_INITIAL_STREAM_WINDOW as usize);
+        let mut tunnel_stream = session.open_stream()?;
         session
             .send_frame(TunnelFrame::WsOpen {
                 stream_id: tunnel_stream.stream_id,
@@ -2852,14 +3030,7 @@ async fn proxy_to_environment_tunnel(
                 headers: forwarded_headers,
                 subprotocols,
             })
-            .await
-            .map_err(|_| {
-                ApiError::tunnel_unavailable(
-                    "tunnel_down",
-                    offline_reason.clone(),
-                    "Host tunnel closed during WS open.",
-                )
-            })?;
+            .await?;
 
         let ack = tokio::time::timeout(Duration::from_secs(15), tunnel_stream.recv())
             .await
@@ -2901,6 +3072,7 @@ async fn proxy_to_environment_tunnel(
                     bridge_client_websocket_over_tunnel(client_socket, tunnel_stream)
                 }));
             }
+            InboundStreamEvent::Overloaded => return Err(TunnelDispatchError::ResponseBusy.into()),
             InboundStreamEvent::Reset { reason } => {
                 return Err(ApiError::tunnel_unavailable(
                     "origin_unreachable",
@@ -2927,7 +3099,6 @@ async fn proxy_to_environment_tunnel(
         path_and_query,
         forwarded_headers,
         req.into_body(),
-        offline_reason,
     )
     .await
 }
@@ -3146,7 +3317,7 @@ async fn process_webhook(
         } else {
             format!("{subpath}?{query}")
         };
-        if let Ok((status, res_body)) = state
+        match state
             .tunnel_hub
             .dispatch_buffered_http(
                 &environment_id,
@@ -3158,8 +3329,13 @@ async fn process_webhook(
             )
             .await
         {
-            let st = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
-            return Ok((st, res_body).into_response());
+            Ok((status, res_body)) => {
+                let st = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+                return Ok((st, res_body).into_response());
+            }
+            // Saturation isn't an offline delivery. Do not queue a future write.
+            Err(err @ (TunnelDispatchError::ResponseBusy | TunnelDispatchError::Busy(_))) => return Err(err.into()),
+            Err(_) => {}
         }
     }
 

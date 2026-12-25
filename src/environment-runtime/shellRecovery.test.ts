@@ -103,6 +103,70 @@ async function setup(cache?: ShellCacheStorage) {
 }
 
 describe('Shell stream recovery on the host protocol', () => {
+  it('repairs a stalled directory promptly and retries one transient read without redialing', async () => {
+    const { controller, first } = await setup()
+    first.fetch.mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(Response.json(snapshot(22)))
+    await vi.advanceTimersByTimeAsync(4_999)
+    expect(first.fetch).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(first.fetch).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(first.fetch).toHaveBeenCalledTimes(2)
+    expect(first.session.close).not.toHaveBeenCalled()
+    expect(controller.getState()).toMatchObject({ status: 'live', snapshot: { snapshotSequence: 22 } })
+  })
+
+  it('keeps the last confirmed catalog on timeout and bounds the number of fallback reads', async () => {
+    const { controller, first, reconnect } = await setup()
+    first.emit(snapshot(5))
+    const next = await reconnect()
+    next.fetch.mockImplementation((_, init) => new Promise((_, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))
+    }))
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(next.fetch).toHaveBeenCalledTimes(2)
+    expect(controller.getState()).toMatchObject({ status: 'cached', snapshot: { snapshotSequence: 5 } })
+    expect(controller.getState().error).toBeTruthy()
+    next.emit(update(6, 'Partial'))
+    expect(controller.getState().status).not.toBe('live')
+    expect(controller.getState().error).toBeTruthy()
+    next.emit(snapshot(7))
+    expect(controller.getState()).toMatchObject({ status: 'live', error: null })
+  })
+
+  it('refuses an incomplete HTTP bootstrap instead of waiting for another HTTP frame', async () => {
+    const { first, controller } = await setup()
+    first.fetch.mockResolvedValueOnce(Response.json({ ...snapshot(8), synchronized: false }))
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(first.fetch).toHaveBeenCalledOnce()
+    expect(controller.getState()).toMatchObject({ status: 'empty', snapshot: null, error: 'Invalid shell response' })
+  })
+
+  it.each(['socket', 'disconnected'] as const)('cancels queued recovery after %s', async action => {
+    const { first, reconnect } = await setup()
+    first.fetch.mockRejectedValueOnce(new TypeError('Network unavailable'))
+    await vi.advanceTimersByTimeAsync(5_000)
+    if (action === 'socket') first.emit(snapshot(4))
+    else (await reconnect()).emit(snapshot(8))
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(first.fetch).toHaveBeenCalledOnce()
+  })
+
+  it('does not retry permission errors automatically and allows a later explicit refresh', async () => {
+    const { first, controller } = await setup()
+    first.fetch.mockResolvedValueOnce(new Response(null, { status: 403 }))
+      .mockResolvedValueOnce(Response.json(snapshot(9)))
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(first.fetch).toHaveBeenCalledOnce()
+    expect(controller.getState().error).toContain('403')
+    controller.retrySynchronization()
+    controller.retrySynchronization()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(first.fetch).toHaveBeenCalledTimes(2)
+    expect(controller.getState().status).toBe('live')
+  })
+
   it('consumes resolved rows in HTTP changes, not the paired dirty metadata', async () => {
     const { controller, first } = await setup()
     first.emit(snapshot(10))

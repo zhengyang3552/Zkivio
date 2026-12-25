@@ -17,14 +17,14 @@ use base64::Engine;
 use futures::{SinkExt, StreamExt};
 use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    platform_https_url, read_response_bytes_limited, save_inbox_media,
+    platform_https_url, read_local_media, read_response_bytes_limited, save_inbound_file,
     ws::{backoff_delay, connect_wss, WsStream},
     AdapterEvent, BoxFuture, ChannelRuntimeContext, ImOutboundClient, StreamHandle,
     IM_MAX_ATTACHMENT_BYTES, UNREDIRECTED_HTTP,
@@ -41,14 +41,54 @@ const CONSUMED_REQ_ID_CAPACITY: usize = 512;
 const STREAMING_REQ_ID_CAPACITY: usize = 128;
 const STREAMING_REQ_ID_TTL: Duration = Duration::from_secs(10 * 60);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(75);
+const MEDIA_CHUNK_SIZE: usize = 512 * 1024;
+const MEDIA_ACK_TIMEOUT: Duration = Duration::from_secs(20);
+const REPLY_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+// 企微长连接命令并发冲突错误码：服务端明确未执行，允许在串行锁内短暂退避重试。
+const WECOM_ERR_COMMAND_CONFLICT: i64 = 6000;
+const WECOM_CONFLICT_MAX_RETRIES: usize = 3;
+const WECOM_CONFLICT_RETRY_BASE: Duration = Duration::from_millis(200);
+// A stream reuses one req_id. After a missing receipt we cannot tell a late
+// preview ACK from a later frame's ACK, even if they arrive in order.
+const PREVIEW_ACK_MISSING: i64 = -1;
+
+#[derive(Debug)]
+enum SendFailure {
+    Rejected(String),
+    Unconfirmed(String),
+}
+
+impl From<SendFailure> for String {
+    fn from(error: SendFailure) -> Self {
+        match error {
+            SendFailure::Rejected(reason) => reason,
+            SendFailure::Unconfirmed(reason) => super::uncertain_delivery(reason),
+        }
+    }
+}
 
 fn new_req_id(prefix: &str) -> String {
     format!("{prefix}_{}", Uuid::new_v4().simple())
 }
 
+#[derive(Default)]
 struct WecomOutbound {
     tx_slot: RwLock<Option<mpsc::UnboundedSender<String>>>,
+    command_lock: tokio::sync::Mutex<()>,
     passive_requests: Mutex<PassiveRequests>,
+    pending_acks: Mutex<HashMap<String, oneshot::Sender<Value>>>,
+}
+
+// Cancellation must release the receipt slot even before a timeout.
+struct PendingAck<'a> {
+    outbound: &'a WecomOutbound,
+    req_id: &'a str,
+}
+
+impl Drop for PendingAck<'_> {
+    fn drop(&mut self) {
+        self.outbound.pending_acks.lock().remove(self.req_id);
+    }
 }
 
 #[derive(Default)]
@@ -103,7 +143,119 @@ impl PassiveRequests {
 }
 
 impl WecomOutbound {
-    fn send_frame(&self, frame: Value) -> Result<(), String> {
+    fn accept_ack(&self, req_id: &str, frame: &Value) -> bool {
+        let Some(tx) = self.pending_acks.lock().remove(req_id) else {
+            return false;
+        };
+        let _ = tx.send(frame.clone());
+        true
+    }
+
+    async fn request(&self, cmd: &str, req_id: &str, body: Value) -> Result<Value, SendFailure> {
+        let _command_guard = self.command_lock.lock().await;
+        let timeout = if cmd.starts_with("aibot_upload_media_") {
+            MEDIA_ACK_TIMEOUT
+        } else {
+            REPLY_ACK_TIMEOUT
+        };
+        // Uploading a part never delivers a message. A failed upload still
+        // permits the caller to send the original text instead of a card.
+        let missing = |reason| {
+            if cmd.starts_with("aibot_upload_media_") {
+                SendFailure::Rejected(reason)
+            } else {
+                SendFailure::Unconfirmed(reason)
+            }
+        };
+
+        for attempt in 0..=WECOM_CONFLICT_MAX_RETRIES {
+            let (tx, rx) = oneshot::channel();
+            {
+                let mut pending = self.pending_acks.lock();
+                if pending.contains_key(req_id) {
+                    return Err(SendFailure::Rejected("企业微信请求正在等待回执".into()));
+                }
+                pending.insert(req_id.to_owned(), tx);
+            }
+            let frame = {
+                let _request = PendingAck {
+                    outbound: self,
+                    req_id,
+                };
+                self.send_frame(cmd, req_id, body.clone())
+                    .map_err(SendFailure::Rejected)?;
+                tokio::time::timeout(timeout, rx)
+                    .await
+                    .map_err(|_| missing(format!("企业微信 {cmd} 回执超时")))?
+                    .map_err(|_| missing("企业微信发送期间长连接断开".into()))?
+            };
+            match response_code(&frame) {
+                Some(0) => return Ok(frame["body"].clone()),
+                Some(WECOM_ERR_COMMAND_CONFLICT) if attempt < WECOM_CONFLICT_MAX_RETRIES => {
+                    let backoff = WECOM_CONFLICT_RETRY_BASE
+                        .saturating_mul(1u32 << attempt)
+                        .min(Duration::from_secs(2));
+                    eprintln!(
+                        "[im/wecom] command conflict (errcode=6000), retrying cmd={cmd} req_id={req_id} attempt={}",
+                        attempt + 1
+                    );
+                    tokio::time::sleep(backoff).await;
+                    continue;
+                }
+                Some(code) => {
+                    return Err(SendFailure::Rejected(format!(
+                        "企业微信 {cmd} 失败 (errcode={code})"
+                    )))
+                }
+                None => return Err(missing(format!("企业微信 {cmd} 回执缺少状态码"))),
+            }
+        }
+
+        Err(SendFailure::Rejected(format!(
+            "企业微信 {cmd} 失败 (errcode={WECOM_ERR_COMMAND_CONFLICT})"
+        )))
+    }
+
+    async fn upload_media(&self, kind: &str, name: &str, bytes: &[u8]) -> Result<String, String> {
+        let chunks = bytes.chunks(MEDIA_CHUNK_SIZE);
+        if !(1..=100).contains(&chunks.len()) {
+            return Err("企业微信附件为空或超过分片上限".into());
+        }
+        let init = self.request("aibot_upload_media_init", &new_req_id("init"), json!({
+            "type":kind, "filename":name, "total_size":bytes.len(), "total_chunks":chunks.len(),
+            "md5":super::wechat::media_md5_hex(bytes)
+        })).await?;
+        let upload_id = init["upload_id"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("企业微信上传初始化未返回 upload_id")?;
+        for (index, chunk) in chunks.enumerate() {
+            self.request(
+                "aibot_upload_media_chunk",
+                &new_req_id("chunk"),
+                json!({
+                    "upload_id":upload_id, "chunk_index":index,
+                    "base64_data":base64::engine::general_purpose::STANDARD.encode(chunk)
+                }),
+            )
+            .await?;
+        }
+        let finish = self
+            .request(
+                "aibot_upload_media_finish",
+                &new_req_id("finish"),
+                json!({"upload_id":upload_id}),
+            )
+            .await?;
+        finish["media_id"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| "企业微信上传完成未返回 media_id".into())
+    }
+
+    fn send_frame(&self, cmd: &str, req_id: &str, body: Value) -> Result<(), String> {
+        let frame = json!({"cmd":cmd, "headers":{"req_id":req_id}, "body":body});
         let guard = self.tx_slot.read();
         let tx = guard
             .as_ref()
@@ -114,46 +266,60 @@ impl WecomOutbound {
             .map_err(|_| "企业微信长连接发送通道已关闭".to_string())
     }
 
-    fn push_chunks(
+    fn reserve_passive<'a>(&self, target: &'a ImOutboundTarget) -> Option<&'a str> {
+        let req_id = target.reply_token.as_deref().filter(|s| !s.is_empty())?;
+        let mut requests = self.passive_requests.lock();
+        if !requests.is_available(req_id) {
+            return None;
+        }
+        requests.consume(req_id);
+        Some(req_id)
+    }
+
+    async fn push_chunks(
         &self,
         target: &ImOutboundTarget,
         chunks: impl IntoIterator<Item = String>,
     ) -> Result<(), String> {
         for chunk in chunks {
-            self.send_frame(json!({
-                "cmd": "aibot_send_msg",
-                "headers": { "req_id": new_req_id("push") },
-                "body": {
+            self.request(
+                "aibot_send_msg",
+                &new_req_id("push"),
+                json!({
                     "chatid": target.chat_id,
                     "chat_type": if target.is_group { 2 } else { 1 },
                     "msgtype": "markdown",
                     "markdown": { "content": chunk }
-                }
-            }))?;
+                }),
+            )
+            .await?;
         }
         Ok(())
     }
 
-    fn send_stream_chunk(
+    async fn send_preview(
         &self,
         req_id: &str,
-        stream_id: &str,
+        handle: &mut StreamHandle,
         content: &str,
-        finish: bool,
-    ) -> Result<(), String> {
-        self.send_frame(json!({
-            "cmd": "aibot_respond_msg",
-            "headers": { "req_id": req_id },
-            "body": {
-                "msgtype": "stream",
-                "stream": {
-                    "id": stream_id,
-                    "content": content,
-                    "finish": finish,
-                }
+    ) -> Result<(), SendFailure> {
+        if handle.draft_id == PREVIEW_ACK_MISSING {
+            return Ok(());
+        }
+        let body = stream_body(&handle.platform_id, content, false);
+        match self.request("aibot_respond_msg", req_id, body).await {
+            Ok(_) => Ok(()),
+            Err(error @ SendFailure::Unconfirmed(_)) => {
+                handle.draft_id = PREVIEW_ACK_MISSING;
+                Err(error)
             }
-        }))
+            Err(error) => Err(error),
+        }
     }
+}
+
+fn stream_body(stream_id: &str, content: &str, finish: bool) -> Value {
+    json!({"msgtype":"stream","stream":{"id":stream_id, "content":content, "finish":finish}})
 }
 
 impl ImOutboundClient for WecomOutbound {
@@ -170,15 +336,18 @@ impl ImOutboundClient for WecomOutbound {
             let formatted = flatten_markdown_tables(text);
             let chunks = split_markdown_chunks(&formatted, ImPlatform::Wecom.max_text_chars());
             let mut chunks = chunks.into_iter().peekable();
-            if let Some(req_id) = target.reply_token.as_deref().filter(|s| !s.is_empty()) {
-                let mut requests = self.passive_requests.lock();
-                if let Some(first) = chunks.peek().filter(|_| requests.is_available(req_id)) {
-                    self.send_stream_chunk(req_id, &new_req_id("stream"), first, true)?;
-                    requests.consume(req_id);
-                    let _ = chunks.next();
+            if let Some(first) = chunks.peek() {
+                if let Some(req_id) = self.reserve_passive(target) {
+                    self.request(
+                        "aibot_respond_msg",
+                        req_id,
+                        stream_body(&new_req_id("stream"), first, true),
+                    )
+                    .await?;
+                    chunks.next();
                 }
             }
-            self.push_chunks(target, chunks)
+            self.push_chunks(target, chunks).await
         })
     }
 
@@ -194,6 +363,41 @@ impl ImOutboundClient for WecomOutbound {
                 target,
                 split_markdown_chunks(&formatted, ImPlatform::Wecom.max_text_chars()),
             )
+            .await
+        })
+    }
+
+    fn send_media_file<'a>(
+        &'a self,
+        target: &'a ImOutboundTarget,
+        path: &'a Path,
+        caption: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let name = path
+                .file_name()
+                .ok_or("企业微信附件缺少文件名")?
+                .to_string_lossy();
+            let bytes = read_local_media(path, IM_MAX_ATTACHMENT_BYTES).await?;
+            let kind = match super::media_mime(path, &bytes).as_str() {
+                "image/jpeg" | "image/png" | "image/gif" => "image",
+                "video/mp4" => "video",
+                "audio/amr" => "voice",
+                _ => "file",
+            };
+            let media_id = self.upload_media(kind, &name, &bytes).await?;
+            let mut body = json!({"msgtype":kind, (kind):{"media_id":media_id}});
+            if let Some(req_id) = self.reserve_passive(target) {
+                self.request("aibot_respond_msg", req_id, body).await?;
+            } else {
+                body["chatid"] = json!(target.chat_id);
+                self.request("aibot_send_msg", &new_req_id("media"), body)
+                    .await?;
+            }
+            if let Some(caption) = caption.filter(|text| !text.trim().is_empty()) {
+                self.send_text(target, caption).await?;
+            }
+            Ok(())
         })
     }
 
@@ -211,19 +415,9 @@ impl ImOutboundClient for WecomOutbound {
                 .send()
                 .await
                 .map_err(|e| format!("企业微信附件下载失败: {}", e.without_url()))?;
-            if !resp.status().is_success() {
-                return Err(format!("企业微信附件下载失败 (HTTP {})", resp.status()));
-            }
-            let mut bytes = read_response_bytes_limited(resp, IM_MAX_ATTACHMENT_BYTES).await?;
-            if let Some(key) = pending.aes_key.as_deref() {
-                decrypt_wecom_media(&mut bytes, key)?;
-            }
-            let saved = save_inbox_media(inbox_dir, &pending.file_name, &bytes).await?;
-            Ok(Some(ImInboundAttachment {
-                file_name: pending.file_name.clone(),
-                local_path: saved.to_string_lossy().into_owned(),
-                mime_type: pending.mime_type.clone(),
-            }))
+            save_wecom_download(resp, pending, inbox_dir)
+                .await
+                .map(Some)
         })
     }
 
@@ -236,20 +430,31 @@ impl ImOutboundClient for WecomOutbound {
             let Some(req_id) = target.reply_token.as_deref().filter(|s| !s.is_empty()) else {
                 return Ok(None);
             };
-            let stream_id = new_req_id("stream");
+            {
+                let mut requests = self.passive_requests.lock();
+                if !requests.is_available(req_id) {
+                    return Ok(None);
+                }
+                requests.start_stream(req_id);
+            }
+            let mut handle = StreamHandle {
+                platform_id: new_req_id("stream"),
+                draft_id: 0,
+                ..Default::default()
+            };
             let formatted = flatten_markdown_tables(initial_text);
             let content = &formatted[..formatted.floor_char_boundary(STREAM_MAX_BYTES)];
-            let mut requests = self.passive_requests.lock();
-            if !requests.is_available(req_id) {
-                return Ok(None);
+            if let Err(SendFailure::Rejected(error)) =
+                self.send_preview(req_id, &mut handle, content).await
+            {
+                let mut requests = self.passive_requests.lock();
+                requests.streaming.remove(req_id);
+                requests.consume(req_id);
+                return Err(error);
             }
-            self.send_stream_chunk(req_id, &stream_id, content, false)?;
-            requests.start_stream(req_id);
-            Ok(Some(StreamHandle {
-                platform_id: stream_id,
-                draft_id: 0,
-                used_fallback_message: false,
-            }))
+            // An unconfirmed preview may already be visible. Retain the stream
+            // so final delivery edits that message instead of creating a second.
+            Ok(Some(handle))
         })
     }
 
@@ -265,7 +470,9 @@ impl ImOutboundClient for WecomOutbound {
             };
             let formatted = flatten_markdown_tables(full_text);
             let preview = &formatted[..formatted.floor_char_boundary(STREAM_MAX_BYTES)];
-            self.send_stream_chunk(req_id, &handle.platform_id, preview, false)
+            self.send_preview(req_id, handle, preview)
+                .await
+                .map_err(String::from)
         })
     }
 
@@ -286,17 +493,96 @@ impl ImOutboundClient for WecomOutbound {
                     // frame cannot be queued after a disconnect.
                     requests.streaming.remove(req_id);
                     requests.consume(req_id);
-                    self.send_stream_chunk(req_id, &handle.platform_id, first, true)?;
                 }
+                let body = stream_body(&handle.platform_id, first, true);
+                let result = if handle.draft_id == PREVIEW_ACK_MISSING {
+                    // Do not bind a late preview receipt to the final frame.
+                    self.send_frame("aibot_respond_msg", req_id, body)?;
+                    Err(super::uncertain_delivery(
+                        "企业微信预览回执缺失，无法确认流式收尾",
+                    ))
+                } else {
+                    self.request("aibot_respond_msg", req_id, body).await?;
+                    Ok(())
+                };
                 self.push_chunks(
                     target,
                     split_markdown_chunks(overflow, ImPlatform::Wecom.max_text_chars()),
                 )
+                .await?;
+                result
             } else {
                 self.send_text(target, final_text).await
             }
         })
     }
+}
+
+async fn save_wecom_download(
+    resp: reqwest::Response,
+    pending: &ImPendingAttachment,
+    inbox_dir: &Path,
+) -> Result<ImInboundAttachment, String> {
+    if !resp.status().is_success() {
+        return Err(format!("企业微信附件下载失败 (HTTP {})", resp.status()));
+    }
+    // The standard file callback contains only url and aeskey. The CDN
+    // identifies the original document in its Content-Disposition header.
+    let mut file_name = pending.file_name.clone();
+    if pending.kind == "file" && file_name.ends_with(".bin") {
+        if let Some(name) = resp
+            .headers()
+            .get(reqwest::header::CONTENT_DISPOSITION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(wecom_download_name)
+        {
+            file_name = name;
+        }
+    }
+    // The size limit applies to plaintext. WeCom pads to a 32-byte boundary.
+    let limit = IM_MAX_ATTACHMENT_BYTES + if pending.aes_key.is_some() { 32 } else { 0 };
+    let mut bytes = read_response_bytes_limited(resp, limit).await?;
+    if let Some(key) = pending.aes_key.as_deref() {
+        decrypt_wecom_media(&mut bytes, key)?;
+    }
+    save_inbound_file(inbox_dir, &file_name, pending.mime_type.as_deref(), &bytes).await
+}
+
+fn wecom_download_name(disposition: &str) -> Option<String> {
+    let mut fallback = None;
+    for (key, value) in disposition
+        .split(';')
+        .filter_map(|part| part.trim().split_once('='))
+    {
+        let extended = key.trim().eq_ignore_ascii_case("filename*");
+        let mut value = value.trim().trim_matches('"');
+        if extended {
+            let Some((charset, encoded)) = value.split_once("''") else {
+                continue;
+            };
+            if !charset.eq_ignore_ascii_case("utf-8") {
+                continue;
+            }
+            value = encoded;
+        } else if !key.trim().eq_ignore_ascii_case("filename") {
+            continue;
+        }
+        let Ok(decoded) = percent_encoding::percent_decode_str(value).decode_utf8() else {
+            continue;
+        };
+        let name = decoded.trim();
+        if matches!(name, "" | "." | "..")
+            || name.contains(['/', '\\'])
+            || name.chars().any(char::is_control)
+        {
+            continue;
+        }
+        if extended {
+            return Some(name.to_owned());
+        }
+        fallback = Some(name.to_owned());
+    }
+    fallback
 }
 
 fn validate_wecom_attachment_url(raw: &str) -> Result<reqwest::Url, String> {
@@ -392,7 +678,10 @@ pub async fn test_connection(secrets: &ImChannelSecrets) -> ImTestResult {
     let secret = secrets.secret.as_deref().unwrap_or("").trim();
     let result = async {
         let mut stream = connect_wss(WECOM_WSS_URL).await?;
-        subscribe(&mut stream, bot_id, secret).await
+        let res = subscribe(&mut stream, bot_id, secret).await;
+        // 企微单个 Bot 仅允许一条活跃长连接：测试完立刻发 Close 释放名额，避免随后建真实连接撞车。
+        let _ = stream.close(None).await;
+        res
     }
     .await;
     match result {
@@ -428,10 +717,7 @@ pub fn spawn(
         .unwrap_or("")
         .trim()
         .to_string();
-    let outbound = Arc::new(WecomOutbound {
-        tx_slot: RwLock::new(None),
-        passive_requests: Mutex::default(),
-    });
+    let outbound = Arc::new(WecomOutbound::default());
     let channel_id = ctx.config.id.clone();
     let runner_out = Arc::clone(&outbound);
 
@@ -462,6 +748,7 @@ pub fn spawn(
             )
             .await;
             *runner_out.tx_slot.write() = None;
+            runner_out.pending_acks.lock().clear();
             runner_out.passive_requests.lock().clear_streams();
             match res {
                 Ok(()) => break,
@@ -565,8 +852,19 @@ async fn run_wecom_session(
                             .and_then(Value::as_str)
                             .unwrap_or("");
                         let code = response_code(&frame);
-                        if matches!(cmd, "ping" | "pong") || (req_id.starts_with("ping_") && code.is_some()) {
+                        if !cmd.ends_with("_callback") && outbound.accept_ack(req_id, &frame) {
+                            continue;
+                        }
+                        if matches!(cmd, "ping" | "pong") || (req_id.starts_with("ping_") && code == Some(0)) {
                             last_pong = Instant::now();
+                        }
+                        if is_wecom_disconnected_event(&frame) {
+                            // 已被其他终端顶下线：适当拉大重连退避，避免两端每秒互踢死循环。
+                            *attempt = (*attempt).max(3);
+                            let _ = ws_stream.close(None).await;
+                            return Err(
+                                "企业微信长连接已被其他终端顶替下线，将稍后自动重连".into(),
+                            );
                         }
                         if let Some(code) = code.filter(|&code| code != 0) {
                             eprintln!(
@@ -592,6 +890,22 @@ async fn run_wecom_session(
             }
         }
     }
+}
+
+fn is_wecom_disconnected_event(frame: &Value) -> bool {
+    if frame.get("cmd").and_then(Value::as_str) != Some("aibot_event_callback") {
+        return false;
+    }
+    let event = frame.pointer("/body/event");
+    let event_type = event
+        .and_then(|value| {
+            value
+                .get("eventtype")
+                .and_then(Value::as_str)
+                .or_else(|| value.as_str())
+        })
+        .unwrap_or("");
+    event_type == "disconnected_event"
 }
 
 fn wecom_media(message: &Value, kind: &str, fallback_name: String) -> Option<ImPendingAttachment> {
@@ -655,34 +969,7 @@ fn decrypt_wecom_media(bytes: &mut Vec<u8>, aes_key: &str) -> Result<(), String>
     Ok(())
 }
 
-pub fn parse_wecom_callback(channel_id: &str, frame: &Value) -> Option<ImInboundMessage> {
-    let req_id = frame
-        .pointer("/headers/req_id")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let body = frame.get("body")?;
-    let msg_id = body
-        .get("msgid")
-        .and_then(Value::as_str)
-        .unwrap_or(&req_id)
-        .to_string();
-    let sender_id = body
-        .pointer("/from/userid")
-        .and_then(Value::as_str)?
-        .to_string();
-    let chat_type = body
-        .get("chattype")
-        .and_then(Value::as_str)
-        .unwrap_or("single");
-    let is_group = chat_type == "group";
-    let chat_id = body
-        .get("chatid")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&sender_id)
-        .to_string();
-
+fn wecom_content(body: &Value, msg_id: &str) -> (String, Vec<ImPendingAttachment>) {
     let msgtype = body
         .get("msgtype")
         .and_then(Value::as_str)
@@ -730,6 +1017,31 @@ pub fn parse_wecom_callback(channel_id: &str, frame: &Value) -> Option<ImInbound
         }
         _ => String::new(),
     };
+    (text, pending_attachments)
+}
+
+pub fn parse_wecom_callback(channel_id: &str, frame: &Value) -> Option<ImInboundMessage> {
+    let id = |value: &Value| {
+        value
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let req_id = id(&frame["headers"]["req_id"]);
+    let body = frame.get("body")?;
+    let msg_id = id(&body["msgid"]).or_else(|| req_id.clone())?;
+    let sender_id = id(&body["from"]["userid"])?;
+    let is_group = body["chattype"] == "group";
+    // A missing group destination must never route into the sender's private conversation.
+    let chat_id = match id(&body["chatid"]) {
+        Some(id) => id,
+        None if !is_group => sender_id.clone(),
+        None => return None,
+    };
+
+    let (text, mut pending_attachments) = wecom_content(body, &msg_id);
+    let msgtype = body["msgtype"].as_str().unwrap_or("text");
     if text.is_empty() && pending_attachments.is_empty() && !(is_group && msgtype == "text") {
         return None;
     }
@@ -738,19 +1050,29 @@ pub fn parse_wecom_callback(channel_id: &str, frame: &Value) -> Option<ImInbound
         .into_iter()
         .find_map(|key| {
             let quote = body.get(key)?;
-            let text = [
+            let (quoted, media) = wecom_content(quote, &msg_id);
+            let quoted_text = [
                 quote.as_str(),
-                quote.pointer("/text/content").and_then(Value::as_str),
+                Some(quoted.as_str()),
                 quote["text"].as_str(),
                 quote["content"].as_str(),
             ]
             .into_iter()
             .flatten()
             .map(str::trim)
-            .find(|text| !text.is_empty())?;
+            .find(|text| !text.is_empty())
+            .or_else(|| match quote["msgtype"].as_str()? {
+                "image" | "mixed" => Some("[图片]"),
+                "file" => Some("[文件]"),
+                "video" => Some("[视频]"),
+                _ => None,
+            })?;
+            if !text.trim().is_empty() && pending_attachments.is_empty() {
+                pending_attachments = media;
+            }
             let sender = quote.pointer("/from/userid").and_then(Value::as_str);
             Some((
-                Some(text.chars().take(1200).collect()),
+                Some(quoted_text.chars().take(1200).collect()),
                 sender.map(str::to_owned),
             ))
         })
@@ -774,7 +1096,7 @@ pub fn parse_wecom_callback(channel_id: &str, frame: &Value) -> Option<ImInbound
         sender_name: None,
         text,
         attachments: Vec::new(),
-        reply_token: (!req_id.is_empty()).then_some(req_id),
+        reply_token: req_id,
         action_payload: None,
     })
 }
@@ -782,6 +1104,27 @@ pub fn parse_wecom_callback(channel_id: &str, frame: &Value) -> Option<ImInbound
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wecom_group_callbacks_require_a_group_route_and_a_stable_id() {
+        let mut frame = json!({
+            "headers": { "req_id": "req_987" },
+            "body": {
+                "msgid": "", "chattype": "group", "from": {"userid": "alice"},
+                "msgtype": "text", "text": {"content": "群内问题"}
+            }
+        });
+        assert!(parse_wecom_callback("im_wc", &frame).is_none());
+        frame["body"]["chatid"] = json!("group_id");
+        let msg = parse_wecom_callback("im_wc", &frame).unwrap();
+        assert_eq!(msg.chat_id, "group_id");
+        assert_eq!(msg.platform_message_id, "req_987");
+        frame["headers"]["req_id"] = json!(" ");
+        assert!(parse_wecom_callback("im_wc", &frame).is_none());
+        frame["body"]["msgid"] = json!("msg_123");
+        frame["body"]["from"]["userid"] = json!("");
+        assert!(parse_wecom_callback("im_wc", &frame).is_none());
+    }
 
     #[test]
     fn parses_wecom_aibot_msg_callback_text_and_req_id() {
@@ -814,15 +1157,107 @@ mod tests {
         }
     }
     #[test]
-    fn decrypts_wecom_cbc_media_with_padded_and_unpadded_keys() {
+    fn wecom_rich_quotes_preserve_voice_files_and_mixed_images() {
+        let mut frame = json!({
+            "headers":{"req_id":"req"},
+            "body":{"msgid":"msg", "from":{"userid":"user"}, "msgtype":"text",
+                "text":{"content":"请总结引用的消息"},
+                "quote":{"msgtype":"voice", "voice":{"content":"语音转写"}}
+            }
+        });
+        let parsed = parse_wecom_callback("im", &frame).unwrap();
+        assert_eq!(parsed.quoted_text.as_deref(), Some("语音转写"));
+        let media = json!({"url":"https://wwcdn.weixin.qq.com/content", "aeskey":"key"});
+        for kind in ["file", "image", "mixed"] {
+            frame["body"]["quote"] = if kind == "mixed" {
+                json!({"msgtype":"mixed","mixed":{"msg_item":[
+                    {"msgtype":"text","text":{"content":"报表"}},
+                    {"msgtype":"image","image":media}
+                ]}})
+            } else {
+                json!({"msgtype":kind,(kind):media})
+            };
+            let parsed = parse_wecom_callback("im", &frame).unwrap();
+            assert_eq!(parsed.text, "请总结引用的消息");
+            assert_eq!(parsed.pending_attachments.len(), 1, "{kind}");
+            assert_eq!(
+                parsed.pending_attachments[0].aes_key.as_deref(),
+                Some("key")
+            );
+            if kind == "mixed" {
+                assert!(parsed.quoted_text.unwrap().contains("报表"));
+            }
+        }
+        frame["body"]["text"]["content"] = json!(" ");
+        assert!(parse_wecom_callback("im", &frame).is_none());
+    }
+
+    #[tokio::test]
+    async fn wecom_file_callback_recovers_the_downloaded_document_name() {
+        let msg = parse_wecom_callback(
+            "im",
+            &json!({"body":{
+                "msgid":"msg","from":{"userid":"user"}, "msgtype":"file",
+                "file":{"url":"https://wwcdn.weixin.qq.com/content"}
+            }}),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let oversized =
+            reqwest::Response::from(http::Response::new(vec![0u8; IM_MAX_ATTACHMENT_BYTES + 1]));
+        assert!(
+            save_wecom_download(oversized, &msg.pending_attachments[0], dir.path())
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        for (header, expected) in [
+            (
+                "attachment; filename=report.csv; filename*=UTF-8''%E5%91%A8%E6%8A%A5.pdf",
+                "周报.pdf",
+            ),
+            (
+                "attachment; filename=\"sales report.xlsx\"",
+                "sales report.xlsx",
+            ),
+            (
+                "attachment; filename*=UTF-8''..%2Fnot-a-file.txt",
+                "wecom_msg.bin",
+            ),
+        ] {
+            let resp = reqwest::Response::from(
+                http::Response::builder()
+                    .header("Content-Disposition", header)
+                    .body("test data")
+                    .unwrap(),
+            );
+            let saved = save_wecom_download(resp, &msg.pending_attachments[0], dir.path())
+                .await
+                .unwrap();
+            assert_eq!(saved.file_name, expected);
+            assert_eq!(
+                Path::new(&saved.local_path).extension(),
+                Path::new(expected).extension()
+            );
+            assert_eq!(std::fs::read(saved.local_path).unwrap(), b"test data");
+        }
+    }
+
+    #[tokio::test]
+    async fn decrypts_wecom_cbc_media_with_padded_and_unpadded_keys() {
         use aes::cipher::BlockEncrypt;
 
         let key = *b"0123456789abcdef0123456789abcdef";
         let encoded_key = base64::engine::general_purpose::STANDARD.encode(key);
         let cipher = Aes256::new_from_slice(&key).unwrap();
+        let png = base64::engine::general_purpose::STANDARD.decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+        ).unwrap();
+        let dir = tempfile::tempdir().unwrap();
         for plain in [
             b"short media".as_slice(),
             b"an exactly 32-byte media payload",
+            png.as_slice(),
         ] {
             let pad = 32 - plain.len() % 32;
             let mut ciphertext = plain.to_vec();
@@ -840,6 +1275,36 @@ mod tests {
                 let mut decrypted = ciphertext.clone();
                 decrypt_wecom_media(&mut decrypted, encoded).unwrap();
                 assert_eq!(decrypted, plain);
+            }
+
+            let kind = if plain == png.as_slice() {
+                "image"
+            } else {
+                "file"
+            };
+            let frame = json!({"body":{
+                "msgid":"msg","from":{"userid":"user"},"msgtype":kind,
+                (kind):{"url":"https://wwcdn.weixin.qq.com/download", "aeskey":encoded_key}
+            }});
+            let event = parse_wecom_callback("im", &frame).unwrap();
+            let resp = reqwest::Response::from(
+                http::Response::builder()
+                    .header(
+                        "Content-Disposition",
+                        "attachment; filename*=UTF-8''%E5%91%A8%E6%8A%A5.txt",
+                    )
+                    .body(ciphertext.clone())
+                    .unwrap(),
+            );
+            let file = save_wecom_download(resp, &event.pending_attachments[0], dir.path())
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read(&file.local_path).unwrap(), plain);
+            if kind == "image" {
+                assert!(file.file_name.ends_with(".png"));
+                assert_eq!(file.mime_type.as_deref(), Some("image/png"));
+            } else {
+                assert_eq!(file.file_name, "周报.txt");
             }
 
             // Changing the preceding block's last byte makes the final pad byte invalid.
@@ -870,12 +1335,325 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_first_reply_chunk_uses_the_passive_request() {
+    async fn wecom_outbound_media_starts_chunk_upload_and_waits_for_ack() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let outbound = WecomOutbound {
             tx_slot: RwLock::new(Some(tx)),
-            passive_requests: Mutex::default(),
+            ..Default::default()
         };
+        let target = ImOutboundTarget {
+            chat_id: "group".into(),
+            thread_id: None,
+            is_group: true,
+            reply_to_message_id: None,
+            reply_token: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("报告.pdf");
+        std::fs::write(&path, b"abc").unwrap();
+        let mut send = outbound.send_media_file(&target, &path, None);
+        let frame = tokio::select! {
+            value = rx.recv() => serde_json::from_str::<Value>(&value.unwrap()).unwrap(),
+            result = &mut send => panic!("media returned before init ack: {result:?}"),
+        };
+        assert_eq!(frame["cmd"], "aibot_upload_media_init");
+        assert_eq!(
+            frame["body"],
+            json!({
+                "type":"file","filename":"报告.pdf","total_size":3,"total_chunks":1,
+                "md5":"900150983cd24fb0d6963f7d28e17f72"
+            })
+        );
+        assert!(!outbound.accept_ack("wrong-request", &json!({"errcode":0})));
+        assert!(outbound.accept_ack(
+            frame["headers"]["req_id"].as_str().unwrap(),
+            &json!({"errcode":42})
+        ));
+        assert!(send.await.unwrap_err().contains("errcode=42"));
+        assert!(outbound.pending_acks.lock().is_empty());
+        assert!(rx.try_recv().is_err());
+
+        let mut pending = Box::pin(outbound.request("mock", "canceled", json!({})));
+        tokio::select! {
+            value = rx.recv() => assert!(value.is_some()),
+            result = &mut pending => panic!("unexpected early receipt: {result:?}"),
+        };
+        drop(pending);
+        assert!(outbound.pending_acks.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn wecom_sends_media_only_after_all_chunks_and_checks_the_final_receipt() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let outbound = WecomOutbound {
+            tx_slot: RwLock::new(Some(tx)),
+            ..Default::default()
+        };
+        let target = ImOutboundTarget {
+            chat_id: "group".into(),
+            thread_id: None,
+            is_group: true,
+            reply_to_message_id: None,
+            reply_token: Some("inbound".into()),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        for (filename, kind, passive) in [("图.PNG", "image", true), ("表格.xlsx", "file", false)]
+        {
+            let path = dir.path().join(filename);
+            let mut bytes = vec![12u8; MEDIA_CHUNK_SIZE + 1];
+            if kind == "image" {
+                bytes[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+            }
+            std::fs::write(&path, &bytes).unwrap();
+            let mut send = outbound.send_media_file(&target, &path, None);
+            for step in 0..5 {
+                let frame = tokio::select! {
+                    value = rx.recv() => serde_json::from_str::<Value>(&value.unwrap()).unwrap(),
+                    result = &mut send => panic!("missing step {step}: {result:?}"),
+                };
+                let req = frame["headers"]["req_id"].as_str().unwrap();
+                let body = &frame["body"];
+                let ack = match step {
+                    0 => {
+                        assert_eq!(frame["cmd"], "aibot_upload_media_init");
+                        assert_eq!(body["type"], kind);
+                        assert_eq!(body["filename"], filename);
+                        assert_eq!(body["total_chunks"], 2);
+                        json!({"errcode":0,"body":{"upload_id":"upload"}})
+                    }
+                    1 | 2 => {
+                        assert_eq!(frame["cmd"], "aibot_upload_media_chunk");
+                        assert_eq!(body["chunk_index"], step - 1);
+                        assert_eq!(body["upload_id"], "upload");
+                        let decoded = base64::engine::general_purpose::STANDARD
+                            .decode(body["base64_data"].as_str().unwrap())
+                            .unwrap();
+                        assert_eq!(
+                            decoded,
+                            bytes.chunks(MEDIA_CHUNK_SIZE).nth(step - 1).unwrap()
+                        );
+                        json!({"errcode":0})
+                    }
+                    3 => {
+                        assert_eq!(frame["cmd"], "aibot_upload_media_finish");
+                        assert_eq!(body["upload_id"], "upload");
+                        json!({"errcode":0,"body":{"media_id":"uploaded"}})
+                    }
+                    _ => {
+                        assert_eq!(body["msgtype"], kind);
+                        assert_eq!(body[kind]["media_id"], "uploaded");
+                        if passive {
+                            assert_eq!(req, "inbound");
+                            assert_eq!(frame["cmd"], "aibot_respond_msg");
+                            json!({"errcode":0})
+                        } else {
+                            assert_eq!(frame["cmd"], "aibot_send_msg");
+                            assert_eq!(body["chatid"], "group");
+                            json!({"errcode":66})
+                        }
+                    }
+                };
+                assert!(rx.try_recv().is_err());
+                assert!(outbound.accept_ack(req, &ack));
+            }
+            let result = send.await;
+            if passive {
+                result.unwrap();
+            } else {
+                assert!(result.unwrap_err().contains("errcode=66"));
+            }
+            assert!(outbound.pending_acks.lock().is_empty());
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn wecom_passive_and_active_text_wait_for_the_matching_receipt() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let outbound = WecomOutbound {
+            tx_slot: RwLock::new(Some(tx)),
+            ..Default::default()
+        };
+        let target = ImOutboundTarget {
+            chat_id: "group".into(),
+            is_group: true,
+            thread_id: None,
+            reply_to_message_id: None,
+            reply_token: Some("incoming".into()),
+        };
+        let text = "x".repeat(ImPlatform::Wecom.max_text_chars() + 1);
+        for (kind, mut send) in [
+            ("aibot_respond_msg", outbound.send_text(&target, &text)),
+            ("aibot_send_msg", outbound.send_text(&target, &text)),
+            (
+                "aibot_send_msg",
+                outbound.send_approval_prompt(&target, "approve?", &[]),
+            ),
+        ] {
+            let frame = tokio::select! {
+                value = rx.recv() => serde_json::from_str::<Value>(&value.unwrap()).unwrap(),
+                result = &mut send => panic!("text completed before server receipt: {result:?}"),
+            };
+            assert_eq!(frame["cmd"], kind);
+            assert!(rx.try_recv().is_err());
+            assert!(!outbound.accept_ack("unrelated", &json!({"errcode":0})));
+            assert!(outbound.accept_ack(
+                frame["headers"]["req_id"].as_str().unwrap(),
+                &json!({"errcode":42})
+            ));
+            assert!(send.await.unwrap_err().contains("errcode=42"));
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wecom_unknown_receipts_stop_retries_and_drop_pending_requests() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let outbound = WecomOutbound {
+            tx_slot: RwLock::new(Some(tx)),
+            ..Default::default()
+        };
+        let target = ImOutboundTarget {
+            chat_id: "user".into(),
+            is_group: false,
+            thread_id: None,
+            reply_to_message_id: None,
+            reply_token: None,
+        };
+        for cause in ["timeout", "disconnected", "malformed"] {
+            let mut send = outbound.send_text(&target, "private contents");
+            let frame = tokio::select! {
+                value = rx.recv() => serde_json::from_str::<Value>(&value.unwrap()).unwrap(),
+                result = &mut send => panic!("missing server receipt: {result:?}"),
+            };
+            let req = frame["headers"]["req_id"].as_str().unwrap();
+            match cause {
+                "disconnected" => outbound.pending_acks.lock().clear(),
+                "malformed" => {
+                    assert!(outbound.accept_ack(req, &json!({"errmsg":"private contents"})))
+                }
+                _ => {}
+            }
+            let error = send.await.unwrap_err();
+            assert!(super::super::is_uncertain_delivery(&error));
+            assert!(!error.contains("private contents"));
+            assert!(outbound.pending_acks.lock().is_empty());
+            assert!(!outbound.accept_ack(req, &json!({"errcode":0})));
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wecom_stream_waits_for_receipts_without_replaying_an_uncertain_final_frame() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let outbound = WecomOutbound {
+            tx_slot: RwLock::new(Some(tx)),
+            ..Default::default()
+        };
+        let target = ImOutboundTarget {
+            chat_id: "group".into(),
+            is_group: true,
+            thread_id: None,
+            reply_to_message_id: None,
+            reply_token: Some("incoming".into()),
+        };
+        let mut start = outbound.start_stream(&target, "thinking");
+        let first = tokio::select! {
+            value = rx.recv() => serde_json::from_str::<Value>(&value.unwrap()).unwrap(),
+            _ = &mut start => panic!("stream opened before server receipt"),
+        };
+        assert!(outbound.accept_ack("incoming", &json!({"errcode":0})));
+        let mut handle = start.await.unwrap().unwrap();
+        let mut update = outbound.update_stream(&target, &mut handle, "preview");
+        let preview = tokio::select! {
+            value = rx.recv() => serde_json::from_str::<Value>(&value.unwrap()).unwrap(),
+            _ = &mut update => panic!("stream preview completed before server receipt"),
+        };
+        assert_eq!(
+            first["body"]["stream"]["id"],
+            preview["body"]["stream"]["id"]
+        );
+        assert!(outbound.accept_ack("incoming", &json!({"errcode":0})));
+        update.await.unwrap();
+        let result = outbound.finish_stream(&target, handle, "final").await;
+        assert!(super::super::is_uncertain_delivery(&result.unwrap_err()));
+        let final_frame: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(final_frame["body"]["stream"]["finish"], true);
+        assert_eq!(
+            first["body"]["stream"]["id"],
+            final_frame["body"]["stream"]["id"]
+        );
+        assert!(!outbound.accept_ack("incoming", &json!({"errcode":0})));
+        assert!(rx.try_recv().is_err());
+    }
+
+    fn acknowledged_outbound() -> (Arc<WecomOutbound>, mpsc::UnboundedReceiver<String>) {
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let (capture, frames) = mpsc::unbounded_channel();
+        let outbound = Arc::new(WecomOutbound {
+            tx_slot: RwLock::new(Some(tx)),
+            ..Default::default()
+        });
+        let weak = Arc::downgrade(&outbound);
+        tokio::spawn(async move {
+            while let Some(payload) = rx.recv().await {
+                let frame: Value = serde_json::from_str(&payload).unwrap();
+                capture.send(payload).unwrap();
+                let req = frame["headers"]["req_id"].as_str().unwrap();
+                assert!(weak
+                    .upgrade()
+                    .unwrap()
+                    .accept_ack(req, &json!({"errcode":0})));
+            }
+        });
+        (outbound, frames)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wecom_late_preview_ack_cannot_confirm_the_final_frame() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let outbound = WecomOutbound {
+            tx_slot: RwLock::new(Some(tx)),
+            ..Default::default()
+        };
+        let target = ImOutboundTarget {
+            chat_id: "group".into(),
+            is_group: true,
+            thread_id: None,
+            reply_to_message_id: None,
+            reply_token: Some("incoming".into()),
+        };
+        let mut handle = outbound
+            .start_stream(&target, "thinking")
+            .await
+            .unwrap()
+            .unwrap();
+        let start: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert!(outbound.pending_acks.lock().is_empty());
+        outbound
+            .update_stream(&target, &mut handle, "stale")
+            .await
+            .unwrap();
+        assert!(rx.try_recv().is_err());
+        assert!(outbound
+            .finish_stream(&target, handle, "done")
+            .await
+            .is_err());
+        let finish: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(
+            finish["body"]["stream"]["id"],
+            start["body"]["stream"]["id"]
+        );
+        assert_eq!(finish["body"]["stream"]["content"], "done");
+        assert_eq!(finish["body"]["stream"]["finish"], true);
+        assert!(!outbound.accept_ack("incoming", &json!({"errcode":0})));
+        assert!(rx.try_recv().is_err());
+        assert!(outbound.pending_acks.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_first_reply_chunk_uses_the_passive_request() {
+        let (outbound, mut rx) = acknowledged_outbound();
         let mut target = ImOutboundTarget {
             chat_id: "group".into(),
             thread_id: None,
@@ -962,11 +1740,7 @@ mod tests {
 
     #[tokio::test]
     async fn active_streams_remain_reserved_when_old_consumed_requests_are_evicted() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let outbound = WecomOutbound {
-            tx_slot: RwLock::new(Some(tx)),
-            passive_requests: Mutex::default(),
-        };
+        let (outbound, mut rx) = acknowledged_outbound();
         let active = ImOutboundTarget {
             chat_id: "recipient".into(),
             thread_id: None,
@@ -1005,11 +1779,7 @@ mod tests {
 
     #[tokio::test]
     async fn pushed_and_streamed_messages_flatten_wide_tables() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let outbound = WecomOutbound {
-            tx_slot: RwLock::new(Some(tx)),
-            passive_requests: Mutex::default(),
-        };
+        let (outbound, mut rx) = acknowledged_outbound();
         let mut target = ImOutboundTarget {
             chat_id: "recipient".into(),
             thread_id: None,
@@ -1107,5 +1877,112 @@ mod tests {
         assert_eq!(requests.streaming.len(), STREAMING_REQ_ID_CAPACITY);
         requests.clear_streams();
         assert!(requests.streaming.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wecom_request_retries_errcode_6000_conflict_and_serializes_concurrent_calls() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let outbound = Arc::new(WecomOutbound {
+            tx_slot: RwLock::new(Some(tx)),
+            ..Default::default()
+        });
+
+        let out_server = Arc::clone(&outbound);
+        let server = tokio::spawn(async move {
+            // 第一条请求连续两次遇 6000 冲突，第三次成功；期间第二条并发请求必须等待串行锁，不提前发出。
+            let mut attempts = 0usize;
+            while let Some(raw) = rx.recv().await {
+                let frame: Value = serde_json::from_str(&raw).unwrap();
+                let req_id = frame["headers"]["req_id"].as_str().unwrap().to_string();
+                if req_id == "req_first" {
+                    attempts += 1;
+                    let code = if attempts <= 2 { 6000 } else { 0 };
+                    assert!(out_server.accept_ack(
+                        &req_id,
+                        &json!({ "headers": { "req_id": req_id }, "errcode": code, "body": { "attempt": attempts } })
+                    ));
+                } else {
+                    assert_eq!(req_id, "req_second");
+                    assert_eq!(attempts, 3, "second command must wait until first finishes");
+                    assert!(out_server.accept_ack(
+                        &req_id,
+                        &json!({ "headers": { "req_id": req_id }, "errcode": 0, "body": { "ok": true } })
+                    ));
+                    break;
+                }
+            }
+        });
+
+        let o1 = Arc::clone(&outbound);
+        let o2 = Arc::clone(&outbound);
+        let first = tokio::spawn(async move {
+            o1.request("aibot_send_msg", "req_first", json!({"content": "1"}))
+                .await
+        });
+        // 让出调度确保第一个请求先拿到锁，再发起第二个并发请求。
+        tokio::task::yield_now().await;
+        let second = tokio::spawn(async move {
+            o2.request("aibot_send_msg", "req_second", json!({"content": "2"}))
+                .await
+        });
+
+        let r1 = first.await.unwrap().unwrap();
+        let r2 = second.await.unwrap().unwrap();
+        assert_eq!(r1["attempt"], 3);
+        assert_eq!(r2["ok"], true);
+        server.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wecom_request_stops_after_max_6000_conflict_retries() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let outbound = Arc::new(WecomOutbound {
+            tx_slot: RwLock::new(Some(tx)),
+            ..Default::default()
+        });
+        let out_server = Arc::clone(&outbound);
+        let server = tokio::spawn(async move {
+            let mut count = 0usize;
+            while let Some(raw) = rx.recv().await {
+                let frame: Value = serde_json::from_str(&raw).unwrap();
+                let req_id = frame["headers"]["req_id"].as_str().unwrap();
+                count += 1;
+                assert!(out_server.accept_ack(
+                    req_id,
+                    &json!({ "headers": { "req_id": req_id }, "errcode": 6000 })
+                ));
+                if count > WECOM_CONFLICT_MAX_RETRIES {
+                    break;
+                }
+            }
+            count
+        });
+
+        let err = outbound
+            .request("aibot_send_msg", "req_conflict", json!({}))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SendFailure::Rejected(msg) if msg.contains("errcode=6000")));
+        assert_eq!(server.await.unwrap(), WECOM_CONFLICT_MAX_RETRIES + 1);
+    }
+
+    #[test]
+    fn detects_wecom_disconnected_event_callback() {
+        assert!(is_wecom_disconnected_event(&json!({
+            "cmd": "aibot_event_callback",
+            "body": { "event": { "eventtype": "disconnected_event" } }
+        })));
+        assert!(is_wecom_disconnected_event(&json!({
+            "cmd": "aibot_event_callback",
+            "body": { "event": "disconnected_event" }
+        })));
+        assert!(!is_wecom_disconnected_event(&json!({
+            "cmd": "aibot_event_callback",
+            "body": { "event": { "eventtype": "enter_chat" } }
+        })));
+        assert!(!is_wecom_disconnected_event(&json!({
+            "cmd": "aibot_msg_callback",
+            "body": { "event": { "eventtype": "disconnected_event" } }
+        })));
     }
 }

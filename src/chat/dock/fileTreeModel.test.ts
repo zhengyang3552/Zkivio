@@ -95,6 +95,28 @@ describe('applyListResponse', () => {
     expect(pruned['a/c.ts']).toBeUndefined()
   })
 
+  it('applies several directories without mutating the cached tree or retaining a replaced subtree', () => {
+    const root = [entry('x', 'dir'), entry('y', 'dir')]
+    const children = [
+      { path: 'x', entries: [entry('x/sub', 'dir')] },
+      { path: 'x/sub', entries: [entry('x/sub/file.ts')] },
+      { path: 'y', entries: [entry('y/index.ts')] },
+    ]
+    const initial = applyListResponse(nodesWithRoot(), ROOT_PATH, root, children)
+    expect(initial['x/sub/file.ts']).toBeDefined()
+    expect(applyListResponse(initial, ROOT_PATH, root, children)).toBe(initial)
+    const changed = applyListResponse(initial, ROOT_PATH, root, [
+      { path: 'x', entries: [entry('x/sub')] },
+      children[1],
+      { path: 'y', entries: [entry('y/index.ts', 'file', true)] },
+    ])
+    expect(changed['x/sub'].kind).toBe('file')
+    expect(changed['x/sub/file.ts']).toBeUndefined()
+    expect(changed['y/index.ts'].hidden).toBe(true)
+    expect(initial['x/sub/file.ts']).toBeDefined()
+    expect(initial['y/index.ts'].hidden).toBe(false)
+  })
+
   it('recreates the node when kind changes (file became dir)', () => {
     let nodes = applyListResponse(nodesWithRoot(), ROOT_PATH, [entry('x')])
     nodes = applyListResponse(nodes, ROOT_PATH, [entry('x', 'dir')])

@@ -1,4 +1,7 @@
 // @vitest-environment jsdom
+import { api } from '../api/tauri'
+import { preloadEditor } from './editorPreload'
+import { setListScrolling } from './scrollIdle'
 import { openEnvironmentRoute } from './navigation'
 import { invoke as invokeWindow, invokeEntity as invoke, listen, subscribeChatChannel } from '../api/environmentIpc'
 import { open, save } from '../api/environmentDialog'
@@ -31,11 +34,12 @@ function fixtureHosts(registry: EnvironmentRegistry, ids: string[]) {
   })
 }
 
-function setup(surface: 'desktop' | 'web' = 'desktop') {
+function setup(surface: 'desktop' | 'web' = 'desktop', projectLatency = 0) {
   let aConnected = false
   const calls: Array<{ host: string; folder: unknown }> = []
   const requests: Array<{ host: string; cmd: string; commandId?: string }> = []
   const listeners = new Set<() => void>()
+  const sent: string[] = []
   const frames = new Map<string, (frame: Record<string, unknown>) => void>()
   const noop = () => undefined
   let callbackId = 0
@@ -53,13 +57,26 @@ function setup(surface: 'desktop' | 'web' = 'desktop') {
       prepared: { descriptor: { environmentId: host }, httpBaseUrl: 'https://mock.invalid/' + host },
       invokeRpc: async (cmd: string, args: Record<string, unknown>, options?: { commandId?: string }) => {
         requests.push({ host, cmd, commandId: options?.commandId })
+        if (cmd === 'dock_fs_list') return {
+          entries: [{ path: 'src', kind: 'dir' }], hasMore: false,
+          expanded: (args.expandedPaths as string[] | undefined)?.map(path => ({
+            path, entries: [{ path: path + '/' + host, kind: 'file' }], hasMore: false,
+          })),
+        }
+        if (cmd === 'chat_get_conversations') return { success: true, conversations: [{ id: 'same', title: host }] }
+        if (cmd === 'chat_get_projects' && projectLatency) await new Promise(resolve => setTimeout(resolve, projectLatency))
+        if (cmd === 'chat_get_projects') return { success: true, projects: [{ id: 'same', name: host }] }
+        if (cmd === 'chat_detect_external_agents') return { agents: [{ id: host }] }
+        if (cmd === 'chat_detect_external_agent_models') return { models: [{ id: host, label: host }] }
         if (cmd === 'chat_create_conversation') {
           calls.push({ host, folder: args.folder })
           return { success: true, conversation: { id: 'conv-' + host } }
         }
         return { settings: {}, version: { epoch: host, revision: 1 } }
       },
-      sendFrame: noop,
+      sendFrame: (frame: Record<string, unknown>) => {
+        if (frame.event === 'external-agents-updated') sent.push(host + '/' + frame.type)
+      },
       subscribeFrames: (receive: (frame: Record<string, unknown>) => void) => {
         frames.set(host, receive)
         return () => frames.delete(host)
@@ -92,7 +109,7 @@ function setup(surface: 'desktop' | 'web' = 'desktop') {
         onRevoked: noop,
       }))
   return {
-    frames,
+    frames, sent,
     native,
     calls,
     requests,
@@ -109,6 +126,207 @@ function setup(surface: 'desktop' | 'web' = 'desktop') {
 }
 
 describe.each(['desktop', 'web'] as const)('%s multi-environment bridge', (surface) => {
+  it('releases only the old editor subscriptions and shares a same-turn remount', async () => {
+    const { registry, sent, connectA } = setup(surface)
+    connectA()
+    const off = await listen('external-agents-updated', vi.fn())
+    openEnvironmentRoute(registry, 'B', '#chat/shared')
+    off()
+    const again = await listen('external-agents-updated', vi.fn())
+    await Promise.resolve()
+    expect(sent).toEqual(['A/listen', 'A/unlisten', 'B/listen'])
+    again()
+    await Promise.resolve()
+    expect(sent).toEqual(['A/listen', 'A/unlisten', 'B/listen', 'B/unlisten'])
+  })
+
+  it('preloads just one connected destination and hands each exact read to the editor once', async () => {
+    const { registry, requests, connectA } = setup(surface)
+    connectA()
+    const start = requests.length
+    setListScrolling(true)
+    try {
+      preloadEditor('B', registry)
+    } finally {
+      setListScrolling(false)
+    }
+    preloadEditor('A', registry)
+    expect(requests).toHaveLength(start)
+    preloadEditor('B', registry)
+    preloadEditor('B', registry)
+    expect(environmentView().environmentId).toBe('A')
+    expect(requests.slice(start).map(r => [r.host, r.cmd])).toEqual([
+      ['B', 'chat_get_projects'], ['B', 'chat_get_conversations'],
+    ])
+    openEnvironmentRoute(registry, 'B', '#chat/shared')
+    const editor = chatApiFor(environmentView())
+    const [projects, rows] = await Promise.all([editor.getProjects(), editor.getSidebarConversations()])
+    expect(projects[0]).toMatchObject({ name: 'B', environmentId: 'B' })
+    expect(rows.conversations[0]).toMatchObject({ title: 'B', environmentId: 'B' })
+    const count = () => requests.slice(start).filter(r => ['chat_get_projects', 'chat_get_conversations'].includes(r.cmd)).length
+    expect(count()).toBe(2)
+    await editor.getProjects()
+    await editor.getSidebarConversations()
+    expect(count()).toBe(4)
+  })
+
+  it.each([0, 100, 150])('only waits for the remaining part of a 150ms project read with %dms head start', async lead => {
+    vi.useFakeTimers()
+    try {
+      const { registry, requests, connectA } = setup(surface, 150)
+      connectA()
+      if (lead) preloadEditor('B', registry)
+      await vi.advanceTimersByTimeAsync(lead)
+      openEnvironmentRoute(registry, 'B', '#chat/project')
+      const clicked = Date.now()
+      const result = chatApiFor(environmentView()).getProjects().then(rows => {
+        expect(rows[0].environmentId).toBe('B')
+        return Date.now() - clicked
+      })
+      await vi.advanceTimersByTimeAsync(150)
+      expect(await result).toBe(150 - lead)
+      expect(requests.filter(r => r.host === 'B' && r.cmd === 'chat_get_projects')).toHaveLength(1)
+      await vi.advanceTimersByTimeAsync(3_000)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('invalidates a preloaded project list if a shell update arrives before navigation', async () => {
+    const { registry, requests, connectA } = setup(surface)
+    connectA()
+    let delta!: () => void
+    let baseline = { snapshot: {}, status: 'live' }
+    const shell = {
+      getState: () => baseline,
+      subscribe: (listener: () => void) => { delta = listener; return () => {} },
+    }
+    vi.spyOn(registry, 'getShellController').mockReturnValue(shell as unknown as NonNullable<ReturnType<typeof registry.getShellController>>)
+    preloadEditor('B', registry)
+    baseline = { ...baseline }
+    delta()
+    openEnvironmentRoute(registry, 'B', '#chat/shared')
+    await chatApiFor(environmentView()).getProjects()
+    expect(requests.filter(r => r.host === 'B' && r.cmd === 'chat_get_projects')).toHaveLength(2)
+  })
+
+  it('does not reuse expired, offline or replaced session reads', async () => {
+    const { registry, requests, connectA } = setup(surface)
+    const start = requests.length
+    openEnvironmentRoute(registry, 'B', '#chat/shared')
+    preloadEditor('A', registry)
+    const count = () => requests.slice(start).filter(r => r.cmd === 'chat_get_projects').length
+    expect(count()).toBe(0)
+    connectA()
+    preloadEditor('A', registry)
+    expect(count()).toBe(1)
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 3_001)
+    openEnvironmentRoute(registry, 'A', '#chat/shared')
+    await chatApiFor(environmentView()).getProjects()
+    expect(count()).toBe(2)
+    preloadEditor('B', registry)
+    const supervisor = registry.getSupervisor('B')!
+    const previous = supervisor.getSession()!
+    vi.spyOn(supervisor, 'getSession').mockReturnValue({ ...previous })
+    openEnvironmentRoute(registry, 'B', '#chat/shared')
+    await chatApiFor(environmentView()).getProjects()
+    expect(count()).toBe(4)
+  })
+
+  it('reuses authoritative projects once on return only while the live project snapshot is unchanged', async () => {
+    const { registry, requests, connectA } = setup(surface)
+    connectA()
+    let projects = [{ id: 'same', name: 'B' }]
+    const shell = {
+      getState: () => ({ status: 'live', snapshot: { projects } }),
+      subscribe: () => () => {},
+    }
+    vi.spyOn(registry, 'getShellController').mockReturnValue(shell as unknown as NonNullable<ReturnType<typeof registry.getShellController>>)
+    const visit = async () => {
+      openEnvironmentRoute(registry, 'A', '#chat/shared')
+      openEnvironmentRoute(registry, 'B', '#chat?project=same')
+      expect((await chatApiFor(environmentView()).getProjects())[0].name).toBe('B')
+    }
+    const count = () => requests.filter(item => item.cmd === 'chat_get_projects').length
+    await visit()
+    await visit()
+    expect(count()).toBe(1)
+    await chatApiFor(environmentView()).getProjects()
+    expect(count()).toBe(2)
+    projects = [...projects]
+    await visit()
+    expect(count()).toBe(3)
+  })
+
+  it('shares concurrent project reads between the sidebar and the target editor only', async () => {
+    const { registry, requests, connectA } = setup(surface)
+    connectA()
+    for (const host of ['A', 'B', 'A']) {
+      openEnvironmentRoute(registry, host, '#chat/shared')
+      const start = requests.length
+      const [editor, sidebar] = await Promise.all([
+        chatApiFor(environmentView()).getProjects(),
+        chatApiFor(environmentView()).getProjects(),
+      ])
+      expect(editor[0]).toMatchObject({ name: host, environmentId: host })
+      expect(sidebar).toEqual(editor)
+      expect(requests.slice(start).filter(item => item.cmd === 'chat_get_projects')).toHaveLength(1)
+    }
+  })
+
+  it('reads settings, CLI availability, models and effort from the project host across A → B → A', async () => {
+    const { registry, requests, connectA } = setup(surface)
+    connectA()
+    for (const host of ['A', 'B', 'A']) {
+      openEnvironmentRoute(registry, host, '#chat/shared')
+      const start = requests.length
+      const settings = await api.getSettings()
+      const agents = await chatApi.detectExternalAgents(false)
+      const catalog = await chatApi.detectExternalAgentModels('antigravity', { projectId: 'same-id' })
+      await api.thinkingCapabilitiesForModel('same-model', 'same-provider')
+      expect(settings.version.epoch).toBe(host)
+      expect(agents[0].id).toBe(host)
+      expect(catalog.models[0].id).toBe(host)
+      expect(requests.slice(start).filter(r => r.cmd === 'chat_thinking_capabilities_for_model')
+        .map(r => r.host)).toEqual([host])
+    }
+  })
+
+  it('reads provider accounts, models, MCP and skills on the selected device', async () => {
+    const { registry, requests, connectA } = setup(surface)
+    connectA()
+    const snapshot = registry.getSnapshot()
+    vi.spyOn(registry, 'getSnapshot').mockReturnValue({ ...snapshot, primaryLocalEnvironmentId: 'A' })
+    openEnvironmentRoute(registry, 'B', '#chat/shared')
+    const start = requests.length
+    await api.providerOAuthAccount({ id: 'provider' } as never)
+    await api.providerOAuthUsage({ id: 'provider' } as never)
+    await api.fetchModels('provider')
+    await api.getModelDatabase()
+    await api.chatMcpListTools(true)
+    await api.chatMcpListToolDefs('server')
+    await api.chatSkillsList()
+    await api.chatSessionSkills('shared')
+    await api.chatSkillsRead('skill')
+    const commands = ['provider_oauth_account', 'provider_oauth_usage', 'fetch_models',
+      'get_model_database', 'chat_mcp_list_tools', 'chat_mcp_list_tool_defs',
+      'chat_skills_list', 'chat_session_skills', 'chat_skills_read']
+    expect(requests.slice(start).filter(r => commands.includes(r.cmd)).map(r => [r.host, r.cmd]))
+      .toEqual(commands.map(cmd => ['B', cmd]))
+  })
+
+  it('reads the expanded tree from the selected host in one request even with identical roots', async () => {
+    const { requests, registry, connectA } = setup(surface)
+    connectA()
+    for (const host of ['A', 'B', 'A']) {
+      openEnvironmentRoute(registry, host, '#chat/shared')
+      const start = requests.length
+      const listing = await dockApi.fsList('/work/repo', '', 1000, false, ['src'])
+      expect(listing.expanded?.[0].entries[0].path).toBe('src/' + host)
+      expect(requests.slice(start).filter(r => r.cmd === 'dock_fs_list')).toEqual([{ host, cmd: 'dock_fs_list' }])
+    }
+  })
+
   it('routes Git status and badge snapshots to the same project host even for identical directories', async () => {
     const { requests, registry, connectA } = setup(surface)
     connectA()
@@ -158,6 +376,24 @@ describe.each(['desktop', 'web'] as const)('%s multi-environment bridge', (surfa
     expect(getOrCreateSideAskSession(sideAskSessionKeyFor('shared')).draft).toBe('A-only')
     resetPullRequestCache()
     resetSideAskSessionsForTest()
+  })
+
+  it('keeps run events separate from pin, project and recovery invalidations', async () => {
+    const { frames, connectA } = setup(surface)
+    connectA()
+    const changes = vi.fn()
+    const stop = await api.onChatConversationsChanged(changes)
+    const send = (aggregateKind: string, eventType: string) =>
+      frames.get('A')!({ type: 'shell_event', event: { aggregateKind, aggregateId: 'one', eventType } })
+    send('conversation', 'conversation.run_started')
+    send('conversation', 'conversation.title_updated')
+    send('conversation', 'conversation.updated')
+    send('conversation', 'conversation.patched')
+    send('project', 'project.updated')
+    send('conversation', 'conversation.unknown')
+    send('bot', 'bot.updated')
+    expect(changes.mock.calls.map(([change]) => change)).toEqual(['rows', 'rows', 'rows', null, null, null])
+    await stop()
   })
 
   it('refreshes both lists on same-host reconnect and releases stopped listeners', async () => {
@@ -325,7 +561,7 @@ it('keeps native popout membership and window operations separate from a remote 
 })
 
 it('pins local management to the primary daemon while browsing another machine', async () => {
-  const { registry, connectA, requests } = setup()
+  const { registry, connectA, requests, native } = setup()
   const snapshot = registry.getSnapshot()
   vi.spyOn(registry, 'getSnapshot').mockImplementation(() => ({ ...snapshot, primaryLocalEnvironmentId: 'A' }))
   openEnvironmentRoute(registry, 'B', '#chat/shared')
@@ -338,6 +574,9 @@ it('pins local management to the primary daemon while browsing another machine',
     .toEqual([{ host: 'A', cmd: 'host_resources_snapshot', commandId: undefined }])
   await invoke('kivio_primary_local_proof')
   await invoke('remote_web_copy_master_token')
+  await api.openPermissionSettings('automation')
+  expect(native.mock.calls.some(([cmd]) => cmd === 'open_permission_settings')).toBe(true)
+  expect(requests.some(({ cmd }) => cmd === 'open_permission_settings')).toBe(false)
   expect(requests.filter(({ cmd }) => cmd.startsWith('remote_web_') || cmd.startsWith('kivio_')))
     .toEqual([
       { host: 'A', cmd: 'remote_web_update_config', commandId: expect.any(String) },
@@ -378,6 +617,17 @@ describe('connection replacement within one environment', () => {
     expect(release).toHaveBeenCalledOnce()
     expect(subscribe).toHaveBeenCalledOnce()
     expect(onChange).toHaveBeenCalledOnce()
+  })
+
+  it('returns conversation text without preparing signatures for offscreen HTML pages', async () => {
+    const { registry, first } = host()
+    const source = createRegistrySessionSource(registry)
+    const session = source.getEditorSession()!
+    const messages = [{ toolCalls: [{ structuredContent: {
+      type: 'html_render', attachmentId: 'htmlrender-12345678-1234-1234-1234-123456789abc',
+    } }] }]
+    await source.prewarmRpcAssets!('chat_get_conversation_window', {}, { conversation: { id: 'conv_1', messages } }, session)
+    expect(first.invokeRpc).not.toHaveBeenCalled()
   })
 
   it('does not share cached or pending signed assets across connections', async () => {

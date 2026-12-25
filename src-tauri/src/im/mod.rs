@@ -3,7 +3,7 @@
 //! Architecture:
 //! - Global channel registry (`im.sqlite`, 1 Bot <-> N Channels, 1 Channel -> 1 Bot).
 //! - Protected local JSON secret isolation (`credentials.rs`) + duplicate-account fingerprint protection.
-//! - Five pure-Rust outbound-only adapters (`feishu`, `wecom`, `wechat`, `qq`, `telegram`).
+//! - Platform-specific transports behind the shared outbound interface.
 //! - Real-time protocol observer (`observe_protocol`) bridging streaming deltas, tool approvals,
 //!   and media artifacts between Kivio's chat engine and every connected IM channel.
 
@@ -207,14 +207,22 @@ impl ImGateway {
 
     fn admit_message(
         &self,
-        channel_id: &str,
+        msg: &types::ImInboundMessage,
         generation: u64,
-        message_id: &str,
     ) -> Option<ImChannelConfig> {
+        let channel_id = msg.channel_id.as_str();
         let mut runtime = self.runtime.lock();
         if runtime.running.get(channel_id)?.generation != generation {
             return None;
         }
+        // Telegram message numbers are chat-local. Preserve the raw ID for replies and reactions.
+        let scoped_id;
+        let message_id = if msg.platform == ImPlatform::Telegram && msg.action_payload.is_none() {
+            scoped_id = format!("{}:{}", msg.chat_id, msg.platform_message_id);
+            &scoped_id
+        } else {
+            &msg.platform_message_id
+        };
         if !self.store.mark_message_seen(channel_id, message_id) {
             return None;
         }
@@ -458,8 +466,18 @@ impl ImGateway {
                 .get(&channel_id)
                 .is_some_and(|live| live.generation == generation)
             {
+                // 适配器主动汇报致命 Error 后退出（如登录过期/机器人被封禁），保留 Error 态不覆盖为 Disconnected。
+                let preserve_error = runtime
+                    .health
+                    .get(&channel_id)
+                    .is_some_and(|health| health.status == ImChannelStatus::Error);
                 runtime.stop_channel(&channel_id, false, &gateway);
                 runtime.stopping.remove(&channel_id);
+                if preserve_error {
+                    if let Some(health) = runtime.health.get_mut(&channel_id) {
+                        health.status = ImChannelStatus::Error;
+                    }
+                }
                 true
             } else {
                 false
@@ -653,16 +671,6 @@ impl ImGateway {
         };
         if credential_update.is_some() {
             runtime.has_credentials.insert(id.to_owned(), true);
-            if existing.platform == ImPlatform::Telegram {
-                self.store.set_cursor(id, "tg_offset", "");
-            }
-        }
-        if existing.identity_fingerprint != updated.identity_fingerprint {
-            match existing.platform {
-                ImPlatform::Matrix => self.store.set_cursor(id, "matrix_since", ""),
-                ImPlatform::Imessage => self.store.set_cursor(id, "imessage_rowid", ""),
-                _ => {}
-            }
         }
         if credential_update.is_some()
             || existing.enabled != updated.enabled
@@ -702,11 +710,30 @@ impl ImGateway {
         secrets_patch: Option<ImChannelSecrets>,
         options: Option<ImPlatformOptions>,
     ) -> ImTestResult {
-        let stored = channel_id.and_then(|id| self.store.get_channel(id).ok().flatten());
+        let stored = channel_id
+            .and_then(|id| self.store.get_channel(id).ok().flatten())
+            .filter(|config| config.platform == platform);
         let secrets_patch = secrets_patch.filter(|secrets| !secrets.is_empty());
+        let resolved_options = options
+            .clone()
+            .or_else(|| {
+                stored
+                    .as_ref()
+                    .map(|config| config.platform_options.clone())
+            })
+            .unwrap_or_default();
+        let wechat_base_changed = platform == ImPlatform::Wechat
+            && stored.as_ref().is_some_and(|config| {
+                config
+                    .platform_options
+                    .wechat_base_url
+                    .as_deref()
+                    .map(str::trim)
+                    != resolved_options.wechat_base_url.as_deref().map(str::trim)
+            });
         let live_single_connection = stored.as_ref().filter(|config| {
-            config.platform == platform
-                && matches!(platform, ImPlatform::Wecom | ImPlatform::Wechat)
+            matches!(platform, ImPlatform::Wecom | ImPlatform::Wechat)
+                && !wechat_base_changed
                 && self.is_channel_connected(&config.id)
         });
         if let Some(config) = live_single_connection.filter(|_| secrets_patch.is_none()) {
@@ -726,11 +753,29 @@ impl ImGateway {
         {
             return self.live_test_result(&config.id);
         }
-        let options = options
-            .or_else(|| stored.map(|config| config.platform_options))
-            .unwrap_or_default();
         let http = app.state::<AppState>().http();
-        adapters::test_connection(&http, platform, &resolved_secrets, &options).await
+        adapters::test_connection(&http, platform, &resolved_secrets, &resolved_options).await
+    }
+
+    /// 全局网络代理变更时重启运行中的网络类 IM 渠道，刷新其 HTTP Client 与长连接路由。
+    pub fn reconcile_network_channels(&self, app: &AppHandle) {
+        let channels = match self.store.list_channels() {
+            Ok(channels) => channels,
+            Err(_) => return,
+        };
+        let mut runtime = self.runtime.lock();
+        let mut touched = false;
+        for channel in channels {
+            if !channel.enabled || channel.platform == ImPlatform::Imessage {
+                continue;
+            }
+            self.reconcile_locked(app, &channel.id, &mut runtime);
+            touched = true;
+        }
+        drop(runtime);
+        if touched {
+            self.emit_changed(app);
+        }
     }
 
     fn live_test_result(&self, channel_id: &str) -> ImTestResult {
@@ -874,4 +919,10 @@ pub fn on_bot_deleted(app: &AppHandle, bot_id: &str) {
 
 pub fn notify_proactive_for_bot(app: &AppHandle, bot_id: &str, title: &str, body: &str) {
     router::notify_proactive_for_bot(app, bot_id, title, body);
+}
+
+pub fn on_network_proxy_changed(app: &AppHandle) {
+    if let Some(gw) = app.try_state::<ImGateway>() {
+        gw.reconcile_network_channels(app);
+    }
 }

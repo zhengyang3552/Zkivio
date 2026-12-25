@@ -2,16 +2,16 @@
 
 use std::{path::Path, sync::Arc, time::Duration};
 
-use futures::{SinkExt, StreamExt};
+use futures::StreamExt;
 use reqwest::{multipart, Method};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::{mpsc, OnceCell},
-    time::{interval_at, timeout, Instant, MissedTickBehavior},
+    time::{interval_at, Instant, MissedTickBehavior},
 };
-use tokio_tungstenite::{connect_async, tungstenite::Message, WebSocketStream};
+use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
 use tokio_util::sync::CancellationToken;
 
 use super::super::{
@@ -25,7 +25,8 @@ use super::{
     connection_test_result, emit_connected, im_http_json, im_http_response, read_local_media,
     read_response_bytes_limited, reconnect_websocket, save_pending_attachment, ws, AdapterEvent,
     AuthenticatedServer, BoxFuture, ChannelRuntimeContext, ImOutboundClient,
-    IM_MAX_ATTACHMENT_BYTES, IM_MAX_UPLOAD_BYTES,
+    IM_MAX_ATTACHMENT_BYTES, IM_MAX_UPLOAD_BYTES, IM_MEDIA_DOWNLOAD_TIMEOUT,
+    IM_MEDIA_UPLOAD_TIMEOUT,
 };
 
 const HEARTBEAT: Duration = Duration::from_secs(30);
@@ -131,20 +132,11 @@ impl Mattermost {
     ) -> Result<(), String> {
         let user = self.identity().await?;
         let mut url = self.server.url(&["api", "v4", "websocket"]);
-        if url.scheme() == "https" {
-            url.set_scheme("wss")
-                .map_err(|_| "无效的 Mattermost WebSocket 地址")?;
-            let socket = ws::connect_wss(url.as_str()).await?;
-            self.drive_socket(socket, user, channel_id, events).await
-        } else {
-            url.set_scheme("ws")
-                .map_err(|_| "无效的 Mattermost WebSocket 地址")?;
-            let (socket, _) = timeout(AUTH_TIMEOUT, connect_async(url.as_str()))
-                .await
-                .map_err(|_| "Mattermost WebSocket 连接超时")?
-                .map_err(|_| "Mattermost WebSocket 握手失败")?;
-            self.drive_socket(socket, user, channel_id, events).await
-        }
+        let ws_scheme = if url.scheme() == "https" { "wss" } else { "ws" };
+        url.set_scheme(ws_scheme)
+            .map_err(|_| "无效的 Mattermost WebSocket 地址")?;
+        let socket = ws::connect_ws(url.as_str()).await?;
+        self.drive_socket(socket, user, channel_id, events).await
     }
 
     async fn drive_socket<S: AsyncRead + AsyncWrite + Unpin>(
@@ -154,16 +146,17 @@ impl Mattermost {
         channel_id: &str,
         events: &mpsc::UnboundedSender<AdapterEvent>,
     ) -> Result<(), String> {
-        socket
-            .send(Message::text(
+        ws::send_timed(
+            &mut socket,
+            Message::text(
                 json!({
                     "seq": 1, "action": "authentication_challenge",
                     "data": { "token": self.server.token },
                 })
                 .to_string(),
-            ))
-            .await
-            .map_err(|err| err.to_string())?;
+            ),
+        )
+        .await?;
         let mut connected = false;
         let auth_deadline = tokio::time::sleep(AUTH_TIMEOUT);
         tokio::pin!(auth_deadline);
@@ -175,11 +168,15 @@ impl Mattermost {
             let frame = tokio::select! {
                 _ = &mut auth_deadline, if !connected => return Err("Mattermost WebSocket 认证超时".into()),
                 _ = tokio::time::sleep_until(last_activity + LIVENESS_TIMEOUT), if connected => {
+                    ws::close_timed(&mut socket).await;
                     return Err("Mattermost WebSocket 心跳响应超时".into());
                 }
                 _ = heartbeat.tick(), if connected => {
-                    socket.send(Message::text(json!({ "seq": seq, "action": "ping" }).to_string()))
-                        .await.map_err(|err| err.to_string())?;
+                    ws::send_timed(
+                        &mut socket,
+                        Message::text(json!({ "seq": seq, "action": "ping" }).to_string()),
+                    )
+                    .await?;
                     seq += 1;
                     continue;
                 }
@@ -193,12 +190,9 @@ impl Mattermost {
                     last_activity = Instant::now();
                     text
                 }
-                Message::Ping(payload) => {
+                Message::Ping(_) => {
                     last_activity = Instant::now();
-                    socket
-                        .send(Message::Pong(payload))
-                        .await
-                        .map_err(|err| err.to_string())?;
+                    ws::flush_timed(&mut socket).await?;
                     continue;
                 }
                 Message::Pong(_) => {
@@ -224,7 +218,11 @@ impl Mattermost {
             let Some(mut message) = parse_posted(&event, channel_id, user) else {
                 continue;
             };
-            if let Some(root_id) = &message.thread_id {
+            if let Some(root_id) = message
+                .thread_id
+                .as_ref()
+                .filter(|id| *id != &message.platform_message_id)
+            {
                 let quote: Result<Value, String> = im_http_json(
                     self.server
                         .request(Method::GET, &["api", "v4", "posts", root_id])
@@ -263,14 +261,56 @@ impl Mattermost {
         if let Some(file_id) = file_id {
             body["file_ids"] = json!([file_id]);
         }
-        im_http_response(
+        let response = im_http_response(
             self.server
                 .request(Method::POST, &["api", "v4", "posts"])
                 .json(&body),
         )
         .await?;
+        if let Some(file_id) = file_id {
+            let post: Value = response
+                .json()
+                .await
+                .map_err(|_| super::uncertain_delivery("Mattermost 附件回执无效"))?;
+            if !post["id"].as_str().is_some_and(|id| !id.is_empty())
+                || !post["file_ids"]
+                    .as_array()
+                    .is_some_and(|ids| ids.iter().any(|id| id == file_id))
+            {
+                return Err(super::uncertain_delivery("Mattermost 未确认附件已发送"));
+            }
+        }
         Ok(())
     }
+}
+
+fn extract_mentions(raw: &str, username: &str, wait_on_bare: bool) -> (String, bool, bool) {
+    let username_char = |ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-');
+    let mut mentions = Vec::new();
+    let mut at_all = false;
+    for (start, _) in raw.match_indices('@') {
+        if raw[..start].chars().next_back().is_some_and(username_char) {
+            continue;
+        }
+        let tail = &raw[start + 1..];
+        let name = tail
+            .split(|ch| !username_char(ch))
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches('.');
+        if ["all", "channel", "here"]
+            .iter()
+            .any(|tag| name.eq_ignore_ascii_case(tag))
+        {
+            at_all = true;
+        } else if !name.is_empty() {
+            let end = start + 1 + name.len();
+            let peer = (!name.eq_ignore_ascii_case(username)).then_some(&raw[start..end]);
+            mentions.push((start, end, peer));
+        }
+    }
+    let (text, direct) = super::clean_mentions(raw, mentions, wait_on_bare);
+    (text, direct, at_all)
 }
 
 fn parse_posted(event: &Value, channel_id: &str, user: &User) -> Option<ImInboundMessage> {
@@ -283,12 +323,6 @@ fn parse_posted(event: &Value, channel_id: &str, user: &User) -> Option<ImInboun
         return None;
     }
     let is_group = data.channel_type != "D";
-    let mention = format!("@{}", user.username);
-    let mentioned_bot = !is_group || post.message.contains(&mention);
-    let is_at_all = ["@all", "@channel", "@here"]
-        .iter()
-        .any(|mention| post.message.contains(mention));
-    let text = post.message.replace(&mention, "").trim().to_owned();
     let pending_attachments: Vec<_> = post
         .file_ids
         .unwrap_or_default()
@@ -303,10 +337,21 @@ fn parse_posted(event: &Value, channel_id: &str, user: &User) -> Option<ImInboun
             extra: Value::Null,
         })
         .collect();
+    let (text, direct, is_at_all) = extract_mentions(
+        &post.message,
+        &user.username,
+        is_group && pending_attachments.is_empty() && post.root_id.is_empty(),
+    );
+    let mentioned_bot = !is_group || direct;
     if text.is_empty() && pending_attachments.is_empty() && !(is_group && mentioned_bot) {
         return None;
     }
-    let thread_id = (!post.root_id.is_empty()).then_some(post.root_id);
+    // Only the first outgoing bubble has reply_to_message_id. Keep the root for the whole turn.
+    let thread_id = if post.root_id.is_empty() {
+        is_group.then(|| post.id.clone())
+    } else {
+        Some(post.root_id)
+    };
     let thread_key = if is_group {
         let root = thread_id.as_deref().unwrap_or(&post.id);
         format!("{}:{root}", post.channel_id)
@@ -405,10 +450,11 @@ impl ImOutboundClient for Mattermost {
             {
                 return Err(format!("附件超过 {IM_MAX_ATTACHMENT_BYTES} 字节上限"));
             }
-            let response = im_http_response(
-                self.server
-                    .request(Method::GET, &["api", "v4", "files", id]),
-            )
+            let response = im_http_response(self.server.request_with_timeout(
+                Method::GET,
+                &["api", "v4", "files", id],
+                IM_MEDIA_DOWNLOAD_TIMEOUT,
+            ))
             .await?;
             let bytes = read_response_bytes_limited(response, IM_MAX_ATTACHMENT_BYTES).await?;
             let pending = ImPendingAttachment {
@@ -428,21 +474,29 @@ impl ImOutboundClient for Mattermost {
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
             let bytes = read_local_media(file_path, IM_MAX_UPLOAD_BYTES).await?;
+            let mime = super::media_mime(file_path, &bytes);
             let name = file_path.file_name().ok_or("Mattermost 附件缺少文件名")?;
-            let part = multipart::Part::bytes(bytes).file_name(name.to_string_lossy().into_owned());
+            let part = multipart::Part::bytes(bytes)
+                .file_name(name.to_string_lossy().into_owned())
+                .mime_str(&mime)
+                .map_err(|_| "Mattermost 附件类型无效")?;
+            // Mattermost reads channel_id from the multipart fields before streaming the file.
+            let form = multipart::Form::new()
+                .text("channel_id", target.chat_id.clone())
+                .part("files", part);
             let upload: Value = im_http_json(
                 self.server
-                    .request_with_query(
+                    .request_with_timeout(
                         Method::POST,
                         &["api", "v4", "files"],
-                        &[("channel_id", &target.chat_id)],
+                        IM_MEDIA_UPLOAD_TIMEOUT,
                     )
-                    .multipart(multipart::Form::new().part("files", part)),
+                    .multipart(form),
             )
             .await?;
             let file_id = upload["file_infos"][0]["id"]
                 .as_str()
-                .filter(|id| !id.is_empty())
+                .filter(|id| !id.trim().is_empty())
                 .ok_or("Mattermost 未返回上传的文件 ID")?;
             let chunks = outbound_markdown_chunks(self.platform(), caption.unwrap_or_default());
             let mut chunks = chunks.iter();
@@ -462,6 +516,8 @@ impl ImOutboundClient for Mattermost {
 
 #[cfg(test)]
 mod tests {
+    const PNG: &[u8] = include_bytes!("../../../icons/32x32.png");
+
     use axum::{
         body::to_bytes,
         extract::{Request, State},
@@ -470,6 +526,8 @@ mod tests {
         routing::get,
         Json, Router,
     };
+    use futures::SinkExt;
+    use tokio::time::timeout;
     use tokio_tungstenite::tungstenite::protocol::Role;
 
     use super::super::mock_http;
@@ -510,6 +568,77 @@ mod tests {
                 }).to_string(),
             }
         })
+    }
+
+    #[test]
+    fn mattermost_multiple_addresses_wait_only_without_content_or_file() {
+        let user = User {
+            id: "bot-id".into(),
+            username: "bot".into(),
+        };
+        let parse = |body: &str, files: Value| {
+            let mut post = posted("O", "alice-id", "", body);
+            post["data"]["post"] = json!(json!({
+                "id":"post","channel_id":"chat","user_id":"alice-id","message":body,"file_ids":files
+            })
+            .to_string());
+            parse_posted(&post, "channel", &user).unwrap()
+        };
+        let empty = parse("@alice @bot", json!([]));
+        assert!(empty.mentioned_bot && empty.text.is_empty());
+        assert_eq!(parse("@bot @alice 看看", json!([])).text, "@alice 看看");
+        assert_eq!(parse("@bot @alice", json!(["photo"])).text, "@alice");
+        assert_eq!(parse("@bot @here", json!([])).text, "@here");
+    }
+
+    #[test]
+    fn mattermost_mentions_match_whole_handles_and_preserve_peers() {
+        let user = User {
+            id: "bot-id".into(),
+            username: "bot".into(),
+        };
+        for (raw, expected, mentioned, all) in [
+            (
+                "@bot-team @bot.2 @bot_3 hello@bot @allison",
+                "@bot-team @bot.2 @bot_3 hello@bot @allison",
+                false,
+                false,
+            ),
+            ("@alice，@BoT 请查看", "@alice， 请查看", true, false),
+            ("@CHANNEL @hereafter", "@CHANNEL @hereafter", false, true),
+        ] {
+            let message =
+                parse_posted(&posted("O", "alice-id", "", raw), "channel", &user).unwrap();
+            assert_eq!(
+                (
+                    message.text.as_str(),
+                    message.mentioned_bot,
+                    message.is_at_all
+                ),
+                (expected, mentioned, all)
+            );
+        }
+    }
+
+    #[test]
+    fn mattermost_top_level_group_post_keeps_the_root_for_follow_ups() {
+        let user = User {
+            id: "bot-id".into(),
+            username: "bot".into(),
+        };
+        let mut event = posted("O", "alice-id", "", "@bot hello");
+        event["data"]["post"] = json!(json!({
+            "id":"post", "channel_id":"chat", "user_id":"alice-id", "message":"@bot hello"
+        })
+        .to_string());
+        let message = parse_posted(&event, "channel", &user).unwrap();
+        assert_eq!(message.thread_key, "chat:post");
+        assert_eq!(message.thread_id.as_deref(), Some("post"));
+        event["data"]["channel_type"] = json!("D");
+        assert_eq!(
+            parse_posted(&event, "channel", &user).unwrap().thread_id,
+            None
+        );
     }
 
     #[test]
@@ -708,31 +837,111 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mattermost_attachment_receipt_requires_the_uploaded_file() {
+        let server = mock_http(
+            Router::new()
+                .route(
+                    "/api/v4/files",
+                    axum::routing::post(|| async {
+                        Json(json!({"file_infos":[{"id":"uploaded"}]}))
+                    }),
+                )
+                .route(
+                    "/api/v4/posts",
+                    axum::routing::post(|| async {
+                        Json(json!({"id":"post","file_ids":["wrong"]}))
+                    }),
+                ),
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes.pdf");
+        std::fs::write(&file, b"%PDF-1.4").unwrap();
+        let target = ImOutboundTarget {
+            chat_id: "chat".into(),
+            thread_id: None,
+            is_group: true,
+            reply_to_message_id: None,
+            reply_token: None,
+        };
+        let error = client(&server)
+            .send_media_file(&target, &file, None)
+            .await
+            .unwrap_err();
+        assert!(super::super::is_uncertain_delivery(&error));
+    }
+
+    #[tokio::test]
+    async fn mattermost_failed_thread_post_after_upload_is_not_a_success() {
+        let (tx, mut requests) = mpsc::unbounded_channel();
+        let server = mock_http(
+            Router::new()
+                .route(
+                    "/api/v4/files",
+                    axum::routing::post(|| async {
+                        Json(json!({"file_infos":[{"id":"file-42"}]}))
+                    }),
+                )
+                .route(
+                    "/api/v4/posts",
+                    axum::routing::post(move |Json(body): Json<Value>| async move {
+                        tx.send(body).unwrap();
+                        StatusCode::FORBIDDEN
+                    }),
+                ),
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.pdf");
+        std::fs::write(&path, b"file").unwrap();
+        let target = ImOutboundTarget {
+            chat_id: "chat".into(),
+            thread_id: Some("root".into()),
+            is_group: true,
+            reply_to_message_id: Some("child".into()),
+            reply_token: None,
+        };
+        let err = client(&server)
+            .send_media_file(&target, &path, None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("403"));
+        assert_eq!(
+            requests.try_recv().unwrap(),
+            json!({
+                "channel_id":"chat", "root_id":"root", "message":"", "file_ids":["file-42"]
+            })
+        );
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn attachments_use_file_metadata_and_multipart_uploads() {
         async fn handle(request: Request) -> axum::response::Response {
             assert_eq!(request.headers()["authorization"], "Bearer test-token");
             match (request.method(), request.uri().path()) {
                 (&Method::GET, "/api/v4/files/attachment/info") => {
-                    Json(json!({"name":"picture.png","mime_type":"image/png","size":3}))
+                    Json(json!({"name":"picture.png","mime_type":"image/png","size":PNG.len()}))
                         .into_response()
                 }
-                (&Method::GET, "/api/v4/files/attachment") => {
-                    (StatusCode::OK, "png").into_response()
-                }
+                (&Method::GET, "/api/v4/files/attachment") => (StatusCode::OK, PNG).into_response(),
                 (&Method::GET, "/api/v4/files/oversized/info") => {
                     Json(json!({"name":"large.bin","size":IM_MAX_ATTACHMENT_BYTES + 1}))
                         .into_response()
                 }
                 (&Method::POST, "/api/v4/files") => {
-                    assert_eq!(request.uri().query(), Some("channel_id=chat"));
                     assert!(request.headers()["content-type"]
                         .to_str()
                         .unwrap()
                         .starts_with("multipart/form-data;"));
                     let body = to_bytes(request.into_body(), 4096).await.unwrap();
-                    let body = std::str::from_utf8(&body).unwrap();
-                    assert!(body.contains(r#"name="files"; filename="picture.png""#));
-                    assert!(body.contains("\r\n\r\npng\r\n"));
+                    assert!(body.windows(PNG.len()).any(|window| window == PNG));
+                    let body = String::from_utf8_lossy(&body);
+                    let files = body
+                        .find(r#"name="files"; filename="picture.png""#)
+                        .unwrap();
+                    assert!(body[..files].contains("name=\"channel_id\"\r\n\r\nchat\r\n"));
+                    assert!(body.to_lowercase().contains("content-type: image/png"));
                     Json(json!({"file_infos":[{"id":"uploaded"}]})).into_response()
                 }
                 (&Method::POST, "/api/v4/posts") => {
@@ -743,7 +952,7 @@ mod tests {
                             "channel_id":"chat","message":"caption","file_ids":["uploaded"]
                         })
                     );
-                    StatusCode::CREATED.into_response()
+                    Json(json!({"id":"post","file_ids":["uploaded"]})).into_response()
                 }
                 _ => StatusCode::NOT_FOUND.into_response(),
             }
@@ -764,7 +973,7 @@ mod tests {
             .unwrap();
         assert_eq!(file.file_name, "picture.png");
         assert_eq!(file.mime_type.as_deref(), Some("image/png"));
-        assert_eq!(std::fs::read(&file.local_path).unwrap(), b"png");
+        assert_eq!(std::fs::read(&file.local_path).unwrap(), PNG);
         pending.url_or_key = "oversized".into();
         assert!(client
             .download_pending_attachment(&pending, inbox.path())
@@ -772,7 +981,7 @@ mod tests {
             .unwrap_err()
             .contains("字节上限"));
         let upload = inbox.path().join("picture.png");
-        std::fs::write(&upload, b"png").unwrap();
+        std::fs::write(&upload, PNG).unwrap();
         client
             .send_media_file(
                 &ImOutboundTarget {

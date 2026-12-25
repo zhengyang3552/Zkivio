@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { selectEnvironmentView } from './environmentView'
 import type { Settings, SettingsSnapshot, SettingsVersion } from './tauri'
 
 const getSettingsMock = vi.fn()
@@ -232,4 +233,23 @@ describe('settingsCache versioned snapshots', () => {
     await expect(getSettingsCached()).resolves.toBe(settingsA)
     expect(getSettingsMock).toHaveBeenCalledTimes(2)
   })
+})
+
+it('shares a navigation refresh and rejects a late response from a replaced connection', async () => {
+  selectEnvironmentView('win', false, {})
+  try {
+    let finish!: (value: SettingsSnapshot) => void
+    getSettingsMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+      .mockResolvedValueOnce(snapshot(settingsB, 1))
+    const initial = refreshSettingsSnapshot()
+    expect(getSettingsSnapshotCached()).toBe(initial)
+    expect(getSettingsMock).toHaveBeenCalledTimes(1)
+    selectEnvironmentView('win', false, {})
+    expect(await getSettingsCached()).toBe(settingsB)
+    finish(snapshot(settingsA, 90))
+    await expect(initial).rejects.toMatchObject({ name: 'AbortError' })
+    expect(peekSettings()).toBe(settingsB)
+  } finally {
+    selectEnvironmentView('', true)
+  }
 })

@@ -53,15 +53,24 @@ impl McpResourceConnection {
     }
 
     /// Callers start their notification listener before this method sends the subscription.
+    /// Subscription is best-effort: servers that support global subscriptions may still reject
+    /// subscribing to static/ephemeral URIs, which must not block reading the resource itself.
     pub(crate) async fn read_resource(
         &self,
         uri: &str,
         control: Option<&AgentRunHandle>,
     ) -> Result<Vec<McpResourceContents>, String> {
         if self.client.supports_resource_subscriptions() {
-            self.client
+            if let Err(err) = self
+                .client
                 .subscribe_resource(uri, self.timeout, wait_cancelled(control))
-                .await?;
+                .await
+            {
+                eprintln!(
+                    "MCP resource subscribe failed for {} ({uri}): {err}; proceeding with one-shot read",
+                    self.server_id
+                );
+            }
         }
         self.client
             .read_resource(uri, self.timeout, wait_cancelled(control))

@@ -83,6 +83,7 @@ function retainedBytes(value: unknown, budget: number, depth = 0): number {
 }
 
 type RetainedWindow = {
+  scope: number
   conversation: Conversation | null
   bounding?: Promise<void>
   bytes: number
@@ -90,14 +91,22 @@ type RetainedWindow = {
   stillCurrent?: () => boolean
 }
 
-export function createConversationWarmCache(readWindow: (id: string, anchor?: string) => Promise<Conversation>) {
+type ReadWindow = (id: string, anchor?: string) => Promise<Conversation>
+
+export function createConversationWarmCache(readWindow: ReadWindow) {
+  return createConversationWindowStore().forEditor(0, readWindow)
+}
+
+// One budget for the whole chat window. Never keep a retired editor's read
+// function, pending projection or running-turn closure across a device switch.
+export function createConversationWindowStore() {
   const entries = new Map<string, RetainedWindow>()
   let restoring: { entry: RetainedWindow } | undefined
   let usedBytes = 0
 
-  const budgetFor = (id: string) => {
+  const budgetFor = (key: string) => {
     const selected = restoring?.entry
-    return selected?.conversation && selected.conversation.id !== id ? MAX_BYTES - selected.bytes : MAX_BYTES
+    return selected?.conversation && entries.get(key) !== selected ? MAX_BYTES - selected.bytes : MAX_BYTES
   }
 
   const forget = (id: string) => {
@@ -117,78 +126,94 @@ export function createConversationWarmCache(readWindow: (id: string, anchor?: st
     }
   }
 
-  return {
-    remember(conversation: Conversation, anchor?: string, stillCurrent?: () => boolean) {
-      const id = conversation.id
-      forget(id)
-      const budget = budgetFor(id)
-      const bytes = retainedBytes(conversation, budget)
-      const fits = bytes <= budget
-      const bounded = conversation.history_start != null && Boolean(conversation.history_source)
-      if (bounded && !fits) return
-      const entry: RetainedWindow = {
-        conversation: fits ? conversation : null,
-        bytes: fits ? bytes : 0,
-        stillCurrent,
-        timer: setTimeout(() => forget(id), IDLE_TTL_MS),
-      }
-      entries.set(id, entry)
-      usedBytes += entry.bytes
-      trim()
-      if (bounded) return
-      entry.bounding = readWindow(id, anchor).then(window => {
-        if (entries.get(id) !== entry) return
+  function forEditor(scope: number, readWindow: ReadWindow) {
+    const key = (id: string) => scope + ':' + id
+    return {
+      has(id: string) { return entries.has(key(id)) },
+      remember(conversation: Conversation, anchor?: string, stillCurrent?: () => boolean) {
+        const id = key(conversation.id)
+        forget(id)
         const budget = budgetFor(id)
-        const bytes = retainedBytes(window, budget)
-        if (bytes > budget) {
-          forget(id)
-          return
+        const bytes = retainedBytes(conversation, budget)
+        const fits = bytes <= budget
+        const bounded = conversation.history_start != null && Boolean(conversation.history_source)
+        if (bounded && !fits) return
+        const entry: RetainedWindow = {
+          scope,
+          conversation: fits ? conversation : null,
+          bytes: fits ? bytes : 0,
+          stillCurrent,
+          timer: setTimeout(() => forget(id), IDLE_TTL_MS),
         }
-        usedBytes += bytes - entry.bytes
-        entry.bytes = bytes
-        entry.conversation = window
+        entries.set(id, entry)
+        usedBytes += entry.bytes
         trim()
-      }, () => {
-        if (entries.get(id) === entry) forget(id)
-      })
-    },
-    async get(
-      id: string,
-      resume: (id: string, after?: ChatHistoryCursor) => Promise<ChatSyncCheckpoint | undefined>,
-      display: (conversation: Conversation) => void,
-    ): Promise<Conversation | null> {
-      const entry = entries.get(id)
-      if (!entry) return null
-      // Displaying the selected conversation parks the outgoing one synchronously.
-      const selection = { entry }
-      restoring = selection
-      try {
-        const previewAfterProjection = !entry.conversation
-        if (entry.conversation) display(entry.conversation)
-        if (entry.bounding) await entry.bounding
-        if (previewAfterProjection && entry.conversation) display(entry.conversation)
-        if (entries.get(id) !== entry || !entry.conversation) return null
-        const after = entry.conversation.history_source
-          ? { revision: entry.conversation.revision, source: entry.conversation.history_source } : undefined
-        const checkpoint = await resume(id, after)
-        if (entries.get(id) !== entry || !entry.conversation) return null
-        const base = entry.conversation
-        if (checkpoint?.conversationRevision === null) {
-          forget(id)
-          throw new Error('Conversation no longer exists')
+        if (bounded) return
+        entry.bounding = readWindow(conversation.id, anchor).then(window => {
+          if (entries.get(id) !== entry) return
+          const budget = budgetFor(id)
+          const bytes = retainedBytes(window, budget)
+          if (bytes > budget) {
+            forget(id)
+            return
+          }
+          usedBytes += bytes - entry.bytes
+          entry.bytes = bytes
+          entry.conversation = window
+          entry.bounding = undefined
+          trim()
+        }, () => {
+          if (entries.get(id) === entry) forget(id)
+        })
+      },
+      async get(
+        conversationId: string,
+        resume: (id: string, after?: ChatHistoryCursor) => Promise<ChatSyncCheckpoint | undefined>,
+        display: (conversation: Conversation) => void,
+      ): Promise<Conversation | null> {
+        const id = key(conversationId)
+        const entry = entries.get(id)
+        if (!entry) return null
+        // Displaying the selected conversation parks the outgoing one synchronously.
+        const selection = { entry }
+        restoring = selection
+        try {
+          const previewAfterProjection = !entry.conversation
+          if (entry.conversation) display(entry.conversation)
+          if (entry.bounding) await entry.bounding
+          if (previewAfterProjection && entry.conversation) display(entry.conversation)
+          if (entries.get(id) !== entry || !entry.conversation) return null
+          const after = entry.conversation.history_source
+            ? { revision: entry.conversation.revision, source: entry.conversation.history_source } : undefined
+          const checkpoint = await resume(conversationId, after)
+          if (entries.get(id) !== entry || !entry.conversation) return null
+          const base = entry.conversation
+          if (checkpoint?.conversationRevision === null) {
+            forget(id)
+            throw new Error('Conversation no longer exists')
+          }
+          const replay = checkpoint?.historyReplay
+          const current = replay && replay.through.revision === checkpoint.conversationRevision ? applyReplay(base, replay) : null
+          if (!current || (entry.stillCurrent && !entry.stillCurrent())) {
+            forget(id)
+            return null
+          }
+          return current
+        } finally {
+          if (restoring === selection) restoring = undefined
         }
-        const replay = checkpoint?.historyReplay
-        const current = replay && replay.through.revision === checkpoint.conversationRevision ? applyReplay(base, replay) : null
-        if (!current || (entry.stillCurrent && !entry.stillCurrent())) {
-          forget(id)
-          return null
+      },
+      forget(id: string) { forget(key(id)) },
+      retire(last: Conversation | null) {
+        for (const [id, entry] of entries) {
+          if (entry.scope === scope && (scope <= 0 || entry.bounding || entry.stillCurrent)) forget(id)
         }
-        return current
-      } finally {
-        if (restoring === selection) restoring = undefined
-      }
-    },
-    forget,
-    clear() { for (const id of entries.keys()) forget(id) },
+        if (scope > 0 && last?.history_start != null && last.history_source) this.remember(last)
+      },
+      clear() {
+        for (const [id, entry] of entries) if (entry.scope === scope) forget(id)
+      },
+    }
   }
+  return { forEditor, clear() { for (const id of entries.keys()) forget(id) } }
 }

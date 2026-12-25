@@ -9,6 +9,7 @@ import { htmlThemeCss, readHtmlThemePalette, themedFrameUrl } from './htmlPrevie
 
 const KIVIO_PREVIEW_KEY = 'kivioHtmlPreview'
 const MCP_APP_PROTOCOL_VERSION = '2026-01-26'
+const FALLBACK_HOST_VERSION = '4.0.8'
 const MAX_MESSAGE_CHARS = 4000
 const clampHeight = (height: number) => Math.min(2000, Math.max(80, Math.ceil(height)))
 
@@ -117,7 +118,7 @@ export function McpAppFrame({
   const theme = useThemeKey()
   const [reloadNonce, setReloadNonce] = useState(0)
   const [previewUrl, setPreviewUrl] = useState<string | null>(null)
-  const [prefersBorder, setPrefersBorder] = useState(true)
+  const [prefersBorder, setPrefersBorder] = useState(false)
   const [loading, setLoading] = useState(true)
   const [failed, setFailed] = useState(false)
   const [fullscreen, setFullscreen] = useState(false)
@@ -128,8 +129,23 @@ export function McpAppFrame({
   const dialogRef = useRef<HTMLDialogElement>(null)
 
   const activeInlineWindowRef = useRef<Window | null>(null)
+  const hostVersionRef = useRef(FALLBACK_HOST_VERSION)
   /** Once an MCP App reports its own height via SEP-1865 size-changed, ignore fallback bootstrap height pings to prevent feedback loops. */
   const appManagesSizeRef = useRef(false)
+
+  useEffect(() => {
+    let active = true
+    if (typeof api.getAppVersion === 'function') {
+      void api.getAppVersion()
+        .then((version) => {
+          if (active && typeof version === 'string' && version.trim()) {
+            hostVersionRef.current = version.trim()
+          }
+        })
+        .catch(() => {})
+    }
+    return () => { active = false }
+  }, [])
 
   const parsedArguments = useMemo(() => parseToolInputArguments(toolArguments), [toolArguments])
   const origin = useMemo(() => ({
@@ -200,8 +216,15 @@ export function McpAppFrame({
     }
   }, [fullscreen, previewUrl, failed])
 
+  const closeFullscreen = useCallback(() => {
+    const dialogWindow = dialogFrameRef.current?.contentWindow
+    if (dialogWindow) postJsonRpcNotification(dialogWindow, 'ui/resource-teardown', {})
+    setFullscreen(false)
+  }, [])
+
   useEffect(() => {
     if (!previewUrl) return
+    let active = true
     const onMessage = (event: MessageEvent) => {
       const data = event.data as (JsonRpcMessage & Record<string, unknown>) | null
       if (!data || typeof data !== 'object') return
@@ -219,7 +242,8 @@ export function McpAppFrame({
           setHeight(clampHeight(data.value))
           setMeasured(true)
         } else if (kind === 'error') {
-          if (fromInline) setFailed(true)
+          if (fromDialog) closeFullscreen()
+          setFailed(true)
         } else if (kind === 'open' && typeof data.value === 'string'
           && /^https?:\/\//i.test(data.value) && navigator.userActivation?.isActive) {
           void api.openExternal(data.value).catch((error) => notifyError(`${t.chatMsgOpenLinkFailed}${String(error)}`))
@@ -256,7 +280,7 @@ export function McpAppFrame({
       if (method === 'ui/initialize') {
         postJsonRpcResult(target, requestId, {
           protocolVersion: MCP_APP_PROTOCOL_VERSION,
-          hostInfo: { name: 'Kivio', version: '4.0.6' },
+          hostInfo: { name: 'Kivio', version: hostVersionRef.current },
           hostCapabilities: {
             openLinks: {},
             serverTools: {},
@@ -282,13 +306,16 @@ export function McpAppFrame({
           postJsonRpcError(target, requestId, -32602, 'Invalid params: missing tool name')
           return
         }
+        const canReply = () => active && (
+          target === frameRef.current?.contentWindow || target === dialogFrameRef.current?.contentWindow
+        )
         void api.callMcpAppTool({
           origin,
           toolName,
           arguments: args,
         })
-          .then((result) => postJsonRpcResult(target, requestId, result))
-          .catch((error) => postJsonRpcError(target, requestId, -32000, String(error)))
+          .then((result) => { if (canReply()) postJsonRpcResult(target, requestId, result) })
+          .catch((error) => { if (canReply()) postJsonRpcError(target, requestId, -32000, String(error)) })
         return
       }
 
@@ -310,18 +337,23 @@ export function McpAppFrame({
           return
         }
         void api.openExternal(url)
-          .then(() => postJsonRpcResult(target, requestId, { isError: false }))
+          .then(() => { if (active) postJsonRpcResult(target, requestId, { isError: false }) })
           .catch((error) => {
             notifyError(`${t.chatMsgOpenLinkFailed}${String(error)}`)
-            postJsonRpcResult(target, requestId, { isError: true })
+            if (active) postJsonRpcResult(target, requestId, { isError: true })
           })
         return
       }
 
       if (method === 'ui/request-display-mode') {
-        const mode = params?.mode === 'fullscreen' ? 'fullscreen' : 'inline'
-        setFullscreen(mode === 'fullscreen')
-        postJsonRpcResult(target, requestId, { mode })
+        const requested = params?.mode
+        if (requested === 'fullscreen' || requested === 'inline') {
+          if (requested === 'inline') closeFullscreen()
+          else setFullscreen(true)
+          postJsonRpcResult(target, requestId, { mode: requested })
+        } else {
+          postJsonRpcResult(target, requestId, { mode: fullscreen ? 'fullscreen' : 'inline' })
+        }
         return
       }
 
@@ -331,8 +363,11 @@ export function McpAppFrame({
     }
 
     window.addEventListener('message', onMessage)
-    return () => window.removeEventListener('message', onMessage)
-  }, [previewUrl, fullscreen, onSendPrompt, parsedArguments, origin, reference.toolName, reference.toolResult, t.chatMsgOpenLinkFailed, toolCallId])
+    return () => {
+      active = false
+      window.removeEventListener('message', onMessage)
+    }
+  }, [previewUrl, fullscreen, closeFullscreen, onSendPrompt, parsedArguments, origin, reference.toolName, reference.toolResult, t.chatMsgOpenLinkFailed, toolCallId])
 
   if (failed) return fallback
 
@@ -341,7 +376,7 @@ export function McpAppFrame({
       ref={ref}
       title={reference.title}
       src={src}
-      sandbox="allow-scripts"
+      sandbox="allow-scripts allow-forms"
       referrerPolicy="no-referrer"
       className={className}
       style={frameHeight === undefined ? undefined : { height: frameHeight }}
@@ -349,7 +384,10 @@ export function McpAppFrame({
         if (!isDialog) activeInlineWindowRef.current = event.currentTarget.contentWindow
         syncThemeAndContext(event.currentTarget.contentWindow, isDialog ? 'fullscreen' : 'inline')
       }}
-      onError={() => { if (!isDialog) setFailed(true) }}
+      onError={() => {
+        if (isDialog) closeFullscreen()
+        setFailed(true)
+      }}
     />
   )
 
@@ -380,7 +418,7 @@ export function McpAppFrame({
           ref={dialogRef}
           className="kv-modal kv-html-preview-full"
           aria-label={reference.title}
-          onClose={() => setFullscreen(false)}
+          onClose={closeFullscreen}
           onClick={(event) => { if (event.target === event.currentTarget) dialogRef.current?.close() }}
         >
           <div className="flex justify-end">

@@ -96,9 +96,12 @@ export const dockApi = {
     path = '',
     maxResults = 1000,
     showHidden = false,
+    expandedPaths?: string[],
   ): Promise<DockFsListResult> {
     if (!isTauriRuntime()) return { entries: [], hasMore: false }
-    const raw = await invoke('dock_fs_list', { workdir, path, maxResults, showHidden })
+    const raw = await invoke('dock_fs_list', {
+      workdir, path, maxResults, showHidden, ...(expandedPaths?.length ? { expandedPaths } : {}),
+    })
     return normalizeDockFsListResult(raw)
   },
 

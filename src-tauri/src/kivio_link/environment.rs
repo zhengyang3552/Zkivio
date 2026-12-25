@@ -9,7 +9,7 @@ use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -34,6 +34,8 @@ const CLOUD_METADATA_ADDR: SocketAddr =
 const CLOUD_METADATA_TIMEOUT: Duration = Duration::from_millis(300);
 const DESCRIPTOR_IO_TIMEOUT: Duration = Duration::from_secs(1);
 const TAILSCALE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const TAILSCALE_SERVE_CMD_TIMEOUT: Duration = Duration::from_secs(12);
+const TAILSCALE_CACHE_TTL: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct UptimeHistory {
@@ -194,6 +196,38 @@ pub fn is_tailnet_ipv6(ip: Ipv6Addr) -> bool {
     seg[0] == 0xfd7a && seg[1] == 0x115c && seg[2] == 0xa1e0
 }
 
+/// Global unicast IPv6 (`2000::/3`) suitable for direct P2P/LAN reachability,
+/// excluding loopback, unspecified, multicast, link-local, documentation (`2001:db8::/32`),
+/// and Teredo/6to4 transition ranges.
+pub fn is_global_unicast_ipv6(ip: Ipv6Addr) -> bool {
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+        return false;
+    }
+    let seg = ip.segments();
+    // 2000::/3 global unicast only (excludes fe80::/10 link-local and fc00::/7 ULA)
+    if (seg[0] & 0xe000) != 0x2000 {
+        return false;
+    }
+    // Exclude RFC 3849 documentation (2001:db8::/32), Teredo (2001::/32), 6to4 (2002::/16)
+    if (seg[0] == 0x2001 && (seg[1] == 0x0db8 || seg[1] == 0x0000)) || seg[0] == 0x2002 {
+        return false;
+    }
+    true
+}
+
+pub fn is_mesh_interface_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("tailscale")
+        || lower.starts_with("zt")
+        || lower.starts_with("zerotier")
+        || lower.starts_with("easytier")
+        || (lower.starts_with("et")
+            && lower
+                .as_bytes()
+                .get(2)
+                .is_some_and(|b| b.is_ascii_digit() || *b == b'_' || *b == b'-'))
+}
+
 pub fn is_private_or_tailnet_ipv4(ip: Ipv4Addr) -> bool {
     !ip.is_loopback()
         && !ip.is_unspecified()
@@ -239,7 +273,7 @@ pub fn is_virtual_interface_name(name: &str, platform: &str) -> bool {
 
 pub fn is_tailscale_interface(name: &str, entries: &[NetworkInterfaceEntry]) -> bool {
     let lower = name.to_ascii_lowercase();
-    if lower.starts_with("tailscale") {
+    if is_mesh_interface_name(&lower) {
         return true;
     }
     let has_ts_v6 = entries.iter().any(|entry| match entry.ip {
@@ -358,17 +392,29 @@ pub fn resolve_bound_direct_endpoints(
                 {
                     continue;
                 }
-                if let IpAddr::V4(v4) = entry.ip {
-                    if is_private_or_tailnet_ipv4(v4) && !candidates.contains(&entry.ip) {
-                        candidates.push(entry.ip);
+                match entry.ip {
+                    IpAddr::V4(v4) => {
+                        if is_private_or_tailnet_ipv4(v4) && !candidates.contains(&entry.ip) {
+                            candidates.push(entry.ip);
+                        }
                     }
+                    IpAddr::V6(v6) if bound_host.is_ipv6() => {
+                        if (is_tailnet_ipv6(v6) || is_global_unicast_ipv6(v6))
+                            && !candidates.contains(&entry.ip)
+                        {
+                            candidates.push(entry.ip);
+                        }
+                    }
+                    IpAddr::V6(_) => {}
                 }
             }
         }
     } else {
         match bound_host {
             IpAddr::V4(v4) if is_private_or_tailnet_ipv4(v4) => candidates.push(bound_host),
-            IpAddr::V6(v6) if is_tailnet_ipv6(v6) => candidates.push(bound_host),
+            IpAddr::V6(v6) if is_tailnet_ipv6(v6) || is_global_unicast_ipv6(v6) => {
+                candidates.push(bound_host)
+            }
             _ => {}
         }
     }
@@ -484,13 +530,263 @@ pub fn collect_system_interfaces() -> HashMap<String, Vec<NetworkInterfaceEntry>
     map
 }
 
-async fn probe_tailscale_https_endpoint(environment_id: &str) -> Option<ServerDirectEndpoint> {
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TailscaleStatusInfo {
+    pub installed: bool,
+    pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_dns_name: Option<String>,
+    #[serde(default)]
+    pub tailscale_ips: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub https_url: Option<String>,
+    pub serve_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serve_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TailscalePeerInfo {
+    pub host_name: String,
+    pub dns_name: Option<String>,
+    pub tailscale_ips: Vec<String>,
+    pub os: Option<String>,
+    pub online: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ParsedTailscaleStatus {
+    running: bool,
+    backend_state: Option<String>,
+    self_dns_name: Option<String>,
+    tailscale_ips: Vec<String>,
+    peers: Vec<TailscalePeerInfo>,
+}
+
+/// Locates the Tailscale CLI binary even when GUI apps (macOS .app / Windows desktop)
+/// inherit a minimal `PATH`.
+pub fn resolve_tailscale_cli() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    let candidates: Vec<PathBuf> = vec![
+        PathBuf::from("/Applications/Tailscale.app/Contents/MacOS/Tailscale"),
+        PathBuf::from("/opt/homebrew/bin/tailscale"),
+        PathBuf::from("/usr/local/bin/tailscale"),
+    ];
+    #[cfg(target_os = "windows")]
+    let candidates: Vec<PathBuf> = {
+        let mut list = vec![
+            PathBuf::from(r"C:\Program Files\Tailscale\tailscale.exe"),
+            PathBuf::from(r"C:\Program Files (x86)\Tailscale\tailscale.exe"),
+        ];
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            list.push(
+                PathBuf::from(local_app)
+                    .join("Tailscale")
+                    .join("tailscale.exe"),
+            );
+        }
+        list
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let candidates: Vec<PathBuf> = vec![
+        PathBuf::from("/usr/bin/tailscale"),
+        PathBuf::from("/usr/local/bin/tailscale"),
+    ];
+
+    for path in candidates {
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+
+    if let Some(path_env) = std::env::var_os("PATH") {
+        let bin_name = if cfg!(windows) {
+            "tailscale.exe"
+        } else {
+            "tailscale"
+        };
+        for dir in std::env::split_paths(&path_env) {
+            let candidate = dir.join(bin_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn tailscale_command(cli: &Path) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(cli);
+    cmd.stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+fn parse_tailscale_status_json(raw: &[u8]) -> Option<ParsedTailscaleStatus> {
+    let parsed: Value = serde_json::from_slice(raw).ok()?;
+    let backend_state = parsed
+        .get("BackendState")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let running = backend_state.as_deref() == Some("Running");
+
+    let self_obj = parsed.get("Self");
+    let self_dns_name = self_obj
+        .and_then(|s| s.get("DNSName"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().trim_end_matches('.'))
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let tailscale_ips = self_obj
+        .and_then(|s| s.get("TailscaleIPs"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut peers = Vec::new();
+    if let Some(peer_map) = parsed.get("Peer").and_then(Value::as_object) {
+        for peer in peer_map.values() {
+            let online = peer.get("Online").and_then(Value::as_bool).unwrap_or(false);
+            let dns_name = peer
+                .get("DNSName")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().trim_end_matches('.'))
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let host_name = peer
+                .get("HostName")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    dns_name
+                        .as_deref()
+                        .and_then(|d| d.split('.').next())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_default();
+            let ips: Vec<String> = peer
+                .get("TailscaleIPs")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let os = peer
+                .get("OS")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if !ips.is_empty() || dns_name.is_some() {
+                peers.push(TailscalePeerInfo {
+                    host_name,
+                    dns_name,
+                    tailscale_ips: ips,
+                    os,
+                    online,
+                });
+            }
+        }
+    }
+
+    Some(ParsedTailscaleStatus {
+        running,
+        backend_state,
+        self_dns_name,
+        tailscale_ips,
+        peers,
+    })
+}
+
+/// Checks whether `tailscale serve status --json` proxies HTTPS traffic on port 443
+/// to the given local Kivio port (e.g. `http://127.0.0.1:3773` or `http://localhost:3773`).
+fn parse_tailscale_serve_matches_port(raw: &[u8], port: u16) -> Option<String> {
+    let parsed: Value = serde_json::from_slice(raw).ok()?;
+    let web = parsed.get("Web")?.as_object()?;
+    let target_suffixes = [
+        format!("://127.0.0.1:{port}"),
+        format!("://localhost:{port}"),
+        format!("://[::1]:{port}"),
+    ];
+    for (host_port, config) in web {
+        let Some(handlers) = config.get("Handlers").and_then(Value::as_object) else {
+            continue;
+        };
+        for handler in handlers.values() {
+            let Some(proxy) = handler.get("Proxy").and_then(Value::as_str) else {
+                continue;
+            };
+            let normalized = proxy.trim().trim_end_matches('/');
+            if target_suffixes
+                .iter()
+                .any(|suffix| normalized.ends_with(suffix))
+            {
+                let host = host_port
+                    .strip_suffix(":443")
+                    .unwrap_or(host_port.as_str())
+                    .trim_end_matches('.');
+                if !host.is_empty() {
+                    return Some(format!("https://{host}"));
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn run_tailscale_status(cli: &Path) -> Result<ParsedTailscaleStatus, String> {
     let output = tokio::time::timeout(
         TAILSCALE_PROBE_TIMEOUT,
-        tokio::process::Command::new("tailscale")
-            .args(["status", "--json"])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+        tailscale_command(cli).args(["status", "--json"]).output(),
+    )
+    .await
+    .map_err(|_| "Timed out querying Tailscale status".to_owned())?
+    .map_err(|e| format!("Failed to launch Tailscale CLI: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        if let Some(parsed) = parse_tailscale_status_json(&output.stdout) {
+            return Ok(parsed);
+        }
+        return Err(if stderr.is_empty() {
+            "Tailscale is not running".to_owned()
+        } else {
+            stderr
+        });
+    }
+    parse_tailscale_status_json(&output.stdout)
+        .ok_or_else(|| "Unable to parse Tailscale status JSON".to_owned())
+}
+
+async fn query_tailscale_serve_https(cli: &Path, port: u16) -> Option<String> {
+    let output = tokio::time::timeout(
+        TAILSCALE_PROBE_TIMEOUT,
+        tailscale_command(cli)
+            .args(["serve", "status", "--json"])
             .output(),
     )
     .await
@@ -499,18 +795,11 @@ async fn probe_tailscale_https_endpoint(environment_id: &str) -> Option<ServerDi
     if !output.status.success() {
         return None;
     }
-    let parsed: Value = serde_json::from_slice(&output.stdout).ok()?;
-    let dns_name = parsed
-        .get("Self")
-        .and_then(|s| s.get("DNSName"))
-        .and_then(Value::as_str)?
-        .trim()
-        .trim_end_matches('.');
-    if dns_name.is_empty() {
-        return None;
-    }
+    parse_tailscale_serve_matches_port(&output.stdout, port)
+}
+
+async fn verify_tailscale_https_descriptor(dns_name: &str, environment_id: &str) -> Option<String> {
     let http_base_url = format!("https://{dns_name}/");
-    let ws_base_url = format!("wss://{dns_name}/");
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(2))
@@ -528,10 +817,152 @@ async fn probe_tailscale_https_endpoint(environment_id: &str) -> Option<ServerDi
     if body.get("environmentId").and_then(Value::as_str) != Some(environment_id) {
         return None;
     }
+    Some(format!("https://{dns_name}"))
+}
+
+pub async fn inspect_tailscale_status(
+    port: Option<u16>,
+    environment_id: Option<&str>,
+) -> TailscaleStatusInfo {
+    let serve_command = port.map(|p| format!("tailscale serve --bg http://127.0.0.1:{p}"));
+    let Some(cli) = resolve_tailscale_cli() else {
+        return TailscaleStatusInfo {
+            installed: false,
+            running: false,
+            backend_state: None,
+            self_dns_name: None,
+            tailscale_ips: Vec::new(),
+            https_url: None,
+            serve_active: false,
+            serve_command,
+            detail: None,
+        };
+    };
+
+    let status = match run_tailscale_status(&cli).await {
+        Ok(s) => s,
+        Err(detail) => {
+            return TailscaleStatusInfo {
+                installed: true,
+                running: false,
+                backend_state: None,
+                self_dns_name: None,
+                tailscale_ips: Vec::new(),
+                https_url: None,
+                serve_active: false,
+                serve_command,
+                detail: Some(detail),
+            };
+        }
+    };
+
+    let mut serve_active = false;
+    let mut https_url = None;
+    if status.running {
+        if let Some(p) = port {
+            if let Some(served) = query_tailscale_serve_https(&cli, p).await {
+                serve_active = true;
+                https_url = Some(served);
+            }
+        }
+        if https_url.is_none() {
+            if let (Some(dns_name), Some(env_id)) =
+                (status.self_dns_name.as_deref(), environment_id)
+            {
+                if let Some(verified) = verify_tailscale_https_descriptor(dns_name, env_id).await {
+                    https_url = Some(verified);
+                }
+            }
+        }
+    }
+
+    TailscaleStatusInfo {
+        installed: true,
+        running: status.running,
+        backend_state: status.backend_state,
+        self_dns_name: status.self_dns_name,
+        tailscale_ips: status.tailscale_ips,
+        https_url,
+        serve_active,
+        serve_command,
+        detail: None,
+    }
+}
+
+pub async fn list_tailscale_online_peers() -> Vec<TailscalePeerInfo> {
+    let Some(cli) = resolve_tailscale_cli() else {
+        return Vec::new();
+    };
+    match run_tailscale_status(&cli).await {
+        Ok(status) if status.running => status
+            .peers
+            .into_iter()
+            .filter(|peer| peer.online)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+pub async fn set_tailscale_serve(
+    port: u16,
+    enabled: bool,
+    environment_id: Option<&str>,
+) -> Result<TailscaleStatusInfo, String> {
+    let cli = resolve_tailscale_cli()
+        .ok_or_else(|| "Tailscale is not installed on this device".to_owned())?;
+    let current = run_tailscale_status(&cli).await?;
+    if !current.running {
+        return Err("Tailscale is installed but not signed in or running".to_owned());
+    }
+
+    let args: Vec<String> = if enabled {
+        vec![
+            "serve".to_owned(),
+            "--bg".to_owned(),
+            format!("http://127.0.0.1:{port}"),
+        ]
+    } else {
+        vec![
+            "serve".to_owned(),
+            "--https=443".to_owned(),
+            "off".to_owned(),
+        ]
+    };
+
+    let output = tokio::time::timeout(
+        TAILSCALE_SERVE_CMD_TIMEOUT,
+        tailscale_command(&cli).args(&args).output(),
+    )
+    .await
+    .map_err(|_| "Timed out configuring Tailscale Serve".to_owned())?
+    .map_err(|e| format!("Failed to run Tailscale Serve: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let msg = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(if msg.is_empty() {
+            "Tailscale Serve returned a non-zero exit status".to_owned()
+        } else {
+            msg
+        });
+    }
+
+    Ok(inspect_tailscale_status(Some(port), environment_id).await)
+}
+
+async fn probe_tailscale_https_endpoint(
+    environment_id: &str,
+    port: u16,
+) -> Option<ServerDirectEndpoint> {
+    let status = inspect_tailscale_status(Some(port), Some(environment_id)).await;
+    let https_origin = status.https_url?;
+    let trimmed = https_origin.trim_end_matches('/');
+    let host_part = trimmed.strip_prefix("https://")?;
     Some(ServerDirectEndpoint {
         kind: DirectEndpointKind::Tailnet,
-        http_base_url,
-        ws_base_url,
+        http_base_url: format!("https://{host_part}/"),
+        ws_base_url: format!("wss://{host_part}/"),
     })
 }
 
@@ -611,6 +1042,13 @@ struct CachedRuntimeDescriptorFields {
     agent_activity_publishing: bool,
 }
 
+#[derive(Clone, Default)]
+struct CachedTailscaleEndpoint {
+    endpoint: Option<ServerDirectEndpoint>,
+    probed_at: Option<Instant>,
+    probed_port: Option<u16>,
+}
+
 /// Manages `GET /api/v1/descriptor` with a 1s single-flight disk read timeout
 /// and last-value memory fallback so liveness probes never stall on slow I/O.
 pub struct EnvironmentDescriptorService {
@@ -619,8 +1057,7 @@ pub struct EnvironmentDescriptorService {
     default_label: String,
     platform: EnvironmentPlatformInfo,
     on_cloud_vm: OnceCell<bool>,
-    tailscale_https: Mutex<Option<ServerDirectEndpoint>>,
-    tailscale_probed: OnceCell<()>,
+    tailscale_cache: Mutex<CachedTailscaleEndpoint>,
     last_fields: Arc<Mutex<CachedRuntimeDescriptorFields>>,
     single_flight: Arc<Semaphore>,
 }
@@ -644,8 +1081,7 @@ impl EnvironmentDescriptorService {
             default_label: label,
             platform: current_platform_info(),
             on_cloud_vm: OnceCell::new(),
-            tailscale_https: Mutex::new(None),
-            tailscale_probed: OnceCell::new(),
+            tailscale_cache: Mutex::new(CachedTailscaleEndpoint::default()),
             last_fields: Arc::new(Mutex::new(CachedRuntimeDescriptorFields {
                 always_on: initial_always_on,
                 custom_label: None,
@@ -661,6 +1097,18 @@ impl EnvironmentDescriptorService {
 
     pub fn app_data_dir(&self) -> &Path {
         &self.app_data_dir
+    }
+
+    pub fn default_label(&self) -> &str {
+        &self.default_label
+    }
+
+    pub fn platform(&self) -> &EnvironmentPlatformInfo {
+        &self.platform
+    }
+
+    pub fn invalidate_tailscale_cache(&self) {
+        *self.tailscale_cache.lock() = CachedTailscaleEndpoint::default();
     }
 
     pub async fn is_cloud_vm(&self) -> bool {
@@ -679,51 +1127,58 @@ impl EnvironmentDescriptorService {
         let Some(addr) = bound_addr else {
             return Vec::new();
         };
-        if addr.ip().is_loopback() {
-            return Vec::new();
-        }
-        let on_cloud_vm = self.is_cloud_vm().await;
-        let interfaces = collect_system_interfaces();
-        let isolated_bridges = if self.platform.os == "linux" && addr.ip().is_unspecified() {
-            let names: Vec<String> = interfaces.keys().cloned().collect();
-            tokio::task::spawn_blocking(move || {
-                read_isolated_linux_bridges(&names, Path::new("/sys/class/net"))
-            })
-            .await
-            .unwrap_or_default()
+        let mut endpoints = if addr.ip().is_loopback() {
+            Vec::new()
         } else {
-            HashSet::new()
+            let on_cloud_vm = self.is_cloud_vm().await;
+            let interfaces = collect_system_interfaces();
+            let isolated_bridges = if self.platform.os == "linux" && addr.ip().is_unspecified() {
+                let names: Vec<String> = interfaces.keys().cloned().collect();
+                tokio::task::spawn_blocking(move || {
+                    read_isolated_linux_bridges(&names, Path::new("/sys/class/net"))
+                })
+                .await
+                .unwrap_or_default()
+            } else {
+                HashSet::new()
+            };
+
+            resolve_bound_direct_endpoints(
+                &self.platform.os,
+                addr.ip(),
+                addr.port(),
+                &interfaces,
+                on_cloud_vm,
+                &isolated_bridges,
+            )
         };
 
-        let mut endpoints = resolve_bound_direct_endpoints(
-            &self.platform.os,
-            addr.ip(),
-            addr.port(),
-            &interfaces,
-            on_cloud_vm,
-            &isolated_bridges,
-        );
-
-        // Background single-shot Tailscale Serve HTTPS probe so we never block descriptor reads.
-        let env_id = self.environment_id.clone();
-        let ts_slot = self.tailscale_https.lock().clone();
-        if let Some(ts_ep) = ts_slot {
+        // TTL-cached Tailscale Serve HTTPS probe: works even when bound to 127.0.0.1!
+        let cached = {
+            let guard = self.tailscale_cache.lock();
+            let fresh = guard.probed_port == Some(addr.port())
+                && guard
+                    .probed_at
+                    .is_some_and(|at| at.elapsed() < TAILSCALE_CACHE_TTL);
+            fresh.then(|| guard.endpoint.clone())
+        };
+        let ts_ep = match cached {
+            Some(ep) => ep,
+            None => {
+                let found = probe_tailscale_https_endpoint(&self.environment_id, addr.port()).await;
+                *self.tailscale_cache.lock() = CachedTailscaleEndpoint {
+                    endpoint: found.clone(),
+                    probed_at: Some(Instant::now()),
+                    probed_port: Some(addr.port()),
+                };
+                found
+            }
+        };
+        if let Some(ts_ep) = ts_ep {
             if !endpoints
                 .iter()
                 .any(|e| e.http_base_url == ts_ep.http_base_url)
             {
-                endpoints.push(ts_ep);
-            }
-        } else if self.tailscale_probed.get().is_none() {
-            let _ = self
-                .tailscale_probed
-                .get_or_init(|| async {
-                    if let Some(found) = probe_tailscale_https_endpoint(&env_id).await {
-                        *self.tailscale_https.lock() = Some(found);
-                    }
-                })
-                .await;
-            if let Some(ts_ep) = self.tailscale_https.lock().clone() {
                 endpoints.push(ts_ep);
             }
         }
@@ -1261,5 +1716,135 @@ mod tests {
         assert!(snap.cpu_count >= 1);
         assert!(snap.total_memory_bytes >= snap.available_memory_bytes);
         assert!((0.0..=1.0).contains(&snap.cpu_utilization));
+    }
+
+    #[test]
+    fn direct_endpoints_detect_mesh_interfaces_and_dual_stack_ipv6() {
+        let mut ifaces = HashMap::new();
+        ifaces.insert(
+            "et0".into(),
+            vec![NetworkInterfaceEntry {
+                ip: IpAddr::V4(Ipv4Addr::new(10, 144, 0, 2)),
+                internal: false,
+                mac: None,
+            }],
+        );
+        ifaces.insert(
+            "zt1234".into(),
+            vec![NetworkInterfaceEntry {
+                ip: IpAddr::V4(Ipv4Addr::new(10, 244, 1, 8)),
+                internal: false,
+                mac: None,
+            }],
+        );
+        ifaces.insert(
+            "en0".into(),
+            vec![
+                NetworkInterfaceEntry {
+                    ip: IpAddr::V4(Ipv4Addr::new(192, 168, 3, 10)),
+                    internal: false,
+                    mac: None,
+                },
+                NetworkInterfaceEntry {
+                    ip: IpAddr::V6("240e:3b4:1234::10".parse().unwrap()),
+                    internal: false,
+                    mac: None,
+                },
+                NetworkInterfaceEntry {
+                    ip: IpAddr::V6("fe80::1".parse().unwrap()),
+                    internal: false,
+                    mac: None,
+                },
+                NetworkInterfaceEntry {
+                    ip: IpAddr::V6("2001:db8::1".parse().unwrap()),
+                    internal: false,
+                    mac: None,
+                },
+            ],
+        );
+        ifaces.insert(
+            "utun5".into(),
+            vec![NetworkInterfaceEntry {
+                ip: IpAddr::V6("fd7a:115c:a1e0::42".parse().unwrap()),
+                internal: false,
+                mac: None,
+            }],
+        );
+
+        let v6_eps = resolve_bound_direct_endpoints(
+            "darwin",
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            3773,
+            &ifaces,
+            false,
+            &HashSet::new(),
+        );
+        assert!(v6_eps.iter().any(|e| e.kind == DirectEndpointKind::Tailnet
+            && e.http_base_url == "http://10.144.0.2:3773/"));
+        assert!(v6_eps.iter().any(|e| e.kind == DirectEndpointKind::Tailnet
+            && e.http_base_url == "http://10.244.1.8:3773/"));
+        assert!(v6_eps.iter().any(|e| e.kind == DirectEndpointKind::Tailnet
+            && e.http_base_url == "http://[fd7a:115c:a1e0::42]:3773/"));
+        assert!(v6_eps.iter().any(|e| e.kind == DirectEndpointKind::Lan
+            && e.http_base_url == "http://[240e:3b4:1234::10]:3773/"));
+        assert!(!v6_eps.iter().any(|e| e.http_base_url.contains("fe80::1")));
+        assert!(!v6_eps.iter().any(|e| e.http_base_url.contains("2001:db8")));
+    }
+
+    #[test]
+    fn tailscale_status_and_serve_json_parsers_extract_peers_and_matching_port() {
+        let status_json = br#"{
+            "BackendState": "Running",
+            "Self": {
+                "DNSName": "zmair-mac.tail1a2b.ts.net.",
+                "TailscaleIPs": ["100.64.0.10", "fd7a:115c:a1e0::10"]
+            },
+            "Peer": {
+                "node1": {
+                    "HostName": "ZHY",
+                    "DNSName": "zhy.tail1a2b.ts.net.",
+                    "TailscaleIPs": ["100.64.0.20"],
+                    "OS": "windows",
+                    "Online": true
+                },
+                "node2": {
+                    "HostName": "offline-box",
+                    "DNSName": "offline.tail1a2b.ts.net.",
+                    "TailscaleIPs": ["100.64.0.30"],
+                    "OS": "linux",
+                    "Online": false
+                }
+            }
+        }"#;
+        let parsed = parse_tailscale_status_json(status_json).expect("parsed status");
+        assert!(parsed.running);
+        assert_eq!(
+            parsed.self_dns_name.as_deref(),
+            Some("zmair-mac.tail1a2b.ts.net")
+        );
+        assert_eq!(
+            parsed.tailscale_ips,
+            vec!["100.64.0.10", "fd7a:115c:a1e0::10"]
+        );
+        assert_eq!(parsed.peers.len(), 2);
+        let online: Vec<_> = parsed.peers.iter().filter(|p| p.online).collect();
+        assert_eq!(online.len(), 1);
+        assert_eq!(online[0].host_name, "ZHY");
+        assert_eq!(online[0].dns_name.as_deref(), Some("zhy.tail1a2b.ts.net"));
+
+        let serve_json = br#"{
+            "Web": {
+                "zmair-mac.tail1a2b.ts.net:443": {
+                    "Handlers": {
+                        "/": { "Proxy": "http://127.0.0.1:3773" }
+                    }
+                }
+            }
+        }"#;
+        assert_eq!(
+            parse_tailscale_serve_matches_port(serve_json, 3773).as_deref(),
+            Some("https://zmair-mac.tail1a2b.ts.net")
+        );
+        assert_eq!(parse_tailscale_serve_matches_port(serve_json, 4000), None);
     }
 }

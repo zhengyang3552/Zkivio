@@ -1,5 +1,5 @@
 //! Shared OpenAI-compatible Chat Completions wire protocol and host-configured HTTP provider.
-use super::error::provider_error_code;
+use super::error::{provider_error_code, provider_error_payload};
 use super::usage::model_usage_from_openai_value;
 use super::{
     pending_tool_calls_from_openai_message, stream_read_error, FinishReason, GenerateOutput,
@@ -678,10 +678,7 @@ pub async fn decode_chat_stream(
             if let Some(native) = openai_native_finish_reason(&value) {
                 native_finish_reason = Some(native.to_string());
             }
-            if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
-                let message = format!("{label} stream error: {error}");
-                let code = provider_error_code(error);
-                let mut error = ModelError::from_provider_stream(code.as_deref(), message);
+            if let Some(mut error) = chat_provider_error(&value, label, true) {
                 error.partial_text = non_empty(full);
                 return Err(error);
             }
@@ -766,22 +763,45 @@ pub async fn decode_chat_stream(
     Ok(output)
 }
 
+fn chat_provider_error(value: &Value, label: &str, stream: bool) -> Option<ModelError> {
+    if let Some(error) = provider_error_payload(value)
+        .or_else(|| value["choices"].get(0).and_then(provider_error_payload))
+        .or_else(|| (value["type"] == "error").then_some(value))
+    {
+        let code = provider_error_code(error);
+        return Some(if stream {
+            ModelError::from_provider_stream(
+                code.as_deref(),
+                format!("{label} stream error: {error}"),
+            )
+        } else {
+            ModelError::from_provider_payload(
+                code.as_deref(),
+                invalid_response(label, &error.to_string()).message,
+            )
+        });
+    }
+    // A relay can normalize the upstream reason to stop, length, or a generic error.
+    let native = openai_native_finish_reason(value)
+        .filter(|code| super::error::is_context_overflow_code(code))?;
+    Some(ModelError::from_provider_payload(
+        Some(native),
+        format!("{label} provider native_finish_reason: {native}"),
+    ))
+}
+
 pub fn output_from_chat_completion(
     value: &Value,
     raw: &str,
     label: &str,
 ) -> Result<GenerateOutput, ModelError> {
+    if let Some(error) = chat_provider_error(value, label, false) {
+        return Err(error);
+    }
     let choice = value
         .get("choices")
         .and_then(|choices| choices.get(0))
-        .ok_or_else(|| {
-            let error = invalid_response(label, raw);
-            if let Some(code) = value.get("error").and_then(provider_error_code) {
-                ModelError::from_provider_payload(Some(&code), error.message)
-            } else {
-                error
-            }
-        })?;
+        .ok_or_else(|| invalid_response(label, raw))?;
     let finish_reason =
         chat_finish_reason(choice["finish_reason"].as_str(), label).map_err(|mut error| {
             error.partial_text = non_empty(assistant_text_from_openai_message(&choice["message"]));
@@ -1901,6 +1921,34 @@ fn request_label(request: &GenerateRequest, fallback: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpt_relay_native_overflow_is_not_a_successful_or_retryable_finish() {
+        for reason in ["stop", "length", "error"] {
+            let response = serde_json::json!({"choices":[{
+                "finish_reason":reason, "native_finish_reason":"context_length_exceeded",
+                "message":{"content":"partial"}
+            }]});
+            let error =
+                output_from_chat_completion(&response, &response.to_string(), "Chat").unwrap_err();
+            assert_eq!(error.kind, ModelErrorKind::ContextOverflow, "{reason}");
+            assert!(!error.is_retryable_stream_error());
+        }
+    }
+
+    #[test]
+    fn chat_overflow_uses_the_relay_error_before_a_generic_stop() {
+        for response in [
+            serde_json::json!({"choices":[{"finish_reason":"error","error":{"code":"context_window_exceeded","message":"reduce prompt"}}]}),
+            serde_json::json!({"choices":[{"finish_reason":"stop","message":{"content":"partial"}}],"error":{"code":"context_length_exceeded"}}),
+            serde_json::json!({"type":"error","code":"context_length_exceeded","message":"reduce prompt"}),
+        ] {
+            let error =
+                output_from_chat_completion(&response, &response.to_string(), "Chat").unwrap_err();
+            assert_eq!(error.kind, ModelErrorKind::ContextOverflow, "{response}");
+            assert!(!error.is_retryable_stream_error());
+        }
+    }
 
     #[test]
     fn stream_tool_index_is_bounded_before_allocation() {

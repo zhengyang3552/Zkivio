@@ -105,32 +105,6 @@ pub struct McpImportResult {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct CursorMcpJson {
-    #[serde(default, rename = "mcpServers")]
-    mcp_servers: HashMap<String, CursorMcpServer>,
-}
-
-#[derive(Debug, Deserialize)]
-struct CursorMcpServer {
-    #[serde(default)]
-    command: String,
-    #[serde(default)]
-    args: Vec<String>,
-    #[serde(default)]
-    env: HashMap<String, String>,
-    #[serde(default)]
-    headers: HashMap<String, String>,
-    #[serde(default)]
-    cwd: Option<String>,
-    #[serde(default)]
-    url: String,
-    #[serde(default)]
-    transport: Option<String>,
-    #[serde(default, rename = "type")]
-    server_type: Option<String>,
-}
-
 #[derive(Debug, Default)]
 pub struct EnabledToolCatalog {
     pub tools: Vec<ChatToolDefinition>,
@@ -419,27 +393,143 @@ fn mcp_server_tool_enabled(server: &ChatMcpServer, tool_name: &str) -> bool {
 
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_mcp_test_server(
+    app: AppHandle,
     state: State<'_, AppState>,
     server: ChatMcpServer,
     timeout_ms: Option<u64>,
 ) -> Result<McpTestResult, String> {
     // tauri command 必须返回 Result 才能用 State<'_, _>；前端仍读 McpTestResult（永不 Err）。
-    Ok(
-        match list_server_tools(&state.http(), &server, timeout_ms.unwrap_or(60_000)).await {
-            Ok((tools, icons)) => McpTestResult {
-                success: true,
-                tools,
-                error: None,
-                icons,
-            },
-            Err(err) => McpTestResult {
-                success: false,
-                tools: Vec::new(),
-                error: Some(err),
-                icons: Vec::new(),
-            },
+    let manager = state.mcp_manager();
+    let prepared = manager.prepare_server_for_test(Some(&app), &server).await;
+    let http = crate::api::shared_mcp_http_client();
+    let timeout = timeout_ms.unwrap_or(60_000);
+    let outcome = match list_server_tools(&http, &prepared, timeout).await {
+        Ok(ok) => Ok(ok),
+        Err(err) if super::conn::is_oauth_refreshable_error(&err) => {
+            if let Some(refreshed) = manager.refresh_mcp_oauth(Some(&app), &prepared, true).await {
+                list_server_tools(&http, &refreshed, timeout).await
+            } else {
+                Err(err)
+            }
+        }
+        Err(err) => Err(err),
+    };
+    Ok(match outcome {
+        Ok((tools, icons)) => McpTestResult {
+            success: true,
+            tools,
+            error: None,
+            icons,
         },
-    )
+        Err(err) => McpTestResult {
+            success: false,
+            tools: Vec::new(),
+            error: Some(err),
+            icons: Vec::new(),
+        },
+    })
+}
+
+fn json_scalar_to_string(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn json_object_to_string_map(value: Option<&Value>) -> HashMap<String, String> {
+    let Some(map) = value.and_then(Value::as_object) else {
+        return HashMap::new();
+    };
+    map.iter()
+        .filter_map(|(k, v)| {
+            let key = k.trim();
+            if key.is_empty() {
+                return None;
+            }
+            json_scalar_to_string(v).map(|val| (key.to_string(), val))
+        })
+        .collect()
+}
+
+fn toml_table_to_string_map(value: Option<&toml::Value>) -> HashMap<String, String> {
+    let Some(table) = value.and_then(toml::Value::as_table) else {
+        return HashMap::new();
+    };
+    table
+        .iter()
+        .filter_map(|(k, v)| {
+            let key = k.trim();
+            if key.is_empty() {
+                return None;
+            }
+            let rendered = match v {
+                toml::Value::String(s) => Some(s.clone()),
+                toml::Value::Integer(n) => Some(n.to_string()),
+                toml::Value::Float(f) => Some(f.to_string()),
+                toml::Value::Boolean(b) => Some(b.to_string()),
+                _ => None,
+            }?;
+            Some((key.to_string(), rendered))
+        })
+        .collect()
+}
+
+fn parse_cursor_server_entry(name: String, entry: &Value) -> Option<ChatMcpServer> {
+    let obj = entry.as_object()?;
+    let command = obj
+        .get("command")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let args = obj
+        .get("args")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(json_scalar_to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let env = json_object_to_string_map(obj.get("env"));
+    let headers = json_object_to_string_map(obj.get("headers"));
+    let cwd = obj
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let url = obj
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let raw_transport = obj
+        .get("transport")
+        .and_then(Value::as_str)
+        .or_else(|| obj.get("type").and_then(Value::as_str));
+    if command.trim().is_empty() && url.is_empty() {
+        return None;
+    }
+    let transport = normalize_imported_transport(raw_transport, &url);
+    Some(imported_mcp_server(
+        name, transport, url, command, args, env, headers, cwd,
+    ))
+}
+
+fn parse_cursor_mcp_servers_from_value(root: &Value) -> Vec<ChatMcpServer> {
+    let Some(map) = root.get("mcpServers").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    entries
+        .into_iter()
+        .filter_map(|(name, value)| parse_cursor_server_entry(name.clone(), value))
+        .collect()
 }
 
 #[cfg_attr(feature = "desktop", tauri::command)]
@@ -454,7 +544,7 @@ pub fn chat_mcp_import_json(path: String) -> McpImportResult {
             }
         }
     };
-    let parsed: CursorMcpJson = match serde_json::from_str(&raw) {
+    let parsed: Value = match json5::from_str(&raw) {
         Ok(parsed) => parsed,
         Err(err) => {
             return McpImportResult {
@@ -465,25 +555,7 @@ pub fn chat_mcp_import_json(path: String) -> McpImportResult {
         }
     };
 
-    let servers = parsed
-        .mcp_servers
-        .into_iter()
-        .map(|(name, server)| ChatMcpServer {
-            id: format!("mcp-{}", uuid::Uuid::new_v4()),
-            name,
-            enabled: false,
-            transport: normalize_imported_transport(&server),
-            url: server.url,
-            command: server.command,
-            args: server.args,
-            env: server.env,
-            headers: server.headers,
-            cwd: server.cwd,
-            enabled_tools: Vec::new(),
-            connector_id: None,
-            auth: None,
-        })
-        .collect();
+    let servers = parse_cursor_mcp_servers_from_value(&parsed);
 
     McpImportResult {
         success: true,
@@ -509,49 +581,6 @@ pub struct CliImportScan {
     codex: CliMcpGroup,
     opencode: CliMcpGroup,
     pi: CliMcpGroup,
-}
-
-/// Codex `~/.codex/config.toml` 的 `[mcp_servers.<name>]` 子表（全 stdio）。
-/// 忽略 `enabled` / `startup_timeout_sec` 等字段。
-#[derive(Debug, Deserialize)]
-struct CodexMcpServer {
-    #[serde(default)]
-    command: String,
-    #[serde(default)]
-    args: Vec<String>,
-    #[serde(default)]
-    env: HashMap<String, String>,
-    #[serde(default)]
-    cwd: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct CodexConfig {
-    #[serde(default)]
-    mcp_servers: HashMap<String, CodexMcpServer>,
-}
-
-/// OpenCode `~/.config/opencode/opencode.json` 的 `mcp.<name>`。
-/// `type:"local"` → stdio（`command` 是 `[cmd, ...args]` 数组）；
-/// `type:"remote"` → streamable_http（`url` + `headers`）。
-#[derive(Debug, Deserialize)]
-struct OpencodeMcpServer {
-    #[serde(default, rename = "type")]
-    server_type: Option<String>,
-    #[serde(default)]
-    command: Vec<String>,
-    #[serde(default)]
-    environment: HashMap<String, String>,
-    #[serde(default)]
-    url: String,
-    #[serde(default)]
-    headers: HashMap<String, String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct OpencodeConfig {
-    #[serde(default)]
-    mcp: HashMap<String, OpencodeMcpServer>,
 }
 
 /// 组装一条导入用的 `ChatMcpServer`：新 uuid、默认停用、无连接器/认证。
@@ -583,7 +612,7 @@ fn imported_mcp_server(
 }
 
 /// 读 `~/.claude.json` 顶层 `mcpServers`（schema 同 Cursor mcp.json）。跳过
-/// `projects[*].mcpServers`。文件缺失 → `available:false`；解析失败 → 空组。
+/// `projects[*].mcpServers`。文件缺失 → `available:false`；逐条容错解析。
 fn parse_claude_mcp(home: &Path) -> CliMcpGroup {
     let path = home.join(".claude.json");
     if !path.exists() {
@@ -591,25 +620,8 @@ fn parse_claude_mcp(home: &Path) -> CliMcpGroup {
     }
     let servers = fs::read_to_string(&path)
         .ok()
-        .and_then(|raw| serde_json::from_str::<CursorMcpJson>(&raw).ok())
-        .map(|parsed| {
-            parsed
-                .mcp_servers
-                .into_iter()
-                .map(|(name, server)| {
-                    imported_mcp_server(
-                        name,
-                        normalize_imported_transport(&server),
-                        server.url,
-                        server.command,
-                        server.args,
-                        server.env,
-                        server.headers,
-                        server.cwd,
-                    )
-                })
-                .collect()
-        })
+        .and_then(|raw| json5::from_str::<Value>(&raw).ok())
+        .map(|parsed| parse_cursor_mcp_servers_from_value(&parsed))
         .unwrap_or_default();
     CliMcpGroup {
         available: true,
@@ -617,7 +629,8 @@ fn parse_claude_mcp(home: &Path) -> CliMcpGroup {
     }
 }
 
-/// 读 `~/.codex/config.toml` 的 `[mcp_servers.*]`（全 stdio）。
+/// 读 `~/.codex/config.toml` 的 `[mcp_servers.*]`（同时支持 stdio 与 Streamable HTTP）。
+/// 逐条容错解析，单条格式异常或数字类型 env 值不会拖垮整个文件。
 fn parse_codex_mcp(home: &Path) -> CliMcpGroup {
     let path = home.join(".codex").join("config.toml");
     if !path.exists() {
@@ -625,22 +638,81 @@ fn parse_codex_mcp(home: &Path) -> CliMcpGroup {
     }
     let servers = fs::read_to_string(&path)
         .ok()
-        .and_then(|raw| toml::from_str::<CodexConfig>(&raw).ok())
-        .map(|parsed| {
-            parsed
-                .mcp_servers
+        .and_then(|raw| toml::from_str::<toml::Value>(&raw).ok())
+        .and_then(|root| {
+            root.get("mcp_servers")
+                .and_then(toml::Value::as_table)
+                .cloned()
+        })
+        .map(|table| {
+            let mut entries: Vec<(String, toml::Value)> = table.into_iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries
                 .into_iter()
-                .map(|(name, server)| {
-                    imported_mcp_server(
+                .filter_map(|(name, value)| {
+                    let tbl = value.as_table()?;
+                    let url = tbl
+                        .get("url")
+                        .and_then(toml::Value::as_str)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    let command = tbl
+                        .get("command")
+                        .and_then(toml::Value::as_str)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    if !url.is_empty() {
+                        let headers = toml_table_to_string_map(
+                            tbl.get("http_headers").or_else(|| tbl.get("headers")),
+                        );
+                        return Some(imported_mcp_server(
+                            name,
+                            "streamable_http".to_string(),
+                            url,
+                            String::new(),
+                            Vec::new(),
+                            HashMap::new(),
+                            headers,
+                            None,
+                        ));
+                    }
+                    if command.is_empty() {
+                        return None;
+                    }
+                    let args = tbl
+                        .get("args")
+                        .and_then(toml::Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|item| match item {
+                                    toml::Value::String(s) => Some(s.clone()),
+                                    toml::Value::Integer(n) => Some(n.to_string()),
+                                    toml::Value::Float(f) => Some(f.to_string()),
+                                    toml::Value::Boolean(b) => Some(b.to_string()),
+                                    _ => None,
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    let env = toml_table_to_string_map(tbl.get("env"));
+                    let cwd = tbl
+                        .get("cwd")
+                        .and_then(toml::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    Some(imported_mcp_server(
                         name,
                         "stdio".to_string(),
                         String::new(),
-                        server.command,
-                        server.args,
-                        server.env,
+                        command,
+                        args,
+                        env,
                         HashMap::new(),
-                        server.cwd,
-                    )
+                        cwd,
+                    ))
                 })
                 .collect()
         })
@@ -651,50 +723,95 @@ fn parse_codex_mcp(home: &Path) -> CliMcpGroup {
     }
 }
 
-/// 读 `~/.config/opencode/opencode.json` 的 `mcp.*`（local→stdio / remote→http）。
+/// 读 `~/.config/opencode/opencode.json` 或 `opencode.jsonc` 的 `mcp.*`（local→stdio / remote→http）。
+/// 使用 JSON5 解析器以兼容 JSONC 注释与尾逗号，逐条容错解析。
 fn parse_opencode_mcp(home: &Path) -> CliMcpGroup {
-    let path = home.join(".config").join("opencode").join("opencode.json");
-    if !path.exists() {
+    let dir = home.join(".config").join("opencode");
+    let path = if dir.join("opencode.json").exists() {
+        dir.join("opencode.json")
+    } else if dir.join("opencode.jsonc").exists() {
+        dir.join("opencode.jsonc")
+    } else {
         return CliMcpGroup::default();
-    }
+    };
     let servers = fs::read_to_string(&path)
         .ok()
-        .and_then(|raw| serde_json::from_str::<OpencodeConfig>(&raw).ok())
-        .map(|parsed| {
-            parsed
-                .mcp
+        .and_then(|raw| json5::from_str::<Value>(&raw).ok())
+        .and_then(|root| root.get("mcp").and_then(Value::as_object).cloned())
+        .map(|map| {
+            let mut entries: Vec<(String, Value)> = map.into_iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries
                 .into_iter()
-                .map(|(name, server)| {
-                    let is_remote = server
-                        .server_type
-                        .as_deref()
-                        .map(|kind| kind.eq_ignore_ascii_case("remote"))
-                        .unwrap_or(false);
+                .filter_map(|(name, value)| {
+                    let obj = value.as_object()?;
+                    let server_type = obj.get("type").and_then(Value::as_str);
+                    let url = obj
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    let is_remote = server_type
+                        .map(|kind| {
+                            kind.eq_ignore_ascii_case("remote")
+                                || kind.eq_ignore_ascii_case("http")
+                                || kind.eq_ignore_ascii_case("sse")
+                                || kind.eq_ignore_ascii_case("streamable_http")
+                                || kind.eq_ignore_ascii_case("streamable-http")
+                        })
+                        .unwrap_or_else(|| !url.is_empty());
                     if is_remote {
-                        imported_mcp_server(
+                        if url.is_empty() {
+                            return None;
+                        }
+                        let headers = json_object_to_string_map(obj.get("headers"));
+                        Some(imported_mcp_server(
                             name,
                             "streamable_http".to_string(),
-                            server.url,
+                            url,
                             String::new(),
                             Vec::new(),
                             HashMap::new(),
-                            server.headers,
+                            headers,
                             None,
-                        )
+                        ))
                     } else {
-                        let mut parts = server.command.into_iter();
-                        let command = parts.next().unwrap_or_default();
-                        let args = parts.collect::<Vec<_>>();
-                        imported_mcp_server(
+                        let (command, args) = match obj.get("command") {
+                            Some(Value::Array(arr)) => {
+                                let mut parts = arr.iter().filter_map(json_scalar_to_string);
+                                let cmd = parts.next().unwrap_or_default();
+                                (cmd, parts.collect::<Vec<_>>())
+                            }
+                            Some(Value::String(cmd)) => (
+                                cmd.clone(),
+                                obj.get("args")
+                                    .and_then(Value::as_array)
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(json_scalar_to_string)
+                                            .collect::<Vec<_>>()
+                                    })
+                                    .unwrap_or_default(),
+                            ),
+                            _ => return None,
+                        };
+                        if command.trim().is_empty() {
+                            return None;
+                        }
+                        let env = json_object_to_string_map(
+                            obj.get("environment").or_else(|| obj.get("env")),
+                        );
+                        Some(imported_mcp_server(
                             name,
                             "stdio".to_string(),
                             String::new(),
                             command,
                             args,
-                            server.environment,
+                            env,
                             HashMap::new(),
                             None,
-                        )
+                        ))
                     }
                 })
                 .collect()
@@ -732,27 +849,15 @@ fn parse_pi_mcp_layers(candidates: impl IntoIterator<Item = std::path::PathBuf>)
         available = true;
         let Some(parsed) = fs::read_to_string(&path)
             .ok()
-            .and_then(|raw| serde_json::from_str::<CursorMcpJson>(&raw).ok())
+            .and_then(|raw| json5::from_str::<Value>(&raw).ok())
         else {
             continue;
         };
-        // HashMap 迭代序随机，排序保证扫描结果稳定。
-        let mut entries: Vec<_> = parsed.mcp_servers.into_iter().collect();
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
-        for (name, server) in entries {
-            if !seen.insert(name.clone()) {
+        for server in parse_cursor_mcp_servers_from_value(&parsed) {
+            if !seen.insert(server.name.clone()) {
                 continue;
             }
-            servers.push(imported_mcp_server(
-                name,
-                normalize_imported_transport(&server),
-                server.url,
-                server.command,
-                server.args,
-                server.env,
-                server.headers,
-                server.cwd,
-            ));
+            servers.push(server);
         }
     }
     CliMcpGroup { available, servers }
@@ -839,6 +944,9 @@ pub struct McpAppLoadedResource {
 }
 
 fn find_runtime_mcp_server(settings: &Settings, server_id: &str) -> Result<ChatMcpServer, String> {
+    if !settings.chat_tools.enabled {
+        return Err("MCP tools are disabled".to_string());
+    }
     settings
         .chat_tools
         .servers
@@ -940,7 +1048,7 @@ async fn resolve_mcp_app_origin(
     app: &AppHandle,
     state: &AppState,
     origin: &McpAppOrigin,
-) -> Result<(ChatMcpServer, String, bool), String> {
+) -> Result<(ChatMcpServer, String, bool, String), String> {
     let conversation = crate::chat::repository::repository(app)
         .get(app, &origin.conversation_id)
         .await
@@ -983,9 +1091,12 @@ async fn resolve_mcp_app_origin(
         return Err("This conversation does not allow the MCP App server".into());
     }
     let server = find_runtime_mcp_server(&settings, &origin.server_id)?;
-    let read_only =
-        conversation.archived || crate::chat::orchestration::is_read_only(&conversation);
-    Ok((server, tool_name, read_only))
+    let read_only = conversation.archived
+        || conversation.agent_runtime.is_chat()
+        || crate::chat::orchestration::is_read_only(&conversation);
+    let approval_policy =
+        crate::chat::orchestration::builtin_approval_policy_for(app, None, &conversation)?;
+    Ok((server, tool_name, read_only, approval_policy))
 }
 
 #[cfg_attr(feature = "desktop", tauri::command)]
@@ -998,7 +1109,7 @@ pub(crate) async fn mcp_app_load_resource(
     if !uri.starts_with("ui://") || uri.len() <= "ui://".len() {
         return Err("MCP App resource URI must start with ui://".to_string());
     }
-    let (server, tool_name, _) = resolve_mcp_app_origin(&app, &state, &origin).await?;
+    let (server, tool_name, _, _) = resolve_mcp_app_origin(&app, &state, &origin).await?;
     let declares_resource = state
         .mcp_list_tools(Some(&app), &server)
         .await?
@@ -1043,22 +1154,36 @@ pub(crate) async fn mcp_app_call_tool(
     if tool_name.is_empty() {
         return Err("Tool name must not be empty".to_string());
     }
-    let (server, origin_tool_name, read_only) =
+    let (server, origin_tool_name, read_only, approval_policy) =
         resolve_mcp_app_origin(&app, &state, &request.origin).await?;
     if !mcp_server_tool_enabled(&server, &origin_tool_name)
         || !mcp_server_tool_enabled(&server, tool_name)
     {
         return Err("This MCP tool is disabled".into());
     }
-    let tool = state
-        .mcp_list_tools(Some(&app), &server)
-        .await?
+    let tools = state.mcp_list_tools(Some(&app), &server).await?;
+    let declares_origin_resource = tools.iter().any(|tool| {
+        tool.name == origin_tool_name
+            && super::types::mcp_app_resource_uri_from_meta(tool.meta.as_ref()).as_deref()
+                == Some(request.origin.resource_uri.as_str())
+    });
+    if !declares_origin_resource {
+        return Err("The MCP App resource is no longer available".into());
+    }
+    let tool = tools
         .into_iter()
         .find(|tool| tool.name == tool_name && mcp_tool_visible_to(tool, "app"))
         .ok_or_else(|| "This tool is not available to MCP Apps".to_string())?;
     let args = Value::Object(request.arguments);
-    if read_only && !tool_definition_from_mcp(&server, tool).is_read_only_call(&args) {
+    let tool_def = tool_definition_from_mcp(&server, tool);
+    if read_only && !tool_def.is_read_only_call(&args) {
         return Err("This conversation allows only read-only MCP tool calls".into());
+    }
+    if crate::chat::tool_runtime::tool_requires_approval_for_policy(&approval_policy, &tool_def) {
+        return Err(
+            "MCP App tool calls require automatic tool approval policy for this conversation"
+                .into(),
+        );
     }
     let result = state
         .mcp_call_tool(Some(&app), &server, tool_name, args, None)
@@ -1172,10 +1297,12 @@ async fn list_server_tools(
     .await
     .map_err(|_| format!("MCP connection to {} timed out", server.name))??;
     let icons = if let Some(info) = info {
+        // Only remote Streamable HTTP servers may fetch same-origin remote icons; stdio servers
+        // are limited to inline `data:` icons to prevent SSRF via `website_url`.
         let origin = if server.transport == "streamable_http" {
             Some(server.url.as_str())
         } else {
-            info.website_url.as_deref()
+            None
         };
         super::icons::load_icons(info.icons.as_deref().unwrap_or_default(), origin).await
     } else {
@@ -1184,15 +1311,18 @@ async fn list_server_tools(
     Ok((tools_from_mcp(server, tools), icons))
 }
 
-fn normalize_imported_transport(server: &CursorMcpServer) -> String {
-    let raw = server
-        .transport
-        .as_deref()
-        .or(server.server_type.as_deref())
+fn normalize_imported_transport(raw_transport: Option<&str>, url: &str) -> String {
+    let raw = raw_transport
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
-    if raw == "http" || raw == "sse" || raw == "streamable_http" || !server.url.trim().is_empty() {
+    if raw == "stdio" {
+        "stdio".to_string()
+    } else if matches!(
+        raw.as_str(),
+        "http" | "sse" | "streamable_http" | "streamable-http"
+    ) || !url.trim().is_empty()
+    {
         "streamable_http".to_string()
     } else {
         "stdio".to_string()
@@ -1518,7 +1648,22 @@ async fn call_native_tool(
         }
     }
     if tool.name == "read" {
-        if let Some(path) = arguments.get("path").and_then(Value::as_str) {
+        let single_internal_path = arguments
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .or_else(|| {
+                let paths = arguments.get("paths").and_then(Value::as_array)?;
+                let non_empty: Vec<&str> = paths
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .collect();
+                (non_empty.len() == 1).then(|| non_empty[0])
+            });
+        if let Some(path) = single_internal_path {
             if path.starts_with("tool://") {
                 let ctx = native_ctx
                     .as_ref()
@@ -1561,6 +1706,31 @@ async fn call_native_tool(
                 return read_file_tool_result(crate::native_tools::read_text_content(
                     path, content, &arguments,
                 )?);
+            }
+        } else if let Some(paths) = arguments.get("paths").and_then(Value::as_array) {
+            let non_empty: Vec<&str> = paths
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .collect();
+            if non_empty.iter().any(|p| p.starts_with("mcp://")) {
+                if !non_empty.iter().all(|p| p.starts_with("mcp://")) {
+                    return Err(
+                        "Read mcp:// resource URIs separately from local file paths".to_string()
+                    );
+                }
+                let ctx = native_ctx
+                    .as_ref()
+                    .ok_or("read mcp:// requires an agent context")?;
+                let mut sections = Vec::with_capacity(non_empty.len());
+                for uri in non_empty {
+                    let content = crate::chat::runtime_injections::mcp::read(app, ctx, uri).await?;
+                    let formatted =
+                        crate::native_tools::read_text_content(uri, content, &arguments)?;
+                    sections.push(read_file_tool_result(formatted)?.content);
+                }
+                return Ok(text_tool_result(sections.join("\n\n")));
             }
         }
     }
@@ -2827,5 +2997,120 @@ FOO = "bar"
         tool.meta = Some(serde_json::json!({ "ui": { "visibility": ["app"] } }));
         assert!(mcp_tool_visible_to(&tool, "app"));
         assert!(!mcp_tool_visible_to(&tool, "model"));
+    }
+
+    #[test]
+    fn find_runtime_mcp_server_rejects_when_chat_tools_disabled() {
+        let mut settings = settings_with_servers(vec![enabled_server("s1")]);
+        assert!(find_runtime_mcp_server(&settings, "s1").is_ok());
+        settings.chat_tools.enabled = false;
+        assert!(find_runtime_mcp_server(&settings, "s1").is_err());
+    }
+
+    #[test]
+    fn parse_codex_mcp_supports_http_servers_and_coerces_scalar_env() {
+        let home = temp_home("codex-http");
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        fs::write(
+            home.join(".codex").join("config.toml"),
+            r#"
+[mcp_servers.remote_api]
+url = "https://mcp.example.com/mcp"
+
+[mcp_servers.remote_api.http_headers]
+Authorization = "Bearer abc"
+X-Version = 2
+
+[mcp_servers.local_svc]
+command = "node"
+args = ["server.js"]
+
+[mcp_servers.local_svc.env]
+PORT = 8080
+DEBUG = true
+
+[mcp_servers.broken_empty]
+enabled = true
+"#,
+        )
+        .unwrap();
+
+        let group = parse_codex_mcp(&home);
+        assert!(group.available);
+        assert_eq!(group.servers.len(), 2);
+        // Sorted deterministically by name.
+        assert_eq!(group.servers[0].name, "local_svc");
+        assert_eq!(group.servers[0].transport, "stdio");
+        assert_eq!(
+            group.servers[0].env.get("PORT").map(String::as_str),
+            Some("8080")
+        );
+        assert_eq!(
+            group.servers[0].env.get("DEBUG").map(String::as_str),
+            Some("true")
+        );
+
+        assert_eq!(group.servers[1].name, "remote_api");
+        assert_eq!(group.servers[1].transport, "streamable_http");
+        assert_eq!(group.servers[1].url, "https://mcp.example.com/mcp");
+        assert_eq!(
+            group.servers[1]
+                .headers
+                .get("Authorization")
+                .map(String::as_str),
+            Some("Bearer abc")
+        );
+        assert_eq!(
+            group.servers[1]
+                .headers
+                .get("X-Version")
+                .map(String::as_str),
+            Some("2")
+        );
+
+        fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn parse_opencode_mcp_supports_jsonc_and_resilient_entries() {
+        let home = temp_home("opencode-jsonc");
+        fs::create_dir_all(home.join(".config").join("opencode")).unwrap();
+        fs::write(
+            home.join(".config").join("opencode").join("opencode.jsonc"),
+            r#"{
+              // JSONC comment and trailing comma
+              "mcp": {
+                "bad-entry": "not-an-object",
+                "good-local": {
+                  "type": "local",
+                  "command": ["npx", "-y", "demo-mcp"],
+                  "environment": { "PORT": 3000, },
+                },
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let group = parse_opencode_mcp(&home);
+        assert!(group.available);
+        assert_eq!(group.servers.len(), 1);
+        assert_eq!(group.servers[0].name, "good-local");
+        assert_eq!(
+            group.servers[0].env.get("PORT").map(String::as_str),
+            Some("3000")
+        );
+        fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn normalize_imported_transport_handles_streamable_http_and_explicit_stdio() {
+        assert_eq!(
+            normalize_imported_transport(Some("streamable-http"), "https://x.test/mcp"),
+            "streamable_http"
+        );
+        assert_eq!(
+            normalize_imported_transport(Some("stdio"), "https://ignored.example"),
+            "stdio"
+        );
     }
 }

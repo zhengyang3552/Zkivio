@@ -414,7 +414,12 @@ impl AppState {
             let settings = self.settings_read();
             crate::mcp::McpManagerConfig::from_settings(&settings)
         };
-        crate::mcp::McpManager::new(&self.mcp_runtime, self.http(), config, self)
+        crate::mcp::McpManager::new(
+            &self.mcp_runtime,
+            crate::api::shared_mcp_http_client(),
+            config,
+            self,
+        )
     }
 
     pub(crate) async fn mcp_resource_connection(
@@ -580,6 +585,10 @@ impl AppState {
 }
 
 impl crate::mcp::McpSettingsPersistence for AppState {
+    fn latest_settings(&self) -> crate::settings::Settings {
+        self.settings_read().clone()
+    }
+
     fn store_refreshed_server(
         &self,
         sink: Option<&crate::host::AppHandle>,

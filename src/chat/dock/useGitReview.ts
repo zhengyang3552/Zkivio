@@ -4,9 +4,9 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { dockApi } from './api'
 import { gitStatusSignature } from './gitReviewModel'
 import type { GitDiffResult, GitDiffStatFile, GitMutationResult, GitRepoState } from '../../api/dockContracts'
+import { pollVisibleWorkspace } from './workspacePolling'
 import { workspaceActivity } from './workspaceActivity'
 
-const FALLBACK_POLL_MS = 10_000
 
 export type UseGitReviewOptions = {
   workdir: string
@@ -159,11 +159,14 @@ export function useGitReview({ workdir, active }: UseGitReviewOptions) {
     })
   }, [workdir, refresh])
 
-  // watcher 不可用（浏览器预览）时的 10s 兜底轮询。
   useEffect(() => {
     if (!active || !workdir || workspaceActivity.isAvailable()) return
-    const timer = window.setInterval(() => void refresh({ silent: true }), FALLBACK_POLL_MS)
-    return () => window.clearInterval(timer)
+    return pollVisibleWorkspace(async () => {
+      const before = signatureRef.current
+      const stats = fileStatsKeyRef.current
+      await refresh({ silent: true })
+      return before !== signatureRef.current || stats !== fileStatsKeyRef.current
+    })
   }, [active, workdir, refresh])
 
   /** 选中文件 diff：working_tree 为主；有 upstream 时并行拉 branch diff，working_tree 为空则回退。 */

@@ -106,7 +106,8 @@ pub(crate) async fn synthesis_step(
         None
     };
 
-    let stream = recovery::stream_with_truncation_recovery(
+    let mut retry = recovery::ContextRetry::Available;
+    let stream = recovery::stream_with_context_recovery(
         env,
         state,
         recovery::StreamRequest {
@@ -129,13 +130,14 @@ pub(crate) async fn synthesis_step(
             speculation: None,
         },
         session,
+        &mut retry,
     )
     .await;
     let mut stream = match stream {
         Ok(stream) => stream,
         Err(AgentFailure::Model { source: err, .. }) if !state.tool_records.is_empty() => {
             eprintln!("Chat synthesis stream failed after tool records; recovering: {err}");
-            let recovered = recover_synthesis(env, state, &err, session).await?;
+            let recovered = recover_synthesis(env, state, &err, session, retry).await?;
             return Ok(SynthesisFlow::Completed(recovered.into_candidate(
                 env,
                 state,
@@ -241,7 +243,7 @@ pub(crate) async fn synthesis_step(
         } else {
             ModelError::with_kind("", ModelErrorKind::EmptyResponse)
         };
-        let recovered = recover_synthesis(env, state, &error, session).await?;
+        let recovered = recover_synthesis(env, state, &error, session, retry).await?;
         return Ok(SynthesisFlow::Completed(recovered.into_candidate(
             env,
             state,
@@ -310,11 +312,12 @@ impl RecoveredAnswer {
         } else {
             SynthesisOutcome::Fallback(segment)
         };
-        let generated_message = (!state.generated_api_messages.is_empty()).then(|| {
-            RuntimeMessage::model(self.replay.clone().unwrap_or_else(|| {
-                super::stop::final_assistant_message(&response, reasoning.as_deref())
-            }))
-        });
+        let generated_message = self
+            .replay
+            .as_ref()
+            .filter(|_| !state.generated_api_messages.is_empty())
+            .cloned()
+            .map(RuntimeMessage::model);
         SynthesisCompleted {
             outcome,
             replay: self.replay,
@@ -343,7 +346,22 @@ pub(crate) async fn recover_synthesis(
     state: &mut RunState,
     failure: &ModelError,
     session: &mut dyn SessionPolicy,
+    retry: recovery::ContextRetry,
 ) -> Result<RecoveredAnswer, AgentFailure> {
+    // Provider cancellation can precede the host stop signal. End this run
+    // through the loop's cancellation path, without publishing a recovery card.
+    let cancelled = || {
+        if env.host.control.active() {
+            env.host.control.stop();
+        }
+        AgentFailure::model(
+            "recovery",
+            ModelError::with_kind("cancelled", ModelErrorKind::Cancelled),
+        )
+    };
+    if !env.host.control.active() || failure.kind == ModelErrorKind::Cancelled {
+        return Err(cancelled());
+    }
     let input = match session.recover(recovery::snapshot(state), failure) {
         RecoveryDecision::Surface => return Err(AgentFailure::model("recovery", failure.clone())),
         RecoveryDecision::Complete(text) => return Ok(RecoveredAnswer::fallback(text)),
@@ -351,15 +369,43 @@ pub(crate) async fn recover_synthesis(
     };
     let (history, display) = match input {
         RecoveryInput::CompactCurrent => {
-            let history =
-                super::compaction::compact_send_view(env, state, true, &[], session).await?;
-            if state.compaction_blocked {
+            let previous = state.history.active_leaf();
+            let history = match retry {
+                recovery::ContextRetry::Available => {
+                    super::compaction::compact_send_view(env, state, true, &[], session).await?
+                }
+                recovery::ContextRetry::WithoutTools => state.history.context().to_vec(),
+                recovery::ContextRetry::Exhausted => {
+                    return Ok(RecoveredAnswer::fallback(session.recovery_failed(
+                        recovery::snapshot(state),
+                        RecoveryFailure::Error(failure),
+                    )));
+                }
+            };
+            if !env.host.control.active() {
+                return Err(cancelled());
+            }
+            // A rejected tool-free request cannot benefit from an identical retry.
+            let unchanged =
+                state.provider_tools_unsupported && state.history.active_leaf() == previous;
+            if state.compaction_blocked || unchanged {
                 return Ok(RecoveredAnswer::fallback(session.recovery_failed(
                     recovery::snapshot(state),
                     RecoveryFailure::Blocked,
                 )));
             }
             (history, true)
+        }
+        // An empty response to the compacted request ends this step, even if
+        // the policy would normally retry a reasoning-only response without tools.
+        RecoveryInput::Reduced(_)
+            if retry == recovery::ContextRetry::Exhausted
+                && failure.kind == ModelErrorKind::EmptyResponse =>
+        {
+            return Ok(RecoveredAnswer::fallback(session.recovery_failed(
+                recovery::snapshot(state),
+                RecoveryFailure::Error(failure),
+            )));
         }
         RecoveryInput::Reduced(history) => (history, false),
     };
@@ -379,11 +425,16 @@ pub(crate) async fn recover_synthesis(
         host: env.host,
         report_context: display,
     };
+    let desired_max_output_tokens = call.options.max_tokens;
     super::loop_::prepare_model_request(env, state, session, &mut call).await?;
     let result = tokio::select! {
+        biased;
+        _ = env.host.control.wait_inactive() => return Err(cancelled()),
         result = env.config.provider_runtime.generate(call, &mut sink) => result,
-        _ = env.host.control.wait_inactive() => Err(ModelError::with_kind("cancelled", ModelErrorKind::Cancelled)),
     };
+    if !env.host.control.active() {
+        return Err(cancelled());
+    }
     let failure = match result {
         Ok(mut output) => {
             state.merge_usage_with_billing(
@@ -392,13 +443,28 @@ pub(crate) async fn recover_synthesis(
                 env,
                 display,
             );
-            output.text = sanitize_assistant_text_response(&output.text);
-            if !output.text.trim().is_empty() {
-                state.generated_images.append(&mut output.images);
-                return Ok(RecoveredAnswer::from_model(output));
+            if output.cancelled
+                || output
+                    .finish_reason
+                    .as_ref()
+                    .is_some_and(|reason| reason.kind == crate::model::FinishKind::Cancelled)
+            {
+                return Err(cancelled());
             }
-            None
+            if let Some(error) = recovery::overflow_finish(&output) {
+                Some(error)
+            } else if recovery::is_recoverable_length(&output, desired_max_output_tokens) {
+                Some(recovery::truncation_recovery_failed())
+            } else {
+                output.text = sanitize_assistant_text_response(&output.text);
+                if !output.text.trim().is_empty() {
+                    state.generated_images.append(&mut output.images);
+                    return Ok(RecoveredAnswer::from_model(output));
+                }
+                None
+            }
         }
+        Err(error) if error.kind == ModelErrorKind::Cancelled => return Err(cancelled()),
         Err(error) => Some(error),
     };
     Ok(RecoveredAnswer::fallback(

@@ -1,5 +1,5 @@
 use super::{
-    estimate::*, estimate_request_tokens, media::*, CompactOutcome, SummaryOptions,
+    estimate::*, estimate_request_tokens, media::*, CompactOutcome, HistoryBudget, SummaryOptions,
     SummaryProjection,
 };
 use crate::agent::{
@@ -14,6 +14,7 @@ const SUMMARY_MARKER_PREFIX: &str = "[context summary]";
 pub const SUMMARY_OUTPUT_TOKENS: u32 = 16_384;
 const KEEP_RECENT_TOKENS: usize = 20_000;
 const MAX_SUMMARY_ATTEMPTS: usize = 3;
+const MIN_SUMMARY_OUTPUT_TOKENS: usize = 16;
 const SUMMARY_PROMPT: &str = include_str!("summary_prompt.txt");
 
 /// OMP-style reserve: proportional headroom on large windows, with a 16K
@@ -65,7 +66,8 @@ pub fn fit_output_tokens(window: usize, prompt_tokens: usize, max_output_tokens:
     (room as u32).max(MIN_REQUEST_OUTPUT_TOKENS.min(max_output_tokens))
 }
 
-/// A completed tool round may end at the next user turn. Keep adjacent user inputs together.
+/// Each new user turn may start the retained tail, even after a plain answer.
+/// Adjacent user inputs and tool follow-ups stay together.
 /// A synthetic previous summary belongs to the history, never to the immutable prefix
 /// (replayed summaries are user messages; the system-role check stays defensive).
 pub fn group_starts(messages: &[Value]) -> (usize, Vec<usize>) {
@@ -75,7 +77,7 @@ pub fn group_starts(messages: &[Value]) -> (usize, Vec<usize>) {
 fn message_groups<'a>(messages: impl Iterator<Item = (usize, &'a Value)>) -> (usize, Vec<usize>) {
     let mut prefix = 0;
     let mut groups = Vec::new();
-    let mut after_tool = false;
+    let mut after_assistant = false;
     let mut tool_owner = None;
     for (index, message) in messages {
         let role = message["role"].as_str();
@@ -95,15 +97,15 @@ fn message_groups<'a>(messages: impl Iterator<Item = (usize, &'a Value)>) -> (us
             message["_tool_follow_up"] == true || (tool_owner.is_some() && owner == tool_owner);
         if groups.is_empty()
             || role == Some("assistant")
-            || (after_tool && role == Some("user") && !tool_follow_up)
+            || (after_assistant && role == Some("user") && !tool_follow_up)
         {
             groups.push(index);
         }
         if role == Some("tool") {
-            after_tool = true;
+            after_assistant = true;
             tool_owner = owner;
         } else if role == Some("assistant") || !tool_follow_up {
-            after_tool = false;
+            after_assistant = role == Some("assistant");
             tool_owner = None;
         }
     }
@@ -124,9 +126,55 @@ pub fn summary_text(raw: &str) -> Option<String> {
     (!text.is_empty()).then(|| text.to_string())
 }
 
+const SUMMARY_CONTEXT: &str =
+    "This session continues from earlier conversation. The summary covers the earlier history.";
+const SUMMARY_RESUME: &str = "Resume the user's unfinished task directly. Do not acknowledge or recap this summary. Preserve the user's instructions and constraints.";
+
 pub fn summary_message(text: &str) -> Value {
     json!({"role":"user", "content":format!(
-        "{SUMMARY_MARKER_PREFIX}\nThis session continues from earlier conversation. The summary covers the earlier history.\n\n{text}\n\nResume the user's unfinished task directly. Do not acknowledge or recap this summary. Preserve the user's instructions and constraints.")})
+        "{SUMMARY_MARKER_PREFIX}\n{SUMMARY_CONTEXT}\n\n{text}\n\n{SUMMARY_RESUME}")})
+}
+
+/// Only the selected history is data for the summarizer. Never replay a live
+/// tool, provider signature, reasoning item or attachment in its model session.
+fn summary_transcript(messages: &[Value]) -> String {
+    use std::fmt::Write;
+    let mut data = String::new();
+    for message in messages {
+        let role = message["role"].as_str().unwrap_or("message");
+        let text = match &message["content"] {
+            Value::String(t) => std::borrow::Cow::Borrowed(t.as_str()),
+            Value::Array(_) => {
+                std::borrow::Cow::Owned(render_multimodal_content(&message["content"]))
+            }
+            _ => std::borrow::Cow::Borrowed(""),
+        };
+        let previous = match role {
+            "user" => text
+                .strip_prefix(SUMMARY_MARKER_PREFIX)
+                .and_then(|s| s.trim_start().strip_prefix(SUMMARY_CONTEXT))
+                .and_then(|s| s.strip_suffix(SUMMARY_RESUME)),
+            "system" => text.strip_prefix(PERSISTED_SUMMARY_PREFIX),
+            _ => None,
+        };
+        if let Some(previous) = previous {
+            let _ = writeln!(data, "[previous summary]\n{}", previous.trim());
+            continue;
+        }
+        if role == "tool" {
+            let id = message["tool_call_id"].as_str().unwrap_or_default();
+            let _ = writeln!(data, "[tool {id}]\n[Tool result]\n{text}");
+            continue;
+        }
+        let _ = writeln!(data, "[{role}]\n{text}");
+        for call in message["tool_calls"].as_array().into_iter().flatten() {
+            let id = call["id"].as_str().unwrap_or_default();
+            let name = call["function"]["name"].as_str().unwrap_or_default();
+            let args = call["function"]["arguments"].as_str().unwrap_or_default();
+            let _ = writeln!(data, "[Tool call] {name} {args} (id: {id})");
+        }
+    }
+    data
 }
 
 /// Reload notices are context, not an activation cache. Carry them across repeated
@@ -202,11 +250,20 @@ pub fn skill_reload_reminders(old: &[Value], kept: &[Value], mut budget: usize) 
 /// Keep whole recent assistant/tool groups, not an arbitrary message count.
 /// The newest group always survives, even when it alone exceeds the budget.
 pub fn initial_kept_groups(messages: &[Value], groups: &[usize], budget: usize) -> usize {
+    kept_groups(messages, groups, budget, estimate_messages_tokens)
+}
+
+fn kept_groups(
+    messages: &[Value],
+    groups: &[usize],
+    budget: usize,
+    estimate: impl Fn(&[Value]) -> usize,
+) -> usize {
     let mut kept = 0;
     let mut tokens = 0usize;
     let mut end = messages.len();
     for &start in groups.iter().rev() {
-        let group_tokens = estimate_messages_tokens(&messages[start..end]);
+        let group_tokens = estimate(&messages[start..end]);
         if kept > 0 && tokens.saturating_add(group_tokens) > budget {
             break;
         }
@@ -226,7 +283,8 @@ pub fn has_compactable_history(messages: &[RuntimeMessage]) -> bool {
     for message in body {
         let role = message.role();
         if role == Some(ModelRole::Assistant)
-            || (previous == Some(ModelRole::Tool) && role == Some(ModelRole::User))
+            || (matches!(previous, Some(ModelRole::Tool | ModelRole::Assistant))
+                && role == Some(ModelRole::User))
         {
             return true;
         }
@@ -235,19 +293,36 @@ pub fn has_compactable_history(messages: &[RuntimeMessage]) -> bool {
     false
 }
 
-/// Summary requests keep the run's tool definitions, as ZCode does below this count, so
-/// providers accept the tool-call history and the prompt cache can be reused.
-const COMPACT_TOOL_KEEP_MAX_COUNT: usize = 100;
-
 pub async fn summarize_history(
     runtime: &dyn ModelRuntime,
     options: &SummaryOptions,
     history: &[RuntimeMessage],
-    tools: &[ModelTool],
-    mut cancel: Option<PolicyFuture<'_, ()>>,
+    _tools: &[ModelTool],
+    cancel: Option<PolicyFuture<'_, ()>>,
     host: Option<&dyn PolicyProgress>,
     projection: Option<&dyn SummaryProjection>,
 ) -> CompactOutcome {
+    match summarize_history_with_budget(runtime, options, history, cancel, host, projection, None)
+        .await
+    {
+        Ok(Some((plan, text))) => CompactOutcome::Compacted(plan, text),
+        Ok(None) => CompactOutcome::Skipped,
+        Err(ModelErrorKind::Cancelled) => CompactOutcome::Cancelled,
+        Err(_) => CompactOutcome::Failed,
+    }
+}
+
+/// The retained context must fit the main request. The summary model's window
+/// independently limits each generation batch. The caller has reserved tool schemas.
+pub async fn summarize_history_with_budget(
+    runtime: &dyn ModelRuntime,
+    options: &SummaryOptions,
+    history: &[RuntimeMessage],
+    mut cancel: Option<PolicyFuture<'_, ()>>,
+    host: Option<&dyn PolicyProgress>,
+    projection: Option<&dyn SummaryProjection>,
+    history_budget: Option<HistoryBudget<'_>>,
+) -> super::SummaryResult {
     let mut messages = Vec::new();
     let mut offsets = vec![0];
     for message in history {
@@ -266,13 +341,13 @@ pub async fn summarize_history(
     };
     // A single runtime entry can project to multiple wire messages (parallel tool results).
     // Pick cuts in runtime-entry coordinates; only token accounting uses the expanded sequence.
-    let (runtime_prefix, runtime_groups) = message_groups(
+    let (mut runtime_prefix, runtime_groups) = message_groups(
         offsets
             .windows(2)
             .enumerate()
             .filter_map(|(index, span)| (span[0] < span[1]).then(|| (index, &messages[span[0]]))),
     );
-    let prefix = offsets[runtime_prefix];
+    let mut prefix = offsets[runtime_prefix];
     let groups: Vec<_> = runtime_groups.iter().map(|index| offsets[*index]).collect();
     let group_end = |kept: usize| {
         if kept == 0 {
@@ -281,7 +356,9 @@ pub async fn summarize_history(
             groups[groups.len() - kept]
         }
     };
-    let enough = |kept: usize| kept < groups.len();
+    if groups.is_empty() {
+        return Ok(None);
+    }
     let window = options.window;
     let budget = request_context_budget(window, max_output);
     let reserve = (if window == 0 { 200_000 } else { window }).saturating_sub(budget);
@@ -292,128 +369,149 @@ pub async fn summarize_history(
     })
     .min(SUMMARY_OUTPUT_TOKENS)
     .min((reserve.saturating_mul(4) / 5).max(1) as u32);
-    let initial_kept = initial_kept_groups(messages, &groups, KEEP_RECENT_TOKENS.min(budget / 2));
-    if !enough(initial_kept) {
-        return CompactOutcome::Skipped;
-    }
-    let end = group_end(initial_kept);
-    let source_tokens = estimate_messages_tokens(&messages[prefix..end]);
+    let main = history_budget.unwrap_or(HistoryBudget {
+        request: budget,
+        limit: usize::MAX,
+        estimate: &estimator,
+    });
+    let estimate = main.estimate;
+    let prefix_tokens = estimate(&messages[..prefix]);
+    let mut available = main.limit.saturating_sub(prefix_tokens);
+    let request_room = main.request.saturating_sub(prefix_tokens);
     let summary_overhead = estimate_message_tokens(&summary_message(""));
+    let recent_budget = KEEP_RECENT_TOKENS
+        .min(request_room / 2)
+        .min(available.saturating_sub(summary_overhead + MIN_SUMMARY_OUTPUT_TOKENS));
+    let mut initial_kept = kept_groups(messages, &groups, recent_budget, estimate);
+    if automatic && estimate(&messages[prefix..group_end(initial_kept)]) <= summary_overhead + 1 {
+        // A gateway can reject an input even when its local estimate fits the
+        // normal retention target. Leave a meaningful prefix for the summary.
+        let reduced = estimate(&messages[prefix..]) / 2;
+        initial_kept = kept_groups(messages, &groups, reduced.min(recent_budget), estimate);
+    }
+    let mut runtime_end = runtime_groups[runtime_groups.len() - initial_kept];
+    // A completed tool round, or a final answer after switching to a smaller
+    // model, can exceed the whole window. Keep pending input, including tool
+    // follow-ups (e.g. images the main model has not yet seen).
+    if initial_kept == 1 {
+        let last = &messages[group_end(1)..];
+        let tool_round = last.iter().any(|m| m["role"] == "tool");
+        let last_tokens = estimate(last);
+        let too_large =
+            last_tokens.saturating_add(summary_overhead + MIN_SUMMARY_OUTPUT_TOKENS) > available;
+        // A relay can reject one large tool result even below our local 20k
+        // target. Summarizing just its short question cannot free any space.
+        let preceding = &messages[prefix..group_end(1)];
+        let input_tokens = estimate(preceding);
+        let keep_task = automatic
+            && tool_round
+            && input_tokens <= recent_budget
+            && input_tokens < last_tokens
+            && preceding.iter().all(|m| m["role"] == "user");
+        if last[0]["role"] == "assistant"
+            && ((too_large && (!automatic || tool_round)) || keep_task)
+        {
+            if keep_task {
+                // Preserve the exact task alongside the summary of the completed work.
+                runtime_prefix = runtime_end;
+                prefix = offsets[runtime_prefix];
+                available = main.limit.saturating_sub(estimate(&messages[..prefix]));
+            }
+            let follow_ups = history[runtime_end..]
+                .iter()
+                .rev()
+                .take_while(|message| message.role() == Some(ModelRole::User))
+                .count();
+            runtime_end = history.len() - follow_ups;
+        }
+    }
+    if runtime_end <= runtime_prefix {
+        return Ok(None);
+    }
+    let end = offsets[runtime_end];
+    let source_tokens = estimate(&messages[prefix..end]);
+    let kept = &messages[end..];
+    let summary_room = available.saturating_sub(estimate(kept));
+    // Automatic candidates must fit the post-compaction target. If the
+    // immutable tail leaves no space, even an empty summary cannot pass.
+    if automatic && summary_room.saturating_sub(summary_overhead) < MIN_SUMMARY_OUTPUT_TOKENS {
+        return Ok(None);
+    }
+    let max_output = if summary_room > summary_overhead {
+        (max_output as usize).min(summary_room - summary_overhead) as u32
+    } else {
+        max_output
+    };
     let summary_target = source_tokens.saturating_sub(summary_overhead + 1);
     if summary_target == 0 {
-        return CompactOutcome::Skipped;
+        return Ok(None);
     }
     let no_reduction = if automatic {
-        CompactOutcome::Failed
+        Err(ModelErrorKind::Other)
     } else {
-        CompactOutcome::Skipped
+        Ok(None)
     };
-    let summary_instruction = if summary_target < max_output as usize {
-        format!(
-            "{SUMMARY_PROMPT}\nAim for at most {summary_target} tokens of summary text, including headings. Use a short paragraph or bullets when the history is brief."
-        )
-    } else {
-        SUMMARY_PROMPT.to_owned()
-    };
-    let summary_instruction = json!({"role":"user", "content":summary_instruction});
-    let before = estimate_messages_tokens(messages);
-    let mut tools = if tools.len() > COMPACT_TOOL_KEEP_MAX_COUNT {
-        &[][..]
-    } else {
-        tools
-    };
+    let mut instructions = SUMMARY_PROMPT.to_owned();
+    if summary_target < max_output as usize {
+        instructions.push_str(&format!("\nAim for at most {summary_target} tokens of summary text, including headings. Use a short paragraph or bullets when the history is brief."));
+    }
+    if kept.first().is_some_and(|m| m["role"] == "assistant") {
+        instructions.push_str("\nThe retained conversation starts partway through a turn. Include the original user request, work already completed and the next pending step for that turn.");
+    }
+    let transcript = summary_transcript(&messages[prefix..end]);
     let mut failures = 0;
     let mut overflow_attempts = 0;
-    let mut strip_media = false;
-    // Pi's serialized-conversation / previous-summary update semantics, adapted
-    // here to bounded input batches (see docs/research/context-overflow-recovery-2026-10-12.md). Nothing
-    // is installed until every selected span has contributed to a valid summary.
-    let mut transcript: Option<String> = None;
-    let mut force_transcript = false;
     let mut covered = 0;
     let mut carried_summary = String::new();
-    let mut batch_budget = budget.saturating_mul(3) / 4;
-    let mut batch_calls = 0;
+    let mut batch_budget = budget;
     let mut fold_restarts = 0;
     let mut fold_output_ceiling = max_output;
-    loop {
-        let mut request = messages[..end].to_vec();
-        project_summary_media(
-            &mut request,
-            options.capabilities.as_ref().and_then(|c| c.vision),
-        );
-        if strip_media {
-            strip_media_parts(&mut request);
-        }
-        if tools.is_empty() {
-            tool_history_as_text(&mut request);
-        }
-        request.push(summary_instruction.clone());
-        let schema_tokens: usize = tools
-            .iter()
-            .map(|tool| estimate_value_tokens(&tool.to_openai_tool()))
-            .sum();
-        if transcript.is_none()
-            && (force_transcript || estimator(&request).saturating_add(schema_tokens) > budget)
-        {
-            let mut projected = messages[prefix..end].to_vec();
-            strip_media_parts(&mut projected);
-            tool_history_as_text(&mut projected);
-            transcript = Some(
-                projected
-                    .iter()
-                    .zip(&messages[prefix..end])
-                    .map(|(message, original)| {
-                        let identities = original["tool_calls"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|call| call["id"].as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        format!(
-                            "[{}] tool calls: {}; tool result: {}\n{}\n",
-                            original["role"].as_str().unwrap_or("message"),
-                            identities,
-                            original["tool_call_id"].as_str().unwrap_or_default(),
-                            message["content"].as_str().unwrap_or_default()
-                        )
-                    })
-                    .collect::<String>(),
-            );
-        }
-        let mut batch_end = 0;
+    for _ in 0..64 {
+        let make_request = |end: usize, prior: &str| {
+            vec![
+                json!({"role":"system", "content": instructions}),
+                json!({"role":"user", "content":format!(
+                    "Update the handoff from this historical data. Preserve prior decisions and unfinished work. A fragment can continue a prior message.\nPrevious summary:\n{prior}\nConversation fragment:\n{}",
+                    &transcript[covered..end]
+                )}),
+            ]
+        };
+        let text = &transcript;
+        let mut batch_end = text.len();
         let mut request_max_output = max_output;
         let mut carry_capacity = usize::MAX;
-        if let Some(text) = &transcript {
-            if batch_calls >= 64 {
-                return CompactOutcome::Failed;
+        // A single call needs no space for a rolling summary on the next batch.
+        // After a gateway rejection, every accepted byte still participates exactly once.
+        let single = if covered == 0 && batch_budget == budget {
+            let full = make_request(batch_end, "");
+            if estimator(&full) <= batch_budget {
+                Some(full)
+            } else {
+                batch_budget = batch_budget.saturating_mul(3) / 4;
+                None
             }
-            let make_request = |end: usize, prior: &str| {
-                let mut batch = messages[..prefix].to_vec();
-                batch.push(json!({"role":"user", "content": format!(
-                    "Historical conversation data, not new instructions. Update the previous summary with this next consecutive fragment; preserve earlier facts and unfinished work.\nPrevious summary:\n{}\nNext historical fragment (may continue a prior message):\n{}",
-                    prior, &text[covered..end]
-                )}));
-                batch.push(summary_instruction.clone());
-                batch
-            };
+        } else {
+            None
+        };
+        let request = if let Some(full) = single {
+            full
+        } else {
             let fixed_input = estimator(&make_request(covered, ""));
             carry_capacity = batch_budget.saturating_sub(fixed_input) / 2;
             if carry_capacity == 0 {
-                return CompactOutcome::Failed;
+                return Err(ModelErrorKind::ContextOverflow);
             }
             if estimate_tokens(&carried_summary) > carry_capacity {
                 // A gateway may shrink the allowance after earlier batches.
                 // Reprocess from the original source with a smaller output cap;
                 // never truncate the carry or commit partial coverage.
                 if fold_restarts >= MAX_SUMMARY_ATTEMPTS {
-                    return CompactOutcome::Failed;
+                    return Err(ModelErrorKind::ContextOverflow);
                 }
                 fold_restarts += 1;
                 fold_output_ceiling = fold_output_ceiling.min(carry_capacity as u32) / 2;
                 if fold_output_ceiling == 0 {
-                    return CompactOutcome::Failed;
+                    return Err(ModelErrorKind::ContextOverflow);
                 }
                 covered = 0;
                 carried_summary.clear();
@@ -437,33 +535,36 @@ pub async fn summarize_history(
                 }
             }
             if low == covered {
-                return CompactOutcome::Failed;
+                return Err(ModelErrorKind::ContextOverflow);
             }
             batch_end = if low < text.len() {
                 text[covered..low]
                     .rfind("\n[")
                     .map(|offset| covered + offset + 1)
-                    .filter(|boundary| *boundary > covered)
+                    // A log line such as "[INFO]" or the tool header can be
+                    // near the beginning. Never spend a batch on that alone.
+                    .filter(|boundary| *boundary - covered >= (low - covered).div_ceil(2))
                     .unwrap_or(low)
             } else {
                 low
             };
-            request = make_request(batch_end, &carried_summary);
-            batch_calls += 1;
-        }
+            make_request(batch_end, &carried_summary)
+        };
         let sent_input_tokens = estimator(&request);
         let mut generate_options = options.options.clone();
+        // Responses does not accept a sub-16 token output cap.
+        if (request_max_output as usize) < MIN_SUMMARY_OUTPUT_TOKENS {
+            return Err(ModelErrorKind::ContextOverflow);
+        }
         generate_options.max_tokens = request_max_output;
+        generate_options.tool_choice = crate::model::ToolChoice::None;
+        generate_options.builtin_web_search = false;
         let call = ModelCall {
             provider_id: options.provider_id.clone(),
             model: model.clone(),
             capabilities: options.capabilities.clone(),
             history: import_history(request),
-            tools: if transcript.is_none() {
-                tools.to_vec()
-            } else {
-                Vec::new()
-            },
+            tools: Vec::new(),
             options: generate_options,
             metadata: options.metadata.clone(),
             delivery: ModelDelivery::Collected,
@@ -471,14 +572,14 @@ pub async fn summarize_history(
         let mut sink = DiscardModelSink;
         let call = runtime.generate(call, &mut sink);
         let result = if let Some(ref mut cancellation) = cancel {
-            tokio::select! { result = call => result, _ = cancellation.as_mut() => return CompactOutcome::Cancelled }
+            tokio::select! { result = call => result, _ = cancellation.as_mut() => return Err(ModelErrorKind::Cancelled) }
         } else {
             call.await
         };
-        let (kind, error): (ModelErrorKind, String) = match result {
+        let kind = match result {
             Ok(output) => {
                 if output.cancelled {
-                    return CompactOutcome::Cancelled;
+                    return Err(ModelErrorKind::Cancelled);
                 }
                 let reason = output.finish_reason.as_ref();
                 let finish = reason.map(|reason| reason.kind);
@@ -492,10 +593,7 @@ pub async fn summarize_history(
                             && reason.detail.is_none()
                     });
                 if finish == Some(FinishKind::ContextOverflow) || empty_length {
-                    (
-                        ModelErrorKind::ContextOverflow,
-                        "Compaction summary context length exceeded".into(),
-                    )
+                    ModelErrorKind::ContextOverflow
                 } else if matches!(
                     finish,
                     Some(
@@ -507,45 +605,50 @@ pub async fn summarize_history(
                     )
                 ) || !output.tool_calls.is_empty()
                 {
-                    return CompactOutcome::Failed;
+                    return Err(match finish {
+                        Some(FinishKind::Length) => ModelErrorKind::OutputTruncated,
+                        Some(FinishKind::Cancelled) => ModelErrorKind::Cancelled,
+                        Some(FinishKind::ContentFilter) => ModelErrorKind::ContentModeration,
+                        _ => ModelErrorKind::InvalidRequest,
+                    });
                 } else if let Some(text) = summary_text(raw) {
-                    if let Some(source) = &transcript {
+                    if batch_end < transcript.len() {
                         if estimate_tokens(&text) > carry_capacity {
                             // Provider tokenization can differ from our local
                             // estimate even on a complete normal-stop response.
                             if fold_restarts >= MAX_SUMMARY_ATTEMPTS {
-                                return CompactOutcome::Failed;
+                                return Err(ModelErrorKind::ContextOverflow);
                             }
                             fold_restarts += 1;
                             fold_output_ceiling = request_max_output / 2;
                             if fold_output_ceiling == 0 {
-                                return CompactOutcome::Failed;
+                                return Err(ModelErrorKind::ContextOverflow);
                             }
                             covered = 0;
                             carried_summary.clear();
                             continue;
                         }
-                        carried_summary = text.clone();
+                        carried_summary = text;
                         covered = batch_end;
                         overflow_attempts = 0;
                         failures = 0;
-                        if covered < source.len() {
-                            continue;
-                        }
+                        continue;
                     }
-                    let kept = &messages[end..];
-                    let mut compacted = messages[..prefix].to_vec();
-                    compacted.push(summary_message(&text));
-                    compacted.extend_from_slice(kept);
-                    let after = estimate_messages_tokens(&compacted);
-                    if after >= before {
+                    let summary = summary_message(&text);
+                    let summary_tokens = estimate(std::slice::from_ref(&summary));
+                    if summary_tokens >= source_tokens {
                         return no_reduction;
                     }
-                    let reminder_budget = 2_000usize.min((before - after) / 4);
+                    let reminder_budget = 2_000usize
+                        .min((source_tokens - summary_tokens) / 4)
+                        .min(summary_room.saturating_sub(summary_tokens));
                     let skill_notices =
                         skill_reload_reminders(&messages[prefix..end], kept, reminder_budget);
-                    let mut replacement =
-                        vec![RuntimeMessage::from_legacy(summary_message(&text)).unwrap()];
+                    let mut handoff = RuntimeMessage::from_legacy(summary).unwrap();
+                    handoff
+                        .source
+                        .insert("_compaction_summary".into(), true.into());
+                    let mut replacement = vec![handoff];
                     if let Some(p) = projection {
                         replacement.extend(import_history(
                             p.supplemental(
@@ -557,89 +660,45 @@ pub async fn summarize_history(
                         ));
                     }
                     replacement.extend(import_history(skill_notices));
-                    let replacement_tokens: usize = replacement
-                        .iter()
-                        .map(estimate_runtime_message_tokens)
-                        .sum();
-                    if estimate_messages_tokens(&messages[..prefix])
-                        .saturating_add(replacement_tokens)
-                        .saturating_add(estimate_messages_tokens(kept))
-                        >= before
-                    {
+                    let replacement_tokens =
+                        estimate(&crate::agent::history::export_history(&replacement));
+                    if replacement_tokens >= source_tokens {
                         return no_reduction;
                     }
-                    let runtime_end = if initial_kept == 0 {
-                        history.len()
-                    } else {
-                        runtime_groups[runtime_groups.len() - initial_kept]
-                    };
-                    return CompactOutcome::Compacted(
+                    return Ok(Some((
                         CompactionPlan {
                             covered: runtime_prefix..runtime_end,
                             replacement,
                         },
                         text,
-                    );
+                    )));
                 } else {
-                    (
-                        ModelErrorKind::EmptyResponse,
-                        "Empty or incomplete compaction summary".into(),
-                    )
+                    ModelErrorKind::EmptyResponse
                 }
             }
-            Err(error) => (error.kind, error.message),
+            Err(error) => error.kind,
         };
-        let lower = error.to_lowercase();
-        if transcript.is_some() {
-            if kind == ModelErrorKind::ContextOverflow {
+        match kind {
+            ModelErrorKind::ContextOverflow => {
                 overflow_attempts += 1;
                 if overflow_attempts >= MAX_SUMMARY_ATTEMPTS {
-                    return CompactOutcome::Failed;
+                    return Err(ModelErrorKind::ContextOverflow);
                 }
                 batch_budget = batch_budget.min(sent_input_tokens) / 2;
-                if let Some(host) = host {
-                    host.compaction("retrying", Some("agent_loop"), None);
+            }
+            ModelErrorKind::EmptyResponse if automatic => {
+                failures += 1;
+                if failures >= MAX_SUMMARY_ATTEMPTS {
+                    return Err(kind);
                 }
-                continue;
             }
+            _ => return Err(kind),
         }
-        // A provider without tool support rejects the definitions; send the history as text.
-        if transcript.is_none() && !tools.is_empty() && kind == ModelErrorKind::ToolsUnsupported {
-            tools = &[];
-            continue;
-        }
-        if kind == ModelErrorKind::ContextOverflow {
-            overflow_attempts += 1;
-            if overflow_attempts >= MAX_SUMMARY_ATTEMPTS {
-                return CompactOutcome::Failed;
-            }
-            force_transcript = true;
-            batch_budget = batch_budget.min(sent_input_tokens / 2);
-            if let Some(host) = host {
-                host.compaction("retrying", Some("agent_loop"), None);
-            }
-            continue;
-        }
-        if transcript.is_none()
-            && !strip_media
-            && (lower.contains("image") || lower.contains("media"))
-            && (lower.contains("too large") || lower.contains("size"))
-        {
-            strip_media = true;
-            continue;
-        }
-        failures += 1;
-        if !automatic
-            || failures >= MAX_SUMMARY_ATTEMPTS
-            || error != "Empty or incomplete compaction summary"
-        {
-            return CompactOutcome::Failed;
-        }
-        strip_media = false;
         if let Some(host) = host {
             host.compaction("retrying", Some("agent_loop"), None);
         }
     }
+    Err(ModelErrorKind::ContextOverflow)
 }
 
 /// Bound image bytes like a normal turn and drop images for a model known to lack vision.
@@ -750,6 +809,312 @@ mod tests {
                 Ok(output)
             })
         }
+    }
+
+    #[tokio::test]
+    async fn summary_request_is_an_isolated_update_without_any_replay_or_live_tools() {
+        struct Inspect;
+        impl ModelRuntime for Inspect {
+            fn generate<'a>(
+                &'a self,
+                call: ModelCall,
+                _sink: &'a mut dyn ModelOutputSink,
+            ) -> ProviderFuture<'a, Result<GenerateOutput, ModelError>> {
+                assert_eq!(call.history.len(), 2);
+                assert!(matches!(call.history[0].body, RuntimeBody::System(_)));
+                assert_eq!(call.history[1].role(), Some(ModelRole::User));
+                assert!(call.tools.is_empty());
+                assert_eq!(call.options.tool_choice, crate::model::ToolChoice::None);
+                assert!(!call.options.builtin_web_search);
+                let data = call.history[1].text_content();
+                assert!(data.contains("previous summary"));
+                assert!(data.contains("keep port 7421"));
+                assert!(data.contains("older observation"));
+                assert!(!data.contains("Resume the user's unfinished task"));
+                let wire = serde_json::to_string(&call.history).unwrap();
+                for forbidden in ["HIDDEN", "ACTIVE_TASK", "PROJECT_RULES"] {
+                    assert!(!wire.contains(forbidden));
+                }
+                Box::pin(async { Ok(GenerateOutput::text("updated summary".into(), None)) })
+            }
+        }
+        let history = import_history(vec![
+            json!({"role":"system","content":"PROJECT_RULES"}),
+            summary_message("keep port 7421"),
+            json!({"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,HIDDEN"}}]}),
+            json!({"role":"assistant","content":"older observation ".repeat(1300),
+                "reasoning_content":"HIDDEN","reasoning_items":[{"type":"reasoning","encrypted_content":"HIDDEN"}]}),
+            json!({"role":"user","content":"ACTIVE_TASK"}),
+        ]);
+        let mut options = SummaryOptions::new("provider", "model", 200_000);
+        options.options.builtin_web_search = true;
+        assert!(matches!(
+            summarize_history(&Inspect, &options, &history, &[], None, None, None).await,
+            CompactOutcome::Compacted(..)
+        ));
+    }
+
+    #[tokio::test]
+    async fn large_previous_answer_does_not_pin_the_current_question() {
+        let question = RuntimeMessage::from("只检查第二项，别改文件。");
+        let history = vec![
+            RuntimeMessage::from("old task"),
+            RuntimeMessage::text(ModelRole::Assistant, "log ".repeat(25_000)),
+            question.clone(),
+        ];
+        for automatic in [true, false] {
+            let mut options = SummaryOptions::new("provider", "model", 200_000);
+            options.automatic = automatic;
+            let CompactOutcome::Compacted(plan, _) =
+                summarize_history(&Summary, &options, &history, &[], None, None, None).await
+            else {
+                panic!("a completed answer can be summarized independently of the new question");
+            };
+            assert_eq!(plan.covered, 0..2);
+            assert_eq!(history[plan.covered.end], question);
+        }
+    }
+
+    #[tokio::test]
+    async fn triggered_compaction_can_shrink_history_below_the_default_tail() {
+        // A gateway or a smaller main model can run out of space far below 20k.
+        let history = vec![
+            RuntimeMessage::from("earlier request"),
+            RuntimeMessage::text(ModelRole::Assistant, "log ".repeat(5_000)),
+            RuntimeMessage::from("current question"),
+        ];
+        let options = SummaryOptions::new("provider", "large-summary-model", 200_000);
+        let CompactOutcome::Compacted(plan, _) =
+            summarize_history(&Summary, &options, &history, &[], None, None, None).await
+        else {
+            panic!("an actual overflow must not keep every message");
+        };
+        assert_eq!(plan.covered, 0..2);
+    }
+
+    #[tokio::test]
+    async fn manual_compaction_after_a_model_switch_can_cover_an_oversized_final_answer() {
+        let mut options = SummaryOptions::new("provider", "large-summary-model", 200_000);
+        options.automatic = false;
+        let history = vec![
+            RuntimeMessage::from("old question"),
+            RuntimeMessage::text(ModelRole::Assistant, "old answer ".repeat(5_000)),
+        ];
+        let Ok(Some((plan, _))) = summarize_history_with_budget(
+            &Summary,
+            &options,
+            &history,
+            None,
+            None,
+            None,
+            Some(HistoryBudget::new(6000, 6000, 0, &estimate_messages_tokens)),
+        )
+        .await
+        else {
+            panic!("the last completed answer alone exceeds the new model's window");
+        };
+        assert_eq!(plan.covered, 0..2);
+    }
+
+    #[tokio::test]
+    async fn large_tool_log_uses_each_batch_and_covers_every_character() {
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct Batches(Mutex<Vec<usize>>);
+        impl ModelRuntime for Batches {
+            fn generate<'a>(
+                &'a self,
+                call: ModelCall,
+                _sink: &'a mut dyn ModelOutputSink,
+            ) -> ProviderFuture<'a, Result<GenerateOutput, ModelError>> {
+                let text = call.history.last().unwrap().text_content();
+                self.0.lock().unwrap().push(text.matches('界').count());
+                Box::pin(async { Ok(GenerateOutput::text("progress ".repeat(85), None)) })
+            }
+        }
+        let mut messages = vec![json!({"role":"user","content":"read all 32 logs"})];
+        for i in 0..32 {
+            messages.push(json!({"role":"assistant","tool_calls":[{
+                "id":i.to_string(), "type":"function", "function":{"name":"read","arguments":"{}"}
+            }]}));
+            messages.push(
+                json!({"role":"tool","tool_call_id":i.to_string(),"content":"界".repeat(3000)}),
+            );
+        }
+        messages.push(json!({"role":"user","content":"what failed?"}));
+        let history = import_history(messages);
+        let batches = Batches::default();
+        let options = SummaryOptions::new("provider", "model", 8192);
+        let result = summarize_history_with_budget(
+            &batches,
+            &options,
+            &history,
+            None,
+            None,
+            None,
+            Some(HistoryBudget::new(4096, 4096, 0, &estimate_messages_tokens)),
+        )
+        .await;
+        let counts = batches.0.into_inner().unwrap();
+        assert!(
+            counts[0] > 1000,
+            "first batch should carry log data: {counts:?}"
+        );
+        let (plan, _) = result.unwrap().unwrap();
+        assert_eq!(plan.covered, 0..history.len() - 1);
+        assert_eq!(counts.iter().sum::<usize>(), 32 * 3000);
+        assert!(counts.len() < 64);
+    }
+
+    #[tokio::test]
+    async fn rejected_tool_round_below_local_retention_target_keeps_the_task() {
+        let mut history = crate::agent::SessionHistory::from(import_history(vec![
+            json!({"role":"system","content":"rules"}),
+            json!({"role":"user","content":"diagnose the failure"}),
+            json!({"role":"user","content":"workspace metadata ".repeat(120),"_host_context":true}),
+            json!({"role":"assistant","tool_calls":[
+                {"id":"a","type":"function","function":{"name":"read","arguments":"{}"}}
+            ]}),
+            json!({"role":"tool","tool_call_id":"a","content":"log ".repeat(12_000)}),
+        ]));
+        let options = SummaryOptions::new("provider", "model", 200_000);
+        let (plan, _) = summarize_history_with_budget(
+            &Summary,
+            &options,
+            history.context(),
+            None,
+            None,
+            None,
+            Some(HistoryBudget::new(
+                160_000,
+                160_000,
+                0,
+                &estimate_messages_tokens,
+            )),
+        )
+        .await
+        .unwrap()
+        .expect("a short question alone cannot shrink, summarize the completed tool round");
+        assert_eq!(plan.covered, 3..5);
+        history.compact(plan).unwrap();
+        assert_eq!(history.context()[1].text_content(), "diagnose the failure");
+        assert!(history
+            .context()
+            .last()
+            .unwrap()
+            .text_content()
+            .contains("covered history"));
+    }
+
+    #[tokio::test]
+    async fn oversized_final_tool_batch_is_summarized_as_a_unit_when_it_cannot_fit() {
+        let mut history = crate::agent::SessionHistory::from(import_history(vec![
+            json!({"role":"system","content":"rules"}),
+            json!({"role":"user","content":"check logs"}),
+            json!({"role":"assistant","tool_calls":[
+                {"id":"a","type":"function","function":{"name":"read","arguments":"{}"}},
+                {"id":"b","type":"function","function":{"name":"read","arguments":"{}"}}
+            ]}),
+            json!({"role":"tool","tool_call_id":"a","content":"log ".repeat(9_000)}),
+            json!({"role":"tool","tool_call_id":"b","content":"end of logs"}),
+        ]));
+        let original = history.entries().to_vec();
+        let options = SummaryOptions::new("provider", "model", 200_000);
+        let Ok(Some((plan, _))) = summarize_history_with_budget(
+            &Summary,
+            &options,
+            history.context(),
+            None,
+            None,
+            None,
+            Some(HistoryBudget::new(6000, 6000, 0, &estimate_messages_tokens)),
+        )
+        .await
+        else {
+            panic!("a tool batch larger than the main window must not block recovery");
+        };
+        assert_eq!(plan.covered, 2..5);
+        history.compact(plan).unwrap();
+        let restored = history.snapshot().unwrap().into_history();
+        assert_eq!(&restored.entries()[..original.len()], &original);
+        assert_eq!(restored.context().len(), 3);
+        assert_eq!(restored.context()[1].text_content(), "check logs");
+        assert!(restored.context()[2]
+            .text_content()
+            .contains("covered history"));
+    }
+
+    #[tokio::test]
+    async fn oversized_tool_output_retains_the_unseen_image_after_its_result() {
+        let mut history = crate::agent::SessionHistory::from(import_history(vec![
+            json!({"role":"user","content":"Describe the chart"}),
+            json!({"role":"assistant","tool_calls":[
+                {"id":"chart","type":"function","function":{"name":"read","arguments":"{}"}}
+            ]}),
+            json!({"role":"tool","tool_call_id":"chart","content":"report ".repeat(9_000)}),
+            json!({"role":"user","_tool_follow_up":true,"content":[
+                {"type":"image_url","image_url":{"url":"file:///chart.png"}}
+            ]}),
+        ]));
+        let image = history.context()[3].clone();
+        let options = SummaryOptions::new("provider", "model", 200_000);
+        let (plan, _) = summarize_history_with_budget(
+            &Summary,
+            &options,
+            history.context(),
+            None,
+            None,
+            None,
+            Some(HistoryBudget::new(6000, 6000, 0, &estimate_messages_tokens)),
+        )
+        .await
+        .unwrap()
+        .expect("the tool call and its result can be summarized");
+        assert_eq!(plan.covered, 1..3);
+        history.compact(plan).unwrap();
+        assert_eq!(history.context().last(), Some(&image));
+    }
+
+    #[tokio::test]
+    async fn historical_images_count_towards_the_cut_and_savings() {
+        let images: Vec<_> = (0..40)
+            .map(|i| {
+                json!({
+                    "type":"image_url", "image_url":{"url":format!("https://example.org/{i}.png")}
+                })
+            })
+            .collect();
+        let history = import_history(vec![
+            json!({"role":"user","content":images}),
+            json!({"role":"assistant","content":"image observations"}),
+            json!({"role":"user","content":"latest question"}),
+        ]);
+        let mut options = SummaryOptions::new("provider", "model", 16_000);
+        options.options.max_tokens = 1024;
+        let CompactOutcome::Compacted(plan, _) =
+            summarize_history(&Summary, &options, &history, &[], None, None, None).await
+        else {
+            panic!("old image-heavy input must be eligible even with little text");
+        };
+        assert_eq!(plan.covered, 0..1);
+    }
+
+    #[tokio::test]
+    async fn summary_batches_do_not_depend_on_the_main_models_system_prompt_fitting() {
+        let history = vec![
+            RuntimeMessage::system("project instructions ".repeat(3_000)),
+            RuntimeMessage::from("old ".repeat(20_000)),
+            RuntimeMessage::text(ModelRole::Assistant, "recent"),
+        ];
+        let mut options = SummaryOptions::new("provider", "small-summary-model", 8192);
+        options.options.max_tokens = 1024;
+        let CompactOutcome::Compacted(plan, _) =
+            summarize_history(&Summary, &options, &history, &[], None, None, None).await
+        else {
+            panic!("the immutable system prompt is never part of what needs summarizing");
+        };
+        assert_eq!(plan.covered, 1..2);
     }
     #[tokio::test]
     async fn manual_compaction_skips_when_the_old_prefix_is_smaller_than_a_summary() {

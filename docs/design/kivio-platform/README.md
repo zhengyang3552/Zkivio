@@ -10,6 +10,8 @@
 | 纯 CLI 协作、内置子代理和 Bot 私聊分别归谁 | [代理编排与 Bot](collaboration.md) |
 | 多端操作、宿主启动、断线与跨机委托如何处理 | [多设备与运行宿主](environments.md) |
 | 怎么在同一工作台查看不同设备的项目、对话和 Bot | [多设备工作台现状与验收](multi-device-workbench.md) |
+| 从 Mac 切到 Windows 时，模型、额度、会话与文件如何渐进加载 | [多设备项目切换设计与验证](multi-device-switching.md) |
+| 桌面、Link 和手机如何判定断线、恢复连接并验收弱网行为 | [跨端连接规范](connection-reliability.md) |
 | 从哪里动手，哪些旧路径可以删除，怎样验收与回退 | [迁移和验收计划](delivery.md) |
 | 哪些结论来自源码，哪些已经跑过，参考项目做了什么 | [源码对照与验证](../../research/kivio-platform-2026-12-12.md) |
 

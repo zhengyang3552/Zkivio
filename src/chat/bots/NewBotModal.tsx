@@ -283,8 +283,8 @@ export function NewBotModal({
           </IconButton>
         </div>
 
-        <form onSubmit={handleFormSubmit} className="relative z-10 flex min-h-0 flex-1 flex-col gap-4">
-          <div className="custom-scrollbar -mx-2 flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-2 pt-1">
+        <form onSubmit={handleFormSubmit} className="relative z-10 flex min-h-0 flex-auto flex-col gap-4">
+          <div className="custom-scrollbar -mx-2 flex min-h-0 flex-auto flex-col gap-4 overflow-y-auto px-2 pt-1">
             {/* 头像 + 纯净无框大字名称 */}
             <div className="flex items-center gap-3.5">
               <BotAvatarEditor

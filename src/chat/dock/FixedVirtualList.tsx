@@ -1,4 +1,4 @@
-import { forwardRef, useImperativeHandle, useRef, type ReactNode } from 'react'
+import { forwardRef, useImperativeHandle, useLayoutEffect, useRef, type ReactNode } from 'react'
 import { observeElementRect as defaultObserveElementRect, useVirtualizer } from '@tanstack/react-virtual'
 
 export type FixedVirtualListHandle = {
@@ -7,6 +7,7 @@ export type FixedVirtualListHandle = {
 }
 
 type FixedVirtualListProps = {
+  scrollKey?: string
   count: number
   rowHeight: number
   renderRow: (index: number) => ReactNode
@@ -25,6 +26,8 @@ type FixedVirtualListProps = {
   measure?: boolean
 }
 
+const offsets = new Map<string, number>()
+
 /**
  * 固定行高虚拟滚动列表，统一复用 `@tanstack/react-virtual`（替代独立的 `virtua` 依赖）。
  * 仅实例化可视区行节点，并支持 `scrollToIndex`。
@@ -32,6 +35,7 @@ type FixedVirtualListProps = {
 export const FixedVirtualList = forwardRef<FixedVirtualListHandle, FixedVirtualListProps>(
   function FixedVirtualList(
     {
+      scrollKey,
       count,
       rowHeight,
       renderRow,
@@ -46,7 +50,9 @@ export const FixedVirtualList = forwardRef<FixedVirtualListHandle, FixedVirtualL
     ref,
   ) {
     const scrollRef = useRef<HTMLDivElement>(null)
+    const initialOffset = scrollKey ? offsets.get(scrollKey) ?? 0 : 0
     const virtualizer = useVirtualizer({
+      initialOffset,
       count,
       getScrollElement: () => scrollRef.current,
       estimateSize: () => rowHeight,
@@ -61,6 +67,17 @@ export const FixedVirtualList = forwardRef<FixedVirtualListHandle, FixedVirtualL
           }),
         ),
     })
+
+    useLayoutEffect(() => {
+      const element = scrollRef.current
+      if (!scrollKey || !element) return
+      if (initialOffset) element.scrollTop = initialOffset
+      return () => {
+        offsets.delete(scrollKey)
+        if (element.scrollTop > 0) offsets.set(scrollKey, element.scrollTop)
+        if (offsets.size > 24) offsets.delete(offsets.keys().next().value!)
+      }
+    }, [initialOffset, scrollKey])
 
     useImperativeHandle(ref, () => ({
       get scrollOffset() {

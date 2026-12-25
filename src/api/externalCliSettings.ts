@@ -1,4 +1,5 @@
-import { invokeEntity as invoke, listen } from './environmentIpc'
+import { environmentReadScope, environmentView, requireCurrentView } from './environmentView'
+import { entityInvokeFor, invokeEntity as invoke, listen } from './environmentIpc'
 import { concreteCliModelId, isConcreteCliModel } from './cliModelId'
 import type { ProviderCapabilities } from '../generated/chatProtocol'
 import { isTauriRuntime } from './tauri'
@@ -92,7 +93,7 @@ interface PendingModelProbe {
 const pendingModelProbes = new Map<string, PendingModelProbe>()
 // Availability is machine-wide. Share overlapping picker reads, then let the
 // next read pick up CLI overrides and provider settings from the backend.
-const pendingAvailability = new Map<boolean, Promise<DetectedExternalAgent[]>>()
+const pendingAvailability = new Map<string, Promise<DetectedExternalAgent[]>>()
 
 /** `chat_external_cli_scan_cc_switch` response; secret keys are never returned. */
 export interface CcSwitchProvider {
@@ -323,13 +324,20 @@ export const externalCliSettingsApi = {
         },
       }]
     }
-    const pending = pendingAvailability.get(forceRefresh)
+    const view = environmentView()
+    const session = environmentReadScope()
+    const key = JSON.stringify([view.revision, session, forceRefresh])
+    const pending = pendingAvailability.get(key)
     if (pending) return pending
     const request = invoke<{ success: boolean; agents: DetectedExternalAgent[] }>(
       'chat_detect_external_agents',
       { forceRefresh, conversationId },
-    ).then(result => result.agents ?? []).finally(() => pendingAvailability.delete(forceRefresh))
-    pendingAvailability.set(forceRefresh, request)
+    ).then(result => {
+      requireCurrentView(view)
+      if (session !== environmentReadScope()) throw new DOMException('Connection changed', 'AbortError')
+      return result.agents ?? []
+    }).finally(() => pendingAvailability.delete(key))
+    pendingAvailability.set(key, request)
     return request
   },
 
@@ -338,12 +346,15 @@ export const externalCliSettingsApi = {
       return { models: [], reasoningOptions: [], reasoningByModel: {}, source: 'probed' }
     }
     const scope = target && typeof target === 'object' ? { projectId: target.projectId } : { conversationId: target ?? null }
-    const key = JSON.stringify([agentId, scope, force])
+    const view = environmentView()
+    const probe = entityInvokeFor(view)
+    const session = environmentReadScope()
+    const key = JSON.stringify([view.revision, session, agentId, scope, force])
     let pending = pendingModelProbes.get(key)
     if (!pending) {
       let snapshotRead: Promise<ExternalAgentModels> | undefined
       const request: PendingModelProbe = {
-        readSnapshot: () => snapshotRead ??= invoke<Partial<ExternalAgentModels>>(
+        readSnapshot: () => snapshotRead ??= probe<Partial<ExternalAgentModels>>(
           'chat_detect_external_agent_models', { agentId, ...scope, force, snapshotOnly: true },
         ).then(modelResult),
         result: Promise.resolve().then(async () => {
@@ -351,7 +362,8 @@ export const externalCliSettingsApi = {
             const saved = await snapshotRead.catch(() => undefined)
             if (saved && !saved.refreshing) return saved
           }
-          return modelResult(await invoke<Partial<ExternalAgentModels>>(
+          if (session !== environmentReadScope()) throw new DOMException('Connection changed', 'AbortError')
+          return modelResult(await probe<Partial<ExternalAgentModels>>(
             'chat_detect_external_agent_models', { agentId, ...scope, force },
           ))
         }).finally(() => {
@@ -364,10 +376,13 @@ export const externalCliSettingsApi = {
     if (onSnapshot) {
       // A settings page may join a live probe started by a caller that only wants the final catalog.
       void pending.readSnapshot().then(snapshot => {
-        if (snapshot.refreshing && pendingModelProbes.get(key) === pending) onSnapshot(snapshot)
+        if (view === environmentView() && session === environmentReadScope() && snapshot.refreshing && pendingModelProbes.get(key) === pending) onSnapshot(snapshot)
       }).catch(() => { /* The final catalog can still succeed. */ })
     }
-    return pending.result
+    const result = await pending.result
+    requireCurrentView(view)
+    if (session !== environmentReadScope()) throw new DOMException('Connection changed', 'AbortError')
+    return result
   },
 
   async externalCliInstallInfo(agentId: string): Promise<ExternalCliInstallInfo | null> {

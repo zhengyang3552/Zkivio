@@ -265,6 +265,8 @@ export {
 } from '../projectGrouping'
 
 export { useEnvironmentRuntimeSnapshot } from '../useEnvironmentRuntime'
+export { preloadEditor } from '../editorPreload'
+export { watchRemoteDirectories } from '../workspaceWatch'
 export { botCommands, createBotOnEnvironment, invokeOnEnvironment, showDeviceNotification, transferBaseUrl } from '../targetedCommand'
 export { useEnvironmentNavigation, installEnvironmentNavigation, openEnvironmentRoute, useEditorOwner, editorOwner } from '../navigation'
 

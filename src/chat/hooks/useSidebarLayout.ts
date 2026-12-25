@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react'
 import { measureChatSurface } from '../chatPerformanceProbe'
 import { chatWindowMinSize } from '../chatWindowGeometry'
 import {
@@ -118,5 +118,7 @@ export function useSidebarLayout() {
     }
   }, [desktopCollapsed, isMobileViewport, width])
 
-  return { collapsed, width, setCollapsed, collapse, setWidth, isMobileViewport, closeMobileDrawer }
+  // Publishing the editor's sidebar back to the window must not re-render the editor.
+  return useMemo(() => ({ collapsed, width, setCollapsed, collapse, setWidth, isMobileViewport, closeMobileDrawer }),
+    [collapsed, width, setCollapsed, collapse, setWidth, isMobileViewport, closeMobileDrawer])
 }

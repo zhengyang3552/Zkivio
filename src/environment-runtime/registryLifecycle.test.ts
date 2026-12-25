@@ -54,6 +54,27 @@ describe('Environment registry lifetime', () => {
     vi.restoreAllMocks()
   })
 
+  it('coalesces window restore signals and probes a focused desktop even without visibilitychange', async () => {
+    vi.useFakeTimers()
+    try {
+      await registry.start()
+      const wakeup = vi.spyOn(registry, 'broadcastWakeup')
+      window.dispatchEvent(new Event('focus'))
+      window.dispatchEvent(new Event('pageshow'))
+      document.dispatchEvent(new Event('visibilitychange'))
+      expect(wakeup.mock.calls).toEqual([['application-active-probe']])
+      await vi.advanceTimersByTimeAsync(5_000)
+      window.dispatchEvent(new Event('focus'))
+      expect(wakeup).toHaveBeenCalledTimes(2)
+      registry.dispose()
+      await vi.advanceTimersByTimeAsync(5_000)
+      window.dispatchEvent(new Event('pageshow'))
+      expect(wakeup).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('discovers later hosts on a timer, on returning online and on focus, then stops on logout', async () => {
     vi.useFakeTimers()
     try {

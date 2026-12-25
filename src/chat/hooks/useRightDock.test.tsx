@@ -47,6 +47,26 @@ beforeEach(() => {
   mockResolveCwd.mockResolvedValue('C:/work/proj')
 })
 
+it('does not resolve an unrelated default directory while waiting for the routed conversation', async () => {
+  const { result, rerender } = setup({ conversationId: null, awaitingTarget: true })
+  expect(mockResolveCwd).not.toHaveBeenCalled()
+  expect(result.current.directoryStatus).toBe('locating')
+  await act(async () => rerender({ conversationId: 'target', projectId: 'real', agentRuntimeKind: 'external' }))
+  expect(mockResolveCwd).toHaveBeenCalledOnce()
+  expect(mockResolveCwd).toHaveBeenCalledWith('target', 'real')
+  expect(result.current.workdir).toBe('C:/work/proj')
+})
+
+it('keeps an already resolved project draft directory when host defaults arrive', async () => {
+  let changed!: (settings: Settings) => void
+  vi.mocked(subscribeSettings).mockImplementationOnce(listener => { changed = listener; return () => {} })
+  const { result } = setup({ conversationId: null, projectId: 'win-project' })
+  await act(async () => {})
+  await act(async () => changed({ chatTools: { nativeTools: { workingDirectory: 'C:/default' } } } as Settings))
+  expect(mockResolveCwd).toHaveBeenCalledOnce()
+  expect(result.current.workdir).toBe('C:/work/proj')
+})
+
 describe('useRightDock: device events', () => {
   it('shows the Devices tab only when this conversation opens a device', async () => {
     let notify: Parameters<typeof deviceApi.subscribe>[0] = () => {}
@@ -304,4 +324,14 @@ describe('useRightDock: preview channels', () => {
     act(() => result.current.onSideAskRequestHandled(2))
     expect(result.current.sideAsk).toBeNull()
   })
+})
+
+it('distinguishes locating, unavailable and unassigned directories and retries in place', async () => {
+  mockResolveCwd.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce('')
+  const { result } = setup()
+  expect(result.current.directoryStatus).toBe('locating')
+  await act(async () => {})
+  expect(result.current.directoryStatus).toBe('failed')
+  await act(async () => result.current.retryDirectory())
+  expect(result.current.directoryStatus).toBe('unassigned')
 })

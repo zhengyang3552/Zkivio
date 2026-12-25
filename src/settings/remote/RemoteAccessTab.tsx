@@ -1,5 +1,9 @@
 import { useEffect, useId, useState } from 'react'
-import { AlertTriangle, Check, Cloud, Copy, Globe, KeyRound, QrCode, RefreshCw, Terminal, Wifi } from 'lucide-react'
+import { AlertTriangle, Check, Cloud, Copy, Globe, KeyRound, QrCode, RefreshCw, ShieldCheck, Terminal, Wifi } from 'lucide-react'
+import {
+  desktopDirectDiscoveryApi,
+  type TailscaleStatusInfo,
+} from '../../api/environmentContracts'
 import {
   remoteWebCreatePairing,
   remoteWebResetMasterToken,
@@ -157,6 +161,8 @@ function WebAccessSettings({ lang }: { lang: Lang }) {
   const [mobileAddress, setMobileAddress] = useState('')
   const [pairing, setPairing] = useState<{ info: RemoteWebPairingInfo; scope: string } | null>(null)
   const [nowMs, setNowMs] = useState(() => Date.now())
+  const [tailscale, setTailscale] = useState<TailscaleStatusInfo | null>(null)
+  const [tailscaleBusy, setTailscaleBusy] = useState(false)
   const portErrorId = useId()
 
   useEffect(() => {
@@ -214,6 +220,59 @@ function WebAccessSettings({ lang }: { lang: Lang }) {
     return () => window.clearTimeout(timer)
   }, [copiedKey])
 
+  const snapshotPort = snapshot?.config.port
+  const snapshotRunning = snapshot?.running
+  useEffect(() => {
+    let active = true
+    void desktopDirectDiscoveryApi
+      .tailscaleStatus()
+      .then(info => {
+        if (active) setTailscale(info)
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+    }
+  }, [snapshotPort, snapshotRunning])
+
+  async function refreshTailscale() {
+    if (tailscaleBusy) return
+    setTailscaleBusy(true)
+    try {
+      const next = await desktopDirectDiscoveryApi.tailscaleStatus()
+      setTailscale(next)
+    } catch (error) {
+      notifyError(error instanceof Error ? error.message : String(error))
+    } finally {
+      setTailscaleBusy(false)
+    }
+  }
+
+  async function toggleTailscaleServe(enabled: boolean) {
+    if (busy || tailscaleBusy) return
+    setTailscaleBusy(true)
+    try {
+      const next = await desktopDirectDiscoveryApi.setTailscaleServe(enabled)
+      setTailscale(next)
+      if (enabled && next.httpsUrl) {
+        setPreferredBase(next.httpsUrl)
+        setPairing(null)
+      } else if (!enabled && preferredBase && preferredBase === tailscale?.httpsUrl) {
+        setPreferredBase('')
+        setPairing(null)
+      }
+      try {
+        setSnapshot(await remoteWebSnapshot())
+      } catch {
+        // Subscription event will still synchronize the snapshot if available.
+      }
+    } catch (error) {
+      notifyError(error instanceof Error ? error.message : String(error))
+    } finally {
+      setTailscaleBusy(false)
+    }
+  }
+
   async function run(action: () => Promise<void>) {
     if (busy) return
     setBusy(true)
@@ -259,8 +318,15 @@ function WebAccessSettings({ lang }: { lang: Lang }) {
     { value: 'lan', label: zh ? '局域网 / Tailscale' : 'LAN / Tailscale' },
   ]
   const lanPairingUrls = config.bindMode === 'lan' ? network.lanUrls : []
+  const tailscaleHttpsUrl = tailscale?.httpsUrl ?? ''
   const mobile = preferredBase === 'mobile'
-  const selectedBase = mobile || lanPairingUrls.includes(preferredBase) || preferredBase === network.localUrl ? preferredBase : ''
+  const selectedBase =
+    mobile ||
+    (tailscaleHttpsUrl && preferredBase === tailscaleHttpsUrl) ||
+    lanPairingUrls.includes(preferredBase) ||
+    preferredBase === network.localUrl
+      ? preferredBase
+      : ''
   const pairingBase = mobile ? mobilePairingAddress(mobileAddress) : selectedBase
   const pairingScope = JSON.stringify([config.bindMode, config.port, snapshot.masterTokenMasked, selectedBase, pairingBase || lanPairingUrls[0] || network.localUrl])
   const activePairing = pairing?.scope === pairingScope ? pairing.info : null
@@ -364,7 +430,9 @@ function WebAccessSettings({ lang }: { lang: Lang }) {
           label={zh ? '一次性配对' : 'One-time pairing'}
           description={mobile
             ? (zh ? '填写手机可访问、证书受信任的 HTTPS 反向代理地址，需支持 WebSocket。' : 'Use a trusted HTTPS reverse proxy reachable from your phone with WebSocket support.')
-            : (zh ? 'HTTP 二维码仅供浏览器使用。Kivio Mobile 推荐通过 Kivio Link 登录同一账号，也可选择 HTTPS 直连。' : 'HTTP codes are for browsers only. For Kivio Mobile, sign in with the same Kivio Link account or select HTTPS below.')}
+            : tailscaleHttpsUrl && selectedBase === tailscaleHttpsUrl
+              ? (zh ? 'Tailscale HTTPS 具备受信任证书，Kivio Mobile（iOS / Android）、桌面端与浏览器均可直接扫码直连，不经过云端中继。' : 'Tailscale HTTPS uses a trusted certificate and works directly for Kivio Mobile, Desktop, and browsers without a cloud relay.')
+              : (zh ? 'HTTP 二维码仅供浏览器或桌面直连使用。Kivio Mobile 推荐登录同一 Kivio Link 账号，或开启下方 Tailscale HTTPS 后直接扫码。' : 'HTTP codes are for browsers and desktop direct pairing. For Kivio Mobile, sign in to Kivio Link or enable Tailscale HTTPS below to scan directly.')}
         >
           <div className="flex flex-wrap items-center gap-2">
             <Select
@@ -375,6 +443,9 @@ function WebAccessSettings({ lang }: { lang: Lang }) {
               onChange={value => { setPreferredBase(value); setPairing(null) }}
               options={[
                 { value: '', label: zh ? '浏览器 · 自动选择地址' : 'Browser · Automatic address' },
+                ...(tailscaleHttpsUrl
+                  ? [{ value: tailscaleHttpsUrl, label: `Tailscale HTTPS · ${tailscaleHttpsUrl}` }]
+                  : []),
                 ...lanPairingUrls.map(url => ({ value: url, label: url })),
                 { value: network.localUrl, label: `${zh ? '本机 / SSH' : 'Local / SSH'} · ${network.localUrl}` },
                 { value: 'mobile', label: 'Kivio Mobile · HTTPS' },
@@ -445,6 +516,97 @@ function WebAccessSettings({ lang }: { lang: Lang }) {
           )}
         </SettingRow>
       </SettingsGroup>
+
+      {/* 2.5 Tailscale HTTPS 加密直连（自动发现与手机免中继扫码） */}
+      {tailscale && (
+        <SettingsGroup title={zh ? 'Tailscale 加密直连（推荐跨网与手机）' : 'Tailscale encrypted direct (Recommended)'}>
+          <SettingRow
+            label={
+              <span className="flex flex-wrap items-center gap-2">
+                <ShieldCheck size={14} className="text-[var(--text-muted)]" aria-hidden="true" />
+                <span>Tailscale HTTPS</span>
+                <StatusBadge active={tailscale.running && Boolean(tailscale.httpsUrl)}>
+                  {!tailscale.installed
+                    ? (zh ? '未安装' : 'Not installed')
+                    : !tailscale.running
+                      ? (zh ? '未运行' : 'Not running')
+                      : tailscale.httpsUrl
+                        ? (zh ? 'HTTPS 已就绪' : 'HTTPS ready')
+                        : (zh ? '已在线 · 未开启 HTTPS' : 'Online · HTTPS off')}
+                </StatusBadge>
+              </span>
+            }
+            description={
+              !tailscale.installed
+                ? (zh
+                  ? '在多台电脑与手机安装 Tailscale 后，可在不暴露局域网明文端口的前提下获得免费受信任 HTTPS 与跨网点对点直连。'
+                  : 'Install Tailscale on your devices to get trusted HTTPS and peer-to-peer direct connections without exposing plaintext LAN ports.')
+                : !tailscale.running
+                  ? (tailscale.detail || (zh ? '请先启动并登录本机 Tailscale，再点击刷新。' : 'Start and sign in to Tailscale on this device, then refresh.'))
+                  : tailscale.httpsUrl
+                    ? (zh
+                      ? `已绑定 ${tailscale.selfDnsName ?? tailscale.httpsUrl}${tailscale.tailscaleIps[0] ? ` · ${tailscale.tailscaleIps[0]}` : ''}，可在上方配对地址选择 Tailscale HTTPS 给手机/电脑扫码直连。`
+                      : `Active on ${tailscale.selfDnsName ?? tailscale.httpsUrl}${tailscale.tailscaleIps[0] ? ` · ${tailscale.tailscaleIps[0]}` : ''}. Pick Tailscale HTTPS above for direct Mobile/Desktop QR pairing.`)
+                    : (zh
+                      ? `本机已接入 Tailnet${tailscale.tailscaleIps[0] ? `（${tailscale.tailscaleIps[0]}）` : ''}。开启 Tailscale Serve 可在仅监听本机回环的情况下签发受信任 HTTPS，供手机与跨网电脑直连。`
+                      : `Connected to your Tailnet${tailscale.tailscaleIps[0] ? ` (${tailscale.tailscaleIps[0]})` : ''}. Enable Tailscale Serve to expose trusted HTTPS from loopback for Mobile and cross-network direct access.`)
+            }
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <Button size="sm" disabled={busy || tailscaleBusy} onClick={() => void refreshTailscale()}>
+                <RefreshCw size={13} aria-hidden="true" />
+                {zh ? '刷新状态' : 'Refresh'}
+              </Button>
+              {tailscale.running && (
+                <Button
+                  size="sm"
+                  variant={tailscale.serveActive ? 'ghost' : 'primary'}
+                  disabled={busy || tailscaleBusy}
+                  onClick={() => void toggleTailscaleServe(!tailscale.serveActive)}
+                >
+                  {tailscale.serveActive
+                    ? (zh ? '关闭 Tailscale HTTPS' : 'Disable Tailscale HTTPS')
+                    : (zh ? '一键开启 Tailscale HTTPS' : 'Enable Tailscale HTTPS')}
+                </Button>
+              )}
+            </div>
+          </SettingRow>
+
+          {tailscale.httpsUrl && (
+            <SettingRow
+              stack
+              label={zh ? 'Tailscale HTTPS 地址' : 'Tailscale HTTPS URL'}
+              description={zh ? '同一 Tailscale 网络下的手机（Kivio Mobile）与电脑可直接通过此 HTTPS 地址连接。' : 'Reachable directly from Kivio Mobile and Desktop on the same Tailnet.'}
+            >
+              <CopyValue
+                value={tailscale.httpsUrl}
+                copyLabel={zh ? '复制地址' : 'Copy URL'}
+                copiedLabel={copiedText}
+                recentlyCopied={copiedKey === 'ts-https'}
+                disabled={busy}
+                onCopy={() => void run(() => copy('ts-https', tailscale.httpsUrl!))}
+              />
+            </SettingRow>
+          )}
+
+          {tailscale.running && !tailscale.serveActive && tailscale.serveCommand && (
+            <SettingRow
+              stack
+              label={zh ? '手动配置命令（选填）' : 'Manual CLI command (optional)'}
+              description={zh ? '若首次开启需在 Tailscale 控制台启用 HTTPS 证书，也可在终端运行以下命令查看引导链接。' : 'If HTTPS certificates are not yet enabled in your Tailscale admin console, run this command in a terminal to see the enablement link.'}
+            >
+              <CopyValue
+                value={tailscale.serveCommand}
+                copyLabel={zh ? '复制命令' : 'Copy command'}
+                copiedLabel={copiedText}
+                recentlyCopied={copiedKey === 'ts-serve-cmd'}
+                disabled={busy}
+                onCopy={() => void run(() => copy('ts-serve-cmd', tailscale.serveCommand!))}
+              />
+            </SettingRow>
+          )}
+        </SettingsGroup>
+      )}
 
       {/* 3. 网络与绑定配置 */}
       <SettingsGroup title={zh ? '服务与绑定' : 'Service and binding'}>

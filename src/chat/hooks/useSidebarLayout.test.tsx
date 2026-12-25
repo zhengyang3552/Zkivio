@@ -23,6 +23,13 @@ beforeEach(() => {
 })
 
 describe('useSidebarLayout', () => {
+  it('keeps the layout prop stable across unrelated window updates', () => {
+    const { result, rerender } = renderHook(() => useSidebarLayout())
+    const layout = result.current
+    rerender()
+    expect(result.current).toBe(layout)
+  })
+
   it('round-trips collapse and width through localStorage', () => {
     const { result } = renderHook(() => useSidebarLayout())
     expect(result.current.collapsed).toBe(false)

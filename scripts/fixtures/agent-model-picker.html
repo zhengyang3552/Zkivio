@@ -53,6 +53,7 @@ window.__TAURI_INTERNALS__ = {
 const React = await import('react');
 const { createRoot } = await import('react-dom/client');
 const { AgentModelPicker } = await import('/src/chat/AgentModelPicker.tsx');
+const { DeviceEmblem } = await import('/src/components/DeviceGlyph.tsx');
 const { LangContext } = await import('/src/components/i18n.ts');
 await import('/src/styles/app.css');
 const { applyThemeSettings } = await import('/src/theme/theme.ts');
@@ -60,6 +61,7 @@ applyThemeSettings({ theme: params.get('theme') === 'dark' ? 'dark' : 'light', t
 
 function Fixture() {
   const external = params.get('agent');
+  const device = params.get('device') || undefined;
   const [runtime, setRuntime] = React.useState(external
     ? { kind: 'external', externalAgentId: external, externalModel: 'default', externalReasoning: null }
     : { kind: 'builtin', externalAgentId: null, externalModel: null, externalReasoning: null });
@@ -68,6 +70,8 @@ function Fixture() {
   return React.createElement(LangContext.Provider, { value: 'zh' },
     React.createElement('div', { className: 'chat-titlebar-strip-content fixture-titlebar' },
       React.createElement(AgentModelPicker, {
+        deviceLabel: device,
+        deviceEnvironmentId: device,
         agentRuntime: runtime,
         conversationId: 'fixture',
         locked: params.get('locked') === '1',
@@ -82,6 +86,12 @@ function Fixture() {
           ...(serviceTier !== undefined ? { externalServiceTier: serviceTier } : {}),
         })),
         onThinkingLevelChange: setLevel,
+      }),
+      device && React.createElement(DeviceEmblem, {
+        environmentId: device,
+        label: device,
+        size: 22,
+        className: 'chat-execution-device',
       })));
 }
 createRoot(document.getElementById('root')).render(React.createElement(Fixture));

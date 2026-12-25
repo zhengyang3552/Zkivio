@@ -1,10 +1,27 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest'
 import { selectEnvironmentView } from '../api/environmentView'
-import { lastRuntimeForAgentFromStore, parseLastAgentRuntime, loadLastAgentRuntime, saveLastAgentRuntime, LAST_AGENT_RUNTIME_KEY } from './lastAgentRuntime'
+import { hostRuntime, desktopComposerDefaults, sameComposerDefaults, lastRuntimeForAgentFromStore, parseLastAgentRuntime, loadLastAgentRuntime, saveLastAgentRuntime, LAST_AGENT_RUNTIME_KEY } from './lastAgentRuntime'
 import { BUILTIN_AGENT_RUNTIME, CHAT_AGENT_RUNTIME } from './api'
 
 describe('parseLastAgentRuntime', () => {
+  it('uses the host desktop runtime without changing its independent Bot default', () => {
+    selectEnvironmentView('windows', true)
+    try {
+      saveLastAgentRuntime({ kind: 'external', externalAgentId: 'claude', externalModel: 'windows-only' })
+      const defaults = desktopComposerDefaults('high')
+      const restored = { ...defaults, runtime: { ...defaults.runtime!, externalServiceTier: null } }
+      expect(sameComposerDefaults(restored, defaults)).toBe(true)
+      expect(sameComposerDefaults(restored, { ...defaults, thinkingLevel: 'low' })).toBe(false)
+      expect(hostRuntime({ maxOutputTokens: 100, defaultAgentRuntime: BUILTIN_AGENT_RUNTIME, composerDefaults: restored }))
+        .toMatchObject({ kind: 'external', externalAgentId: 'claude', externalModel: 'windows-only' })
+      expect(hostRuntime({ maxOutputTokens: 100, defaultAgentRuntime: CHAT_AGENT_RUNTIME })).toEqual(CHAT_AGENT_RUNTIME)
+    } finally {
+      localStorage.removeItem(LAST_AGENT_RUNTIME_KEY)
+      selectEnvironmentView('', true)
+    }
+  })
+
   it('keeps CLI choices separate even when both hosts expose the same agent', () => {
     try {
       saveLastAgentRuntime({ kind: 'external', externalAgentId: 'codex', externalModel: 'local-model' })

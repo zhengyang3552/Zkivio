@@ -93,9 +93,11 @@ impl ModelError {
     pub fn from_provider_stream(code: Option<&str>, diagnostic: String) -> Self {
         let mut error = Self::from_provider_payload(code, diagnostic);
         // Plan admission errors require account or request changes, or a later user retry.
-        if code.is_some_and(|code| {
-            code.starts_with("subscription_sharing_") || code.starts_with("chatpass_")
-        }) {
+        if error.kind == ModelErrorKind::ContextOverflow
+            || code.is_some_and(|code| {
+                code.starts_with("subscription_sharing_") || code.starts_with("chatpass_")
+            })
+        {
             return error;
         }
         let lower = provider_signal(&error.message, code).to_ascii_lowercase();
@@ -174,6 +176,13 @@ pub fn stream_read_error(label: &str, err: &reqwest::Error) -> ModelError {
     error
 }
 
+/// Successful OpenAI-compatible payloads may include null or empty error objects.
+pub(super) fn provider_error_payload(value: &Value) -> Option<&Value> {
+    value
+        .get("error")
+        .filter(|error| !error.is_null() && !error.as_object().is_some_and(|obj| obj.is_empty()))
+}
+
 pub fn provider_error_code(error: &Value) -> Option<String> {
     ["code", "type", "status"]
         .into_iter()
@@ -236,6 +245,16 @@ fn classify_provider(status: Option<u16>, body: &str, code: Option<&str>) -> Mod
         ) => return ModelErrorKind::Auth,
         _ => {}
     }
+    if let Some(code) = code.filter(|code| is_context_overflow_code(code)) {
+        // A relay may report its per-minute token allowance as a request-size error.
+        // A specific model context code remains authoritative even behind HTTP 429.
+        if code.trim().eq_ignore_ascii_case("request_too_large")
+            && (status == Some(429) || is_throttling(&body.to_ascii_lowercase()))
+        {
+            return ModelErrorKind::RateLimited;
+        }
+        return ModelErrorKind::ContextOverflow;
+    }
     let kind = classify(status, &provider_signal(body, code));
     if kind != ModelErrorKind::Other {
         return kind;
@@ -257,6 +276,10 @@ fn classify_provider(status: Option<u16>, body: &str, code: Option<&str>) -> Mod
 }
 
 fn classify(status: Option<u16>, message: &str) -> ModelErrorKind {
+    // A proxy may reject the whole body before the model receives any tokens.
+    if status == Some(413) {
+        return ModelErrorKind::ContextOverflow;
+    }
     let trimmed = message.trim();
     if status.is_none()
         && (trimmed.is_empty() || trimmed.ends_with(" returned an empty assistant response"))
@@ -291,7 +314,11 @@ fn classify(status: Option<u16>, message: &str) -> ModelErrorKind {
         return ModelErrorKind::ContentModeration;
     }
     if is_context_overflow(&lower) {
-        return ModelErrorKind::ContextOverflow;
+        return if status == Some(429) {
+            ModelErrorKind::RateLimited
+        } else {
+            ModelErrorKind::ContextOverflow
+        };
     }
     if has(&[
         "authentication_error",
@@ -304,7 +331,7 @@ fn classify(status: Option<u16>, message: &str) -> ModelErrorKind {
     if tools_unsupported(status, &lower) {
         return ModelErrorKind::ToolsUnsupported;
     }
-    if is_permanent_provider_error(trimmed) {
+    if requires_input_change(&lower) {
         return ModelErrorKind::InvalidRequest;
     }
     match status {
@@ -354,10 +381,13 @@ fn is_invalid_image_error(message: &str) -> bool {
 /// Provider errors that require changing input, credentials or account state.
 /// Shared by HTTP rate-limit handling and errors delivered inside a successful SSE response.
 pub fn is_permanent_provider_error(message: &str) -> bool {
-    if is_invalid_image_error(message) {
-        return true;
-    }
     let lower = message.to_ascii_lowercase();
+    // An oversized request needs a smaller context before retrying. Relays may
+    // wrap this deterministic error in a 5xx or a retryable SSE server_error.
+    is_invalid_image_error(message) || is_context_overflow(&lower) || requires_input_change(&lower)
+}
+
+fn requires_input_change(lower: &str) -> bool {
     [
         "insufficient_quota",
         "out of budget",
@@ -412,6 +442,21 @@ pub fn extract_status_code(err_msg: &str) -> Option<u16> {
     None
 }
 
+/// Structured provider errors and terminal finish reasons share the same codes.
+pub(super) fn is_context_overflow_code(code: &str) -> bool {
+    [
+        "context_exceeded",
+        "context_length_exceeded",
+        "context_window_exceeded",
+        "model_context_window_exceeded",
+        "model_context_exceeded",
+        "prompt_too_long",
+        "request_too_large",
+    ]
+    .iter()
+    .any(|value| code.trim().eq_ignore_ascii_case(value))
+}
+
 /// 上下文超长信号:覆盖 OpenAI / Anthropic / Gemini / 各代理 / DeepSeek 及国内供应商
 /// 常见文案(对标 PI `ai/src/utils/overflow.ts` 的 `OVERFLOW_PATTERNS` 子集)。
 /// 命中其一即认为是「上下文撑爆」类失败,应走压缩重试而非快速失败。
@@ -419,8 +464,9 @@ const OVERFLOW_PATTERNS: &[&str] = &[
     // OpenAI / 通用
     "maximum context",
     "context length",
-    "context_length_exceeded",
-    "context window",
+    "context window exceeded",
+    "context window exceeds",
+    "exceeds context window",
     "too many tokens",
     "reduce the length",
     "reduce your prompt",
@@ -435,7 +481,6 @@ const OVERFLOW_PATTERNS: &[&str] = &[
     "range of input length should be",
     "exceeds the available context size",
     "request too large",
-    "request_too_large",
     // Gemini / 其它代理
     "exceeds the context",
     "token limit",
@@ -451,16 +496,23 @@ const OVERFLOW_PATTERNS: &[&str] = &[
 
 /// 排除项:这些文案虽含「limit/token」等词,实为限流/配额而非上下文超长,
 /// 命中则**不**判为 overflow(对标 PI `NON_OVERFLOW_PATTERNS`,防止把限流误判成 overflow)。
-const NON_OVERFLOW_PATTERNS: &[&str] = &[
+const THROTTLING_PATTERNS: &[&str] = &[
     "rate limit",
     "rate_limit",
+    "throttling error",
     "too many requests",
     "requests per",
+    "tokens per min",
+    "tokens per second",
+    "tokens per day",
+];
+const NON_OVERFLOW_PATTERNS: &[&str] = &[
     "quota",
     "insufficient",
     "billing",
     "usage limit",
     "available balance",
+    "output token limit",
 ];
 
 /// 传输层没答完的信号：超时 / 连接断 / SSE 断包。这些**没有** HTTP 状态码，
@@ -483,11 +535,21 @@ const TRANSPORT_PATTERNS: &[&str] = &[
 ];
 
 /// 判断错误文本是否为「上下文超长」(overflow)。先排除限流/配额误判,再匹配 overflow 文案。
+fn is_throttling(lower: &str) -> bool {
+    THROTTLING_PATTERNS.iter().any(|n| lower.contains(n))
+}
+
 fn is_context_overflow(lower: &str) -> bool {
-    if NON_OVERFLOW_PATTERNS.iter().any(|n| lower.contains(n)) {
+    if is_throttling(lower) || NON_OVERFLOW_PATTERNS.iter().any(|n| lower.contains(n)) {
         return false;
     }
     OVERFLOW_PATTERNS.iter().any(|n| lower.contains(n))
+        || (lower.contains('_')
+            && lower
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .any(is_context_overflow_code))
+        || (lower.contains("decoded body exceeds ") && lower.contains(" bytes"))
+        || (lower.contains("prompt token count") && lower.contains("exceeds the limit of"))
         || (lower.contains("input token count") && lower.contains("exceeds the maximum"))
         || (lower.contains("prompt has") && lower.contains("but the configured context size is"))
 }
@@ -603,6 +665,70 @@ mod tests {
         assert_eq!(unknown.provider_code.as_deref(), Some("NEW_CODE"));
         assert_eq!(unknown.to_string(), "unknown diagnostic");
         assert!(!unknown.is_retryable_stream_error());
+    }
+
+    #[test]
+    fn overflow_request_size_and_provider_codes_enter_compaction() {
+        for (status, body) in [
+            (413, ""),
+            (413, r#"{"message":"failed to parse request"}"#),
+            (
+                400,
+                "invalid_request_error: decoded body exceeds 50331648 bytes",
+            ),
+            (400, r#"{"error":{"code":"model_context_window_exceeded"}}"#),
+            (
+                400,
+                r#"{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"Input includes image tokens"}}"#,
+            ),
+            (
+                400,
+                "prompt token count of 131072 exceeds the limit of 65536",
+            ),
+        ] {
+            let err = ModelError::from_provider_http(status, body, body.into());
+            assert_eq!(err.kind, ModelErrorKind::ContextOverflow, "{status} {body}");
+        }
+        assert!(is_permanent_provider_error(
+            "upstream server: maximum context length exceeded"
+        ));
+    }
+
+    #[test]
+    fn gpt_relay_request_size_code_does_not_override_tpm_limits() {
+        let message = "Request too large for gpt on tokens per min (TPM)";
+        let body = serde_json::json!({"error":{"code":"request_too_large","message":message}});
+        for error in [
+            ModelError::from_provider_http(429, &body.to_string(), message.into()),
+            ModelError::from_provider_stream(Some("request_too_large"), message.into()),
+        ] {
+            assert_eq!(error.kind, ModelErrorKind::RateLimited);
+        }
+        let overflow = ModelError::from_provider_stream(
+            Some("context_length_exceeded"),
+            "upstream server_error: insufficient room for input".into(),
+        );
+        assert_eq!(overflow.kind, ModelErrorKind::ContextOverflow);
+        assert!(!overflow.is_retryable_stream_error());
+        let body = r#"{"error":{"code":"context_length_exceeded"}}"#;
+        assert_eq!(
+            ModelError::from_provider_http(429, body, body.into()).kind,
+            ModelErrorKind::ContextOverflow
+        );
+    }
+
+    #[test]
+    fn overflow_does_not_confuse_request_size_with_throttling_or_output_limits() {
+        for (status, body) in [
+            (429, "Request too large for gpt on tokens per min (TPM)"),
+            (429, "Too many tokens"),
+            (400, "max_output_tokens exceeds the output token limit"),
+            (400, "unsupported parameter: context window size"),
+            (400, "new_request_too_large_setting not supported"),
+        ] {
+            let err = ModelError::from_provider_http(status, body, body.into());
+            assert_ne!(err.kind, ModelErrorKind::ContextOverflow, "{status} {body}");
+        }
     }
 
     #[test]

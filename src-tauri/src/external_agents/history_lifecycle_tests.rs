@@ -440,7 +440,9 @@ fn external_history_publication_and_recovery_on_real_files() {
             app.clone(),
             source_id.clone(),
             "answer_a".into(),
-            None
+            None,
+            None,
+            None,
         )
         .await
         .is_err());
@@ -459,6 +461,8 @@ fn external_history_publication_and_recovery_on_real_files() {
             app.clone(),
             source_id.clone(),
             "answer_a".into(),
+            None,
+            None,
             None,
         )
         .await
@@ -496,6 +500,8 @@ fn external_history_publication_and_recovery_on_real_files() {
             app.clone(),
             source_id.clone(),
             "answer_a".into(),
+            None,
+            None,
             None,
         )
         .await

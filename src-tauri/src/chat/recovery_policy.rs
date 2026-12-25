@@ -110,11 +110,10 @@ impl RecoveryPolicy {
     pub(crate) fn recovery_failed(&mut self, failure: RecoveryFailure<'_>) -> String {
         match self.pending.take() {
             Some(PendingRecovery::Overflow) => match failure {
-                RecoveryFailure::Blocked | RecoveryFailure::Empty => {
-                    self.degrade(FailureKind::ContextOverflow, None)
-                }
+                RecoveryFailure::Blocked => self.context_blocked(),
+                RecoveryFailure::Empty => self.degrade(FailureKind::Empty, None),
                 RecoveryFailure::Error(error) => {
-                    self.degrade(FailureKind::ContextOverflow, Some(&error.message))
+                    self.degrade(failure_kind(error.kind), Some(&error.message))
                 }
             },
             Some(PendingRecovery::Reduced { kind, error }) => self.degrade(kind, Some(&error)),
@@ -131,6 +130,14 @@ impl RecoveryPolicy {
 
     pub(crate) fn context_blocked(&mut self) -> String {
         self.degrade(FailureKind::ContextOverflow, None)
+    }
+
+    pub(crate) fn summary_failed(&mut self, kind: ModelErrorKind) -> String {
+        self.pending = None;
+        let card = summary_failure_card(kind, &self.language);
+        let text = card.text.clone();
+        self.degraded = Some(card);
+        text
     }
 
     pub(crate) fn model_failure_card(&self, error: &ModelError) -> DegradedAnswer {
@@ -157,13 +164,35 @@ impl RecoveryPolicy {
 }
 
 fn last_user_text(messages: &[RuntimeMessage]) -> Option<String> {
-    messages
+    let mut handoff = None;
+    for message in messages
         .iter()
         .rev()
         .filter(|message| message.role() == Some(ModelRole::User))
         .filter(|message| !crate::chat::todo::is_reminder_message(message))
-        .map(RuntimeMessage::text_content)
-        .find(|text| !text.trim().is_empty())
+    {
+        if [
+            "_host_context",
+            "_tool_follow_up",
+            "_compact_reminder",
+            "_skill_reload",
+        ]
+        .iter()
+        .any(|key| message.source.contains_key(*key))
+        {
+            continue;
+        }
+        // Use the handoff only if the original request was compacted too.
+        if message.source.contains_key("_compaction_summary") {
+            handoff.get_or_insert_with(|| message.text_content());
+            continue;
+        }
+        let text = message.text_content();
+        if !text.trim().is_empty() {
+            return Some(text);
+        }
+    }
+    handoff
 }
 
 fn build_tool_synthesis_messages(
@@ -245,6 +274,29 @@ pub struct DegradedAnswer {
     pub detail: Option<String>,
     /// Plain-text fallback, also used to identify the notice in older transcripts.
     pub text: String,
+}
+
+/// Summarization has its own provider and can fail before the main model runs.
+/// Only the cause crosses the UI boundary, never summary input or provider payloads.
+pub(crate) fn summary_failure_card(kind: ModelErrorKind, language: &str) -> DegradedAnswer {
+    let (zh, en) = match kind {
+        ModelErrorKind::Auth => ("摘要模型认证失败，请检查压缩模型的账号或密钥。", "Authentication failed for the summary model. Check its account or API key."),
+        ModelErrorKind::RateLimited => ("摘要模型触发限流，请稍后重试。", "The summary model is rate limited. Try again later."),
+        ModelErrorKind::Transport | ModelErrorKind::Timeout | ModelErrorKind::ProviderUnavailable => ("摘要模型连接中断或服务暂不可用，请稍后重试。", "The summary request was interrupted or the service is unavailable. Try again later."),
+        ModelErrorKind::OutputTruncated => ("摘要达到输出上限，未能生成完整摘要。请换用输出上限更高的压缩模型。", "The summary reached its output limit. Choose a summary model with a higher output limit."),
+        ModelErrorKind::EmptyResponse => ("摘要模型没有返回完整内容，请重试或更换压缩模型。", "The summary model returned no complete summary. Retry or switch summary models."),
+        ModelErrorKind::ContextOverflow => ("摘要请求超出可用空间，请减少附件或换用更大窗口的压缩模型。", "The summary request did not fit. Reduce attachments or choose a summary model with a larger window."),
+        ModelErrorKind::ContentModeration => ("摘要请求被供应商的内容审核拦截。", "The provider blocked the summary request during content review."),
+        ModelErrorKind::InvalidRequest | ModelErrorKind::ToolsUnsupported => ("压缩模型配置无效或摘要请求被拒绝，请检查模型和接口设置。", "The summary model is unavailable or rejected the request. Check the model and API settings."),
+        _ => ("未能生成更短的完整摘要，请重试或更换压缩模型。", "No shorter complete summary was produced. Retry or switch summary models."),
+    };
+    let reason = if language.starts_with("zh") { zh } else { en }.to_owned();
+    DegradedAnswer {
+        kind: failure_kind(kind).wire_kind().into(),
+        text: reason.clone(),
+        reason,
+        detail: None,
+    }
 }
 
 impl DegradedAnswer {
@@ -500,9 +552,9 @@ fn failure_reason_line(kind: FailureKind, zh: bool) -> &'static str {
         }
         FailureKind::ContextOverflow => {
             if zh {
-                "上下文超出模型窗口,压缩后重试仍失败。请改用更大上下文的模型,或精简对话后重试。"
+                "当前请求超出模型的上下文窗口。请缩短输入、减少附件，或换用上下文窗口更大的模型。"
             } else {
-                "The context exceeded the model's window and still failed after compaction. Switch to a larger-context model or trim the conversation."
+                "This request exceeds the model's context window. Shorten the input, remove attachments, or switch to a model with a larger window."
             }
         }
         FailureKind::ContentModeration => {
@@ -606,13 +658,45 @@ mod tests {
             RecoveryDecision::Retry(RecoveryInput::CompactCurrent)
         ));
         assert!(!policy.recovery_failed(RecoveryFailure::Blocked).is_empty());
-        assert_eq!(policy.take_degraded().unwrap().kind, "context_overflow");
+        let blocked = policy.take_degraded().unwrap();
+        assert_eq!(blocked.kind, "context_overflow");
+        assert!(!blocked.reason.contains("压缩后重试"));
+        assert!(!blocked.reason.contains("after compaction"));
         policy.recover(run, &failure);
         let retry_error = ModelError::with_kind("retry rejected", ModelErrorKind::InvalidRequest);
         policy.recovery_failed(RecoveryFailure::Error(&retry_error));
+        let rejected = policy.take_degraded().unwrap();
+        assert_eq!(rejected.kind, "invalid_request");
+        assert_eq!(rejected.detail.as_deref(), Some("retry rejected"));
+        policy.recover(run, &failure);
+        policy.recovery_failed(RecoveryFailure::Empty);
+        assert_eq!(policy.take_degraded().unwrap().kind, "empty_response");
+    }
+
+    #[test]
+    fn reduced_recovery_preserves_the_real_task_and_ignores_injected_context() {
+        let mut messages = vec![RuntimeMessage::from("diagnose the error")];
+        crate::chat::agent_preparation::append_runtime_context(&mut messages, "workspace");
+        crate::chat::workflow_hooks::inject_context(&mut messages, &["metadata".into()]);
+        for key in [
+            "_tool_follow_up",
+            "_compact_reminder",
+            "_skill_reload",
+            "_compaction_summary",
+        ] {
+            let mut message = RuntimeMessage::from("context");
+            message.source.insert(key.into(), true.into());
+            messages.push(message);
+        }
         assert_eq!(
-            policy.take_degraded().unwrap().detail.as_deref(),
-            Some("retry rejected")
+            last_user_text(&messages).as_deref(),
+            Some("diagnose the error")
+        );
+        assert_eq!(last_user_text(&messages[1..]).as_deref(), Some("context"));
+        messages.push(RuntimeMessage::from("focus on the timeout"));
+        assert_eq!(
+            last_user_text(&messages).as_deref(),
+            Some("focus on the timeout")
         );
     }
 

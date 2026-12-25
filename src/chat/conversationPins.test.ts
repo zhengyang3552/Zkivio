@@ -1,8 +1,15 @@
 import { describe, expect, it } from 'vitest'
-import { applyConversationPins, withPinAt } from './conversationPins'
+import { orderGroupConversations, applyConversationPins, withPinAt } from './conversationPins'
 
 const items = (...ids: string[]) => ids.map((id) => ({ id }))
 const ids = (list: { id: string }[]) => list.map((item) => item.id)
+
+it('orders active and summary group rows by recency before applying manual positions and pins', () => {
+  const rows = [{ id: 'a', updated_at: 2 }, { id: 'b', updated_at: 4 },
+    { id: 'c', updated_at: 1, pinned: true }, { id: 'd', updated_at: 3 }]
+  expect(ids(orderGroupConversations(rows, [{ id: 'a', row: 1 }]))).toEqual(['c', 'b', 'a', 'd'])
+  expect(rows[0].id).toBe('a')
+})
 
 describe('applyConversationPins', () => {
   it('没有钉子时原样返回时间序', () => {

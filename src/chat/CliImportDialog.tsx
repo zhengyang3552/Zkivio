@@ -15,19 +15,7 @@ import {
   markCliImportRefreshed,
   startCliImport,
 } from './cliImportStore'
-
-/// 各 CLI 的展示名。后端返回的是 `RuntimeAgentDef.id`。
-const AGENT_LABELS: Record<string, string> = {
-  claude: 'Claude Code',
-  codex: 'Codex',
-  grok: 'Grok',
-  kimi: 'Kimi Code',
-  opencode: 'OpenCode',
-  pi: 'Pi',
-  dsh: 'DeepSeek Harness',
-  antigravity: 'Antigravity CLI',
-  cursor: 'Cursor',
-}
+import { externalAgentLabel } from './externalAgentLabels'
 
 interface CliImportDialogProps {
   project: ChatProject
@@ -251,7 +239,7 @@ export function CliImportDialog({
               <div key={agentId} className="mb-4 last:mb-0">
                 <div className="mb-1.5 flex items-baseline gap-2">
                   <span className="text-[12px] font-medium text-neutral-700">
-                    {AGENT_LABELS[agentId] ?? agentId}
+                    {externalAgentLabel(agentId)}
                   </span>
                   <span className="text-[11px] text-neutral-400">{t.chatSkillCliCount.replace('{n}', String(list.length))}</span>
                   {list.some((session) => session.importHistory === 'fallback') && (

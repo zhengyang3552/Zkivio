@@ -156,6 +156,22 @@ fn dpop_es256_proof_rfc7638_thumbprint_ath_and_clock_skew() {
 }
 
 #[test]
+fn response_flow_control_is_an_optional_hello_capability() {
+    let legacy = json!({
+        "type": "hello", "protocolVersion": 1, "environmentId": "env-1",
+        "generation": 4, "initialStreamWindow": 262144
+    });
+    let mut current = legacy.clone();
+    current["responseFlowControl"] = json!(true);
+    for hello in [legacy, current] {
+        let frame = TunnelFrame::decode_ws_message(false, hello.to_string().as_bytes()).unwrap();
+        let binary = frame.encode_binary();
+        let roundtrip = TunnelFrame::decode_ws_message(true, &binary).unwrap();
+        assert_eq!(serde_json::to_value(roundtrip).unwrap(), hello);
+    }
+}
+
+#[test]
 fn host_request_codes_and_tunnel_binary_json_framing_and_window() {
     let req_code = host_request_verification_code("hr_abc1234567890def", "thumb_xyz");
     assert_eq!(req_code.len(), 9);
@@ -172,6 +188,7 @@ fn host_request_codes_and_tunnel_binary_json_framing_and_window() {
             environment_id: "env-1".to_string(),
             generation: 7,
             initial_stream_window: DEFAULT_INITIAL_STREAM_WINDOW,
+            response_flow_control: false,
         },
         TunnelFrame::Ping {
             seq: 42,

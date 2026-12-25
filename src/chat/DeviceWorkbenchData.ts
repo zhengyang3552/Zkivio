@@ -1,8 +1,12 @@
+import { api } from '../api/tauri'
+import type { ConversationPin } from './conversationPins'
 import { deviceLabels, distinguish } from '../components/deviceLabels'
 import type { ScheduledTasksSnapshot, ScheduledTask } from '../api/scheduledTaskContracts'
 import {
+  editorOwner,
   invokeOnEnvironment,
   normalizeShellSnapshot,
+  type ConnectionTarget,
   type EnvironmentRegistry,
   type ShellSnapshot,
 } from '../environment-runtime/public/index'
@@ -19,14 +23,23 @@ export type DeviceTask = Pick<ScheduledTask, 'id' | 'name' | 'enabled' | 'lastRu
   schedule?: Exclude<ScheduledTask['schedule'], { kind: 'fileWatch' }> | { kind: 'fileWatch' }
 }
 
+type RowOrder = { id: string; updated_at: number; pinned?: boolean | null }
 export interface DeviceDirectory {
   environmentId: string
   label: string
   machine?: string
+  route?: ConnectionTarget['kind']
+  serverVersion?: string
+  roundTripMs?: number
+  probeFailed?: boolean
+  syncFailed?: boolean
+  workspaceWatch?: boolean
   online: boolean
   ready: boolean
   snapshot: ShellSnapshot | null
   snapshotAt?: number
+  conversationPins?: Record<string, ConversationPin[]>
+  rememberPins?: (pins: Record<string, ConversationPin[]>, rows?: readonly RowOrder[]) => void
   pending: PendingInteraction[]
   tasks: DeviceTask[]
   loading: boolean
@@ -54,6 +67,7 @@ async function embeddedSnapshot(id: string, includeSets: boolean) {
     invokeOnEnvironment<{ bots: unknown[] }>(id, 'bots_get_snapshot', {}),
     invokeOnEnvironment<{ conversations: {
       id: string; title: string; updated_at: number; created_at: number; archived: boolean
+      agent_runtime?: { kind?: string; externalAgentId?: string; external_agent_id?: string }
       bot_id?: string; project_id?: string; set_id?: string; pinned?: boolean; is_subagent?: boolean; triage?: { unread?: boolean }
     }[] }>(id, 'chat_get_conversations', { offset: 0, limit: 150 }),
     includeSets ? invokeOnEnvironment<{ sets: unknown[] }>(id, 'chat_get_sets', {}) : undefined,
@@ -64,13 +78,15 @@ async function embeddedSnapshot(id: string, includeSets: boolean) {
     bots: bots.bots,
     threads: chats.conversations.map(row => ({
       id: row.id, title: row.title, updatedAt: row.updated_at, createdAt: row.created_at, unread: row.triage?.unread,
+      externalAgentId: row.agent_runtime?.kind === 'external'
+        ? row.agent_runtime.externalAgentId ?? row.agent_runtime.external_agent_id : undefined,
       botId: row.bot_id, projectId: row.project_id, setId: row.set_id, pinned: row.pinned, archived: row.archived, isSubagent: row.is_subagent,
     })),
   })
 }
 
 // One observer per authorized environment, never per route. Only the open
-// workbench requests supplementary data. A replaced connection retires its
+// workbench requests tasks and approvals. A replaced connection retires its
 // observer synchronously, including any outstanding reads.
 export function observeDeviceWorkbench(
   registry: EnvironmentRegistry,
@@ -104,6 +120,68 @@ export function observeDeviceWorkbench(
       pending: [], tasks: [], loading: online, partial: false,
     }
 
+    // Only the open workbench samples connection details. Never probe from
+    // the always-mounted sidebar or tie directory loading to the response.
+    let probe: AbortController | undefined
+    function measure() {
+      if (sidebar || !online || local || !session?.prepared || document.hidden || probe) return
+      const request = new AbortController()
+      probe = request
+      const timeout = setTimeout(() => request.abort(), 6_000)
+      const started = performance.now()
+      void session.probe(request.signal).then(() => {
+        if (retired || request.signal.aborted) return
+        data = { ...data, probeFailed: false, roundTripMs: Math.round(performance.now() - started) }
+        emit()
+      }).catch(() => {
+        if (!retired) {
+          data = { ...data, probeFailed: true, roundTripMs: undefined }
+          emit()
+        }
+      }).finally(() => {
+        clearTimeout(timeout)
+        probe = undefined
+      })
+    }
+    if (!sidebar && online) {
+      data.route = local ? 'PrimaryLocal' : session?.prepared?.target.kind
+      data.serverVersion = session?.prepared?.descriptor?.serverVersion
+      if (local && !data.serverVersion) {
+        void api.getAppVersion().then(serverVersion => {
+          if (retired) return
+          data = { ...data, serverVersion }
+          emit()
+        }).catch(() => {})
+      } else if (!local && session?.ready) {
+        void session.ready.then(hello => {
+          if (retired) return
+          data = { ...data, workspaceWatch: !!hello.workspaceWatch }
+          emit()
+          measure()
+        }).catch(() => {})
+      }
+    }
+
+    // Shell deltas don't contain manual row positions. Read them once per
+    // background connection, then prefer the editor's own reads and drag edits.
+    if (sidebar && online) {
+      data.rememberPins = (pins, rows) => {
+        if (retired || (!rows && data.conversationPins === pins)) return
+        // Older shell snapshots can predate the list response. Mirror only
+        // its order fields until the next shell publication, never full rows.
+        let snapshot = data.snapshot
+        if (!local && snapshot && rows?.length) {
+          const order = new Map(rows.map(({ id, updated_at, pinned }) => [id, { updatedAt: updated_at, pinned: !!pinned }]))
+          snapshot = { ...snapshot, threads: snapshot.threads.map(thread => {
+            const fields = order.get(thread.id)
+            return fields ? { ...thread, ...fields, pinnedAt: null } : thread
+          }) }
+        }
+        data = { ...data, snapshot, conversationPins: pins }
+        emit()
+      }
+    }
+    let requestedPins = false
     function acceptSnapshot(snapshot: ShellSnapshot | null, ready: boolean, snapshotAt?: number) {
       if (snapshot && snapshot.bots !== sourceBots) {
         sourceBots = snapshot.bots
@@ -111,11 +189,21 @@ export function observeDeviceWorkbench(
         displayBots = sourceBots.map(bot => ({ ...bot, name: name(bot.id, bot.name) }))
       }
       data = { ...data, snapshot: snapshot && { ...snapshot, bots: displayBots }, ready, snapshotAt }
+      if (ready && data.rememberPins && !data.conversationPins && !requestedPins &&
+          snapshot?.threads.some(row => row.projectId || row.setId) && editorOwner(registry) !== environmentId) {
+        requestedPins = true
+        void invokeOnEnvironment<{ success: boolean; pins: Record<string, ConversationPin[]> }>(
+          environmentId, 'chat_get_conversation_pins', {},
+        ).then(result => {
+          if (result.success && result.pins && !data.conversationPins) data.rememberPins?.(result.pins)
+        }).catch(() => {}) // Older hosts still have usable chronological summaries.
+      }
     }
 
     function updateShell() {
       if (!controller || retired || !enabled) return
       const shell = controller.getState()
+      data = { ...data, syncFailed: online && !!shell.error && shell.status !== 'live' }
       acceptSnapshot(shell.snapshot, online && shell.status === 'live', controller.getSnapshotTime())
     }
     updateShell()
@@ -168,7 +256,11 @@ export function observeDeviceWorkbench(
         session === registry.getSupervisor(environmentId)?.getSession() &&
         local === registry.isEmbeddedPrimaryLocal(environmentId),
       refresh,
-      dispose: () => { retired = true; unsubscribe?.() },
+      refreshConnection() {
+        if (data.syncFailed) controller?.retrySynchronization()
+        measure()
+      },
+      dispose: () => { retired = true; probe?.abort(); unsubscribe?.() },
     }
   }
 
@@ -198,7 +290,10 @@ export function observeDeviceWorkbench(
   const timer = window.setInterval(refresh, sidebar ? 30_000 : 8_000)
   document.addEventListener('visibilitychange', refresh)
   return {
-    refresh,
+    refresh() {
+      refresh()
+      for (const device of devices.values()) device.refreshConnection()
+    },
     dispose() {
       disposed = true
       window.clearInterval(timer)

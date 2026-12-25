@@ -10,9 +10,13 @@ export type DockFsEntry = {
   hidden: boolean
 }
 
-export type DockFsListResult = {
+type DirectoryListing = {
   entries: DockFsEntry[]
   hasMore: boolean
+}
+
+export type DockFsListResult = DirectoryListing & {
+  expanded?: Array<DirectoryListing & { path: string }>
 }
 
 export type DockFsSearchResult = {
@@ -271,6 +275,20 @@ export function normalizeDockFsEntry(raw: unknown): DockFsEntry {
 }
 
 export function normalizeDockFsListResult(raw: unknown): DockFsListResult {
+  const { expanded } = asRecord(raw)
+  const root = directoryListing(raw)
+  if (!Array.isArray(expanded)) return root
+  return {
+    ...root,
+    expanded: expanded.slice(0, 16).flatMap(item => {
+      const dir = asRecord(item)
+      return typeof dir.path === 'string' && Array.isArray(dir.entries)
+        ? [{ path: dir.path, ...directoryListing(dir) }] : []
+    }),
+  }
+}
+
+function directoryListing(raw: unknown): DirectoryListing {
   const record = asRecord(raw)
   const entries = Array.isArray(record.entries) ? record.entries.map(normalizeDockFsEntry) : []
   return { entries, hasMore: pickBoolean(record, 'hasMore', 'has_more') }

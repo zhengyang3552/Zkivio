@@ -717,6 +717,66 @@ describe('Sidebar refresh lifecycle', () => {
     }
   })
 
+  it('coalesces remote conversation changes without rereading projects, sets, assistants or pins', async () => {
+    const { reads, props } = setup()
+    let changed!: (scope: 'rows' | null) => void
+    vi.spyOn(api, 'onChatConversationsChanged').mockImplementation(async handler => {
+      changed = handler
+      return () => {}
+    })
+    const latest = { ...conversation('latest', 'Changed on Windows', project1), project_id: undefined, folder: undefined }
+    const view = render(<Sidebar {...props} />)
+    await act(async () => {})
+    reads.mockResolvedValue([latest])
+    act(() => { for (let i = 0; i < 10; i++) changed('rows') })
+    expect(await screen.findByRole('button', { name: latest.title })).toBeInTheDocument()
+    expect(reads).toHaveBeenCalledTimes(2)
+    for (const read of [chatApi.getProjects, chatApi.getSets, chatApi.getAssistants, chatApi.getConversationPins]) {
+      expect(read).toHaveBeenCalledTimes(1)
+    }
+    await act(async () => { changed('rows'); changed(null) })
+    expect(chatApi.getProjects).toHaveBeenCalledTimes(2)
+    expect(chatApi.getConversationPins).toHaveBeenCalledTimes(2)
+    view.unmount()
+  })
+
+  it('publishes progress during a stream of row changes without retiring optimistic rows early', async () => {
+    const { reads, props } = setup()
+    let changed!: (scope: 'rows' | null) => void
+    vi.spyOn(api, 'onChatConversationsChanged').mockImplementation(async handler => {
+      changed = handler
+      return () => {}
+    })
+    const onConversationsLoaded = vi.fn()
+    render(<Sidebar {...props} onConversationsLoaded={onConversationsLoaded} />)
+    await act(async () => {})
+    onConversationsLoaded.mockClear()
+    const row = { ...conversation('latest', 'Running on Windows', project1), project_id: undefined, folder: undefined }
+    let first!: (items: ConversationListItem[]) => void
+    let last!: (items: ConversationListItem[]) => void
+    reads.mockImplementationOnce(() => new Promise(done => { first = done }))
+      .mockImplementationOnce(() => new Promise(done => { last = done }))
+    vi.useFakeTimers()
+    try {
+      for (let i = 0; i < 2; i++) {
+        await act(async () => {
+          changed('rows')
+          await vi.advanceTimersByTimeAsync(100)
+        })
+      }
+      await act(async () => first([row]))
+      expect(screen.getByRole('button', { name: row.title })).toBeInTheDocument()
+      expect(onConversationsLoaded).not.toHaveBeenCalled()
+      await act(async () => last([{ ...row, title: 'Completed on Windows' }]))
+      // Finish the sidebar's title reveal animation.
+      await act(async () => { await vi.advanceTimersByTimeAsync(2_000) })
+      expect(screen.getByRole('button', { name: 'Completed on Windows' })).toBeInTheDocument()
+      expect(onConversationsLoaded).toHaveBeenCalledOnce()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('keeps Tasks navigation without Plugins or the removed Works entry', async () => {
     const { props } = setup()
     render(<Sidebar {...props} />)
@@ -861,6 +921,81 @@ describe('Sidebar view choice', () => {
     return { props, projectChat, setChat, looseChat, set }
   }
 
+  it('keeps manually positioned rows while switching from the device summary to editable groups', async () => {
+    const { props, projectChat } = setup()
+    const hosts = ['Local', 'Studio'].map(label => ({
+      target: { kind: 'KivioLink' as const, environmentId: label, label }, enabled: true, profile: null,
+    }))
+    const runtime = { ...getSharedEnvironmentRegistry().getSnapshot(), defaultEnvironmentId: 'Local', entries: hosts }
+    const latest = { ...projectChat, id: 'newer', title: '新消息', updated_at: 10 }
+    const pins = { [project1.id]: [{ id: latest.id, row: 1 }] }
+    const catalog = [{
+      environmentId: 'Local', label: 'Local', ready: true, online: true,
+      loading: false, partial: false, tasks: [], pending: [], conversationPins: pins,
+      snapshot: normalizeShellSnapshot({
+        projects: [{ id: project1.id, name: project1.name }],
+        threads: [latest, projectChat].map((c, i) => ({ id: c.id, projectId: project1.id, title: c.title, updatedAt: 10 - i })),
+      }),
+    }]
+    vi.spyOn(sidebarDevices, 'useSidebarDevices').mockReturnValue({ runtime, owner: 'Local', hosts, catalog, devices: [], refresh: vi.fn() })
+    let finish!: () => void
+    vi.mocked(chatApi.getConversationPins).mockResolvedValue(pins)
+    vi.mocked(chatApi.getConversations).mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve([latest, projectChat])
+    }))
+    render(<Sidebar {...props} onNavigateDevice={vi.fn()} />)
+    await userEvent.click(await screen.findByRole('button', { name: '项目', current: false }))
+    const checkOrder = () => expect(screen.getAllByText(/^(修改导航|新消息)$/).map(e => e.textContent)).toEqual(['修改导航', '新消息'])
+    checkOrder()
+    await act(async () => finish())
+    checkOrder()
+  })
+
+  it.each(['classic', 'flat'])('only shows device icons on two-line cards during %s host handoff', async sidebarView => {
+    window.localStorage.setItem('kivio-chat-sidebar-view', sidebarView)
+    const { props, looseChat } = setup()
+    const navigate = vi.fn()
+    const hosts = ['Local', 'Studio'].map(label => ({
+      target: { kind: 'KivioLink' as const, environmentId: label, label }, enabled: true, profile: null,
+    }))
+    const runtime = { ...getSharedEnvironmentRegistry().getSnapshot(), entries: hosts }
+    const agent_runtime = { kind: 'external' as const, externalAgentId: 'codex' }
+    const catalog = hosts.map(({ target }) => ({
+      environmentId: target.environmentId, label: target.label, ready: true, online: true,
+      loading: false, partial: false, tasks: [], pending: [],
+      snapshot: normalizeShellSnapshot({ threads: [{
+        id: looseChat.id, title: target.label + ' chat', updatedAt: 4, extra: { agent_runtime },
+      }] }),
+    }))
+    vi.spyOn(sidebarDevices, 'useSidebarDevices').mockReturnValue({
+      runtime, owner: 'Local', hosts, catalog, devices: catalog.slice(1), refresh: vi.fn(),
+    })
+    let finish!: () => void
+    vi.mocked(chatApi.getConversations).mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve([{ ...looseChat, agent_runtime, title: 'Local chat' }])
+    }))
+    const { container } = render(<Sidebar {...props} onNavigateDevice={navigate} />)
+    const checkIcons = () => {
+      expect(screen.getAllByText('Local chat')).toHaveLength(1)
+      expect(screen.getAllByText('Studio chat')).toHaveLength(1)
+      expect(container.querySelectorAll('img[src="/agent-icons/codex.svg"]')).toHaveLength(2)
+      for (const name of ['Local', 'Studio']) {
+        expect(screen.queryAllByRole('img', { name })).toHaveLength(sidebarView === 'flat' ? 1 : 0)
+      }
+    }
+    await act(async () => {})
+    checkIcons()
+    const background = screen.getByText('Studio chat')
+    if (sidebarView === 'classic') expect(background.closest('button')).toHaveAttribute('title', 'Studio')
+    expect(screen.queryByRole('button', { name: '归档' })).toBeNull()
+    await act(async () => finish())
+    checkIcons()
+    expect(screen.getByText('Studio chat')).toBe(background)
+    await userEvent.click(background)
+    expect(navigate).toHaveBeenCalledWith({ kind: 'conversation', environmentId: 'Studio', id: looseChat.id })
+    expect(props.onSelectConversation).not.toHaveBeenCalled()
+  })
+
   it.each([0, 1])('routes duplicate IDs to their owner and keeps Studio at device index %i', async index => {
     const user = userEvent.setup()
     const { props, projectChat } = setup()
@@ -884,8 +1019,10 @@ describe('Sidebar view choice', () => {
     await user.click(await screen.findByRole('button', { name: '项目', current: false }))
     await screen.findByText(projectChat.title)
     expect(screen.getAllByText(project1.name)).toHaveLength(2)
-    const studio = screen.getByRole('button', { name: /项目1 Studio/ })
+    const studio = screen.getByRole('button', { name: /项目1 · Studio/ })
     expect(studio).toContainElement(screen.getAllByText(project1.name)[index])
+    expect(within(studio.closest('.kv-sidebar-group-row')!).getByRole('img', { name: 'Studio' })).toBeVisible()
+    expect(within(screen.getByText('远端对话').closest('button')!).queryByRole('img', { name: 'Studio' })).toBeNull()
     await user.click(studio)
     expect(navigate).toHaveBeenCalledWith(expect.objectContaining({ environmentId: 'Studio', kind: 'project', id: project1.id }))
     await user.click(screen.getByText('远端对话'))

@@ -13,6 +13,11 @@ import { applyShellStreamEventsWithStatus, normalizeShellSnapshot } from './shel
 import { EnvironmentShellController } from './shellState'
 import { EnvironmentSupervisor } from './supervisor'
 
+it('does not confuse inclusion in a shell snapshot after a drag with actual pinning', () => {
+  const row = { id: 'moved', isPinned: true, extra: { pinned: false } }
+  expect(normalizeShellSnapshot({ conversations: [row] }).threads[0]?.pinned).toBe(false)
+})
+
 class FakeWs implements WebSocketLike {
   readyState = 1
   onopen: ((ev: unknown) => void) | null = null

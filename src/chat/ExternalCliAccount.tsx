@@ -36,7 +36,8 @@ function quotaColor(remaining: number): string {
 }
 
 /** One read-only account view shared by the main and independent chat titlebars. */
-export function ExternalCliAccount({ agent, conversation, draftProjectId }: {
+export function ExternalCliAccount({ agent, conversation, draftProjectId, selectedAgentId }: {
+  selectedAgentId?: string | null
   agent: Pick<DetectedExternalAgent, 'id' | 'name' | 'capabilities'> | undefined
   conversation?: CliAccountConversation | null
   draftProjectId?: string | null
@@ -48,7 +49,9 @@ export function ExternalCliAccount({ agent, conversation, draftProjectId }: {
   const [open, setOpen] = useState(false)
   const [now, setNow] = useState(() => Date.now())
   const target = useChatCliAccountScope(conversation, draftProjectId)
-  const { account: status, loading, error, refresh } = useCliAccount(agentId, target, conversation?.id)
+  const { account: status, loading, error, refresh } = useCliAccount(
+    agentId, target, conversation?.id, agent && !agentId ? null : selectedAgentId,
+  )
   const [anchor, setAnchor] = useState({ left: 0, top: 0 })
   const menu = useRef<HTMLDivElement>(null)
   const hasWindows = Boolean(status?.windows.length)
@@ -63,7 +66,12 @@ export function ExternalCliAccount({ agent, conversation, draftProjectId }: {
   }, [open])
 
   // 非账号登录（API key 等）读不到额度：圆环没有可画的数据，整个不显示。
-  if (!status?.windows.length) return null
+  const awaitingAgent = !!selectedAgentId && !agent
+  if (!status?.windows.length) return awaitingAgent || (agentId && loading) ? (
+    <span role="status" aria-label={zh ? '正在读取额度' : 'Loading quota'} className="kv-context-trigger pointer-events-none">
+      <span className="size-4 rounded-full border-2 border-current opacity-15" aria-hidden="true" />
+    </span>
+  ) : null
 
   const minRemaining = Math.min(...status.windows.map(w => cliRemaining(w.usedPercent)))
   const identity = status.account?.email || status.account?.name || null

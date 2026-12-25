@@ -1,3 +1,4 @@
+import { selectEnvironmentView } from '../api/environmentView'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { updateSettingsCached } from '../api/settingsCache'
 import {
@@ -83,4 +84,20 @@ describe('persistLastChatModelToSettings', () => {
     expect(error).toHaveBeenCalled()
     error.mockRestore()
   })
+})
+
+it('keeps thinking and search choices on their own device', () => {
+  saveLastThinkingLevel('high')
+  saveLastWebSearchMode('builtin')
+  selectEnvironmentView('windows')
+  try {
+    expect(loadLastThinkingLevel()).toBeNull()
+    expect(loadLastWebSearchMode()).toBeUndefined()
+    saveLastThinkingLevel('low')
+    saveLastWebSearchMode('off')
+  } finally {
+    selectEnvironmentView('', true)
+  }
+  expect(loadLastThinkingLevel()).toBe('high')
+  expect(loadLastWebSearchMode()).toBe('builtin')
 })

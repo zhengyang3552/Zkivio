@@ -72,7 +72,7 @@ describe('McpAppFrame (SEP-1865 Host)', () => {
 
     expect(api.loadMcpAppResource).toHaveBeenCalledWith(origin)
     const iframe = screen.getByTitle('Weather Dashboard') as HTMLIFrameElement
-    expect(iframe).toHaveAttribute('sandbox', 'allow-scripts')
+    expect(iframe).toHaveAttribute('sandbox', 'allow-scripts allow-forms')
     expect(iframe.getAttribute('sandbox')).not.toContain('allow-same-origin')
     expect(iframe.getAttribute('src')).toMatch(/^kivio-preview:\/\/localhost\/app-preview-1#kivio-theme=/)
 
@@ -249,6 +249,17 @@ describe('McpAppFrame (SEP-1865 Host)', () => {
       .filter((message) => message.method === 'ui/notifications/host-context-changed')
     expect(contexts.length).toBeGreaterThan(0)
     expect(contexts.every((message) => message.params?.displayMode === 'inline')).toBe(true)
+    // Unsupported display mode (e.g. 'pip') must not unexpectedly exit fullscreen.
+    post.mockClear()
+    dispatchFrom(iframe.contentWindow, {
+      jsonrpc: '2.0',
+      id: 'mode-pip',
+      method: 'ui/request-display-mode',
+      params: { mode: 'pip' },
+    })
+    expect(post).toHaveBeenCalledWith({ jsonrpc: '2.0', id: 'mode-pip', result: { mode: 'fullscreen' } }, '*')
+    expect(screen.getAllByTitle('Weather Dashboard')).toHaveLength(2)
+
     fireEvent.click(screen.getByRole('button', { name: '关闭' }))
 
     vi.mocked(api.loadMcpAppResource).mockRejectedValueOnce(new Error('offline'))

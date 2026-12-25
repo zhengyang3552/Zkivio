@@ -15,11 +15,11 @@ use crate::state::AppState;
 use super::super::storage::{
     assistant_snapshot, conversation_attachments_dir, find_project_by_id, find_project_by_name,
     find_set_by_id, load_conversation, normalize_additional_directories,
-    resolve_conversation_working_directory,
+    resolve_conversation_project, resolve_conversation_working_directory,
 };
 use super::super::{
     AdditionalDirectory, AgentPlanState, ChatMessage, Conversation, ConversationContextState,
-    ForkOrigin,
+    ConversationWorktree, ForkOrigin,
 };
 use super::catalog::{reconcile_conversation_orphan_tool_segments, strip_transcripts_for_frontend};
 use super::context::{
@@ -924,18 +924,30 @@ pub(super) fn build_fork_messages_before_anchor(
 /// 分叉成新对话（方案 B）：把源对话某消息及其之前的消息复制进一个全新对话，之后独立继续。
 /// 纯复制 + 打开，不自动发送（决策 Q1）。新对话继承源的会话级配置、深拷被引用的附件/图片
 /// artifact，并记录 `forked_from` 供 UI 面包屑回跳。源对话完全只读、不受影响。
+/// 当源对话属于 Git 项目且 `create_worktree == Some(true)` 时，为新分支同步创建独立 Git worktree。
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_fork_conversation(
     app: AppHandle,
     conversation_id: String,
     message_id: String,
     exclude_anchor: Option<bool>,
+    create_worktree: Option<bool>,
+    worktree_repository: Option<String>,
 ) -> Result<serde_json::Value, String> {
     crate::host::async_runtime::spawn(async move {
         // Read committed history, not the live draft journal. Copying a prefix
         // neither needs the source send reservation nor pauses its running goal.
         let source = load_conversation(&app, &conversation_id)?;
-        fork_conversation_snapshot(&app, app.state(), source, message_id, exclude_anchor).await
+        fork_conversation_snapshot(
+            &app,
+            app.state(),
+            source,
+            message_id,
+            exclude_anchor,
+            create_worktree,
+            worktree_repository,
+        )
+        .await
     })
     .await
     .map_err(|error| error.to_string())?
@@ -949,6 +961,8 @@ pub(crate) async fn fork_conversation_snapshot(
     mut source: Conversation,
     message_id: String,
     exclude_anchor: Option<bool>,
+    create_worktree: Option<bool>,
+    worktree_repository: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let conversation_id = source.id.clone();
     crate::chat::session_history::ensure_migrated(&mut source)?;
@@ -962,171 +976,251 @@ pub(crate) async fn fork_conversation_snapshot(
         build_fork_messages(&source.messages, anchor_idx)
     };
 
-    let _staging = crate::external_agents::import::ConversationStaging {
-        app: app.clone(),
-        id: new_id.clone(),
-    };
-    let external_cwd = if source.agent_runtime.is_external() {
-        Some(
-            crate::external_agents::workspace::resolve_effective_cwd(
-                &app,
-                &source.id,
-                source.project_id.as_deref(),
-            )?
-            .to_string_lossy()
-            .into_owned(),
-        )
+    let created_worktree = if create_worktree.unwrap_or(false) {
+        if source.bot_id.is_some() || source.set_id.is_some() {
+            return Err("只有项目对话可以创建独立工作树。".to_string());
+        }
+        let project = resolve_conversation_project(app, &source)?
+            .ok_or_else(|| "只有项目对话可以创建独立工作树。".to_string())?;
+        let root = project
+            .root_path
+            .clone()
+            .filter(|path| !path.trim().is_empty())
+            .ok_or_else(|| format!("项目 {} 没有配置目录。", project.name))?;
+        let source_worktree = source.worktree.clone();
+        let target_id = new_id.clone();
+        let (repo_root, wt_path, wt_branch) =
+            crate::host::async_runtime::spawn_blocking(move || {
+                let (repo, base) = if worktree_repository.is_some() {
+                    let repo = crate::dock::git::worktree_repository(
+                        &root,
+                        worktree_repository.as_deref(),
+                    )?;
+                    let base = source_worktree.as_ref().and_then(|wt| {
+                        crate::dock::git::primary_repo_for_worktree(&root, &wt.path)
+                            .ok()
+                            .flatten()
+                            .and_then(|(primary, head)| {
+                                crate::external_agents::import::paths_match(&primary, &repo)
+                                    .then(|| head.unwrap_or_else(|| wt.branch.clone()))
+                            })
+                    });
+                    (repo, base)
+                } else if let Some(wt) = source_worktree.as_ref() {
+                    if let Some((primary, head)) =
+                        crate::dock::git::primary_repo_for_worktree(&root, &wt.path)?
+                    {
+                        (primary, head.or_else(|| Some(wt.branch.clone())))
+                    } else {
+                        (crate::dock::git::worktree_repository(&root, None)?, None)
+                    }
+                } else {
+                    (crate::dock::git::worktree_repository(&root, None)?, None)
+                };
+                let (path, branch) = crate::dock::git::create_conversation_worktree(
+                    &repo,
+                    &target_id,
+                    base.as_deref(),
+                )?;
+                Ok::<_, String>((repo, path, branch))
+            })
+            .await
+            .map_err(|error| format!("create fork worktree join: {error}"))??;
+        Some((
+            repo_root,
+            ConversationWorktree {
+                path: wt_path,
+                branch: wt_branch,
+            },
+        ))
     } else {
         None
     };
 
-    // 深拷被复制消息引用的附件、artifact 和 HTML render 文件到新对话目录。
-    // Missing attachment files are warnings rather than fork blockers. Workbench outputs are not copied when forking.
-    copy_forked_conversation_files(&app, &conversation_id, &new_id, &messages);
-    crate::reading::chat::fork_sources(&app, &conversation_id, &new_id, &messages)?;
-
-    // 清理 group_selections：仅保留其选中 message_id 仍存在于新 messages、且该消息仍带 group_id 的条目。
-    let existing_groups: std::collections::HashMap<&str, &str> = messages
-        .iter()
-        .filter_map(|m| m.group_id.as_deref().map(|g| (m.id.as_str(), g)))
-        .collect();
-    let mut group_selections = source.group_selections.clone();
-    group_selections.retain(|group_id, sel_msg_id| {
-        existing_groups.get(sel_msg_id.as_str()) == Some(&group_id.as_str())
-    });
-
-    // 标题加「（分支）」后缀（R7）。先把源标题截到留出后缀空间，保证后缀在 40 字上限内始终可见。
-    const FORK_SUFFIX: &str = "（分支）";
-    let base = truncate_chars(&source.title, 40 - FORK_SUFFIX.chars().count());
-    let title = format!("{base}{FORK_SUFFIX}");
-
-    // The branch keeps the todo list as it stood at the fork point.
-    let agent_todo_state = crate::chat::todo::state_from_messages(&messages, &group_selections);
-    let builtin_history = if source.agent_runtime.is_external() {
-        None
-    } else {
-        Some(crate::chat::session_history::fork_prefix(
-            &mut source,
-            &messages,
-        )?)
-    };
-    let display_after_message_id = messages.last().map(|message| message.id.clone());
-    let mut conversation = Conversation {
-        builtin_history,
-        external_history: None,
-        agent_handoffs: crate::chat::agent_handoff::retained_handoffs(&source, &messages),
-        external_cwd: None,
-        // 分叉继承源对话的 worktree，继续在同一个工作树里改。
-        worktree: source.worktree.clone(),
-        runtime_locked: false,
-        id: new_id,
-        revision: 0,
-        title,
-        provider_id: source.provider_id.clone(),
-        model: source.model.clone(),
-        messages,
-        agent_runtime: source.agent_runtime.clone(),
-        active_skill_id: source.active_skill_id.clone(),
-        assistant_id: source.assistant_id.clone(),
-        assistant_snapshot: source.assistant_snapshot.clone(),
-        created_at: now,
-        updated_at: now,
-        pinned: false,
-        archived: false,
-        folder: source.folder.clone(),
-        project_id: source.project_id.clone(),
-        set_id: source.set_id.clone(),
-        bot_id: source.bot_id.clone(),
-        context_state: if source.agent_runtime.is_external() {
-            ConversationContextState::default()
+    let outcome: Result<serde_json::Value, String> = async {
+        let _staging = crate::external_agents::import::ConversationStaging {
+            app: app.clone(),
+            id: new_id.clone(),
+        };
+        let external_cwd = if let Some((_, wt)) = created_worktree.as_ref() {
+            source.agent_runtime.is_external().then(|| wt.path.clone())
+        } else if source.agent_runtime.is_external() {
+            Some(
+                crate::external_agents::workspace::resolve_effective_cwd(
+                    app,
+                    &source.id,
+                    source.project_id.as_deref(),
+                )?
+                .to_string_lossy()
+                .into_owned(),
+            )
         } else {
-            source.context_state.clone()
-        },
-        agent_todo_state,
-        agent_plan_state: AgentPlanState::default(),
-        goal_state: None,
-        knowledge_base_ids: source.knowledge_base_ids.clone(),
-        force_knowledge_search: source.force_knowledge_search,
-        additional_directories: source.additional_directories.clone(),
-        thinking_level: source.thinking_level.clone(),
-        web_search_mode: source.web_search_mode,
-        reply_models: source.reply_models.clone(),
-        group_selections,
-        forked_from: Some(ForkOrigin {
-            display_after_message_id,
-            conversation_id: source.id.clone(),
-            message_id: source.messages[anchor_idx].id.clone(),
-            title: source.title.clone(),
-        }),
-    };
+            None
+        };
 
-    if source.agent_runtime.is_external() {
-        conversation.external_cwd = external_cwd;
-        conversation.external_history = Some(crate::chat::types::ExternalHistoryTransition::new(
-            &conversation,
-            crate::chat::types::ExternalHistoryMethod::Replay,
-        ));
-    } else {
-        let retained: std::collections::HashSet<_> = conversation
-            .messages
+        // 深拷被复制消息引用的附件、artifact 和 HTML render 文件到新对话目录。
+        // Missing attachment files are warnings rather than fork blockers. Workbench outputs are not copied when forking.
+        copy_forked_conversation_files(app, &conversation_id, &new_id, &messages);
+        crate::reading::chat::fork_sources(app, &conversation_id, &new_id, &messages)?;
+
+        // 清理 group_selections：仅保留其选中 message_id 仍存在于新 messages、且该消息仍带 group_id 的条目。
+        let existing_groups: std::collections::HashMap<&str, &str> = messages
             .iter()
-            .map(|message| message.id.clone())
+            .filter_map(|m| m.group_id.as_deref().map(|g| (m.id.as_str(), g)))
             .collect();
-        conversation
-            .context_state
-            .clear_boundaries
-            .retain(|boundary| retained.contains(&boundary.source_until_message_id));
-        conversation
-            .context_state
-            .compaction_boundaries
-            .retain(|boundary| {
-                retained.contains(
-                    boundary
-                        .display_after_message_id
-                        .as_ref()
-                        .unwrap_or(&boundary.source_until_message_id),
-                )
-            });
-        if conversation
-            .context_state
-            .summary
-            .as_ref()
-            .is_some_and(|summary| !retained.contains(&summary.source_until_message_id))
-        {
-            conversation.context_state.summary = None;
+        let mut group_selections = source.group_selections.clone();
+        group_selections.retain(|group_id, sel_msg_id| {
+            existing_groups.get(sel_msg_id.as_str()) == Some(&group_id.as_str())
+        });
+
+        // 标题加「（分支）」后缀（R7）。先把源标题截到留出后缀空间，保证后缀在 40 字上限内始终可见。
+        const FORK_SUFFIX: &str = "（分支）";
+        let base = truncate_chars(&source.title, 40 - FORK_SUFFIX.chars().count());
+        let title = format!("{base}{FORK_SUFFIX}");
+
+        // The branch keeps the todo list as it stood at the fork point.
+        let agent_todo_state = crate::chat::todo::state_from_messages(&messages, &group_selections);
+        let builtin_history = if source.agent_runtime.is_external() {
+            None
+        } else {
+            Some(crate::chat::session_history::fork_prefix(
+                &mut source,
+                &messages,
+            )?)
+        };
+        let display_after_message_id = messages.last().map(|message| message.id.clone());
+        let mut conversation = Conversation {
+            builtin_history,
+            external_history: None,
+            agent_handoffs: crate::chat::agent_handoff::retained_handoffs(&source, &messages),
+            external_cwd: None,
+            // 未选新建工作树时继承源对话的 worktree；选中则绑定刚创建的新工作树。
+            worktree: created_worktree
+                .as_ref()
+                .map(|(_, wt)| wt.clone())
+                .or_else(|| source.worktree.clone()),
+            runtime_locked: false,
+            id: new_id,
+            revision: 0,
+            title,
+            provider_id: source.provider_id.clone(),
+            model: source.model.clone(),
+            messages,
+            agent_runtime: source.agent_runtime.clone(),
+            active_skill_id: source.active_skill_id.clone(),
+            assistant_id: source.assistant_id.clone(),
+            assistant_snapshot: source.assistant_snapshot.clone(),
+            created_at: now,
+            updated_at: now,
+            pinned: false,
+            archived: false,
+            folder: source.folder.clone(),
+            project_id: source.project_id.clone(),
+            set_id: source.set_id.clone(),
+            bot_id: source.bot_id.clone(),
+            context_state: if source.agent_runtime.is_external() {
+                ConversationContextState::default()
+            } else {
+                source.context_state.clone()
+            },
+            agent_todo_state,
+            agent_plan_state: AgentPlanState::default(),
+            goal_state: None,
+            knowledge_base_ids: source.knowledge_base_ids.clone(),
+            force_knowledge_search: source.force_knowledge_search,
+            additional_directories: source.additional_directories.clone(),
+            thinking_level: source.thinking_level.clone(),
+            web_search_mode: source.web_search_mode,
+            reply_models: source.reply_models.clone(),
+            group_selections,
+            forked_from: Some(ForkOrigin {
+                display_after_message_id,
+                conversation_id: source.id.clone(),
+                message_id: source.messages[anchor_idx].id.clone(),
+                title: source.title.clone(),
+            }),
+        };
+
+        if source.agent_runtime.is_external() {
+            conversation.external_cwd = external_cwd;
+            conversation.external_history =
+                Some(crate::chat::types::ExternalHistoryTransition::new(
+                    &conversation,
+                    crate::chat::types::ExternalHistoryMethod::Replay,
+                ));
+        } else {
+            let retained: std::collections::HashSet<_> = conversation
+                .messages
+                .iter()
+                .map(|message| message.id.clone())
+                .collect();
+            conversation
+                .context_state
+                .clear_boundaries
+                .retain(|boundary| retained.contains(&boundary.source_until_message_id));
+            conversation
+                .context_state
+                .compaction_boundaries
+                .retain(|boundary| {
+                    retained.contains(
+                        boundary
+                            .display_after_message_id
+                            .as_ref()
+                            .unwrap_or(&boundary.source_until_message_id),
+                    )
+                });
+            if conversation
+                .context_state
+                .summary
+                .as_ref()
+                .is_some_and(|summary| !retained.contains(&summary.source_until_message_id))
+            {
+                conversation.context_state.summary = None;
+            }
+            super::context::invalidate_context_measurement(&state, &mut conversation);
+            crate::chat::attachments::copy_builtin_conversation_resources(
+                app,
+                &conversation_id,
+                &mut conversation,
+            )?;
         }
-        super::context::invalidate_context_measurement(&state, &mut conversation);
-        crate::chat::attachments::copy_builtin_conversation_resources(
-            app,
-            &conversation_id,
-            &mut conversation,
-        )?;
+
+        let created = crate::chat::repository::repository(app)
+            .create(app, conversation)
+            .await;
+        let (conversation, warning) = match created {
+            Ok(conversation) => (conversation, None),
+            Err(error @ crate::chat::repository::ConversationRepositoryError::Committed { .. }) => {
+                let (conversation, warning) =
+                    crate::chat::repository::recover_committed(app, error).await?;
+                (conversation, Some(warning))
+            }
+            Err(error) => return Err(crate::chat::repository::repository_error(error)),
+        };
+
+        let mut conversation = conversation;
+        // 与 chat_get_conversation 一致：返回前做读时孤立工具分段对账（必须在 strip 之前——
+        // strip 会清掉已完成消息的 api_messages，而回捞工具名依赖它）。源存量文件若有孤立分段，
+        // 分叉后的即时展示也能正常显示工具卡（tool-segment-record-reconcile 契约）。
+        reconcile_conversation_orphan_tool_segments(&mut conversation);
+        strip_transcripts_for_frontend(&mut conversation);
+        Ok(serde_json::json!({
+            "success": true,
+            "conversation": conversation,
+            "warning": warning,
+        }))
     }
+    .await;
 
-    let created = crate::chat::repository::repository(app)
-        .create(app, conversation)
-        .await;
-    let (conversation, warning) = match created {
-        Ok(conversation) => (conversation, None),
-        Err(error @ crate::chat::repository::ConversationRepositoryError::Committed { .. }) => {
-            let (conversation, warning) =
-                crate::chat::repository::recover_committed(app, error).await?;
-            (conversation, Some(warning))
+    if outcome.is_err() {
+        if let Some((repo_root, wt)) = created_worktree {
+            let _ = crate::host::async_runtime::spawn_blocking(move || {
+                crate::dock::git::cleanup_managed_worktree(&repo_root, &wt.path, &wt.branch);
+            })
+            .await;
         }
-        Err(error) => return Err(crate::chat::repository::repository_error(error)),
-    };
-
-    let mut conversation = conversation;
-    // 与 chat_get_conversation 一致：返回前做读时孤立工具分段对账（必须在 strip 之前——
-    // strip 会清掉已完成消息的 api_messages，而回捞工具名依赖它）。源存量文件若有孤立分段，
-    // 分叉后的即时展示也能正常显示工具卡（tool-segment-record-reconcile 契约）。
-    reconcile_conversation_orphan_tool_segments(&mut conversation);
-    strip_transcripts_for_frontend(&mut conversation);
-    Ok(serde_json::json!({
-        "success": true,
-        "conversation": conversation,
-        "warning": warning,
-    }))
+    }
+    outcome
 }
 
 /// 深拷分叉消息引用的对话目录文件到新对话附件目录。

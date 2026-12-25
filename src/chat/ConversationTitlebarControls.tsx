@@ -1,8 +1,13 @@
+import { environmentView } from '../api/environmentView'
+import { DeviceEmblem } from '../components/DeviceGlyph'
+import { deviceLabels } from '../components/deviceLabels'
+import { useEnvironmentRuntimeSnapshot } from '../environment-runtime/public/index'
 import type { ExternalModelChange } from './externalModelEffort'
 import { memo, useContext } from 'react'
 import { ArrowRightLeft, Bot, ExternalLink } from 'lucide-react'
 import { IconButton } from '../components/Button'
 import { i18n, type Lang } from '../components/i18n'
+import { awaitingConversationBody, useConversationTransition } from './conversationTransitionStore'
 import { AgentModelPicker } from './AgentModelPicker'
 import { PermissionPicker } from './PermissionPicker'
 import { ExternalCliAccount } from './ExternalCliAccount'
@@ -21,6 +26,7 @@ import type { AgentRuntimeConfig, Conversation, ConversationContextState, Detect
 export interface ConversationTitlebarControlsProps {
   readOnly?: boolean
   activeAgentRuntime: AgentRuntimeConfig
+  detectingAgent?: boolean
   externalAgent?: DetectedExternalAgent
   conversation: (CliAccountConversation & Partial<Pick<Conversation, 'title' | 'messages' | 'bot_id' | 'botId' | 'moved_to' | 'movedTo'>>) | null
   draftProjectId?: string | null
@@ -64,6 +70,7 @@ export const ConversationTitlebarControls = memo(function ConversationTitlebarCo
   readOnly = false,
   activeAgentRuntime,
   externalAgent,
+  detectingAgent,
   conversation,
   draftProjectId,
   runtimeLocked,
@@ -98,6 +105,21 @@ export const ConversationTitlebarControls = memo(function ConversationTitlebarCo
 }: ConversationTitlebarControlsProps) {
   // 工作区面板对所有 agent 对话可用；无项目对话里不含 Git。
   const conversationId = conversation?.id ?? null
+  const pending = awaitingConversationBody(useConversationTransition(), conversationId)
+  const { entries, states, primaryLocalEnvironmentId } = useEnvironmentRuntimeSnapshot()
+  const view = environmentView()
+  const enabledEntries = entries.filter(entry => entry.enabled)
+  const showDeviceIdentity = enabledEntries.length > 1
+  const activeDeviceEntry = enabledEntries.find(entry => entry.target.environmentId === view.environmentId)
+  const deviceLabel = showDeviceIdentity && activeDeviceEntry ? deviceLabels(entries)(activeDeviceEntry) : undefined
+  const deviceAllIds = showDeviceIdentity ? enabledEntries.map(entry => entry.target.environmentId) : undefined
+  const deviceState = activeDeviceEntry ? states[activeDeviceEntry.target.environmentId] : undefined
+  const deviceOnline = !activeDeviceEntry
+    || activeDeviceEntry.target.environmentId === primaryLocalEnvironmentId
+    || activeDeviceEntry.target.kind === 'PrimaryLocal'
+    || !deviceState
+    || deviceState.phase === 'connected'
+    || deviceState.phase === 'connecting'
   const botId = conversation?.bot_id ?? conversation?.botId ?? null
   const showDockTab = useContext(ChatDockTabContext)
   const { bots } = useBotsSnapshot()
@@ -107,9 +129,26 @@ export const ConversationTitlebarControls = memo(function ConversationTitlebarCo
   const fallbackBotLabel = conversation?.title?.trim() || (zh ? '数字员工' : 'Bot')
   const showWorkspace = !usesChatRuntime
   return (
-    <fieldset className="contents" disabled={readOnly}>
+    <fieldset className="contents" disabled={readOnly || pending}>
       <div key={conversationId} className="flex min-w-0 items-center gap-1">
-        {isBotConversation ? (
+        {pending ? (
+          <span role="status" aria-label={zh ? '正在加载会话模型' : 'Loading conversation model'}
+            className="inline-flex h-8 min-w-0 items-center gap-2 px-2 text-xs text-[var(--text-muted)]">
+            <span aria-hidden="true" className="h-3 w-24 shrink-0 rounded bg-current opacity-10" />
+            {showDeviceIdentity && (
+              <DeviceEmblem
+                environmentId={view.environmentId}
+                allIds={deviceAllIds}
+                label={deviceLabel}
+                online={deviceOnline}
+                size={20}
+                showTooltip
+                tooltipSide="bottom"
+                className="chat-execution-device"
+              />
+            )}
+          </span>
+        ) : isBotConversation ? (
           bot ? (
             showDockTab ? (
               <button
@@ -173,6 +212,11 @@ export const ConversationTitlebarControls = memo(function ConversationTitlebarCo
               <AgentModelPicker
                 agentRuntime={activeAgentRuntime}
                 conversationId={conversationId}
+                draftProjectId={draftProjectId}
+                deviceLabel={deviceLabel}
+                deviceEnvironmentId={showDeviceIdentity ? view.environmentId : undefined}
+                deviceAllIds={deviceAllIds}
+                deviceOnline={deviceOnline}
                 locked={runtimeLocked}
                 busy={busy}
                 readOnly={readOnly}
@@ -197,7 +241,28 @@ export const ConversationTitlebarControls = memo(function ConversationTitlebarCo
             </div>
             {usesExternalRuntime && (
               <div className="shrink-0" data-tauri-drag-region="false">
-                <ExternalCliAccount agent={externalAgent} conversation={conversation} draftProjectId={draftProjectId} />
+                <ExternalCliAccount
+                  agent={externalAgent}
+                  selectedAgentId={externalAgent || detectingAgent ? activeAgentRuntime.externalAgentId : null}
+                  conversation={conversation}
+                  draftProjectId={draftProjectId}
+                />
+              </div>
+            )}
+            {showDeviceIdentity && (
+              <div className="shrink-0" data-tauri-drag-region="false">
+                <DeviceEmblem
+                  environmentId={view.environmentId}
+                  allIds={deviceAllIds}
+                  label={deviceLabel}
+                  online={deviceOnline}
+                  size={20}
+                  hitSize={28}
+                  showTooltip
+                  tooltipSide="bottom"
+                  className="chat-execution-device"
+                  testId="titlebar-device-emblem"
+                />
               </div>
             )}
           </>

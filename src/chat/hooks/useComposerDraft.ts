@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from 'react'
+import { useCallback, useMemo, useRef, useState } from 'react'
 import type { ProjectDevelopment } from '../projectDevelopment'
 import type {
   AdditionalDirectory,
@@ -27,9 +27,9 @@ type ComposerDraftInitial = Pick<
   'providerId' | 'model' | 'thinkingLevel' | 'agentRuntime'
 >
 
-export function useComposerDraft(initial: ComposerDraftInitial, project?: ProjectDevelopment | null) {
+export function useComposerDraft(initial: ComposerDraftInitial | (() => ComposerDraftInitial), project?: ProjectDevelopment | null) {
   const [base, setValue] = useState<ComposerDraft>(() => ({
-    ...initial,
+    ...(typeof initial === 'function' ? initial() : initial),
     knowledgeBaseIds: [],
     forceKnowledgeSearch: false,
     additionalDirectories: [],
@@ -57,6 +57,21 @@ export function useComposerDraft(initial: ComposerDraftInitial, project?: Projec
     worktree: choices.worktree ? base.worktree : Boolean(project?.worktree),
   } : base
 
+  // A delayed settings response must not replace an explicit draft selection.
+  const picked = useRef({ runtime: false, thinking: false, model: false })
+  const applyDefaults = useCallback((defaults: ComposerDraftInitial) => {
+    const explicit = { ...picked.current }
+    setValue(current => {
+      const agentRuntime = explicit.runtime ? current.agentRuntime : defaults.agentRuntime
+      const thinkingLevel = explicit.thinking ? current.thinkingLevel : defaults.thinkingLevel
+      const model = explicit.model ? current.model : defaults.model
+      const providerId = explicit.model ? current.providerId : defaults.providerId
+      if (current.model === model && current.providerId === providerId && current.thinkingLevel === thinkingLevel &&
+        (current.agentRuntime === agentRuntime || JSON.stringify(current.agentRuntime) === JSON.stringify(agentRuntime))) return current
+      return { ...current, agentRuntime, thinkingLevel, model, providerId }
+    })
+  }, [])
+
   const resetProject = useCallback(() => {
     setChoices(current => ({ project: current.project }))
     setValue(current => ({ ...current, worktree: false }))
@@ -67,6 +82,7 @@ export function useComposerDraft(initial: ComposerDraftInitial, project?: Projec
   }, [])
 
   const setProviderModel = useCallback((providerId: string, model: string) => {
+    picked.current.model = true
     setChoices(current => ({ ...current, model: true }))
     setValue((current) => ({ ...current, providerId, model }))
   }, [])
@@ -92,12 +108,14 @@ export function useComposerDraft(initial: ComposerDraftInitial, project?: Projec
     setForceKnowledgeSearch: (next: boolean) => update('forceKnowledgeSearch', next),
     setAdditionalDirectories: (next: AdditionalDirectory[]) => update('additionalDirectories', next),
     setThinkingLevel: (next: ThinkingLevel | null) => {
+      picked.current.thinking = true
       setChoices(current => ({ ...current, thinking: true }))
       update('thinkingLevel', next)
     },
     setWebSearchMode: (next: WebSearchMode | undefined) => update('webSearchMode', next),
     setReplyModels: (next: ModelRef[]) => update('replyModels', next),
     setAgentRuntime: (next: AgentRuntimeConfig) => {
+      picked.current.runtime = true
       setChoices(current => ({ ...current, runtime: true }))
       update('agentRuntime', next)
     },
@@ -107,7 +125,7 @@ export function useComposerDraft(initial: ComposerDraftInitial, project?: Projec
     },
   }), [resetConversationContext, resetProject, setProviderModel, update])
 
-  return { value, setters, ...setters }
+  return { value, setters, applyDefaults, ...setters }
 }
 
 export type ComposerDraftSetters = ReturnType<typeof useComposerDraft>['setters']

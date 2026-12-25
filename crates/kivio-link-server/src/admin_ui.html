@@ -243,6 +243,15 @@
       </div>
     </section>
 
+    <div class="meta-bar" aria-label="当前进程容量">
+      <span>隧道占用 <strong id="cap-tunnels">—</strong></span>
+      <span>客户端并发 <strong id="cap-streams">—</strong></span>
+      <span>内部请求 <strong id="cap-internal">—</strong></span>
+      <span>缓冲用量 <strong id="cap-bytes">—</strong></span>
+      <span>启动后触发账号上限 <strong id="cap-account">—</strong> 次</span>
+      <span>触发实例上限 <strong id="cap-server">—</strong> 次</span>
+    </div>
+
     <div class="meta-bar">
       <span>对外协议网关: <strong id="meta-issuer">—</strong></span>
       <span>登录渠道: <strong id="meta-oauth">—</strong></span>
@@ -331,6 +340,15 @@
       function render(data) {
         if (!data || !data.status) return;
         var st = data.status;
+        var cap = data.capacity;
+        if (cap) {
+          document.getElementById('cap-tunnels').textContent = cap.reservedTunnels + ' / ' + cap.maxTunnels;
+          document.getElementById('cap-streams').textContent = cap.activeStreams + ' / ' + cap.maxStreams;
+          document.getElementById('cap-internal').textContent = cap.internalStreams + ' / ' + cap.maxInternalStreams;
+          document.getElementById('cap-bytes').textContent = (cap.queuedBytes / 1048576).toFixed(1) + ' / ' + (cap.maxQueuedBytes / 1048576) + ' MiB';
+          document.getElementById('cap-account').textContent = String(cap.accountRejections);
+          document.getElementById('cap-server').textContent = String(cap.serverRejections);
+        }
         document.getElementById('m-tunnels').textContent = String(st.activeTunnels || 0);
         document.getElementById('m-envs').textContent = '已绑定设备总数: ' + String(data.totalLinkedEnvironments || 0);
         document.getElementById('m-users').textContent = String(data.totalUsers || 0);

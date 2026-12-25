@@ -335,6 +335,36 @@ async fn apply_settings(
 
     drop(profile_lease);
 
+    // Disconnect live MCP sessions for servers that were disabled, removed, or turned off globally.
+    if !committed.settings.chat_tools.enabled && previous_settings.chat_tools.enabled {
+        let manager = state.mcp_manager();
+        for server in &previous_settings.chat_tools.servers {
+            manager.mcp_reload_server(Some(app), &server.id).await;
+        }
+    } else {
+        let next_enabled: std::collections::HashSet<&str> = committed
+            .settings
+            .chat_tools
+            .servers
+            .iter()
+            .filter(|server| server.enabled)
+            .map(|server| server.id.as_str())
+            .collect();
+        let to_disconnect: Vec<String> = previous_settings
+            .chat_tools
+            .servers
+            .iter()
+            .filter(|server| !next_enabled.contains(server.id.as_str()))
+            .map(|server| server.id.clone())
+            .collect();
+        if !to_disconnect.is_empty() {
+            let manager = state.mcp_manager();
+            for server_id in to_disconnect {
+                manager.mcp_reload_server(Some(app), &server_id).await;
+            }
+        }
+    }
+
     #[cfg(feature = "desktop")]
     if let Ok(desktop) = app.desktop() {
         if previous_settings.keep_chat_window_alive
@@ -1537,13 +1567,22 @@ pub(crate) fn open_permission_settings(kind: String) -> Result<(), String> {
             "screen-recording" => {
                 "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
             }
+            "automation" => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation"
+            }
+            "full-disk-access" => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
+            }
             _ => return Err("Unsupported permission kind".to_string()),
         };
 
-        Command::new("open")
+        let status = Command::new("/usr/bin/open")
             .arg(target)
-            .output()
+            .status()
             .map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err("无法打开系统设置，请手动前往「隐私与安全性」。".into());
+        }
         return Ok(());
     }
 

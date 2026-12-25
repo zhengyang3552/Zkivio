@@ -176,7 +176,12 @@ function slugifyServerId(input: string) {
     .replace(/[^a-z0-9_-]+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 48)
-  return normalized || 'mcp-server'
+  if (!normalized) return 'mcp-server'
+  // Avoid colliding with the `plugin-*` prefix reserved for plugin-managed read-only rows.
+  if (normalized.startsWith('plugin-')) {
+    return `mcp-${normalized}`.slice(0, 48)
+  }
+  return normalized
 }
 
 export function createUniqueMcpServerId(baseName: string, existingIds: string[]) {
@@ -219,10 +224,7 @@ function makeConfigInput(
 function inputValue(input: RawRecord) {
   return (
     asConfigString(input.value) ??
-    asConfigString(input.default) ??
-    asConfigString(input.example) ??
-    asConfigString(asArray(input.examples)[0]) ??
-    asConfigString(input.placeholder)
+    asConfigString(input.default)
   )
 }
 
@@ -235,6 +237,9 @@ function recordFromInputs(values: unknown[], target: 'env' | 'header', requiredC
     const resolved = inputValue(item)
     if (resolved) {
       out[config.name] = resolved
+      if (target === 'header') {
+        pushTemplateRequirements(resolved, 'header', requiredConfig, config.name)
+      }
     } else if (config.required) {
       out[config.name] = '...'
       requiredConfig.push(config)
@@ -259,8 +264,6 @@ function argsFromInputs(values: unknown[], requiredConfig: McpRegistryConfigInpu
       } else if (config?.required) {
         args.push(`${name}=...`)
         requiredConfig.push(config)
-      } else {
-        args.push(name)
       }
       continue
     }
@@ -283,10 +286,18 @@ function pushTemplateRequirements(
   value: string | undefined,
   target: 'url' | 'header',
   requiredConfig: McpRegistryConfigInput[],
+  targetName?: string,
 ) {
   if (!value) return
   for (const name of unresolvedTemplateNames(value)) {
-    requiredConfig.push({ name, label: name, required: true, secret: false, target })
+    requiredConfig.push({
+      name,
+      targetName,
+      label: name,
+      required: true,
+      secret: /token|secret|key|password/i.test(name),
+      target,
+    })
   }
 }
 
@@ -294,14 +305,28 @@ function makeDraft(
   server: ChatMcpServer,
   requiredConfig: McpRegistryConfigInput[],
   warnings: string[] = [],
+  options: { autoEnable?: boolean } = {},
 ): McpRegistryInstallDraft {
-  const dedupedRequired = requiredConfig.filter(
-    (item, index, array) =>
-      array.findIndex((candidate) => candidate.name === item.name && candidate.target === item.target) === index,
-  )
+  const merged = new Map<string, McpRegistryConfigInput>()
+  for (const item of requiredConfig) {
+    const key = `${item.target}:${item.targetName ?? item.name}:${item.name}`
+    const existing = merged.get(key)
+    if (!existing) {
+      merged.set(key, { ...item })
+    } else {
+      existing.required = existing.required || item.required
+      existing.secret = existing.secret || item.secret
+      if (!existing.description && item.description) existing.description = item.description
+      if (existing.label === existing.name && item.label && item.label !== item.name) {
+        existing.label = item.label
+      }
+    }
+  }
+  const dedupedRequired = Array.from(merged.values())
   const status = dedupedRequired.length > 0 ? 'needs_config' : 'ready'
+  const autoEnable = options.autoEnable ?? true
   return {
-    server: { ...server, enabled: status === 'ready' },
+    server: { ...server, enabled: autoEnable && status === 'ready' },
     status,
     requiredConfig: dedupedRequired,
     warnings,
@@ -364,8 +389,13 @@ function buildOfficialPackageDraft(baseName: string, pkg: RawRecord): McpRegistr
   if (!['npx', 'uvx'].includes(command)) return undefined
 
   const requiredConfig: McpRegistryConfigInput[] = []
+  const runtimeArgs = argsFromInputs(asArray(pkg.runtimeArguments), requiredConfig)
+  const prefixedRuntimeArgs =
+    command === 'npx' && !runtimeArgs.some((arg) => arg === '-y' || arg === '--yes')
+      ? ['-y', ...runtimeArgs]
+      : runtimeArgs
   const args = [
-    ...argsFromInputs(asArray(pkg.runtimeArguments), requiredConfig),
+    ...prefixedRuntimeArgs,
     identifier,
     ...argsFromInputs(asArray(pkg.packageArguments), requiredConfig),
   ]
@@ -384,16 +414,23 @@ function buildOfficialPackageDraft(baseName: string, pkg: RawRecord): McpRegistr
 
 function pickOfficialDraft(server: RawRecord): McpRegistryInstallDraft | undefined {
   const baseName = asString(server.name) ?? 'mcp-server'
-  for (const remote of asArray(server.remotes)) {
-    const remoteRecord = asRecord(remote)
-    const draft = buildRemoteDraft(baseName, remoteRecord, asRecord(remoteRecord.variables))
-    if (draft?.status === 'ready') return draft
-  }
+  const remoteDrafts = asArray(server.remotes)
+    .map((remote) => {
+      const remoteRecord = asRecord(remote)
+      return buildRemoteDraft(baseName, remoteRecord, asRecord(remoteRecord.variables))
+    })
+    .filter(Boolean) as McpRegistryInstallDraft[]
 
-  const drafts = asArray(server.packages)
+  const packageDrafts = asArray(server.packages)
     .map((pkg) => buildOfficialPackageDraft(baseName, asRecord(pkg)))
     .filter(Boolean) as McpRegistryInstallDraft[]
-  return drafts.find((draft) => draft.status === 'ready') ?? drafts[0]
+
+  return (
+    remoteDrafts.find((draft) => draft.status === 'ready') ??
+    packageDrafts.find((draft) => draft.status === 'ready') ??
+    remoteDrafts[0] ??
+    packageDrafts[0]
+  )
 }
 
 function normalizeOfficialCard(raw: unknown): McpRegistryCard | null {
@@ -519,6 +556,8 @@ function buildManualStdioDraft(
       env: env ?? {},
     },
     requiredConfig,
+    [],
+    { autoEnable: false },
   )
 }
 
@@ -608,9 +647,10 @@ function normalizeGlamaCard(raw: unknown): McpRegistryCard | null {
     target: 'env' as const,
   }))
   const env = envRecordFromJsonSchema(item.environmentVariablesJsonSchema)
-  const packageName =
-    asString(item.packageName) ?? asString(item.npmPackage) ?? asString(item.slug) ?? name
-  const manualDraft = buildManualStdioDraft(name, packageName, envInputs, env)
+  // Only build an npx draft when Glama declares an explicit npm package name; never synthesize
+  // `npx -y <slug>` from arbitrary listing slugs.
+  const packageName = asString(item.packageName) ?? asString(item.npmPackage)
+  const manualDraft = packageName ? buildManualStdioDraft(name, packageName, envInputs, env) : undefined
   const attributes = asArray(item.attributes).map(asString).filter(Boolean) as string[]
   return {
     source: 'glama',
@@ -854,7 +894,14 @@ export function applyMcpRegistryInstallConfig(
       continue
     }
     if (input.target === 'header') {
-      server = { ...server, headers: { ...server.headers, [targetName]: value } }
+      const existing = server.headers[targetName]
+      if (existing && (existing.includes(`{${input.name}}`) || existing.includes(`{${targetName}}`))) {
+        let nextHeader = existing.split(`{${input.name}}`).join(value)
+        nextHeader = nextHeader.split(`{${targetName}}`).join(value)
+        server = { ...server, headers: { ...server.headers, [targetName]: nextHeader } }
+      } else {
+        server = { ...server, headers: { ...server.headers, [targetName]: value } }
+      }
       continue
     }
     if (input.target === 'argument') {

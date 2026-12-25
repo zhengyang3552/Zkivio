@@ -596,13 +596,15 @@ fn try_open_system_browser(url: &str) {
 }
 
 fn build_cli_relay_http_client(relay_url: &str) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(15));
-    if relay_url.contains("127.0.0.1")
+    let is_loopback = relay_url.contains("127.0.0.1")
         || relay_url.contains("localhost")
-        || relay_url.contains("[::1]")
-    {
-        builder = builder.no_proxy();
+        || relay_url.contains("[::1]");
+    let builder = if is_loopback {
+        reqwest::Client::builder().no_proxy()
+    } else {
+        crate::network_proxy::client_builder()
     }
+    .timeout(Duration::from_secs(15));
     builder.build().map_err(|e| e.to_string())
 }
 

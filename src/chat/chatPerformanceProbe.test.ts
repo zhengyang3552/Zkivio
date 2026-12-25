@@ -2,6 +2,7 @@
 import { renderHook } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  createDeviceNavigationProbe,
   getChatPerfReport,
   onChatPerfProfiler,
   recordChatPerfLongTask,
@@ -17,6 +18,18 @@ describe('chat performance browser report', () => {
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
     delete (globalThis as { __KIVIO_CHAT_PERF__?: boolean }).__KIVIO_CHAT_PERF__
+  })
+
+  it('times only the latest target and never includes device or conversation IDs', () => {
+    const probe = createDeviceNavigationProbe()
+    probe.begin({ environmentId: 'previous', kind: 'project', id: 'private-project' })
+    probe.begin({ environmentId: 'private-host', kind: 'conversation', id: 'private-chat' })
+    probe.commit('private-host', 'another-chat')
+    probe.commit('private-host', 'private-chat')
+    probe.commit('private-host', 'private-chat')
+    const samples = getChatPerfReport().samples
+    expect(samples.map(sample => sample.name)).toEqual(['device-editor-commit', 'device-content-commit'])
+    expect(JSON.stringify(samples)).not.toContain('private')
   })
 
   it('keeps profiler, window samples, and long tasks in one executable report', () => {

@@ -18,6 +18,7 @@ import {
   type ReleaseHighlightEntry,
 } from './catalog'
 import { whatsNew408 } from './WhatsNew408'
+import { whatsNew409 } from './WhatsNew409'
 import { ReleaseHighlightsModal } from './ReleaseHighlightsModal'
 
 describe('ReleaseHighlights catalog & modal', () => {
@@ -55,6 +56,13 @@ describe('ReleaseHighlights catalog & modal', () => {
     expect(findPendingReleaseHighlight('v4.0.8', [previous])).toBe(whatsNew408)
     expect(whatsNew408.slides).toHaveLength(5)
     expect(findPendingReleaseHighlight('4.0.8', [whatsNew408.id])).toBeNull()
+  })
+
+  it('shows the five-page 4.0.9 tour once after upgrading from 4.0.8', () => {
+    const seen = ['release-post-4.0.6-flagship', whatsNew408.id]
+    expect(findPendingReleaseHighlight('v4.0.9', seen)).toBe(whatsNew409)
+    expect(whatsNew409.slides).toHaveLength(5)
+    expect(findPendingReleaseHighlight('4.0.9', [...seen, whatsNew409.id])).toBeNull()
   })
 
   it('navigates the tour and opens remote access on the final page', async () => {

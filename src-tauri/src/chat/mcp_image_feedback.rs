@@ -18,18 +18,28 @@ pub(super) fn select_image_artifacts_for_attach(
     let mut overflow_count = 0usize;
 
     for artifact in artifacts {
-        if !artifact.mime_type.starts_with("image/") || artifact.data_url.is_empty() {
+        let mime_lower = artifact
+            .mime_type
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !mime_lower.starts_with("image/") || artifact.data_url.is_empty() {
             continue;
         }
         let base64_payload = artifact
             .data_url
             .split_once(',')
             .map(|(_, data)| data)
-            .unwrap_or(artifact.data_url.as_str());
-        let Ok(bytes) = general_purpose::STANDARD.decode(base64_payload) else {
-            continue; // 解不出 base64：保留原有占位符，不计入护栏统计
-        };
-        if bytes.len() > max_bytes {
+            .unwrap_or(artifact.data_url.as_str())
+            .trim();
+        if base64_payload.is_empty() {
+            continue;
+        }
+        // Check encoded length BEFORE decoding into RAM to avoid multi-hundred-MB spikes.
+        let estimated_bytes = base64_payload.len() / 4 * 3;
+        if estimated_bytes > max_bytes.saturating_add(3) {
             oversize_count += 1;
             continue;
         }
@@ -37,14 +47,38 @@ pub(super) fn select_image_artifacts_for_attach(
             overflow_count += 1;
             continue;
         }
+        let clean: std::borrow::Cow<'_, str> =
+            if base64_payload.bytes().any(|b| b.is_ascii_whitespace()) {
+                std::borrow::Cow::Owned(
+                    base64_payload
+                        .chars()
+                        .filter(|ch| !ch.is_ascii_whitespace())
+                        .collect(),
+                )
+            } else {
+                std::borrow::Cow::Borrowed(base64_payload)
+            };
+        let Ok(bytes) = general_purpose::STANDARD.decode(clean.as_bytes()) else {
+            continue; // 解不出 base64：保留原有占位符，不计入护栏统计
+        };
+        if bytes.len() > max_bytes {
+            oversize_count += 1;
+            continue;
+        }
         accepted.push((artifact, bytes));
     }
 
     let mut notes = Vec::new();
     if oversize_count > 0 {
+        let limit_label = if max_bytes >= 1024 * 1024 {
+            format!("{}MB", max_bytes / (1024 * 1024))
+        } else if max_bytes >= 1024 {
+            format!("{}KB", max_bytes / 1024)
+        } else {
+            format!("{max_bytes}B")
+        };
         notes.push(format!(
-            "（{oversize_count} 张图片超过 {}MB 上限，未内联，保留文字占位符）",
-            max_bytes / (1024 * 1024)
+            "（{oversize_count} 张图片超过 {limit_label} 上限，未内联，保留文字占位符）",
         ));
     }
     if overflow_count > 0 {
@@ -69,7 +103,13 @@ pub(super) fn append_tool_result_note(result: &mut mcp::types::McpToolCallResult
 }
 
 pub(super) fn image_extension_for_mime(mime: &str) -> &'static str {
-    match mime {
+    let media = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match media.as_str() {
         "image/jpeg" | "image/jpg" => "jpg",
         "image/gif" => "gif",
         "image/webp" => "webp",
@@ -81,7 +121,7 @@ pub(super) fn image_extension_for_mime(mime: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use base64::{engine::general_purpose, Engine as _};
+    use base64::engine::general_purpose;
     use serde_json::Value;
 
     use crate::mcp;

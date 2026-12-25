@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { environmentView } from '../../api/environmentView'
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { environmentReadScope, environmentView, subscribeReadScope } from '../../api/environmentView'
 import { isEmbeddedDock } from '../dock/useDockCapabilities'
 import { peekSettings, subscribeSettings } from '../../api/settingsCache'
 import { notifyError } from '../../components/appNoticeStore'
@@ -33,6 +33,7 @@ import { useDockSubagent } from './useDockSubagent'
 import { useTauriEvent } from './useTauriEvent'
 
 export interface UseRightDockOptions {
+  awaitingTarget?: boolean
   conversationId: string | null
   projectId: string | null
   /** 外部 agent 与内置 runtime 的实际写入目录不同，runtime 切换必须重解析 workdir。 */
@@ -46,6 +47,7 @@ export interface UseRightDockOptions {
  * 工具卡片经 dockPreview 单监听信道到这里，再转成 RightDock 认得的请求对象。
  */
 export function useRightDock({
+  awaitingTarget = false,
   conversationId,
   projectId,
   agentRuntimeKind,
@@ -59,21 +61,29 @@ export function useRightDock({
   const [workingRoot, setWorkingRoot] = useState(() =>
     peekSettings()?.chatTools.nativeTools.workingDirectory,
   )
+  const [attempt, setAttempt] = useState(0)
+  const retryDirectory = useCallback(() => setAttempt(value => value + 1), [])
   const [directory, setDirectory] = useState<{
     conversationId: string | null
     scope: string
     path: string
+    failed: boolean
+    attempt: number
   } | null>(null)
   const owner = environmentView()
-  const scope = JSON.stringify([owner.environmentId, owner.revision, projectId, agentRuntimeKind, workingRoot])
-  const currentDirectory = directory?.scope === scope && directory.conversationId === conversationId
+  const session = useSyncExternalStore(subscribeReadScope, environmentReadScope)
+  // A project draft always resolves to its host project root. Loading the
+  // default directory later must not tear down that tree and its watcher.
+  const projectDraft = projectId && !conversationId
+  const scope = JSON.stringify([owner.environmentId, owner.revision, session, projectId,
+    projectDraft ? null : agentRuntimeKind, projectDraft ? null : workingRoot])
+  const currentDirectory = !awaitingTarget && directory?.scope === scope && directory.conversationId === conversationId && directory.attempt === attempt
   const workdir = worktreePath || (currentDirectory ? directory.path : '')
   // 同项目切换时可以保留标题栏的画面；文件树和操作仍等待当前对话的目录。
   const retainedWorkdir = !worktreePath && !currentDirectory && projectId && directory?.scope === scope ? directory.path : ''
   useEffect(() => subscribeSettings((settings) => {
     setWorkingRoot(settings.chatTools.nativeTools.workingDirectory)
   }), [])
-  const [treeExpanded, setTreeExpandedState] = useState<string[]>([])
   const [reveal, setReveal] = useState<DockRevealRequest>(null)
   const [preview, setPreview] = useState<DockPreviewRequest>(null)
   const [sideAsk, setSideAsk] = useState<DockSideAskRequest>(null)
@@ -82,12 +92,21 @@ export function useRightDock({
   openRef.current = open
   const tabRef = useRef(tab)
   tabRef.current = tab
+  /** RightDock 当前实际可见的面板；未挂载时为 undefined，避免关掉页签或切到启动页后与 tabRef 撕裂。 */
+  const shownTabRef = useRef<DockTab | null | undefined>(undefined)
+  const onShownTabChange = useCallback((shown: DockTab | null) => {
+    shownTabRef.current = shown
+  }, [])
 
   const treeKey = owner.environmentId && !owner.primaryLocal ? JSON.stringify([owner.environmentId, workdir]) : workdir
   // Tree paths are project data. Window width and tab preferences remain local.
-  useEffect(() => {
-    setTreeExpandedState(workdir ? getRememberedTreeExpanded(treeKey) : [])
-  }, [treeKey, workdir])
+  // Bind the first directory request to this root's expansion, not the paths
+  // from the previous render (which may belong to a different device).
+  const [expansion, setExpansion] = useState(() => ({ key: treeKey, paths: workdir ? getRememberedTreeExpanded(treeKey) : [] }))
+  if (expansion.key !== treeKey) {
+    setExpansion({ key: treeKey, paths: workdir ? getRememberedTreeExpanded(treeKey) : [] })
+  }
+  const treeExpanded = expansion.paths
 
   const showTab = useCallback((next: DockTab) => {
     setTabState(next)
@@ -146,7 +165,7 @@ export function useRightDock({
   }, [])
 
   const setTreeExpanded = useCallback((paths: string[]) => {
-    setTreeExpandedState(paths)
+    setExpansion({ key: treeKey, paths })
     if (workdir) rememberTreeExpanded(treeKey, paths)
   }, [treeKey, workdir])
 
@@ -165,12 +184,13 @@ export function useRightDock({
     setPreview(null)
     setReveal(null)
     setSideAsk(null)
+    if (awaitingTarget) return
     if (resolving) {
-      void dockApi.resolveCwd(conversationId, projectId).catch(() => '').then((resolved) => {
+      void dockApi.resolveCwd(conversationId, projectId).catch(() => null).then((resolved) => {
         if (!active) return
         resolving = false
-        cwd = resolved
-        setDirectory({ conversationId, scope, path: cwd })
+        cwd = resolved ?? ''
+        setDirectory({ conversationId, scope, path: cwd, failed: resolved === null, attempt })
         pending?.()
       })
     } else {
@@ -197,7 +217,7 @@ export function useRightDock({
       return true
     })
     return () => { active = false; unsubscribe() }
-  }, [conversationId, projectId, scope, worktreePath, showTab, t.chatMsgOpenLinkFailed])
+  }, [awaitingTarget, conversationId, projectId, scope, worktreePath, attempt, showTab, t.chatMsgOpenLinkFailed])
 
   // 工具卡片点 +N -N 徽标或轮次更改卡点审查 → dock 侧栏渲染整份带色 diff。
   useEffect(() => onDockDiffPreviewRequest((payload) => {
@@ -215,7 +235,10 @@ export function useRightDock({
 
   // 消息区划词「旁路提问」或快捷键 Cmd/Ctrl+E → 打开右侧栏「旁路提问」页签。
   useEffect(() => onDockSideAskRequest((payload) => {
-    if (payload.toggleIfActive && !payload.quote && openRef.current && tabRef.current === 'side_ask') {
+    const sideAskCurrentlyShown = shownTabRef.current !== undefined
+      ? openRef.current && shownTabRef.current === 'side_ask'
+      : openRef.current && tabRef.current === 'side_ask'
+    if (payload.toggleIfActive && !payload.quote && sideAskCurrentlyShown) {
       close()
       return
     }
@@ -242,6 +265,9 @@ export function useRightDock({
     showTab,
     onOpenTabRequestHandled,
     workdir,
+    directoryStatus: workdir ? 'ready' as const : !currentDirectory ? 'locating' as const
+      : directory.failed ? 'failed' as const : 'unassigned' as const,
+    retryDirectory,
     workspaceWorkdir: workdir || retainedWorkdir,
     workspaceReadOnly: Boolean(retainedWorkdir),
     treeExpanded,
@@ -249,6 +275,7 @@ export function useRightDock({
     preview,
     sideAsk,
     onSideAskRequestHandled,
+    onShownTabChange,
     toggle,
     close,
     openGit,

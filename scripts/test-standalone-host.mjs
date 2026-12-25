@@ -447,6 +447,15 @@ try {
     phase = 'signed registry and isolated plugin installation'
     await verifyMarket(environmentId)
   }
+  phase = 'compressed model database and conditional refresh'
+  const catalogResponse = await request('/rpc', { cmd: 'get_model_database', args: {} })
+  check(catalogResponse.headers.get('content-encoding') === 'gzip', 'catalog did not negotiate gzip')
+  const catalog = await catalogResponse.json()
+  check(catalog.snapshotId && catalog.database?._meta, 'missing model snapshot')
+  check(await command('get_model_database', { knownSnapshotId: catalog.snapshotId }) === null,
+    'unchanged catalog was transferred twice')
+  check((await command('get_model_database', { knownSnapshotId: randomUUID() })).snapshotId === catalog.snapshotId,
+    'new session did not receive the current catalog')
   phase = 'conversation creation and write receipts'
   const creation = randomUUID()
   const selection = { providerId, model }

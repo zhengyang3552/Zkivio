@@ -1006,6 +1006,26 @@ impl Default for LensConfig {
     }
 }
 
+/// Only model fields travel with project preferences, never scripts or preview URLs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectModelChoice {
+    pub agent_runtime: crate::chat::AgentRuntimeConfig,
+    pub provider_id: Option<String>,
+    pub model: Option<String>,
+    pub thinking_level: Option<String>,
+}
+
+/// Desktop picker choices are independent of Bot and scheduled task defaults.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ComposerDefaults {
+    pub projects: std::collections::HashMap<String, ProjectModelChoice>,
+    pub runtime: Option<crate::chat::AgentRuntimeConfig>,
+    pub by_agent: std::collections::HashMap<String, crate::chat::AgentRuntimeConfig>,
+    pub thinking_level: Option<String>,
+}
+
 /**
  * AI 客户端（Chat）行为配置：与 Lens 分离，避免截图问答与对话客户端共用开关。
  */
@@ -1040,6 +1060,8 @@ pub struct ChatConfig {
     /// 新建对话默认 Agent 运行时（内置 loop 或外部 CLI）。
     #[serde(default)]
     pub default_agent_runtime: crate::chat::AgentRuntimeConfig,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub composer_defaults: Option<ComposerDefaults>,
     /// 本地 CLI Agent 的用户覆盖，key = agent id（claude/codex/…）。缺省 = 全默认。
     #[serde(default)]
     pub external_cli_agents: std::collections::HashMap<String, ExternalCliAgentConfig>,
@@ -1093,6 +1115,7 @@ impl Default for ChatConfig {
             user_display_name: String::new(),
             user_avatar: String::new(),
             default_agent_runtime: crate::chat::AgentRuntimeConfig::default(),
+            composer_defaults: None,
             external_cli_agents: std::collections::HashMap::new(),
             antigravity_quota_enabled: true,
             chat_mode: ChatModeConfig::default(),
@@ -1398,9 +1421,16 @@ pub struct ConnectorAuth {
     pub expires_at: Option<i64>,
     pub token_endpoint: Option<String>,
     pub client_id: Option<String>,
-    /// Pre-registered applications may require a secret for exchange and refresh.
+    /// Pre-registered or dynamically registered client secret for token exchange and refresh.
     /// Uses the same local credential persistence as access_token.
     pub client_secret: Option<String>,
+    /// Token endpoint authentication method ("none" | "client_secret_post" | "client_secret_basic").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_endpoint_auth_method: Option<String>,
+    /// True when `client_id` / `client_secret` were issued via RFC 7591 Dynamic Client Registration
+    /// rather than a user-configured static OAuth application.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dynamic_client: bool,
     pub scopes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redirect_uri: Option<String>,
@@ -2428,7 +2458,9 @@ impl Settings {
         resource_url: &str,
     ) -> Option<&mut Option<ConnectorAuth>> {
         fn url_matches(left: &str, right: &str) -> bool {
-            left.trim().trim_end_matches('/') == right.trim().trim_end_matches('/')
+            let left = left.trim().trim_end_matches('/');
+            let right = right.trim().trim_end_matches('/');
+            !left.is_empty() && !right.is_empty() && left == right
         }
         if url_matches(self.lens.web_search.tinyfish_mcp_url.trim(), resource_url) {
             return Some(&mut self.lens.web_search.tinyfish_mcp_auth);
@@ -3362,7 +3394,10 @@ pub fn sanitize_settings(mut settings: Settings) -> Settings {
             server.name = server.id.clone();
         }
         server.transport = server.transport.trim().to_ascii_lowercase();
-        if server.transport == "http" || server.transport == "sse" {
+        if matches!(
+            server.transport.as_str(),
+            "http" | "sse" | "streamable-http"
+        ) {
             server.transport = "streamable_http".to_string();
         }
         if server.transport != "stdio" && server.transport != "streamable_http" {
@@ -3682,8 +3717,12 @@ pub(crate) fn update_settings(
     state: &crate::state::AppState,
     update: impl FnOnce(&mut Settings) -> Result<(), String>,
 ) -> Result<SettingsSnapshot, SettingsError> {
+    let before_proxy = crate::network_proxy::generation();
     let snapshot =
         update_settings_with(state, update, |canonical| persist_settings(app, canonical))?;
+    if crate::network_proxy::generation() != before_proxy {
+        crate::im::on_network_proxy_changed(app);
+    }
     emit_settings_changed(app, &snapshot.version);
     Ok(snapshot)
 }
@@ -3697,9 +3736,13 @@ pub(crate) fn commit_settings(
     expected_version: SettingsVersion,
     next: Settings,
 ) -> Result<SettingsSnapshot, SettingsError> {
+    let before_proxy = crate::network_proxy::generation();
     let snapshot = commit_settings_with(state, expected_version, next, |canonical| {
         persist_settings(app, canonical)
     })?;
+    if crate::network_proxy::generation() != before_proxy {
+        crate::im::on_network_proxy_changed(app);
+    }
     emit_settings_changed(app, &snapshot.version);
     Ok(snapshot)
 }
@@ -4062,6 +4105,10 @@ pub fn default_question_prompt(language: &str, has_image: bool) -> String {
 
 fn is_zero_usize(value: &usize) -> bool {
     *value == 0
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn default_true() -> bool {
@@ -6172,6 +6219,30 @@ mod tests {
             persisted.screenshot_translation.ocr_mode,
             Some(OcrMode::RapidOcr)
         );
+    }
+
+    #[test]
+    fn composer_defaults_do_not_change_the_bot_runtime() {
+        let legacy = ChatConfig::default();
+        assert!(legacy.composer_defaults.is_none());
+        let json = serde_json::json!({
+            "composerDefaults": {
+                "projects": {
+                    "win": { "agentRuntime": { "kind": "builtin" }, "model": "project-model" }
+                },
+                "runtime": { "kind": "external", "externalAgentId": "codex" },
+                "byAgent": { "codex": { "externalModel": "win-model" } },
+                "thinkingLevel": "medium"
+            }
+        });
+        let chat: ChatConfig = serde_json::from_value(json).unwrap();
+        assert!(!chat.default_agent_runtime.is_external());
+        let saved = serde_json::to_value(chat).unwrap();
+        let prefs = &saved["composerDefaults"];
+        assert_eq!(prefs["projects"]["win"]["model"], "project-model");
+        assert_eq!(prefs["runtime"]["externalAgentId"], "codex");
+        assert_eq!(prefs["byAgent"]["codex"]["externalModel"], "win-model");
+        assert_eq!(prefs["thinkingLevel"], "medium");
     }
 
     #[test]

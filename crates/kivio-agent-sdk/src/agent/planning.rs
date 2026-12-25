@@ -67,13 +67,10 @@ pub(crate) async fn planning_step(
         .filter(|tool| tool.declared)
         .map(|tool| tool.model.clone())
         .collect();
-    let mut send_messages =
+    let send_messages =
         super::compaction::maybe_compact_send_view(env, state, &model_tools, session).await?;
 
-    // ZCode rapid-refill breaker: the context refilled right after compaction several
-    // times in a row (a file or tool output is too large), so compacting again cannot
-    // help. End the turn with the gathered tool results via recovery's degrade path.
-    // Failed compaction also stops a request known to exceed the model input allowance.
+    // Preserve completed work when the request still exceeds the input allowance.
     if state.compaction_blocked {
         eprintln!(
             "Chat context compaction: context cannot fit safely after compaction; ending turn with gathered results"
@@ -141,15 +138,15 @@ pub(crate) async fn planning_step(
         None
     };
     // 内置搜索由实时卡追踪器边流边合成（take_card 落 Success 终态卡）。
-    let mut overflow_attempted = false;
-    let planning_result = loop {
-        match super::recovery::stream_with_truncation_recovery(
+    let mut retry = super::recovery::ContextRetry::Available;
+    let planning_result = {
+        let stream = super::recovery::stream_with_context_recovery(
             env,
             state,
             super::recovery::StreamRequest {
                 call: config.model_call(
-                    send_messages.clone(),
-                    model_tools.clone(),
+                    send_messages,
+                    model_tools,
                     crate::model::ToolChoice::Auto,
                     "Chat tools planning",
                     super::provider_runtime::ModelDelivery::Streamed,
@@ -162,9 +159,10 @@ pub(crate) async fn planning_step(
                 speculation: Some((env.executor.as_ref(), &execution_context)),
             },
             session,
+            &mut retry,
         )
-        .await
-        {
+        .await;
+        match stream {
             Ok(mut stream) => {
                 if stream.cancelled {
                     let partial = sanitize_assistant_text_response(&stream.text);
@@ -258,13 +256,15 @@ pub(crate) async fn planning_step(
                         // Reached the output token limit (typically runaway reasoning) without
                         // emitting visible text or tool calls. Unlike flaky empty gateway
                         // responses, repeating the same request burns another full output cap.
-                        break Err(empty_length_stop_error(
+                        Err(empty_length_stop_error(
                             "Chat tools planning",
                             &stream,
                             draft_count,
-                        ));
-                    }
-                    if !state.planning_empty_retried {
+                        ))
+                    } else if !state.planning_empty_retried
+                        && retry == super::recovery::ContextRetry::Available
+                    {
+                        // Re-entering the loop also resets this step's context retry budget.
                         state.planning_empty_retried = true;
                         eprintln!("Chat tools planning returned an empty response; retrying once");
                         tokio::select! {
@@ -273,15 +273,17 @@ pub(crate) async fn planning_step(
                             _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
                         }
                         return Ok(PlanningStepOutcome::RetryEmptyResponse);
+                    } else {
+                        Err(empty_assistant_response_diagnostic_error(
+                            "Chat tools planning",
+                            &stream,
+                            draft_count,
+                        ))
                     }
-                    break Err(empty_assistant_response_diagnostic_error(
-                        "Chat tools planning",
-                        &stream,
-                        draft_count,
-                    ));
+                } else {
+                    state.planning_empty_retried = false;
+                    Ok((stream, finish_kind))
                 }
-                state.planning_empty_retried = false;
-                break Ok((stream, finish_kind));
             }
             Err(AgentFailure::Model { source: err, .. }) if planning_tool_drafts.has_started() => {
                 eprintln!(
@@ -301,20 +303,7 @@ pub(crate) async fn planning_step(
                     ),
                 ));
             }
-            Err(AgentFailure::Model { source: err, .. })
-                if !overflow_attempted && err.kind == ModelErrorKind::ContextOverflow =>
-            {
-                overflow_attempted = true;
-                let previous = send_messages.clone();
-                send_messages =
-                    super::compaction::compact_send_view(env, state, true, &model_tools, session)
-                        .await?;
-                if state.compaction_blocked || previous == send_messages {
-                    break Err(err);
-                }
-                continue;
-            }
-            Err(AgentFailure::Model { source: err, .. }) => break Err(err),
+            Err(AgentFailure::Model { source: err, .. }) => Err(err),
             Err(error) => return Err(error),
         }
     };
@@ -339,7 +328,7 @@ pub(crate) async fn planning_step(
             // 而非直接堆原始结果。
             if !state.tool_records.is_empty() {
                 let recovered =
-                    super::synthesis::recover_synthesis(env, state, &err, session).await?;
+                    super::synthesis::recover_synthesis(env, state, &err, session, retry).await?;
                 if !recovered.text.trim().is_empty() {
                     let mut segment = planning_text_segment;
                     segment.phase = ContentPhase::Synthesis;
@@ -534,7 +523,7 @@ pub(crate) async fn stream_model_call<'a>(
         matches!(policy, AgentStreamPolicy::PlanningNoDoneUntilNoTools),
         text_segment,
         reasoning_segment,
-        tool_draft_tracker,
+        tool_draft_tracker.clone(),
         web_search_tracker,
     )
     .with_speculation(speculation);
@@ -553,7 +542,21 @@ pub(crate) async fn stream_model_call<'a>(
             (!reasoning.trim().is_empty()).then(|| reasoning.trim().to_string()),
         ));
     };
+    let preserve_drafts = || {
+        tool_draft_tracker
+            .as_ref()
+            .is_some_and(ToolCallDraftTracker::has_started)
+    };
     let output = result.map_err(|mut error| {
+        if error.kind == ModelErrorKind::ContextOverflow && !preserve_drafts() {
+            sink.discard_attempt();
+            error.partial_text = None;
+            return StreamCallError {
+                error,
+                usage: None,
+                billing_usage: None,
+            };
+        }
         let text = error
             .partial_text
             .take()
@@ -566,10 +569,22 @@ pub(crate) async fn stream_model_call<'a>(
             billing_usage: None,
         }
     })?;
+    if sink.request_was_started() {
+        host.status(None);
+    }
+    if let Some(error) = super::recovery::overflow_finish(&output) {
+        if !preserve_drafts() {
+            sink.discard_attempt();
+        }
+        return Err(StreamCallError {
+            error,
+            usage: output.usage,
+            billing_usage: output.billing_usage,
+        });
+    }
     if !sink.request_was_started() {
         return Ok(output);
     }
-    host.status(None);
     sink.flush_pending_text();
     if let Some(record) = sink.finish_web_search_card() {
         host.search_updated(&record, false);

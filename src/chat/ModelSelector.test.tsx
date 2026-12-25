@@ -8,6 +8,7 @@ const settings = vi.hoisted(() => ({
   favoriteModels: [] as string[],
 }))
 vi.mock('../api/settingsCache', () => ({
+  peekSettings: () => settings,
   getSettingsCached: async () => settings,
   subscribeSettings: () => () => {}, setFavoriteModelsCached: vi.fn(),
 }))

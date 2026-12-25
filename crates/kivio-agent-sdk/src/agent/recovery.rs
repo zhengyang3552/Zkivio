@@ -77,17 +77,44 @@ pub(crate) fn is_recoverable_length(
             .is_some_and(|tokens| tokens < u64::from(desired_max_output_tokens))
 }
 
-/// Pi's recoverable length case: output stopped below the intended output cap.
-/// The failed response never enters model history. Both planning and plain answers
-/// share one compact-and-retry owner; transport retries remain in the provider.
-pub(crate) async fn stream_with_truncation_recovery(
+/// A model step can cross from planning to tool-free synthesis. Carry its
+/// retry state across that boundary so a second overflow cannot compact again.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContextRetry {
+    Available,
+    /// History could not shrink, but removing the tool schemas can still help.
+    WithoutTools,
+    Exhausted,
+}
+
+pub(crate) fn overflow_finish(output: &crate::model::GenerateOutput) -> Option<ModelError> {
+    let reason = output.finish_reason.as_ref()?;
+    (!output.cancelled && reason.kind == FinishKind::ContextOverflow).then(|| {
+        ModelError::with_kind(
+            format!("Context window exceeded ({})", reason.raw),
+            ModelErrorKind::ContextOverflow,
+        )
+    })
+}
+
+pub(crate) fn truncation_recovery_failed() -> ModelError {
+    ModelError::with_kind(
+        "Truncated response recovery failed after one retry. Please reduce context or switch models.",
+        ModelErrorKind::TruncationRecoveryFailed,
+    )
+}
+
+/// An explicit overflow and a context-clamped length stop share one retry.
+/// The rejected response never enters model history.
+pub(crate) async fn stream_with_context_recovery(
     env: &super::loop_::LoopEnv<'_>,
     state: &mut super::loop_::RunState,
     mut request: StreamRequest<'_>,
     session: &mut dyn super::session::SessionPolicy,
+    retry: &mut ContextRetry,
 ) -> Result<crate::model::GenerateOutput, AgentFailure> {
     let desired_max_output_tokens = request.call.options.max_tokens;
-    let mut attempted = false;
+    let mut recovering_length = false;
     loop {
         let mut call = request.call.clone();
         super::loop_::prepare_model_request(env, state, session, &mut call).await?;
@@ -104,14 +131,27 @@ pub(crate) async fn stream_with_truncation_recovery(
             request.speculation,
         )
         .await;
-        let output = match result {
-            Ok(output) => output,
+        let overflow = match result {
+            Ok(output) if !is_recoverable_length(&output, desired_max_output_tokens) => {
+                return Ok(output)
+            }
+            Ok(output) => {
+                state.merge_usage_with_billing(output.usage, output.billing_usage, env, true);
+                if *retry != ContextRetry::Available {
+                    return Err(AgentFailure::model(
+                        "truncation_recovery",
+                        truncation_recovery_failed(),
+                    ));
+                }
+                recovering_length = true;
+                None
+            }
             Err(failure) => {
                 if failure.usage.is_some() || failure.billing_usage.is_some() {
                     state.merge_usage_with_billing(failure.usage, failure.billing_usage, env, true);
                 }
                 let mut error = failure.error;
-                if attempted {
+                if recovering_length {
                     if matches!(
                         error.kind,
                         ModelErrorKind::OutputTruncated
@@ -123,31 +163,34 @@ pub(crate) async fn stream_with_truncation_recovery(
                     }
                     return Err(AgentFailure::model("truncation_recovery", error));
                 }
-                return Err(AgentFailure::model("stream", error));
+                // Synthesis after tools already has a policy-controlled recovery path.
+                if error.kind != ModelErrorKind::ContextOverflow
+                    || *retry != ContextRetry::Available
+                    || request.policy == super::types::AgentStreamPolicy::SynthesisDeferEmpty
+                    || request
+                        .tool_draft_tracker
+                        .as_ref()
+                        .is_some_and(|drafts| drafts.has_started())
+                {
+                    return Err(AgentFailure::model("stream", error));
+                }
+                Some(error)
             }
         };
-        let recoverable = is_recoverable_length(&output, desired_max_output_tokens);
-        if !recoverable {
-            return Ok(output);
-        }
-        // Account for the discarded attempt, but keep it out of persisted/replayed text.
-        state.merge_usage_with_billing(
-            output.usage.clone(),
-            output.billing_usage.clone(),
-            env,
-            true,
-        );
-        if attempted {
-            return Err(AgentFailure::model("truncation_recovery", ModelError::with_kind("Truncated response recovery failed after one compact-and-retry attempt. Please reduce context or switch models.", ModelErrorKind::TruncationRecoveryFailed)));
-        }
-        attempted = true;
         let compacted =
             super::compaction::compact_send_view(env, state, true, &request.call.tools, session)
                 .await?;
         if !env.host.control.active() {
             return Ok(crate::model::GenerateOutput::cancelled(String::new(), None));
         }
+        *retry = ContextRetry::Exhausted;
         if state.compaction_blocked || compacted == request.call.history {
+            if let Some(error) = overflow {
+                if !state.compaction_blocked && !request.call.tools.is_empty() {
+                    *retry = ContextRetry::WithoutTools;
+                }
+                return Err(AgentFailure::model("stream", error));
+            }
             return Err(AgentFailure::model("truncation_recovery", ModelError::with_kind("Truncated response recovery failed: context could not be compacted. Please reduce context or switch models.", ModelErrorKind::TruncationRecoveryFailed)));
         }
         request.call.history = compacted;

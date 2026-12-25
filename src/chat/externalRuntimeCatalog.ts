@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { onExternalAgentsUpdated } from '../api/externalCliSettings'
+import { environmentReadScope, environmentView, subscribeReadScope } from '../api/environmentView'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { chatApi, type DetectedExternalAgent } from './api'
 import { useT } from '../components/i18n'
 import { modelIncludesEffort, splitLegacyAntigravityModel, type ExternalModelChange } from './externalModelEffort'
@@ -57,34 +59,84 @@ export function formatEffortLabel(id: string, label: string): string {
   return EFFORT_DISPLAY[id.toLowerCase()] ?? (/^[a-z]/.test(text) ? text[0].toUpperCase() + text.slice(1) : text)
 }
 
-/** 本机 CLI 探测：每个会话一份结果，挂载与换会话时自动检测。 */
-export function useExternalAgents(conversationId?: string | null, enabled = true) {
-  const [agents, setAgents] = useState<DetectedExternalAgent[]>([])
-  const [status, setStatus] = useState<'loading' | 'ready' | 'failed'>('loading')
-  const [refresh, setRefresh] = useState(0)
+// Availability is host-wide. Only the model list below depends on the project.
+// Share the scan and its update listener until the last consumer leaves.
+type AgentScan = { agents: DetectedExternalAgent[]; status: 'loading' | 'ready' | 'failed' }
+const emptyScan: AgentScan = { agents: [], status: 'loading' }
+const readEmptyScan = () => emptyScan
+const noScan = () => () => {}
 
+function createAgentScan(session: number) {
+  const owner = environmentView()
+  const listeners = new Set<() => void>()
+  let snapshot = emptyScan
+  let checked = 0
+  let requestedAgent: string | null | undefined
+  let revision = 0
+  let stop: Promise<(() => void) | undefined> | undefined
+  const current = () => listeners.size > 0 && session === environmentReadScope() && owner === environmentView()
+  function publish(value: AgentScan) {
+    snapshot = value
+    checked = value.status === 'ready' ? Date.now() : 0
+    for (const listener of listeners) listener()
+  }
+  return {
+    session,
+    owner,
+    getSnapshot: () => snapshot,
+    subscribe(listener: () => void) {
+      listeners.add(listener)
+      if (!stop) {
+        const subscription = onExternalAgentsUpdated(agents => {
+          if (!current() || stop !== subscription) return
+          revision++
+          publish({ agents, status: 'ready' })
+        }).catch(() => undefined)
+        stop = subscription
+      }
+      return () => {
+        listeners.delete(listener)
+        if (listeners.size) return
+        revision++
+        snapshot = emptyScan
+        checked = 0
+        void stop?.then(unlisten => unlisten?.())
+        stop = undefined
+      }
+    },
+    refresh(force: boolean, conversationId?: string | null, expected?: string | null) {
+      if (!current()) return
+      // A draft scan can predate installation of the CLI bound to a saved
+      // conversation. Recheck a missing agent once, not on every row switch.
+      const missing = expected && expected !== requestedAgent && !snapshot.agents.some(agent => agent.id === expected)
+      if (!force && snapshot !== emptyScan && (snapshot.status === 'loading' ||
+        (!missing && snapshot.status === 'ready' && Date.now() - checked < 15_000))) return
+      requestedAgent = expected
+      const request = ++revision
+      publish({ ...snapshot, status: 'loading' })
+      void chatApi.detectExternalAgents(force, conversationId).then(agents => {
+        if (current() && revision === request) publish({ agents, status: 'ready' })
+      }, () => {
+        if (current() && revision === request) publish({ agents: [], status: 'failed' })
+      })
+    },
+  }
+}
+
+let activeScan: ReturnType<typeof createAgentScan> | undefined
+export function useExternalAgents(conversationId?: string | null, enabled = true, expected?: string | null) {
+  const session = useSyncExternalStore(subscribeReadScope, environmentReadScope)
+  if (activeScan?.session !== session || activeScan.owner !== environmentView()) activeScan = createAgentScan(session)
+  const scan = activeScan
+  const { agents, status } = useSyncExternalStore(enabled ? scan.subscribe : noScan, enabled ? scan.getSnapshot : readEmptyScan)
   useEffect(() => {
-    if (!enabled) return
-    let active = true
-    setStatus('loading')
-    chatApi
-      .detectExternalAgents(refresh > 0, conversationId)
-      .then((list) => {
-        if (active) { setAgents(list); setStatus('ready') }
-      })
-      .catch((err) => {
-        console.error('Failed to detect external agents:', err)
-        if (active) { setAgents([]); setStatus('failed') }
-      })
-    return () => { active = false }
-  }, [conversationId, enabled, refresh])
-
-  // 设置页停用的不出现在列表里；已经绑定它的旧会话照常（当前代理按全量 agents 查名字）。
+    if (enabled) scan.refresh(false, conversationId, expected)
+  }, [conversationId, enabled, expected, scan])
   const availableAgents = useMemo(
-    () => agents.filter((agent) => agent.available && !agent.disabled),
+    () => agents.filter(agent => agent.available && !agent.disabled),
     [agents],
   )
-  return { agents, availableAgents, status, retry: () => setRefresh(count => count + 1) }
+  return { agents, availableAgents, status, retry: () => scan.refresh(true, conversationId) }
 }
 
 export function formatServiceTierLabel(id: string, label?: string | null): string {
@@ -138,6 +190,11 @@ export interface ExternalModelCatalog {
   toggleFast: () => void
 }
 
+// Never persist CLI configuration. Park confirmed display lists only, and
+// verify them on remount before they can resolve a conversation's defaults.
+const sessionPreviews = new Map<string, { result: ExternalAgentModels; expires: number }>()
+const MENU_RECHECK_MS = 30_000
+
 type CatalogProbe = {
   scope: string
   result: ExternalAgentModels | null
@@ -168,11 +225,14 @@ export function useExternalModelCatalog({
 }): ExternalModelCatalog {
   const t = useT()
   const agentId = agentRuntime.kind === 'external' ? agentRuntime.externalAgentId ?? null : null
-  const scope = agentId ? JSON.stringify([agentId, conversationId ?? null, projectId ?? null, agentRuntime.externalAgentPreset ?? null]) : null
-  const catalogCacheRef = useRef<Map<string, ExternalAgentModels>>(new Map())
+  const session = useSyncExternalStore(subscribeReadScope, environmentReadScope)
+  const scope = agentId ? JSON.stringify([session, agentId, conversationId ?? null, projectId ?? null, agentRuntime.externalAgentPreset ?? null]) : null
+  const lastConfirmed = useRef<{ scope: string; at: number }>()
+  const previews = useMemo(() => session > 0 ? sessionPreviews : new Map<string, { result: ExternalAgentModels; expires: number }>(), [session])
+  const preview = scope ? previews.get(scope) : undefined
+  const cachedResult = preview && preview.expires > Date.now() ? preview.result : null
   const [probe, setProbe] = useState<CatalogProbe | null>(null)
   const activeProbe = probe?.scope === scope ? probe : null
-  const cachedResult = scope ? catalogCacheRef.current.get(scope) ?? null : null
   const result = activeProbe?.result ?? cachedResult
   const models = result?.models ?? EMPTY_MODELS
   const reasoningOptions = result?.reasoningOptions ?? EMPTY_REASONING_OPTIONS
@@ -194,12 +254,18 @@ export function useExternalModelCatalog({
       if (!agentId || !scope || readOnly) return
       const reqId = ++modelsReqIdRef.current
       const selection = modelSelectionRef.current
-      const remembered = catalogCacheRef.current.get(scope) ?? null
-      setProbe((prev) => ({ scope, result: prev?.scope === scope ? prev.result : remembered, loading: true, error: null }))
+      const remembered = previews.get(scope)
+      const saved = remembered && remembered.expires > Date.now() ? remembered.result : null
+      setProbe((prev) => ({ scope, result: prev?.scope === scope ? prev.result : saved, loading: true, error: null }))
       const applyResult = (result: ExternalAgentModels) => {
-        if (modelsReqIdRef.current !== reqId) return
-        if (result.models.length > 0 && result.source === 'probed') {
-          catalogCacheRef.current.set(scope, result)
+        if (modelsReqIdRef.current !== reqId || environmentReadScope() !== session) return
+        if (!result.refreshing) {
+          previews.delete(scope)
+          if (result.models.length && result.source === 'probed') {
+            lastConfirmed.current = { scope, at: Date.now() }
+            previews.set(scope, { result: { ...result, refreshing: true }, expires: Date.now() + 300_000 })
+            if (previews.size > 16) previews.delete(previews.keys().next().value!)
+          }
         }
         setProbe({ scope, result, loading: !!result.refreshing, error: null })
         // A saved catalog may be displayed, but cannot change the conversation's configuration.
@@ -241,7 +307,7 @@ export function useExternalModelCatalog({
         }
       }
       return chatApi
-        .detectExternalAgentModels(agentId, projectId ? { projectId } : conversationId, force, applyResult)
+        .detectExternalAgentModels(agentId, projectId ? { projectId } : conversationId, force, saved ? undefined : applyResult)
         .then(applyResult)
         .catch((error: unknown) => {
           if (modelsReqIdRef.current !== reqId) return
@@ -251,7 +317,7 @@ export function useExternalModelCatalog({
           }))
         })
     },
-    [agentId, conversationId, projectId, readOnly, scope],
+    [agentId, conversationId, projectId, readOnly, scope, session, previews],
   )
 
   useLayoutEffect(() => {
@@ -329,8 +395,10 @@ export function useExternalModelCatalog({
     : loading && models.length === 0 ? t.chatRuntimeFetching : t.chatSelectModel
 
   const refreshOnOpen = useCallback(() => {
+    const last = lastConfirmed.current
+    if (last && last.scope === scope && Date.now() - last.at < MENU_RECHECK_MS) return
     if (!loading && source === 'probed') void loadModels()
-  }, [loadModels, loading, source])
+  }, [loadModels, loading, source, scope])
 
   const selectModel = useCallback((model: ExternalModel) => {
     // 换模型时 effort 可能变（kimi K3 有 low/high/max，K2.7 无）。旧值不在新列表里 → 清掉或落到 high。

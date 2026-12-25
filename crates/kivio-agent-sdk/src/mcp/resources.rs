@@ -189,7 +189,7 @@ impl McpClient {
                     size: resource.size,
                 });
             }
-            cursor = page.next_cursor;
+            cursor = page.next_cursor.filter(|value| !value.is_empty());
             if cursor.is_none() {
                 return Ok(resources);
             }
@@ -303,7 +303,7 @@ impl McpClient {
             .as_ref()
             .is_some_and(|uris| uris.iter().any(|accepted| accepted == uri))
         {
-            let _ = subscription.cancel().await;
+            let _ = tokio::time::timeout(super::CLEANUP_TIMEOUT, subscription.cancel()).await;
             return Err(
                 "MCP server did not acknowledge the requested resource subscription".into(),
             );

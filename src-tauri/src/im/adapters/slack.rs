@@ -1,11 +1,13 @@
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::{SinkExt, StreamExt};
+use futures::StreamExt;
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
+use tokio::time::{Instant, MissedTickBehavior};
 use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
 use tokio_util::sync::CancellationToken;
 
@@ -17,15 +19,20 @@ use super::super::{
     },
 };
 use super::{
-    connection_test_result, emit_connected, platform_https_url, read_local_media,
-    read_response_bytes_limited, reconnect_websocket, save_pending_attachment, ws, AdapterEvent,
-    BoxFuture, ChannelRuntimeContext, ImOutboundClient, StreamHandle, IM_MAX_ATTACHMENT_BYTES,
-    UNREDIRECTED_HTTP,
+    connection_test_result, emit_connected, fatal_channel_error, platform_https_url,
+    read_local_media, read_response_bytes_limited, reconnect_websocket, save_pending_attachment,
+    send_with_rate_limit_retry, ws, AdapterEvent, BoxFuture, ChannelRuntimeContext,
+    ImOutboundClient, StreamHandle, IM_MAX_ATTACHMENT_BYTES, IM_MEDIA_DOWNLOAD_TIMEOUT,
+    IM_MEDIA_UPLOAD_TIMEOUT, UNREDIRECTED_HTTP,
 };
 
 const API: &str = "https://slack.com/api";
 const MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
 const APPROVAL_ACTION_PREFIX: &str = "kivio_approval_";
+const SOCKET_PING_INTERVAL: Duration = Duration::from_secs(30);
+const SOCKET_LIVENESS_TIMEOUT: Duration = Duration::from_secs(90);
+const MAX_FILE_REDIRECTS: usize = 3;
+const SEEN_WITHOUT_FILES_CAP: usize = 64;
 
 struct Slack {
     http: reqwest::Client,
@@ -61,20 +68,33 @@ impl Slack {
     }
 
     async fn api(&self, method: &str, token: &str, body: Value) -> Result<Value, String> {
-        let response = self
-            .http
-            .post(format!("{}/{method}", self.api))
-            .bearer_auth(token)
-            .timeout(Duration::from_secs(20))
-            .json(&body)
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(|err| format!("Slack {method}: {}", err.without_url()))?;
-        let data: Value = response
-            .json()
-            .await
-            .map_err(|err| format!("Slack {method}: {}", err.without_url()))?;
+        let endpoint = format!("{}/{method}", self.api);
+        let request = match method {
+            "files.info" => {
+                let mut url = reqwest::Url::parse(&endpoint).map_err(|_| "Slack API 地址无效")?;
+                let id = body["file"].as_str().ok_or("缺少 Slack 附件 ID")?;
+                url.query_pairs_mut().append_pair("file", id);
+                self.http.get(url)
+            }
+            // Only the upload ticket needs form fields. Completion accepts JSON.
+            "files.getUploadURLExternal" => self.http.post(endpoint).form(&body),
+            _ => self.http.post(endpoint).json(&body),
+        };
+        let response =
+            send_with_rate_limit_retry(request.bearer_auth(token).timeout(Duration::from_secs(20)))
+                .await
+                .and_then(reqwest::Response::error_for_status)
+                .map_err(|err| format!("Slack {method}: {}", err.without_url()))?;
+        let data: Value = response.json().await.map_err(|err| {
+            if method == "files.completeUploadExternal" {
+                super::uncertain_delivery("Slack 附件回执无效")
+            } else {
+                format!("Slack {method}: {}", err.without_url())
+            }
+        })?;
+        if method == "files.completeUploadExternal" && !data["ok"].is_boolean() {
+            return Err(super::uncertain_delivery("Slack 附件回执缺少 ok"));
+        }
         if data["ok"].as_bool() != Some(true) {
             let error = data["error"]
                 .as_str()
@@ -121,9 +141,13 @@ impl Slack {
         channel_id: &str,
         events: &mpsc::UnboundedSender<AdapterEvent>,
     ) -> Result<(), String> {
-        let auth = self.auth().await?;
+        let auth = self.auth().await.map_err(classify_slack_connect_error)?;
         let identity = identity(&auth)?;
-        let mut socket = ws::connect_wss(&self.socket_url().await?).await?;
+        let url = self
+            .socket_url()
+            .await
+            .map_err(classify_slack_connect_error)?;
+        let mut socket = ws::connect_wss(&url).await?;
         run_socket(&mut socket, channel_id, &identity, events).await
     }
 
@@ -137,6 +161,88 @@ impl Slack {
             body["thread_ts"] = json!(thread_ts);
         }
         self.api("chat.postMessage", &self.bot_token, body).await
+    }
+
+    async fn publish_upload(
+        &self,
+        target: &ImOutboundTarget,
+        url: reqwest::Url,
+        id: &str,
+        name: &str,
+        bytes: Vec<u8>,
+        caption: Option<&str>,
+    ) -> Result<(), String> {
+        // The signed upload URL receives only the file. The Web API authenticates the share.
+        let response = UNREDIRECTED_HTTP
+            .get()
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .timeout(IM_MEDIA_UPLOAD_TIMEOUT)
+            .body(bytes)
+            .send()
+            .await
+            .map_err(|err| err.without_url().to_string())?;
+        if !response.status().is_success() {
+            return Err(format!("Slack 附件上传失败 ({})", response.status()));
+        }
+        let mut body = json!({"files":[{"id":id,"title":name}], "channel_id":target.chat_id});
+        if let Some(thread_ts) = &target.thread_id {
+            body["thread_ts"] = json!(thread_ts);
+        }
+        if let Some(caption) = caption.filter(|caption| !caption.trim().is_empty()) {
+            body["initial_comment"] = json!(caption);
+        }
+        let shared = self
+            .api("files.completeUploadExternal", &self.bot_token, body)
+            .await?;
+        if !shared["files"]
+            .as_array()
+            .is_some_and(|files| files.iter().any(|file| file["id"] == id))
+        {
+            return Err(super::uncertain_delivery("Slack 未确认附件已发送"));
+        }
+        Ok(())
+    }
+
+    async fn download_private_file(
+        &self,
+        mut url: reqwest::Url,
+        pending: &ImPendingAttachment,
+        inbox_dir: &Path,
+    ) -> Result<Option<ImInboundAttachment>, String> {
+        let mut redirects = 0usize;
+        let response = loop {
+            let response = send_with_rate_limit_retry(
+                UNREDIRECTED_HTTP
+                    .get()
+                    .get(url.clone())
+                    .bearer_auth(&self.bot_token)
+                    .timeout(IM_MEDIA_DOWNLOAD_TIMEOUT),
+            )
+            .await
+            .map_err(|err| err.without_url().to_string())?;
+            if response.status().is_redirection() && redirects < MAX_FILE_REDIRECTS {
+                let Some(location) = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|value| value.to_str().ok())
+                else {
+                    return Err(format!("Slack 附件下载失败 ({})", response.status()));
+                };
+                let Some(next) = slack_redirect_url(&url, location) else {
+                    return Err("Slack 附件跳转至不受信任的地址".into());
+                };
+                url = next;
+                redirects += 1;
+                continue;
+            }
+            break response;
+        };
+        if !response.status().is_success() {
+            return Err(format!("Slack 附件下载失败 ({})", response.status()));
+        }
+        let bytes = read_response_bytes_limited(response, IM_MAX_ATTACHMENT_BYTES).await?;
+        save_pending_attachment(pending, inbox_dir, &bytes).await
     }
 
     async fn edit(
@@ -169,6 +275,29 @@ fn identity(auth: &Value) -> Result<Identity<'_>, String> {
     })
 }
 
+fn classify_slack_connect_error(err: String) -> String {
+    if [
+        "invalid_auth",
+        "token_revoked",
+        "account_inactive",
+        "not_authed",
+    ]
+    .iter()
+    .any(|code| err.ends_with(code))
+    {
+        fatal_channel_error(err)
+    } else {
+        err
+    }
+}
+
+fn slack_redirect_url(current: &reqwest::Url, location: &str) -> Option<reqwest::Url> {
+    let next = current.join(location).ok()?;
+    let url = platform_https_url(next.as_str())?;
+    let host = url.host_str()?;
+    (host.ends_with(".slack.com") || host.ends_with(".slack-edge.com")).then_some(url)
+}
+
 async fn run_socket<S: AsyncRead + AsyncWrite + Unpin>(
     socket: &mut WebSocketStream<S>,
     channel_id: &str,
@@ -177,46 +306,172 @@ async fn run_socket<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> Result<(), String> {
     let hello_deadline = tokio::time::sleep(Duration::from_secs(15));
     tokio::pin!(hello_deadline);
+    let mut ping_interval = tokio::time::interval(SOCKET_PING_INTERVAL);
+    ping_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    ping_interval.tick().await;
     let mut connected = false;
+    let mut last_activity = Instant::now();
+    // 避免 app_mention 先到达（无 files）导致紧随其后的 message(file_share) 因同 ts 被去重丢附件。
+    let mut seen_without_files: VecDeque<String> = VecDeque::with_capacity(SEEN_WITHOUT_FILES_CAP);
+
     loop {
+        let liveness_deadline = last_activity + SOCKET_LIVENESS_TIMEOUT;
         let frame = tokio::select! {
             _ = &mut hello_deadline, if !connected => return Err("Slack Socket Mode 握手超时".into()),
+            _ = tokio::time::sleep_until(liveness_deadline), if connected => {
+                ws::close_timed(socket).await;
+                return Err("Slack Socket Mode 心跳超时".into());
+            }
+            _ = ping_interval.tick(), if connected => {
+                ws::send_timed(socket, Message::Ping(Vec::new().into()))
+                    .await
+                    .map_err(|_| "Slack Socket Mode 心跳发送失败")?;
+                continue;
+            }
             frame = socket.next() => frame,
         };
         match frame {
             Some(Ok(Message::Text(text))) => {
+                last_activity = Instant::now();
                 let Ok(envelope) = serde_json::from_str::<Value>(&text) else {
                     continue;
                 };
                 if let Some(id) = envelope["envelope_id"].as_str() {
-                    socket
-                        .send(Message::text(json!({"envelope_id": id}).to_string()))
-                        .await
-                        .map_err(|_| "Slack Socket Mode 回执发送失败")?;
+                    ws::send_timed(
+                        socket,
+                        Message::text(json!({"envelope_id": id}).to_string()),
+                    )
+                    .await
+                    .map_err(|_| "Slack Socket Mode 回执发送失败")?;
                 }
                 match envelope["type"].as_str() {
                     Some("hello") if !connected => {
                         connected = true;
+                        last_activity = Instant::now();
                         emit_connected(events, identity.username);
                     }
                     Some("disconnect") => {
-                        let _ = socket.close(None).await;
+                        ws::close_timed(socket).await;
                         return Ok(());
                     }
                     _ => {
-                        if let Some(msg) = inbound(&envelope, channel_id, identity) {
+                        if let Some(mut msg) = inbound(&envelope, channel_id, identity) {
+                            if msg.action_payload.is_none() {
+                                if msg.pending_attachments.is_empty() {
+                                    if !seen_without_files.contains(&msg.platform_message_id) {
+                                        if seen_without_files.len() == SEEN_WITHOUT_FILES_CAP {
+                                            seen_without_files.pop_front();
+                                        }
+                                        seen_without_files
+                                            .push_back(msg.platform_message_id.clone());
+                                    }
+                                } else if let Some(pos) = seen_without_files
+                                    .iter()
+                                    .position(|id| id == &msg.platform_message_id)
+                                {
+                                    seen_without_files.remove(pos);
+                                    msg.platform_message_id =
+                                        format!("{}:files", msg.platform_message_id);
+                                    msg.text.clear();
+                                }
+                            }
                             let _ = events.send(AdapterEvent::Inbound(msg));
                         }
                     }
                 }
             }
             // Tungstenite queues the matching pong when it reads a ping.
-            Some(Ok(Message::Ping(_))) => socket
-                .flush()
-                .await
-                .map_err(|_| "Slack Socket Mode 心跳发送失败")?,
+            Some(Ok(Message::Ping(_))) => {
+                last_activity = Instant::now();
+                ws::flush_timed(socket)
+                    .await
+                    .map_err(|_| "Slack Socket Mode 心跳发送失败")?;
+            }
+            Some(Ok(Message::Pong(_))) => {
+                last_activity = Instant::now();
+            }
             Some(Ok(Message::Close(_))) | None => return Ok(()),
             Some(Err(_)) => return Err("Slack Socket Mode 连接中断".into()),
+            _ => {
+                last_activity = Instant::now();
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct SlackText {
+    body: String,
+    direct: bool,
+    broadcast: bool,
+    literal_text: bool,
+}
+
+impl SlackText {
+    fn only_user_tags(&self) -> bool {
+        // Rich-text literals that resemble a user tag are still text.
+        static USER_TAGS: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| regex::Regex::new(r"^(?:<@[A-Z0-9]+>\s*)+$").unwrap());
+        self.direct && !self.literal_text && USER_TAGS.is_match(self.body.trim())
+    }
+
+    fn from_event(event: &Value, bot_id: &str) -> Self {
+        if let Some(raw) = event["text"].as_str().filter(|s| !s.trim().is_empty()) {
+            let mention = format!("<@{bot_id}>");
+            return Self {
+                body: raw.replace(&mention, ""),
+                direct: raw.contains(&mention),
+                broadcast: ["<!channel>", "<!here>", "<!everyone>"]
+                    .iter()
+                    .any(|tag| raw.contains(tag)),
+                literal_text: false,
+            };
+        }
+        // Slack can deliver rich_text alone. Only actual user elements count as mentions.
+        let mut result = Self::default();
+        for block in event["blocks"].as_array().into_iter().flatten() {
+            if block["type"] == "rich_text" {
+                result.append(block, bot_id);
+            }
+        }
+        result
+    }
+
+    fn append(&mut self, element: &Value, bot_id: &str) {
+        let kind = element["type"].as_str().unwrap_or_default();
+        let value = |key: &str| element[key].as_str().unwrap_or_default();
+        match kind {
+            "rich_text"
+            | "rich_text_list"
+            | "rich_text_section"
+            | "rich_text_preformatted"
+            | "rich_text_quote" => {
+                for child in element["elements"].as_array().into_iter().flatten() {
+                    self.append(child, bot_id);
+                }
+                if !matches!(kind, "rich_text" | "rich_text_list") {
+                    self.body.push('\n');
+                }
+            }
+            "text" => {
+                let text = value("text");
+                self.literal_text |= !text.trim().is_empty();
+                self.body.push_str(text);
+            }
+            "user" if value("user_id") == bot_id => self.direct = true,
+            "user" => self.body.push_str(&format!("<@{}>", value("user_id"))),
+            "channel" => self.body.push_str(&format!("<#{}>", value("channel_id"))),
+            "broadcast" => {
+                let range = value("range");
+                self.broadcast |= matches!(range, "here" | "everyone" | "channel");
+                self.body.push_str(&format!("<!{range}>"));
+            }
+            "emoji" => self.body.push_str(&format!(":{}:", value("name"))),
+            "link" if !value("text").is_empty() => {
+                self.body
+                    .push_str(&format!("<{}|{}>", value("url"), value("text")))
+            }
+            "link" => self.body.push_str(value("url")),
             _ => {}
         }
     }
@@ -247,35 +502,23 @@ fn inbound(
                 let is_group = event["channel_type"]
                     .as_str()
                     .map_or(!chat.starts_with('D'), |kind| kind != "im");
-                let mention = format!("<@{}>", identity.user_id);
-                let raw = event["text"].as_str().unwrap_or_default();
-                let mentioned = !is_group || kind == "app_mention" || raw.contains(&mention);
-                let at_all = ["<!channel>", "<!here>", "<!everyone>"]
-                    .iter()
-                    .any(|tag| raw.contains(tag));
+                let parsed = SlackText::from_event(event, identity.user_id);
+                let mentioned = !is_group || kind == "app_mention" || parsed.direct;
                 let files = event["files"]
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .filter_map(|file| {
-                        let url = file["url_private_download"]
-                            .as_str()
-                            .and_then(slack_file_url)
-                            .or_else(|| file["url_private"].as_str().and_then(slack_file_url))?;
-                        Some(ImPendingAttachment {
-                            file_name: file["name"]
-                                .as_str()
-                                .unwrap_or("slack-attachment")
-                                .to_owned(),
-                            mime_type: file["mimetype"].as_str().map(str::to_owned),
-                            url_or_key: url.to_string(),
-                            aes_key: None,
-                            kind: "file".into(),
-                            extra: Value::Null,
-                        })
-                    })
+                    .filter_map(slack_attachment)
                     .collect::<Vec<_>>();
-                let text = raw.replace(&mention, "").trim().to_owned();
+                let text = if is_group
+                    && files.is_empty()
+                    && event["attachments"].as_array().is_none_or(Vec::is_empty)
+                    && parsed.only_user_tags()
+                {
+                    String::new()
+                } else {
+                    parsed.body.trim().to_owned()
+                };
                 if text.is_empty() && files.is_empty() && !(is_group && mentioned) {
                     return None;
                 }
@@ -289,7 +532,7 @@ fn inbound(
                     is_group,
                     text,
                     mentioned,
-                    at_all,
+                    parsed.broadcast,
                     files,
                     None,
                 )
@@ -360,6 +603,42 @@ fn inbound(
     })
 }
 
+fn slack_attachment(file: &Value) -> Option<ImPendingAttachment> {
+    let url = file["url_private_download"]
+        .as_str()
+        .and_then(slack_file_url)
+        .or_else(|| file["url_private"].as_str().and_then(slack_file_url));
+    let (url_or_key, extra) = if let Some(url) = url {
+        (url.to_string(), Value::Null)
+    } else if file["file_access"] == "check_file_info" {
+        // Slack Connect may initially disclose only a file ID. Resolve it
+        // after admission, with the same URL checks as a regular attachment.
+        let id = file["id"]
+            .as_str()
+            .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()))?;
+        (id.to_owned(), file["file_access"].clone())
+    } else {
+        return None;
+    };
+    Some(ImPendingAttachment {
+        file_name: file["name"]
+            .as_str()
+            .filter(|name| !name.trim().is_empty())
+            .or_else(|| {
+                file["title"]
+                    .as_str()
+                    .filter(|title| !title.trim().is_empty())
+            })
+            .unwrap_or("slack-attachment")
+            .to_owned(),
+        mime_type: file["mimetype"].as_str().map(str::to_owned),
+        url_or_key,
+        aes_key: None,
+        kind: "file".into(),
+        extra,
+    })
+}
+
 fn slack_file_url(raw: &str) -> Option<reqwest::Url> {
     let url = platform_https_url(raw)?;
     let host = url.host_str()?;
@@ -403,7 +682,7 @@ impl ImOutboundClient for Slack {
             Ok(Some(StreamHandle {
                 platform_id: ts.to_owned(),
                 draft_id: 0,
-                used_fallback_message: false,
+                ..Default::default()
             }))
         })
     }
@@ -506,20 +785,26 @@ impl ImOutboundClient for Slack {
         inbox_dir: &'a Path,
     ) -> BoxFuture<'a, Result<Option<ImInboundAttachment>, String>> {
         Box::pin(async move {
+            let resolved;
+            let pending = if pending.extra == "check_file_info" {
+                let data = self
+                    .api(
+                        "files.info",
+                        &self.bot_token,
+                        json!({"file": pending.url_or_key}),
+                    )
+                    .await?;
+                let file = &data["file"];
+                if file["id"].as_str() != Some(pending.url_or_key.as_str()) {
+                    return Err("Slack 返回的附件 ID 不匹配".into());
+                }
+                resolved = slack_attachment(file).ok_or("无效的 Slack 附件地址")?;
+                &resolved
+            } else {
+                pending
+            };
             let url = slack_file_url(&pending.url_or_key).ok_or("无效的 Slack 附件地址")?;
-            let response = UNREDIRECTED_HTTP
-                .get()
-                .get(url)
-                .bearer_auth(&self.bot_token)
-                .timeout(Duration::from_secs(30))
-                .send()
-                .await
-                .map_err(|err| err.without_url().to_string())?;
-            if !response.status().is_success() {
-                return Err(format!("Slack 附件下载失败 ({})", response.status()));
-            }
-            let bytes = read_response_bytes_limited(response, IM_MAX_ATTACHMENT_BYTES).await?;
-            save_pending_attachment(pending, inbox_dir, &bytes).await
+            self.download_private_file(url, pending, inbox_dir).await
         })
     }
 
@@ -546,30 +831,12 @@ impl ImOutboundClient for Slack {
                 .as_str()
                 .and_then(slack_file_url)
                 .ok_or("Slack 未返回有效的文件上传地址")?;
-            let id = upload["file_id"].as_str().ok_or("Slack 未返回文件 ID")?;
-            let response = UNREDIRECTED_HTTP
-                .get()
-                .post(url)
-                .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-                .timeout(Duration::from_secs(60))
-                .body(bytes)
-                .send()
+            let id = upload["file_id"]
+                .as_str()
+                .filter(|id| !id.trim().is_empty())
+                .ok_or("Slack 未返回文件 ID")?;
+            self.publish_upload(target, url, id, name, bytes, caption)
                 .await
-                .map_err(|err| err.without_url().to_string())?;
-            if !response.status().is_success() {
-                return Err(format!("Slack 附件上传失败 ({})", response.status()));
-            }
-            let mut body =
-                json!({"files": [{"id": id, "title": name}], "channel_id": target.chat_id});
-            if let Some(thread_ts) = &target.thread_id {
-                body["thread_ts"] = json!(thread_ts);
-            }
-            if let Some(caption) = caption.filter(|caption| !caption.is_empty()) {
-                body["initial_comment"] = json!(caption);
-            }
-            self.api("files.completeUploadExternal", &self.bot_token, body)
-                .await?;
-            Ok(())
         })
     }
 }
@@ -597,9 +864,293 @@ pub(super) async fn test_connection(
 
 #[cfg(test)]
 mod tests {
+    const PNG: &[u8] = include_bytes!("../../../icons/32x32.png");
+
     use axum::{extract::State, http::HeaderMap, routing::post, Json, Router};
+    use futures::SinkExt;
 
     use super::*;
+
+    #[tokio::test]
+    async fn slack_private_downloads_use_bearer_and_reject_the_login_page_and_redirect() {
+        use axum::routing::get;
+        let base = super::super::mock_http(
+            Router::new()
+                .route(
+                    "/original",
+                    get(|headers: HeaderMap| async move {
+                        assert_eq!(headers["authorization"], "Bearer test-token");
+                        PNG
+                    }),
+                )
+                .route(
+                    "/login",
+                    get(|| async { "<!doctype html><body>Log in</body>" }),
+                )
+                .route(
+                    "/redirect",
+                    get(|| async { axum::response::Redirect::temporary("/original") }),
+                ),
+        )
+        .await;
+        let client = Slack::new(
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+            &ImChannelSecrets {
+                bot_token: Some("test-token".into()),
+                ..Default::default()
+            },
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let pending = slack_attachment(&json!({
+            "title":"原图","mimetype":"image/png",
+            "url_private_download":"https://files.slack.com/original",
+            "url_private":"https://files.slack.com/login"
+        }))
+        .unwrap();
+        let original = slack_file_url(&pending.url_or_key).unwrap();
+        let saved = client
+            .download_private_file(base.join(original.path()).unwrap(), &pending, dir.path())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.file_name, "原图.png");
+        assert_eq!(std::fs::read(saved.local_path).unwrap(), PNG);
+        for path in ["login", "redirect"] {
+            assert!(client
+                .download_private_file(base.join(path).unwrap(), &pending, dir.path())
+                .await
+                .is_err());
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn slack_connect_files_wait_for_admission_then_fetch_trusted_metadata() {
+        let identity = Identity {
+            user_id: "UBOT",
+            bot_id: None,
+            username: "bot",
+        };
+        let envelope = json!({"type":"events_api","payload":{"event":{
+            "type":"message","subtype":"file_share","ts":"2.01","user":"U1",
+            "channel":"D1","channel_type":"im",
+            "files":[{"id":"F123","mode":"file_access","file_access":"check_file_info"}]
+        }}});
+        let message = inbound(&envelope, "channel", &identity)
+            .expect("file-only messages must reach admission");
+        let [file] = message.pending_attachments.as_slice() else {
+            panic!("missing Slack Connect file")
+        };
+        assert_eq!(file.url_or_key, "F123");
+        let (tx, mut requests) = mpsc::unbounded_channel();
+        let api = super::super::mock_http(Router::new().route(
+            "/files.info",
+            axum::routing::get(move |headers: HeaderMap, uri: axum::http::Uri| async move {
+                tx.send((headers, uri)).unwrap();
+                Json(json!({"ok":true,"file":{
+                    "id":"F123","name":"report.pdf","mimetype":"application/pdf",
+                    "url_private_download":"https://files.slack.com.evil.example/report.pdf"
+                }}))
+            }),
+        ))
+        .await;
+        let mut client = Slack::new(
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+            &ImChannelSecrets {
+                bot_token: Some("test-token".into()),
+                ..Default::default()
+            },
+        );
+        client.api = api.as_str().trim_end_matches('/').into();
+        let inbox = tempfile::tempdir().unwrap();
+        assert!(client
+            .download_pending_attachment(file, inbox.path())
+            .await
+            .is_err());
+        let (headers, uri) = requests.try_recv().unwrap();
+        assert_eq!(headers["authorization"], "Bearer test-token");
+        assert_eq!(uri.query(), Some("file=F123"));
+        assert!(requests.try_recv().is_err());
+        assert!(inbox.path().read_dir().unwrap().next().is_none());
+    }
+
+    #[tokio::test]
+    async fn slack_upload_ticket_uses_form_fields_and_preserves_the_server_error() {
+        let (tx, mut requests) = mpsc::unbounded_channel();
+        let api = super::super::mock_http(Router::new().route(
+            "/files.getUploadURLExternal",
+            post(move |headers: HeaderMap, body: String| async move {
+                tx.send((headers, body)).unwrap();
+                Json(json!({"ok":false, "error":"file_uploads_disabled"}))
+            }),
+        ))
+        .await;
+        let mut client = Slack::new(
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+            &ImChannelSecrets {
+                bot_token: Some("test-token".into()),
+                ..Default::default()
+            },
+        );
+        client.api = api.as_str().trim_end_matches('/').into();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("图 + &.png");
+        std::fs::write(&path, b"12345").unwrap();
+        let target = ImOutboundTarget {
+            chat_id: "C1".into(),
+            thread_id: Some("2.01".into()),
+            is_group: true,
+            reply_to_message_id: None,
+            reply_token: None,
+        };
+        let err = client
+            .send_media_file(&target, &path, None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("file_uploads_disabled"));
+        let (headers, body) = requests.try_recv().unwrap();
+        assert_eq!(headers["authorization"], "Bearer test-token");
+        assert_eq!(headers["content-type"], "application/x-www-form-urlencoded");
+        assert_eq!(body, "filename=%E5%9B%BE+%2B+%26.png&length=5");
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn slack_upload_posts_bytes_then_shares_in_thread_and_checks_the_file_id() {
+        let api = super::super::mock_http(
+            Router::new()
+                .route(
+                    "/upload",
+                    post(|headers: HeaderMap, bytes: axum::body::Bytes| async move {
+                        assert!(!headers.contains_key("authorization"));
+                        assert_eq!(headers["content-type"], "application/octet-stream");
+                        assert_eq!(bytes.as_ref(), PNG);
+                        format!("OK - {}", PNG.len())
+                    }),
+                )
+                .route(
+                    "/files.completeUploadExternal",
+                    post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                        assert_eq!(headers["authorization"], "Bearer test-token");
+                        assert_eq!(body["channel_id"], "C1");
+                        assert_eq!(body["thread_ts"], "2.01");
+                        assert_eq!(body["initial_comment"], "caption");
+                        assert_eq!(body["files"][0]["title"], "图 + &.png");
+                        if body["files"][0]["id"] == "denied" {
+                            return Json(json!({"ok":false, "error":"channel_not_found"}));
+                        }
+                        Json(json!({"ok":true,"files":[{"id":"F1"}]}))
+                    }),
+                ),
+        )
+        .await;
+        let mut client = Slack::new(
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+            &ImChannelSecrets {
+                bot_token: Some("test-token".into()),
+                ..Default::default()
+            },
+        );
+        client.api = api.as_str().trim_end_matches('/').into();
+        let target = ImOutboundTarget {
+            chat_id: "C1".into(),
+            thread_id: Some("2.01".into()),
+            is_group: true,
+            reply_to_message_id: Some("child".into()),
+            reply_token: None,
+        };
+        for (id, expected) in [
+            ("F1", None),
+            ("other", Some("未确认")),
+            ("denied", Some("channel_not_found")),
+        ] {
+            let result = client
+                .publish_upload(
+                    &target,
+                    api.join("upload").unwrap(),
+                    id,
+                    "图 + &.png",
+                    PNG.to_vec(),
+                    Some("caption"),
+                )
+                .await;
+            match expected {
+                None => result.unwrap(),
+                Some(reason) => {
+                    let error = result.unwrap_err();
+                    assert!(error.contains(reason));
+                    assert_eq!(super::super::is_uncertain_delivery(&error), id == "other");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn slack_multiple_addresses_wait_only_without_content_or_file() {
+        let identity = Identity {
+            user_id: "UBOT",
+            bot_id: None,
+            username: "bot",
+        };
+        let mut envelope = json!({"type":"events_api","payload":{"event":{
+            "type":"message","ts":"2.01","user":"U1","channel":"C1","text":"<@U2> <@UBOT>"
+        }}});
+        let parse = |event: &Value| inbound(event, "channel", &identity).unwrap();
+        let empty = parse(&envelope);
+        assert!(empty.mentioned_bot && empty.text.is_empty());
+        envelope["payload"]["event"]["text"] = json!("<@UBOT> <@U2> 看看");
+        assert_eq!(parse(&envelope).text, "<@U2> 看看");
+        envelope["payload"]["event"]["text"] = json!("<@UBOT> <@U2>");
+        envelope["payload"]["event"]["files"] =
+            json!([{"url_private":"https://files.slack.com/report.pdf"}]);
+        assert_eq!(parse(&envelope).text, "<@U2>");
+        let event = &mut envelope["payload"]["event"];
+        event["files"] = json!([]);
+        event["text"] = Value::Null;
+        event["blocks"] = json!([{"type":"rich_text","elements":[
+            {"type":"user","user_id":"UBOT"},{"type":"user","user_id":"U2"}
+        ]}]);
+        assert!(parse(&envelope).text.is_empty());
+        envelope["payload"]["event"]["blocks"][0]["elements"][1] =
+            json!({"type":"text","text":"<@U2>"});
+        assert_eq!(parse(&envelope).text, "<@U2>");
+    }
+
+    #[test]
+    fn slack_rich_text_preserves_mentions_and_text_when_fallback_is_empty() {
+        let identity = Identity {
+            user_id: "UBOT",
+            bot_id: None,
+            username: "bot",
+        };
+        let mut event = json!({"type":"events_api", "payload":{"event":{
+            "type":"message","ts":"123.1","channel":"C1","user":"U1","text":"",
+            "blocks":[{"type":"rich_text","elements":[
+                {"type":"rich_text_section","elements":[
+                    {"type":"user","user_id":"U2"},
+                    {"type":"text","text":" 和 "},
+                    {"type":"user","user_id":"UBOT"},
+                    {"type":"text","text":" 请看"}
+                ]},
+                {"type":"rich_text_section","elements":[{"type":"link","url":"https://example.org"}]}
+            ]}]
+        }}});
+        let msg = inbound(&event, "channel", &identity).unwrap();
+        assert!(msg.mentioned_bot);
+        assert!(msg.text.contains("<@U2>") && msg.text.contains("请看"));
+        assert!(msg.text.ends_with("https://example.org"));
+        assert!(!msg.text.contains("UBOT"));
+        event["payload"]["event"]["text"] = json!("<@UBOT> once");
+        assert_eq!(inbound(&event, "channel", &identity).unwrap().text, "once");
+
+        event["payload"]["event"]["text"] = Value::Null;
+        event["payload"]["event"]["blocks"][0]["elements"] = json!([
+            {"type":"rich_text_preformatted","elements":[{"type":"text","text":"<@UBOT> <!here>"}]}
+        ]);
+        let literal = inbound(&event, "channel", &identity).unwrap();
+        assert!(!literal.mentioned_bot && !literal.is_at_all);
+        assert_eq!(literal.text, "<@UBOT> <!here>");
+    }
 
     #[tokio::test]
     async fn socket_acknowledges_all_envelopes_and_routes_messages_and_actions() {
@@ -837,5 +1388,83 @@ mod tests {
         assert_eq!(approval["thread_ts"], "20.02");
         assert_eq!(approval["blocks"][1]["elements"][0]["value"], "approve:abc");
         assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn slack_redirect_url_allows_only_trusted_https_slack_hosts() {
+        let current = reqwest::Url::parse("https://files.slack.com/files-pri/T1/a.png").unwrap();
+        assert_eq!(
+            slack_redirect_url(
+                &current,
+                "https://files-origin.slack.com/files-pri/T1/a.png"
+            )
+            .unwrap()
+            .as_str(),
+            "https://files-origin.slack.com/files-pri/T1/a.png"
+        );
+        assert_eq!(
+            slack_redirect_url(&current, "/files-pri/T1/b.png")
+                .unwrap()
+                .as_str(),
+            "https://files.slack.com/files-pri/T1/b.png"
+        );
+        assert!(slack_redirect_url(&current, "https://files.slack-edge.com/x.png").is_some());
+        assert!(slack_redirect_url(&current, "http://files-origin.slack.com/x.png").is_none());
+        assert!(slack_redirect_url(&current, "https://evil.example/x.png").is_none());
+    }
+
+    #[tokio::test]
+    async fn app_mention_followed_by_file_share_keeps_attachments_under_distinct_dedup_key() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            socket
+                .send(Message::text(r#"{"type":"hello"}"#))
+                .await
+                .unwrap();
+            for fixture in [
+                json!({"type": "events_api", "envelope_id": "e1", "payload": {"event": {
+                    "type": "app_mention", "ts": "9.01", "user": "U1", "channel": "C1",
+                    "text": "<@UBOT> 帮我看图"
+                }}}),
+                json!({"type": "events_api", "envelope_id": "e2", "payload": {"event": {
+                    "type": "message", "subtype": "file_share", "ts": "9.01", "user": "U1",
+                    "channel": "C1", "channel_type": "channel", "text": "<@UBOT> 帮我看图",
+                    "files": [{"name": "chart.png", "mimetype": "image/png", "url_private_download": "https://files.slack.com/chart.png"}]
+                }}}),
+                json!({"type": "disconnect", "envelope_id": "e3"}),
+            ] {
+                socket
+                    .send(Message::text(fixture.to_string()))
+                    .await
+                    .unwrap();
+                let _ = socket.next().await;
+            }
+        });
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        let identity = Identity {
+            user_id: "UBOT",
+            bot_id: Some("BBOT"),
+            username: "kivio",
+        };
+        run_socket(&mut socket, "channel", &identity, &events)
+            .await
+            .unwrap();
+        server.await.unwrap();
+        let _connected = rx.try_recv().unwrap();
+        let AdapterEvent::Inbound(first) = rx.try_recv().unwrap() else {
+            panic!("expected mention");
+        };
+        let AdapterEvent::Inbound(second) = rx.try_recv().unwrap() else {
+            panic!("expected file_share companion");
+        };
+        assert_eq!(first.platform_message_id, "C1:9.01");
+        assert_eq!(first.text, "帮我看图");
+        assert_eq!(second.platform_message_id, "C1:9.01:files");
+        assert!(second.text.is_empty());
+        assert_eq!(second.pending_attachments.len(), 1);
     }
 }

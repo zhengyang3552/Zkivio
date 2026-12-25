@@ -3,7 +3,7 @@ use crate::{settings::ModelProvider, state::AppState};
 use crate::chat::agent::{
     events::RetryStatus,
     history::request_from_history,
-    provider_runtime::{ModelCall, ModelDelivery, ModelOutputSink, ModelRuntime, ProviderFuture},
+    provider_runtime::{ModelCall, ModelOutputSink, ModelRuntime, ProviderFuture},
 };
 
 use super::{stream_with_chat_provider, GenerateOutput, ModelError};
@@ -36,7 +36,6 @@ impl ModelRuntime for AppAgentModel<'_> {
     ) -> ProviderFuture<'a, Result<GenerateOutput, ModelError>> {
         Box::pin(async move {
             sink.request_started(&call);
-            let streamed = call.delivery == ModelDelivery::Streamed;
             let request = request_from_history(
                 &call.history,
                 &call.model,
@@ -44,16 +43,8 @@ impl ModelRuntime for AppAgentModel<'_> {
                 call.options,
                 call.metadata,
             );
-            if !streamed {
-                return stream_with_chat_provider(
-                    self.state,
-                    self.provider,
-                    self.retry_attempts,
-                    request,
-                    sink,
-                )
-                .await;
-            }
+            // Collected summaries use SSE too. A dropped stream shares the same
+            // transport budget as a failed HTTP attempt, including during compaction.
             crate::api::with_retry_budget(self.retry_attempts, async {
                 let budget = crate::api::RetryBudget::current_or_new(self.retry_attempts);
                 loop {

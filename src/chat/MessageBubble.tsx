@@ -1,5 +1,7 @@
+import { environmentReadScope, subscribeReadScope } from '../api/environmentView'
+import { resolveSignedEnvironmentAssetUrl } from '../environment-runtime/public/index'
 import { requestDockPreview } from './dock/dockPreview'
-import { Fragment, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from 'react'
+import { Fragment, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactElement, type ReactNode } from 'react'
 import {
   AlertCircle,
   ArrowUpRight,
@@ -41,6 +43,8 @@ import { findPluginMentions, useComposerPlugins, type ComposerPluginItem } from 
 import { PluginEntityIcon } from './PluginEntityIcon'
 import { record } from '../api/subagents'
 import { copyToClipboard } from '../utils/clipboard'
+import type { ForkConversationOptions } from './api'
+import { ForkMessageButton } from './ForkMessageButton'
 import { messageBodySegments } from './messageBody'
 import { AssistantMessageMeta } from './AssistantMessageMeta'
 import { TurnChangesCard } from './TurnChangesCard'
@@ -159,7 +163,7 @@ interface MessageBubbleProps {
   onRegenerateMessage?: (messageId: string, newContent?: string) => Promise<void>
   onReplyWithModel?: (messageId: string, providerId: string, model: string) => Promise<void>
   replyOccupiedModels?: ModelRef[]
-  onForkMessage?: (messageId: string) => Promise<void>
+  onForkMessage?: (messageId: string, options?: ForkConversationOptions) => Promise<void>
   /** 一键 rewind：截掉这条提问及其之后的消息，原文回输入框（仅 user 气泡）。 */
   onRewindMessage?: (messageId: string) => Promise<void>
   onDeleteMessage?: (messageId: string) => Promise<void>
@@ -388,6 +392,41 @@ function GeneratedImageArtifacts({
   )
 }
 
+type HistoryPageProps = {
+  conversationId: string
+  reference: NonNullable<ReturnType<typeof htmlRenderReferenceFromToolCall>>
+}
+
+function HistoryPage(props: HistoryPageProps) {
+  const scope = useSyncExternalStore(subscribeReadScope, environmentReadScope)
+  return <HistoryPageFrame key={scope} {...props} />
+}
+
+function HistoryPageFrame({ conversationId, reference }: HistoryPageProps) {
+  const t = useT()
+  const onSendPrompt = useContext(MessagePromptSenderContext)
+  // null is an invalid reference. Only a validated path awaiting a signature
+  // returns the empty string from the desktop / web bridge.
+  const [src, setSrc] = useState(() => api.htmlRenderUrl(conversationId, reference.attachmentId))
+  useEffect(() => {
+    if (src !== '') return
+    let current = true
+    void resolveSignedEnvironmentAssetUrl('render/' + conversationId + '/' + reference.attachmentId, { protocol: 'kivio-preview' })
+      .then(url => { if (current) setSrc(url || null) })
+      .catch(() => { if (current) setSrc(null) })
+    return () => { current = false }
+  }, [src, conversationId, reference.attachmentId])
+  if (src === '') return <div aria-busy="true" style={{ height: reference.height }} />
+  if (!src) return <div role="status" className="my-3 text-[13px] text-[var(--text-muted)]">{t.chatMsgPageUnavailable}</div>
+  return <TimelineHtmlPage key={src} sizeKey={src} initialHeight={reference.height}>
+    <HtmlFrame published src={src} title={reference.title} initialHeight={reference.height}
+      onSendPrompt={onSendPrompt}
+      onOpenInBrowser={(themeCss) => void api.openHtmlRender(conversationId, reference.attachmentId, themeCss)
+        .catch((error) => notifyError(`${t.chatMsgOpenPageFailed}${String(error)}`))}
+      fallback={<div className="my-3 text-[13px] text-[var(--text-muted)]" role="status">{t.chatMsgPageUnavailable}</div>} />
+  </TimelineHtmlPage>
+}
+
 function ToolPresentationBlock({
   toolCall,
   artifacts,
@@ -405,15 +444,8 @@ function ToolPresentationBlock({
   if (structured && typeof structured === 'object' && 'type' in structured && structured.type === 'html_render') {
     const reference = htmlRenderReferenceFromToolCall(toolCall)
     if (!reference || !conversationId) return null
-    const src = api.htmlRenderUrl(conversationId, reference.attachmentId)
-    if (!src) return null
-    return <TimelineHtmlPage key={src} sizeKey={src} initialHeight={reference.height}>
-      <HtmlFrame published src={src} title={reference.title} initialHeight={reference.height}
-        onSendPrompt={onSendPrompt}
-        onOpenInBrowser={(themeCss) => void api.openHtmlRender(conversationId, reference.attachmentId, themeCss)
-          .catch((error) => notifyError(`${t.chatMsgOpenPageFailed}${String(error)}`))}
-        fallback={<div className="my-3 text-[13px] text-[var(--text-muted)]" role="status">{t.chatMsgPageUnavailable}</div>} />
-    </TimelineHtmlPage>
+    return <HistoryPage key={JSON.stringify([conversationId, reference.attachmentId])}
+      conversationId={conversationId} reference={reference} />
   }
   const mcpApp = mcpAppReferenceFromToolCall(toolCall)
   if (mcpApp && conversationId && toolCall.id) {
@@ -2631,7 +2663,7 @@ function MessageBubbleComponent({
           )}
           {hasText && (
             <div
-              className="msg-hover-reveal flex items-center gap-0.5 pr-0.5 opacity-0 transition-opacity duration-[var(--kv-dur-fast)] ease-[var(--kv-ease-out)] [will-change:opacity] focus-within:opacity-100"
+              className="msg-hover-reveal flex items-center gap-0.5 pr-0.5 opacity-0 transition-opacity duration-[var(--kv-dur-fast)] ease-[var(--kv-ease-out)] [will-change:opacity] focus-within:opacity-100 has-[[aria-expanded='true']]:opacity-100"
             >
               <IconButton
                 size="xs"
@@ -2651,14 +2683,11 @@ function MessageBubbleComponent({
                 </IconButton>
               )}
               {onForkMessage && (
-                <IconButton
-                  size="xs"
-                  onClick={() => void onForkMessage(message.id)}
-                  label={t.chatMessageFork}
-                  title={t.chatMessageForkHint}
-                >
-                  <GitBranch size={13} strokeWidth={2} />
-                </IconButton>
+                <ForkMessageButton
+                  onFork={(options) => {
+                    void (options ? onForkMessage(message.id, options) : onForkMessage(message.id))
+                  }}
+                />
               )}
             </div>
           )}
@@ -2859,8 +2888,8 @@ function MessageBubbleComponent({
             replyOccupiedModels={replyOccupiedModels}
             onFork={
               onForkMessage
-                ? () => {
-                    void onForkMessage(message.id)
+                ? (options) => {
+                    void (options ? onForkMessage(message.id, options) : onForkMessage(message.id))
                   }
                 : undefined
             }

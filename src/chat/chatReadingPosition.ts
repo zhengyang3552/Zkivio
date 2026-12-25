@@ -1,3 +1,5 @@
+import { environmentReadScope } from '../api/environmentView'
+
 /** Short-lived reading intent. Geometry is resolved by MessageList against its
  * current rows; a saved pixel offset is only a fallback when the row is gone. */
 export interface ChatReadingPosition {
@@ -96,17 +98,26 @@ export function resolveChatReadingBlock(row: HTMLElement, block: ChatReadingBloc
 const MAX_POSITIONS = 24
 const positions = new Map<string, ChatReadingPosition>()
 
-export function rememberChatReadingPosition(conversationId: string, position: ChatReadingPosition): void {
-  positions.delete(conversationId)
-  positions.set(conversationId, position)
+// Capture the scope with the rendered rows. Cleanup may run after switching hosts.
+export function readingPositionKey(conversationId: string, scope: number): string {
+  return `${scope}:${conversationId}`
+}
+
+export function rememberChatReadingPosition(
+  conversationId: string, position: ChatReadingPosition, scope = environmentReadScope(),
+): void {
+  const key = readingPositionKey(conversationId, scope)
+  positions.delete(key)
+  positions.set(key, position)
   if (positions.size > MAX_POSITIONS) positions.delete(positions.keys().next().value!)
 }
 
-export function recallChatReadingPosition(conversationId: string): ChatReadingPosition | null {
-  const position = positions.get(conversationId)
+export function recallChatReadingPosition(conversationId: string, scope = environmentReadScope()): ChatReadingPosition | null {
+  const key = readingPositionKey(conversationId, scope)
+  const position = positions.get(key)
   if (!position) return null
-  positions.delete(conversationId)
-  positions.set(conversationId, position)
+  positions.delete(key)
+  positions.set(key, position)
   return position
 }
 
@@ -115,8 +126,8 @@ export function readingGroupRowKey(groupId: string): string {
   return `group-${groupId}`
 }
 
-export function forgetChatReadingPosition(conversationId: string): void {
-  positions.delete(conversationId)
+export function forgetChatReadingPosition(conversationId: string, scope = environmentReadScope()): void {
+  positions.delete(readingPositionKey(conversationId, scope))
 }
 
 export function clearChatReadingPositions(): void {

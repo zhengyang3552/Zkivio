@@ -165,6 +165,38 @@ export function measureChatSurface(
   }
 }
 
+// One active navigation per window. IDs are used only to match the commit,
+// never copied to samples. Navigation can remount the entire editor.
+export function createDeviceNavigationProbe() {
+  type Target = { environmentId: string; kind: string; id: string }
+  let pending: { target: Target; shell?: () => void; content: () => void; started: number } | undefined
+  return {
+    begin(target: Target) {
+      pending = undefined
+      if (!probeEnabled() || (target.kind !== 'conversation' && target.kind !== 'project')) return
+      pending = {
+        target: { environmentId: target.environmentId, kind: target.kind, id: target.id },
+        shell: measureChatSurface('device-editor-commit', null, target.kind),
+        content: measureChatSurface('device-content-commit', null, target.kind),
+        started: performance.now(),
+      }
+    },
+    commit(environmentId: string, conversationId?: string, projectId?: string) {
+      if (!pending) return
+      const { target } = pending
+      if (target.environmentId !== environmentId || performance.now() - pending.started > 30_000) {
+        pending = undefined
+        return
+      }
+      pending.shell?.()
+      pending.shell = undefined
+      if (target.id !== (target.kind === 'project' ? projectId : conversationId)) return
+      pending.content()
+      pending = undefined
+    },
+  }
+}
+
 export function resetChatPerfProbeForTests(): void {
   buckets.clear()
   reportBuckets.clear()

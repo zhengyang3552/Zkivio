@@ -797,7 +797,6 @@ export function BotRuntimeFields({
 
   const builtinCatalog = useBuiltinModelCatalog(
     usesBuiltin ? (value.providerId ?? '') : '',
-    usesBuiltin ? (value.model ?? '') : '',
   )
 
   const handleThinkingConverge = useCallback(

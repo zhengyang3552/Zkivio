@@ -1243,6 +1243,8 @@ pub(super) async fn transfer(
         thread,
         anchor,
         None,
+        None,
+        None,
     )
     .await?;
     let new_id = result["conversation"]["id"].as_str().ok_or_else(|| {

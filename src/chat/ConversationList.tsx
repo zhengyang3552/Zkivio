@@ -2,6 +2,7 @@ import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState, useS
 import {
   Archive,
   Check,
+  ChevronRight,
   Clock,
   GitBranch,
   GitFork,
@@ -13,8 +14,10 @@ import {
   Moon,
   Pin,
 } from 'lucide-react'
-import type { DeviceThread } from './useSidebarDevices'
-import { DeviceThreadLink, type NavigateDevice } from './SidebarDevices'
+import { useSidebarDisclosure, type DeviceThread } from './useSidebarDevices'
+import type { DeviceDirectory } from './DeviceWorkbenchData'
+import { DeviceThreadLink, SidebarDeviceGlyph, type NavigateDevice } from './SidebarDevices'
+import { buildForkGroups, type ForkConversationGroup } from './forkTree'
 import type { ChatProject, ChatSet, ConversationListItem } from './types'
 import { i18n, type I18n, type Lang } from '../components/i18n'
 import { AgentIcon } from '../components/AgentIcon'
@@ -120,6 +123,8 @@ function conversationFolderLabel(
 
 /** 归档退场：比 `--kv-dur-fast`（150ms）略长，给 transitionend 漏触发时兜底卸行。 */
 const ARCHIVE_EXIT_MS = 240
+/** 单条主对话展开时默认展示的分支上限，超出后提供「展开全部」。 */
+const FORK_CHILD_PREVIEW_LIMIT = 5
 
 function setTitleScrollDuration(event: React.AnimationEvent<HTMLSpanElement>) {
   if (event.animationName !== 'kv-conv-title-scroll' || !(event.target instanceof HTMLElement)) return
@@ -142,6 +147,7 @@ type ExitingRow = {
 }
 
 interface ConversationListProps {
+  activeDevice?: Pick<DeviceDirectory, 'environmentId' | 'label' | 'online'>
   deviceThreads?: readonly DeviceThread[]
   onNavigateDevice?: NavigateDevice
   conversations: ConversationListItem[]
@@ -163,6 +169,8 @@ interface ConversationListProps {
   showFolderLabel?: boolean
   /** 「最近」平铺列表用：置顶对话（调用方已排在最前）归入「置顶」小标题下，与其余对话用分隔线隔开。 */
   groupPinned?: boolean
+  /** 将同一列表内同源分叉对话折到主对话下缩进显示；Bot 子话题内关闭以免二次缩进。 */
+  groupForks?: boolean
   /**
    * 集/项目下的手动排序。**不传 = 不可拖**（「最近」就不传：那里的语义是时间线）。
    * `scopeId` 写进容器的 `data-reorder-scope`，让 useInsertionReorder 只在本分组内取样。
@@ -186,6 +194,7 @@ interface ConversationListProps {
 }
 
 export const ConversationList = memo(function ConversationList({
+  activeDevice,
   deviceThreads,
   onNavigateDevice,
   conversations,
@@ -203,6 +212,7 @@ export const ConversationList = memo(function ConversationList({
   showAssistantName = true,
   showFolderLabel = false,
   groupPinned = false,
+  groupForks = true,
   reorder,
   onSelectConversation,
   onRenameConversation,
@@ -398,14 +408,525 @@ export const ConversationList = memo(function ConversationList({
     void onArchiveConversation(conv.id)
   }
 
+  const [expandedForkParents, setExpandedForkParents] = useSidebarDisclosure('forkParents')
+  const [showAllForkParents, setShowAllForkParents] = useSidebarDisclosure('allForkParents')
+
+  const forkGroups = useMemo<ForkConversationGroup[]>(() => {
+    if (!groupForks) {
+      return displayedConversations.map((conv) => ({
+        root: conv,
+        children: [],
+        effectiveUpdatedAt: conv.updated_at ?? 0,
+      }))
+    }
+    return buildForkGroups(displayedConversations)
+  }, [displayedConversations, groupForks])
+
+  const activeNestedParent = useMemo(() => {
+    if (!currentConversationId) return null
+    for (const group of forkGroups) {
+      const childIndex = group.children.findIndex((child) => child.id === currentConversationId)
+      if (childIndex >= 0) {
+        return { parentId: group.root.id, exceedsPreview: childIndex >= FORK_CHILD_PREVIEW_LIMIT }
+      }
+    }
+    return null
+  }, [currentConversationId, forkGroups])
+
+  const lastAutoExpandedChildRef = useRef<string | null>(null)
+  useEffect(() => {
+    if (!currentConversationId || !activeNestedParent) {
+      lastAutoExpandedChildRef.current = null
+      return
+    }
+    if (lastAutoExpandedChildRef.current === currentConversationId) return
+    lastAutoExpandedChildRef.current = currentConversationId
+    setExpandedForkParents((prev) => {
+      if (prev.has(activeNestedParent.parentId)) return prev
+      const next = new Set(prev)
+      next.add(activeNestedParent.parentId)
+      return next
+    })
+    if (activeNestedParent.exceedsPreview) {
+      setShowAllForkParents((prev) => {
+        if (prev.has(activeNestedParent.parentId)) return prev
+        const next = new Set(prev)
+        next.add(activeNestedParent.parentId)
+        return next
+      })
+    }
+  }, [activeNestedParent, currentConversationId, setExpandedForkParents, setShowAllForkParents])
+
+  const toggleForkExpanded = useCallback((parentId: string) => {
+    setExpandedForkParents((prev) => {
+      const next = new Set(prev)
+      if (next.has(parentId)) next.delete(parentId)
+      else next.add(parentId)
+      return next
+    })
+  }, [setExpandedForkParents])
+
+  const toggleShowAllForks = useCallback((parentId: string) => {
+    setShowAllForkParents((prev) => {
+      const next = new Set(prev)
+      if (next.has(parentId)) next.delete(parentId)
+      else next.add(parentId)
+      return next
+    })
+  }, [setShowAllForkParents])
+
   const timeline = useMemo(() => {
-    if (!deviceThreads?.length) return displayedConversations
-    return [...displayedConversations, ...deviceThreads].sort((a, b) =>
-      Number(!!b.pinned) - Number(!!a.pinned) || b.updated_at - a.updated_at)
-  }, [displayedConversations, deviceThreads])
+    type TimelineItem =
+      | { kind: 'group'; group: ForkConversationGroup; pinned: boolean; updatedAt: number }
+      | { kind: 'device'; thread: DeviceThread; pinned: boolean; updatedAt: number }
+    const groups: TimelineItem[] = forkGroups.map((group) => ({
+      kind: 'group',
+      group,
+      pinned: Boolean(group.root.pinned),
+      updatedAt: group.effectiveUpdatedAt,
+    }))
+    if (!deviceThreads?.length) return groups
+    const devices: TimelineItem[] = deviceThreads.map((thread) => ({
+      kind: 'device',
+      thread,
+      pinned: Boolean(thread.pinned),
+      updatedAt: thread.updated_at,
+    }))
+    return [...groups, ...devices].sort(
+      (a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt,
+    )
+  }, [forkGroups, deviceThreads])
 
   if (timeline.length === 0) {
     return null
+  }
+
+  const renderConversationRow = (
+    conv: ConversationListItem,
+    options: {
+      nested: boolean
+      forkChildren?: readonly ConversationListItem[]
+      forksExpanded?: boolean
+    },
+  ) => {
+    const forkChildren = options.forkChildren ?? []
+    const forksExpanded = Boolean(options.forksExpanded)
+    const rowCardLayout = cardLayout && !options.nested
+    const rowCompact = options.nested ? true : compact
+    const active = currentConversationId === conv.id
+
+    // 折叠态把子分支的等待/生成/未读/失败状态透传到父行，避免活跃分支藏在折叠项里被漏看。
+    let collapsedWaiting: SidebarWaitKind | undefined
+    let collapsedGenerating = false
+    let collapsedRunMark: ConversationRunMark | undefined
+    let collapsedHasActiveChild = false
+    if (!options.nested && forkChildren.length > 0 && !forksExpanded) {
+      for (const child of forkChildren) {
+        if (child.id === currentConversationId) collapsedHasActiveChild = true
+        const childWait = waitingConversations?.get(child.id)
+        if (childWait && !collapsedWaiting) collapsedWaiting = childWait
+        if (!childWait && generatingConversationIds.has(child.id)) collapsedGenerating = true
+        const childMark = childWait || generatingConversationIds.has(child.id)
+          ? undefined
+          : conversationRunMarks?.get(child.id) ?? (child.triage?.unread && currentConversationId !== child.id ? 'unread' : undefined)
+        if (childMark === 'failed') collapsedRunMark = 'failed'
+        else if (childMark === 'unread' && !collapsedRunMark) collapsedRunMark = 'unread'
+      }
+    }
+
+    const ownWaitingKind = waitingConversations?.get(conv.id)
+    const waitingKind = ownWaitingKind ?? collapsedWaiting
+    const waitLabel = waitingKind ? waitingKindLabel(waitingKind, t) : undefined
+    const isWaiting = Boolean(waitingKind)
+    const ownGenerating = !ownWaitingKind && generatingConversationIds.has(conv.id)
+    const isGenerating = !isWaiting && (ownGenerating || collapsedGenerating)
+    const ownRunMark = ownWaitingKind || ownGenerating
+      ? undefined
+      : conversationRunMarks?.get(conv.id) ?? (conv.triage?.unread && !active ? 'unread' : undefined)
+    const runMark = isWaiting || isGenerating ? undefined : ownRunMark ?? collapsedRunMark
+    const rowActive = active || collapsedHasActiveChild
+    const snoozedUntil = conv.triage?.snoozed_until
+    const snoozed = snoozedUntil && snoozedUntil > Date.now()
+    const triageLabel = snoozed
+      ? (lang === 'zh' ? '稍后处理' : 'Snoozed until') + ' ' + new Date(snoozedUntil).toLocaleString(lang)
+      : conv.triage?.settled ? (lang === 'zh' ? '已处理' : 'Settled') : ''
+    const runMarkLabel = runMark === 'unread' ? t.chatReplyUnread
+      : runMark === 'failed' ? t.chatReplyFailed
+        : undefined
+    const isTitleGenerating = titleGeneratingConversationIds.has(conv.id)
+    const isRenaming = renamingId === conv.id
+    const isExiting = exitingIds.has(conv.id)
+    const folderLabel = (showFolderLabel || rowCardLayout) && !options.nested
+      ? conversationFolderLabel(conv, projects, sets, t)
+      : ''
+    const setId = conv.set_id ?? conv.setId
+    const ownerSet = setId ? sets.find(item => item.id === setId) : undefined
+    const projectId = conv.project_id ?? conv.projectId
+    const project = !setId
+      ? projects.find(item => projectId ? item.id === projectId : Boolean(conv.folder && item.name === conv.folder))
+      : undefined
+    const folderGlyph = rowCardLayout && folderLabel
+      ? setId
+        ? <Layers size={14} className="shrink-0" style={ownerSet?.color ? { color: ownerSet.color } : undefined} aria-hidden="true" />
+        : <ProjectIcon workdir={project ? project.root_path ?? project.rootPath : undefined} color={project?.color} name={project?.name ?? folderLabel} />
+      : null
+    const projectWorkdir = project ? project.root_path ?? project.rootPath : undefined
+    const worktreeBranch = conv.worktree?.branch?.trim() || ''
+    const prItem: PullRequestItem | null = worktreeBranch
+      ? findCachedPullRequestForBranch([conv.worktree?.path, projectWorkdir], worktreeBranch)
+      : null
+    const prTooltip = prItem
+      ? `PR #${prItem.number} · ${prStateLabel(prItem.state, t)}${prItem.checks === 'failure' ? ` · ${t.prChecksFailure}` : ''}`
+      : ''
+    const runtime = normalizeAgentRuntime(conv)
+    const externalAgentId = runtime.kind === 'external' ? runtime.externalAgentId || null : null
+    const externalAgentLabel = externalAgentId ? externalAgentDisplayName(externalAgentId) : ''
+    const scheduledTaskNames = scheduledTaskNamesByConversation?.get(conv.id)
+    const scheduledTasksTitle = scheduledTaskNames
+      ? t.chatConversationScheduledTasks + scheduledTaskNames.join(lang === 'zh' ? '、' : ', ')
+      : ''
+    // 左槽优先级：PR 状态 > 定时任务 > 普通运行点；PR 与定时同时存在时，定时时钟顺移至右槽。
+    const leadUsesPr = Boolean(prItem)
+    const leadUsesClock = !leadUsesPr && Boolean(scheduledTasksTitle)
+    const clockSpilledToTrailing = leadUsesPr && Boolean(scheduledTasksTitle)
+    // 分支对话：把「（分支）」后缀从可截断的标题里拆出，改成轻量图标，避免与 Git 分支混淆。
+    const isFork = Boolean(conv.forked_from ?? conv.forkedFrom)
+    const listedTitle = displayConversationTitle(conv.title, conv.preview)
+    const displayTitle =
+      isFork && listedTitle.endsWith(FORK_TITLE_SUFFIX)
+        ? listedTitle.slice(0, -FORK_TITLE_SUFFIX.length)
+        : listedTitle
+    const visibleTitle = displayTitle || t.chatLibUntitled
+    const isDragging = !options.nested && reorder?.draggingId === conv.id
+    const updatedAt = conv.updated_at ?? 0
+    // 行内不放时间与归属文字，统一收进悬停提示；悬停/聚焦时才算，不必为了「x 分钟前」定时重绘整列表。
+    // 列表只显示标题第一行，提示里给完整标题。
+    const fullTitle = !isPlaceholderTitle(conv.title) && conv.title?.includes('\n')
+      ? conv.title.trim()
+      : visibleTitle
+    const describeRow = () => [
+      isGenerating || isTitleGenerating
+        ? t.chatTitleGenerating.replace('{title}', fullTitle)
+        : fullTitle,
+      waitLabel,
+      externalAgentLabel,
+      !rowCardLayout && !options.nested ? activeDevice?.label : undefined,
+      !rowCardLayout ? folderLabel : '',
+      worktreeBranch ? `${t.chatWorktreeBranch}${worktreeBranch}` : '',
+      prTooltip,
+      runMarkLabel,
+      triageLabel,
+      scheduledTasksTitle,
+      formatRelativeTime(updatedAt, t),
+    ].filter(Boolean).join('\n')
+    const showRowTooltip = (e: React.SyntheticEvent<HTMLElement>) => {
+      e.currentTarget.title = describeRow()
+    }
+
+    if (isRenaming) {
+      return (
+        <div
+          className={`kv-conv-exit${isExiting ? ' is-exiting' : ''}`}
+          aria-hidden={isExiting || undefined}
+        >
+          <div
+            data-reorder-id={!options.nested ? conv.id : undefined}
+            className={`kv-conv-row group relative flex min-w-0 items-center rounded-lg ${
+              isDragging ? 'is-dragging ' : ''
+            }${rowActive ? 'is-active' : ''}`}
+          >
+            <input
+              ref={renameInputRef}
+              type="text"
+              value={renameDraft}
+              onChange={(e) => setRenameDraft(e.target.value)}
+              onBlur={() => void commitRename(conv.id)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  void commitRename(conv.id)
+                }
+                if (e.key === 'Escape') {
+                  setRenamingId(null)
+                }
+              }}
+              className={`min-w-0 flex-1 border-0 bg-transparent text-left outline-none focus:ring-0 ${
+                rowCardLayout
+                  ? 'h-[58px] pl-[26px] pr-2 pb-[30px] pt-2 text-[13px] leading-5'
+                  : rowCompact
+                  ? 'h-8 pl-[26px] pr-1.5 text-[13px] leading-5'
+                  : 'pl-[26px] pr-2.5 py-2 text-[13px]'
+              } text-neutral-900`}
+              placeholder={t.chatLibUntitled}
+            />
+            {rowCardLayout && activeDevice && <SidebarDeviceGlyph host={activeDevice} className="mr-2 mt-2 self-start" />}
+          </div>
+        </div>
+      )
+    }
+
+    const leadStatusLabel = isWaiting
+      ? waitLabel
+      : isGenerating
+        ? t.chatGenerating
+        : undefined
+    const prMeta = prItem ? PR_STATE_GLYPH[prItem.state] : null
+    const PrIcon = prMeta?.icon
+    // 外框固定 18×18，内图标始终取偶数像素（10 / 14），保证与 SVG 圆环严格同心不偏半像素。
+    const leadIconSize = isWaiting || isGenerating ? 10 : 14
+    const leadCornerTone = isWaiting
+      ? 'waiting'
+      : runMark === 'unread'
+        ? 'unread'
+        : runMark === 'failed'
+          ? 'failed'
+          : leadUsesPr && prItem?.state === 'open' && prItem.checks === 'failure'
+            ? 'ci-fail'
+            : undefined
+
+    return (
+      <div
+        className={`kv-conv-exit${isExiting ? ' is-exiting' : ''}`}
+        aria-hidden={isExiting || undefined}
+        onTransitionEnd={(event) => {
+          if (event.target !== event.currentTarget) return
+          if (
+            event.propertyName !== 'grid-template-rows'
+            && event.propertyName !== 'opacity'
+          ) return
+          finishExit(conv.id)
+        }}
+      >
+        <div
+          data-reorder-id={!options.nested ? conv.id : undefined}
+          data-nested-fork={options.nested ? '' : undefined}
+          onPointerDown={!options.nested && reorder ? (e) => reorder.startDrag(e, conv.id) : undefined}
+          onContextMenu={(e) => {
+            e.preventDefault()
+            e.stopPropagation()
+            openMenuAtPointer(conv.id, e.clientX, e.clientY)
+          }}
+          className={`kv-conv-row group relative flex min-w-0 items-center rounded-lg ${
+            isDragging ? 'is-dragging ' : ''
+          }${rowActive ? 'is-active' : ''}`}
+        >
+        <span className={`pointer-events-none absolute left-1.5 flex h-5 w-[18px] items-center justify-center ${rowCardLayout ? 'top-2' : 'top-1/2 -translate-y-1/2'}`}>
+          {leadUsesPr || leadUsesClock ? (
+            <span
+              className="kv-lead-icon"
+              data-running={isGenerating ? '' : undefined}
+              data-waiting={isWaiting ? '' : undefined}
+              aria-label={leadStatusLabel ?? (leadUsesPr ? prTooltip : scheduledTasksTitle)}
+              role={isWaiting || isGenerating ? 'status' : 'img'}
+            >
+              {isWaiting && (
+                <svg className="kv-lead-wait-ring" viewBox="0 0 18 18" aria-hidden="true">
+                  <circle cx="9" cy="9" r="8" fill="none" stroke="currentColor" strokeWidth="1.5" strokeDasharray="3.2 2.4" strokeLinecap="round" />
+                </svg>
+              )}
+              {isGenerating && (
+                <svg className="kv-lead-orbit-ring" viewBox="0 0 18 18" aria-hidden="true">
+                  <circle className="kv-lead-orbit-track" cx="9" cy="9" r="8" fill="none" stroke="currentColor" strokeWidth="1.5" />
+                  <circle cx="9" cy="9" r="8" fill="none" stroke="currentColor" strokeWidth="1.5" strokeDasharray="16 35" strokeLinecap="round" />
+                </svg>
+              )}
+              {leadUsesPr && PrIcon && prMeta ? (
+                <PrIcon size={leadIconSize} strokeWidth={2.1} className={`kv-lead-glyph ${prMeta.className}`} aria-hidden="true" />
+              ) : (
+                <Clock size={leadIconSize} strokeWidth={1.95} className="kv-lead-glyph text-neutral-400 dark:text-neutral-500" aria-hidden="true" />
+              )}
+              {leadCornerTone && (
+                <span className={`kv-lead-corner-dot is-${leadCornerTone}`} aria-hidden="true" />
+              )}
+            </span>
+          ) : (
+            <span
+              className="kv-run-mark"
+              data-running={isGenerating ? '' : undefined}
+              data-waiting={isWaiting ? '' : undefined}
+              data-mark={runMark}
+              aria-hidden={!(isGenerating || isWaiting) || undefined}
+              aria-label={leadStatusLabel}
+              role={isGenerating || isWaiting ? 'status' : undefined}
+            >
+              {/* 点阵只在运行时挂载：空闲行不多出 9 个节点，挂载即触发绽开动画 */}
+              {isGenerating && (
+                <span className="kv-run-mark-ring" aria-hidden="true">
+                  <i /><i /><i /><i /><i /><i /><i /><i /><i />
+                </span>
+              )}
+              {isWaiting && (
+                <span className="kv-wait-mark" aria-hidden="true">
+                  <span className="kv-wait-halo" />
+                  <span className="kv-wait-core" />
+                </span>
+              )}
+            </span>
+          )}
+        </span>
+        <button
+          type="button"
+          aria-label={rowCardLayout ? visibleTitle : undefined}
+          aria-description={[waitLabel ?? runMarkLabel, !rowCardLayout && !options.nested && activeDevice?.label].filter(Boolean).join(' · ') || undefined}
+          onClick={() => onSelectConversation(conv.id, conv)}
+          onDoubleClick={(e) => {
+            e.preventDefault()
+            e.stopPropagation()
+            startRename(conv)
+          }}
+          className={`kv-conv-title min-w-0 flex-1 text-left outline-none transition-colors ${
+            rowCardLayout
+              ? 'pl-[26px] pr-2 py-2 text-[13px] leading-5'
+              : rowCompact
+              ? 'h-8 pl-[26px] pr-1 text-[13px] leading-5'
+              : 'pl-[26px] pr-2 py-2 text-[13px]'
+          }`}
+          onMouseEnter={showRowTooltip}
+          onFocus={showRowTooltip}
+        >
+          <span className="flex min-w-0 items-center gap-1">
+            {/* 边缘渐隐替代省略号；模型标题替换时打字机逐字打出，悬停平滑滚动看全文。 */}
+            <span
+              className="kv-conv-title-window min-w-0 flex-1 overflow-hidden"
+              onAnimationStart={setTitleScrollDuration}
+            >
+              <SwapTitle
+                text={visibleTitle}
+                className={`kv-conv-title-text block w-max whitespace-nowrap pr-2.5${
+                  isTitleGenerating
+                  || (ownGenerating && isProvisionalTitle(displayTitle, conv.preview))
+                    ? ' kv-title-provisional'
+                    : ''
+                }`}
+              />
+            </span>
+            {isFork && !options.nested && (
+              <span
+                className="flex shrink-0 text-neutral-400 dark:text-neutral-500"
+                title={t.chatForkedFromOther}
+              >
+                <GitFork size={12} strokeWidth={1.9} aria-hidden="true" />
+              </span>
+            )}
+          </span>
+          {rowCardLayout && (
+            <span className={`mt-0.5 flex h-5 min-w-0 items-center gap-1.5 text-[11px] font-normal text-neutral-500 ${waitLabel ? 'pr-20' : clockSpilledToTrailing || externalAgentId ? 'pr-16' : 'pr-12'}`}>
+              {folderLabel && <>
+                {folderGlyph}
+                <span className="min-w-0 flex-1 truncate" title={folderLabel}>
+                  {folderLabel}
+                </span>
+              </>}
+              {worktreeBranch ? (
+                <span className="ml-auto flex min-w-0 max-w-[50%] items-center gap-1" title={worktreeBranch}>
+                  <GitBranch size={11} className="shrink-0" aria-hidden="true" />
+                  <span className="min-w-0 truncate text-left" dir="rtl"><bdi dir="ltr">{worktreeBranch}</bdi></span>
+                </span>
+              ) : (
+                projectWorkdir && <ProjectBranch workdir={projectWorkdir} />
+              )}
+              {prItem && prMeta && (
+                <span className={`shrink-0 font-medium ${prMeta.className}`} title={prTooltip}>
+                  #{prItem.number}
+                </span>
+              )}
+            </span>
+          )}
+          {showAssistantName && !options.nested && (conv.assistant_name ?? conv.assistantName) && (
+            <span className="mt-0.5 block truncate text-[11px] font-normal text-neutral-400 dark:text-neutral-500">
+              {(conv.assistant_name ?? conv.assistantName)}
+            </span>
+          )}
+        </button>
+        {!options.nested && forkChildren.length > 0 && (
+          <button
+            type="button"
+            data-no-drag
+            onClick={(e) => {
+              e.stopPropagation()
+              toggleForkExpanded(conv.id)
+            }}
+            aria-label={forksExpanded ? t.chatCollapseBranches : t.chatExpandBranches}
+            aria-expanded={forksExpanded}
+            title={t.chatBranchCount.replace('{count}', String(forkChildren.length))}
+            className={`mr-0.5 flex h-5 shrink-0 items-center gap-0.5 rounded px-1 text-[11px] font-medium tabular-nums text-neutral-400 transition-colors hover:bg-neutral-900/[0.06] hover:text-neutral-700 dark:text-neutral-500 dark:hover:text-neutral-200 ${
+              rowCardLayout ? 'mt-2 self-start' : ''
+            }`}
+          >
+            {!forksExpanded && <span>{forkChildren.length}</span>}
+            <ChevronRight
+              size={12}
+              strokeWidth={2}
+              className={`transition-transform duration-[var(--kv-dur-fast)] ${
+                forksExpanded ? 'rotate-90' : ''
+              }`}
+            />
+          </button>
+        )}
+        {/* 行尾状态（优化版 2 + 细节 B）：[临时等待微标][worktree 分支标][钉][triage][溢出时钟][本地 CLI 图标]。
+            悬停或键盘焦点时整体换成置顶 + 归档（槽宽由 CSS 撑开）。 */}
+        <div
+          className={`kv-conv-trailing ${rowCardLayout ? activeDevice ? 'absolute right-8 bottom-[7px]' : 'absolute right-1 bottom-[7px]' : 'relative mr-1'} flex h-[22px] shrink-0 items-center justify-end`}
+          data-pinned={conv.pinned ? '' : undefined}
+        >
+          <span className={`kv-conv-meta pointer-events-none flex items-center gap-1.5 pr-0.5 ${rowCardLayout ? 'text-neutral-500' : 'text-neutral-400 dark:text-neutral-500'}`}>
+            {waitLabel && (
+              <span className="kv-conv-wait-pill">{waitLabel}</span>
+            )}
+            {!rowCardLayout && worktreeBranch && (
+              <span className="flex shrink-0" aria-label={`${t.chatWorktreeBranch}${worktreeBranch}`}>
+                <GitBranch size={12} strokeWidth={2} aria-hidden="true" />
+              </span>
+            )}
+            {conv.pinned && !groupPinned && <Pin size={12} strokeWidth={2} className="shrink-0" aria-hidden="true" />}
+            {triageLabel && (snoozed
+              ? <Moon size={12} aria-label={triageLabel} />
+              : <Check size={12} aria-label={triageLabel} />)}
+            {clockSpilledToTrailing && (
+              <Clock size={12} strokeWidth={1.85} className="shrink-0" aria-label={scheduledTasksTitle} />
+            )}
+            {externalAgentId && (
+              <span className="kv-conv-cli-icon flex shrink-0" aria-label={externalAgentLabel}>
+                <AgentIcon id={externalAgentId} size={14} />
+              </span>
+            )}
+          </span>
+          <div className="kv-conv-actions absolute inset-y-0 right-0 flex items-center gap-0.5">
+            <button
+              type="button"
+              data-no-drag
+              onClick={(e) => {
+                e.stopPropagation()
+                void onTogglePinConversation(conv.id, !conv.pinned)
+              }}
+              className={`shrink-0 rounded-md p-0.5 hover:bg-neutral-900/[0.06] ${
+                conv.pinned ? 'text-neutral-700' : 'text-neutral-400 hover:text-neutral-700'
+              }`}
+              aria-label={conv.pinned ? t.chatUnpin : t.chatPin}
+              title={conv.pinned ? t.chatUnpin : t.chatPin}
+            >
+              <Pin size={14} strokeWidth={conv.pinned ? 2.5 : 1.75} />
+            </button>
+            <button
+              type="button"
+              data-no-drag
+              onClick={(e) => {
+                e.stopPropagation()
+                beginArchive(conv, displayedConversations.indexOf(conv))
+              }}
+              className="shrink-0 rounded-md p-0.5 text-neutral-400 hover:bg-neutral-900/[0.06] hover:text-neutral-700"
+              aria-label={t.chatLibArchive}
+              title={t.chatLibArchive}
+            >
+              <Archive size={14} strokeWidth={1.75} />
+            </button>
+          </div>
+        </div>
+        {/* Keep the device outside the hover actions so it never gives up its column. */}
+        {rowCardLayout && activeDevice && <SidebarDeviceGlyph host={activeDevice} className="mr-2 mt-2 self-start" />}
+        </div>
+      </div>
+    )
   }
 
   return (
@@ -414,9 +935,9 @@ export const ConversationList = memo(function ConversationList({
         className={cardLayout ? 'space-y-0.5 py-0.5' : compact ? 'py-0.5' : 'space-y-0.5 py-1'}
         data-reorder-scope={reorder?.scopeId}
       >
-        {timeline.map((conv, index) => {
-          const pinnedHeader = groupPinned && conv.pinned && index === 0
-          const pinnedDivider = groupPinned && !conv.pinned && index > 0
+        {timeline.map((entry, index) => {
+          const pinnedHeader = groupPinned && entry.pinned && index === 0
+          const pinnedDivider = groupPinned && !entry.pinned && index > 0
             && Boolean(timeline[index - 1]?.pinned)
 
           const groupMarker = pinnedHeader
@@ -424,377 +945,61 @@ export const ConversationList = memo(function ConversationList({
             : pinnedDivider
               ? <div className="mx-2 my-1.5 h-px bg-neutral-900/[0.06]" role="separator" />
               : null
-          if ('thread' in conv) {
+
+          if (entry.kind === 'device') {
             return onNavigateDevice ? (
-              <Fragment key={conv.key}>
+              <Fragment key={entry.thread.key}>
                 {groupMarker}
-                <DeviceThreadLink row={conv} navigate={onNavigateDevice} lang={lang} />
+                <DeviceThreadLink row={entry.thread} navigate={onNavigateDevice} lang={lang} cardLayout={cardLayout} />
               </Fragment>
             ) : null
           }
-          const active = currentConversationId === conv.id
-          const waitingKind = waitingConversations?.get(conv.id)
-          const waitLabel = waitingKind ? waitingKindLabel(waitingKind, t) : undefined
-          const isWaiting = Boolean(waitingKind)
-          const isGenerating = !isWaiting && generatingConversationIds.has(conv.id)
-          const runMark = isWaiting || isGenerating
-            ? undefined
-            : conversationRunMarks?.get(conv.id) ?? (conv.triage?.unread && !active ? 'unread' : undefined)
-          const snoozedUntil = conv.triage?.snoozed_until
-          const snoozed = snoozedUntil && snoozedUntil > Date.now()
-          const triageLabel = snoozed
-            ? (lang === 'zh' ? '稍后处理' : 'Snoozed until') + ' ' + new Date(snoozedUntil).toLocaleString(lang)
-            : conv.triage?.settled ? (lang === 'zh' ? '已处理' : 'Settled') : ''
-          const runMarkLabel = runMark === 'unread' ? t.chatReplyUnread
-            : runMark === 'failed' ? t.chatReplyFailed
-              : undefined
-          const isTitleGenerating = titleGeneratingConversationIds.has(conv.id)
-          const isRenaming = renamingId === conv.id
-          const isExiting = exitingIds.has(conv.id)
-          const folderLabel = showFolderLabel || cardLayout ? conversationFolderLabel(conv, projects, sets, t) : ''
-          const setId = conv.set_id ?? conv.setId
-          const ownerSet = setId ? sets.find(item => item.id === setId) : undefined
-          const projectId = conv.project_id ?? conv.projectId
-          const project = !setId
-            ? projects.find(item => projectId ? item.id === projectId : Boolean(conv.folder && item.name === conv.folder))
-            : undefined
-          const folderGlyph = cardLayout && folderLabel
-            ? setId
-              ? <Layers size={14} className="shrink-0" style={ownerSet?.color ? { color: ownerSet.color } : undefined} aria-hidden="true" />
-              : <ProjectIcon workdir={project ? project.root_path ?? project.rootPath : undefined} color={project?.color} name={project?.name ?? folderLabel} />
-            : null
-          const projectWorkdir = project ? project.root_path ?? project.rootPath : undefined
-          const worktreeBranch = conv.worktree?.branch?.trim() || ''
-          const prItem: PullRequestItem | null = worktreeBranch
-            ? findCachedPullRequestForBranch([conv.worktree?.path, projectWorkdir], worktreeBranch)
-            : null
-          const prTooltip = prItem
-            ? `PR #${prItem.number} · ${prStateLabel(prItem.state, t)}${prItem.checks === 'failure' ? ` · ${t.prChecksFailure}` : ''}`
-            : ''
-          const runtime = normalizeAgentRuntime(conv)
-          const externalAgentId = runtime.kind === 'external' ? runtime.externalAgentId || null : null
-          const externalAgentLabel = externalAgentId ? externalAgentDisplayName(externalAgentId) : ''
-          const scheduledTaskNames = scheduledTaskNamesByConversation?.get(conv.id)
-          const scheduledTasksTitle = scheduledTaskNames
-            ? t.chatConversationScheduledTasks + scheduledTaskNames.join(lang === 'zh' ? '、' : ', ')
-            : ''
-          // 左槽优先级：PR 状态 > 定时任务 > 普通运行点；PR 与定时同时存在时，定时时钟顺移至右槽。
-          const leadUsesPr = Boolean(prItem)
-          const leadUsesClock = !leadUsesPr && Boolean(scheduledTasksTitle)
-          const clockSpilledToTrailing = leadUsesPr && Boolean(scheduledTasksTitle)
-          // 分支对话：把「（分支）」后缀从可截断的标题里拆出，改成轻量图标，避免与 Git 分支混淆。
-          const isFork = Boolean(conv.forked_from ?? conv.forkedFrom)
-          const listedTitle = displayConversationTitle(conv.title, conv.preview)
-          const displayTitle =
-            isFork && listedTitle.endsWith(FORK_TITLE_SUFFIX)
-              ? listedTitle.slice(0, -FORK_TITLE_SUFFIX.length)
-              : listedTitle
-          const visibleTitle = displayTitle || t.chatLibUntitled
-          const isDragging = reorder?.draggingId === conv.id
-          const updatedAt = conv.updated_at ?? 0
-          // 行内不放时间与归属文字，统一收进悬停提示；悬停/聚焦时才算，不必为了「x 分钟前」定时重绘整列表。
-          // 列表只显示标题第一行，提示里给完整标题。
-          const fullTitle = !isPlaceholderTitle(conv.title) && conv.title?.includes('\n')
-            ? conv.title.trim()
-            : visibleTitle
-          const describeRow = () => [
-            isGenerating || isTitleGenerating
-              ? t.chatTitleGenerating.replace('{title}', fullTitle)
-              : fullTitle,
-            waitLabel,
-            externalAgentLabel,
-            !cardLayout ? folderLabel : '',
-            worktreeBranch ? `${t.chatWorktreeBranch}${worktreeBranch}` : '',
-            prTooltip,
-            runMarkLabel,
-            triageLabel,
-            scheduledTasksTitle,
-            formatRelativeTime(updatedAt, t),
-          ].filter(Boolean).join('\n')
-          const showRowTooltip = (e: React.SyntheticEvent<HTMLElement>) => {
-            e.currentTarget.title = describeRow()
-          }
-          if (isRenaming) {
-            return (
-            <Fragment key={conv.id}>
-            {groupMarker}
-              <div
-                className={`kv-conv-exit${isExiting ? ' is-exiting' : ''}`}
-                aria-hidden={isExiting || undefined}
-              >
-                <div
-                  data-reorder-id={conv.id}
-                  className={`kv-conv-row group relative flex min-w-0 items-center rounded-lg ${
-                    isDragging ? 'is-dragging ' : ''
-                  }${active ? 'is-active' : ''}`}
-                >
-                  <input
-                    ref={renameInputRef}
-                    type="text"
-                    value={renameDraft}
-                    onChange={(e) => setRenameDraft(e.target.value)}
-                    onBlur={() => void commitRename(conv.id)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        e.preventDefault()
-                        void commitRename(conv.id)
-                      }
-                      if (e.key === 'Escape') {
-                        setRenamingId(null)
-                      }
-                    }}
-                    className={`min-w-0 flex-1 border-0 bg-transparent text-left outline-none focus:ring-0 ${
-                      cardLayout
-                        ? 'h-[58px] pl-[26px] pr-2 pb-[30px] pt-2 text-[13px] leading-5'
-                        : compact
-                        ? 'h-8 pl-[26px] pr-1.5 text-[13px] leading-5'
-                        : 'pl-[26px] pr-2.5 py-2 text-[13px]'
-                    } text-neutral-900`}
-                    placeholder={t.chatLibUntitled}
-                  />
-                </div>
-              </div>
-            </Fragment>
-            )
-          }
 
-          const leadStatusLabel = isWaiting
-            ? waitLabel
-            : isGenerating
-              ? t.chatGenerating
-              : undefined
-          const prMeta = prItem ? PR_STATE_GLYPH[prItem.state] : null
-          const PrIcon = prMeta?.icon
-          // 外框固定 18×18，内图标始终取偶数像素（10 / 14），保证与 SVG 圆环严格同心不偏半像素。
-          const leadIconSize = isWaiting || isGenerating ? 10 : 14
-          const leadCornerTone = isWaiting
-            ? 'waiting'
-            : runMark === 'unread'
-              ? 'unread'
-              : runMark === 'failed'
-                ? 'failed'
-                : leadUsesPr && prItem?.state === 'open' && prItem.checks === 'failure'
-                  ? 'ci-fail'
-                  : undefined
+          const { root: conv, children } = entry.group
+          const forksExpanded = children.length > 0 && expandedForkParents.has(conv.id)
+          const showAllChildren = showAllForkParents.has(conv.id)
+          const visibleChildren = showAllChildren ? children : children.slice(0, FORK_CHILD_PREVIEW_LIMIT)
 
           return (
-          <Fragment key={conv.id}>
-          {groupMarker}
-            <div
-              className={`kv-conv-exit${isExiting ? ' is-exiting' : ''}`}
-              aria-hidden={isExiting || undefined}
-              onTransitionEnd={(event) => {
-                if (event.target !== event.currentTarget) return
-                if (
-                  event.propertyName !== 'grid-template-rows'
-                  && event.propertyName !== 'opacity'
-                ) return
-                finishExit(conv.id)
-              }}
-            >
+            <Fragment key={conv.id}>
+              {groupMarker}
               <div
-                data-reorder-id={conv.id}
-                onPointerDown={reorder ? (e) => reorder.startDrag(e, conv.id) : undefined}
-                onContextMenu={(e) => {
-                  e.preventDefault()
-                  e.stopPropagation()
-                  openMenuAtPointer(conv.id, e.clientX, e.clientY)
-                }}
-                className={`kv-conv-row group relative flex min-w-0 items-center rounded-lg ${
-                  isDragging ? 'is-dragging ' : ''
-                }${active ? 'is-active' : ''}`}
+                data-reorder-conv={reorder ? '' : undefined}
+                data-reorder-id={reorder ? conv.id : undefined}
+                className="min-w-0"
               >
-              <span className={`pointer-events-none absolute left-1.5 flex h-5 w-[18px] items-center justify-center ${cardLayout ? 'top-2' : 'top-1/2 -translate-y-1/2'}`}>
-                {leadUsesPr || leadUsesClock ? (
-                  <span
-                    className="kv-lead-icon"
-                    data-running={isGenerating ? '' : undefined}
-                    data-waiting={isWaiting ? '' : undefined}
-                    aria-label={leadStatusLabel ?? (leadUsesPr ? prTooltip : scheduledTasksTitle)}
-                    role={isWaiting || isGenerating ? 'status' : 'img'}
-                  >
-                    {isWaiting && (
-                      <svg className="kv-lead-wait-ring" viewBox="0 0 18 18" aria-hidden="true">
-                        <circle cx="9" cy="9" r="8" fill="none" stroke="currentColor" strokeWidth="1.5" strokeDasharray="3.2 2.4" strokeLinecap="round" />
-                      </svg>
-                    )}
-                    {isGenerating && (
-                      <svg className="kv-lead-orbit-ring" viewBox="0 0 18 18" aria-hidden="true">
-                        <circle className="kv-lead-orbit-track" cx="9" cy="9" r="8" fill="none" stroke="currentColor" strokeWidth="1.5" />
-                        <circle cx="9" cy="9" r="8" fill="none" stroke="currentColor" strokeWidth="1.5" strokeDasharray="16 35" strokeLinecap="round" />
-                      </svg>
-                    )}
-                    {leadUsesPr && PrIcon && prMeta ? (
-                      <PrIcon size={leadIconSize} strokeWidth={2.1} className={`kv-lead-glyph ${prMeta.className}`} aria-hidden="true" />
-                    ) : (
-                      <Clock size={leadIconSize} strokeWidth={1.95} className="kv-lead-glyph text-neutral-400 dark:text-neutral-500" aria-hidden="true" />
-                    )}
-                    {leadCornerTone && (
-                      <span className={`kv-lead-corner-dot is-${leadCornerTone}`} aria-hidden="true" />
-                    )}
-                  </span>
-                ) : (
-                  <span
-                    className="kv-run-mark"
-                    data-running={isGenerating ? '' : undefined}
-                    data-waiting={isWaiting ? '' : undefined}
-                    data-mark={runMark}
-                    aria-hidden={!(isGenerating || isWaiting) || undefined}
-                    aria-label={leadStatusLabel}
-                    role={isGenerating || isWaiting ? 'status' : undefined}
-                  >
-                    {/* 点阵只在运行时挂载：空闲行不多出 9 个节点，挂载即触发绽开动画 */}
-                    {isGenerating && (
-                      <span className="kv-run-mark-ring" aria-hidden="true">
-                        <i /><i /><i /><i /><i /><i /><i /><i /><i />
-                      </span>
-                    )}
-                    {isWaiting && (
-                      <span className="kv-wait-mark" aria-hidden="true">
-                        <span className="kv-wait-halo" />
-                        <span className="kv-wait-core" />
-                      </span>
-                    )}
-                  </span>
+                {renderConversationRow(conv, {
+                  nested: false,
+                  forkChildren: children,
+                  forksExpanded,
+                })}
+                {children.length > 0 && (
+                  <div className={`kv-fork-collapse${forksExpanded ? ' is-open' : ''}`}>
+                    <div className="kv-fork-collapse-clip">
+                      <div className="kv-fork-collapse-body ml-[15px] mt-0.5 space-y-0.5 border-l border-[color-mix(in_srgb,var(--text)_10%,transparent)] pl-1.5">
+                        {visibleChildren.map((child) => (
+                          <Fragment key={child.id}>
+                            {renderConversationRow(child, { nested: true })}
+                          </Fragment>
+                        ))}
+                        {children.length > FORK_CHILD_PREVIEW_LIMIT && (
+                          <button
+                            type="button"
+                            data-no-drag
+                            onClick={() => toggleShowAllForks(conv.id)}
+                            className="ml-2 mt-0.5 rounded-md px-1.5 py-0.5 text-left text-[11.5px] font-medium text-neutral-400 transition-colors hover:bg-[var(--theme-surface-hover)] hover:text-neutral-600 dark:text-neutral-500 dark:hover:text-neutral-300"
+                          >
+                            {showAllChildren
+                              ? t.chatShowLessBranches
+                              : t.chatShowAllBranches.replace('{count}', String(children.length))}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
                 )}
-              </span>
-              <button
-                type="button"
-                aria-label={cardLayout ? visibleTitle : undefined}
-                aria-description={waitLabel ?? runMarkLabel}
-                onClick={() => onSelectConversation(conv.id, conv)}
-                onDoubleClick={(e) => {
-                  e.preventDefault()
-                  e.stopPropagation()
-                  startRename(conv)
-                }}
-                className={`kv-conv-title min-w-0 flex-1 text-left outline-none transition-colors ${
-                  cardLayout
-                    ? 'pl-[26px] pr-2 py-2 text-[13px] leading-5'
-                    : compact
-                    ? 'h-8 pl-[26px] pr-1 text-[13px] leading-5'
-                    : 'pl-[26px] pr-2 py-2 text-[13px]'
-                }`}
-                onMouseEnter={showRowTooltip}
-                onFocus={showRowTooltip}
-              >
-                <span className="flex min-w-0 items-center gap-1">
-                  {/* 边缘渐隐替代省略号；模型标题替换时打字机逐字打出，悬停平滑滚动看全文。 */}
-                  <span
-                    className="kv-conv-title-window min-w-0 flex-1 overflow-hidden"
-                    onAnimationStart={setTitleScrollDuration}
-                  >
-                    <SwapTitle
-                      text={visibleTitle}
-                      className={`kv-conv-title-text block w-max whitespace-nowrap pr-2.5${
-                        isTitleGenerating
-                        || (isGenerating && isProvisionalTitle(displayTitle, conv.preview))
-                          ? ' kv-title-provisional'
-                          : ''
-                      }`}
-                    />
-                  </span>
-                  {isFork && (
-                    <span
-                      className="flex shrink-0 text-neutral-400 dark:text-neutral-500"
-                      title={t.chatForkedFromOther}
-                    >
-                      <GitFork size={12} strokeWidth={1.9} aria-hidden="true" />
-                    </span>
-                  )}
-                </span>
-                {cardLayout && (
-                  <span className={`mt-0.5 flex h-5 min-w-0 items-center gap-1.5 text-[11px] font-normal text-neutral-500 ${waitLabel ? 'pr-20' : clockSpilledToTrailing || externalAgentId ? 'pr-16' : 'pr-12'}`}>
-                    {folderLabel && <>
-                      {folderGlyph}
-                      <span className="min-w-0 flex-1 truncate" title={folderLabel}>
-                        {folderLabel}
-                      </span>
-                    </>}
-                    {worktreeBranch ? (
-                      <span className="ml-auto flex min-w-0 max-w-[50%] items-center gap-1" title={worktreeBranch}>
-                        <GitBranch size={11} className="shrink-0" aria-hidden="true" />
-                        <span className="min-w-0 truncate text-left" dir="rtl"><bdi dir="ltr">{worktreeBranch}</bdi></span>
-                      </span>
-                    ) : (
-                      projectWorkdir && <ProjectBranch workdir={projectWorkdir} />
-                    )}
-                    {prItem && prMeta && (
-                      <span className={`shrink-0 font-medium ${prMeta.className}`} title={prTooltip}>
-                        #{prItem.number}
-                      </span>
-                    )}
-                  </span>
-                )}
-                {showAssistantName && (conv.assistant_name ?? conv.assistantName) && (
-                  <span className="mt-0.5 block truncate text-[11px] font-normal text-neutral-400 dark:text-neutral-500">
-                    {(conv.assistant_name ?? conv.assistantName)}
-                  </span>
-                )}
-              </button>
-              {/* 行尾状态（优化版 2 + 细节 B）：[临时等待微标][worktree 分支标][钉][triage][溢出时钟][本地 CLI 图标]。
-                  悬停或键盘焦点时整体换成置顶 + 归档（槽宽由 CSS 撑开）。 */}
-              <div
-                className={`kv-conv-trailing ${cardLayout ? 'absolute right-1 bottom-[7px]' : 'relative mr-1'} flex h-[22px] shrink-0 items-center justify-end`}
-                data-pinned={conv.pinned ? '' : undefined}
-              >
-                <span className={`kv-conv-meta pointer-events-none flex items-center gap-1.5 pr-0.5 ${cardLayout ? 'text-neutral-500' : 'text-neutral-400 dark:text-neutral-500'}`}>
-                  {waitLabel && (
-                    <span className="kv-conv-wait-pill">{waitLabel}</span>
-                  )}
-                  {!cardLayout && worktreeBranch && (
-                    <span className="flex shrink-0" aria-label={`${t.chatWorktreeBranch}${worktreeBranch}`}>
-                      <GitBranch size={12} strokeWidth={2} aria-hidden="true" />
-                    </span>
-                  )}
-                  {conv.pinned && !groupPinned && <Pin size={12} strokeWidth={2} className="shrink-0" aria-hidden="true" />}
-                  {triageLabel && (snoozed
-                    ? <Moon size={12} aria-label={triageLabel} />
-                    : <Check size={12} aria-label={triageLabel} />)}
-                  {clockSpilledToTrailing && (
-                    <Clock size={12} strokeWidth={1.85} className="shrink-0" aria-label={scheduledTasksTitle} />
-                  )}
-                  {externalAgentId && (
-                    <span className="kv-conv-cli-icon flex shrink-0" aria-label={externalAgentLabel}>
-                      <AgentIcon id={externalAgentId} size={14} />
-                    </span>
-                  )}
-                </span>
-                <div className="kv-conv-actions absolute inset-y-0 right-0 flex items-center gap-0.5">
-                  <button
-                    type="button"
-                    data-no-drag
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      void onTogglePinConversation(conv.id, !conv.pinned)
-                    }}
-                    className={`shrink-0 rounded-md p-0.5 hover:bg-neutral-900/[0.06] ${
-                      conv.pinned ? 'text-neutral-700' : 'text-neutral-400 hover:text-neutral-700'
-                    }`}
-                    aria-label={conv.pinned ? t.chatUnpin : t.chatPin}
-                    title={conv.pinned ? t.chatUnpin : t.chatPin}
-                  >
-                    <Pin size={14} strokeWidth={conv.pinned ? 2.5 : 1.75} />
-                  </button>
-                  <button
-                    type="button"
-                    data-no-drag
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      beginArchive(conv, deviceThreads?.length ? displayedConversations.indexOf(conv) : index)
-                    }}
-                    className="shrink-0 rounded-md p-0.5 text-neutral-400 hover:bg-neutral-900/[0.06] hover:text-neutral-700"
-                    aria-label={t.chatLibArchive}
-                    title={t.chatLibArchive}
-                  >
-                    <Archive size={14} strokeWidth={1.75} />
-                  </button>
-                </div>
               </div>
-
-              </div>
-            </div>
-          </Fragment>
+            </Fragment>
           )
         })}
       </div>

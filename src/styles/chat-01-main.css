@@ -1277,7 +1277,7 @@ button.chat-composer-status-item:hover {
     display: none;
   }
 
-  /* 思考等级先收成纯图标；再窄（480）整块隐藏。tooltip 仍在。 */
+  /* 先收起档位，保留设备与模型。 */
   .chat-thinking-level-label {
     display: none;
   }
@@ -1296,8 +1296,14 @@ button.chat-composer-status-item:hover {
     font-size: 12px;
   }
 
-  /* 紧凑模式：模型选择器只留图标（名字截断成"d."很难看 + 下拉箭头一起藏）。仍可点开。 */
-  .chat-model-selector-label,
+  .chat-execution-device {
+    max-width: 4.5rem;
+  }
+
+  .chat-model-selector-label {
+    max-width: 6rem;
+  }
+
   .chat-model-selector-caret {
     display: none;
   }
@@ -1789,6 +1795,38 @@ button.chat-composer-status-item:hover {
   overflow: hidden;
 }
 
+/* 侧栏分支对话折叠容器：与 Bot 子话题同一套 60fps CSS Grid 0fr <-> 1fr 折叠过渡。 */
+.kv-fork-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows var(--kv-dur-normal) var(--kv-ease-standard);
+}
+.kv-fork-collapse.is-open {
+  grid-template-rows: 1fr;
+}
+.kv-fork-collapse > .kv-fork-collapse-clip {
+  min-height: 0;
+  overflow: hidden;
+}
+.kv-fork-collapse-body {
+  opacity: 0;
+  transform: translateY(-4px);
+  transition:
+    opacity var(--kv-dur-fast) var(--kv-ease-out),
+    transform var(--kv-dur-normal) var(--kv-ease-standard);
+}
+.kv-fork-collapse.is-open > .kv-fork-collapse-clip > .kv-fork-collapse-body {
+  opacity: 1;
+  transform: none;
+  transition-delay: 25ms;
+}
+@media (prefers-reduced-motion: reduce) {
+  .kv-fork-collapse,
+  .kv-fork-collapse-body {
+    transition: none;
+  }
+}
+
 
 .chat-motion-fade-up {
   animation: chat-motion-fade-up var(--chat-motion-duration, var(--kv-dur-normal)) var(--kv-ease-standard) both;
@@ -1994,6 +2032,16 @@ button.chat-composer-status-item:hover {
   background: var(--danger-soft);
 }
 
+.kv-menu-item--stacked {
+  height: auto;
+  align-items: flex-start;
+  padding: 6px 8px;
+}
+
+.kv-menu-item--stacked > svg {
+  margin-top: 2px;
+}
+
 /* 右侧从属信息（快捷键、当前值） */
 .kv-menu-hint {
   margin-left: auto;
@@ -2017,6 +2065,70 @@ button.chat-composer-status-item:hover {
   letter-spacing: 0.02em;
   text-transform: uppercase;
   color: var(--text-faint);
+}
+
+.kv-sidebar-group-row {
+  --kv-row-bg: var(--theme-surface-soft);
+}
+.kv-sidebar-group-row:hover {
+  --kv-row-bg: var(--theme-surface-hover);
+}
+.kv-sidebar-group-row.is-active {
+  --kv-row-bg: var(--theme-surface-active);
+}
+
+/* 顶栏设备徽标命中区（与权限按钮、用量环保持统一的 28px 节奏与轻悬停反馈） */
+.kv-device-trigger {
+  display: grid;
+  width: 28px;
+  height: 28px;
+  place-items: center;
+  border-radius: 8px;
+  transition: background-color var(--kv-dur-instant) var(--kv-ease-out);
+}
+.kv-device-trigger:hover {
+  background: var(--theme-surface-hover);
+}
+
+/* 设备图标悬停气泡：通过 Portal 挂载到 body，永不被弹层 overflow 裁切，零系统延迟。 */
+.kv-device-tooltip {
+  position: fixed;
+  z-index: 1100;
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 220px;
+  padding: 4px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--theme-surface-border-strong);
+  background: var(--theme-surface);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.12);
+  animation: kv-device-tip-in 110ms var(--kv-ease-out) both;
+}
+.dark .kv-device-tooltip {
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.42);
+}
+.kv-device-tooltip--bottom {
+  transform: translateX(-50%);
+}
+.kv-device-tooltip--right {
+  transform: translateY(-50%);
+}
+.kv-device-tooltip__dot {
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+  border-radius: 9999px;
+}
+@keyframes kv-device-tip-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 
 /* ===== 上下文容量弹层与触发圆环 ===== */

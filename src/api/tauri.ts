@@ -82,6 +82,7 @@ import type { WebDavConfig, WebDavConfigInput, WebDavBackup, WebDavDownload, Web
 // ========== 类型定义 ==========
 
 export interface ModelDatabaseSnapshot {
+  snapshotId?: string
   revision: number
   version: string
   database: Record<string, unknown>
@@ -513,6 +514,8 @@ export type ChatMcpServer = {
     tokenEndpoint?: string
     clientId?: string
     clientSecret?: string
+    tokenEndpointAuthMethod?: string
+    dynamicClient?: boolean
     scopes?: string[]
     redirectUri?: string
     /** 真实账户标识（邮箱 / 工作区名 / 用户名）。授权时尽力提取，拿不到则缺省。 */
@@ -629,6 +632,17 @@ export type ChatConfig = {
   userDisplayName?: string
   userAvatar?: string
   defaultAgentRuntime?: AgentRuntimeConfig
+  composerDefaults?: {
+    projects?: Record<string, {
+      agentRuntime: AgentRuntimeConfig
+      providerId?: string | null
+      model?: string | null
+      thinkingLevel?: 'off' | 'low' | 'medium' | 'high' | null
+    }>
+    runtime: AgentRuntimeConfig | null
+    byAgent: Record<string, AgentRuntimeConfig>
+    thinkingLevel: string | null
+  }
   /** 本地 CLI Agent 的每-CLI 覆盖，key = agent id。 */
   externalCliAgents?: Record<string, ExternalCliAgentConfig>
   antigravityQuotaEnabled?: boolean
@@ -2002,15 +2016,15 @@ export const api = {
     }
   },
 
-  providerOAuthChatGPTAccounts: () => invoke<ChatGPTAccount[]>('provider_oauth_chatgpt_accounts'),
+  providerOAuthChatGPTAccounts: () => invokeEntity<ChatGPTAccount[]>('provider_oauth_chatgpt_accounts'),
   providerOAuthStart: (args: { provider: ProviderOAuthConfig['provider']; proxyMode: ProviderProxyMode; credentialId?: string }) =>
-    invoke<ProviderOAuthLogin>('provider_oauth_start', args),
-  providerOAuthPoll: (loginId: string) => invoke<ProviderOAuthPoll>('provider_oauth_poll', { loginId }),
-  providerOAuthCancel: (loginId: string) => invoke<void>('provider_oauth_cancel', { loginId }),
-  providerOAuthAccount: (provider: ModelProvider) => invoke<ProviderOAuthAccount>('provider_oauth_account', { provider }),
-  providerOAuthUsage: (provider: ModelProvider) => invoke<ProviderOAuthUsage>('provider_oauth_usage', { provider }),
+    invokeEntity<ProviderOAuthLogin>('provider_oauth_start', args),
+  providerOAuthPoll: (loginId: string) => invokeEntity<ProviderOAuthPoll>('provider_oauth_poll', { loginId }),
+  providerOAuthCancel: (loginId: string) => invokeEntity<void>('provider_oauth_cancel', { loginId }),
+  providerOAuthAccount: (provider: ModelProvider) => invokeEntity<ProviderOAuthAccount>('provider_oauth_account', { provider }),
+  providerOAuthUsage: (provider: ModelProvider) => invokeEntity<ProviderOAuthUsage>('provider_oauth_usage', { provider }),
   providerOAuthDisconnect: (args: { credentialId: string; proxyMode: ProviderProxyMode }) =>
-    invoke<string | null>('provider_oauth_disconnect', args),
+    invokeEntity<string | null>('provider_oauth_disconnect', args),
   desktopPetGetEnabled: () => invoke<boolean>('desktop_pet_get_enabled'),
   desktopPetSetEnabled: (enabled: boolean) =>
     invoke<boolean>('desktop_pet_set_enabled', { enabled }),
@@ -2041,7 +2055,7 @@ export const api = {
     return { id, url: convertFileSrc(id, 'kivio-preview') }
   },
   loadMcpAppResource: async (origin: McpAppOrigin) => {
-    const result = await invoke<{ previewId: string; mimeType: string; prefersBorder: boolean }>('mcp_app_load_resource', { origin })
+    const result = await invokeEntity<{ previewId: string; mimeType: string; prefersBorder: boolean }>('mcp_app_load_resource', { origin })
     return {
       ...result,
       url: convertFileSrc(result.previewId, 'kivio-preview'),
@@ -2082,11 +2096,11 @@ export const api = {
 
   // 提供商相关
   fetchModels: (providerId: string, provider?: ProviderConnectionInput) =>
-    invoke<string[]>('fetch_models', { providerId, provider }),
+    invokeEntity<string[]>('fetch_models', { providerId, provider }),
   fetchModelCatalog: (providerId: string, provider?: ProviderConnectionInput) =>
-    invoke<{ models: string[]; displayNames?: Record<string, string>; capabilities: Record<string, NonNullable<ModelInfo['capabilities']>> }>('fetch_models', { providerId, provider, includeCapabilities: true }),
+    invokeEntity<{ models: string[]; displayNames?: Record<string, string>; capabilities: Record<string, NonNullable<ModelInfo['capabilities']>> }>('fetch_models', { providerId, provider, includeCapabilities: true }),
   testProviderConnection: (providerId: string, provider?: ProviderConnectionInput) =>
-    invoke<{ success: boolean; error?: string }>('test_provider_connection', { providerId, provider }),
+    invokeEntity<{ success: boolean; error?: string }>('test_provider_connection', { providerId, provider }),
 
   // 测试网络搜索：用传入的（可能未保存的）配置真实跑一次搜索
   testWebSearch: (config: NonNullable<Settings['lens']['webSearch']>, query: string, imagePath?: string) =>
@@ -2099,7 +2113,7 @@ export const api = {
 
   // 权限相关（macOS）
   getPermissionStatus: () => invoke<PermissionStatus>('get_permission_status'),
-  openPermissionSettings: (kind: 'accessibility' | 'screen-recording') =>
+  openPermissionSettings: (kind: 'accessibility' | 'screen-recording' | 'automation' | 'full-disk-access') =>
     invoke<void>('open_permission_settings', { kind }),
 
   // 应用信息
@@ -2551,9 +2565,9 @@ export const api = {
       }),
     )
   },
-  onChatConversationsChanged: (listener: (payload: null) => void) => {
+  onChatConversationsChanged: (listener: (payload: 'rows' | null) => void) => {
     if (!isTauriRuntime()) return Promise.resolve(() => {})
-    return on<null>('chat-conversations-changed', listener)
+    return on<'rows' | null>('chat-conversations-changed', listener)
   },
   onChatOpenConversation: (listener: (payload: { conversationId: string; reload?: boolean | null; error?: string | null }) => void) => {
     if (!isTauriRuntime()) return Promise.resolve(() => {})
@@ -2595,7 +2609,7 @@ export const api = {
       ? invokeEntity<{ success: boolean }>('chat_release_external_sends', { ownerId })
       : Promise.resolve({ success: true }),
   chatMcpListTools: (cachedOnly = false) =>
-    invoke<{ success: boolean; tools: ChatToolDefinition[]; error?: string | null; discoveryPending?: boolean }>('chat_mcp_list_tools', { cachedOnly }),
+    invokeEntity<{ success: boolean; tools: ChatToolDefinition[]; error?: string | null; discoveryPending?: boolean }>('chat_mcp_list_tools', { cachedOnly }),
   computerControlCheck: (tool: 'cua' | 'playwright') =>
     invoke<string>('computer_control_check', { tool }),
   computerControlStatus: (tool: 'cua' | 'playwright', checkUpdates = true) =>
@@ -2605,12 +2619,12 @@ export const api = {
   computerControlUpdate: (tool: 'cua' | 'playwright') =>
     invoke<SkillMeta>('computer_control_update', { tool }),
   chatMcpTestServer: (server: ChatMcpServer, timeoutMs?: number) =>
-    invoke<{ success: boolean; tools: ChatToolDefinition[]; error?: string | null; icons?: McpServerIcon[] }>(
+    invokeEntity<{ success: boolean; tools: ChatToolDefinition[]; error?: string | null; icons?: McpServerIcon[] }>(
       'chat_mcp_test_server',
       { server, timeoutMs },
     ),
   chatMcpImportJson: (path: string) =>
-    invoke<{ success: boolean; servers: ChatMcpServer[]; error?: string | null }>(
+    invokeEntity<{ success: boolean; servers: ChatMcpServer[]; error?: string | null }>(
       'chat_mcp_import_json',
       { path },
     ),
@@ -2623,23 +2637,23 @@ export const api = {
   chatMcpServerStatus: (serverId: string) =>
     invokeEntity<McpServerStatus>('chat_mcp_server_status', { serverId }),
   chatMcpListToolDefs: (serverId: string) =>
-    invoke<{ name: string; description: string }[]>('chat_mcp_list_tool_defs', { serverId }),
+    invokeEntity<{ name: string; description: string }[]>('chat_mcp_list_tool_defs', { serverId }),
   /** 后台预热 MCP 连接（fire-and-forget）：不传 = 全部启用的 server；结果走 onMcpServerState 推送。 */
   chatMcpWarmup: (serverIds?: string[]) => {
     if (!isTauriRuntime()) return Promise.resolve()
     return invokeEntity<void>('chat_mcp_warmup', { serverIds })
   },
   chatSessionSkills: (conversationId: string, reload = false) =>
-    invoke<{ success: boolean; skills: SkillMeta[]; warnings?: string[]; error?: string | null }>(
+    invokeEntity<{ success: boolean; skills: SkillMeta[]; warnings?: string[]; error?: string | null }>(
       'chat_session_skills', { conversationId, reload },
     ),
   chatSkillsList: (skillScanPaths?: string[], projectCwd?: string) =>
-    invoke<{ success: boolean; skills: SkillMeta[]; warnings?: string[]; error?: string | null }>(
+    invokeEntity<{ success: boolean; skills: SkillMeta[]; warnings?: string[]; error?: string | null }>(
       'chat_skills_list',
       { skillScanPaths, projectCwd },
     ),
   chatSkillsRead: (skillId: string, projectCwd?: string) =>
-    invoke<{ success: boolean; skill?: SkillDetail | null; error?: string | null }>(
+    invokeEntity<{ success: boolean; skill?: SkillDetail | null; error?: string | null }>(
       'chat_skills_read',
       { skillId, projectCwd },
     ),
@@ -2821,8 +2835,10 @@ export const api = {
   // ========== 自动更新（仅检查 + 跳转，不做自动下载安装） ==========
 
   /** 调后端 GitHub Releases API 检查最新版本 */
-  getModelDatabase: () => invoke<ModelDatabaseSnapshot>('get_model_database'),
-  updateModelDatabase: () => invoke<ModelDatabaseSnapshot>('update_model_database'),
+  getModelDatabase: (knownSnapshotId?: string) => invokeEntity<ModelDatabaseSnapshot | null>(
+    'get_model_database', knownSnapshotId ? { knownSnapshotId } : undefined,
+  ),
+  updateModelDatabase: () => invokeEntity<ModelDatabaseSnapshot>('update_model_database'),
   onModelDatabaseChanged: (listener: (snapshot: ModelDatabaseSnapshot) => void) =>
     on<ModelDatabaseSnapshot>('model-database-changed', listener),
 

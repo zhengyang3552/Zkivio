@@ -1,6 +1,11 @@
 //! Matrix Client-Server API and outbound /sync long polling.
 
-use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use reqwest::{header, Method, StatusCode};
 use serde::Deserialize;
@@ -18,13 +23,16 @@ use super::super::{
 };
 use super::{
     connection_test_result, emit_connected, im_http_error, im_http_json, im_http_response,
-    read_local_media, read_response_bytes_limited, save_pending_attachment, ws, AdapterEvent,
-    AuthenticatedServer, BoxFuture, ChannelRuntimeContext, ImOutboundClient,
-    IM_MAX_ATTACHMENT_BYTES, IM_MAX_UPLOAD_BYTES,
+    read_local_media, read_response_bytes_limited, save_pending_attachment,
+    send_with_rate_limit_retry, ws, AdapterEvent, AuthenticatedServer, BoxFuture,
+    ChannelRuntimeContext, ImOutboundClient, IM_MAX_ATTACHMENT_BYTES, IM_MAX_UPLOAD_BYTES,
+    IM_MEDIA_DOWNLOAD_TIMEOUT, IM_MEDIA_UPLOAD_TIMEOUT,
 };
 
 const CURSOR_KEY: &str = "matrix_since";
 const QUOTE_TIMEOUT: Duration = Duration::from_secs(3);
+const MEMBERS_TIMEOUT: Duration = Duration::from_secs(8);
+const MEMBERS_FAILURE_COOLDOWN: Duration = Duration::from_secs(300);
 const SYNC_TIMEOUT: Duration = Duration::from_secs(45);
 
 struct Matrix {
@@ -49,7 +57,34 @@ impl User {
 struct SyncResponse {
     next_batch: String,
     #[serde(default)]
+    account_data: AccountData,
+    #[serde(default)]
     rooms: Rooms,
+}
+
+#[derive(Default, Deserialize)]
+struct AccountData {
+    #[serde(default)]
+    events: Vec<Value>,
+}
+
+fn update_direct_rooms(account_data: &AccountData, direct_rooms: &mut HashSet<String>) {
+    for event in &account_data.events {
+        if event["type"] != "m.direct" {
+            continue;
+        }
+        let Some(map) = event["content"].as_object() else {
+            continue;
+        };
+        direct_rooms.clear();
+        for rooms in map.values() {
+            if let Some(list) = rooms.as_array() {
+                for room_id in list.iter().filter_map(Value::as_str) {
+                    direct_rooms.insert(room_id.to_owned());
+                }
+            }
+        }
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -161,15 +196,34 @@ impl Matrix {
 
     async fn sync(&self, since: Option<&str>) -> Result<SyncResponse, String> {
         let filter;
-        let query = match since {
-            Some(since) => [("since", since), ("timeout", "30000")],
+        let query: Vec<(&str, &str)> = match since {
+            Some(since) => {
+                // 增量同步同样屏蔽 presence/ephemeral/typing，避免大服务器高频无效唤醒与 429。
+                filter = json!({
+                    "presence": { "types": [] },
+                    "account_data": { "types": ["m.direct"] },
+                    "room": {
+                        "ephemeral": { "types": [] },
+                        "account_data": { "types": [] },
+                        "state": { "lazy_load_members": true }
+                    }
+                })
+                .to_string();
+                vec![("since", since), ("timeout", "30000"), ("filter", &filter)]
+            }
             None => {
                 filter = json!({
                     "presence": { "types": [] },
-                    "room": { "timeline": { "limit": 0 }, "state": { "types": [] } },
+                    "account_data": { "types": ["m.direct"] },
+                    "room": {
+                        "ephemeral": { "types": [] },
+                        "account_data": { "types": [] },
+                        "timeline": { "limit": 0 },
+                        "state": { "types": [] }
+                    }
                 })
                 .to_string();
-                [("timeout", "0"), ("filter", &filter)]
+                vec![("timeout", "0"), ("filter", &filter)]
             }
         };
         let request = self
@@ -190,6 +244,8 @@ impl Matrix {
         events: &mpsc::UnboundedSender<AdapterEvent>,
     ) {
         let mut counts = HashMap::<String, MemberCounts>::new();
+        let mut direct_rooms = HashSet::<String>::new();
+        let mut member_lookup_cooldown = HashMap::<String, Instant>::new();
         let mut connected = false;
         let mut attempt = 0u32;
         loop {
@@ -201,6 +257,7 @@ impl Matrix {
                     connected = true;
                 }
                 let sync = self.sync(since.as_deref()).await?;
+                update_direct_rooms(&sync.account_data, &mut direct_rooms);
                 if !initial_sync && !connected {
                     emit_connected(events, &user.user_id);
                     connected = true;
@@ -211,23 +268,43 @@ impl Matrix {
                     if initial_sync {
                         continue;
                     }
+                    let lookup_cooled_down = member_lookup_cooldown
+                        .get(&room_id)
+                        .is_some_and(|until| Instant::now() < *until);
                     if members.joined.is_none()
                         && members.invited.is_none()
+                        && !lookup_cooled_down
                         && room.timeline.events.iter().any(|event| {
                             event["type"] == "m.room.message" && event["sender"] != user.user_id
                         })
                     {
                         // An incremental sync may omit unchanged counts after an app restart.
-                        if let Ok(snapshot) = self.room_members(&room_id, &sync.next_batch).await {
-                            members.update(snapshot);
+                        match self.room_members(&room_id, &sync.next_batch).await {
+                            Ok(snapshot) => {
+                                member_lookup_cooldown.remove(&room_id);
+                                members.update(snapshot);
+                            }
+                            Err(_) => {
+                                member_lookup_cooldown.insert(
+                                    room_id.clone(),
+                                    Instant::now() + MEMBERS_FAILURE_COOLDOWN,
+                                );
+                            }
                         }
                     }
+                    let is_group = if members.joined.is_some() || members.invited.is_some() {
+                        members.is_group()
+                    } else {
+                        !direct_rooms.contains(&room_id)
+                    };
                     for event in &room.timeline.events {
                         if let Some((mut message, reply_id)) =
-                            parse_message(event, channel_id, &room_id, members.is_group(), user)
+                            parse_message(event, channel_id, &room_id, is_group, user)
                         {
                             if let Some(reply_id) = reply_id {
-                                self.load_quote(&mut message, reply_id).await;
+                                let legacy_bot = (!event["content"]["m.mentions"].is_object())
+                                    .then_some(user.user_id.as_str());
+                                self.load_quote(&mut message, reply_id, legacy_bot).await;
                             }
                             if events.send(AdapterEvent::Inbound(message)).is_err() {
                                 return Ok(());
@@ -281,9 +358,9 @@ impl Matrix {
                 .request_with_query(
                     Method::GET,
                     &["_matrix", "client", "v3", "rooms", room_id, "members"],
-                    &[("at", at)],
+                    &[("at", at), ("membership", "join")],
                 )
-                .timeout(QUOTE_TIMEOUT),
+                .timeout(MEMBERS_TIMEOUT),
         )
         .await?;
         let mut joined = 0;
@@ -301,8 +378,21 @@ impl Matrix {
         })
     }
 
-    async fn load_quote(&self, message: &mut ImInboundMessage, reply_id: &str) {
-        if message.quoted_text.is_some() && message.quoted_sender.is_some() {
+    async fn load_quote(
+        &self,
+        message: &mut ImInboundMessage,
+        reply_id: &str,
+        legacy_bot: Option<&str>,
+    ) {
+        // Never wake solely from user-controlled fallback quote text. Verify
+        // the parent if it claims the bot as sender on a pre-m.mentions client.
+        let include_media =
+            message.pending_attachments.is_empty() && !message.text.trim().is_empty();
+        if !include_media
+            && message.quoted_text.is_some()
+            && message.quoted_sender.is_some()
+            && message.quoted_sender.as_deref() != legacy_bot
+        {
             return;
         }
         let quoted: Result<Value, String> = im_http_json(
@@ -323,11 +413,18 @@ impl Matrix {
         )
         .await;
         if let Ok(quoted) = quoted {
+            if include_media && quoted["type"] == "m.room.message" && quoted["event_id"] == reply_id
+            {
+                message
+                    .pending_attachments
+                    .extend(matrix_attachment(&quoted["content"]));
+            }
             if let Some(body) = quoted["content"]["body"].as_str() {
                 let (body, _, _) = strip_reply_fallback(body);
                 message.quoted_text = Some(body.to_owned());
             }
             if let Some(sender) = quoted["sender"].as_str() {
+                message.mentioned_bot |= legacy_bot == Some(sender);
                 message.quoted_sender = Some(sender.to_owned());
             }
         }
@@ -338,13 +435,16 @@ impl Matrix {
         target: &ImOutboundTarget,
         mut content: Value,
     ) -> Result<(), String> {
-        if target.is_group {
+        if let Some(root) = &target.thread_id {
+            content["m.relates_to"] = json!({"rel_type":"m.thread","event_id":root});
+        }
+        if target.is_group || target.thread_id.is_some() {
             if let Some(reply_id) = &target.reply_to_message_id {
-                content["m.relates_to"] = json!({ "m.in_reply_to": { "event_id": reply_id } });
+                content["m.relates_to"]["m.in_reply_to"] = json!({ "event_id": reply_id });
             }
         }
         let txn_id = Uuid::new_v4().simple().to_string();
-        im_http_response(
+        let response = im_http_response(
             self.server
                 .request(
                     Method::PUT,
@@ -362,6 +462,15 @@ impl Matrix {
                 .json(&content),
         )
         .await?;
+        if content["url"].is_string() {
+            let event: Value = response
+                .json()
+                .await
+                .map_err(|_| super::uncertain_delivery("Matrix 附件回执无效"))?;
+            if !event["event_id"].as_str().is_some_and(|id| !id.is_empty()) {
+                return Err(super::uncertain_delivery("Matrix 附件回执缺少 event_id"));
+            }
+        }
         Ok(())
     }
 
@@ -433,6 +542,44 @@ fn mxc_parts(uri: &str) -> Option<(&str, &str)> {
     (safe_segment(server) && safe_segment(media_id)).then_some((server, media_id))
 }
 
+fn matrix_attachment(content: &Value) -> Option<ImPendingAttachment> {
+    let msgtype = content["msgtype"].as_str()?;
+    if !matches!(msgtype, "m.image" | "m.audio" | "m.file" | "m.video") {
+        return None;
+    }
+    let uri = content["url"].as_str()?;
+    let (_, id) = mxc_parts(uri)?;
+    Some(ImPendingAttachment {
+        file_name: content["filename"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| content["body"].as_str().filter(|s| !s.trim().is_empty()))
+            .unwrap_or(id)
+            .to_owned(),
+        mime_type: content["info"]["mimetype"].as_str().map(str::to_owned),
+        url_or_key: uri.to_owned(),
+        aes_key: None,
+        kind: msgtype.trim_start_matches("m.").to_owned(),
+        extra: Value::Null,
+    })
+}
+
+// Legacy events without m.mentions may use either @localpart or the full Matrix ID.
+fn legacy_mention(body: &str, handle: &str) -> bool {
+    let id_char = |ch: char| {
+        ch.is_ascii_alphanumeric() || matches!(ch, '+' | '_' | '-' | '.' | '=' | ':' | '/')
+    };
+    body.match_indices(handle).any(|(start, matched)| {
+        let after = &body[start + matched.len()..];
+        !body[..start].chars().next_back().is_some_and(id_char)
+            && !after
+                .trim_start_matches(['.', ':'])
+                .chars()
+                .next()
+                .is_some_and(id_char)
+    })
+}
+
 fn parse_message<'a>(
     event: &'a Value,
     channel_id: &str,
@@ -446,47 +593,63 @@ fn parse_message<'a>(
     }
     let event_id = event["event_id"].as_str()?;
     let content = &event["content"];
+    // Edits replace a previous event. Never auto-reply to m.notice (typically sent by bots).
+    let relation = &content["m.relates_to"];
+    if relation["rel_type"] == "m.replace" {
+        return None;
+    }
     let msgtype = content["msgtype"].as_str()?;
     let raw = content["body"].as_str().unwrap_or_default();
     let pending_attachments = match msgtype {
-        "m.text" | "m.notice" | "m.emote" => Vec::new(),
+        "m.text" | "m.emote" => Vec::new(),
         "m.image" | "m.audio" | "m.file" | "m.video" => {
-            let uri = content["url"].as_str();
-            match uri.and_then(|uri| mxc_parts(uri).map(|(_, id)| (uri, id))) {
-                Some((uri, id)) => vec![ImPendingAttachment {
-                    file_name: content["filename"]
-                        .as_str()
-                        .filter(|name| !name.is_empty())
-                        .or_else(|| (!raw.is_empty()).then_some(raw))
-                        .unwrap_or(id)
-                        .to_owned(),
-                    mime_type: content["info"]["mimetype"].as_str().map(str::to_owned),
-                    url_or_key: uri.to_owned(),
-                    aes_key: None,
-                    kind: msgtype.trim_start_matches("m.").to_owned(),
-                    extra: Value::Null,
-                }],
-                None => Vec::new(),
-            }
+            matrix_attachment(content).into_iter().collect()
         }
         _ => return None,
     };
-    let reply_id = content["m.relates_to"]["m.in_reply_to"]["event_id"]
+    let thread_id = relation["event_id"]
+        .as_str()
+        .filter(|root| relation["rel_type"] == "m.thread" && !root.is_empty());
+    let mut reply_id = relation["m.in_reply_to"]["event_id"]
         .as_str()
         .filter(|id| !id.is_empty());
-    let (body, quoted_text, quoted_sender) = if reply_id.is_some() {
-        strip_reply_fallback(raw)
-    } else {
-        (raw, None, None)
-    };
+    let (body, quoted_text, quoted_sender) =
+        if thread_id.is_some() && relation["is_falling_back"] == true {
+            // A fallback for clients without threads is not a user-selected quote.
+            reply_id = None;
+            (strip_reply_fallback(raw).0, None, None)
+        } else if reply_id.is_some() {
+            strip_reply_fallback(raw)
+        } else {
+            (raw, None, None)
+        };
     let mentions = &content["m.mentions"];
-    let direct_mention = mentions["user_ids"]
-        .as_array()
-        .is_some_and(|ids| ids.iter().any(|id| id == &user.user_id))
-        || body.contains(&user.user_id)
-        || body.contains(user.local_mention());
-    let is_at_all = mentions["room"].as_bool().unwrap_or(false) || body.contains("@room");
-    if body.trim().is_empty() && pending_attachments.is_empty() && !(is_group && direct_mention) {
+    let (direct_mention, is_at_all) = if mentions.is_object() {
+        (
+            mentions["user_ids"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|id| id == &user.user_id)),
+            mentions["room"].as_bool().unwrap_or(false),
+        )
+    } else {
+        (
+            legacy_mention(body, &user.user_id) || legacy_mention(body, user.local_mention()),
+            legacy_mention(body, "@room"),
+        )
+    };
+    let body = body.trim();
+    let body = if is_group && direct_mention && msgtype == "m.text" {
+        // Only a leading, complete MXID is unambiguous. A display name or
+        // attachment filename may also appear in the plain-text fallback.
+        body.strip_prefix(&user.user_id)
+            .map(|tail| tail.strip_prefix(':').unwrap_or(tail))
+            .filter(|tail| tail.is_empty() || tail.starts_with(char::is_whitespace))
+            .map(str::trim_start)
+            .unwrap_or(body)
+    } else {
+        body
+    };
+    if body.is_empty() && pending_attachments.is_empty() && !(is_group && direct_mention) {
         return None;
     }
     Some((
@@ -495,8 +658,9 @@ fn parse_message<'a>(
             platform: ImPlatform::Matrix,
             platform_message_id: event_id.to_owned(),
             chat_id: room_id.to_owned(),
-            thread_key: room_id.to_owned(),
-            thread_id: None,
+            thread_key: thread_id
+                .map_or_else(|| room_id.to_owned(), |root| format!("{room_id}:{root}")),
+            thread_id: thread_id.map(str::to_owned),
             is_group,
             mentioned_bot: !is_group || direct_mention,
             is_at_all,
@@ -504,7 +668,7 @@ fn parse_message<'a>(
             quoted_sender,
             sender_id: sender.to_owned(),
             sender_name: None,
-            text: body.trim().to_owned(),
+            text: body.to_owned(),
             attachments: Vec::new(),
             pending_attachments,
             reply_token: None,
@@ -530,7 +694,7 @@ impl ImOutboundClient for Matrix {
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
             for chunk in outbound_markdown_chunks(self.platform(), text) {
-                self.send_event(target, json!({ "msgtype": "m.text", "body": chunk }))
+                self.send_event(target, json!({ "msgtype": "m.notice", "body": chunk }))
                     .await?;
             }
             Ok(())
@@ -557,24 +721,23 @@ impl ImOutboundClient for Matrix {
         Box::pin(async move {
             let (server, media_id) =
                 mxc_parts(&pending.url_or_key).ok_or("无效的 Matrix 媒体地址")?;
-            let response = self
-                .server
-                .request(
-                    Method::GET,
-                    &[
-                        "_matrix", "client", "v1", "media", "download", server, media_id,
-                    ],
-                )
-                .send()
-                .await
-                .map_err(im_http_error)?;
+            let response = send_with_rate_limit_retry(self.server.request_with_timeout(
+                Method::GET,
+                &[
+                    "_matrix", "client", "v1", "media", "download", server, media_id,
+                ],
+                IM_MEDIA_DOWNLOAD_TIMEOUT,
+            ))
+            .await
+            .map_err(im_http_error)?;
             let response = match response.status() {
                 StatusCode::NOT_FOUND
                 | StatusCode::METHOD_NOT_ALLOWED
                 | StatusCode::NOT_IMPLEMENTED => {
-                    im_http_response(self.server.request(
+                    im_http_response(self.server.request_with_timeout(
                         Method::GET,
                         &["_matrix", "media", "v3", "download", server, media_id],
+                        IM_MEDIA_DOWNLOAD_TIMEOUT,
                     ))
                     .await?
                 }
@@ -606,15 +769,16 @@ impl ImOutboundClient for Matrix {
                 .file_name()
                 .ok_or("Matrix 附件缺少文件名")?
                 .to_string_lossy();
-            let mime = crate::chat::attachments::mime_type_for_attachment(&name);
+            let mime = super::media_mime(file_path, &bytes);
             let upload: Value = im_http_json(
                 self.server
-                    .request_with_query(
+                    .request_with_query_and_timeout(
                         Method::POST,
                         &["_matrix", "media", "v3", "upload"],
                         &[("filename", &name)],
+                        IM_MEDIA_UPLOAD_TIMEOUT,
                     )
-                    .header(header::CONTENT_TYPE, mime)
+                    .header(header::CONTENT_TYPE, mime.as_str())
                     .body(bytes),
             )
             .await?;
@@ -622,10 +786,11 @@ impl ImOutboundClient for Matrix {
                 .as_str()
                 .filter(|uri| mxc_parts(uri).is_some())
                 .ok_or("Matrix 未返回有效的媒体地址")?;
-            let msgtype = if mime.starts_with("image/") {
-                "m.image"
-            } else {
-                "m.file"
+            let msgtype = match mime.split_once('/') {
+                Some(("image", _)) => "m.image",
+                Some(("audio", _)) => "m.audio",
+                Some(("video", _)) => "m.video",
+                _ => "m.file",
             };
             let chunks = outbound_markdown_chunks(self.platform(), caption.unwrap_or_default());
             let mut chunks = chunks.iter();
@@ -641,7 +806,7 @@ impl ImOutboundClient for Matrix {
             )
             .await?;
             for chunk in chunks {
-                self.send_event(target, json!({ "msgtype": "m.text", "body": chunk }))
+                self.send_event(target, json!({ "msgtype": "m.notice", "body": chunk }))
                     .await?;
             }
             Ok(())
@@ -651,6 +816,8 @@ impl ImOutboundClient for Matrix {
 
 #[cfg(test)]
 mod tests {
+    const PNG: &[u8] = include_bytes!("../../../icons/32x32.png");
+
     use axum::{
         body::to_bytes,
         extract::{Query, Request, State},
@@ -718,6 +885,112 @@ mod tests {
             .unwrap()
     }
 
+    #[test]
+    fn matrix_addresses_respect_explicit_mentions_and_server_boundaries() {
+        let user = User {
+            user_id: BOT.into(),
+        };
+        for (body, direct) in [
+            (
+                "@bot2 @bot-more @bot:example.org.uk @bot:elsewhere @roommate mail@bot",
+                false,
+            ),
+            ("@alice, @bot:example.org hello", true),
+            ("hello @bot", true),
+        ] {
+            let event = message(
+                "$msg",
+                "@alice:example.org",
+                json!({"msgtype":"m.text","body":body}),
+            );
+            let (msg, _) = parse_message(&event, "channel", "room", true, &user).unwrap();
+            assert_eq!(
+                (msg.mentioned_bot, msg.is_at_all),
+                (direct, false),
+                "{body}"
+            );
+        }
+        let event = message(
+            "$msg",
+            "@alice:example.org",
+            json!({
+                "msgtype":"m.text", "body":"@bot @room", "m.mentions":{"user_ids":["@bot:elsewhere"]}
+            }),
+        );
+        let (msg, _) = parse_message(&event, "channel", "room", true, &user).unwrap();
+        assert!(!msg.mentioned_bot && !msg.is_at_all);
+    }
+
+    #[test]
+    fn matrix_leading_bot_address_keeps_commands_and_bare_mentions_usable() {
+        let user = User {
+            user_id: BOT.into(),
+        };
+        for (body, expected) in [
+            ("@bot:example.org: /help", "/help"),
+            ("@bot:example.org", ""),
+            (
+                "@bot:example.org @alice:example.org 看一下",
+                "@alice:example.org 看一下",
+            ),
+            ("@bot:example.org.uk /help", "@bot:example.org.uk /help"),
+        ] {
+            let event = message(
+                "$id",
+                "@alice:example.org",
+                json!({
+                    "msgtype":"m.text","body":body,"m.mentions":{"user_ids":[BOT]}
+                }),
+            );
+            let (msg, _) = parse_message(&event, "channel", "room", true, &user).unwrap();
+            assert!(msg.mentioned_bot);
+            assert_eq!(msg.text, expected);
+        }
+        let file = message(
+            "$file",
+            "@alice:example.org",
+            json!({
+                "msgtype":"m.file","body":BOT,"m.mentions":{"user_ids":[BOT]},"url":"mxc://example.org/file"
+            }),
+        );
+        let (msg, _) = parse_message(&file, "channel", "room", true, &user).unwrap();
+        assert_eq!(msg.text, BOT);
+        assert_eq!(msg.pending_attachments.len(), 1);
+    }
+
+    #[test]
+    fn matrix_automated_notices_cannot_start_a_reply_loop() {
+        let user = User {
+            user_id: BOT.into(),
+        };
+        let event = message(
+            "$notice",
+            "@auto:example.org",
+            json!({
+                "msgtype":"m.notice", "body":"hello", "m.mentions":{"user_ids":[BOT]}
+            }),
+        );
+        for group in [true, false] {
+            assert!(parse_message(&event, "channel", "room", group, &user).is_none());
+        }
+    }
+
+    #[test]
+    fn matrix_edits_do_not_replay_a_turn() {
+        let user = User {
+            user_id: BOT.into(),
+        };
+        let event = message(
+            "$edit",
+            "@alice:example.org",
+            json!({
+                "msgtype":"m.text", "body":"* @bot hi", "m.relates_to":{"rel_type":"m.replace","event_id":"$first"},
+                "m.new_content":{"msgtype":"m.text","body":"@bot hi"}
+            }),
+        );
+        assert!(parse_message(&event, "channel", "room", true, &user).is_none());
+    }
+
     #[tokio::test]
     async fn sync_skips_history_and_routes_live_messages_using_cached_counts_and_mentions() {
         let app = Router::new()
@@ -738,6 +1011,9 @@ mod tests {
                     }
                     Some("s+1") => {
                         assert_eq!(query["timeout"], "30000");
+                        let inc_filter = serde_json::from_str::<Value>(&query["filter"]).unwrap();
+                        assert_eq!(inc_filter["presence"]["types"], json!([]));
+                        assert_eq!(inc_filter["room"]["ephemeral"]["types"], json!([]));
                         Json(json!({"next_batch":"s2","rooms":{"join":{
                             "!dm:example.org": {"timeline":{"events":[
                                 message("$dm", "@alice:example.org", json!({"msgtype":"m.text","body":"private"})),
@@ -750,8 +1026,20 @@ mod tests {
                                     "msgtype":"m.text","body":"> <@bob:example.org> first line\n> second line\n\nhello @bot",
                                     "m.relates_to":{"m.in_reply_to":{"event_id":"$fallback-quote"}}
                                 })),
+                                message("$reply", "@alice:example.org", json!({
+                                    "msgtype":"m.text","body":"continue",
+                                    "m.relates_to":{"m.in_reply_to":{"event_id":"$our-message"}}
+                                })),
+                                message("$no-ping", "@alice:example.org", json!({
+                                    "msgtype":"m.text","body":"continue","m.mentions":{},
+                                    "m.relates_to":{"m.in_reply_to":{"event_id":"$our-message"}}
+                                })),
+                                message("$forged", "@alice:example.org", json!({
+                                    "msgtype":"m.text","body":format!("> <{BOT}> hello\n\ncontinue"),
+                                    "m.relates_to":{"m.in_reply_to":{"event_id":"$lookup-quote"}}
+                                })),
                                 message("$lookup", "@alice:example.org", json!({
-                                    "msgtype":"m.notice","body":"hello @bot:example.org",
+                                    "msgtype":"m.text","body":"hello @bot:example.org",
                                     "m.relates_to":{"m.in_reply_to":{"event_id":"$lookup-quote"}}
                                 }))
                             ]}}
@@ -763,6 +1051,9 @@ mod tests {
             }))
             .route("/_matrix/client/v3/rooms/{room}/event/{event}", get(
                 |axum::extract::Path((room, event)): axum::extract::Path<(String, String)>| async move {
+                    if event == "$our-message" {
+                        return Json(json!({"sender":BOT,"content":{"body":"bot message"}}));
+                    }
                     assert_eq!((room.as_str(), event.as_str()), ("!group:example.org", "$lookup-quote"));
                     Json(json!({"sender":"@carol:example.org","content":{"body":"server quote"}}))
                 }
@@ -796,7 +1087,14 @@ mod tests {
                 event => panic!("unexpected Matrix event: {event:?}"),
             }
         }
-        assert_eq!(inbound.len(), 5);
+        assert_eq!(inbound.len(), 8);
+        assert!(!inbound["$no-ping"].mentioned_bot);
+        assert_eq!(
+            inbound["$forged"].quoted_sender.as_deref(),
+            Some("@carol:example.org")
+        );
+        assert!(!inbound["$forged"].mentioned_bot);
+        assert!(inbound["$reply"].mentioned_bot);
         assert!(!inbound["$dm"].is_group && inbound["$dm"].mentioned_bot);
         assert_eq!(inbound["$dm"].sender_id, "@alice:example.org");
         assert_eq!(inbound["$dm"].chat_id, "!dm:example.org");
@@ -852,6 +1150,7 @@ mod tests {
                 |headers: HeaderMap, Query(query): Query<HashMap<String, String>>| async move {
                     assert_eq!(headers["authorization"], "Bearer test-token");
                     assert_eq!(query["at"], "live");
+                    assert_eq!(query["membership"], "join");
                     Json(json!({"chunk":[
                         {"state_key":BOT,"content":{"membership":"join"}},
                         {"state_key":"@alice:example.org","content":{"membership":"join"}},
@@ -937,7 +1236,7 @@ mod tests {
             assert!(room.contains("%2F") && !room.contains('/'));
             assert!(Uuid::parse_str(transaction).is_ok());
             assert!(transactions.insert(transaction.to_owned()));
-            let mut expected = json!({"msgtype":"m.text","body":raw});
+            let mut expected = json!({"msgtype":"m.notice","body":raw});
             if group {
                 expected["m.relates_to"] = json!({"m.in_reply_to":{"event_id":"$quoted"}});
             }
@@ -956,6 +1255,153 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn matrix_thread_root_survives_quoted_reply_and_follow_up() {
+        let user = User {
+            user_id: BOT.into(),
+        };
+        let event = message(
+            "$post",
+            "@alice:example.org",
+            json!({
+                "msgtype":"m.text","body":"@bot hi",
+                "m.relates_to":{
+                    "rel_type":"m.thread","event_id":"$root","is_falling_back":true,
+                    "m.in_reply_to":{"event_id":"$previous"}
+                }
+            }),
+        );
+        let (msg, quote) = parse_message(&event, "channel", "!room", true, &user).unwrap();
+        assert_eq!(msg.thread_key, "!room:$root");
+        assert_eq!(msg.thread_id.as_deref(), Some("$root"));
+        assert_eq!(quote, None);
+        let (tx, mut requests) = mpsc::unbounded_channel();
+        let url = mock_http(
+            Router::new().fallback(move |Json(body): Json<Value>| async move {
+                tx.send(body).unwrap();
+                StatusCode::OK
+            }),
+        )
+        .await;
+        let client = client(&url);
+        let mut destination = ImOutboundTarget {
+            chat_id: msg.chat_id,
+            thread_id: msg.thread_id,
+            reply_to_message_id: Some(msg.platform_message_id),
+            ..target(true)
+        };
+        client.send_text(&destination, "one").await.unwrap();
+        destination.reply_to_message_id = None;
+        client.send_text(&destination, "two").await.unwrap();
+        assert_eq!(
+            requests.try_recv().unwrap()["m.relates_to"],
+            json!({
+                "rel_type":"m.thread", "event_id":"$root", "m.in_reply_to":{"event_id":"$post"}
+            })
+        );
+        assert_eq!(
+            requests.try_recv().unwrap()["m.relates_to"],
+            json!({
+                "rel_type":"m.thread", "event_id":"$root"
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn matrix_attachment_quote_fetches_original_and_caption_after_legacy_fallback() {
+        let server = mock_http(Router::new().fallback(||async{
+            Json(json!({"event_id":"$media","sender":"@bob:example.org","type":"m.room.message","content":{
+                "msgtype":"m.file","url":"mxc://example.org/file","filename":"报告.pdf",
+                "body":"这是报告","info":{"mimetype":"application/pdf"}
+            }}))
+        })).await;
+        let event = message(
+            "$id",
+            "@alice:example.org",
+            json!({
+                "msgtype":"m.text","body":"> <@bob:example.org> 报告\n\n请总结",
+                "m.relates_to":{"m.in_reply_to":{"event_id":"$media"}}
+            }),
+        );
+        let user = User {
+            user_id: BOT.into(),
+        };
+        let (mut msg, reply_id) = parse_message(&event, "c", "room", true, &user).unwrap();
+        client(&server)
+            .load_quote(&mut msg, reply_id.unwrap(), None)
+            .await;
+        assert_eq!(msg.text, "请总结");
+        assert_eq!(msg.quoted_text.as_deref(), Some("这是报告"));
+        assert_eq!(msg.pending_attachments.len(), 1);
+        assert_eq!(msg.pending_attachments[0].file_name, "报告.pdf");
+    }
+
+    #[tokio::test]
+    async fn matrix_attachment_receipt_requires_an_event_id() {
+        let server = mock_http(Router::new().fallback(|request: Request| async move {
+            if request.method() == Method::POST {
+                Json(json!({"content_uri":"mxc://example.org/media"}))
+            } else {
+                Json(json!({"errcode":"M_FORBIDDEN"}))
+            }
+        }))
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("archive.zip");
+        std::fs::write(&file, b"PK\x03\x04").unwrap();
+        let error = client(&server)
+            .send_media_file(&target(true), &file, None)
+            .await
+            .unwrap_err();
+        assert!(super::super::is_uncertain_delivery(&error));
+    }
+
+    #[tokio::test]
+    async fn matrix_uploads_audio_and_video_as_playable_events_in_the_original_thread() {
+        let (tx, mut requests) = mpsc::unbounded_channel();
+        let url = mock_http(Router::new().fallback(move |request: Request| {
+            let tx = tx.clone();
+            async move {
+                let method = request.method().clone();
+                let mime = request.headers()["content-type"]
+                    .to_str()
+                    .unwrap()
+                    .to_owned();
+                let bytes = to_bytes(request.into_body(), 4096).await.unwrap();
+                tx.send((mime, bytes)).unwrap();
+                if method == Method::POST {
+                    Json(json!({"content_uri":"mxc://example.org/file"}))
+                } else {
+                    Json(json!({"event_id":"$sent"}))
+                }
+            }
+        }))
+        .await;
+        let client = client(&url);
+        let mut target = target(true);
+        target.thread_id = Some("$root".into());
+        let dir = tempfile::tempdir().unwrap();
+        for (name, mime, kind) in [
+            ("one.mp3", "audio/mpeg", "m.audio"),
+            ("two.MP4", "video/mp4", "m.video"),
+            ("报告.pdf", "application/pdf", "m.file"),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"payload").unwrap();
+            client.send_media_file(&target, &path, None).await.unwrap();
+            let (content_type, bytes) = requests.try_recv().unwrap();
+            assert_eq!(content_type, mime);
+            assert_eq!(bytes.as_ref(), b"payload");
+            let (_, body) = requests.try_recv().unwrap();
+            let content: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(content["msgtype"], kind);
+            assert_eq!(content["info"]["mimetype"], mime);
+            assert_eq!(content["filename"], name);
+            assert_eq!(content["url"], "mxc://example.org/file");
+            assert_eq!(content["m.relates_to"]["event_id"], "$root");
+        }
+    }
+
+    #[tokio::test]
     async fn media_uses_authenticated_download_fallback_and_uploads_images() {
         async fn handle(request: Request) -> Response {
             assert_eq!(request.headers()["authorization"], "Bearer test-token");
@@ -964,7 +1410,7 @@ mod tests {
                     StatusCode::NOT_FOUND.into_response()
                 }
                 (&Method::GET, "/_matrix/media/v3/download/media.example.org/png1") => {
-                    ([(header::CONTENT_TYPE, "image/png")], "png").into_response()
+                    ([(header::CONTENT_TYPE, "image/png")], PNG).into_response()
                 }
                 (&Method::POST, "/_matrix/media/v3/upload") => {
                     let query = request.uri().query().unwrap();
@@ -972,7 +1418,7 @@ mod tests {
                     assert_eq!(request.headers()["content-type"], "image/png");
                     assert_eq!(
                         to_bytes(request.into_body(), 4096).await.unwrap().as_ref(),
-                        b"png"
+                        PNG
                     );
                     Json(json!({"content_uri":"mxc://example.org/upload1"})).into_response()
                 }
@@ -1014,9 +1460,9 @@ mod tests {
             .unwrap();
         assert_eq!(downloaded.file_name, "picture 1.png");
         assert_eq!(downloaded.mime_type.as_deref(), Some("image/png"));
-        assert_eq!(std::fs::read(downloaded.local_path).unwrap(), b"png");
+        assert_eq!(std::fs::read(downloaded.local_path).unwrap(), PNG);
         let upload = inbox.path().join("picture 1.png");
-        std::fs::write(&upload, b"png").unwrap();
+        std::fs::write(&upload, PNG).unwrap();
         client
             .send_media_file(&target(false), &upload, Some("caption"))
             .await

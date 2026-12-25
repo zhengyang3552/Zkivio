@@ -50,6 +50,8 @@ export function useSidebarDisclosures() {
     expandedLists: useIdSet(),
     botTopics: useIdSet(),
     allBotTopics: useIdSet(),
+    forkParents: useIdSet(),
+    allForkParents: useIdSet(),
   }
 }
 
@@ -65,6 +67,7 @@ export function useSidebarDisclosure(group: keyof SidebarDisclosures) {
 // Background summaries are navigation links. Never pass an unscoped foreign ID
 // to the current host's edit, reorder, delete or conversation actions.
 export interface DeviceThread {
+  id: string
   host: DeviceDirectory
   thread: ShellThreadRow
   key: string
@@ -80,7 +83,7 @@ export function otherDeviceThreads(devices: DeviceDirectory[], kind: 'chat' | 'b
         || (kind === 'bot') !== !!thread.botId || homes.has(thread.id)) return []
       const time = typeof thread.updatedAt === 'string' ? Date.parse(thread.updatedAt) / 1000 : thread.updatedAt
       return [{
-        key: scopedEntityKey(host.environmentId, thread.id), host, thread,
+        key: scopedEntityKey(host.environmentId, thread.id), id: thread.id, host, thread,
         pinned: !!thread.pinned || thread.pinnedAt != null,
         updated_at: Number.isFinite(time) ? (time > 1e12 ? time / 1000 : time) : 0,
       }]

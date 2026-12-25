@@ -33,3 +33,23 @@ test('opening the titlebar picker keeps the pane still and its models reachable 
   await current.click()
   await expect(dialog).toBeHidden()
 })
+
+test('the device and model stay identifiable when opening a side panel', async ({ page }) => {
+  await page.goto('/scripts/fixtures/agent-model-picker.html?device=Win-11')
+  const trigger = page.getByRole('button', { name: /Win-11/ })
+  const device = page.locator('.chat-execution-device')
+  const model = page.locator('.chat-model-selector-label')
+  await expect(device).toHaveAccessibleName('Win-11')
+  await expect(model).toContainText('qwen')
+  for (const width of [521, 520, 481, 480, 440, 400]) {
+    // The fixture's fixed sidebar takes 240 pixels.
+    await page.setViewportSize({ width: width + 240, height: 700 })
+    for (const el of [device, model]) {
+      await expect(el).toBeInViewport({ ratio: 1 })
+    }
+    expect((await model.boundingBox()).width).toBeGreaterThan(30)
+  }
+  await trigger.click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog.getByTestId('agent-picker-device-emblem')).toHaveAccessibleName('Win-11')
+})

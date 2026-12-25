@@ -85,6 +85,7 @@ struct GatewayRuntime {
 struct RunningListener {
     shutdown: CancellationToken,
     task: tokio::task::JoinHandle<()>,
+    _mdns: Option<crate::kivio_link::discovery::LanMdnsAdvertiser>,
 }
 
 struct ActiveDevice {
@@ -336,6 +337,46 @@ impl RemoteWebGateway {
         }
     }
 
+    /// Returns the currently bound port if listening, or the configured stable port otherwise.
+    pub fn active_or_configured_port(&self) -> u16 {
+        self.runtime
+            .lock()
+            .bound_addr
+            .map(|a| a.port())
+            .filter(|p| *p != 0)
+            .unwrap_or_else(|| self.config.lock().port)
+    }
+
+    /// Ensures the gateway is actively listening on its configured stable port (default 3773)
+    /// so `tailscale serve --bg http://127.0.0.1:<port>` stays valid across restarts.
+    pub async fn ensure_stable_port_for_tailscale(
+        self: &Arc<Self>,
+        app: &AppHandle,
+    ) -> Result<u16, String> {
+        let mut cfg = self.config.lock().clone();
+        if cfg.port == 0 {
+            cfg.port = 3773;
+        }
+        let current_bound = self.runtime.lock().bound_addr;
+        let already_stable =
+            cfg.enabled && current_bound.is_some_and(|addr| addr.port() == cfg.port);
+        if !already_stable {
+            cfg.enabled = true;
+            cfg.auto_start = true;
+            self.apply_config(app, cfg.clone())
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        let bound = self.runtime.lock().bound_addr.ok_or_else(|| {
+            self.runtime
+                .lock()
+                .last_error
+                .clone()
+                .unwrap_or_else(|| "Failed to start local Remote Web listener".to_owned())
+        })?;
+        Ok(bound.port())
+    }
+
     /// Starts an internal loopback HTTP/WS listener on demand (e.g. when Desktop enables
     /// `Kivio Link` or requests `PrimaryLocal` info) without changing LAN exposure.
     pub async fn ensure_loopback_started(self: &Arc<Self>, app: &AppHandle) {
@@ -454,9 +495,31 @@ impl RemoteWebGateway {
                 Some(app.clone()),
                 shutdown.clone(),
             ));
+            let mdns = if !bound_addr.ip().is_loopback() {
+                let desc = self.kivio_link.descriptor_service();
+                let env_id = desc.environment_id().to_owned();
+                let label = desc.default_label().to_owned();
+                let platform = desc.platform().clone();
+                let port = bound_addr.port();
+                crate::kivio_link::discovery::LanMdnsAdvertiser::start(
+                    &env_id,
+                    &label,
+                    port,
+                    &platform.os,
+                    platform.machine.as_deref(),
+                    None,
+                )
+                .ok()
+            } else {
+                None
+            };
             let mut runtime = self.runtime.lock();
             runtime.bound_addr = Some(bound_addr);
-            runtime.listener = Some(RunningListener { shutdown, task });
+            runtime.listener = Some(RunningListener {
+                shutdown,
+                task,
+                _mdns: mdns,
+            });
             Ok::<_, std::io::Error>(())
         }
         .await;
@@ -480,7 +543,13 @@ impl RemoteWebGateway {
             runtime.bound_addr = None;
             runtime.listener.take()
         };
-        if let Some(RunningListener { shutdown, mut task }) = listener {
+        if let Some(RunningListener {
+            shutdown,
+            mut task,
+            _mdns,
+        }) = listener
+        {
+            drop(_mdns);
             shutdown.cancel();
             if tokio::time::timeout(Duration::from_secs(3), &mut task)
                 .await

@@ -375,8 +375,8 @@ export const IM_PLATFORMS: ImPlatformMeta[] = [
     macOnly: true,
     zhSummary: '本机 Messages',
     enSummary: 'macOS Messages',
-    zhGuide: '仅支持 macOS。请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中授权 Kivio，并在「自动化」中允许 Kivio 控制「信息」App。',
-    enGuide: 'Available on macOS only. In System Settings → Privacy & Security, grant Kivio Full Disk Access and allow it to control Messages under Automation.',
+    zhGuide: '打开「信息」并登录，点「申请并检查权限」，按提示允许控制「信息」。首次请求后，Kivio Desktop（开发版为 Kivio Dev）才会出现在「自动化」中。接收消息还需在「完全磁盘访问权限」中点「+」添加并开启同一应用，然后重启 Kivio。检查不会发送消息。',
+    enGuide: 'Sign in to Messages, click “Request & Check Permissions” and allow access. Kivio Desktop (Kivio Dev for development builds) appears under Automation after the first request. To receive messages, add the same app to Full Disk Access, enable it and restart Kivio. The check sends no messages.',
   },
 ]
 

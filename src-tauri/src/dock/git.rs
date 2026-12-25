@@ -1581,6 +1581,60 @@ pub(crate) fn prepare_project_worktree(
     Ok((path_text, branch))
 }
 
+/// 当源对话已在某个独立 worktree 中工作时，反查该 worktree 所属的主仓库路径（须位于项目根目录内）
+/// 及当前检出分支，以便分叉再建新 worktree 时落在同一 `<repo>-worktrees/` 下且基于当前分支切出。
+pub(crate) fn primary_repo_for_worktree(
+    project_root: &str,
+    worktree_path: &str,
+) -> Result<Option<(String, Option<String>)>, String> {
+    if !Path::new(worktree_path).is_dir() {
+        return Ok(None);
+    }
+    let output = run_git(
+        worktree_path,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let common_stdout = String::from_utf8_lossy(&output.stdout);
+    let common_raw = common_stdout.trim();
+    if common_raw.is_empty() {
+        return Ok(None);
+    }
+    let Some(primary_dir) = Path::new(common_raw).parent() else {
+        return Ok(None);
+    };
+    let Ok(canonical_project) = fs::canonicalize(project_root) else {
+        return Ok(None);
+    };
+    let Ok(canonical_primary) = fs::canonicalize(primary_dir) else {
+        return Ok(None);
+    };
+    if !canonical_primary.starts_with(&canonical_project) {
+        return Ok(None);
+    }
+    if !fs::symlink_metadata(canonical_primary.join(".git"))
+        .map(|meta| meta.is_dir() && !is_link(&meta))
+        .unwrap_or(false)
+    {
+        return Ok(None);
+    }
+    let head_branch = ensure_ready_state(worktree_path).ok().and_then(|state| {
+        (!state.head.is_empty() && state.head != "(detached)").then_some(state.head)
+    });
+    let cleaned = crate::utils::strip_windows_verbatim_prefix(canonical_primary)
+        .to_string_lossy()
+        .into_owned();
+    Ok(Some((cleaned, head_branch)))
+}
+
+/// 分叉建 worktree 后若会话持久化失败，尽力回滚刚创建的 worktree 与分支，避免残留孤立目录。
+pub(crate) fn cleanup_managed_worktree(repo_root: &str, worktree_path: &str, branch: &str) {
+    let _ = run_git(repo_root, &["worktree", "remove", "--force", worktree_path]);
+    let _ = run_git(repo_root, &["branch", "-D", branch]);
+}
+
 // ---- 提交信息上下文 ----
 
 const COMMIT_CONTEXT_STAT_CHARS: usize = 8_000;

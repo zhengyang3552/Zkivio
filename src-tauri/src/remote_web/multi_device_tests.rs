@@ -1234,6 +1234,7 @@ async fn kivio_link_reverse_tunnel_full_roundtrip_and_socks5_preview_loopback_tu
                                                 environment_id,
                                                 generation: 7,
                                                 initial_stream_window: INITIAL_TUNNEL_STREAM_WINDOW,
+                                                response_flow_control: false,
                                             };
                                             let _ = socket.send(AxumWsMessage::Binary(ack.encode_binary().unwrap().into())).await;
                                             st.connected_notify.notify_waiters();

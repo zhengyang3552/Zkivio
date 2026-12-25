@@ -34,7 +34,6 @@ import { isChatWindowViewing } from '../notificationView'
 import type { ConversationListItem } from '../types'
 import { useClampedMenuPosition } from '../useClampedMenuPosition'
 import { useCloseAnimation } from '../useCloseAnimation'
-import { MachineGlyph } from '../../components/DeviceGlyph'
 import { DeviceThreadLink, type NavigateDevice } from '../SidebarDevices'
 import { environmentView } from '../../api/environmentView'
 import type { BotEndpoint } from './crossDeviceDelivery'
@@ -359,7 +358,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
 
   const topicDrag = useInsertionReorder({
     listRef,
-    rowSelector: '.kv-conv-row',
+    rowSelector: '[data-reorder-conv]',
     onDrop: (id, toIndex, groupId) => {
       if (!groupId) return
       const nextPins = withPinAt(conversationPins[groupId] ?? [], id, toIndex)
@@ -852,7 +851,8 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                             disabled={!row.ready}
                             onClick={() => openRow(row)}
                             onDoubleClick={() => startRenameBot(row)}
-                            title={bot.soulSummary ? `${bot.name} — ${bot.soulSummary}` : bot.name}
+                            title={[bot.soulSummary ? `${bot.name} — ${bot.soulSummary}` : bot.name, row.owner?.label].filter(Boolean).join('\n')}
+                            aria-description={row.owner?.label}
                             className={`flex h-full min-w-0 flex-1 items-center gap-[9px] pl-[11px] pr-1 text-left text-[13px] ${
                               isHomeActive ? 'font-medium text-[var(--text)]' : 'font-medium'
                             }`}
@@ -985,12 +985,6 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                               </IconButton>
                             </div>}
                           </div>
-                          {row.owner && (
-                            <span role="img" title={row.owner.label} aria-label={row.owner.label}
-                              className="mr-1 inline-flex size-5 shrink-0 items-center justify-center text-[var(--text-muted)]">
-                              <MachineGlyph machine={row.owner.machine} />
-                            </span>
-                          )}
                         </>
                       )}
                     </div>
@@ -1012,6 +1006,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                               sets={EMPTY_SETS}
                               lang={lang}
                               compact
+                              groupForks={false}
                               showAssistantName={false}
                               onSelectConversation={(id, conversation) => {
                                 onSelectConversation(id, conversation, { project: null, set: null })

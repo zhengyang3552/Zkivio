@@ -1,8 +1,13 @@
 //! DingTalk Stream Mode callbacks and robot OpenAPI delivery.
 
-use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
-use futures::{SinkExt, StreamExt};
+use futures::StreamExt;
 use parking_lot::Mutex as SyncMutex;
 use reqwest::{multipart, Client, RequestBuilder, Url};
 use serde::Deserialize;
@@ -20,8 +25,9 @@ use super::super::types::{
 };
 use super::{
     platform_https_url, read_local_media, read_response_bytes_limited, reconnect_websocket,
-    save_inbox_media, ws, AdapterEvent, BoxFuture, ChannelRuntimeContext, ImOutboundClient,
-    IM_MAX_ATTACHMENT_BYTES, UNREDIRECTED_HTTP,
+    save_inbound_file, send_with_rate_limit_retry, ws, AdapterEvent, BoxFuture,
+    ChannelRuntimeContext, ImOutboundClient, IM_MAX_ATTACHMENT_BYTES, IM_MEDIA_DOWNLOAD_TIMEOUT,
+    IM_MEDIA_UPLOAD_TIMEOUT, UNREDIRECTED_HTTP,
 };
 
 const API_BASE: &str = "https://api.dingtalk.com/v1.0";
@@ -29,20 +35,24 @@ const MEDIA_UPLOAD_URL: &str = "https://oapi.dingtalk.com/media/upload";
 const BOT_TOPIC: &str = "/v1.0/im/bot/messages/get";
 const ACCESS_TOKEN_HEADER: &str = "x-acs-dingtalk-access-token";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+const DINGTALK_MAX_UPLOAD_BYTES: usize = 20 * 1024 * 1024;
+const STREAM_PING_INTERVAL: Duration = Duration::from_secs(30);
+const STREAM_LIVENESS_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_CHAT_ROUTES: usize = 1024;
 
 struct DingTalkOutbound {
     http: Client,
     api_base: String,
+    media_upload_url: Url,
     app_id: String,
     app_secret: String,
-    access_token: Mutex<Option<AccessToken>>,
+    access_token: Mutex<Option<Arc<AccessToken>>>,
     chats: SyncMutex<HashMap<String, ChatRoute>>,
 }
 
 struct AccessToken {
     value: String,
-    refresh_at: Instant,
+    refresh_at: SystemTime,
 }
 
 struct SessionWebhook {
@@ -61,6 +71,7 @@ impl DingTalkOutbound {
         Self {
             http,
             api_base: API_BASE.to_owned(),
+            media_upload_url: Url::parse(MEDIA_UPLOAD_URL).expect("valid DingTalk upload URL"),
             app_id: secrets
                 .app_id
                 .as_deref()
@@ -78,13 +89,13 @@ impl DingTalkOutbound {
         }
     }
 
-    async fn access_token(&self) -> Result<String, String> {
+    async fn access_token_arc(&self) -> Result<Arc<AccessToken>, String> {
         let mut cache = self.access_token.lock().await;
         if let Some(token) = cache
             .as_ref()
-            .filter(|token| token.refresh_at > Instant::now())
+            .filter(|token| token.refresh_at > SystemTime::now())
         {
-            return Ok(token.value.clone());
+            return Ok(Arc::clone(token));
         }
         let payload = json!({"appKey": self.app_id, "appSecret": self.app_secret});
         let body = ding_json(
@@ -96,34 +107,63 @@ impl DingTalkOutbound {
         .await?;
         let value = nonempty_string(&body, "accessToken").ok_or("钉钉鉴权响应缺少 accessToken")?;
         let lifetime = body["expireIn"].as_u64().unwrap_or(0).min(86_400);
-        let refresh_at = Instant::now() + Duration::from_secs(lifetime.saturating_sub(60));
-        *cache = Some(AccessToken {
+        let refresh_at = SystemTime::now() + Duration::from_secs(lifetime.saturating_sub(60));
+        let token = Arc::new(AccessToken {
             value: value.to_owned(),
             refresh_at,
         });
-        Ok(value.to_owned())
+        *cache = Some(Arc::clone(&token));
+        Ok(token)
     }
 
-    async fn test_connection(&self) -> ImTestResult {
-        match self.access_token().await {
-            Ok(_) => ImTestResult {
-                ok: true,
-                message: "钉钉机器人鉴权成功".into(),
-                bot_username: Some(self.app_id.clone()),
-            },
-            Err(message) => ImTestResult {
-                ok: false,
-                message,
-                bot_username: None,
-            },
+    async fn access_token(&self) -> Result<String, String> {
+        Ok(self.access_token_arc().await?.value.clone())
+    }
+
+    async fn invalidate_token(&self, rejected: &Arc<AccessToken>) {
+        let mut cache = self.access_token.lock().await;
+        if cache
+            .as_ref()
+            .is_some_and(|cached| Arc::ptr_eq(cached, rejected))
+        {
+            *cache = None;
         }
     }
 
-    async fn connect(
+    async fn ding_authed_json(
         &self,
-        channel_id: &str,
-        events: &mpsc::UnboundedSender<AdapterEvent>,
-    ) -> Result<(), String> {
+        build: impl Fn(&str) -> RequestBuilder,
+        action: &str,
+    ) -> Result<Value, String> {
+        let mut can_retry_auth = true;
+        loop {
+            let token = self.access_token_arc().await?;
+            let response = ding_request(build(&token.value), action).await?;
+            let status = response.status();
+            let raw_bytes = response
+                .bytes()
+                .await
+                .map_err(|err| format!("钉钉{action}响应无效: {}", err.without_url()))?;
+            let body: Option<Value> = serde_json::from_slice(&raw_bytes).ok();
+            let auth_expired = status == reqwest::StatusCode::UNAUTHORIZED
+                || body.as_ref().is_some_and(ding_auth_expired);
+            if auth_expired && can_retry_auth {
+                self.invalidate_token(&token).await;
+                can_retry_auth = false;
+                continue;
+            }
+            if !status.is_success() {
+                return Err(format!("钉钉{action}失败 (HTTP {status})"));
+            }
+            let body = body.ok_or_else(|| format!("钉钉{action}响应无效"))?;
+            if !ding_accepted(&body) {
+                return Err(format!("钉钉{action}被拒绝"));
+            }
+            return Ok(body);
+        }
+    }
+
+    async fn open_stream_url(&self) -> Result<Url, String> {
         let body = ding_json(
             self.http
                 .post(format!("{}/gateway/connections/open", self.api_base))
@@ -150,6 +190,37 @@ impl DingTalkOutbound {
             return Err("钉钉 Stream 地址无效".into());
         }
         url.query_pairs_mut().append_pair("ticket", ticket);
+        Ok(url)
+    }
+
+    async fn test_connection(&self) -> ImTestResult {
+        if let Err(message) = self.access_token().await {
+            return ImTestResult {
+                ok: false,
+                message,
+                bot_username: None,
+            };
+        }
+        match self.open_stream_url().await {
+            Ok(_) => ImTestResult {
+                ok: true,
+                message: "钉钉机器人鉴权与 Stream 通道就绪".into(),
+                bot_username: Some(self.app_id.clone()),
+            },
+            Err(message) => ImTestResult {
+                ok: false,
+                message: format!("{message}（请确认已在钉钉开放平台开启机器人 Stream 模式）"),
+                bot_username: None,
+            },
+        }
+    }
+
+    async fn connect(
+        &self,
+        channel_id: &str,
+        events: &mpsc::UnboundedSender<AdapterEvent>,
+    ) -> Result<(), String> {
+        let url = self.open_stream_url().await?;
         let mut socket = ws::connect_wss(url.as_str()).await?;
         let _ = events.send(AdapterEvent::Status {
             status: ImChannelStatus::Connected,
@@ -166,50 +237,75 @@ impl DingTalkOutbound {
         channel_id: &str,
         events: &mpsc::UnboundedSender<AdapterEvent>,
     ) -> Result<(), String> {
-        while let Some(frame) = socket.next().await {
-            let frame = frame.map_err(|_| "钉钉 Stream 收包失败")?;
-            match frame {
-                Message::Text(text) => {
-                    let Ok(frame) = serde_json::from_str::<StreamFrame>(&text) else {
-                        continue;
-                    };
-                    let ack_data = match (frame.kind.as_str(), frame.headers.topic.as_str()) {
-                        ("SYSTEM", "ping") => frame.data.clone(),
-                        ("SYSTEM", "disconnect") => {
-                            let _ = time::timeout(Duration::from_secs(2), socket.close(None)).await;
-                            return Ok(());
-                        }
-                        ("CALLBACK", BOT_TOPIC) => json!("{\"response\":null}"),
-                        _ => continue,
-                    };
-                    let Some(message_id) = frame.headers.message_id else {
-                        continue;
-                    };
-                    let ack = json!({
-                        "code": 200,
-                        "headers": {"contentType": "application/json", "messageId": message_id},
-                        "message": "OK",
-                        "data": ack_data,
-                    });
-                    time::timeout(HTTP_TIMEOUT, socket.send(Message::text(ack.to_string())))
+        let mut ping_interval = time::interval(STREAM_PING_INTERVAL);
+        ping_interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+        ping_interval.tick().await;
+        let mut last_activity = Instant::now();
+
+        loop {
+            let liveness_deadline = last_activity + STREAM_LIVENESS_TIMEOUT;
+            tokio::select! {
+                _ = time::sleep_until(liveness_deadline) => {
+                    ws::close_timed(socket).await;
+                    return Err("钉钉 Stream 心跳超时".into());
+                }
+                _ = ping_interval.tick() => {
+                    ws::send_timed(socket, Message::Ping(Vec::new().into()))
                         .await
-                        .map_err(|_| "钉钉 Stream 回执超时")?
-                        .map_err(|_| "钉钉 Stream 回执发送失败")?;
-                    if frame.kind == "CALLBACK" {
-                        if let Some((message, route)) = parse_callback(frame.data, channel_id) {
-                            self.remember_chat(&message.chat_id, route);
-                            if events.send(AdapterEvent::Inbound(message)).is_err() {
-                                return Ok(());
+                        .map_err(|_| "钉钉 Stream 心跳发送失败")?;
+                }
+                next = socket.next() => {
+                    let Some(frame) = next else {
+                        return Err("钉钉 Stream 已断开".into());
+                    };
+                    let frame = frame.map_err(|_| "钉钉 Stream 收包失败")?;
+                    last_activity = Instant::now();
+                    match frame {
+                        Message::Text(text) => {
+                            let Ok(frame) = serde_json::from_str::<StreamFrame>(&text) else {
+                                continue;
+                            };
+                            let ack_data = match (frame.kind.as_str(), frame.headers.topic.as_str()) {
+                                ("SYSTEM", "ping") => frame.data.clone(),
+                                ("SYSTEM", "disconnect") => {
+                                    ws::close_timed(socket).await;
+                                    return Ok(());
+                                }
+                                ("CALLBACK", BOT_TOPIC) => json!("{\"response\":null}"),
+                                _ => continue,
+                            };
+                            let Some(message_id) = frame.headers.message_id else {
+                                continue;
+                            };
+                            let ack = json!({
+                                "code": 200,
+                                "headers": {"contentType": "application/json", "messageId": message_id},
+                                "message": "OK",
+                                "data": ack_data,
+                            });
+                            ws::send_timed(socket, Message::text(ack.to_string()))
+                                .await
+                                .map_err(|_| "钉钉 Stream 回执发送失败")?;
+                            if frame.kind == "CALLBACK" {
+                                if let Some((message, route)) = parse_callback(frame.data, channel_id) {
+                                    self.remember_chat(&message.chat_id, route);
+                                    if events.send(AdapterEvent::Inbound(message)).is_err() {
+                                        return Ok(());
+                                    }
+                                }
                             }
                         }
+                        Message::Ping(_) => {
+                            ws::flush_timed(socket)
+                                .await
+                                .map_err(|_| "钉钉 Stream Pong 失败")?;
+                        }
+                        Message::Close(_) => return Err("钉钉 Stream 已关闭".into()),
+                        _ => {}
                     }
                 }
-                Message::Ping(_) => socket.flush().await.map_err(|_| "钉钉 Stream Pong 失败")?,
-                Message::Close(_) => return Err("钉钉 Stream 已关闭".into()),
-                _ => {}
             }
         }
-        Err("钉钉 Stream 已断开".into())
     }
 
     fn remember_chat(&self, chat_id: &str, mut route: ChatRoute) {
@@ -296,23 +392,96 @@ impl DingTalkOutbound {
             payload["userIds"] = json!([staff_id]);
             "robot/oToMessages/batchSend"
         };
-        let token = self.access_token().await?;
-        let response = ding_json(
-            self.http
-                .post(format!("{}/{path}", self.api_base))
-                .header(ACCESS_TOKEN_HEADER, token)
-                .json(&payload),
-            "发送消息",
-        )
-        .await?;
-        if !target.is_group
-            && response["invalidStaffIdList"]
-                .as_array()
-                .is_some_and(|ids| !ids.is_empty())
+        let url = format!("{}/{path}", self.api_base);
+        let response = self
+            .ding_authed_json(
+                |token| {
+                    self.http
+                        .post(&url)
+                        .header(ACCESS_TOKEN_HEADER, token)
+                        .json(&payload)
+                },
+                "发送消息",
+            )
+            .await?;
+        // batchSend returns per-recipient failures even alongside a processQueryKey.
+        // We send to exactly one recipient, so any such failure is final.
+        if !target.is_group {
+            for (field, reason) in [
+                ("invalidStaffIdList", "钉钉拒绝向该 Staff ID 发送消息"),
+                (
+                    "flowControlledStaffIdList",
+                    "钉钉向该用户发送消息时受到限流",
+                ),
+                ("filteredStaffIdList", "钉钉已过滤该收件人"),
+            ] {
+                if response[field]
+                    .as_array()
+                    .is_some_and(|ids| !ids.is_empty())
+                {
+                    return Err(reason.into());
+                }
+            }
+        }
+        if matches!(key, "sampleImageMsg" | "sampleFile")
+            && nonempty_string(&response, "processQueryKey").is_none()
         {
-            return Err("钉钉拒绝向该 Staff ID 发送消息".into());
+            return Err(super::uncertain_delivery(
+                "钉钉附件发送回执缺少 processQueryKey",
+            ));
         }
         Ok(())
+    }
+
+    async fn download_attachment(
+        &self,
+        pending: &ImPendingAttachment,
+        inbox_dir: &Path,
+        cdn: Client,
+    ) -> Result<ImInboundAttachment, String> {
+        let robot_code = nonempty_string(&pending.extra, "robotCode").unwrap_or(&self.app_id);
+        let url = format!("{}/robot/messageFiles/download", self.api_base);
+        let payload = json!({"downloadCode": pending.url_or_key, "robotCode": robot_code});
+        let body = self
+            .ding_authed_json(
+                |token| {
+                    self.http
+                        .post(&url)
+                        .header(ACCESS_TOKEN_HEADER, token)
+                        .json(&payload)
+                },
+                "获取附件",
+            )
+            .await?;
+        let download = if nonempty_string(&body, "downloadUrl").is_some() {
+            &body
+        } else {
+            &body["data"]
+        };
+        let url = nonempty_string(download, "downloadUrl")
+            .and_then(dingtalk_download_url)
+            .ok_or("钉钉附件下载地址无效")?;
+        let response =
+            ding_request_with_timeout(cdn.get(url), IM_MEDIA_DOWNLOAD_TIMEOUT, "下载附件").await?;
+        if !response.status().is_success() {
+            return Err(format!("钉钉下载附件失败 (HTTP {})", response.status()));
+        }
+        let mime_type = if pending.kind == "picture" {
+            Some("image/jpeg".to_owned())
+        } else {
+            response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|mime| mime.to_str().ok())
+                .filter(|mime| *mime != "application/octet-stream")
+                .map(str::to_owned)
+                .or_else(|| pending.mime_type.clone())
+        };
+        let bytes = read_response_bytes_limited(response, IM_MAX_ATTACHMENT_BYTES).await?;
+        let name = nonempty_string(download, "fileName")
+            .or_else(|| nonempty_string(download, "fieldName"))
+            .unwrap_or(&pending.file_name);
+        save_inbound_file(inbox_dir, name, mime_type.as_deref(), &bytes).await
     }
 }
 
@@ -321,22 +490,60 @@ fn dingtalk_host(url: &Url) -> bool {
         .is_some_and(|host| host.ends_with(".dingtalk.com"))
 }
 
+fn dingtalk_download_url(raw: &str) -> Option<Url> {
+    if let Some(url) = platform_https_url(raw) {
+        return Some(url);
+    }
+    // 钉钉 /robot/messageFiles/download 常返回 http:// 的阿里云 OSS / 钉钉静态域名签名链接。
+    let url = Url::parse(raw).ok()?;
+    let host = url.host_str()?;
+    let trusted_http_host = host.ends_with(".dingtalk.com")
+        || host.ends_with(".aliyuncs.com")
+        || host.ends_with(".alicdn.com");
+    (url.scheme() == "http"
+        && trusted_http_host
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none())
+    .then_some(url)
+}
+
+fn ding_auth_expired(body: &Value) -> bool {
+    body.get("code")
+        .and_then(Value::as_str)
+        .is_some_and(|code| code.eq_ignore_ascii_case("InvalidAuthentication"))
+        || body
+            .get("errcode")
+            .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+            .is_some_and(|code| matches!(code, 40014 | 42001))
+}
+
 fn session_webhook_url(raw: &str) -> Option<Url> {
     let url = platform_https_url(raw)?;
     dingtalk_host(&url).then_some(url)
 }
 
-async fn ding_request(request: RequestBuilder, action: &str) -> Result<reqwest::Response, String> {
-    request
-        .timeout(HTTP_TIMEOUT)
-        .send()
+async fn ding_request_with_timeout(
+    request: RequestBuilder,
+    timeout: Duration,
+    action: &str,
+) -> Result<reqwest::Response, String> {
+    send_with_rate_limit_retry(request.timeout(timeout))
         .await
         .map_err(|err| format!("钉钉{action}失败: {}", err.without_url()))
 }
 
+async fn ding_request(request: RequestBuilder, action: &str) -> Result<reqwest::Response, String> {
+    ding_request_with_timeout(request, HTTP_TIMEOUT, action).await
+}
+
 fn ding_accepted(body: &Value) -> bool {
-    body.get("errcode")
-        .is_none_or(|code| code.as_i64() == Some(0) || code.as_str() == Some("0"))
+    body.is_object()
+        && ["errcode", "code"].into_iter().all(|key| {
+            body.get(key)
+                .is_none_or(|code| code.as_i64() == Some(0) || code.as_str() == Some("0"))
+        })
 }
 
 async fn ding_json(request: RequestBuilder, action: &str) -> Result<Value, String> {
@@ -370,10 +577,13 @@ async fn send_webhook(url: &Url, markdown: &Value) -> Result<bool, String> {
     if !status.is_success() {
         return Err(format!("钉钉会话回复失败 (HTTP {status})"));
     }
-    let body = response
+    let body: Value = response
         .json()
         .await
         .map_err(|err| format!("钉钉会话回复响应无效: {}", err.without_url()))?;
+    if body.get("errcode").is_none() {
+        return Err("钉钉会话回复缺少确认状态".into());
+    }
     Ok(ding_accepted(&body))
 }
 
@@ -417,7 +627,7 @@ impl ImOutboundClient for DingTalkOutbound {
         caption: Option<&'a str>,
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
-            let bytes = read_local_media(file_path, IM_MAX_ATTACHMENT_BYTES).await?;
+            let bytes = read_local_media(file_path, DINGTALK_MAX_UPLOAD_BYTES).await?;
             let name = file_path
                 .file_name()
                 .ok_or("钉钉附件缺少文件名")?
@@ -426,25 +636,44 @@ impl ImOutboundClient for DingTalkOutbound {
                 .extension()
                 .and_then(|ext| ext.to_str())
                 .map(str::to_ascii_lowercase);
+            let mime = super::media_mime(file_path, &bytes);
+            // 钉钉 type=image 仅支持 jpg/gif/png/bmp，webp 归类为 file 避免被网关拒绝。
             let is_image = matches!(
-                extension.as_deref(),
-                Some("jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp")
+                mime.as_str(),
+                "image/jpeg" | "image/png" | "image/gif" | "image/bmp"
             );
             let kind = if is_image { "image" } else { "file" };
             let token = self.access_token().await?;
-            let file = multipart::Part::bytes(bytes).file_name(name.to_string());
-            let mut upload = Url::parse(MEDIA_UPLOAD_URL).expect("valid DingTalk upload URL");
+            let file = multipart::Part::bytes(bytes)
+                .file_name(name.to_string())
+                .mime_str(&mime)
+                .map_err(|_| "钉钉媒体类型无效")?;
+            let mut upload = self.media_upload_url.clone();
             upload
                 .query_pairs_mut()
                 .append_pair("access_token", &token)
                 .append_pair("type", kind);
-            let body = ding_json(
+            let response = ding_request_with_timeout(
                 self.http
                     .post(upload)
                     .multipart(multipart::Form::new().part("media", file)),
+                IM_MEDIA_UPLOAD_TIMEOUT,
                 "上传媒体",
             )
             .await?;
+            if !response.status().is_success() {
+                return Err(format!("钉钉上传媒体失败 (HTTP {})", response.status()));
+            }
+            let body: Value = response
+                .json()
+                .await
+                .map_err(|err| format!("钉钉上传媒体响应无效: {}", err.without_url()))?;
+            if !ding_accepted(&body) {
+                return Err("钉钉上传媒体被拒绝".into());
+            }
+            if body.get("errcode").is_none() {
+                return Err("钉钉上传响应缺少确认状态".into());
+            }
             let media_id = nonempty_string(&body, "media_id").ok_or("钉钉上传响应缺少 media_id")?;
             let (key, params) = if is_image {
                 ("sampleImageMsg", json!({"photoURL": media_id}))
@@ -472,39 +701,9 @@ impl ImOutboundClient for DingTalkOutbound {
         inbox_dir: &'a Path,
     ) -> BoxFuture<'a, Result<Option<ImInboundAttachment>, String>> {
         Box::pin(async move {
-            let token = self.access_token().await?;
-            let body = ding_json(
-                self.http
-                    .post(format!("{}/robot/messageFiles/download", self.api_base))
-                    .header(ACCESS_TOKEN_HEADER, token)
-                    .json(&json!({"downloadCode": pending.url_or_key, "robotCode": self.app_id})),
-                "获取附件",
-            )
-            .await?;
-            let url = nonempty_string(&body, "downloadUrl")
-                .and_then(platform_https_url)
-                .ok_or("钉钉附件下载地址无效")?;
-            let response = ding_request(UNREDIRECTED_HTTP.get().get(url), "下载附件").await?;
-            if !response.status().is_success() {
-                return Err(format!("钉钉下载附件失败 (HTTP {})", response.status()));
-            }
-            let mime_type = response
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|mime| mime.to_str().ok())
-                .filter(|mime| *mime != "application/octet-stream")
-                .map(str::to_owned)
-                .or_else(|| pending.mime_type.clone());
-            let bytes = read_response_bytes_limited(response, IM_MAX_ATTACHMENT_BYTES).await?;
-            let name = nonempty_string(&body, "fileName")
-                .or_else(|| nonempty_string(&body, "fieldName"))
-                .unwrap_or(&pending.file_name);
-            let path = save_inbox_media(inbox_dir, name, &bytes).await?;
-            Ok(Some(ImInboundAttachment {
-                file_name: name.to_owned(),
-                local_path: path.to_string_lossy().into_owned(),
-                mime_type,
-            }))
+            self.download_attachment(pending, inbox_dir, UNREDIRECTED_HTTP.get())
+                .await
+                .map(Some)
         })
     }
 }
@@ -555,6 +754,22 @@ fn strip_bot_mention<'a>(text: &'a str, payload: &Value) -> &'a str {
     text
 }
 
+fn ding_mention_id<'a>(payload: &'a Value, key: &str) -> Option<&'a str> {
+    let id = nonempty_string(payload, key)?;
+    Some(id.strip_prefix("$:LWCP_v1:$").unwrap_or(id)).filter(|id| !id.is_empty())
+}
+
+fn standalone_mention(segment: &Value) -> bool {
+    let Some(name) = nonempty_string(segment, "text").and_then(|text| text.strip_prefix('@'))
+    else {
+        return false;
+    };
+    !name.is_empty()
+        && !name.contains(|c: char| {
+            c.is_whitespace() || matches!(c, '@' | '/' | ':' | '：' | ',' | '，')
+        })
+}
+
 fn parse_callback(data: Value, channel_id: &str) -> Option<(ImInboundMessage, ChatRoute)> {
     let data = match data {
         Value::String(data) => serde_json::from_str(&data).ok()?,
@@ -571,20 +786,52 @@ fn parse_callback(data: Value, channel_id: &str) -> Option<(ImInboundMessage, Ch
     let sender_id = staff_id
         .or_else(|| nonempty_string(&data, "senderId"))?
         .to_owned();
+    let at_users = data["atUsers"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let bot_id = ding_mention_id(&data, "chatbotUserId");
+    let bot_position = bot_id.and_then(|id| {
+        at_users
+            .iter()
+            .position(|user| ding_mention_id(user, "dingtalkId") == Some(id))
+    });
+    let mentioned_bot = !is_group
+        || data["isInAtList"]
+            .as_bool()
+            .unwrap_or_else(|| bot_id.is_none() || at_users.is_empty() || bot_position.is_some());
     let content = &data["content"];
-    let text = nonempty_string(&data["text"], "content")
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            content["richText"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|segment| segment["text"].as_str())
-                .collect()
-        });
+    let plain = nonempty_string(&data["text"], "content");
+    let segments = content["richText"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    // HarmonyOS may duplicate the first native mention as a separate text segment.
+    let skip_leading_bot = plain.is_none()
+        && is_group
+        && mentioned_bot
+        && bot_position == Some(0)
+        && segments.first().is_some_and(standalone_mention);
+    let text = plain.map(str::to_owned).unwrap_or_else(|| {
+        segments
+            .iter()
+            .skip(usize::from(skip_leading_bot))
+            .filter_map(|segment| segment["text"].as_str())
+            .collect()
+    });
+    let leading_peer = bot_id.is_some() && !at_users.is_empty() && bot_position != Some(0);
+    let text = if mentioned_bot && !leading_peer && !skip_leading_bot {
+        strip_bot_mention(&text, &data)
+    } else {
+        text.trim()
+    }
+    .to_owned();
     let mut pending_attachments = Vec::new();
-    if let Some(kind @ ("picture" | "file" | "audio")) = nonempty_string(&data, "msgtype") {
-        if let Some(attachment) = media_attachment(content, kind) {
+    let robot_code = nonempty_string(&data, "robotCode");
+    if let Some(kind @ ("picture" | "file" | "audio" | "voice")) = nonempty_string(&data, "msgtype")
+    {
+        let kind = if kind == "voice" { "audio" } else { kind };
+        if let Some(attachment) = media_attachment(content, kind, robot_code) {
             pending_attachments.push(attachment);
         }
     }
@@ -593,7 +840,7 @@ fn parse_callback(data: Value, channel_id: &str) -> Option<(ImInboundMessage, Ch
             rich_text
                 .iter()
                 .filter(|segment| segment["type"] == "picture")
-                .filter_map(|segment| media_attachment(segment, "picture")),
+                .filter_map(|segment| media_attachment(segment, "picture", robot_code)),
         );
     }
 
@@ -618,13 +865,13 @@ fn parse_callback(data: Value, channel_id: &str) -> Option<(ImInboundMessage, Ch
             platform_message_id,
             thread_id: None,
             is_group,
-            mentioned_bot: !is_group || data["isInAtList"].as_bool().unwrap_or(true),
+            mentioned_bot,
             is_at_all: false,
             quoted_text: None,
             quoted_sender: None,
             sender_id,
             sender_name: nonempty_string(&data, "senderNick").map(str::to_owned),
-            text: strip_bot_mention(&text, &data).to_owned(),
+            text,
             attachments: Vec::new(),
             pending_attachments,
             reply_token,
@@ -634,11 +881,27 @@ fn parse_callback(data: Value, channel_id: &str) -> Option<(ImInboundMessage, Ch
     ))
 }
 
-fn media_attachment(content: &Value, kind: &str) -> Option<ImPendingAttachment> {
+fn media_attachment(
+    content: &Value,
+    kind: &str,
+    robot_code: Option<&str>,
+) -> Option<ImPendingAttachment> {
     let code = nonempty_string(content, "downloadCode")?;
     let (name, default_mime) = match kind {
         "picture" => ("dingtalk-image.jpg", Some("image/jpeg")),
-        "audio" => ("dingtalk-voice.amr", Some("audio/amr")),
+        "audio" => match nonempty_string(content, "fileExtension")
+            .unwrap_or_default()
+            .trim_start_matches('.')
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "mp3" => ("dingtalk-voice.mp3", Some("audio/mpeg")),
+            "wav" => ("dingtalk-voice.wav", Some("audio/wav")),
+            "m4a" => ("dingtalk-voice.m4a", Some("audio/mp4")),
+            "ogg" => ("dingtalk-voice.ogg", Some("audio/ogg")),
+            "opus" => ("dingtalk-voice.opus", Some("audio/opus")),
+            _ => ("dingtalk-voice.amr", Some("audio/amr")),
+        },
         _ => ("dingtalk-file", None),
     };
     Some(ImPendingAttachment {
@@ -651,7 +914,7 @@ fn media_attachment(content: &Value, kind: &str) -> Option<ImPendingAttachment> 
         url_or_key: code.to_owned(),
         aes_key: None,
         kind: kind.to_owned(),
-        extra: Value::Null,
+        extra: json!({"robotCode":robot_code}),
     })
 }
 
@@ -679,6 +942,7 @@ pub(super) async fn test_connection(http: &Client, secrets: &ImChannelSecrets) -
 mod tests {
     use super::*;
     use axum::{http::HeaderMap, routing::post, Json, Router};
+    use futures::SinkExt;
     use tokio_tungstenite::tungstenite::protocol::Role;
 
     fn mock_client() -> DingTalkOutbound {
@@ -705,6 +969,61 @@ mod tests {
             "sessionWebhook": "https://oapi.dingtalk.com/robot/sendBySession?session=token",
             "sessionWebhookExpiredTime": 2_000_000_000_000_i64
         })
+    }
+
+    #[test]
+    fn ding_rich_command_uses_native_at_users_without_losing_peer_text() {
+        let mut group = callback("2");
+        group.as_object_mut().unwrap().remove("text");
+        group["msgtype"] = json!("richText");
+        group["chatbotUserId"] = json!("my-id");
+        group["atUsers"] = json!([{"dingtalkId":"my-id"}]);
+        group["content"] = json!({"richText":[{"text":"@小助手"},{"text":"/status"}]});
+        let msg = parse_callback(group.clone(), "channel").unwrap().0;
+        assert!(msg.mentioned_bot);
+        assert_eq!(msg.text, "/status");
+        group["chatbotUserId"] = json!("$:LWCP_v1:$my-id");
+        assert_eq!(
+            parse_callback(group.clone(), "channel").unwrap().0.text,
+            "/status"
+        );
+
+        group["atUsers"] = json!([{"dingtalkId":"peer"}]);
+        group["content"] = json!({"richText":[{"text":"@小林"},{"text":" 帮忙看看"}]});
+        let msg = parse_callback(group.clone(), "channel").unwrap().0;
+        assert!(!msg.mentioned_bot);
+        assert_eq!(msg.text, "@小林 帮忙看看");
+
+        group["atUsers"] = json!([{"dingtalkId":"peer"},{"dingtalkId":"my-id"}]);
+        group["content"] =
+            json!({"richText":[{"text":"@小林"},{"text":"@小助手"},{"text":" 帮忙看看"}]});
+        let msg = parse_callback(group, "channel").unwrap().0;
+        assert!(msg.mentioned_bot);
+        assert!(msg.text.contains("@小林"));
+    }
+
+    #[test]
+    fn ding_media_send_rejects_invalid_openapi_receipts() {
+        assert!(ding_accepted(&json!({"processQueryKey":"ok"})));
+        assert!(!ding_accepted(
+            &json!({"code":"Forbidden", "message":"rejected"})
+        ));
+        assert!(!ding_accepted(&Value::Null));
+    }
+
+    #[test]
+    fn ding_voice_alias_preserves_the_actual_file_format() {
+        let mut voice = callback("1");
+        voice.as_object_mut().unwrap().remove("text");
+        voice["msgtype"] = json!("voice");
+        voice["content"] = json!({"downloadCode":"voice-key", "fileExtension":".mp3"});
+        let msg = parse_callback(voice, "channel").unwrap().0;
+        let [audio] = msg.pending_attachments.as_slice() else {
+            panic!("missing voice")
+        };
+        assert_eq!(audio.url_or_key, "voice-key");
+        assert_eq!(audio.file_name, "dingtalk-voice.mp3");
+        assert_eq!(audio.mime_type.as_deref(), Some("audio/mpeg"));
     }
 
     #[test]
@@ -867,6 +1186,228 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ding_download_uses_the_message_robot_code_and_rejects_unsafe_links() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let server = Router::new()
+            .route(
+                "/oauth2/accessToken",
+                post(|| async { Json(json!({"accessToken":"token","expireIn":7200})) }),
+            )
+            .route(
+                "/robot/messageFiles/download",
+                post(move |Json(body): Json<Value>| async move {
+                    tx.send(body).unwrap();
+                    Json(json!({"downloadUrl":"http://example.invalid/unsafe"}))
+                }),
+            );
+        let mut client = mock_client();
+        client.api_base = super::super::mock_http(server)
+            .await
+            .as_str()
+            .trim_end_matches('/')
+            .to_owned();
+        let mut payload = callback("2");
+        payload["msgtype"] = json!("richText");
+        payload["robotCode"] = json!("callback-robot");
+        payload["content"] = json!({"richText":[
+            {"type":"picture","downloadCode":"photo-1"},
+            {"type":"picture","downloadCode":"photo-2"}
+        ]});
+        let msg = parse_callback(payload, "channel").unwrap().0;
+        assert_eq!(msg.pending_attachments.len(), 2);
+        let dir = tempfile::tempdir().unwrap();
+        for (pending, code) in msg.pending_attachments.iter().zip(["photo-1", "photo-2"]) {
+            assert!(client
+                .download_pending_attachment(pending, dir.path())
+                .await
+                .is_err());
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                json!({"robotCode":"callback-robot","downloadCode":code})
+            );
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn ding_download_reads_direct_and_wrapped_urls_without_forwarding_the_token() {
+        use axum::routing::get;
+        use base64::Engine;
+        let cdn_host = "cdn.example.invalid";
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tls = rcgen::generate_simple_self_signed(vec![cdn_host.into()]).unwrap();
+        let cdn = Client::builder()
+            .no_proxy()
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve(cdn_host, listener.local_addr().unwrap())
+            .tls_certs_only([reqwest::Certificate::from_der(tls.cert.der()).unwrap()])
+            .build()
+            .unwrap();
+        let config = axum_server::tls_rustls::RustlsConfig::from_der(
+            vec![tls.cert.der().to_vec()],
+            tls.key_pair.serialize_der(),
+        )
+        .await
+        .unwrap();
+        let photo = base64::engine::general_purpose::STANDARD.decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+        ).unwrap();
+        let payload = photo.clone();
+        let server = Router::new()
+            .route(
+                "/picture",
+                get(move |headers: HeaderMap| async move {
+                    assert!(!headers.contains_key(ACCESS_TOKEN_HEADER));
+                    payload
+                }),
+            )
+            .route(
+                "/file",
+                get(|headers: HeaderMap| async move {
+                    assert!(!headers.contains_key(ACCESS_TOKEN_HEADER));
+                    ([("content-type", "application/pdf")], "%PDF-1.4")
+                }),
+            );
+        let server = tokio::spawn(
+            axum_server::from_tcp_rustls(listener, config).serve(server.into_make_service()),
+        );
+        let api = Router::new()
+            .route("/oauth2/accessToken", post(||async {Json(json!({"accessToken":"token","expireIn":7200}))}))
+            .route("/robot/messageFiles/download", post(move |headers:HeaderMap,Json(body):Json<Value>| async move {
+                assert_eq!(headers[ACCESS_TOKEN_HEADER],"token");
+                assert_eq!(body["robotCode"],"app-key");
+                let data = json!({"downloadUrl":format!("https://{cdn_host}/{}",body["downloadCode"].as_str().unwrap())});
+                Json(if body["downloadCode"]=="picture" {json!({"data":data})} else {data})
+            }));
+        let mut client = mock_client();
+        client.api_base = super::super::mock_http(api)
+            .await
+            .as_str()
+            .trim_end_matches('/')
+            .to_owned();
+        let dir = tempfile::tempdir().unwrap();
+        for (kind, name, expected, bytes) in [
+            ("picture", "封面.jpg", "封面.png", photo.as_slice()),
+            ("file", "季报.pdf", "季报.pdf", b"%PDF-1.4".as_slice()),
+        ] {
+            let mut raw = callback("1");
+            raw["msgtype"] = json!(kind);
+            raw.as_object_mut().unwrap().remove("text");
+            raw["content"] = json!({"downloadCode":kind,"fileName":name});
+            let msg = parse_callback(raw, "im").unwrap().0;
+            let saved = client
+                .download_attachment(&msg.pending_attachments[0], dir.path(), cdn.clone())
+                .await
+                .unwrap();
+            assert_eq!(saved.file_name, expected);
+            assert!(saved.local_path.ends_with(expected));
+            assert_eq!(std::fs::read(saved.local_path).unwrap(), bytes);
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ding_uploads_media_before_sending_native_file_and_image_messages() {
+        use axum::{body::Bytes, http::Uri};
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let server = Router::new().fallback(move |uri: Uri, bytes: Bytes| {
+            let tx = tx.clone();
+            async move {
+                let reply = match uri.path() {
+                    "/oauth2/accessToken" => json!({"accessToken":"test-token","expireIn":7200}),
+                    "/media/upload"
+                        if String::from_utf8_lossy(&bytes).contains("missing-status") =>
+                    {
+                        json!({"media_id":"media-id"})
+                    }
+                    "/media/upload" => json!({"errcode":0,"media_id":"media-id"}),
+                    "/robot/oToMessages/batchSend" => json!({"processQueryKey":"  "}),
+                    _ => json!({"processQueryKey":"ok"}),
+                };
+                tx.send((uri, bytes)).unwrap();
+                Json(reply)
+            }
+        });
+        let mut client = mock_client();
+        let base = super::super::mock_http(server).await;
+        client.api_base = base.as_str().trim_end_matches('/').to_string();
+        client.media_upload_url = base.join("/media/upload").unwrap();
+        let target = ImOutboundTarget {
+            chat_id: "group".into(),
+            thread_id: None,
+            is_group: true,
+            reply_to_message_id: None,
+            reply_token: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        for (name, bytes, kind, key, params) in [
+            (
+                "汇总.xlsx",
+                b"report".as_slice(),
+                "file",
+                "sampleFile",
+                json!({"mediaId":"media-id","fileName":"汇总.xlsx","fileType":"xlsx"}),
+            ),
+            (
+                "generated",
+                b"\x89PNG\r\n\x1a\n".as_slice(),
+                "image",
+                "sampleImageMsg",
+                json!({"photoURL":"media-id"}),
+            ),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            client.send_media_file(&target, &path, None).await.unwrap();
+            if kind == "file" {
+                assert_eq!(rx.try_recv().unwrap().0.path(), "/oauth2/accessToken");
+            }
+            let (uri, body) = rx.try_recv().unwrap();
+            assert_eq!(uri.path(), "/media/upload");
+            assert_eq!(
+                uri.query().unwrap(),
+                format!("access_token=test-token&type={kind}")
+            );
+            assert!(String::from_utf8_lossy(&body).contains("name=\"media\""));
+            assert!(body.windows(bytes.len()).any(|part| part == bytes));
+            let (uri, body) = rx.try_recv().unwrap();
+            assert_eq!(uri.path(), "/robot/groupMessages/send");
+            let sent: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(sent["msgKey"], key);
+            assert_eq!(sent["openConversationId"], "group");
+            assert_eq!(
+                serde_json::from_str::<Value>(sent["msgParam"].as_str().unwrap()).unwrap(),
+                params
+            );
+            assert!(rx.try_recv().is_err());
+        }
+        let dm = ImOutboundTarget {
+            chat_id: "employee".into(),
+            is_group: false,
+            ..target
+        };
+        let result = client
+            .send_media_file(&dm, &dir.path().join("汇总.xlsx"), Some("说明"))
+            .await;
+        assert_eq!(rx.try_recv().unwrap().0.path(), "/media/upload");
+        assert_eq!(
+            rx.try_recv().unwrap().0.path(),
+            "/robot/oToMessages/batchSend"
+        );
+        assert!(super::super::is_uncertain_delivery(&result.unwrap_err()));
+        assert!(
+            rx.try_recv().is_err(),
+            "no caption or retry after an ambiguous send"
+        );
+        let invalid = dir.path().join("missing-status.pdf");
+        std::fs::write(&invalid, b"%PDF-1.4 missing-status").unwrap();
+        assert!(client.send_media_file(&dm, &invalid, None).await.is_err());
+        assert_eq!(rx.try_recv().unwrap().0.path(), "/media/upload");
+        assert!(rx.try_recv().is_err(), "no send without an accepted upload");
+    }
+
+    #[tokio::test]
     async fn openapi_authenticates_and_sends_markdown_to_group_and_cached_staff_id() {
         let (tx, mut requests) = mpsc::unbounded_channel();
         let group_tx = tx.clone();
@@ -881,6 +1422,15 @@ mod tests {
                         tx.send(("auth", body)).unwrap();
                         Json(json!({"accessToken":"access-token","expireIn":7200}))
                     }
+                }),
+            )
+            .route(
+                "/gateway/connections/open",
+                post(|| async {
+                    Json(json!({
+                        "endpoint": "wss://wss-open-connection.dingtalk.com/connect",
+                        "ticket": "ticket-1"
+                    }))
                 }),
             )
             .route(
@@ -902,6 +1452,12 @@ mod tests {
                         assert_eq!(headers[ACCESS_TOKEN_HEADER], "access-token");
                         if body["userIds"] == json!(["unknown-staff"]) {
                             return Json(json!({"invalidStaffIdList": ["unknown-staff"]}));
+                        }
+                        if body["userIds"] == json!(["throttled"]) {
+                            return Json(json!({"processQueryKey":"queued", "flowControlledStaffIdList":["throttled"]}));
+                        }
+                        if body["userIds"] == json!(["filtered"]) {
+                            return Json(json!({"processQueryKey":"queued", "filteredStaffIdList":["filtered"]}));
                         }
                         tx.send(("dm", body)).unwrap();
                         Json(json!({"processQueryKey":"ok"}))
@@ -952,6 +1508,16 @@ mod tests {
             .await
             .unwrap_err()
             .contains("Staff ID"));
+        for id in ["throttled", "filtered"] {
+            let recipient = ImOutboundTarget {
+                chat_id: id.into(),
+                ..unknown_staff.clone()
+            };
+            assert!(client
+                .send_openapi(&recipient, "sampleFile", json!({"mediaId":"file"}))
+                .await
+                .is_err());
+        }
 
         assert_eq!(requests.try_recv().unwrap().0, "auth");
         let mut chunks = Vec::new();
@@ -997,5 +1563,17 @@ mod tests {
         let result = client.test_connection().await;
         assert!(!result.ok);
         assert!(result.message.contains("accessToken"));
+    }
+
+    #[test]
+    fn dingtalk_download_url_allows_trusted_http_oss_and_rejects_untrusted_http() {
+        assert!(dingtalk_download_url(
+            "http://dingtalk-bucket.oss-cn-hangzhou.aliyuncs.com/file.png?Expires=1"
+        )
+        .is_some());
+        assert!(dingtalk_download_url("http://static-legacy.dingtalk.com/media/abc.pdf").is_some());
+        assert!(dingtalk_download_url("https://cdn.example.invalid/picture").is_some());
+        assert!(dingtalk_download_url("http://example.invalid/unsafe").is_none());
+        assert!(dingtalk_download_url("http://127.0.0.1/unsafe").is_none());
     }
 }

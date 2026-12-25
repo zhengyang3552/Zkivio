@@ -1,7 +1,7 @@
 # Kivio Rust 后端 Cargo 配置
 [package]
 name = "kivio"
-version = "4.0.8"
+version = "4.0.9"
 description = "Kivio Desktop - Screen-level AI assistant for macOS/Windows"
 authors = ["ZM"]
 license = "GPL-3.0-or-later"
@@ -86,6 +86,7 @@ process-wrap = { version = "10.0.1", features = ["tokio1"] }
 
 # Local HTTP services: Study Word add-in HTTPS and Remote Web.
 axum = { version = "0.8", features = ["ws"] }
+mdns-sd = { version = "0.23", default-features = false, features = ["async"] }
 mime_guess = "2"
 percent-encoding = "2"
 axum-server = { version = "0.7", features = ["tls-rustls"] }
@@ -94,7 +95,7 @@ rcgen = "0.13"
 # HTTP 客户端与异步运行时
 reqwest = { version = "0.13", features = ["json", "rustls", "multipart", "form", "stream", "socks"] }
 # IM 长连接客户端（飞书 Protobuf WSS / 企业微信智能机器人 WSS / QQ Bot v2 WSS）
-tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
 # 微信 iLink CDN 媒体加解密（AES-128-ECB）、QQ 扫码绑定凭据解密（AES-256-GCM）与扫码二维码 SVG 生成
 aes = "0.8"
 aes-gcm = "0.10"

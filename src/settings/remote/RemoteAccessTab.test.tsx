@@ -13,6 +13,7 @@ import {
 } from '../../api/remoteWebContracts'
 import { api } from '../../api/tauri'
 import { confirmDialog } from '../../components/dialogQueue'
+import { desktopDirectDiscoveryApi } from '../../api/environmentContracts'
 import { RemoteAccessTab } from './RemoteAccessTab'
 
 vi.mock('../../api/remoteWebContracts')
@@ -290,5 +291,53 @@ describe('RemoteAccessTab', () => {
 
     rerender(<RemoteAccessTab lang="zh" />)
     expect(screen.getByRole('note')).toHaveTextContent(/0\.0\.0\.0 会以明文 HTTP/)
+  })
+
+  it('enables Tailscale HTTPS serve in one click and exposes the verified https://*.ts.net address for pairing QR', async () => {
+    const user = userEvent.setup()
+    const statusSpy = vi
+      .spyOn(desktopDirectDiscoveryApi, 'tailscaleStatus')
+      .mockResolvedValue({
+        installed: true,
+        running: true,
+        backendState: 'Running',
+        selfDnsName: 'zmair-mac.tail1234.ts.net',
+        tailscaleIps: ['100.64.0.10'],
+        httpsUrl: null,
+        serveActive: false,
+        serveCommand: 'tailscale serve --bg http://127.0.0.1:3773',
+      })
+    const serveSpy = vi
+      .spyOn(desktopDirectDiscoveryApi, 'setTailscaleServe')
+      .mockResolvedValue({
+        installed: true,
+        running: true,
+        backendState: 'Running',
+        selfDnsName: 'zmair-mac.tail1234.ts.net',
+        tailscaleIps: ['100.64.0.10'],
+        httpsUrl: 'https://zmair-mac.tail1234.ts.net',
+        serveActive: true,
+        serveCommand: 'tailscale serve --bg http://127.0.0.1:3773',
+      })
+    vi.mocked(remoteWebCreatePairing).mockResolvedValue({
+      code: 'TS-9999',
+      expiresAt: Date.now() + 300_000,
+      pairingUrl: 'https://zmair-mac.tail1234.ts.net/#pair=TS-9999',
+      qrSvg: '<svg></svg>',
+    })
+
+    try {
+      showWebAccess('en')
+      expect(await screen.findByText('Online · HTTPS off')).toBeInTheDocument()
+      await user.click(screen.getByRole('button', { name: 'Enable Tailscale HTTPS' }))
+      expect(serveSpy).toHaveBeenCalledWith(true)
+      expect(await screen.findByText('HTTPS ready')).toBeInTheDocument()
+
+      await user.click(screen.getByRole('button', { name: /Generate Pairing QR/i }))
+      expect(remoteWebCreatePairing).toHaveBeenCalledWith('https://zmair-mac.tail1234.ts.net')
+    } finally {
+      statusSpy.mockRestore()
+      serveSpy.mockRestore()
+    }
   })
 })

@@ -1,3 +1,4 @@
+import { environmentView } from '../api/environmentView'
 import { useEffect, useRef, useState } from 'react'
 import { api, preferredApiKey, type ModelProvider, type ProviderOAuthUsage } from '../api/tauri'
 
@@ -57,7 +58,7 @@ export function accountUsageKey(provider: ModelProvider): string | null {
   const kind = accountUsageKind(provider)
   if (!kind) return null
   const account = provider.request.oauth ? provider.request.oauth.credentialId : preferredApiKey(provider)
-  return JSON.stringify([kind, account, provider.baseUrl, provider.apiFormat, provider.request.proxyMode])
+  return JSON.stringify([environmentView().revision, kind, account, provider.baseUrl, provider.apiFormat, provider.request.proxyMode])
 }
 
 function fetchUsage(provider: ModelProvider, usageKey: string) {

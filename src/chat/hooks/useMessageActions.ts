@@ -1,6 +1,6 @@
 import { useCallback, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from 'react'
 import { api } from '../../api/tauri'
-import { chatApi, normalizeAgentRuntime } from '../api'
+import { chatApi, normalizeAgentRuntime, type ForkConversationOptions } from '../api'
 import { notifyError } from '../../components/appNoticeStore'
 import type { createChatNavigationController } from '../chatNavigationController'
 import { insertTextIntoComposer } from '../composerInsert'
@@ -135,12 +135,12 @@ export function useMessageActions({
   ])
 
   // 对话分支：把该消息及之前的消息复制进新对话，立即打开新对话（不自动发送）。源对话只读、不受影响。
-  const forkAtMessage = useCallback(async (messageId: string) => {
+  const forkAtMessage = useCallback(async (messageId: string, options?: ForkConversationOptions) => {
     const conv = currentConversationRef.current
     if (!conv) return
     const creation = navigation.beginConversationCreation()
     try {
-      const forked = await chatApi.forkConversation(conv.id, messageId)
+      const forked = await chatApi.forkConversation(conv.id, messageId, options)
       refreshSidebar()
       if (navigation.isConversationCreationCurrent(creation)) {
         setAssistantStreamStatsByMessageId({})

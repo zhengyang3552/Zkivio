@@ -1,13 +1,20 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  AlertCircle,
+  AlertTriangle,
+  ArrowDown,
   ArrowLeft,
   ArrowUp,
+  BookOpen,
   Check,
   ChevronDown,
   ChevronRight,
   Copy,
   CornerDownLeft,
+  Languages,
+  Lightbulb,
   Link2,
+  ListTree,
   MessageCircleQuestion,
   RotateCcw,
   Square,
@@ -15,8 +22,12 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
+import { environmentView } from '../../api/environmentView'
+import { peekSettings, subscribeSettings } from '../../api/settingsCache'
+import type { Settings } from '../../api/tauri'
 import { i18n, type Lang } from '../../components/i18n'
 import { Button, IconButton } from '../../components/Button'
+import { isProviderEnabled } from '../../settings/public/providers'
 import { copyToClipboard } from '../../utils/clipboard'
 import { chatApi, type SideAskTurnInput } from '../api'
 import { ChatMarkdown } from '../ChatMarkdown'
@@ -31,6 +42,8 @@ import {
   ensureSideAskStreamListener,
   getOrCreateSideAskSession,
   hasBoundSideAskRequest,
+  isSideAskRequestCancelled,
+  markSideAskRequestCancelling,
   sideAskSessionKeyFor,
   unbindSideAskRequest,
   updateSideAskSession,
@@ -40,6 +53,23 @@ import {
 } from './sideAskStore'
 
 export type { DockSideAskRequest, SideAskMessage } from './sideAskStore'
+
+function resolveFallbackChatModel(settings: Settings | null): { providerId: string; model: string } {
+  if (!settings) return { providerId: '', model: '' }
+  const providers = settings.providers ?? []
+  const enabledProviders = providers.filter(isProviderEnabled)
+  const chatDefault = settings.defaultModels?.chat
+  if (chatDefault?.providerId && chatDefault?.model) {
+    const matched = enabledProviders.find((p) => p.id === chatDefault.providerId)
+    if (matched) return { providerId: matched.id, model: chatDefault.model }
+  }
+  for (const provider of enabledProviders) {
+    const models = provider.enabledModels.length > 0 ? provider.enabledModels : provider.availableModels
+    const first = models.find((m) => m.trim().length > 0)
+    if (first) return { providerId: provider.id, model: first }
+  }
+  return { providerId: '', model: '' }
+}
 
 function deriveSideAskTitle(messages: readonly SideAskMessage[], pendingQuote: string | null, fallback: string): string {
   const firstUser = messages.find((m) => m.role === 'user')
@@ -59,12 +89,18 @@ function buildBringBackSummary(messages: readonly SideAskMessage[], lang: Lang):
   const lastIdx = messages.lastIndexOf(lastAssistant)
   const prevUser = lastIdx > 0 && messages[lastIdx - 1]?.role === 'user' ? messages[lastIdx - 1] : null
   const answer = lastAssistant.content.trim()
-  if (!prevUser?.content.trim()) return answer
+  const rawQuestion = prevUser?.content.trim()
+    || (prevUser?.quotedText?.trim()
+      ? (prevUser.quotedText.trim().length > 120
+        ? `${prevUser.quotedText.trim().slice(0, 120)}…`
+        : prevUser.quotedText.trim())
+      : '')
+  if (!rawQuestion) return answer
   const qLabel = lang === 'en' ? 'Side question' : '旁路提问'
   const aLabel = lang === 'en' ? 'Conclusion' : '结论'
   const sep = lang === 'en' ? ': ' : '：'
   const blockSep = lang === 'en' ? ':' : '：'
-  return `${qLabel}${sep}${prevUser.content.trim()}\n\n${aLabel}${blockSep}\n${answer}`
+  return `${qLabel}${sep}${rawQuestion}\n\n${aLabel}${blockSep}\n${answer}`
 }
 
 function ReasoningBlock({
@@ -98,7 +134,7 @@ function ReasoningBlock({
         </span>
       </button>
       {expanded && (
-        <div className="kv-side-ask__reasoning-body">
+        <div className="kv-side-ask__reasoning-body reasoning-scroll-box custom-scrollbar">
           <ChatMarkdown content={reasoning} variant="reasoning" conversationId={conversationId} />
         </div>
       )}
@@ -111,6 +147,8 @@ interface SideAskPanelProps {
   active: boolean
   lang: Lang
   conversationId: string | null
+  /** 主对话是否已有可引用的历史消息；未传时默认按 conversationId 是否存在判断。 */
+  hasConversationContext?: boolean
   defaultProviderId: string
   defaultModel: string
   request: DockSideAskRequest
@@ -124,6 +162,7 @@ export const SideAskPanel = memo(function SideAskPanel({
   active,
   lang,
   conversationId,
+  hasConversationContext,
   defaultProviderId,
   defaultModel,
   draftScope,
@@ -140,12 +179,26 @@ export const SideAskPanel = memo(function SideAskPanel({
   const lastHandledNonceRef = useRef(0)
   const broughtBackTimerRef = useRef<number | null>(null)
   const copiedTimerRef = useRef<number | null>(null)
+  const quotedTimerRef = useRef<number | null>(null)
+  const cancelRetryTimersRef = useRef<number[]>([])
   const [copiedId, setCopiedId] = useState<string | null>(null)
+  const [quotedId, setQuotedId] = useState<string | null>(null)
   const [broughtBack, setBroughtBack] = useState(false)
+  const [isScrolled, setIsScrolled] = useState(false)
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false)
+  const [fallbackModel, setFallbackModel] = useState(() => resolveFallbackChatModel(peekSettings()))
 
-  const effectiveProviderId = session.providerId ?? defaultProviderId
-  const effectiveModel = session.model ?? defaultModel
+  useEffect(() => subscribeSettings((settings) => {
+    setFallbackModel(resolveFallbackChatModel(settings))
+  }), [])
+
+  const resolvedDefaultProviderId = defaultProviderId || fallbackModel.providerId
+  const resolvedDefaultModel = defaultModel || fallbackModel.model
+  const effectiveProviderId = session.providerId ?? resolvedDefaultProviderId
+  const effectiveModel = session.model ?? resolvedDefaultModel
   const isStreaming = session.activeRequestId !== null
+  const isCancelling = isStreaming && session.cancellingRequestId === session.activeRequestId
+  const canUseConversationContext = Boolean(conversationId) && (hasConversationContext ?? true)
 
   useEffect(() => {
     void ensureSideAskStreamListener()
@@ -155,6 +208,9 @@ export const SideAskPanel = memo(function SideAskPanel({
   useEffect(() => {
     stickToBottomRef.current = true
     setBroughtBack(false)
+    setQuotedId(null)
+    setIsScrolled(false)
+    setShowScrollToBottom(false)
     if (broughtBackTimerRef.current !== null) {
       window.clearTimeout(broughtBackTimerRef.current)
       broughtBackTimerRef.current = null
@@ -168,6 +224,14 @@ export const SideAskPanel = memo(function SideAskPanel({
         window.clearTimeout(copiedTimerRef.current)
         copiedTimerRef.current = null
       }
+      if (quotedTimerRef.current !== null) {
+        window.clearTimeout(quotedTimerRef.current)
+        quotedTimerRef.current = null
+      }
+      for (const timer of cancelRetryTimersRef.current) {
+        window.clearTimeout(timer)
+      }
+      cancelRetryTimersRef.current = []
     }
   }, [sessionKey])
 
@@ -179,7 +243,7 @@ export const SideAskPanel = memo(function SideAskPanel({
       updateSideAskSession(sessionKey, (prev) => ({
         ...prev,
         pendingQuote: request.quote ?? null,
-        sourceMessageId: request.sourceMessageId ?? prev.sourceMessageId,
+        sourceMessageId: request.sourceMessageId ?? null,
       }))
     }
     onRequestHandled?.(request.nonce)
@@ -223,13 +287,27 @@ export const SideAskPanel = memo(function SideAskPanel({
     if (!el) return
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight
     stickToBottomRef.current = distance < 48
+    setIsScrolled(el.scrollTop > 4)
+    setShowScrollToBottom(distance > 96)
+  }, [])
+
+  const scrollToBottom = useCallback(() => {
+    const el = scrollRef.current
+    if (!el) return
+    stickToBottomRef.current = true
+    setShowScrollToBottom(false)
+    if (typeof el.scrollTo === 'function') {
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
+    } else {
+      el.scrollTop = el.scrollHeight
+    }
   }, [])
 
   const quickPrompts = useMemo(() => ([
-    { id: 'explain', label: t.sideAskQuickExplain, prompt: t.sideAskQuickExplainPrompt },
-    { id: 'example', label: t.sideAskQuickExample, prompt: t.sideAskQuickExamplePrompt },
-    { id: 'translate', label: t.sideAskQuickTranslate, prompt: t.sideAskQuickTranslatePrompt },
-    { id: 'summary', label: t.sideAskQuickSummary, prompt: t.sideAskQuickSummaryPrompt },
+    { id: 'explain', label: t.sideAskQuickExplain, prompt: t.sideAskQuickExplainPrompt, icon: BookOpen },
+    { id: 'example', label: t.sideAskQuickExample, prompt: t.sideAskQuickExamplePrompt, icon: Lightbulb },
+    { id: 'translate', label: t.sideAskQuickTranslate, prompt: t.sideAskQuickTranslatePrompt, icon: Languages },
+    { id: 'summary', label: t.sideAskQuickSummary, prompt: t.sideAskQuickSummaryPrompt, icon: ListTree },
   ]), [t])
 
   const submitQuestion = useCallback(async (overrideQuestion?: string, retryFromHistory?: SideAskMessage[]) => {
@@ -238,10 +316,12 @@ export const SideAskPanel = memo(function SideAskPanel({
 
     const questionText = (overrideQuestion ?? current.draft).trim()
     const quoteToUse = retryFromHistory ? null : current.pendingQuote?.trim() || null
+    const sourceMessageIdToUse = retryFromHistory ? null : current.sourceMessageId
     if (!retryFromHistory && !questionText && !quoteToUse) return
 
     stickToBottomRef.current = true
 
+    const originRevision = environmentView().revision
     const requestId = `side-ask-${crypto.randomUUID()}`
     const assistantId = `sa-asst-${crypto.randomUUID()}`
 
@@ -254,9 +334,15 @@ export const SideAskPanel = memo(function SideAskPanel({
         role: 'user',
         content: questionText,
         ...(quoteToUse ? { quotedText: quoteToUse } : {}),
+        ...(sourceMessageIdToUse ? { sourceMessageId: sourceMessageIdToUse } : {}),
       }
       baseMessages = [...current.messages, userMessage]
     }
+
+    const requestSourceMessageId = [...baseMessages]
+      .reverse()
+      .find((m) => m.role === 'user')
+      ?.sourceMessageId ?? null
 
     const assistantPlaceholder: SideAskMessage = {
       id: assistantId,
@@ -270,8 +356,10 @@ export const SideAskPanel = memo(function SideAskPanel({
       ...prev,
       messages: [...baseMessages, assistantPlaceholder],
       pendingQuote: retryFromHistory ? prev.pendingQuote : null,
+      sourceMessageId: retryFromHistory ? prev.sourceMessageId : null,
       draft: overrideQuestion !== undefined || retryFromHistory ? prev.draft : '',
       activeRequestId: requestId,
+      cancellingRequestId: null,
     }))
 
     const turns: SideAskTurnInput[] = baseMessages
@@ -285,13 +373,22 @@ export const SideAskPanel = memo(function SideAskPanel({
     try {
       await ensureSideAskStreamListener()
       if (!hasBoundSideAskRequest(requestId)) return
+      // 若用户在等待流监听就绪期间已点「停止」，直接本地收尾，不再发起后端请求。
+      if (isSideAskRequestCancelled(requestId)) {
+        applySideAskStreamEvent({
+          requestId,
+          kind: 'done',
+          reason: 'cancelled',
+        })
+        return
+      }
       const result = await chatApi.sideAskStream({
         requestId,
         conversationId,
-        includeConversationContext: current.includeContext,
-        sourceMessageId: current.sourceMessageId,
-        providerId: current.providerId ?? (defaultProviderId || null),
-        model: current.model ?? (defaultModel || null),
+        includeConversationContext: canUseConversationContext && current.includeContext,
+        sourceMessageId: requestSourceMessageId,
+        providerId: current.providerId ?? (resolvedDefaultProviderId || null),
+        model: current.model ?? (resolvedDefaultModel || null),
         messages: turns,
       })
 
@@ -307,26 +404,47 @@ export const SideAskPanel = memo(function SideAskPanel({
         })
       }
     } catch (err) {
+      if (!hasBoundSideAskRequest(requestId)) return
+      const envChanged = environmentView().revision !== originRevision
+      if (envChanged || isSideAskRequestCancelled(requestId)) {
+        applySideAskStreamEvent({
+          requestId,
+          kind: 'done',
+          reason: 'cancelled',
+        })
+        return
+      }
       const message = typeof err === 'string'
         ? err
         : err instanceof Error
           ? err.message
           : t.sideAskFailedFallback
-      if (hasBoundSideAskRequest(requestId)) {
-        applySideAskStreamEvent({
-          requestId,
-          kind: 'done',
-          reason: 'error',
-          error: message,
-        })
-      }
+      applySideAskStreamEvent({
+        requestId,
+        kind: 'done',
+        reason: 'error',
+        error: message,
+      })
     }
-  }, [conversationId, defaultModel, defaultProviderId, sessionKey, t.sideAskFailedFallback])
+  }, [canUseConversationContext, conversationId, resolvedDefaultModel, resolvedDefaultProviderId, sessionKey, t.sideAskFailedFallback])
 
   const handleStop = useCallback(() => {
     const activeId = getOrCreateSideAskSession(sessionKey).activeRequestId
     if (!activeId) return
-    void chatApi.cancelSideAsk(activeId)
+    markSideAskRequestCancelling(activeId)
+    const sendCancel = (remainingRetries: number) => {
+      if (!hasBoundSideAskRequest(activeId)) return
+      void chatApi.cancelSideAsk(activeId).then((cancelled) => {
+        if (!cancelled && remainingRetries > 0 && hasBoundSideAskRequest(activeId)) {
+          const timer = window.setTimeout(() => {
+            cancelRetryTimersRef.current = cancelRetryTimersRef.current.filter((id) => id !== timer)
+            sendCancel(remainingRetries - 1)
+          }, 150)
+          cancelRetryTimersRef.current.push(timer)
+        }
+      }).catch(() => {})
+    }
+    sendCancel(2)
   }, [sessionKey])
 
   const handleClear = useCallback(() => {
@@ -367,10 +485,18 @@ export const SideAskPanel = memo(function SideAskPanel({
     }, 1500)
   }, [])
 
-  const handleQuoteToMainChat = useCallback((content: string) => {
+  const handleQuoteToMainChat = useCallback((msgId: string, content: string) => {
     const trimmed = content.trim()
     if (!trimmed) return
-    insertIntoComposer(trimmed)
+    if (!insertIntoComposer(trimmed)) return
+    if (quotedTimerRef.current !== null) {
+      window.clearTimeout(quotedTimerRef.current)
+    }
+    setQuotedId(msgId)
+    quotedTimerRef.current = window.setTimeout(() => {
+      quotedTimerRef.current = null
+      setQuotedId((current) => (current === msgId ? null : current))
+    }, 1500)
   }, [])
 
   const canBringBack = useMemo(
@@ -381,7 +507,7 @@ export const SideAskPanel = memo(function SideAskPanel({
   const handleBringBack = useCallback(() => {
     const summary = buildBringBackSummary(getOrCreateSideAskSession(sessionKey).messages, lang)
     if (!summary) return
-    insertIntoComposer(summary)
+    if (!insertIntoComposer(summary)) return
     if (broughtBackTimerRef.current !== null) {
       window.clearTimeout(broughtBackTimerRef.current)
     }
@@ -399,14 +525,15 @@ export const SideAskPanel = memo(function SideAskPanel({
   const shortcutHint = isMac ? '⌘E' : 'Ctrl+E'
   const canClear = session.messages.length > 0 || Boolean(session.pendingQuote)
   const canSend = !isStreaming && (session.draft.trim().length > 0 || Boolean(session.pendingQuote?.trim()))
+  const hasTopicTitle = session.messages.length > 0 || Boolean(session.pendingQuote)
 
   return (
     <section
       className="kv-side-ask"
       aria-label={t.dockTabSideAsk}
     >
-      {/* 极简 36px 单行标题栏：左标题，右「带回主对话」与清空 */}
-      <header className="kv-side-ask__header">
+      {/* 极简 36px 单行标题栏：左标题，右「带回主对话」与清空；滚动后才浮出细底边 */}
+      <header className={`kv-side-ask__header${isScrolled ? ' is-scrolled' : ''}`}>
         <div className="kv-side-ask__header-left">
           {onBack && (
             <IconButton
@@ -418,7 +545,10 @@ export const SideAskPanel = memo(function SideAskPanel({
               <ArrowLeft size={13} />
             </IconButton>
           )}
-          <h2 className="kv-side-ask__title" title={headerTitle}>
+          <h2
+            className={`kv-side-ask__title${hasTopicTitle ? '' : ' is-placeholder'}`}
+            title={headerTitle}
+          >
             {headerTitle}
           </h2>
         </div>
@@ -428,7 +558,7 @@ export const SideAskPanel = memo(function SideAskPanel({
             disabled={!canBringBack}
             title={canBringBack ? t.sideAskBringBackHint : t.sideAskBringBackDisabledHint}
             onClick={handleBringBack}
-            className={`kv-side-ask__header-action${broughtBack ? ' is-done' : ''}`}
+            className={`kv-side-ask__header-action${canBringBack ? ' is-ready' : ''}${broughtBack ? ' is-done' : ''}`}
           >
             {broughtBack ? <Check size={12} strokeWidth={2.2} aria-hidden="true" /> : <CornerDownLeft size={12} strokeWidth={1.9} aria-hidden="true" />}
             <span>{broughtBack ? t.sideAskBroughtBack : t.sideAskBringBack}</span>
@@ -446,155 +576,180 @@ export const SideAskPanel = memo(function SideAskPanel({
       </header>
 
       {/* 纯净对话画布：安静留白 + 克制排版 */}
-      <div
-        ref={scrollRef}
-        onScroll={handleScroll}
-        className="kv-side-ask__scroll custom-scrollbar"
-      >
-        {session.messages.length === 0 ? (
-          <div className="kv-side-ask__empty">
-            <MessageCircleQuestion size={18} strokeWidth={1.6} className="kv-side-ask__empty-icon" aria-hidden="true" />
-            <p className="kv-side-ask__empty-title">{t.sideAskEmptyTitle}</p>
-            <p className="kv-side-ask__empty-desc">
-              {t.sideAskEmptySubtitle}
-              {!session.pendingQuote && (
-                <kbd className="kv-side-ask__kbd">{shortcutHint}</kbd>
-              )}
-            </p>
-            {session.pendingQuote && (
-              <div className="kv-side-ask__quick-row">
-                {quickPrompts.map(({ id, label, prompt }) => (
-                  <button
-                    key={id}
-                    type="button"
-                    onClick={() => void submitQuestion(prompt)}
-                    className="kv-side-ask__quick-chip"
-                  >
-                    {label}
-                  </button>
-                ))}
+      <div className="kv-side-ask__body">
+        <div
+          ref={scrollRef}
+          onScroll={handleScroll}
+          className="kv-side-ask__scroll custom-scrollbar"
+        >
+          {session.messages.length === 0 ? (
+            <div className="kv-side-ask__empty">
+              <div className="kv-side-ask__empty-badge" aria-hidden="true">
+                {session.pendingQuote
+                  ? <TextQuote size={17} strokeWidth={1.7} />
+                  : <MessageCircleQuestion size={17} strokeWidth={1.7} />}
               </div>
-            )}
-          </div>
-        ) : (
-          <div className="kv-side-ask__thread">
-            {session.messages.map((msg, idx) => {
-              const isLastAssistant = msg.role === 'assistant' && idx === session.messages.length - 1
-              if (msg.role === 'user') {
-                return (
-                  <div key={msg.id} className="kv-side-ask__user-row">
-                    <div className="kv-side-ask__user-bubble chat-user-bubble">
-                      {msg.quotedText && (
-                        <div className="kv-side-ask__msg-quote" title={msg.quotedText}>
-                          {msg.quotedText}
-                        </div>
-                      )}
-                      <div className="kv-side-ask__user-text">
-                        {msg.content || t.sideAskDefaultQuoteQuestion}
-                      </div>
-                    </div>
-                  </div>
-                )
-              }
-
-              return (
-                <MarkdownStreamingContext.Provider key={msg.id} value={Boolean(msg.streaming)}>
-                  <div className="kv-side-ask__assistant">
-                    {msg.reasoning && (
-                      <ReasoningBlock
-                        reasoning={msg.reasoning}
-                        conversationId={conversationId}
-                        streaming={msg.streaming}
-                        hasContent={msg.content.length > 0}
-                        lang={lang}
-                      />
-                    )}
-                    {msg.content ? (
-                      <ChatMarkdown content={msg.content} variant="lens" conversationId={conversationId} />
-                    ) : msg.streaming ? (
-                      <div className="kv-side-ask__thinking">
-                        <span className="kv-side-ask__pulse-dots" aria-hidden="true">
-                          <span />
-                          <span />
-                          <span />
-                        </span>
-                        <span className="reasoning-shimmer-text">{t.sideAskThinking}</span>
-                      </div>
-                    ) : null}
-                    {msg.cancelled && (
-                      <p className="kv-side-ask__stopped">{t.sideAskStopped}</p>
-                    )}
-                    {msg.error && (
-                      <div className="kv-side-ask__error">
-                        <span className="min-w-0 flex-1 break-words">{msg.error}</span>
-                        {isLastAssistant && !isStreaming && (
-                          <Button size="sm" variant="ghost" onClick={handleRetryLast}>
-                            {t.sideAskRetry}
-                          </Button>
-                        )}
-                      </div>
-                    )}
-                    {!msg.streaming && (msg.content || (msg.cancelled && isLastAssistant && !isStreaming && !msg.error)) && (
-                      <div className="kv-side-ask__actions">
-                        {msg.content && (
-                          <IconButton
-                            label={copiedId === msg.id ? t.sideAskCopied : t.sideAskCopy}
-                            size="xs"
-                            variant="ghost"
-                            onClick={() => void handleCopy(msg)}
-                          >
-                            {copiedId === msg.id ? <Check size={12} /> : <Copy size={12} />}
-                          </IconButton>
-                        )}
-                        {isLastAssistant && !isStreaming && !msg.error && (
-                          <IconButton
-                            label={t.sideAskRetry}
-                            size="xs"
-                            variant="ghost"
-                            onClick={handleRetryLast}
-                          >
-                            <RotateCcw size={12} />
-                          </IconButton>
-                        )}
-                        {msg.content && (
-                          <button
-                            type="button"
-                            onClick={() => handleQuoteToMainChat(msg.content)}
-                            className="kv-side-ask__quote-back"
-                          >
-                            <CornerDownLeft size={11} strokeWidth={2} aria-hidden="true" />
-                            <span>{t.sideAskQuoteToMain}</span>
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                </MarkdownStreamingContext.Provider>
-              )
-            })}
-          </div>
-        )}
-      </div>
-
-      {/* 嵌入式底部输入卡：与主聊天输入框同构（引用卡片 → 编辑区 → 模型与上下文工具栏 + 发送圆钮） */}
-      <div className="kv-side-ask__composer-wrap">
-        <div className="kv-side-ask__composer chat-composer-shell">
-          {session.pendingQuote && (
-            <div className="kv-side-ask__composer-quote-block">
-              {session.messages.length > 0 && !session.draft.trim() && !isStreaming && (
-                <div className="kv-side-ask__inline-chips">
-                  {quickPrompts.map(({ id, label, prompt }) => (
+              <p className="kv-side-ask__empty-title">
+                {session.pendingQuote ? t.sideAskPlaceholderWithQuote.replace(/…$/, '') : t.sideAskEmptyTitle}
+              </p>
+              <p className="kv-side-ask__empty-desc">
+                {t.sideAskEmptySubtitle}
+                {!session.pendingQuote && (
+                  <kbd className="kv-side-ask__kbd">{shortcutHint}</kbd>
+                )}
+              </p>
+              {session.pendingQuote && (
+                <div className="kv-side-ask__quick-row">
+                  {quickPrompts.map(({ id, label, prompt, icon: Icon }) => (
                     <button
                       key={id}
                       type="button"
                       onClick={() => void submitQuestion(prompt)}
-                      className="kv-side-ask__quick-chip kv-side-ask__quick-chip--sm"
+                      className="kv-side-ask__quick-chip"
                     >
-                      {label}
+                      <Icon size={12} strokeWidth={1.8} className="kv-side-ask__quick-icon" aria-hidden="true" />
+                      <span>{label}</span>
                     </button>
                   ))}
                 </div>
               )}
+            </div>
+          ) : (
+            <div className="kv-side-ask__thread">
+              {session.messages.map((msg, idx) => {
+                const isLastAssistant = msg.role === 'assistant' && idx === session.messages.length - 1
+                if (msg.role === 'user') {
+                  return (
+                    <div key={msg.id} className="kv-side-ask__user-row">
+                      <div className="kv-side-ask__user-bubble chat-user-bubble">
+                        {msg.quotedText && (
+                          <div className="kv-side-ask__msg-quote" title={msg.quotedText}>
+                            {msg.quotedText}
+                          </div>
+                        )}
+                        <div className="kv-side-ask__user-text">
+                          {msg.content || t.sideAskDefaultQuoteQuestion}
+                        </div>
+                      </div>
+                    </div>
+                  )
+                }
+
+                const isQuoted = quotedId === msg.id
+                return (
+                  <MarkdownStreamingContext.Provider key={msg.id} value={Boolean(msg.streaming)}>
+                    <div className="kv-side-ask__assistant">
+                      {msg.reasoning && (
+                        <ReasoningBlock
+                          reasoning={msg.reasoning}
+                          conversationId={conversationId}
+                          streaming={msg.streaming}
+                          hasContent={msg.content.length > 0}
+                          lang={lang}
+                        />
+                      )}
+                      {msg.content ? (
+                        <div className="kv-side-ask__markdown">
+                          <ChatMarkdown content={msg.content} variant="lens" conversationId={conversationId} />
+                        </div>
+                      ) : msg.streaming ? (
+                        <div className="kv-side-ask__thinking">
+                          <span className="kv-side-ask__pulse-dots" aria-hidden="true">
+                            <span />
+                            <span />
+                            <span />
+                          </span>
+                          <span className="reasoning-shimmer-text">{t.sideAskThinking}</span>
+                        </div>
+                      ) : null}
+                      {msg.cancelled && (
+                        <p className="kv-side-ask__status">{t.sideAskStopped}</p>
+                      )}
+                      {msg.truncated && !msg.cancelled && !msg.error && (
+                        <p className="kv-side-ask__status kv-side-ask__status--warn">
+                          <AlertTriangle size={12} strokeWidth={1.9} aria-hidden="true" />
+                          <span>{t.sideAskTruncated}</span>
+                        </p>
+                      )}
+                      {!msg.streaming && !msg.content && !msg.cancelled && !msg.error && (
+                        <p className="kv-side-ask__status kv-side-ask__status--warn">
+                          <AlertTriangle size={12} strokeWidth={1.9} aria-hidden="true" />
+                          <span>{t.sideAskEmptyReply}</span>
+                        </p>
+                      )}
+                      {msg.error && (
+                        <div className="kv-side-ask__error">
+                          <AlertCircle size={14} strokeWidth={1.9} className="kv-side-ask__error-icon" aria-hidden="true" />
+                          <span className="min-w-0 flex-1 break-words">{msg.error}</span>
+                          {isLastAssistant && !isStreaming && (
+                            <Button size="sm" variant="ghost" onClick={handleRetryLast}>
+                              {t.sideAskRetry}
+                            </Button>
+                          )}
+                        </div>
+                      )}
+                      {!msg.streaming && (msg.content || (isLastAssistant && !isStreaming && !msg.error)) && (
+                        <div className="kv-side-ask__actions">
+                          {msg.content && (
+                            <IconButton
+                              label={copiedId === msg.id ? t.sideAskCopied : t.sideAskCopy}
+                              size="xs"
+                              variant="ghost"
+                              onClick={() => void handleCopy(msg)}
+                            >
+                              {copiedId === msg.id ? <Check size={12} /> : <Copy size={12} />}
+                            </IconButton>
+                          )}
+                          {isLastAssistant && !isStreaming && !msg.error && (
+                            <IconButton
+                              label={t.sideAskRetry}
+                              size="xs"
+                              variant="ghost"
+                              onClick={handleRetryLast}
+                            >
+                              <RotateCcw size={12} />
+                            </IconButton>
+                          )}
+                          {msg.content && (
+                            <button
+                              type="button"
+                              onClick={() => handleQuoteToMainChat(msg.id, msg.content)}
+                              className={`kv-side-ask__quote-back${isQuoted ? ' is-done' : ''}`}
+                            >
+                              {isQuoted
+                                ? <Check size={11} strokeWidth={2.2} aria-hidden="true" />
+                                : <CornerDownLeft size={11} strokeWidth={2} aria-hidden="true" />}
+                              <span>{isQuoted ? t.sideAskQuotedToMain : t.sideAskQuoteToMain}</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </MarkdownStreamingContext.Provider>
+                )
+              })}
+            </div>
+          )}
+        </div>
+
+        {showScrollToBottom && session.messages.length > 0 && (
+          <button
+            type="button"
+            aria-label={t.sideAskScrollToBottom}
+            title={t.sideAskScrollToBottom}
+            onClick={scrollToBottom}
+            className="kv-side-ask__scroll-bottom"
+          >
+            <ArrowDown size={13} strokeWidth={2} aria-hidden="true" />
+          </button>
+        )}
+      </div>
+
+      {/* 嵌入式底部输入卡：与主聊天输入框同构（引用卡片 → 快捷动作 → 编辑区 → 模型与上下文工具栏 + 发送圆钮） */}
+      <div className="kv-side-ask__composer-wrap">
+        <div className="kv-side-ask__composer chat-composer-shell">
+          {session.pendingQuote && (
+            <div className="kv-side-ask__composer-quote-block">
               <div className="kv-quote-chip kv-side-ask__quote-chip">
                 <TextQuote size={13} className="kv-quote-chip-icon" aria-hidden="true" />
                 <span className="kv-quote-chip-text" title={session.pendingQuote}>
@@ -609,6 +764,21 @@ export const SideAskPanel = memo(function SideAskPanel({
                   <X size={12} />
                 </button>
               </div>
+              {session.messages.length > 0 && !session.draft.trim() && !isStreaming && (
+                <div className="kv-side-ask__inline-chips">
+                  {quickPrompts.map(({ id, label, prompt, icon: Icon }) => (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => void submitQuestion(prompt)}
+                      className="kv-side-ask__quick-chip kv-side-ask__quick-chip--sm"
+                    >
+                      <Icon size={11} strokeWidth={1.8} className="kv-side-ask__quick-icon" aria-hidden="true" />
+                      <span>{label}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
@@ -637,6 +807,7 @@ export const SideAskPanel = memo(function SideAskPanel({
               <div className="kv-side-ask__model-slot">
                 <ModelSelector
                   portal
+                  size="sm"
                   currentProviderId={effectiveProviderId}
                   currentModel={effectiveModel}
                   onModelChange={(providerId, model) => {
@@ -644,7 +815,7 @@ export const SideAskPanel = memo(function SideAskPanel({
                   }}
                 />
               </div>
-              {conversationId && (
+              {canUseConversationContext && (
                 <button
                   type="button"
                   aria-pressed={session.includeContext}
@@ -663,6 +834,7 @@ export const SideAskPanel = memo(function SideAskPanel({
                 type="button"
                 aria-label={t.sideAskStop}
                 title={t.sideAskStop}
+                disabled={isCancelling}
                 onClick={handleStop}
                 className="kv-side-ask__stop-btn"
               >

@@ -634,7 +634,7 @@ async fn dial_remote_preview_ws(
 
     match tokio::time::timeout(
         Duration::from_secs(10),
-        tokio_tungstenite::connect_async(req),
+        crate::network_proxy::connect_websocket(req),
     )
     .await
     {

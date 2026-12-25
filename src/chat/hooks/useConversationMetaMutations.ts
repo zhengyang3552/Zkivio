@@ -1,3 +1,4 @@
+import { environmentView } from '../../api/environmentView'
 import { useCallback, useRef, type MutableRefObject } from 'react'
 import { persistLastChatModelToSettings, saveLastThinkingLevel, saveLastWebSearchMode } from '../composerPreferences'
 import { saveLastModel, type ChatModelBinding } from '../../data/chatModelPreference'
@@ -78,16 +79,19 @@ export function useConversationMetaMutations({
     binding?: ChatModelBinding,
     source: ExternalModelChangeSource = 'user',
   ) => {
+    const owner = environmentView()
     const pick = source === 'user' ? ++latestPick.current : null
     const currentConv = currentConversationRef.current
     const id = currentConv?.id
     const botId = conversationBotId(currentConv)
     const apply = async () => {
+      if (owner !== environmentView()) return
       let updatedConv: Conversation | null = null
       if (id) {
         updatedConv = binding
           ? await chatApi.updateConversation(id, binding)
           : await chatApi.setAgentRuntime(id, runtime)
+        if (owner !== environmentView()) return
         applyConversationMeta(updatedConv)
       }
       // A catalog result belongs only to the conversation (or welcome draft) it resolved.
@@ -227,10 +231,11 @@ export function useConversationMetaMutations({
     runtime: AgentRuntimeConfig,
     sandbox: string,
   ) => {
+    const owner = environmentView()
     const next: AgentRuntimeConfig = { ...runtime, kind: 'external', externalSandbox: sandbox }
     try {
       const updated = await chatApi.setAgentRuntime(conversationId, next)
-      if (applyConversationIfCurrent(conversationId, updated)) {
+      if (owner === environmentView() && applyConversationIfCurrent(conversationId, updated)) {
         draft.setAgentRuntime(next)
         saveLastAgentRuntime(next)
       }

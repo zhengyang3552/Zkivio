@@ -93,6 +93,15 @@ export function isChatArtifactsPath(path: string): boolean {
   return chatRouteKind(path) === 'artifacts'
 }
 
+export function getRouteGroup() {
+  const hash = window.location.hash
+  if (!hash.startsWith('#chat?')) return null
+  const params = new URLSearchParams(hash.slice(6))
+  const projectId = params.get('project')
+  const setId = params.get('set')
+  return projectId || setId ? { projectId, setId } : null
+}
+
 /**
  * 从当前 hash 解析会话 id；非会话路由返回 null。
  * 中心页（settings / assistants / skill / mcp / notes / sessions / plugins / automations / schedules / …）一律排除。

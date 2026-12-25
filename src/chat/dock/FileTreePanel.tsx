@@ -2,12 +2,12 @@ import { isEmbeddedDock, useDockCapabilities } from './useDockCapabilities'
 import { FolderIcon as Folder, FolderIcon as FolderOpen } from '../../components/FileIcon'
 // 文件树面板：懒加载树（@tanstack/react-virtual 虚拟化）+ 搜索 + 内联新建/重命名 + 右键菜单 + 删除确认。
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import { environmentView, subscribeEnvironmentView } from '../../api/environmentView'
+import { environmentReadScope, subscribeReadScope, environmentView, subscribeEnvironmentView } from '../../api/environmentView'
 import { FixedVirtualList, type FixedVirtualListHandle } from './FixedVirtualList'
 import { FILE_TREE_DENSITY_PRESETS } from '@pierre/trees'
 import { AtSign, Copy, ExternalLink, Eye, EyeOff, FilePlus2, FolderPlus, Loader2, Pencil, RefreshCw, Trash2, X } from 'lucide-react'
 import { i18n, type Lang } from '../../components/i18n'
-import { IconButton } from '../../components/Button'
+import { Button, IconButton } from '../../components/Button'
 import { notifyError } from '../../components/appNoticeStore'
 import { SearchInput } from '../../settings/public/controls'
 import { ConfirmDialog } from './ConfirmDialog'
@@ -49,7 +49,11 @@ type DisplayRow =
   | { kind: 'error'; path: string; depth: number }
   | { kind: 'edit'; depth: number }
 
+export type DirectoryStatus = 'ready' | 'locating' | 'failed' | 'unassigned'
+
 type FileTreePanelProps = {
+  directoryStatus?: DirectoryStatus
+  retryDirectory?: () => void
   workdir: string
   active: boolean
   lang: Lang
@@ -67,6 +71,8 @@ type FileTreePanelProps = {
 
 export function FileTreePanel({
   workdir,
+  directoryStatus,
+  retryDirectory,
   active,
   lang,
   conversationId,
@@ -79,11 +85,15 @@ export function FileTreePanel({
   onInsertMention,
 }: FileTreePanelProps) {
   const t = i18n[lang]
-  const { fileWrite, loading: checkingAccess } = useDockCapabilities(workdir)
+  const { fileWrite: writable, loading: checkingAccess } = useDockCapabilities(workdir)
   const local = isEmbeddedDock()
   const [showHidden, setShowHidden] = useState(false)
   const expandedSet = useMemo(() => new Set(expandedPaths), [expandedPaths])
+  const scope = useSyncExternalStore(subscribeReadScope, environmentReadScope)
+  const scrollKey = scope > 0 ? JSON.stringify([scope, workdir, showHidden]) : undefined
   const tree = useFileTree({ workdir, active, showHidden, expandedPaths: expandedSet })
+
+  const fileWrite = !!workdir && writable && !tree.accessDenied
 
   /** 多选集合（框选 / Ctrl / Shift）；单击 = 单选。 */
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set())
@@ -692,10 +702,11 @@ export function FileTreePanel({
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
       {/* 工具栏 */}
-      {!checkingAccess && !fileWrite && workdir && <p className="px-3 py-1 text-xs text-muted-foreground">{t.dockDevelopmentReadOnly}</p>}
+      {!checkingAccess && !tree.accessDenied && !fileWrite && workdir && <p className="px-3 py-1 text-xs text-muted-foreground">{t.dockDevelopmentReadOnly}</p>}
       <div className="flex items-center gap-1 px-3 pb-2 pt-1">
         <SearchInput
           className="flex-1"
+          disabled={!workdir || tree.accessDenied}
           value={tree.searchQuery}
           onChange={tree.setSearchQuery}
           placeholder={t.dockSearchPlaceholder}
@@ -709,7 +720,8 @@ export function FileTreePanel({
           label={t.dockRefresh}
           size="sm"
           variant="ghost"
-          onClick={() => tree.refreshVisible()}
+          disabled={directoryStatus === 'locating'}
+          onClick={() => workdir ? void tree.refreshVisible() : retryDirectory?.()}
         >
           <RefreshCw size={13} />
         </IconButton>
@@ -745,7 +757,11 @@ export function FileTreePanel({
           setMenu({ anchor: { left: e.clientX, top: e.clientY }, path: null })
         }}
       >
-        {searching ? (
+        {tree.accessDenied ? (
+          <div role="status" className="flex h-full items-center justify-center px-4 text-center text-xs text-muted-foreground">
+            {t.dockRemoteDenied}
+          </div>
+        ) : searching ? (
           <FixedVirtualList
             count={(tree.searchResults ?? []).length}
             rowHeight={ROW_HEIGHT}
@@ -810,10 +826,16 @@ export function FileTreePanel({
           />
         ) : rows.length === 0 ? (
           <div className="flex h-full items-center justify-center px-4 text-center text-[12px] text-neutral-600">
-            {tree.nodes[ROOT_PATH]?.loading ? t.dockLoading : t.dockEmptyTree}
+            {!workdir && directoryStatus === 'failed'
+              ? <Button size="sm" variant="ghost" onClick={retryDirectory}>{t.dockDirectoryRetry}</Button>
+              : <span role="status">{!workdir
+                ? directoryStatus === 'locating' ? t.dockLocatingDirectory : t.dockNoWorkdir
+                : !tree.nodes[ROOT_PATH]?.loaded || tree.nodes[ROOT_PATH]?.loading ? t.dockLoading : t.dockEmptyTree}</span>}
           </div>
         ) : (
           <FixedVirtualList
+            key={scrollKey}
+            scrollKey={scrollKey}
             ref={vlistRef}
             count={rows.length}
             rowHeight={ROW_HEIGHT}

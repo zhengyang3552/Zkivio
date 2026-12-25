@@ -57,6 +57,7 @@ pub struct AdminEnvironmentView {
 #[serde(rename_all = "camelCase")]
 pub struct AdminOverviewResponse {
     pub status: RelayStatusResponse,
+    pub capacity: crate::capacity::CapacitySnapshot,
     pub total_users: i64,
     pub active_sessions: i64,
     pub total_linked_environments: i64,
@@ -163,10 +164,8 @@ pub async fn handle_admin_overview(
         .map(|ci| ci.0);
     ensure_private_loopback_admin(req.headers(), peer)?;
 
-    let db_stats = state
-        .db
-        .query_admin_stats(now_epoch_secs())
-        .map_err(ApiError::internal)?;
+    let now = now_epoch_secs();
+    let db_stats = state.db_job(move |db| db.query_admin_stats(now)).await?;
     let online_ids = state.tunnel_hub.active_environment_ids();
     let environments = db_stats
         .environments
@@ -184,6 +183,7 @@ pub async fn handle_admin_overview(
 
     Ok(Json(AdminOverviewResponse {
         status: state.status_snapshot(),
+        capacity: state.tunnel_hub.capacity.snapshot(),
         total_users: db_stats.total_users,
         active_sessions: db_stats.active_sessions,
         total_linked_environments: db_stats.total_linked_environments,

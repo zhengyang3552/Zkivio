@@ -26,11 +26,20 @@ fn remote_url(src: &str, origin: Option<&str>) -> Option<Url> {
 }
 
 fn mime_matches(mime: Option<&str>, format: ImageFormat) -> bool {
-    match mime.map(|mime| mime.split(';').next().unwrap_or("").trim()) {
-        None | Some("application/octet-stream") => true,
-        Some("image/png") => format == ImageFormat::Png,
-        Some("image/jpeg" | "image/jpg") => format == ImageFormat::Jpeg,
-        Some("image/webp") => format == ImageFormat::WebP,
+    match mime.map(|mime| {
+        mime.split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase()
+    }) {
+        None => true,
+        Some(ref value) if value.is_empty() || value == "application/octet-stream" => true,
+        Some(ref value) if value == "image/png" => format == ImageFormat::Png,
+        Some(ref value) if value == "image/jpeg" || value == "image/jpg" => {
+            format == ImageFormat::Jpeg
+        }
+        Some(ref value) if value == "image/webp" => format == ImageFormat::WebP,
         _ => false,
     }
 }
@@ -64,15 +73,44 @@ fn raster_icon(bytes: &[u8], declared: Option<&str>, content_type: Option<&str>)
     ))
 }
 
-async fn load_icon(client: &reqwest::Client, icon: &Icon, origin: Option<&str>) -> Option<String> {
-    let (bytes, content_type) = if let Some(data) = icon.src.strip_prefix("data:") {
-        if data.len() > MAX_BYTES.div_ceil(3) * 4 + 100 {
+fn strip_ascii_prefix<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    input
+        .get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &input[prefix.len()..])
+}
+
+async fn load_icon(
+    client: Option<&reqwest::Client>,
+    icon: &Icon,
+    origin: Option<&str>,
+) -> Option<String> {
+    let (bytes, content_type) = if let Some(data) = strip_ascii_prefix(icon.src.trim(), "data:") {
+        if data.len() > MAX_BYTES.div_ceil(3) * 4 + 256 {
             return None;
         }
         let (header, encoded) = data.split_once(',')?;
-        let mime = header.strip_suffix(";base64")?;
-        (STANDARD.decode(encoded).ok()?, Some(mime.to_string()))
+        let suffix_len = ";base64".len();
+        if header.len() < suffix_len
+            || !header[header.len() - suffix_len..].eq_ignore_ascii_case(";base64")
+        {
+            return None;
+        }
+        let mime = header[..header.len() - suffix_len].trim();
+        let clean: std::borrow::Cow<'_, str> = if encoded.bytes().any(|b| b.is_ascii_whitespace()) {
+            std::borrow::Cow::Owned(
+                encoded
+                    .chars()
+                    .filter(|ch| !ch.is_ascii_whitespace())
+                    .collect(),
+            )
+        } else {
+            std::borrow::Cow::Borrowed(encoded)
+        };
+        let content_type = (!mime.is_empty()).then(|| mime.to_string());
+        (STANDARD.decode(clean.as_bytes()).ok()?, content_type)
     } else {
+        let client = client?;
         let url = remote_url(&icon.src, origin)?;
         // This client has no MCP headers, cookies, or redirect handling.
         let mut response = client.get(url).send().await.ok()?;
@@ -107,12 +145,22 @@ async fn load_icon(client: &reqwest::Client, icon: &Icon, origin: Option<&str>) 
 }
 
 pub(super) async fn load_icons(icons: &[Icon], origin: Option<&str>) -> Vec<McpIconImage> {
-    let Ok(client) = crate::network_proxy::client_builder()
-        .redirect(Policy::none())
-        .timeout(Duration::from_secs(2))
-        .build()
-    else {
+    if icons.is_empty() {
         return Vec::new();
+    }
+    let needs_http = origin.is_some()
+        && icons
+            .iter()
+            .take(8)
+            .any(|icon| strip_ascii_prefix(icon.src.trim(), "data:").is_none());
+    let client = if needs_http {
+        crate::network_proxy::client_builder()
+            .redirect(Policy::none())
+            .timeout(Duration::from_secs(2))
+            .build()
+            .ok()
+    } else {
+        None
     };
     let mut images: Vec<McpIconImage> = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(3), async {
@@ -120,7 +168,7 @@ pub(super) async fn load_icons(icons: &[Icon], origin: Option<&str>) -> Vec<McpI
             if images.iter().any(|image| image.theme == icon.theme) {
                 continue;
             }
-            if let Some(src) = load_icon(&client, icon, origin).await {
+            if let Some(src) = load_icon(client.as_ref(), icon, origin).await {
                 images.push(McpIconImage {
                     src,
                     theme: icon.theme.clone(),

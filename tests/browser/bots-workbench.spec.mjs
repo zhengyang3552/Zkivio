@@ -518,6 +518,21 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
   const createDialog = page.getByRole('dialog', { name: '新建 bot' })
   await expect(createDialog).toBeVisible()
   await expect(createDialog.getByPlaceholder('给它起个名字…')).toBeVisible()
+  // Issue #93: showModal() + height: fit-content 下纵向 flex 子项若使用 flex-basis: 0% 会在 macOS 15/26 WKWebView 塌缩为 0px
+  const blankModalMetrics = await createDialog.evaluate((dialog) => {
+    const form = dialog.querySelector('form')
+    const scroller = form?.querySelector('.custom-scrollbar')
+    return {
+      dialogHeight: dialog.getBoundingClientRect().height,
+      formHeight: form?.getBoundingClientRect().height ?? 0,
+      formFlexBasis: form ? getComputedStyle(form).flexBasis : '',
+      scrollerFlexBasis: scroller ? getComputedStyle(scroller).flexBasis : '',
+    }
+  })
+  expect(blankModalMetrics.dialogHeight).toBeGreaterThan(300)
+  expect(blankModalMetrics.formHeight).toBeGreaterThan(220)
+  expect(blankModalMetrics.formFlexBasis).toBe('auto')
+  expect(blankModalMetrics.scrollerFlexBasis).toBe('auto')
   await page.screenshot({ path: testInfo.outputPath('00b-new-bot-blank.png') })
 
   await createDialog.getByRole('button', { name: '模板' }).click()
@@ -527,10 +542,29 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
   await expect(tplDialog.getByText('默认关闭', { exact: true })).toBeVisible()
   await page.screenshot({ path: testInfo.outputPath('01-bot-templates-modal.png') })
 
+  await page.setViewportSize({ width: 1360, height: 360 })
   await tplDialog.getByRole('button', { name: '使用此模板…' }).click()
   await expect(createDialog.getByLabel('Bot 名称')).toHaveValue('首席日常助理')
   await expect(createDialog.getByText('daily-briefing')).toBeVisible()
   await expect(createDialog.getByText('预置 1 项定时任务（默认关闭）')).toBeVisible()
+  const compactModalMetrics = await createDialog.evaluate((dialog) => {
+    const scroller = dialog.querySelector('form > .custom-scrollbar')
+    const submitBtn = dialog.querySelector('button[type="submit"]')
+    const dialogRect = dialog.getBoundingClientRect()
+    const submitRect = submitBtn?.getBoundingClientRect()
+    return {
+      dialogHeight: dialogRect.height,
+      scrollHeight: scroller?.scrollHeight ?? 0,
+      clientHeight: scroller?.clientHeight ?? 0,
+      submitInsideDialog: Boolean(
+        submitRect && submitRect.top >= dialogRect.top && submitRect.bottom <= dialogRect.bottom + 1,
+      ),
+    }
+  })
+  expect(compactModalMetrics.dialogHeight).toBeLessThanOrEqual(326)
+  expect(compactModalMetrics.scrollHeight).toBeGreaterThan(compactModalMetrics.clientHeight)
+  expect(compactModalMetrics.submitInsideDialog).toBe(true)
+  await page.setViewportSize({ width: 1360, height: 880 })
   await page.screenshot({ path: testInfo.outputPath('02-new-bot-modal.png') })
 
   // 3. 提交创建 -> 自动跳入主对话，验证已回复的首轮引导消息折叠为「已完成初始建档引导」，且不污染「最近」列表

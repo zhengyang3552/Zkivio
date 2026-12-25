@@ -5,11 +5,13 @@
 //! （`isError` / `structuredContent` / `content[].type|text|data|mimeType`），
 //! 所以换 SDK 时这一层一行都不用改 —— 调用方传 `serde_json::to_value(result)` 进来即可。
 
-use base64::{engine::general_purpose, Engine as _};
 use serde_json::Value;
 
 use super::McpToolCallResult;
 use crate::model::ModelArtifact as ChatToolArtifact;
+
+/// Upper bound on raw MCP image base64 payload accepted into an artifact (32 MiB encoded).
+const MAX_IMAGE_BASE64_LEN: usize = 32 * 1024 * 1024;
 
 pub fn parse_tool_result(value: Value) -> McpToolCallResult {
     let is_error = value
@@ -60,6 +62,22 @@ fn content_block_text(item: &Value, artifacts: &mut Vec<ChatToolArtifact>) -> Op
         }
         return None;
     }
+    if block_type == Some("audio") {
+        let mime = item
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or("audio/unknown");
+        let approx = item
+            .get("data")
+            .and_then(Value::as_str)
+            .and_then(estimate_base64_decoded_len);
+        return Some(match approx {
+            Some(bytes) => format!("[audio: {mime}, ~{bytes} bytes]"),
+            None => format!("[audio: {mime}]"),
+        });
+    }
     if block_type == Some("resource_link") {
         let uri = item.get("uri")?.as_str()?;
         let title = item["title"].as_str().or_else(|| item["name"].as_str());
@@ -68,37 +86,101 @@ fn content_block_text(item: &Value, artifacts: &mut Vec<ChatToolArtifact>) -> Op
             None => format!("[Resource {uri}]"),
         });
     }
-    item.get("text")
-        .and_then(|text| text.as_str())
-        .map(|text| text.to_string())
-        .or_else(|| {
-            item.get("resource")
-                .map(|resource| compact_json(resource, 4000))
+    if let Some(text) = item.get("text").and_then(Value::as_str) {
+        return Some(text.to_string());
+    }
+    if let Some(resource) = item.get("resource") {
+        if let Some(text) = resource.get("text").and_then(Value::as_str) {
+            return Some(text.to_string());
+        }
+        if let Some(blob) = resource.get("blob").and_then(Value::as_str) {
+            let uri = resource
+                .get("uri")
+                .and_then(Value::as_str)
+                .unwrap_or("resource");
+            let mime = resource
+                .get("mimeType")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .unwrap_or("application/octet-stream");
+            let approx = estimate_base64_decoded_len(blob);
+            return Some(match approx {
+                Some(bytes) => format!("[Binary resource {uri} ({mime}, ~{bytes} bytes)]"),
+                None => format!("[Binary resource {uri} ({mime})]"),
+            });
+        }
+        return Some(compact_json(resource, 4000));
+    }
+    None
+}
+
+fn normalized_raster_image_mime(raw: Option<&str>) -> Option<(&'static str, &'static str)> {
+    let media_type = raw
+        .map(|value| value.split(';').next().unwrap_or("").trim())
+        .filter(|value| !value.is_empty())
+        .unwrap_or("image/png");
+    match media_type.to_ascii_lowercase().as_str() {
+        "image/png" => Some(("image/png", "png")),
+        "image/jpeg" => Some(("image/jpeg", "jpeg")),
+        "image/jpg" => Some(("image/jpeg", "jpg")),
+        "image/webp" => Some(("image/webp", "webp")),
+        "image/gif" => Some(("image/gif", "gif")),
+        "image/bmp" => Some(("image/bmp", "bmp")),
+        "image/tiff" => Some(("image/tiff", "tiff")),
+        _ => None,
+    }
+}
+
+/// Estimates decoded byte count from base64 length without allocating a decoded buffer.
+fn estimate_base64_decoded_len(encoded: &str) -> Option<u64> {
+    let mut non_ws = 0usize;
+    let mut last_two = [0u8; 2];
+    for b in encoded.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        non_ws += 1;
+        last_two[0] = last_two[1];
+        last_two[1] = b;
+    }
+    if non_ws == 0 {
+        return None;
+    }
+    let padding = usize::from(last_two[1] == b'=') + usize::from(last_two[0] == b'=');
+    let bytes = (non_ws / 4)
+        .saturating_mul(3)
+        .saturating_add(match non_ws % 4 {
+            2 => 1,
+            3 => 2,
+            _ => 0,
         })
+        .saturating_sub(padding);
+    Some(bytes as u64)
 }
 
 /// Builds a `ChatToolArtifact` from an MCP `image` content block
 /// (`{ "type": "image", "data": "<base64>", "mimeType": "image/png" }`).
 fn image_block_to_artifact(item: &Value, index: usize) -> Option<ChatToolArtifact> {
-    let data = item.get("data").and_then(|value| value.as_str())?;
-    if data.trim().is_empty() {
+    let raw_data = item.get("data").and_then(|value| value.as_str())?;
+    let trimmed = raw_data.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_IMAGE_BASE64_LEN {
         return None;
     }
-    let mime_type = item
-        .get("mimeType")
-        .and_then(|value| value.as_str())
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or("image/png")
-        .to_string();
-    let size_bytes = general_purpose::STANDARD
-        .decode(data.trim())
-        .ok()
-        .map(|bytes| bytes.len() as u64);
-    let extension = mime_type
-        .rsplit('/')
-        .next()
-        .filter(|ext| !ext.is_empty())
-        .unwrap_or("png");
+    let (mime_type, extension) =
+        normalized_raster_image_mime(item.get("mimeType").and_then(|value| value.as_str()))?;
+    let size_bytes = estimate_base64_decoded_len(trimmed);
+    let clean_data: std::borrow::Cow<'_, str> = if trimmed.bytes().any(|b| b.is_ascii_whitespace())
+    {
+        std::borrow::Cow::Owned(
+            trimmed
+                .chars()
+                .filter(|ch| !ch.is_ascii_whitespace())
+                .collect(),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(trimmed)
+    };
     // 文件名必须全局唯一：同一消息里多次 MCP 截图若都叫 mcp-image-1.png，
     // 重载后按 basename 解析会互相覆盖，且外置缩略图只显示 256px 小图。
     let unique = uuid::Uuid::new_v4().to_string();
@@ -106,8 +188,8 @@ fn image_block_to_artifact(item: &Value, index: usize) -> Option<ChatToolArtifac
     Some(ChatToolArtifact {
         id: None,
         name: format!("mcp-image-{}-{}.{}", index + 1, short, extension),
-        mime_type: mime_type.clone(),
-        data_url: format!("data:{};base64,{}", mime_type, data.trim()),
+        mime_type: mime_type.to_string(),
+        data_url: format!("data:{};base64,{}", mime_type, clean_data),
         size_bytes,
         path: None,
     })
@@ -174,6 +256,23 @@ mod tests {
         assert_eq!(result.artifacts[0].mime_type, "image/jpeg");
         assert!(result.artifacts[0].name.ends_with(".jpeg"));
         assert_eq!(result.content, "[image: image/jpeg]");
+    }
+
+    #[test]
+    fn parse_tool_result_rejects_non_raster_image_mime_and_summarizes_audio_and_blobs() {
+        let result = parse_tool_result(serde_json::json!({
+            "content": [
+                { "type": "image", "data": "PHN2Zz4=", "mimeType": "image/svg+xml" },
+                { "type": "audio", "data": "aGVsbG8=", "mimeType": "audio/wav" },
+                { "type": "resource", "resource": { "uri": "file:///a.bin", "mimeType": "application/octet-stream", "blob": "aGVsbG8=" } }
+            ]
+        }));
+        assert!(result.artifacts.is_empty());
+        assert!(result.content.contains("[audio: audio/wav, ~5 bytes]"));
+        assert!(result
+            .content
+            .contains("[Binary resource file:///a.bin (application/octet-stream, ~5 bytes)]"));
+        assert!(!result.content.contains("aGVsbG8="));
     }
 
     // ---------------------------------------------------------------------

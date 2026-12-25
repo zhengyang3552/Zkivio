@@ -105,6 +105,7 @@ pub(crate) struct ContextPolicy<'a> {
     message_id: String,
     max_output_tokens: u32,
     budget_state: BudgetState,
+    pub(crate) summary_failure: Option<crate::chat::model::ModelErrorKind>,
     tool_schema_tokens: usize,
     candidate: Option<CompactionCandidate>,
     boundaries: Vec<CompactionBoundaryRecord>,
@@ -140,6 +141,7 @@ impl<'a> ContextPolicy<'a> {
             conversation_id: config.conversation_id.clone(),
             message_id: config.message_id.clone(),
             max_output_tokens: config.max_output_tokens,
+            summary_failure: None,
             budget_state: BudgetState::new(
                 host.auto_compact_failures(&config.conversation_id),
                 config.initial_anchor_total_tokens,
@@ -199,6 +201,7 @@ impl<'a> ContextPolicy<'a> {
         control: AgentRunHandle,
         progress: &dyn PolicyProgress,
     ) -> Result<ContextPreparation, String> {
+        self.summary_failure = None;
         let mut messages = self.project(run.history)?;
         let saved_bytes = prune_runtime_images(&mut messages, IMAGE_BYTES_BUDGET);
         let window = context_window_for_model(Some(&self.provider), &self.model).0;
@@ -245,6 +248,7 @@ impl<'a> ContextPolicy<'a> {
             self.settings.get_provider(&provider_id)
         };
         let Some(provider) = provider else {
+            self.summary_failure = Some(crate::chat::model::ModelErrorKind::InvalidRequest);
             self.failed(trigger, progress);
             return Ok(result);
         };
@@ -254,7 +258,12 @@ impl<'a> ContextPolicy<'a> {
             &model,
             &messages,
             true,
-            run.tools,
+            Some(kivio_agent_sdk::context::HistoryBudget::new(
+                kivio_agent_sdk::context::request_context_budget(window, self.max_output_tokens),
+                budget,
+                schema_tokens,
+                &|input| estimate_request_tokens(input, Some(&self.provider), &self.model),
+            )),
             chat_max_output_tokens_for_model(Some(provider), &model)
                 .unwrap_or(SUMMARY_OUTPUT_TOKENS),
             &self.conversation_id,
@@ -264,7 +273,7 @@ impl<'a> ContextPolicy<'a> {
         )
         .await;
         match outcome {
-            kivio_agent_sdk::context::CompactOutcome::Compacted(plan, summary) => {
+            Ok(Some((plan, summary))) => {
                 let source_until_message_id = run.history.iter().rev().find_map(|message| {
                     message
                         .source
@@ -298,14 +307,15 @@ impl<'a> ContextPolicy<'a> {
                 result.update = Some(ContextUpdate::Compacted(plan));
                 result.blocked = false;
             }
-            kivio_agent_sdk::context::CompactOutcome::Skipped => {
-                progress.compaction("skipped", Some(trigger), None)
-            }
-            kivio_agent_sdk::context::CompactOutcome::Cancelled => {
+            Ok(None) => progress.compaction("skipped", Some(trigger), None),
+            Err(crate::chat::model::ModelErrorKind::Cancelled) => {
                 progress.compaction("interrupted", Some(trigger), None);
                 result.blocked = false;
             }
-            kivio_agent_sdk::context::CompactOutcome::Failed => self.failed(trigger, progress),
+            Err(kind) => {
+                self.summary_failure = Some(kind);
+                self.failed(trigger, progress);
+            }
         }
         result.blocked &= control.active();
         Ok(result)
@@ -362,9 +372,13 @@ impl<'a> ContextPolicy<'a> {
         history: &kivio_agent_sdk::agent::SessionHistory,
     ) -> Result<(), String> {
         let candidate = self.candidate.as_ref().ok_or("No prepared compaction")?;
+        // A long tool run can summarize its last UI-tagged input. Until the reply
+        // is saved, later tool rounds have no UI id of their own.
         let records = candidate
             .source_until_message_id
-            .clone()
+            .as_ref()
+            .or_else(|| self.boundaries.last().map(|b| &b.source_until_message_id))
+            .cloned()
             .map(|source_until_message_id| {
                 let created_at = chrono::Local::now().timestamp();
                 let summary = ConversationContextSummary {
@@ -416,11 +430,7 @@ impl<'a> ContextPolicy<'a> {
         self.host
             .set_auto_compact_failures(&self.conversation_id, 0);
         progress.context_reset(Some(candidate.window as u64));
-        if let Some(boundary) = self
-            .boundaries
-            .last()
-            .filter(|_| candidate.source_until_message_id.is_some())
-        {
+        if let Some(boundary) = self.boundaries.last() {
             progress.compaction(
                 "completed",
                 Some(candidate.trigger),
@@ -482,15 +492,15 @@ const IMAGE_PART_PLACEHOLDER: &str = "[image attachment omitted]";
 const SUMMARY_MARKER_PREFIX: &str = "[context summary]";
 /// Request framing no message estimate sees (OMP `OUTPUT_FIT_HEADWAY_TOKENS`).
 const OUTPUT_FIT_HEADWAY_TOKENS: usize = 64;
-fn estimate_request_tokens(
+pub(crate) fn estimate_request_tokens(
     messages: &[Value],
-    provider: &crate::settings::ModelProvider,
+    provider: Option<&crate::settings::ModelProvider>,
     model: &str,
 ) -> usize {
     estimate_messages_tokens(messages).saturating_add(
         messages
             .iter()
-            .map(|m| request_image_tokens(m, Some(provider), model))
+            .map(|m| request_image_tokens(m, provider, model))
             .sum::<usize>(),
     )
 }
@@ -614,7 +624,7 @@ struct AppSummaryProjection<'a> {
 }
 impl kivio_agent_sdk::context::SummaryProjection for AppSummaryProjection<'_> {
     fn estimate_request_tokens(&self, messages: &[Value], model: &str) -> usize {
-        estimate_request_tokens(messages, self.provider, model)
+        estimate_request_tokens(messages, Some(self.provider), model)
     }
     fn supplemental(&self, old: &[Value], kept: &[Value], budget: usize) -> Vec<Value> {
         let mut context = Vec::new();
@@ -635,14 +645,17 @@ pub(crate) async fn summarize_runtime_history(
     model: &str,
     messages: &[RuntimeMessage],
     automatic: bool,
-    tools: &[crate::chat::model::ModelTool],
+    history_budget: Option<kivio_agent_sdk::context::HistoryBudget<'_>>,
     max_output: u32,
     conversation_id: &str,
     message_id: &str,
     cancel: Option<crate::chat::agent::session::PolicyFuture<'_, ()>>,
     progress: Option<&dyn PolicyProgress>,
-) -> kivio_agent_sdk::context::CompactOutcome {
-    let runtime = crate::chat::model::agent_runtime::AppAgentModel::new(state, provider, 1);
+) -> kivio_agent_sdk::context::SummaryResult {
+    // Allow one transient reconnect per batch when retries are enabled. The
+    // summary planner alone handles overflow by changing the batch, never HTTP.
+    let attempts = crate::api::effective_retry_attempts(&state.settings_read()).min(2);
+    let runtime = crate::chat::model::agent_runtime::AppAgentModel::new(state, provider, attempts);
     let mut options = kivio_agent_sdk::context::SummaryOptions::new(
         &provider.id,
         model,
@@ -656,14 +669,14 @@ pub(crate) async fn summarize_runtime_history(
     });
     options.metadata.conversation_id = Some(conversation_id.into());
     options.metadata.message_id = Some(message_id.into());
-    kivio_agent_sdk::context::summarize_history(
+    kivio_agent_sdk::context::summarize_history_with_budget(
         &runtime,
         &options,
         messages,
-        tools,
         cancel,
         progress,
         Some(&AppSummaryProjection { provider }),
+        history_budget,
     )
     .await
 }
@@ -682,7 +695,7 @@ pub(crate) async fn summarize_history(
     model: &str,
     messages: &[Value],
     automatic: bool,
-    tools: &[crate::chat::model::ModelTool],
+    _tools: &[crate::chat::model::ModelTool],
     max_output: u32,
     conversation_id: &str,
     message_id: &str,
@@ -696,7 +709,7 @@ pub(crate) async fn summarize_history(
         model,
         &runtime,
         automatic,
-        tools,
+        None,
         max_output,
         conversation_id,
         message_id,
@@ -705,13 +718,13 @@ pub(crate) async fn summarize_history(
     )
     .await
     {
-        kivio_agent_sdk::context::CompactOutcome::Compacted(plan, text) => {
+        Ok(Some((plan, text))) => {
             runtime.splice(plan.covered, plan.replacement);
             CompactOutcome::Compacted(export_history(&runtime), text)
         }
-        kivio_agent_sdk::context::CompactOutcome::Skipped => CompactOutcome::Skipped,
-        kivio_agent_sdk::context::CompactOutcome::Cancelled => CompactOutcome::Cancelled,
-        kivio_agent_sdk::context::CompactOutcome::Failed => CompactOutcome::Failed,
+        Ok(None) => CompactOutcome::Skipped,
+        Err(crate::chat::model::ModelErrorKind::Cancelled) => CompactOutcome::Cancelled,
+        Err(_) => CompactOutcome::Failed,
     }
 }
 
@@ -755,6 +768,84 @@ pub(crate) fn estimate_chat_message_tokens(message: &ChatMessage) -> usize {
 mod tests {
     use super::*;
     use crate::chat::agent::loop_::tests::{test_app_state, test_run_config, TestHost};
+
+    #[tokio::test]
+    async fn repeated_compaction_keeps_latest_summary_after_ui_anchor_is_summarized() {
+        use kivio_agent_sdk::agent::{
+            events::AgentRunIdentity, session::CompactionPlan, SessionHistory,
+        };
+
+        struct ExpectedBoundary(&'static str);
+        impl PolicyProgress for ExpectedBoundary {
+            fn compaction(
+                &self,
+                phase: &str,
+                _: Option<&str>,
+                boundary: Option<CompactionFact<'_>>,
+            ) {
+                assert_eq!(phase, "completed");
+                let boundary = boundary.expect("the completed event must carry the new checkpoint");
+                assert_eq!(boundary.covered_through, "question");
+                assert_eq!(boundary.summary, self.0);
+            }
+            fn context_reset(&self, _: Option<u64>) {}
+        }
+
+        let app = test_app_state();
+        let config = test_run_config(&app, "http://unused.invalid");
+        let host = TestHost::default();
+        let mut policy = ContextPolicy::new(&app, &config, &host);
+        let identity = AgentRunIdentity {
+            conversation_id: &config.conversation_id,
+            run_id: &config.run_id,
+            message_id: &config.message_id,
+            generation: config.generation,
+        };
+        let mut history = SessionHistory::from(import_history(vec![
+            json!({"role":"user","content":"task","_ui_message_id":"question"}),
+        ]));
+        for (id, summary, anchor) in [("one", "first", Some("question")), ("two", "second", None)] {
+            let end = history.context().len();
+            history.extend(import_history(vec![
+                json!({"role":"assistant","tool_calls":[{"id":id,"type":"function","function":{"name":"read","arguments":"{}"}}]}),
+                json!({"role":"tool","tool_call_id":id,"content":id}),
+            ]));
+            history
+                .compact(CompactionPlan {
+                    covered: 0..end,
+                    replacement: import_history(vec![summary_message(summary)]),
+                })
+                .unwrap();
+            policy.candidate = Some(CompactionCandidate {
+                source_until_message_id: anchor.map(str::to_owned),
+                summary: summary.into(),
+                provider_id: config.provider.id.clone(),
+                model: config.model.clone(),
+                before: 1000,
+                after: 300,
+                window: 4096,
+                trigger: "agent_loop",
+                completed_tool_rounds: 1,
+                rapid_refills: 0,
+            });
+            policy
+                .checkpoint_compaction(identity, &history)
+                .await
+                .unwrap();
+            policy.context_applied(&ExpectedBoundary(summary));
+        }
+        let (boundaries, summary) = policy.finish_run(history.context());
+        let summary = summary.unwrap();
+        assert_eq!(summary.content, "second");
+        assert_eq!(summary.source_until_message_id, "question");
+        assert_eq!(
+            summary.replay.unwrap().messages,
+            export_history(&history.context()[1..])
+        );
+        assert_eq!(boundaries.len(), 2);
+        assert_ne!(boundaries[0].id, boundaries[1].id);
+        assert_eq!(boundaries[1].summary_content, "second");
+    }
 
     #[test]
     fn media_observations_only_adapt_the_target_user_request() {
@@ -918,8 +1009,8 @@ mod tests {
         let text = json!({"role":"user", "content":[{"type":"text","text":"look"}]});
         let images = json!({"role":"user", "content":[{"type":"text","text":"look"}, {"type":"image_url", "image_url":{"url":"https://example.org/image.png", "detail":"low"}}]});
         assert!(
-            estimate_request_tokens(&[images], &provider, "gpt-4o")
-                >= estimate_request_tokens(&[text], &provider, "gpt-4o") + 85
+            estimate_request_tokens(&[images], Some(&provider), "gpt-4o")
+                >= estimate_request_tokens(&[text], Some(&provider), "gpt-4o") + 85
         );
     }
 
@@ -935,7 +1026,7 @@ mod tests {
         ];
         let (_, groups) = group_starts(&messages);
         let recent_budget = estimate_messages_tokens(&messages[2..]);
-        assert_eq!(initial_kept_groups(&messages, &groups, recent_budget), 2);
+        assert_eq!(initial_kept_groups(&messages, &groups, recent_budget), 3);
         assert_eq!(initial_kept_groups(&messages, &groups, 1), 1);
     }
 

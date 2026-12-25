@@ -141,7 +141,8 @@ export default defineConfig({
   },
   server: {
     // 参考源码会触发持续重载；构建产物和临时日志被占用时，监听会因 EBUSY 崩溃。
-    watch: { ignored: ['**/task-GPUI/**', '**/target/**', '**/.scratch/**'] },
+    // Rust 由 Tauri 负责重编译，避免 Vite 整页刷新时中断设备连接。
+    watch: { ignored: ['**/src-tauri/src/**/*.rs', '**/task-GPUI/**', '**/target/**', '**/.scratch/**'] },
   },
   test: {
     // 路由底色回归需要真实 CSS；其余样式仍按默认跳过。

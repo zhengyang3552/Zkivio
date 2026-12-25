@@ -1,3 +1,4 @@
+import { executionPreferenceKey } from '../api/environmentView'
 import { updateSettingsCached } from '../api/settingsCache'
 import type { ThinkingLevel, WebSearchMode } from './types'
 
@@ -19,13 +20,13 @@ const VALID_THINKING_LEVELS: ReadonlySet<string> = new Set([
   'max',
 ])
 
-/** 网络搜索模式全局默认：选一次即成为新会话 / 未显式设置会话的默认。 */
+/** 当前设备的网络搜索模式默认值：选一次即成为新会话 / 未显式设置会话的默认。 */
 export const LAST_WEB_SEARCH_MODE_KEY = 'kivio.chat.lastWebSearchMode'
 const VALID_WEB_SEARCH_MODES: ReadonlySet<string> = new Set(['off', 'builtin', 'third_party'])
 
 export function loadLastWebSearchMode(): WebSearchMode | undefined {
   try {
-    const raw = window.localStorage.getItem(LAST_WEB_SEARCH_MODE_KEY)
+    const raw = window.localStorage.getItem(executionPreferenceKey(LAST_WEB_SEARCH_MODE_KEY))
     return raw && VALID_WEB_SEARCH_MODES.has(raw) ? (raw as WebSearchMode) : undefined
   } catch {
     return undefined
@@ -34,16 +35,20 @@ export function loadLastWebSearchMode(): WebSearchMode | undefined {
 
 export function saveLastWebSearchMode(mode: WebSearchMode): void {
   try {
-    window.localStorage.setItem(LAST_WEB_SEARCH_MODE_KEY, mode)
+    window.localStorage.setItem(executionPreferenceKey(LAST_WEB_SEARCH_MODE_KEY), mode)
   } catch {
     /* ignore */
   }
 }
 
+export function asThinkingLevel(value?: string | null): ThinkingLevel | null {
+  return value && VALID_THINKING_LEVELS.has(value) ? value as ThinkingLevel : null
+}
+
 export function loadLastThinkingLevel(): ThinkingLevel | null {
   try {
-    const raw = window.localStorage.getItem(LAST_THINKING_KEY)
-    return raw && VALID_THINKING_LEVELS.has(raw) ? (raw as ThinkingLevel) : null
+    const raw = window.localStorage.getItem(executionPreferenceKey(LAST_THINKING_KEY))
+    return asThinkingLevel(raw)
   } catch {
     return null
   }
@@ -51,8 +56,8 @@ export function loadLastThinkingLevel(): ThinkingLevel | null {
 
 export function saveLastThinkingLevel(level: ThinkingLevel | null): void {
   try {
-    if (level) window.localStorage.setItem(LAST_THINKING_KEY, level)
-    else window.localStorage.removeItem(LAST_THINKING_KEY)
+    if (level) window.localStorage.setItem(executionPreferenceKey(LAST_THINKING_KEY), level)
+    else window.localStorage.removeItem(executionPreferenceKey(LAST_THINKING_KEY))
   } catch {
     /* ignore */
   }

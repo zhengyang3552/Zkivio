@@ -224,10 +224,9 @@ impl SessionPolicy for AppSessionPolicy<'_> {
                 ));
             }
             if let Some(context) = self.bot_turn_context.take() {
-                messages.push(RuntimeMessage::text(
-                    crate::chat::model::ModelRole::User,
-                    format!("<kivio_bot_turn_context>\n{context}\n</kivio_bot_turn_context>"),
-                ));
+                messages.push(crate::chat::agent_preparation::context_message(format!(
+                    "<kivio_bot_turn_context>\n{context}\n</kivio_bot_turn_context>"
+                )));
             }
             let resumed = run
                 .history
@@ -308,10 +307,20 @@ impl SessionPolicy for AppSessionPolicy<'_> {
         _run: RecoverySnapshot<'_>,
         failure: RecoveryFailure<'_>,
     ) -> String {
+        if let Some(kind) = self.context.summary_failure {
+            if matches!(failure, RecoveryFailure::Blocked)
+                || matches!(failure, RecoveryFailure::Error(error) if error.kind == crate::chat::model::ModelErrorKind::ContextOverflow)
+            {
+                return self.recovery.summary_failed(kind);
+            }
+        }
         self.recovery.recovery_failed(failure)
     }
 
     fn context_blocked(&mut self, _run: RecoverySnapshot<'_>) -> String {
+        if let Some(kind) = self.context.summary_failure {
+            return self.recovery.summary_failed(kind);
+        }
         self.recovery.context_blocked()
     }
 
@@ -588,12 +597,21 @@ fn application_result(
             policy.recovery.take_degraded()
         }
         AgentRunStatus::Failed(kivio_agent_sdk::agent::AgentFailure::Model { stage, source }) => {
-            let mut card = policy.recovery.model_failure_card(source);
-            if *stage == "tool_draft" {
-                card.text.clone_from(&result.content);
-                card.reason.clone_from(&result.content);
+            if let Some(kind) = policy
+                .context
+                .summary_failure
+                .filter(|_| source.kind == crate::chat::model::ModelErrorKind::ContextOverflow)
+            {
+                policy.recovery.summary_failed(kind);
+                policy.recovery.take_degraded()
+            } else {
+                let mut card = policy.recovery.model_failure_card(source);
+                if *stage == "tool_draft" {
+                    card.text.clone_from(&result.content);
+                    card.reason.clone_from(&result.content);
+                }
+                Some(card)
             }
-            Some(card)
         }
         _ => None,
     };

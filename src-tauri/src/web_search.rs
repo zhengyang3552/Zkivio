@@ -990,7 +990,9 @@ fn bearer_header(token: &str) -> Option<String> {
 }
 
 fn mcp_url_matches(left: &str, right: &str) -> bool {
-    left.trim().trim_end_matches('/') == right.trim().trim_end_matches('/')
+    let left = left.trim().trim_end_matches('/');
+    let right = right.trim().trim_end_matches('/');
+    !left.is_empty() && !right.is_empty() && left == right
 }
 
 fn tinyfish_mcp_server(
