@@ -264,14 +264,20 @@ const PROVIDERS_SHARED: ModelFile = ModelFile {
     },
 };
 
+const UNSUPPORTED_RUNTIME: &str = "RapidOCR has no verified ONNX Runtime package for this platform";
+
 fn runtime_files() -> Vec<ModelFile> {
     #[cfg(target_os = "windows")]
     {
         vec![RUNTIME, PROVIDERS_SHARED]
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
         vec![RUNTIME]
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Vec::new()
     }
 }
 
@@ -417,6 +423,10 @@ impl OfflineModelManager {
     pub fn model_dir(&self) -> Result<PathBuf, String> {
         if let Some(dir) = &self.model_dir_override {
             return Ok(dir.clone());
+        }
+        // A platform without a verified native package must never treat model weights alone as ready.
+        if !cfg!(any(target_os = "macos", target_os = "windows")) {
+            return Err(UNSUPPORTED_RUNTIME.into());
         }
         let app = self
             .app
@@ -1203,6 +1213,7 @@ pub async fn ensure_ort_init(manager: &OfflineModelManager) -> Result<(), String
 ///
 /// The GUI uses [`ensure_ort_init`] for its process-wide singleton. The one-shot RapidOCR worker
 /// calls this directly because it owns a fresh process and exits immediately after one inference.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub fn init_ort_from_model_dir(dir: &Path) -> Result<(), String> {
     prepare_onnxruntime_dll_dir(dir)?;
     ort::init_from(dir.join(ONNX_RUNTIME_FILE_NAME))
@@ -1228,7 +1239,12 @@ fn prepare_onnxruntime_dll_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn init_ort_from_model_dir(_dir: &Path) -> Result<(), String> {
+    Err(UNSUPPORTED_RUNTIME.into())
+}
+
+#[cfg(target_os = "macos")]
 fn prepare_onnxruntime_dll_dir(_dir: &Path) -> Result<(), String> {
     Ok(())
 }
@@ -1309,6 +1325,17 @@ mod tests {
         dir
     }
 
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[test]
+    fn no_native_runtime_cannot_load_unverified_libraries() {
+        assert_eq!(
+            init_ort_from_model_dir(Path::new(".")).unwrap_err(),
+            UNSUPPORTED_RUNTIME
+        );
+        assert!(runtime_files().is_empty());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[test]
     fn pack_size_deduplicates_shared_archives() {
         let files = rapidocr_pack(OcrModelTier::High);
