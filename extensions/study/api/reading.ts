@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core'
+import { invoke } from '../../../src/api/environmentIpc'
 
 export type ReadingOpenTarget = {
   view?: { kind: 'source' | 'mono' | 'dual'; runId?: string }

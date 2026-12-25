@@ -1,5 +1,4 @@
-import { invoke } from '@tauri-apps/api/core'
-import { listen } from '@tauri-apps/api/event'
+import { invoke, listen } from './environmentIpc'
 export const extensionsApi = {
   list: () => invoke<string[]>('extensions_list'),
   setEnabled: (id: string, enabled: boolean) => invoke<string[]>('extensions_set_enabled', { id, enabled }),

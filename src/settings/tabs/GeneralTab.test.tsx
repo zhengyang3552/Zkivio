@@ -1,6 +1,6 @@
 import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AppearanceGroup, BehaviorGroup, PermissionsGroup } from './GeneralTab'
 import { makeSettings } from './testFixtures'
 import { i18n } from '../../components/i18n'
@@ -66,6 +66,57 @@ describe('BehaviorGroup', () => {
     render(<BehaviorGroup {...props} />)
     return props
   }
+
+  afterEach(() => {
+    delete document.documentElement.dataset.remoteWeb
+    vi.unstubAllGlobals()
+  })
+
+  it('只在网页用户明确开启通知时请求浏览器授权，拒绝后保留站内提醒', async () => {
+    document.documentElement.dataset.remoteWeb = '1'
+    const requestPermission = vi.fn().mockResolvedValue('denied')
+    vi.stubGlobal('Notification', { permission: 'default', requestPermission })
+    const props = renderGroup()
+    expect(requestPermission).not.toHaveBeenCalled()
+    await userEvent.click(screen.getByRole('switch', { name: t.chatCompletionNotifications }))
+    expect(requestPermission).toHaveBeenCalledTimes(1)
+    expect(props.onUpdateSettings).toHaveBeenCalledWith({ chatCompletionNotifications: true })
+    expect(await screen.findByText(/网站设置.*站内未读提醒不受影响/)).toBeInTheDocument()
+  })
+
+  it('已开启提醒的新浏览器可以单独授权并在失败后重试', async () => {
+    document.documentElement.dataset.remoteWeb = '1'
+    const requestPermission = vi.fn().mockRejectedValueOnce(new Error('blocked')).mockResolvedValue('granted')
+    vi.stubGlobal('Notification', { permission: 'default', requestPermission })
+    const props = renderGroup({ settings: makeSettings({ chatCompletionNotifications: true }) })
+    expect(requestPermission).not.toHaveBeenCalled()
+    await userEvent.click(screen.getByRole('button', { name: '允许通知' }))
+    expect(await screen.findByText(/未能请求浏览器权限/)).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: '允许通知' }))
+    expect(await screen.findByText(/此浏览器只支持页面打开时提醒/)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '允许通知' })).toBeNull()
+    expect(props.onUpdateSettings).not.toHaveBeenCalled()
+  })
+
+  it('iPhone 普通标签页提示先添加到主屏幕，不触发权限弹窗', async () => {
+    document.documentElement.dataset.remoteWeb = '1'
+    const requestPermission = vi.fn()
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('iPhone')
+    vi.stubGlobal('Notification', { permission: 'default', requestPermission })
+    renderGroup()
+    expect(screen.getByText(/添加到主屏幕/)).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('switch', { name: t.chatCompletionNotifications }))
+    expect(requestPermission).not.toHaveBeenCalled()
+    vi.restoreAllMocks()
+  })
+
+  it('桌面端开启通知不请求网页权限', async () => {
+    const requestPermission = vi.fn()
+    vi.stubGlobal('Notification', { permission: 'default', requestPermission })
+    renderGroup()
+    await userEvent.click(screen.getByRole('switch', { name: t.chatCompletionNotifications }))
+    expect(requestPermission).not.toHaveBeenCalled()
+  })
 
   it('对话设置只显示回复完成通知', () => {
     renderGroup()

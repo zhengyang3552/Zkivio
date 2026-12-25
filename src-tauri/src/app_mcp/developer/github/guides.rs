@@ -144,7 +144,7 @@ async fn start(context: &Context<'_>, repo: &Repository, target: &Value) -> Resu
     drop(_edit);
     let cwd = context.cwd.to_owned();
     let repo = repo.clone();
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         let completed = async {
             let files = repo
                 .api(

@@ -25,7 +25,7 @@ import {
 } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
 import './automation.css'
-import { save as saveDialog } from '@tauri-apps/plugin-dialog'
+import { save as saveDialog } from '../../api/environmentDialog'
 import {
   AlertCircle,
   AlertTriangle,

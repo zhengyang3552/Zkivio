@@ -1,7 +1,21 @@
 import type { AgentRuntimeConfig } from './externalCliSettings'
 
+export type WebhookFilterOp =
+  | 'equals'
+  | 'notEquals'
+  | 'contains'
+  | 'startsWith'
+  | 'exists'
+
+export interface WebhookFilter {
+  source: string
+  op: WebhookFilterOp
+  value?: string
+}
+
 export type ScheduleRule =
-  | { kind: 'webhook' }
+  | { kind: 'webhook'; filters?: WebhookFilter[] }
+  | { kind: 'fileWatch'; path: string; patterns?: string[]; debounceSeconds?: number; recursive?: boolean }
   | { kind: 'once'; at: number }
   | { kind: 'interval'; minutes: number; anchorAt?: number | null }
   | { kind: 'daily'; hour: number; minute: number }
@@ -35,7 +49,7 @@ export type ScheduledTaskRunStatus =
   | 'skipped'
   | 'interrupted'
 
-export type ScheduledTaskSkipKind = 'missed' | 'precheck' | 'duplicateQueued' | 'cancelled'
+export type ScheduledTaskSkipKind = 'missed' | 'precheck' | 'filter' | 'duplicateQueued' | 'cancelled' | 'noChange'
 
 export interface ScheduledTaskPrecheckResult {
   command: string
@@ -71,6 +85,10 @@ export interface ScheduledTask {
   lastError: string | null
   missedRunGraceMinutes?: number
   precheck?: ScheduledTaskPrecheck | null
+  providerIdOverride?: string | null
+  modelOverride?: string | null
+  thinkingLevelOverride?: 'off' | 'low' | 'medium' | 'high' | null
+  silentOnNoChange?: boolean
   usageSummary?: ScheduledTaskUsageSummary
   source: 'user' | 'chat'
   createdAt: number
@@ -88,12 +106,16 @@ export interface ScheduledTaskInput {
   enabled?: boolean
   missedRunGraceMinutes?: number | null
   precheck?: ScheduledTaskPrecheck | null
+  providerIdOverride?: string | null
+  modelOverride?: string | null
+  thinkingLevelOverride?: 'off' | 'low' | 'medium' | 'high' | null
+  silentOnNoChange?: boolean | null
 }
 
 export interface ScheduledTaskRun {
   id: string
   taskId: string
-  trigger: 'schedule' | 'manual' | 'webhook'
+  trigger: 'schedule' | 'manual' | 'webhook' | 'fileWatch'
   scheduledAt: number | null
   status: ScheduledTaskRunStatus
   skipKind?: ScheduledTaskSkipKind | null

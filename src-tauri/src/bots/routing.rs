@@ -1,5 +1,5 @@
+use crate::host::{AppHandle, Manager};
 use serde::Serialize;
-use tauri::{AppHandle, Manager};
 
 use crate::chat::{
     history_projection::get_metadata,
@@ -142,7 +142,7 @@ pub(super) async fn list_topics(
     let app = app.clone();
     let bot_id = bot.id.clone();
     let home = bot.home_conversation_id.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let mut topics = entries
             .into_iter()
             .filter_map(|entry| {

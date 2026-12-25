@@ -2,9 +2,13 @@ import { cleanup, render, screen, waitFor, within } from '@testing-library/react
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { BotSummary } from '../api/botContracts'
+import { invokeOnEnvironment } from '../environment-runtime/public/index'
+import type { DeviceDirectory } from './DeviceWorkbenchData'
 import { chatApi } from './api'
 import { ConversationSearchDialog } from './ConversationSearchDialog'
 import type { ChatProject, ChatSet, ConversationListItem, ConversationSearchHit } from './types'
+
+vi.mock('../environment-runtime/public/index', () => ({ invokeOnEnvironment: vi.fn() }))
 
 const projectKivio: ChatProject = {
   id: 'proj_kivio',
@@ -75,6 +79,29 @@ describe('ConversationSearchDialog', () => {
 
   afterEach(() => {
     cleanup()
+  })
+
+  it('finds older content on B without opening the identically named local thread and reports offline sources', async () => {
+    const user = userEvent.setup()
+    const navigate = vi.fn()
+    const select = vi.fn()
+    const source = (id: string, online: boolean): DeviceDirectory => ({
+      environmentId: id, label: id, online, ready: online, snapshot: null,
+      pending: [], tasks: [], loading: false, partial: false,
+    })
+    vi.mocked(invokeOnEnvironment).mockResolvedValue({ success: true, conversations: [
+      { ...makeConversation({ id: 'shared', title: 'Mac build' }), match_snippet: 'needle' },
+    ] })
+    render(<ConversationSearchDialog conversations={[makeConversation({ id: 'shared', title: 'A only' })]}
+      devices={[source('B', true), source('C', false)]} projects={[]} sets={[]} bots={[]}
+      onNavigateDevice={navigate} onSelectConversation={select} onClose={vi.fn()} />)
+    await user.type(screen.getByRole('combobox'), 'needle')
+    expect(await screen.findByText('Mac build')).toBeInTheDocument()
+    expect(screen.getByText(/C · 未连接/)).toBeInTheDocument()
+    expect(invokeOnEnvironment).toHaveBeenCalledWith('B', 'chat_search_conversations', expect.objectContaining({ query: 'needle' }))
+    await user.keyboard('{Enter}')
+    expect(navigate).toHaveBeenCalledWith({ kind: 'conversation', environmentId: 'B', id: 'shared' })
+    expect(select).not.toHaveBeenCalled()
   })
 
   it('groups active, pinned, and recent chats and navigates with ArrowDown/Enter and Set scope preservation', async () => {

@@ -5,10 +5,10 @@ use std::{
     sync::Mutex,
 };
 
+use crate::host::{AppHandle, Emitter, Manager};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Emitter, Manager};
 use uuid::Uuid;
 
 use super::{

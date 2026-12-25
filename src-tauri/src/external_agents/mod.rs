@@ -38,8 +38,36 @@ pub mod types;
 pub mod workspace;
 pub mod wsl;
 
-pub(crate) use run::run_external_cli_reply_in;
 pub use run::{run_external_cli_reply, run_external_cli_slash_command, ExternalCliTurnOutcome};
 
 #[cfg(test)]
 mod replay_tests;
+
+/// Launch identity includes the entire environment. Keep PATH mutations and
+/// multi-step identity checks independent of parallel tests in this process.
+#[cfg(test)]
+fn in_isolated_cli_test() -> bool {
+    const CHILD: &str = "KIVIO_ISOLATED_CLI_TEST";
+    let thread = std::thread::current();
+    let name = thread.name().expect("named Rust test");
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        return true;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(CHILD, name)
+        .env("CODEX_HOME", home.path())
+        .env_remove("CODEX_ACCESS_TOKEN")
+        .env_remove("CODEX_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("OPENAI_IDENTITY_TOKEN_FILE")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{name}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}

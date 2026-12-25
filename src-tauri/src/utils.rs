@@ -6,9 +6,15 @@ pub(crate) fn strip_control_chars(raw: &str) -> String {
     let mut chars = raw.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\u{1b}' {
-            // CSI `ESC [ … final-byte`; other escapes drop just the next char.
+            // CSI ends at its final byte. OSC ends at BEL or ST (ESC followed by backslash).
             if chars.next_if_eq(&'[').is_some() {
                 while chars.next().is_some_and(|c| !('@'..='~').contains(&c)) {}
+            } else if chars.next_if_eq(&']').is_some() {
+                while let Some(next) = chars.next() {
+                    if next == '\u{7}' || (next == '\u{1b}' && chars.next_if_eq(&'\\').is_some()) {
+                        break;
+                    }
+                }
             } else {
                 chars.next();
             }
@@ -17,6 +23,15 @@ pub(crate) fn strip_control_chars(raw: &str) -> String {
         }
     }
     out.trim().to_string()
+}
+
+#[cfg(test)]
+#[test]
+fn strips_terminal_hyperlink_control_sequences_without_their_payloads() {
+    assert_eq!(
+        strip_control_chars("Color \x1b[31mred\x1b[0m \x1b]8;;https://example.invalid\x07link\x1b]8;;\x1b\\ visible"),
+        "Color red link visible"
+    );
 }
 
 /// Move an entry on the same filesystem without replacing its destination.

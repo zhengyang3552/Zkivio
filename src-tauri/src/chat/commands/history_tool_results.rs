@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, HashSet};
 
+use crate::host::AppHandle;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tauri::AppHandle;
 
 use crate::chat::{ChatMessage, ToolCallRecord, ToolCallStatus};
 
@@ -99,7 +99,7 @@ pub(crate) fn extract_results(message: &mut ChatMessage) -> Vec<(String, String,
         .collect()
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_get_tool_result(
     app: AppHandle,
     conversation_id: String,

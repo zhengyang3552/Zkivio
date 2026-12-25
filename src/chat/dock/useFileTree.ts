@@ -1,7 +1,8 @@
 // 文件树数据 hook：懒加载 + 搜索 + 增删改 + workspace-activity 失效。
 // 请求去重用 ref 内同步记录（同一 render 周期内的重复调用也会被挡），
 // 按路径记录唯一请求编号，丢弃乱序/过期响应（树重置后旧响应不会污染新树）。
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { environmentView, subscribeEnvironmentView } from '../../api/environmentView'
 import { dockApi } from './api'
 import {
   ancestorsOf,
@@ -43,8 +44,20 @@ export function useFileTree({ workdir, active, showHidden, expandedPaths }: UseF
 
   const nodesRef = useRef(nodes)
   nodesRef.current = nodes
-  const workdirRef = useRef(workdir)
-  workdirRef.current = workdir
+  // A drag/drop or delete may issue several requests. Retire the entire batch on
+  // navigation, including an A → B → A round trip with identical directory names.
+  const owner = useSyncExternalStore(subscribeEnvironmentView, environmentView, environmentView)
+  const target = useMemo(() => ({ owner, workdir }), [owner, workdir])
+  const mounted = useRef<typeof target | null>(null)
+  useLayoutEffect(() => {
+    mounted.current = target
+    return () => { mounted.current = null }
+  }, [target])
+  const current = useCallback(() => mounted.current === target && environmentView() === target.owner, [target])
+  const requireWorkdir = useCallback(() => {
+    if (!current() || !workdir) throw new DOMException('File tree changed', 'AbortError')
+    return workdir
+  }, [current, workdir])
   const activeRef = useRef(active)
   activeRef.current = active
   const showHiddenRef = useRef(showHidden)
@@ -66,8 +79,7 @@ export function useFileTree({ workdir, active, showHidden, expandedPaths }: UseF
   const loadChildren = useCallback(
     async (path: string, options: LoadOptions = {}) => {
       const { force = false, silent = false } = options
-      const currentWorkdir = workdirRef.current
-      if (!currentWorkdir) return
+      if (!workdir || !current()) return
       const node = nodesRef.current[path]
       if (!node) return
       // 同步去重：同一路径已有请求在飞就不再发。
@@ -80,19 +92,19 @@ export function useFileTree({ workdir, active, showHidden, expandedPaths }: UseF
         setNodes((prev) => markNodeLoading(prev, path, true))
       }
       try {
-        const result = await dockApi.fsList(currentWorkdir, path, 1000, showHiddenRef.current)
+        const result = await dockApi.fsList(workdir, path, 1000, showHiddenRef.current)
         // 过期响应（期间又发起过同路径请求或已切 workdir）直接丢弃。
-        if (epochRef.current.get(path) !== epoch || workdirRef.current !== currentWorkdir) return
+        if (epochRef.current.get(path) !== epoch || !current()) return
         setNodes((prev) => applyListResponse(prev, path, result.entries))
       } catch (err) {
-        if (epochRef.current.get(path) !== epoch || workdirRef.current !== currentWorkdir) return
+        if (epochRef.current.get(path) !== epoch || !current()) return
         const message = err instanceof Error ? err.message : String(err)
         setNodes((prev) => markNodeLoading(prev, path, false, message))
       } finally {
         if (epochRef.current.get(path) === epoch) inFlightRef.current.delete(path)
       }
     },
-    [bumpEpoch],
+    [bumpEpoch, current, workdir],
   )
 
   /** 根目录 + 所有已展开且已加载的目录，静默强制重载。 */
@@ -121,7 +133,7 @@ export function useFileTree({ workdir, active, showHidden, expandedPaths }: UseF
       void loadChildren(ROOT_PATH, { force: true })
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [workdir])
+  }, [target])
 
   // active 由 false → true：冲刷非激活期攒下的脏标记；首次激活时补加载根。
   useEffect(() => {
@@ -198,17 +210,17 @@ export function useFileTree({ workdir, active, showHidden, expandedPaths }: UseF
     let cancelled = false
     setSearching(true)
     const timer = window.setTimeout(() => {
-      const currentWorkdir = workdirRef.current
+      if (!current()) return
       dockApi
-        .fsSearch(currentWorkdir, query, 200, showHiddenRef.current)
+        .fsSearch(workdir, query, 200, showHiddenRef.current)
         .then((result) => {
-          if (cancelled || workdirRef.current !== currentWorkdir) return
+          if (cancelled || !current()) return
           setSearchResults(result.entries)
           setSearchTruncated(result.truncated)
           setSearching(false)
         })
         .catch(() => {
-          if (cancelled || workdirRef.current !== currentWorkdir) return
+          if (cancelled || !current()) return
           setSearchResults([])
           setSearchTruncated(false)
           setSearching(false)
@@ -218,7 +230,7 @@ export function useFileTree({ workdir, active, showHidden, expandedPaths }: UseF
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [searchQuery, workdir, showHidden])
+  }, [searchQuery, workdir, showHidden, current])
 
   // showHidden 切换：整树重载（隐藏项参与排序/合并，无法局部补救）。
   const prevShowHiddenRef = useRef(showHidden)
@@ -235,51 +247,54 @@ export function useFileTree({ workdir, active, showHidden, expandedPaths }: UseF
     void loadChildren(ROOT_PATH, { force: true })
   }, [showHidden, loadChildren])
 
+  const refreshAfterWrite = useCallback(async (...paths: string[]) => {
+    requireWorkdir()
+    await Promise.all(paths.map(path => loadChildren(path, { force: true, silent: true })))
+    requireWorkdir()
+  }, [loadChildren, requireWorkdir])
+
   const createEntry = useCallback(
     async (parentPath: string, name: string, kind: DockFsEntryKind): Promise<string> => {
       const path = joinPath(parentPath, name)
-      await dockApi.fsCreate(workdirRef.current, path, kind)
-      await loadChildren(parentPath, { force: true, silent: true })
+      await dockApi.fsCreate(requireWorkdir(), path, kind)
+      await refreshAfterWrite(parentPath)
       return path
     },
-    [loadChildren],
+    [refreshAfterWrite, requireWorkdir],
   )
 
   const renameEntry = useCallback(
     async (path: string, newName: string): Promise<string> => {
       const parent = parentDirOf(path)
       const toPath = joinPath(parent, newName)
-      await dockApi.fsRename(workdirRef.current, path, toPath)
-      await loadChildren(parent, { force: true, silent: true })
+      await dockApi.fsRename(requireWorkdir(), path, toPath)
+      await refreshAfterWrite(parent)
       return toPath
     },
-    [loadChildren],
+    [refreshAfterWrite, requireWorkdir],
   )
 
   const deleteEntry = useCallback(
     async (path: string): Promise<void> => {
-      await dockApi.fsDelete(workdirRef.current, path)
-      await loadChildren(parentDirOf(path), { force: true, silent: true })
+      await dockApi.fsDelete(requireWorkdir(), path)
+      await refreshAfterWrite(parentDirOf(path))
     },
-    [loadChildren],
+    [refreshAfterWrite, requireWorkdir],
   )
 
   /** 拖拽移动：移入 toDir（ROOT_PATH = 根）。源/目标两个父目录都要刷新。 */
   const moveEntry = useCallback(
     async (path: string, toDir: string): Promise<string> => {
-      const result = await dockApi.fsMove(workdirRef.current, path, toDir === ROOT_PATH ? '' : toDir)
-      await Promise.all([
-        loadChildren(parentDirOf(path), { force: true, silent: true }),
-        loadChildren(toDir, { force: true, silent: true }),
-      ])
+      const result = await dockApi.fsMove(requireWorkdir(), path, toDir === ROOT_PATH ? '' : toDir)
+      await refreshAfterWrite(parentDirOf(path), toDir)
       return result.path
     },
-    [loadChildren],
+    [refreshAfterWrite, requireWorkdir],
   )
 
   const openEntry = useCallback(async (path: string, mode: 'open' | 'reveal') => {
-    await dockApi.fsOpenPath(workdirRef.current, path, mode)
-  }, [])
+    await dockApi.fsOpenPath(requireWorkdir(), path, mode)
+  }, [requireWorkdir])
 
   return {
     nodes,

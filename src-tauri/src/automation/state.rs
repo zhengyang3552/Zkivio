@@ -28,6 +28,9 @@ impl fmt::Display for BeginRunError {
 struct RunIndexes {
     active: HashMap<String, String>,
     cancelled: HashSet<String>,
+    // Workspace IDs are shared between runs. A replacement must wait until
+    // all cancellation effects for the previous run have returned.
+    cancelling: HashSet<String>,
 }
 
 /// Owns the complete in-memory lifecycle of automation runs.
@@ -67,7 +70,8 @@ impl AutomationRunState {
 
     pub(crate) fn begin(&self, automation_id: &str, run_id: &str) -> Result<(), BeginRunError> {
         let mut indexes = self.indexes();
-        if indexes.active.contains_key(automation_id) {
+        if indexes.active.contains_key(automation_id) || indexes.cancelling.contains(automation_id)
+        {
             return Err(BeginRunError::AlreadyRunning);
         }
         if indexes.active.len() >= self.max_concurrent {
@@ -100,11 +104,36 @@ impl AutomationRunState {
         self.indexes().active.is_empty()
     }
 
-    pub(crate) fn mark_cancelled(&self, automation_id: &str) -> Option<String> {
-        let mut indexes = self.indexes();
-        let run_id = indexes.active.get(automation_id)?.clone();
-        indexes.cancelled.insert(run_id.clone());
-        Some(run_id)
+    pub(crate) fn cancel_matching(
+        &self,
+        automation_id: &str,
+        expected: Option<&str>,
+        effects: impl FnOnce(),
+    ) -> Result<(), String> {
+        struct Guard<'a>(&'a AutomationRunState, &'a str);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.indexes().cancelling.remove(self.1);
+            }
+        }
+        let _guard = {
+            let mut indexes = self.indexes();
+            let current = indexes.active.get(automation_id).cloned();
+            if expected.is_some() && expected != current.as_deref() {
+                return Err("The requested automation run is no longer active".into());
+            }
+            let Some(run_id) = current else {
+                return Ok(());
+            };
+            if !indexes.cancelling.insert(automation_id.to_owned()) {
+                return Ok(());
+            }
+            indexes.cancelled.insert(run_id);
+            Guard(self, automation_id)
+        };
+        // Release the lifecycle mutex before invoking runtime callbacks.
+        effects();
+        Ok(())
     }
 
     pub(crate) fn is_cancelled(&self, run_id: &str) -> bool {
@@ -151,13 +180,33 @@ mod tests {
         let runs = AutomationRunState::with_capacity(1);
         runs.begin("a", "run-a").unwrap();
 
-        assert_eq!(runs.mark_cancelled("a").as_deref(), Some("run-a"));
+        runs.cancel_matching("a", None, || {}).unwrap();
         assert!(runs.is_cancelled("run-a"));
 
         runs.finish("a", "run-a");
         assert!(runs.active_run("a").is_none());
         assert!(!runs.is_cancelled("run-a"));
         assert!(runs.is_empty());
+    }
+
+    #[test]
+    fn cancellation_never_crosses_runs_even_if_a_run_finishes_during_cleanup() {
+        let runs = AutomationRunState::with_capacity(1);
+        runs.begin("a", "first").unwrap();
+        runs.cancel_matching("a", Some("first"), || {
+            assert!(runs.is_cancelled("first"));
+            runs.finish("a", "first");
+            assert_eq!(
+                runs.begin("a", "second"),
+                Err(BeginRunError::AlreadyRunning)
+            );
+        })
+        .unwrap();
+        runs.begin("a", "second").unwrap();
+        assert!(runs
+            .cancel_matching("a", Some("first"), || panic!("stale cancellation"))
+            .is_err());
+        assert!(!runs.is_cancelled("second"));
     }
 
     #[test]

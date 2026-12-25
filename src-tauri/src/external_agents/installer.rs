@@ -9,8 +9,8 @@ use crate::external_agents::spawn::CliProcessOutput;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::host::{AppHandle, Emitter};
 use serde::Serialize;
-use tauri::{AppHandle, Emitter};
 use tokio::io::AsyncReadExt;
 
 use crate::external_agents::registry::get_agent_def;
@@ -1101,9 +1101,9 @@ fn existing_config_dir(spec: &AgentInstallSpec) -> Option<String> {
     dir.is_dir().then(|| dir.to_string_lossy().into_owned())
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_external_cli_install_info(
-    state: tauri::State<'_, crate::state::AppState>,
+    state: crate::host::State<'_, crate::state::AppState>,
     agent_id: String,
 ) -> Result<InstallInfo, String> {
     let def = get_agent_def(&agent_id).ok_or_else(|| format!("未知外部 Agent: {agent_id}"))?;
@@ -1320,7 +1320,7 @@ impl Drop for InstallJob {
     }
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn chat_external_cli_cancel_install_wait(plan_id: String) {
     let jobs = INSTALL_JOBS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, cancel)) = jobs.values().find(|(plan, _)| plan == &plan_id) {
@@ -1442,10 +1442,10 @@ fn flush_progress_line(acc: &mut Vec<u8>) -> Option<String> {
     (!line.is_empty()).then_some(line)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_external_cli_install(
     app: AppHandle,
-    state: tauri::State<'_, crate::state::AppState>,
+    state: crate::host::State<'_, crate::state::AppState>,
     agent_id: String,
     plan_id: String,
 ) -> Result<InstallOutcome, String> {
@@ -1573,6 +1573,7 @@ async fn execute_install_plan(
 }
 
 /// 在系统文件管理器里打开该 CLI 的配置目录。
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub fn chat_external_cli_open_config_dir(agent_id: String) -> Result<(), String> {
     let spec = install_spec(&agent_id).ok_or_else(|| format!("未知外部 Agent: {agent_id}"))?;
@@ -1580,6 +1581,7 @@ pub fn chat_external_cli_open_config_dir(agent_id: String) -> Result<(), String>
     open_path(Path::new(&dir))
 }
 
+#[cfg(feature = "desktop")]
 fn open_path(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let program = "open";

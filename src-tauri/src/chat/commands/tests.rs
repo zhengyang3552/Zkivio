@@ -972,12 +972,12 @@ fn format_tool_approval_summary_highlights_run_command() {
 async fn third_party_schedule_approval_accepts_late_decisions_and_withdraws_on_cancel() {
     use super::interaction::{chat_confirm_tool_call, request_tool_approval_outcome};
     use crate::chat::protocol::{register_run, ChatPendingInteractionSnapshot};
+    use crate::host::Manager;
     use crate::state::{test_app_state, AppState};
-    use tauri::Manager;
 
-    let app = tauri::test::mock_app();
+    let temp = tempfile::tempdir().unwrap();
+    let app = &crate::host::AppHandle::new(temp.path().to_path_buf());
     app.manage(test_app_state());
-    let app = app.handle();
     let state = app.state::<AppState>();
     let generation = state.chat_runtime().begin_generation("conv");
     register_run(app, "conv", "run", "message", 0);
@@ -1863,6 +1863,7 @@ fn editing_assistant_reply_replaces_final_text_segments_only() {
         active_skill_id: None,
         run_entry: None,
         stream_outcome: None,
+        external_possibly_sent: None,
         usage: None,
         anchor_usage: None,
         cache_pair_input: None,
@@ -1975,6 +1976,7 @@ fn editing_assistant_reply_rewrites_replay_to_edited_final_answer() {
         active_skill_id: None,
         run_entry: None,
         stream_outcome: None,
+        external_possibly_sent: None,
         usage: None,
         anchor_usage: None,
         cache_pair_input: None,
@@ -2021,6 +2023,7 @@ fn test_chat_message(id: &str, role: &str, content: &str, timestamp: i64) -> Cha
         active_skill_id: None,
         run_entry: None,
         stream_outcome: None,
+        external_possibly_sent: None,
         usage: None,
         anchor_usage: None,
         cache_pair_input: None,
@@ -3405,6 +3408,7 @@ fn build_chat_api_messages_replays_hidden_tool_transcript() {
                 active_skill_id: None,
                 run_entry: None,
                 stream_outcome: None,
+                external_possibly_sent: None,
                 usage: None,
                 anchor_usage: None,
                 cache_pair_input: None,
@@ -3461,6 +3465,7 @@ fn build_chat_api_messages_replays_hidden_tool_transcript() {
                 active_skill_id: Some("doc".to_string()),
                 run_entry: None,
                 stream_outcome: None,
+                external_possibly_sent: None,
                 usage: None,
                 anchor_usage: None,
                 cache_pair_input: None,
@@ -3608,6 +3613,7 @@ fn build_chat_api_messages_sanitizes_image_payloads_in_replayed_history() {
                     active_skill_id: None,
                     run_entry: None,
                     stream_outcome: None,
+                    external_possibly_sent: None,
                     usage: None,
                     anchor_usage: None,
                     cache_pair_input: None,
@@ -4372,26 +4378,17 @@ fn remove_assistant_answer_keeps_selection_when_another_sibling_is_deleted() {
 
 // ===== 对话分支（方案 B）=====
 
-// Wry supports creating the desktop app off the main thread on Windows.
-#[cfg(windows)]
 #[test]
 fn fork_saved_history_while_source_is_generating() {
     use crate::chat::repository::{repository, ConversationRepository};
+    use crate::host::Manager;
     use crate::state::{test_app_state, AppState};
-    use tauri::{utils::config::AppDirectoriesOverride, Manager};
 
     let directory = tempfile::tempdir().unwrap();
-    let mut context = tauri::test::mock_context(tauri::test::noop_assets());
-    context.config_mut().app.app_directories_override =
-        Some(AppDirectoriesOverride::Root(directory.path().to_path_buf()));
-    let application = tauri::Builder::<tauri::Wry>::default()
-        .any_thread()
-        .manage(test_app_state())
-        .manage(ConversationRepository::default())
-        .build(context)
-        .unwrap();
-    let app = application.handle();
-    tauri::async_runtime::block_on(async {
+    let app = &crate::host::AppHandle::new(directory.path().to_path_buf());
+    app.manage(test_app_state());
+    app.manage(ConversationRepository::default());
+    crate::host::async_runtime::block_on(async {
         let mut source = test_conversation_with_messages(vec![
             test_chat_message("question", "user", "q1", 1),
             test_chat_message("anchor", "assistant", "a1", 2),
@@ -5502,4 +5499,215 @@ fn explicit_answer_survives_storage_normalization() {
     let saved = serde_json::to_string(&segments).unwrap();
     let restored: Vec<ChatMessageSegment> = serde_json::from_str(&saved).unwrap();
     assert_eq!(restored[0].phase, ChatMessageSegmentPhase::Answer);
+}
+
+#[test]
+fn completed_answer_promotion_distinguishes_handoffs_from_settled_or_substantive_answers() {
+    use super::messages::{is_substantive_answer_text, promote_completed_answer_segments};
+
+    assert!(!is_substantive_answer_text("Audit handed off."));
+    assert!(!is_substantive_answer_text(
+        "我已派出两个子代理分别检查前端和后端，等结果返回后统一汇总。"
+    ));
+    assert!(is_substantive_answer_text(
+        "### 会唤醒 Bot 的方式\n\n| 唤醒方式 | 说明 |\n| --- | --- |\n| 手动消息 | 直接唤醒 |"
+    ));
+    assert!(is_substantive_answer_text(
+        "共有两类：\n- 主人直接发消息\n- 跨 Bot 提问或移交"
+    ));
+
+    let make_segments = |text: &str| {
+        vec![
+            ChatMessageSegment {
+                id: "seg_1000".into(),
+                kind: ChatMessageSegmentKind::Text,
+                phase: ChatMessageSegmentPhase::ToolLoop,
+                order: 1000,
+                step_number: Some(1),
+                round: Some(1),
+                text: Some("Let me check the scout results.".into()),
+                tool_call_id: None,
+            },
+            ChatMessageSegment {
+                id: "seg_1001".into(),
+                kind: ChatMessageSegmentKind::Text,
+                phase: ChatMessageSegmentPhase::Plain,
+                order: 1001,
+                step_number: Some(2),
+                round: Some(2),
+                text: Some(text.into()),
+                tool_call_id: None,
+            },
+        ]
+    };
+
+    // Brief interim handoff while background jobs still run stays Plain so UI folds it later.
+    let mut handoff = make_segments("Audit handed off.");
+    let promoted = promote_completed_answer_segments(&mut handoff, &[], "Audit handed off.", true);
+    assert!(promoted.is_empty());
+    assert_eq!(handoff[0].phase, ChatMessageSegmentPhase::ToolLoop);
+    assert_eq!(handoff[1].phase, ChatMessageSegmentPhase::Plain);
+
+    // Settled turn with no background jobs pending becomes Answer even when concise.
+    let mut settled = make_segments("Done.");
+    let promoted = promote_completed_answer_segments(&mut settled, &[], "Done.", false);
+    assert_eq!(promoted.len(), 1);
+    assert!(promoted[0].text.is_none());
+    assert_eq!(settled[0].phase, ChatMessageSegmentPhase::ToolLoop);
+    assert_eq!(settled[1].phase, ChatMessageSegmentPhase::Answer);
+
+    // Substantive structured report while a background job still runs is also preserved as Answer.
+    let table_reply =
+        "枳萌，一共有 5 类路径：\n\n| 唤醒方式 | 具体入口 |\n| --- | --- |\n| 发消息 | 输入框 |";
+    let mut substantive = make_segments(table_reply);
+    let promoted = promote_completed_answer_segments(&mut substantive, &[], table_reply, true);
+    assert_eq!(promoted.len(), 1);
+    assert_eq!(substantive[0].phase, ChatMessageSegmentPhase::ToolLoop);
+    assert_eq!(substantive[1].phase, ChatMessageSegmentPhase::Answer);
+
+    // A candidate Plain draft superseded by a later tool round stays Plain so Worked folds it,
+    // while an answer separated by user_follow_up is preserved alongside the final answer.
+    let mut grep = test_tool_record("call_grep", "native", 2, ToolCallStatus::Success);
+    grep.name = "grep".into();
+    let mut follow_up = test_tool_record("call_follow_up", "native", 3, ToolCallStatus::Success);
+    follow_up.name = crate::chat::agent_presentation::FOLLOW_UP_TOOL_NAME.into();
+    let mut edit = test_tool_record("call_edit", "native", 4, ToolCallStatus::Success);
+    edit.name = "edit".into();
+    let mut multi_part = vec![
+        ChatMessageSegment {
+            id: "seg_1".into(),
+            kind: ChatMessageSegmentKind::Text,
+            phase: ChatMessageSegmentPhase::Plain,
+            order: 1,
+            step_number: Some(1),
+            round: Some(1),
+            text: Some("Superseded pre-tool draft".into()),
+            tool_call_id: None,
+        },
+        ChatMessageSegment {
+            id: "seg_2".into(),
+            kind: ChatMessageSegmentKind::Tool,
+            phase: ChatMessageSegmentPhase::ToolLoop,
+            order: 2,
+            step_number: Some(2),
+            round: Some(2),
+            text: None,
+            tool_call_id: Some("call_grep".into()),
+        },
+        ChatMessageSegment {
+            id: "seg_3".into(),
+            kind: ChatMessageSegmentKind::Text,
+            phase: ChatMessageSegmentPhase::Plain,
+            order: 3,
+            step_number: Some(2),
+            round: Some(2),
+            text: Some("文件看过了。".into()),
+            tool_call_id: None,
+        },
+        ChatMessageSegment {
+            id: "seg_4".into(),
+            kind: ChatMessageSegmentKind::Tool,
+            phase: ChatMessageSegmentPhase::ToolLoop,
+            order: 4,
+            step_number: Some(3),
+            round: Some(3),
+            text: None,
+            tool_call_id: Some("call_follow_up".into()),
+        },
+        ChatMessageSegment {
+            id: "seg_5".into(),
+            kind: ChatMessageSegmentKind::Tool,
+            phase: ChatMessageSegmentPhase::ToolLoop,
+            order: 5,
+            step_number: Some(4),
+            round: Some(4),
+            text: None,
+            tool_call_id: Some("call_edit".into()),
+        },
+        ChatMessageSegment {
+            id: "seg_6".into(),
+            kind: ChatMessageSegmentKind::Text,
+            phase: ChatMessageSegmentPhase::Plain,
+            order: 6,
+            step_number: Some(4),
+            round: Some(4),
+            text: Some("README 也改了。".into()),
+            tool_call_id: None,
+        },
+    ];
+    let promoted = promote_completed_answer_segments(
+        &mut multi_part,
+        &[grep, follow_up, edit],
+        "README 也改了。",
+        false,
+    );
+    assert_eq!(promoted.len(), 2);
+    assert_eq!(
+        multi_part[0].phase,
+        ChatMessageSegmentPhase::Plain,
+        "superseded pre-tool draft must stay Plain so UI folds it into Worked"
+    );
+    assert_eq!(multi_part[2].phase, ChatMessageSegmentPhase::Answer);
+    assert_eq!(multi_part[5].phase, ChatMessageSegmentPhase::Answer);
+}
+
+#[tokio::test]
+async fn bot_approval_remembers_an_explicit_permanent_grant() {
+    use super::interaction::{chat_confirm_tool_call, request_bot_tool_approval};
+    use crate::chat::protocol::register_run;
+    use crate::host::Manager;
+    use crate::state::{test_app_state, AppState};
+
+    let temp = tempfile::tempdir().unwrap();
+    let app = &crate::host::AppHandle::new(temp.path().to_path_buf());
+    app.manage(test_app_state());
+    app.manage(crate::bots::Bots::load(temp.path().join("bots")).unwrap());
+    let state = app.state::<AppState>();
+    let bots = crate::bots::service(app);
+    let (bot, _) = bots
+        .store
+        .create_bot(crate::bots::types::BotCreateInput {
+            name: "审批测试".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let generation = state.chat_runtime().begin_generation("conv");
+    register_run(app, "conv", "run", "message", 0);
+    let record = serde_json::from_value(serde_json::json!({
+        "id":"call", "name":"bash", "source":"native", "status":"pending",
+        "arguments":"{\"command\":\"ls\"}"
+    }))
+    .unwrap();
+    let signature = "native:bash";
+    let ordinary = request_bot_tool_approval(
+        app,
+        &state,
+        "conv",
+        "run",
+        generation,
+        &record,
+        "ordinary",
+        &bot.id,
+        Some(signature),
+    );
+    tokio::pin!(ordinary);
+    assert!(futures::poll!(ordinary.as_mut()).is_pending());
+    chat_confirm_tool_call(
+        app.clone(),
+        state.clone(),
+        "ordinary".into(),
+        true,
+        Some(true),
+        None,
+    )
+    .unwrap();
+    assert!(ordinary.await);
+    assert_eq!(
+        bots.store
+            .get_bot(&bot.id)
+            .unwrap()
+            .tool_policy
+            .allowed_tools,
+        [signature]
+    );
 }

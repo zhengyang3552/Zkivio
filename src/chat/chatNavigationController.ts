@@ -13,13 +13,14 @@ import {
   type ConversationLoadHint,
 } from './conversationTransitionStore'
 import { forgetRememberedChatRoute } from './persistence'
-import { draftKey, migrateNewChatDraft } from './composerDraft'
+import { draftKey, migrateNewChatDraft, type DraftTarget } from './composerDraft'
 import type { Conversation } from './types'
 import type { ConversationHistoryPage } from './conversationHistoryWindow'
 
 
 type ClearChatDecision = 'busy' | 'cancelled' | 'confirmed'
 interface NavigationPorts {
+  newDraftTarget?: () => DraftTarget
   currentConversation: () => Conversation | null
   currentConversationId: () => string | null
   isResumingConversation?: (id: string) => boolean
@@ -103,6 +104,7 @@ export function createChatNavigationController(ports: NavigationPorts) {
       navigation: captureConversationNavigation(),
       startingConversationId: ports.currentConversationId(),
       startingPath: hashPath(),
+      draft: draftKey(null, undefined, ports.newDraftTarget?.()),
     }
   }
 
@@ -110,12 +112,13 @@ export function createChatNavigationController(ports: NavigationPorts) {
     isCurrentConversationNavigation(permit.navigation)
     && ports.currentConversationId() === permit.startingConversationId
     && hashPath() === permit.startingPath
+    && (permit.startingConversationId !== null || permit.draft === draftKey(null, undefined, ports.newDraftTarget?.()))
 
   const commitCreatedConversation = (
     permit: ReturnType<typeof beginConversationCreation>, conversation: Conversation,
   ): boolean => {
     if (!isConversationCreationCurrent(permit)) return false
-    if (permit.startingConversationId === null) migrateNewChatDraft(draftKey(null), conversation.id)
+    if (permit.startingConversationId === null) migrateNewChatDraft(permit.draft, draftKey(conversation.id), ports.newDraftTarget?.())
     ports.showConversation(conversation, { renderRequestId: 0, selection: true })
     syncConversationRoute(conversation.id)
     return true

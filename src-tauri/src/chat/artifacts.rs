@@ -1,6 +1,7 @@
 //! Artifact IDs for model reads/edits, and the Works gallery index.
 //! Files stay where they were created. Works indexes delivered chat files and completed media creations.
 use super::{ChatMessage, Conversation};
+use crate::host::{AppHandle, Manager};
 use crate::mcp::types::{ChatToolArtifact, ChatToolDefinition, McpToolCallResult};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use parking_lot::Mutex;
@@ -13,7 +14,6 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
 };
-use tauri::{AppHandle, Manager};
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -702,7 +702,7 @@ pub fn prepare_output<'a>(
             return Ok(output);
         }
         let read_ids = read_ids?;
-        tauri::async_runtime::spawn_blocking(move || {
+        crate::host::async_runtime::spawn_blocking(move || {
             let root = root(&app)?;
             for id in &present_ids {
                 resolve(&app, &conversation_id, id)?;
@@ -1093,12 +1093,12 @@ fn import_media_jobs(root: &Path, media_root: &Path) -> usize {
     warnings
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_artifacts_list(
     app: AppHandle,
     import_history: Option<bool>,
 ) -> Result<LibraryPage, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let root = root(&app)?;
         let _media_guard = MEDIA_INDEX.lock();
         let index = super::storage::load_index(&app)?;
@@ -1199,7 +1199,7 @@ pub async fn chat_artifacts_list(
     .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_artifact_action(
     app: AppHandle,
     id: String,
@@ -1207,7 +1207,7 @@ pub async fn chat_artifact_action(
     destination: Option<String>,
     name: Option<String>,
 ) -> Result<Option<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let root = root(&app)?;
         let _media_guard = MEDIA_INDEX.lock();
         match action.as_str() {
@@ -1234,14 +1234,18 @@ pub async fn chat_artifact_action(
             return Err("Artifact file is missing".into());
         }
         match action.as_str() {
+            #[cfg(feature = "desktop")]
             "reveal" => {
+                app.desktop()?;
                 crate::dock::fs::reveal_file_in_manager(Path::new(path))?;
                 Ok(None)
             }
+            #[cfg(feature = "desktop")]
             "open" => {
                 use tauri_plugin_shell::ShellExt;
                 #[allow(deprecated)]
-                app.shell()
+                app.desktop()?
+                    .shell()
                     .open(path.to_string(), None)
                     .map_err(|e| e.to_string())?;
                 Ok(None)

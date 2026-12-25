@@ -48,24 +48,36 @@ pub fn stage_active_skill(
         {
             return Err("unsafe folder name".into());
         }
+        crate::skills::ensure_skill_source(&source_dir.join("SKILL.md"))?;
         let source = source_dir.canonicalize().map_err(|e| e.to_string())?;
         if !source.is_dir() {
             return Err("source is not a directory".into());
         }
         let alias_root = cwd.join(SKILLS_CWD_ALIAS);
-        fs::create_dir_all(&alias_root).map_err(|e| e.to_string())?;
-        if alias_root
-            .canonicalize()
-            .map_err(|e| e.to_string())?
-            .starts_with(&source)
-        {
-            return Err("staging destination is inside the source skill".into());
+        let canonical_cwd = cwd.canonicalize().map_err(|e| e.to_string())?;
+        let mut directory = cwd.to_path_buf();
+        for part in Path::new(SKILLS_CWD_ALIAS).components() {
+            directory.push(part);
+            match fs::create_dir(&directory) {
+                Ok(()) => {}
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::AlreadyExists
+                        && directory.symlink_metadata().is_ok_and(|meta| meta.is_dir()) => {}
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        let canonical_alias = alias_root.canonicalize().map_err(|e| e.to_string())?;
+        if !canonical_alias.starts_with(canonical_cwd) || canonical_alias.starts_with(&source) {
+            return Err(
+                "staging destination must be in the workspace and outside the source skill".into(),
+            );
         }
         let staged = alias_root.join(folder_name);
         let marker = alias_root.join(format!("{folder_name}.revision"));
         let signature = format!("{}\n{revision}", source.display());
-        if fs::read_to_string(&marker).ok().as_deref() == Some(&signature)
-            && staged.join("SKILL.md").is_file()
+        if marker.symlink_metadata().is_ok_and(|meta| meta.is_file())
+            && fs::read_to_string(&marker).ok().as_deref() == Some(&signature)
+            && crate::skills::ensure_skill_source(&staged.join("SKILL.md")).is_ok()
         {
             return Ok(staged);
         }

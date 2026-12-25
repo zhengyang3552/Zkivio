@@ -106,6 +106,23 @@ impl ChatInteractionState {
         Some(pending.run_id)
     }
 
+    pub(crate) fn respond_matching_consent(
+        &self,
+        conversation: &str,
+        expected: &str,
+        granted: bool,
+    ) -> Result<(), &'static str> {
+        let mut waiting = Self::lock(&self.pending_session_consents);
+        if !waiting
+            .get(conversation)
+            .is_some_and(|p| p.run_id == expected)
+        {
+            return Err("This request is no longer pending");
+        }
+        let pending = waiting.remove(conversation).ok_or("Request expired")?;
+        pending.sender.send(granted).map_err(|_| "Request expired")
+    }
+
     pub(crate) fn cancel_session_consent(&self, conversation_id: &str) -> Option<String> {
         Self::lock(&self.pending_session_consents)
             .remove(conversation_id)
@@ -171,6 +188,7 @@ impl ChatInteractionState {
         interaction_id: &str,
         run_id: &str,
         prompt: AskUserPromptPayload,
+        user_only: bool,
     ) -> oneshot::Receiver<AskUserResponseResult> {
         let (sender, receiver) = oneshot::channel();
         Self::lock(&self.pending_user_prompts).insert(
@@ -178,6 +196,7 @@ impl ChatInteractionState {
             PendingAskUserPrompt {
                 run_id: run_id.to_string(),
                 prompt,
+                user_only,
                 sender,
             },
         );
@@ -204,7 +223,7 @@ impl ChatInteractionState {
         if let Some(run) = authorized_run {
             if !prompts
                 .get(interaction_id)
-                .is_some_and(|p| p.run_id == run && !p.prompt.questions.iter().any(|q| q.is_secret))
+                .is_some_and(|p| p.run_id == run && p.is_public())
             {
                 return Err("No accessible question with this id in the active turn".into());
             }
@@ -222,10 +241,16 @@ impl ChatInteractionState {
             .map(|pending| pending.run_id)
     }
 
+    pub(crate) fn is_public_question_pending(&self, interaction_id: &str) -> bool {
+        Self::lock(&self.pending_user_prompts)
+            .get(interaction_id)
+            .is_some_and(PendingAskUserPrompt::is_public)
+    }
+
     pub(crate) fn questions_for_run(&self, run: &str) -> Vec<serde_json::Value> {
         Self::lock(&self.pending_user_prompts)
             .iter()
-            .filter(|(_, pending)| pending.run_id == run && !pending.prompt.questions.iter().any(|q|q.is_secret))
+            .filter(|(_, pending)| pending.run_id == run && pending.is_public())
             .map(|(id, pending)| serde_json::json!({"id":id,"title":pending.prompt.title,"questions":pending.prompt.questions}))
             .collect()
     }
@@ -310,7 +335,7 @@ mod tests {
     #[tokio::test]
     async fn invalid_user_response_retains_pending_then_success_claims_exactly_once() {
         let state = ChatInteractionState::default();
-        let receiver = state.begin_user_prompt("tool-1", "run-1", prompt());
+        let receiver = state.begin_user_prompt("tool-1", "run-1", prompt(), false);
         let invalid = AskUserResponseResult {
             phase: ASK_USER_PHASE_ANSWERED.into(),
             answers: HashMap::new(),
@@ -319,7 +344,9 @@ mod tests {
         assert!(state.questions_for_run("another-run").is_empty());
         let mut private = prompt();
         private.questions[0].is_secret = true;
-        let _private_receiver = state.begin_user_prompt("private", "run-1", private);
+        let _private_receiver = state.begin_user_prompt("private", "run-1", private, false);
+        let plan = state.begin_user_prompt("plan", "run-1", prompt(), true);
+        assert!(!state.is_public_question_pending("plan"));
         assert_eq!(state.questions_for_run("run-1").len(), 1);
 
         let valid = AskUserResponseResult {
@@ -343,6 +370,14 @@ mod tests {
             "run-1"
         );
         assert_eq!(receiver.await.unwrap(), valid);
+        assert!(state
+            .respond_question("plan", Some("run-1"), valid.clone())
+            .is_err());
+        assert_eq!(
+            state.respond_user_prompt("plan", valid.clone()).unwrap(),
+            "run-1"
+        );
+        assert_eq!(plan.await.unwrap(), valid);
         assert!(state.respond_user_prompt("tool-1", valid).is_err());
     }
 
@@ -432,5 +467,25 @@ mod tests {
             state.take_answered_ask_user("second-run", "same-tool"),
             Some(second)
         );
+    }
+}
+
+#[cfg(test)]
+mod mobile_consent_tests {
+    use super::*;
+    #[test]
+    fn stale_consent_cannot_consume_new_request() {
+        let state = ChatInteractionState::default();
+        let mut rx = state.begin_session_consent("thread", "new");
+        assert!(state
+            .respond_matching_consent("thread", "old", true)
+            .is_err());
+        state
+            .respond_matching_consent("thread", "new", false)
+            .unwrap();
+        assert!(!rx.try_recv().unwrap());
+        assert!(state
+            .respond_matching_consent("thread", "new", true)
+            .is_err());
     }
 }

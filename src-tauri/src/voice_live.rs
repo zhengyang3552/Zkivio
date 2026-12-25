@@ -1,5 +1,5 @@
+use crate::host::{AppHandle, Manager};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager};
 
 use crate::settings::{ModelProvider, Settings};
 use crate::state::AppState;
@@ -158,7 +158,7 @@ fn live_request_body(offer_sdp: &str) -> impl Serialize + '_ {
     }
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn voice_live_start(
     app: AppHandle,
     offer_sdp: String,
@@ -217,7 +217,7 @@ pub(crate) async fn voice_live_start(
         .into_start(conversation_id)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn voice_delegate(
     app: AppHandle,
     conversation_id: String,

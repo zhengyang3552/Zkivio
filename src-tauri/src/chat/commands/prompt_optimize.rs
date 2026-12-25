@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use tauri::{AppHandle, State};
+use crate::host::{AppHandle, State};
 use tokio::time::timeout;
 
 use crate::chat::agent::execute::truncate_chars;
@@ -254,7 +254,7 @@ async fn optimize_prompt_with_model(
 }
 
 /// Rewrite the composer draft into a clearer question. Does not send a chat turn.
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_optimize_prompt(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -334,6 +334,7 @@ mod tests {
             active_skill_id: None,
             run_entry: None,
             stream_outcome: None,
+            external_possibly_sent: None,
             usage: None,
             anchor_usage: None,
             cache_pair_input: None,
@@ -396,7 +397,7 @@ mod tests {
                 uuid::Uuid::new_v4()
             )),
             reqwest::Client::new(),
-            #[cfg(target_os = "macos")]
+            #[cfg(all(feature = "desktop", target_os = "macos"))]
             crate::macos_ocr::MacOcrClient::disabled(),
             offline_models.clone(),
             crate::rapidocr::RapidOcrClient::new(offline_models),

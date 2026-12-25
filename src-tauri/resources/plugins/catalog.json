@@ -44,7 +44,10 @@
       "categoryIds": [
         "productivity"
       ],
-      "unpack": "skills"
+      "unpack": "skills",
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "wecom-cli",
@@ -64,7 +67,10 @@
       "categoryIds": [
         "productivity"
       ],
-      "unpack": "skills"
+      "unpack": "skills",
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "github",
@@ -168,7 +174,10 @@
             }
           }
         ]
-      }
+      },
+      "version": "1.1.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "stitch",
@@ -183,7 +192,10 @@
       "categoryIds": [
         "developer-tools"
       ],
-      "bundled": "bundled/stitch"
+      "bundled": "bundled/stitch",
+      "version": "1.1.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "gitlab",
@@ -198,7 +210,10 @@
       "categoryIds": [
         "developer-tools"
       ],
-      "bundled": "bundled/gitlab"
+      "bundled": "bundled/gitlab",
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "aliyun",
@@ -213,7 +228,10 @@
       "categoryIds": [
         "cloud"
       ],
-      "bundled": "bundled/aliyun"
+      "bundled": "bundled/aliyun",
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "docker",
@@ -228,7 +246,10 @@
       "categoryIds": [
         "developer-tools"
       ],
-      "bundled": "bundled/docker"
+      "bundled": "bundled/docker",
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "kubernetes",
@@ -243,7 +264,10 @@
       "categoryIds": [
         "cloud"
       ],
-      "bundled": "bundled/kubernetes"
+      "bundled": "bundled/kubernetes",
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "helm",
@@ -258,7 +282,10 @@
       "categoryIds": [
         "cloud"
       ],
-      "bundled": "bundled/helm"
+      "bundled": "bundled/helm",
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "terraform",
@@ -273,7 +300,10 @@
       "categoryIds": [
         "cloud"
       ],
-      "bundled": "bundled/terraform"
+      "bundled": "bundled/terraform",
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "aws",
@@ -288,7 +318,10 @@
       "categoryIds": [
         "cloud"
       ],
-      "bundled": "bundled/aws"
+      "bundled": "bundled/aws",
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "azure",
@@ -303,7 +336,10 @@
       "categoryIds": [
         "cloud"
       ],
-      "bundled": "bundled/azure"
+      "bundled": "bundled/azure",
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "digitalocean",
@@ -318,7 +354,10 @@
       "categoryIds": [
         "cloud"
       ],
-      "bundled": "bundled/digitalocean"
+      "bundled": "bundled/digitalocean",
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "vercel",
@@ -333,7 +372,10 @@
       "categoryIds": [
         "cloud"
       ],
-      "bundled": "bundled/vercel"
+      "bundled": "bundled/vercel",
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "netlify",
@@ -348,7 +390,10 @@
       "categoryIds": [
         "cloud"
       ],
-      "bundled": "bundled/netlify"
+      "bundled": "bundled/netlify",
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "cloudflare",
@@ -395,7 +440,10 @@
             ]
           }
         ]
-      }
+      },
+      "version": "1.1.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "supabase",
@@ -433,7 +481,10 @@
             ]
           }
         ]
-      }
+      },
+      "version": "1.1.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "firebase",
@@ -448,7 +499,10 @@
       "categoryIds": [
         "cloud"
       ],
-      "bundled": "bundled/firebase"
+      "bundled": "bundled/firebase",
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "sentry",
@@ -494,7 +548,10 @@
             ]
           }
         ]
-      }
+      },
+      "version": "1.1.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "stripe",
@@ -561,7 +618,10 @@
             }
           }
         ]
-      }
+      },
+      "version": "1.1.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "dingtalk",
@@ -576,7 +636,10 @@
       "categoryIds": [
         "productivity"
       ],
-      "bundled": "bundled/dingtalk"
+      "bundled": "bundled/dingtalk",
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "tencent-meeting",
@@ -591,7 +654,10 @@
       "categoryIds": [
         "productivity"
       ],
-      "bundled": "bundled/tencent-meeting"
+      "bundled": "bundled/tencent-meeting",
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "google-workspace",
@@ -602,7 +668,7 @@
       "startPrompt": "使用 Google Workspace。需要检查连接时先加载 google-workspace:setup，再按任务使用官方工具。",
       "icon": "icons/google-workspace.svg",
       "repository": "",
-      "revision": "1.1.0",
+      "revision": "1.1.1",
       "categoryIds": [
         "productivity"
       ],
@@ -614,28 +680,37 @@
             "version": "Google 官方发行版",
             "platforms": {
               "macos-aarch64": {
-                "url": "https://dl.google.com/workspace-cli/macos_silicon/gwscli"
+                "url": "https://dl.google.com/workspace-cli/macos_silicon/gwscli",
+                "sha256": "0a9c6eea783a2c911a576772c02248848a5f446bfc773b68b9a52822495f8c41"
               },
               "macos-x86_64": {
-                "url": "https://dl.google.com/workspace-cli/macos_intel/gwscli"
+                "url": "https://dl.google.com/workspace-cli/macos_intel/gwscli",
+                "sha256": "a27da1a2ed8643f3f3e695fa71cf65c8c8bbe9d5552ca9ed0b0c7eab1d6f8bbe"
               },
               "linux-aarch64": {
-                "url": "https://dl.google.com/workspace-cli/linux_arm64/gwscli"
+                "url": "https://dl.google.com/workspace-cli/linux_arm64/gwscli",
+                "sha256": "bcd704210130a2696549a66c8df8799b37ce2ea8b968d5d639ce81339c542985"
               },
               "linux-x86_64": {
-                "url": "https://dl.google.com/workspace-cli/linux/gwscli"
+                "url": "https://dl.google.com/workspace-cli/linux/gwscli",
+                "sha256": "443a4905c521df18484805fe6e789c02abf79435b4ac8fea3219eb3a3115b1d5"
               },
               "windows-aarch64": {
-                "url": "https://dl.google.com/workspace-cli/windows_arm64/gwscli.exe"
+                "url": "https://dl.google.com/workspace-cli/windows_arm64/gwscli.exe",
+                "sha256": "c969ed441291559847ae901765064f5c244eef9c7fc2a0db8de8226e5bf6b0fd"
               },
               "windows-x86_64": {
-                "url": "https://dl.google.com/workspace-cli/windows/gwscli.exe"
+                "url": "https://dl.google.com/workspace-cli/windows/gwscli.exe",
+                "sha256": "0ee40bf2f269924e1a364e1f477e6b671d4a0e02878f420c9f748ba203e039f5"
               }
             },
             "gwscliSkills": true
           }
         ]
-      }
+      },
+      "version": "1.1.1",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "notebooklm",
@@ -650,7 +725,10 @@
       "categoryIds": [
         "productivity"
       ],
-      "bundled": "bundled/notebooklm"
+      "bundled": "bundled/notebooklm",
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "obsidian",
@@ -665,7 +743,10 @@
       "categoryIds": [
         "productivity"
       ],
-      "bundled": "bundled/obsidian"
+      "bundled": "bundled/obsidian",
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "pandoc",
@@ -680,7 +761,10 @@
       "categoryIds": [
         "documents"
       ],
-      "bundled": "bundled/pandoc"
+      "bundled": "bundled/pandoc",
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "quarto",
@@ -695,7 +779,10 @@
       "categoryIds": [
         "documents"
       ],
-      "bundled": "bundled/quarto"
+      "bundled": "bundled/quarto",
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "ffmpeg",
@@ -710,7 +797,10 @@
       "categoryIds": [
         "media"
       ],
-      "bundled": "bundled/ffmpeg"
+      "bundled": "bundled/ffmpeg",
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "imagemagick",
@@ -725,7 +815,10 @@
       "categoryIds": [
         "media"
       ],
-      "bundled": "bundled/imagemagick"
+      "bundled": "bundled/imagemagick",
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "yt-dlp",
@@ -740,7 +833,10 @@
       "categoryIds": [
         "media"
       ],
-      "bundled": "bundled/yt-dlp"
+      "bundled": "bundled/yt-dlp",
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "rclone",
@@ -755,7 +851,10 @@
       "categoryIds": [
         "data"
       ],
-      "bundled": "bundled/rclone"
+      "bundled": "bundled/rclone",
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "sqlite",
@@ -770,7 +869,10 @@
       "categoryIds": [
         "data"
       ],
-      "bundled": "bundled/sqlite"
+      "bundled": "bundled/sqlite",
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "duckdb",
@@ -785,7 +887,10 @@
       "categoryIds": [
         "data"
       ],
-      "bundled": "bundled/duckdb"
+      "bundled": "bundled/duckdb",
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "httpie",
@@ -800,7 +905,10 @@
       "categoryIds": [
         "developer-tools"
       ],
-      "bundled": "bundled/httpie"
+      "bundled": "bundled/httpie",
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "chrome-devtools",
@@ -841,7 +949,10 @@
             ]
           }
         ]
-      }
+      },
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "figma",
@@ -882,7 +993,10 @@
             ]
           }
         ]
-      }
+      },
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "notion",
@@ -921,7 +1035,10 @@
             ]
           }
         ]
-      }
+      },
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "shopify",
@@ -973,7 +1090,10 @@
             ]
           }
         ]
-      }
+      },
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "posthog",
@@ -1011,7 +1131,10 @@
             ]
           }
         ]
-      }
+      },
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "atlassian",
@@ -1104,7 +1227,10 @@
             }
           }
         ]
-      }
+      },
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "playwright",
@@ -1149,7 +1275,10 @@
             ]
           }
         ]
-      }
+      },
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "cloudbase",
@@ -1198,7 +1327,10 @@
             ]
           }
         ]
-      }
+      },
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "hubspot",
@@ -1305,7 +1437,10 @@
             }
           }
         ]
-      }
+      },
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "amap",
@@ -1316,7 +1451,7 @@
       "startPrompt": "使用 高德地图。需要检查连接时先加载 amap:setup，再按任务使用官方工具。",
       "icon": "icons/amap.png",
       "repository": "",
-      "revision": "1.0.0",
+      "revision": "1.0.1",
       "categoryIds": [
         "data"
       ],
@@ -1338,7 +1473,10 @@
             ]
           }
         ]
-      }
+      },
+      "version": "1.0.1",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "slack",
@@ -1406,7 +1544,10 @@
             }
           }
         ]
-      }
+      },
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "google-maps",
@@ -1437,7 +1578,10 @@
           ],
           "skillCount": 2
         }
-      }
+      },
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "canva",
@@ -1477,7 +1621,10 @@
           ],
           "skillCount": 15
         }
-      }
+      },
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "linear",
@@ -1492,7 +1639,10 @@
       "categoryIds": [
         "productivity"
       ],
-      "bundled": "bundled/linear"
+      "bundled": "bundled/linear",
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "asana",
@@ -1518,7 +1668,10 @@
             ]
           }
         ]
-      }
+      },
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     },
     {
       "id": "airtable",
@@ -1533,7 +1686,10 @@
       "categoryIds": [
         "productivity"
       ],
-      "bundled": "bundled/airtable"
+      "bundled": "bundled/airtable",
+      "version": "1.0.0",
+      "channel": "official",
+      "minHostVersion": "4.0.7"
     }
   ]
 }

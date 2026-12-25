@@ -25,6 +25,8 @@ import {
   type PullRequestSort,
 } from './pullRequestModel'
 import { Collapse, EmptyState, FiltersMenu, SkeletonRows, StateSegment } from './PullRequestParts'
+import { environmentView } from '../../api/environmentView'
+import { PullWatchContext } from './pullWatchContext'
 import { PullRequestDetailView, PullRequestRow } from './PullRequestRow'
 import { PullRequestBranchCard } from './PullRequestBranchCard'
 import { PR_STATES, cacheKey, fetchFirstPage, isFetching, placeholderList, readCache, writeCache } from './pullRequestCache'
@@ -65,13 +67,14 @@ function usePullRequestList(workdir: string, state: PullRequestStateFilter, acti
 
   const refresh = useCallback(async () => {
     if (!workdir) return
+    const owner = environmentView()
     const requestKey = key
     setError((prev) => (prev?.key === requestKey ? null : prev))
     const request = fetchFirstPage(workdir, state)
     rerender()
     try {
       const next = await request
-      if (next.status === 'ready') prefetchOthers(workdir, state)
+      if (owner === environmentView() && next.status === 'ready') prefetchOthers(workdir, state)
     } catch (err) {
       setError({ key: requestKey, message: String(err) })
     } finally {
@@ -122,6 +125,7 @@ function usePullRequestList(workdir: string, state: PullRequestStateFilter, acti
 }
 
 type PullRequestsPanelProps = {
+  allowCiBot?: boolean
   workdir: string
   conversationId?: string | null
   active: boolean
@@ -129,7 +133,7 @@ type PullRequestsPanelProps = {
 }
 
 function useLinkedPullRequests(conversationId: string | null, workdir: string, active: boolean) {
-  const key = JSON.stringify([conversationId, workdir])
+  const key = JSON.stringify([environmentView().environmentId, conversationId, workdir])
   const [attempt, setAttempt] = useState(0)
   const [snapshot, setSnapshot] = useState<{ key: string; links: LinkedPullRequest[]; revision: number; error: string } | null>(null)
   const retry = useCallback(() => setAttempt((value) => value + 1), [])
@@ -141,7 +145,7 @@ function useLinkedPullRequests(conversationId: string | null, workdir: string, a
     let unlisten: (() => void) | undefined
     const read = () => {
       const reading = ++request
-      void dockApi.linkedPullRequests(conversationId).then(
+      void dockApi.linkedPullRequests(conversationId, workdir).then(
         (links) => {
           if (cancelled || request !== reading) return
           setSnapshot((prev) => ({ key, links, revision: (prev?.revision ?? 0) + 1, error: '' }))
@@ -165,12 +169,12 @@ function useLinkedPullRequests(conversationId: string | null, workdir: string, a
       cancelled = true
       unlisten?.()
     }
-  }, [conversationId, key, active, attempt])
+  }, [conversationId, workdir, key, active, attempt])
 
   return { snapshot: snapshot?.key === key ? snapshot : null, retry }
 }
 
-export function PullRequestsPanel({ workdir, conversationId = null, active, lang }: PullRequestsPanelProps) {
+export function PullRequestsPanel({ workdir, conversationId = null, active, lang, allowCiBot = true }: PullRequestsPanelProps) {
   const t = i18n[lang]
   const [stateFilter, setStateFilter] = useState<PullRequestStateFilter>('open')
   const [search, setSearch] = useState('')
@@ -216,6 +220,37 @@ export function PullRequestsPanel({ workdir, conversationId = null, active, lang
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [active])
+
+  const watching = new Set(linked?.links.filter(item => item.watching).map(item => item.number))
+  const requests = useMemo(() => new Set(linked?.links.flatMap(item => item.ci?.requestId ? [item.ci.requestId] : [])), [linked])
+  useEffect(() => {
+    if (!active || !requests.size) return
+    let disposed = false
+    const subscription = api.onBotPeerChanged(id => {
+      if (!disposed && requests.has(id)) retryLinked()
+    }).catch(() => undefined)
+    return () => {
+      disposed = true
+      void subscription.then(stop => stop?.())
+    }
+  }, [active, requests, retryLinked])
+  const hasWatches = watching.size > 0
+  useEffect(() => {
+    if (!active || !hasWatches) return
+    const timer = window.setInterval(reload, 60_000)
+    return () => window.clearInterval(timer)
+  }, [active, hasWatches, reload])
+  const owner = environmentView()
+  const watch = conversationId && data?.repository && linked && !linked.error ? {
+    watching,
+    allowCiBot,
+    assignments: new Map(linked.links.map(item => [item.number, item.ci])),
+    async toggle(number: number, enabled: boolean, ciBotId?: string) {
+      if (owner !== environmentView()) return
+      await dockApi.watchPullRequest(workdir, conversationId, data.repository, number, enabled, ciBotId)
+      if (owner === environmentView()) retryLinked()
+    },
+  } : null
 
   const linkedSection = linked && conversationId && (linked.links.length > 0 || linked.error) ? (
     <section aria-label={t.prLinked}>
@@ -306,6 +341,7 @@ export function PullRequestsPanel({ workdir, conversationId = null, active, lang
   let rowIndex = 0
 
   return (
+    <PullWatchContext.Provider value={watch}>
     <div className="chat-pr-panel">
       <ErrorNotice message={error} actionLabel={t.prRetry} onAction={reload} />
       <div className="chat-pr-header relative">
@@ -450,5 +486,6 @@ export function PullRequestsPanel({ workdir, conversationId = null, active, lang
         />
       )}
     </div>
+    </PullWatchContext.Provider>
   )
 }

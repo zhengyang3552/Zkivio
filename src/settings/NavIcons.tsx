@@ -27,28 +27,6 @@ function svgProps({ size = 24, strokeWidth = 2, className, 'data-tool-icon': dat
   }
 }
 
-// 基础：八齿齿轮 + 轴孔
-export function GeneralIcon(props: IconProps) {
-  return (
-    <svg {...svgProps(props)}>
-      <path d="M10.4 5.08 L10.24 2.97 A9.2 9.2 0 0 1 13.76 2.97 L13.6 5.08 A7.1 7.1 0 0 1 15.76 5.98 L17.14 4.37 A9.2 9.2 0 0 1 19.63 6.86 L18.02 8.24 A7.1 7.1 0 0 1 18.92 10.4 L21.03 10.24 A9.2 9.2 0 0 1 21.03 13.76 L18.92 13.6 A7.1 7.1 0 0 1 18.02 15.76 L19.63 17.14 A9.2 9.2 0 0 1 17.14 19.63 L15.76 18.02 A7.1 7.1 0 0 1 13.6 18.92 L13.76 21.03 A9.2 9.2 0 0 1 10.24 21.03 L10.4 18.92 A7.1 7.1 0 0 1 8.24 18.02 L6.86 19.63 A9.2 9.2 0 0 1 4.37 17.14 L5.98 15.76 A7.1 7.1 0 0 1 5.08 13.6 L2.97 13.76 A9.2 9.2 0 0 1 2.97 10.24 L5.08 10.4 A7.1 7.1 0 0 1 5.98 8.24 L4.37 6.86 A9.2 9.2 0 0 1 6.86 4.37 L8.24 5.98 A7.1 7.1 0 0 1 10.4 5.08 Z" />
-      <circle cx="12" cy="12" r="2.6" />
-    </svg>
-  )
-}
-
-
-// 快捷键：⌘ 键符号
-export function HotkeysIcon(props: IconProps) {
-  return (
-    <svg {...svgProps(props)}>
-      <path d="M9.25 9.25 V14.75 M14.75 9.25 V14.75 M9.25 9.25 H14.75 M9.25 14.75 H14.75" />
-      <path d="M9.25 9.25 H7 A2.25 2.25 0 1 1 9.25 7 Z M14.75 9.25 V7 A2.25 2.25 0 1 1 17 9.25 Z M14.75 14.75 H17 A2.25 2.25 0 1 1 14.75 17 Z M9.25 14.75 V17 A2.25 2.25 0 1 1 7 14.75 Z" />
-    </svg>
-  )
-}
-
-
 // 知识库：摊开的书；悬停时右页沿书脊翻到左侧
 export function KnowledgeIcon(props: IconProps) {
   return (
@@ -70,19 +48,6 @@ export function StudyIcon(props: IconProps) {
     </svg>
   )
 }
-
-// 输入翻译：前卡 A，后卡露出一角的「文」
-export function TranslateIcon(props: IconProps) {
-  return (
-    <svg {...svgProps(props)}>
-      <path d="M14.5 8.5 H18.5 A2 2 0 0 1 20.5 10.5 V18.5 A2 2 0 0 1 18.5 20.5 H10.5 A2 2 0 0 1 8.5 18.5 V14.5" />
-      <rect x="3.5" y="3.5" width="11" height="11" rx="2.5" />
-      <path d="M6.75 11.75 L9 6.5 L11.25 11.75 M7.6 10 H10.4" />
-      <path d="M13 14.5 H18.5 M17 14.5 Q16.5 17.5 13 18.5 M14.25 15.75 Q15.5 18 18.5 18.5" />
-    </svg>
-  )
-}
-
 
 // 快速翻译：闪电
 export function ScreenshotIcon(props: IconProps) {
@@ -108,19 +73,9 @@ export function LensIcon(props: IconProps) {
 }
 
 
-// AI 客户端：应用 logo mark（与 RuntimePicker / 内置 Agent 一致）
-export function ChatIcon({ size = 24, className }: IconProps) {
-  return (
-    <img
-      src="/logo-mark.png"
-      alt=""
-      aria-hidden="true"
-      width={size}
-      height={size}
-      className={['kv-nav-logo-mark', className].filter(Boolean).join(' ')}
-      draggable={false}
-    />
-  )
+// 使用原标志的透明轮廓，裁掉图像自带的留白，颜色跟随导航项。
+export function KivioMarkIcon({ size = 24 }: IconProps) {
+  return <i aria-hidden="true" className="kv-nav-logo-mark" style={{ width: size, height: size }} />
 }
 
 // 记忆：三层叠片（L1 注入 / L2 按需），顶层带标记点
@@ -195,17 +150,6 @@ export function SessionsIcon(props: IconProps) {
       <path d="M8.5 6 V5.5 A2 2 0 0 1 10.5 3.5 H18.5 A2 2 0 0 1 20.5 5.5 V11.5 A2 2 0 0 1 18.5 13.5 H18.5" />
       <path d="M5.5 8 H14.5 A2 2 0 0 1 16.5 10 V15.5 A2 2 0 0 1 14.5 17.5 H9.5 L6 20.5 V17.5 H5.5 A2 2 0 0 1 3.5 15.5 V10 A2 2 0 0 1 5.5 8 Z" />
       <path d="M7 12.75 H13" />
-    </svg>
-  )
-}
-
-
-// Hooks：一枚鱼钩（环眼 + 钩身 + 倒刺）
-export function HooksIcon(props: IconProps) {
-  return (
-    <svg {...svgProps(props)}>
-      <circle cx="16" cy="4.75" r="1.75" />
-      <path d="M16 6.5 V14 A5.75 5.75 0 0 1 4.5 14 V11 L8 13.75" />
     </svg>
   )
 }
@@ -333,48 +277,13 @@ export function WebSearchIcon(props: IconProps) {
 }
 
 
-// 用量统计：三根圆角柱
-export function UsageIcon(props: IconProps) {
-  return (
-    <svg {...svgProps(props)}>
-      <rect x="4" y="12" width="4" height="8.5" rx="1.25" />
-      <rect x="10" y="4" width="4" height="16.5" rx="1.25" />
-      <rect x="16" y="8.5" width="4" height="12" rx="1.25" />
-    </svg>
-  )
-}
-
-
-// 模型：等轴立方体（一个模型 = 一个封装好的块），与齿轮式的「基础」拉开轮廓
-export function ProvidersIcon(props: IconProps) {
-  return (
-    <svg {...svgProps(props)}>
-      <path d="M12 2.75 L20 7.25 V16.75 L12 21.25 L4 16.75 V7.25 Z" />
-      <path d="M4 7.25 L12 11.75 L20 7.25" />
-      <path d="M12 11.75 V21.25" />
-    </svg>
-  )
-}
-
-
-// 关于：信息（实心点）
-export function AboutIcon(props: IconProps) {
-  return (
-    <svg {...svgProps(props)}>
-      <circle cx="12" cy="12" r="8.75" />
-      <path d="M12 11 V16.25" />
-      <circle cx="12" cy="7.85" r="1.1" fill="currentColor" stroke="none" />
-    </svg>
-  )
-}
-
 // 电脑操控：显示器里一枚指针
 export function ComputerIcon(props: IconProps) {
   return (
     <svg {...svgProps(props)}>
-      <rect x="3" y="3.5" width="18" height="13" rx="2.5" />
-      <path d="M9 20.5 H15 M12 16.5 V20.5" />
-      <path d="M10 7 L14.8 9.4 L12.7 10.2 L11.8 12.4 Z" />
+      <rect x="2" y="3" width="20" height="14" rx="3" />
+      <path d="M8 21h8m-4-4v4" />
+      <path d="M9 6.75l6.75 2.5-3.25 1.25-1.25 3.25Z" />
     </svg>
   )
 }

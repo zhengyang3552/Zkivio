@@ -63,6 +63,9 @@ function manifest(directory, prefix = '') {
 
 export function checkResources(root, resourceDirectory) {
   const { bundle } = json(path.join(root, 'src-tauri/tauri.conf.json'))
+  for (const binary of bundle.externalBin ?? []) {
+    assert.doesNotMatch(binary, /(?:^|[\\/])kivio-host(?:\.exe)?$/i, 'The desktop executable already contains the host')
+  }
   assert.ok(bundle.resources && !Array.isArray(bundle.resources), 'Expected directory resource mappings')
   assert.equal(bundle.resources['resources/skills'], 'skills', 'Bundled skills mapping missing')
   assert.equal(bundle.resources['../docs/licenses'], 'licenses', 'Bundled licenses mapping missing')

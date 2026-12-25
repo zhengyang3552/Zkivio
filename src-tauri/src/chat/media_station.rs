@@ -1,5 +1,6 @@
 //! Media creation owns its job lifetime and local files; pages only submit and observe.
 use super::video_generation::{self, VideoPoll};
+use crate::host::{AppHandle, Manager};
 use crate::{
     settings::{ModelProvider, ProviderApiFormat},
     state::AppState,
@@ -14,7 +15,6 @@ use std::{
     sync::Mutex,
     time::Duration,
 };
-use tauri::{AppHandle, Manager};
 use ts_rs::TS;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
@@ -306,9 +306,9 @@ fn validate(request: &MediaRequest) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn media_station_list(app: AppHandle) -> Result<Vec<MediaJob>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let station = app.state::<MediaStation>();
         let mut store = station.0.lock().map_err(|e| e.to_string())?;
         store.load(&root(&app)?)?;
@@ -324,12 +324,12 @@ pub async fn media_station_list(app: AppHandle) -> Result<Vec<MediaJob>, String>
     .map_err(|error| format!("media_station_list failed: {error}"))?
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn media_station_start(
     app: AppHandle,
     request: MediaRequest,
 ) -> Result<MediaJob, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let station = app.state::<MediaStation>();
         let state = app.state::<AppState>();
 
@@ -352,9 +352,9 @@ pub async fn media_station_start(
 
 /// Re-attach to a video the provider already accepted (after an app restart, a stopped wait
 /// or a lost poll). Only polls and downloads, so it never submits another paid request.
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn media_station_resume(app: AppHandle, id: String) -> Result<MediaJob, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let station = app.state::<MediaStation>();
         let state = app.state::<AppState>();
 
@@ -423,7 +423,7 @@ fn run_job(
         }
     }
     let running = job.clone();
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         let state = app.state::<AppState>();
         let record_task = |task_id: &str| {
             let station = app.state::<MediaStation>();
@@ -450,9 +450,9 @@ fn run_job(
     Ok(job)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn media_station_cancel(app: AppHandle, id: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let station = app.state::<MediaStation>();
 
         let mut store = station.0.lock().map_err(|e| e.to_string())?;
@@ -474,12 +474,12 @@ pub async fn media_station_cancel(app: AppHandle, id: String) -> Result<(), Stri
     .map_err(|error| format!("media_station_cancel failed: {error}"))?
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn media_station_delete(
     app: AppHandle,
     ids: Vec<String>,
 ) -> Result<MediaDeleteResult, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let station = app.state::<MediaStation>();
 
         let dir = root(&app)?;
@@ -514,31 +514,40 @@ fn output_path(
     Ok(dir.join(id).join(&output.name))
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn media_station_read(
     app: AppHandle,
     id: String,
     index: usize,
 ) -> Result<tauri::ipc::Response, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    read_bytes(app, id, index)
+        .await
+        .map(tauri::ipc::Response::new)
+}
+
+pub(crate) async fn read_bytes(
+    app: AppHandle,
+    id: String,
+    index: usize,
+) -> Result<Vec<u8>, String> {
+    crate::host::async_runtime::spawn_blocking(move || {
         let station = app.state::<MediaStation>();
         let path = output_path(&app, &station, &id, index)?;
-        Ok(tauri::ipc::Response::new(
-            fs::read(path).map_err(|e| e.to_string())?,
-        ))
+        fs::read(path).map_err(|e| e.to_string())
     })
     .await
     .map_err(|error| format!("media_station_read failed: {error}"))?
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn media_station_export(
     app: AppHandle,
     id: String,
     index: usize,
     destination: String,
 ) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let station = app.state::<MediaStation>();
         let path = output_path(&app, &station, &id, index)?;
         fs::copy(path, destination).map_err(|e| e.to_string())?;
@@ -548,13 +557,13 @@ pub async fn media_station_export(
     .map_err(|error| format!("media_station_export failed: {error}"))?
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn media_station_reference(
     app: AppHandle,
     id: String,
     index: usize,
 ) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let station = app.state::<MediaStation>();
         let path = output_path(&app, &station, &id, index)?;
         super::image_generation::load_input_images_from_paths(std::slice::from_ref(&path))?;

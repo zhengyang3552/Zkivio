@@ -19,26 +19,18 @@ use crate::chat::{
 use crate::state::{test_app_state, AppState};
 use serde_json::json;
 use std::time::Duration;
-use tauri::utils::config::AppDirectoriesOverride;
 
 #[test]
 fn direct_delivery_after_restart_reuses_the_saved_input_and_waits_for_unpause() {
     let dir = tempfile::tempdir().unwrap();
-    let mut context = tauri::test::mock_context(tauri::test::noop_assets());
-    context.config_mut().app.app_directories_override =
-        Some(AppDirectoriesOverride::Root(dir.path().join("app")));
     let root = dir.path().join("bot-test");
-    let application = tauri::Builder::<tauri::Wry>::default()
-        .any_thread()
-        .manage(test_app_state())
-        .manage(ConversationRepository::default())
-        .manage(crate::scheduled_tasks::ScheduledTasks::load(dir.path().join("schedules")).unwrap())
-        .manage(OrchestrationQueue::load(&dir.path().join("queue")).unwrap())
-        .manage(Bots::load(root.clone()).unwrap())
-        .build(context)
-        .unwrap();
-    let app = application.handle();
-    tauri::async_runtime::block_on(async {
+    let app = &crate::host::AppHandle::new(dir.path().join("app"));
+    app.manage(test_app_state());
+    app.manage(ConversationRepository::default());
+    app.manage(crate::scheduled_tasks::ScheduledTasks::load(dir.path().join("schedules")).unwrap());
+    app.manage(OrchestrationQueue::load(&dir.path().join("queue")).unwrap());
+    app.manage(Bots::load(root.clone()).unwrap());
+    crate::host::async_runtime::block_on(async {
         let store = &crate::bots::service(app).store;
         let state = app.state::<AppState>();
         let queue = app.state::<OrchestrationQueue>();
@@ -411,20 +403,13 @@ fn direct_delivery_after_restart_reuses_the_saved_input_and_waits_for_unpause() 
 #[test]
 fn bot_send_creates_bots_dispatches_initial_work_and_enforces_caller_limits() {
     let dir = tempfile::tempdir().unwrap();
-    let mut context = tauri::test::mock_context(tauri::test::noop_assets());
-    context.config_mut().app.app_directories_override =
-        Some(AppDirectoriesOverride::Root(dir.path().join("app")));
     let root = dir.path().join("bot-create-test");
-    let application = tauri::Builder::<tauri::Wry>::default()
-        .any_thread()
-        .manage(test_app_state())
-        .manage(ConversationRepository::default())
-        .manage(OrchestrationQueue::load(&dir.path().join("queue")).unwrap())
-        .manage(Bots::load(root).unwrap())
-        .build(context)
-        .unwrap();
-    let app = application.handle();
-    tauri::async_runtime::block_on(async {
+    let app = &crate::host::AppHandle::new(dir.path().join("app"));
+    app.manage(test_app_state());
+    app.manage(ConversationRepository::default());
+    app.manage(OrchestrationQueue::load(&dir.path().join("queue")).unwrap());
+    app.manage(Bots::load(root).unwrap());
+    crate::host::async_runtime::block_on(async {
         let store = &crate::bots::service(app).store;
 
         // 1. 0 Bots exist: ordinary Agent & writable MCP sessions mount `bot_send`, while pure Chat does not.

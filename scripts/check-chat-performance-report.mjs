@@ -37,6 +37,10 @@ const budget = {
   maxLongTaskMs: 250,
 }
 const violations = []
+if (report.enabled !== true) violations.push('chat performance probe is disabled')
+if (!samples.some(sample => sample.name === 'message-list-window' && sample.mountedRows > 0 && sample.domNodes > 0)) {
+  violations.push('missing a populated message-list-window sample')
+}
 if (summary.maxMountedRows > budget.maxMountedRows) {
   violations.push(`mountedRows ${summary.maxMountedRows} > ${budget.maxMountedRows}`)
 }

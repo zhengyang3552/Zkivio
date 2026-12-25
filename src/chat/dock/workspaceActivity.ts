@@ -3,7 +3,8 @@
 // 用全量 workdir 集重调 dock_workspace_watch_set（后端语义是整体替换）。
 // 非 Tauri 运行时（npm run dev:ui）subscribe 为 no-op，isAvailable() 为 false，
 // 调用方据此退回 10s 轮询。
-import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+import { isEmbeddedDock } from './useDockCapabilities'
+import { listen, type UnlistenFn } from '../../api/environmentIpc'
 import { isTauriRuntime } from '../utils'
 import { dockApi } from './api'
 import { normalizeWorkspaceActivityEvent, type WorkspaceActivityEvent } from '../../api/dockContracts'
@@ -53,11 +54,11 @@ function scheduleWatchSync(): void {
 export const workspaceActivity = {
   /** watcher 服务是否可用（决定调用方是否需要 10s 兜底轮询）。 */
   isAvailable(): boolean {
-    return isTauriRuntime()
+    return isTauriRuntime() && isEmbeddedDock()
   },
 
   subscribe(workdir: string, listener: WorkspaceActivityListener): () => void {
-    if (!isTauriRuntime() || !workdir) return () => {}
+    if (!isTauriRuntime() || !isEmbeddedDock() || !workdir) return () => {}
     ensureEventListener()
     let listeners = listenersByWorkdir.get(workdir)
     if (!listeners) {

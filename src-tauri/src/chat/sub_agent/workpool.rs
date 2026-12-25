@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use crate::host::Manager;
 use serde::Serialize;
 use serde_json::{json, Value};
-use tauri::Manager;
 use tokio::sync::watch;
 
 use super::{eval::Context, registry::AgentRecord, SubAgentCallCtx, MAIN_AGENT_ID};
@@ -101,6 +101,16 @@ struct Pool {
 #[derive(Default)]
 pub(crate) struct Pools {
     pools: Mutex<HashMap<String, Arc<Pool>>>,
+}
+
+impl Context {
+    pub(super) fn job_origin(&self) -> super::jobs::JobOrigin<'_> {
+        super::jobs::JobOrigin {
+            root: &self.root,
+            owner: &self.owner,
+            generation: self.generation,
+        }
+    }
 }
 
 fn validate_origin(context: &Context) -> Result<(), String> {
@@ -331,6 +341,20 @@ impl Pool {
         if state.closed {
             return Err(format!("Workpool {} is closed", self.name));
         }
+        // Register before mutating the queue so failed admission leaves no work behind.
+        let first_push = !texts.is_empty() && state.aggregate.is_none();
+        if first_push {
+            let app_state = context.app.state::<AppState>();
+            let (job, cancelled) = app_state.sub_agents.register_turn_job(
+                app_state.chat_runtime(),
+                context.job_origin(),
+                &format!("pool:{}", self.name),
+                &format!("Workpool {}", self.name),
+                false,
+            )?;
+            state.aggregate = Some(job);
+            state.aggregate_cancel = Some(cancelled);
+        }
         let mut ids = Vec::new();
         for text in texts {
             let index = state.items.len();
@@ -369,18 +393,6 @@ impl Pool {
             // Later eval turns cannot reauthorize work queued by an earlier caller.
             state.workers[worker].queue.push((index, context.clone()));
             ids.push(id);
-        }
-        let first_push = !ids.is_empty() && state.aggregate.is_none();
-        if first_push {
-            let app_state = self.context.app.state::<AppState>();
-            let (job, cancelled) = app_state.sub_agents.jobs.register(
-                &self.context.root,
-                &self.context.owner,
-                &format!("pool:{}", self.name),
-                &format!("Workpool {}", self.name),
-            );
-            state.aggregate = Some(job);
-            state.aggregate_cancel = Some(cancelled);
         }
         drop(state);
         self.changed
@@ -536,7 +548,7 @@ impl Pool {
         let execution = async {
             validate_origin(&context)?;
             if let Some(record) = record {
-                super::executor::run_inline_followup(&context.app, &record, task, completion, ids).await
+                super::executor::run_inline_followup(&context, &record, task, completion, ids).await
                     .map(|job| (record, json!({"status":job.status,"output":job.result,"data":job.structured_output.as_ref().and_then(|output| output.get("data")),"structuredOutput":job.structured_output})))
             } else {
                 let mut options = self.options.clone();

@@ -198,7 +198,7 @@ fn read_preset_metadata(dir: &Path) -> (Option<String>, Option<String>) {
     (field("name"), field("description"))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn chat_dsh_list_agent_presets() -> Vec<DshAgentPresetOption> {
     list_user_agent_presets()
 }

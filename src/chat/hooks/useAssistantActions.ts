@@ -1,3 +1,4 @@
+import { environmentView } from '../../api/environmentView'
 import { useCallback, type Dispatch, type MutableRefObject, type SetStateAction } from 'react'
 import { chatApi } from '../api'
 import type { createChatNavigationController } from '../chatNavigationController'
@@ -51,6 +52,7 @@ export function useAssistantActions({
   setAssistantStreamStatsByMessageId,
 }: UseAssistantActionsOptions) {
   const startAssistantChat = useCallback(async (assistant: ChatAssistant) => {
+    const target = environmentView()
     const creation = navigation.beginConversationCreation()
     setAssistantStreamStatsByMessageId({})
     try {
@@ -65,9 +67,11 @@ export function useAssistantActions({
         assistant.id,
         identity.setId ?? null,
       )
+      if (target !== environmentView()) return
       if (draftIds.length) {
         conv = await chatApi.updateConversation(conv.id, { attachKnowledgeBaseIds: draftIds })
       }
+      if (target !== environmentView()) return
       refreshSidebar()
       if (navigation.commitCreatedConversation(creation, conv)) {
         setStreamError('')

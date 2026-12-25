@@ -11,6 +11,7 @@ pub(crate) mod direct;
 pub mod items;
 pub mod memory;
 pub mod peer;
+pub(crate) mod remote;
 pub(crate) mod routing;
 pub mod runtime;
 pub mod store;
@@ -18,13 +19,14 @@ pub mod templates;
 pub mod tidy_up;
 pub mod tools;
 pub mod types;
+pub mod vault;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::host::{AppHandle, Emitter, Manager, Runtime};
 use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Emitter, Manager, Runtime};
 use uuid::Uuid;
 
 use crate::chat::commands::catalog::{create_chat_conversation_configured, ConversationLaunch};
@@ -34,7 +36,9 @@ use crate::scheduled_tasks::types::{ScheduledTaskInput, TaskSource, TaskTarget};
 use crate::state::AppState;
 
 use store::BotStore;
-use types::{Bot, BotCreateInput, BotSummary, BotUpdateInput, BOT_KICKOFF_PREFIX};
+use types::{
+    Bot, BotCreateInput, BotSummary, BotUpdateInput, MountedBotKnowledgeBase, BOT_KICKOFF_PREFIX,
+};
 
 pub const CHANGED_EVENT: &str = "bots-changed";
 
@@ -199,9 +203,102 @@ pub struct PreparedBotTurnPrompts {
     pub is_kickoff_turn: bool,
 }
 
-/// Computes both the standing Bot instructions (`SOUL.md` + `MEMORY.md` + optional global L1 +
-/// `first_run` rules) and the SHA-256 differential per-turn context (`Live Work` + idle-item
-/// nudge + `@Bot` mentions) in one fast call for both built-in runtime and external CLIs.
+/// Checks whether a Bot conversation's `<home>/skills/*/SKILL.md` fingerprint changed since that
+/// conversation last checked (and refreshes managed `AGENTS.md` when changed). Returns `true` when
+/// the conversation's cached `SkillRegistry` / `resource_catalog` should reload.
+pub fn check_and_refresh_bot_skills(app: &AppHandle, conversation: &Conversation) -> bool {
+    let Some(bot_id) = conversation
+        .bot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        return false;
+    };
+    let Some(bots) = try_service(app) else {
+        return false;
+    };
+    let Ok(bot) = bots.store.get_bot(bot_id) else {
+        return false;
+    };
+    let (fp, _, _) = bots.store.read_exclusive_skills_cached(&bot);
+    bots.context_cache
+        .observe_skills_fingerprint(&conversation.id, &fp)
+}
+
+/// Resolves the effective knowledge base IDs mounted for a conversation:
+/// - For Bot conversations (`conversation.bot_id` present), the Bot's live `knowledge_base_ids`
+///   is authoritative so unmounting a KB in Bot settings immediately revokes access even if a
+///   legacy `conversation.knowledge_base_ids` was previously saved.
+/// - For non-Bot conversations, returns `conversation.knowledge_base_ids`.
+pub fn effective_knowledge_base_ids(app: &AppHandle, conversation: &Conversation) -> Vec<String> {
+    let Some(bot_id) = conversation
+        .bot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        return conversation.knowledge_base_ids.clone();
+    };
+    try_service(app)
+        .and_then(|bots| bots.store.get_bot(bot_id).ok())
+        .map(|bot| bot.knowledge_base_ids)
+        .unwrap_or_default()
+}
+
+/// Resolves effective knowledge base IDs by conversation ID, supporting both persisted
+/// `Conversation` records and synthetic headless automation Bot runs (`auto_bot_<bot>__<auto>`).
+pub fn effective_knowledge_base_ids_for_id(
+    app: &AppHandle,
+    conversation_id: &str,
+) -> Result<Vec<String>, String> {
+    if let Some((bot_id, _)) = crate::automation::parse_bot_conversation_id(conversation_id) {
+        return Ok(try_service(app)
+            .and_then(|bots| bots.store.get_bot(bot_id).ok())
+            .map(|bot| bot.knowledge_base_ids)
+            .unwrap_or_default());
+    }
+    let conversation = crate::chat::storage::load_conversation(app, conversation_id)?;
+    Ok(effective_knowledge_base_ids(app, &conversation))
+}
+
+/// Resolves mounted knowledge base metadata for Bot prompt injection when `knowledge_search` is enabled.
+pub fn resolve_mounted_knowledge_bases(
+    app: &AppHandle,
+    kb_ids: &[String],
+) -> Vec<MountedBotKnowledgeBase> {
+    if kb_ids.is_empty() {
+        return Vec::new();
+    }
+    let kb_tool_enabled = app
+        .try_state::<AppState>()
+        .map(|state| {
+            state
+                .settings_read()
+                .chat_tools
+                .native_tools
+                .knowledge_search
+        })
+        .unwrap_or(true);
+    if !kb_tool_enabled {
+        return Vec::new();
+    }
+    let libs = crate::chat::knowledge_base::load_libraries(app).unwrap_or_default();
+    kb_ids
+        .iter()
+        .filter_map(|id| {
+            libs.iter()
+                .find(|lib| &lib.id == id)
+                .map(|lib| MountedBotKnowledgeBase {
+                    id: lib.id.clone(),
+                    name: lib.name.clone(),
+                    doc_count: lib.doc_count,
+                })
+        })
+        .collect()
+}
+
+/// Prepares stable instructions and the snapshots changed since the last successful turn.
 pub fn prepare_bot_turn_prompts(
     app: &AppHandle,
     conversation: &Conversation,
@@ -216,24 +313,49 @@ pub fn prepare_bot_turn_prompts(
     let bots = try_service(app)?;
     let bot = bots.store.get_bot(bot_id).ok()?;
 
+    let eff_kb_ids = effective_knowledge_base_ids(app, conversation);
+    let mounted_kbs = resolve_mounted_knowledge_bases(app, &eff_kb_ids);
+    let vault_handles = if conversation.agent_runtime.is_external() {
+        Vec::new()
+    } else {
+        vault::prompt_handles(app, &bot.id)
+    };
     let standing_instructions = runtime::build_bot_standing_instructions(
         &bots.store,
         &bot,
-        &conversation.id,
         global_l1_block,
+        &mounted_kbs,
+        &vault_handles,
     );
     let onboarding = runtime::bot_first_run_onboarding_prompt(&bot, &conversation.id);
 
     let is_kickoff_turn = latest_user_text.is_some_and(types::is_bot_kickoff_message);
+    let mut dynamic_parts = Vec::new();
+    let mut commit = runtime::PendingContextCommit::default();
+    commit.lifecycle_id = conversation.context_state.lifecycle_id;
+    let [memory, roster] = runtime::bot_snapshot_blocks(&bots.store, &bot.id);
+    for (kind, block) in [
+        (runtime::SnapshotKind::Memory, memory),
+        (runtime::SnapshotKind::Roster, roster),
+    ] {
+        dynamic_parts.extend(bots.context_cache.prepare_snapshot(
+            &conversation.id,
+            kind,
+            block.as_deref(),
+            &mut commit,
+        ));
+    }
     if is_kickoff_turn {
+        dynamic_parts.extend(onboarding.map(str::to_owned));
+        bots.context_cache
+            .stage_turn_commit(&conversation.id, commit);
         return Some(PreparedBotTurnPrompts {
             standing_instructions,
-            dynamic_turn_context: onboarding.map(str::to_string),
+            dynamic_turn_context: (!dynamic_parts.is_empty()).then(|| dynamic_parts.join("\n\n")),
             is_kickoff_turn: true,
         });
     }
 
-    let mut dynamic_parts = Vec::new();
     if let Some(id) = conversation
         .messages
         .iter()
@@ -248,20 +370,19 @@ pub fn prepare_bot_turn_prompts(
     }
     let (live_digest, idle_working) =
         items::build_live_work_digest(app, &bots.store, &bot.id, &conversation.id);
-    let (changed_digest, next_live_hash) = bots
-        .context_cache
-        .prepare_live_work_diff(&conversation.id, &live_digest);
-    if let Some(changed) = changed_digest {
-        dynamic_parts.push(changed);
-    }
+    dynamic_parts.extend(bots.context_cache.prepare_snapshot(
+        &conversation.id,
+        runtime::SnapshotKind::LiveWork,
+        Some(&live_digest),
+        &mut commit,
+    ));
     let (idle_nudge, next_seen_nudges) = bots
         .context_cache
         .prepare_idle_nudges(&conversation.id, &idle_working);
-    if let Some(nudge) = idle_nudge {
-        dynamic_parts.push(nudge);
-    }
+    dynamic_parts.extend(idle_nudge);
+    commit.next_seen_nudges = next_seen_nudges;
     bots.context_cache
-        .stage_turn_commit(&conversation.id, next_live_hash, next_seen_nudges);
+        .stage_turn_commit(&conversation.id, commit);
     if let Some(user_text) = latest_user_text {
         if let Some(mentioned) =
             runtime::build_mentioned_bots_context(&bots.store, Some(&bot.id), user_text)
@@ -333,17 +454,18 @@ pub fn ordinary_turn_mentioned_bots_context(
     runtime::build_mentioned_bots_context(&bots.store, None, latest_user_text)
 }
 
-pub fn service<R: Runtime>(app: &AppHandle<R>) -> tauri::State<'_, Bots> {
+pub fn service<R: Runtime>(app: &AppHandle<R>) -> crate::host::State<'_, Bots> {
     app.state::<Bots>()
 }
 
-pub fn try_service<R: Runtime>(app: &AppHandle<R>) -> Option<tauri::State<'_, Bots>> {
+pub fn try_service<R: Runtime>(app: &AppHandle<R>) -> Option<crate::host::State<'_, Bots>> {
     app.try_state::<Bots>()
 }
 
-pub fn emit_changed(app: &AppHandle) {
+pub fn emit_changed<R: Runtime>(app: &AppHandle<R>) {
     if let Some(bots) = try_service(app) {
         if let Ok(snapshot) = bots.store.snapshot() {
+            crate::remote_web::record_shell_bots_snapshot(app, &snapshot);
             let _ = app.emit(CHANGED_EVENT, snapshot);
         }
     }
@@ -633,7 +755,11 @@ pub async fn create_bot_and_home_chat_with_kickoff(
                     },
                     enabled: Some(false),
                     missed_run_grace_minutes: None,
-                    precheck: None,
+                    precheck: sched.precheck.clone(),
+                    provider_id_override: None,
+                    model_override: None,
+                    thinking_level_override: None,
+                    silent_on_no_change: None,
                 };
                 if let Err(err) =
                     crate::scheduled_tasks::save_task(app, task_input, TaskSource::User).await
@@ -657,7 +783,7 @@ pub async fn create_bot_and_home_chat_with_kickoff(
         let app_for_kickoff = app.clone();
         let bot_id_for_kickoff = refreshed_bot.id.clone();
         let home_id_for_kickoff = home_conv.id.clone();
-        tauri::async_runtime::spawn(async move {
+        crate::host::async_runtime::spawn(async move {
             if let Err(err) = crate::chat::orchestration::enqueue_bot_event(
                 &app_for_kickoff,
                 &bot_id_for_kickoff,
@@ -680,6 +806,7 @@ pub async fn create_bot_and_home_chat_with_kickoff(
         .find(|s| s.bot.id == refreshed_bot.id)
         .cloned()
         .ok_or_else(|| "读取新建 Bot 快照失败".to_string())?;
+    crate::remote_web::record_shell_bots_snapshot(app, &snapshot);
     let _ = app.emit(CHANGED_EVENT, snapshot);
     Ok((summary, home_conv))
 }
@@ -782,6 +909,7 @@ pub async fn update_bot_and_sync(
     let bots = service(app);
     let runtime_changed = patch.runtime.is_some();
     let name_changed = patch.name.is_some();
+    let paused_changed = patch.paused.is_some();
     let unpaused = patch.paused == Some(false);
     {
         // Peer routing also takes admission before the Bot home/creation lock.
@@ -846,6 +974,9 @@ pub async fn update_bot_and_sync(
     if unpaused {
         items::drain_owed_item_mail(app).await;
     }
+    if paused_changed {
+        crate::im::on_bot_pause_changed(app, bot_id);
+    }
 
     let snapshot = service(app).store.snapshot()?;
     let summary = snapshot
@@ -854,6 +985,7 @@ pub async fn update_bot_and_sync(
         .find(|s| s.bot.id == bot_id)
         .cloned()
         .ok_or_else(|| "读取更新后的 Bot 快照失败".to_string())?;
+    crate::remote_web::record_shell_bots_snapshot(app, &snapshot);
     let _ = app.emit(CHANGED_EVENT, snapshot);
     Ok(summary)
 }
@@ -924,10 +1056,13 @@ pub async fn delete_bot_and_cleanup(app: &AppHandle, bot_id: &str) -> Result<(),
     .await
     .map_err(crate::chat::repository::repository_error)?;
 
+    vault::remove_bot_access(app, bot_id)?;
     bots.store.delete_bot(bot_id)?;
+    crate::im::on_bot_deleted(app, bot_id);
     bots.memory_turns.evict_bot(bot_id);
     bots.context_cache.evict_conversations(&roots);
     bots.home_locks.lock().remove(bot_id);
+    crate::remote_web::record_shell_bot_deleted(app, bot_id);
     emit_changed(app);
     drop(retirements);
     Ok(())
@@ -962,25 +1097,17 @@ mod deletion_tests {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 #[test]
 fn bot_runtime_switch_reaches_next_reserved_turn() {
     use crate::chat::commands::ChatSendReservation;
     use crate::chat::repository::{repository, ConversationRepository};
-    use tauri::utils::config::AppDirectoriesOverride;
 
     let dir = tempfile::tempdir().unwrap();
-    let mut context = tauri::test::mock_context(tauri::test::noop_assets());
-    context.config_mut().app.app_directories_override =
-        Some(AppDirectoriesOverride::Root(dir.path().join("app")));
-    let application = tauri::Builder::<tauri::Wry>::default()
-        .any_thread()
-        .manage(crate::state::test_app_state())
-        .manage(ConversationRepository::default())
-        .manage(Bots::load(dir.path().join("bots")).unwrap())
-        .build(context)
-        .unwrap();
-    let app = application.handle();
+    let app = &crate::host::AppHandle::new(dir.path().join("app"));
+    app.manage(crate::state::test_app_state());
+    app.manage(ConversationRepository::default());
+    app.manage(Bots::load(dir.path().join("bots")).unwrap());
     let bots = service(app);
     let (bot, _) = bots
         .store
@@ -989,7 +1116,7 @@ fn bot_runtime_switch_reaches_next_reserved_turn() {
             ..Default::default()
         })
         .unwrap();
-    tauri::async_runtime::block_on(async {
+    crate::host::async_runtime::block_on(async {
         for id in ["conv_home", "conv_active", "conv_override"] {
             let chat = serde_json::from_value(serde_json::json!({
                 "id": id, "bot_id": bot.id, "title": id, "provider_id": "test", "model": "before",

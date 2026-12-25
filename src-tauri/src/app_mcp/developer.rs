@@ -4,8 +4,8 @@ use std::{
     time::Duration,
 };
 
+use crate::host::{AppHandle, Emitter, Manager};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 use super::ToolOutput;
@@ -219,7 +219,8 @@ impl DeveloperTool {
         let result = match repo {
             Some(repo) if matches!(self, Self::PullRequestWatch | Self::PullRequestUnwatch) => {
                 let result =
-                    github::watch::change(app, self, &context, &repo, grant, arguments).await?;
+                    github::watch::change(app, self, &context, &repo, grant, arguments, None)
+                        .await?;
                 if self == Self::PullRequestWatch {
                     app.state::<super::KivioServer>().resume_developer(app);
                 }
@@ -248,22 +249,103 @@ impl DeveloperTool {
 }
 
 pub(crate) use github::links::LinkedPullRequest;
-pub(crate) use github::watch::remove_thread_watches;
+pub(crate) use github::watch::{remove_thread_watches, verify_ci_delivery};
 pub(super) use github::watch::{resume, WatchWorker};
+
+// A nested repository may belong to this thread, but never follow a symlink outside it.
+fn repository_directory(root: &Path, requested: Option<&str>) -> Result<PathBuf, String> {
+    let Some(requested) = requested.filter(|p| !p.is_empty()) else {
+        return Ok(root.to_path_buf());
+    };
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    let directory = Path::new(requested)
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    if !directory.is_dir() || !directory.starts_with(root) {
+        return Err("The repository is outside this conversation's workspace".into());
+    }
+    Ok(directory)
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub(crate) async fn dock_pr_watch(
+    app: AppHandle,
+    workdir: String,
+    conversation_id: String,
+    number: u64,
+    watching: bool,
+    repository: String,
+    ci_bot_id: Option<String>,
+) -> Result<Value, String> {
+    let grant = crate::chat::orchestration::credential_grant(&app, &conversation_id);
+    let thread = workspace_source(&app, &conversation_id, grant.as_deref(), true)?;
+    let cwd = repository_directory(&resolve_loaded_cwd(&app, &thread)?, Some(&workdir))?;
+    let repo = github::Repository::resolve(&cwd).await?;
+    if !repo.slug.eq_ignore_ascii_case(&repository) {
+        return Err("The GitHub origin changed. Refresh the pull request list.".into());
+    }
+    let state_dir = state_directory(&app)?;
+    let context = Context {
+        cwd: &cwd,
+        state_dir: &state_dir,
+        conversation_id: &conversation_id,
+        project_id: thread.project_id.as_deref(),
+    };
+    if watching {
+        if let Some(id) = &ci_bot_id {
+            if thread.bot_id.is_some() {
+                return Err("Choose a project conversation to assign a CI bot".into());
+            }
+            let bots = crate::bots::try_service(&app).ok_or("Bots unavailable")?;
+            bots.ensure_available(id)?;
+            if bots.store.get_bot(id)?.id != *id {
+                return Err("Invalid CI bot ID".into());
+            }
+        }
+    }
+    let tool = if watching {
+        DeveloperTool::PullRequestWatch
+    } else {
+        DeveloperTool::PullRequestUnwatch
+    };
+    let result = github::watch::change(
+        &app,
+        tool,
+        &context,
+        &repo,
+        grant.as_deref(),
+        &json!({"number":number,"until":"merged"}),
+        Some(ci_bot_id),
+    )
+    .await?;
+    if watching {
+        app.state::<super::KivioServer>().resume_developer(&app);
+    }
+    emit_pull_requests_changed(&app, &conversation_id);
+    Ok(result)
+}
 
 pub(crate) async fn load_linked_pull_requests(
     app: &AppHandle,
     conversation_id: &str,
+    workdir: Option<&str>,
 ) -> Result<(PathBuf, Vec<LinkedPullRequest>), String> {
     let conversation = storage::load_conversation(app, conversation_id)?;
-    let cwd = resolve_loaded_cwd(app, &conversation)?;
+    let cwd = repository_directory(&resolve_loaded_cwd(app, &conversation)?, workdir)?;
     let Some(repository) = github::origin_slug(&cwd).await else {
         return Ok((cwd, Vec::new()));
     };
-    let links = github::links::pull_requests_for_dock(
+    let mut links = github::links::pull_requests_for_dock(
         &state_directory(app)?,
         conversation_id,
         &repository,
+    )?;
+    github::watch::attach_ci_status(
+        app,
+        &state_directory(app)?,
+        conversation_id,
+        &repository,
+        &mut links,
     )?;
     Ok((cwd, links))
 }

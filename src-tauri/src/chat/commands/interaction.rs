@@ -1,7 +1,7 @@
 use std::{collections::HashMap, time::Duration};
 
+use crate::host::{AppHandle, Manager, State};
 use serde_json::Value;
-use tauri::{AppHandle, Manager, State};
 use tokio::time::timeout;
 
 use crate::chat::agent::execute::truncate_chars;
@@ -14,7 +14,7 @@ use crate::utils::strip_control_chars;
 use super::catalog::strip_transcripts_for_frontend;
 
 /// 认领外部入口排队给 Chat 前端发送的消息；成功处理后必须逐条 ack。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn chat_take_external_sends(
     state: State<'_, AppState>,
     owner_id: String,
@@ -28,7 +28,7 @@ pub(crate) fn chat_take_external_sends(
     }))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn chat_ack_external_send(
     state: State<'_, AppState>,
     owner_id: String,
@@ -39,7 +39,7 @@ pub(crate) fn chat_ack_external_send(
     }))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn chat_renew_external_sends(
     state: State<'_, AppState>,
     owner_id: String,
@@ -50,7 +50,7 @@ pub(crate) fn chat_renew_external_sends(
     }))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn chat_release_external_sends(
     state: State<'_, AppState>,
     owner_id: String,
@@ -59,7 +59,7 @@ pub(crate) fn chat_release_external_sends(
     Ok(serde_json::json!({ "success": true }))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_set_agent_plan_mode(
     app: AppHandle,
     conversation_id: String,
@@ -102,7 +102,7 @@ pub(crate) async fn chat_set_agent_plan_mode(
     }))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_execute_agent_plan(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -133,19 +133,25 @@ pub(crate) enum UserStopScope {
     BackgroundWait,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Default, serde::Serialize)]
 pub(crate) struct StopOutcome {
     pub(crate) warning: Option<String>,
 }
 
 /// 取消指定对话的生成，或停止等待仍在后台运行的任务。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_cancel_stream(
     app: AppHandle,
     conversation_id: String,
     scope: Option<UserStopScope>,
 ) -> Result<StopOutcome, String> {
-    stop_generation(&app, &conversation_id, Some(scope.unwrap_or_default())).await
+    stop_generation(
+        &app,
+        &conversation_id,
+        StopTarget::User(scope.unwrap_or_default()),
+    )
+    .await
+    .map(Option::unwrap_or_default)
 }
 
 pub(super) fn cancel_user_generation<R>(
@@ -169,18 +175,49 @@ pub(crate) async fn cancel_stream(
     app: &AppHandle,
     conversation_id: &str,
 ) -> Result<StopOutcome, String> {
-    stop_generation(app, conversation_id, None).await
+    stop_generation(app, conversation_id, StopTarget::Conversation)
+        .await
+        .map(Option::unwrap_or_default)
+}
+
+pub(crate) async fn stop_matching_run(
+    app: &AppHandle,
+    conversation_id: &str,
+    run: String,
+) -> Result<Option<StopOutcome>, String> {
+    stop_generation(app, conversation_id, StopTarget::Run(run)).await
+}
+
+enum StopTarget {
+    User(UserStopScope),
+    Conversation,
+    Reservation(String),
+    Run(String),
+}
+
+pub(crate) async fn cancel_reserved_stream(
+    app: &AppHandle,
+    conversation_id: &str,
+    reservation_id: &str,
+) -> Result<(), String> {
+    stop_generation(
+        app,
+        conversation_id,
+        StopTarget::Reservation(reservation_id.to_owned()),
+    )
+    .await
+    .map(|_| ())
 }
 
 async fn stop_generation(
     app: &AppHandle,
     conversation_id: &str,
-    scope: Option<UserStopScope>,
-) -> Result<StopOutcome, String> {
+    target: StopTarget,
+) -> Result<Option<StopOutcome>, String> {
     let app_for_stop = app.clone();
     let stopped_id = conversation_id.to_owned();
     let repository = crate::chat::repository::repository(app);
-    let (goal, fence_result) = repository
+    let stopped = repository
         .with_conversation_storage(
             conversation_id,
             move || {
@@ -193,7 +230,7 @@ async fn stop_generation(
                     .and_then(|path| crate::chat::storage::conversation_stop_goal(path))
                     .map(|goal| goal.filter(|goal| crate::chat::goal::is_running(goal.status)));
                 let state = app_for_stop.state::<AppState>();
-                let persist_fence = scope.is_some();
+                let persist_fence = matches!(target, StopTarget::User(_) | StopTarget::Run(_));
                 let capture = || {
                     let fence = if persist_fence {
                         path.and_then(|path| write_stop_fence(&app_for_stop, &stopped_id, &path))
@@ -202,18 +239,49 @@ async fn stop_generation(
                     };
                     (goal, fence)
                 };
-                Ok(if let Some(scope) = scope {
-                    cancel_user_generation(state.inner(), &stopped_id, scope, capture)
-                } else {
-                    state.cancel_chat_generation(&stopped_id);
-                    capture()
-                })
+                Ok(Some(match target {
+                    StopTarget::Run(id) => {
+                        return Ok(state.sub_agents.interrupt_matching_turn(
+                            &stopped_id,
+                            || state.chat_runtime().cancel_run(&stopped_id, &id),
+                            capture,
+                        ));
+                    }
+                    StopTarget::User(scope) => {
+                        cancel_user_generation(state.inner(), &stopped_id, scope, capture)
+                    }
+                    StopTarget::Conversation => {
+                        state.cancel_chat_generation(&stopped_id);
+                        capture()
+                    }
+                    StopTarget::Reservation(id) => {
+                        // Keep send admission closed until child jobs of this reservation stop.
+                        let stopped = state.sub_agents.with_interruption_epoch(&stopped_id, |_| {
+                            if !state
+                                .chat_runtime()
+                                .cancel_reserved_turn(&stopped_id, Some(&id))
+                            {
+                                return false;
+                            }
+                            state.sub_agents.stop_reserved_turn(&stopped_id, &id);
+                            true
+                        });
+                        if stopped {
+                            capture()
+                        } else {
+                            (Ok(None), Ok(()))
+                        }
+                    }
+                }))
             },
             "stop conversation",
         )
         .await
         .map_err(crate::chat::repository::repository_error)?;
 
+    let Some((goal, fence_result)) = stopped else {
+        return Ok(None);
+    };
     let goal_result = match goal {
         Ok(Some(goal)) => pause_stopped_goal(app, conversation_id, &goal).await,
         Ok(None) => Ok(()),
@@ -225,7 +293,7 @@ async fn stop_generation(
         (Ok(()), Err(goal)) => Some(format!("Generation stopped. Goal state could not be published. {goal}")),
         (Err(fence), Err(goal)) => Some(format!("Generation stopped. Its stop marker and Goal state could not be published. {fence}\n{goal}")),
     };
-    Ok(StopOutcome { warning })
+    Ok(Some(StopOutcome { warning }))
 }
 
 /// A stop can win before a reply or its first token is written. Anchor that stop
@@ -384,8 +452,8 @@ fn delayed_stop_only_pauses_the_goal_version_it_captured() {
 
 /// 响应敏感工具调用确认。`always=true` 时额外把「本对话内该工具不再询问」落进
 /// `chat_tool_always_allow`——决策通道本身仍是 bool，三态只存在于这一层。
-#[tauri::command]
-pub(crate) fn chat_confirm_tool_call<R: tauri::Runtime>(
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub(crate) fn chat_confirm_tool_call<R: crate::host::Runtime>(
     app: AppHandle<R>,
     state: State<AppState>,
     interaction_id: String,
@@ -413,7 +481,7 @@ pub(crate) fn chat_confirm_tool_call<R: tauri::Runtime>(
 }
 
 /// 返回开发者「请求调试」缓冲快照（最新在前）。仅内存，未开启开关时通常为空。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn get_request_debug_records(
     state: State<AppState>,
 ) -> Vec<crate::chat::request_debug::RequestDebugRecord> {
@@ -421,7 +489,7 @@ pub(crate) fn get_request_debug_records(
 }
 
 /// 清空开发者「请求调试」缓冲。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn clear_request_debug_records(state: State<AppState>) {
     crate::chat::request_debug::clear(&state);
 }
@@ -438,7 +506,7 @@ pub(crate) fn clear_request_debug_records(state: State<AppState>) {
 /// 外部任务的对账：常驻 CLI 会话没了（回收 / 重连 / 崩溃）⇒ 它的后台任务随进程一起
 /// 消失，但 `task_notification` 永远不会来。列表是唯一的读取口，就在这里把这类
 /// 孤儿 running 条目翻成 stopped（单点收口，不用追每个会话关闭路径）。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn chat_list_background_tasks(
     state: State<AppState>,
     conversation_id: Option<String>,
@@ -515,7 +583,7 @@ fn epoch_ms(t: std::time::SystemTime) -> u64 {
 /// 面板的「清空 Finished」：两个注册表里**本对话**的终态条目一并移除（`None` = 不过滤）。
 /// 运行中的不动。注意被清的内置作业其 `bash_output` 会开始报「no such job」——用户显式
 /// 清理，可接受；日志文件仍在磁盘（启动 GC 兜底）。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn chat_clear_finished_background_tasks(
     state: State<AppState>,
     conversation_id: Option<String>,
@@ -528,7 +596,7 @@ pub(crate) fn chat_clear_finished_background_tasks(
 /// 面板停止一条外部 CLI 后台任务：往常驻会话 actor 送 `StopTask`（claude 写
 /// `stop_task` 控制请求；dsh 写 `session/stop-job`）。乐观置 stopped —— 确认帧
 /// 要到下一次读 stdout 才到，等它面板会像没反应；真没停掉的话下一轮的帧会把状态改回来。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_stop_external_background_task(
     state: State<'_, AppState>,
     conversation_id: String,
@@ -574,7 +642,7 @@ pub(crate) async fn request_external_background_stop(
 
 /// 从 UI 终止一个后台命令。复用 agent 的 `kill_background`（整组杀 + 标记 Killed）。
 /// 用户从 UI 面板显式操作（面板已按对话过滤过），不再二次传会话过滤。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn chat_kill_background_command(
     state: State<AppState>,
     job_id: String,
@@ -584,7 +652,7 @@ pub(crate) fn chat_kill_background_command(
 }
 
 /// 响应会话级文件/命令工具授权请求(按 conversation_id)。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn chat_respond_session_consent(
     app: AppHandle,
     state: State<AppState>,
@@ -601,7 +669,7 @@ pub(crate) fn chat_respond_session_consent(
 }
 
 /// 回答 ask_user 澄清卡片。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn chat_submit_user_choice(
     app: AppHandle,
     state: State<AppState>,
@@ -636,7 +704,7 @@ pub(crate) fn chat_submit_user_choice(
 /// 返回 `false` = 没进去（此刻没有在跑的轮次 / 该协议不支持 / 对端拒绝），前端据此把这条留在
 /// 队列里，按普通消息在轮末发出去。注意「进去了」不等于「已生效」：真正生效的信号是那张
 /// `user_steer` 卡的事件，前端收到才把队列里那条出队。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_steer_message(
     state: State<'_, AppState>,
     conversation_id: String,
@@ -807,7 +875,7 @@ mod command_injection_tests {
 /// 空闲（没有在飞轮次）时回 false，前端再按普通新轮发出。
 ///
 /// 返回 false 时前端保留本地队列，轮末按普通消息发送；只有对端明确响应 success 才返回 true。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_follow_up_message(
     state: State<'_, AppState>,
     conversation_id: String,
@@ -1029,7 +1097,7 @@ pub(crate) async fn request_tool_approval(
 }
 
 /// 同 `request_tool_approval`，但把用户选的那一档也带回来（计划批准的三选一）。
-pub(crate) async fn request_tool_approval_outcome<R: tauri::Runtime>(
+pub(crate) async fn request_tool_approval_outcome<R: crate::host::Runtime>(
     app: &AppHandle<R>,
     state: &AppState,
     conversation_id: &str,
@@ -1051,7 +1119,7 @@ pub(crate) async fn request_tool_approval_outcome<R: tauri::Runtime>(
     .await
 }
 
-pub(crate) async fn request_scoped_tool_approval<R: tauri::Runtime>(
+pub(crate) async fn request_scoped_tool_approval<R: crate::host::Runtime>(
     app: &AppHandle<R>,
     state: &AppState,
     conversation_id: &str,
@@ -1061,9 +1129,77 @@ pub(crate) async fn request_scoped_tool_approval<R: tauri::Runtime>(
     interaction_id: &str,
     remember: bool,
 ) -> crate::chat::interaction_state::ToolApprovalOutcome {
+    request_tool_approval_card(
+        app,
+        state,
+        conversation_id,
+        run_id,
+        generation,
+        record,
+        interaction_id,
+        remember,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn request_bot_tool_approval<R: crate::host::Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    conversation_id: &str,
+    run_id: &str,
+    generation: u64,
+    record: &ToolCallRecord,
+    interaction_id: &str,
+    bot_id: &str,
+    signature: Option<&str>,
+) -> bool {
+    let outcome = request_tool_approval_card(
+        app,
+        state,
+        conversation_id,
+        run_id,
+        generation,
+        record,
+        interaction_id,
+        signature.is_some(),
+        signature,
+    )
+    .await;
+    if let Some(signature) = signature.filter(|_| outcome.approved && outcome.always) {
+        let stored = crate::bots::try_service(app).is_some_and(|bots| {
+            match bots.store.allow_tool(bot_id, signature.to_owned()) {
+                Ok(changed) => {
+                    if changed {
+                        crate::bots::emit_changed(app);
+                    }
+                    true
+                }
+                Err(_) => false,
+            }
+        });
+        if !stored {
+            return false;
+        }
+    }
+    outcome.approved
+}
+
+async fn request_tool_approval_card<R: crate::host::Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    conversation_id: &str,
+    run_id: &str,
+    generation: u64,
+    record: &ToolCallRecord,
+    interaction_id: &str,
+    remember: bool,
+    bot_signature: Option<&str>,
+) -> crate::chat::interaction_state::ToolApprovalOutcome {
     // 用户此前对该工具按过「总是允许」→ 本对话内直接放行，不弹卡、不占挂起表。
     // 内置 agent 与外部 CLI 都走这个函数，所以一处判断两条路同时生效。
     if remember
+        && bot_signature.is_none()
         && state
             .chat_interactions()
             .has_tool_always_allow(conversation_id, &record.name)
@@ -1077,7 +1213,7 @@ pub(crate) async fn request_scoped_tool_approval<R: tauri::Runtime>(
     let rx = state.chat_interactions().begin_scoped_tool_approval(
         interaction_id,
         conversation_id,
-        &record.name,
+        bot_signature.unwrap_or(&record.name),
         remember,
     );
     let summary = format_tool_approval_summary(record);
@@ -1118,7 +1254,10 @@ pub(crate) async fn request_scoped_tool_approval<R: tauri::Runtime>(
 }
 
 /// 通知前端撤掉某条审批卡（已超时 / 已取消 / 询问方已经不在了，答复不再有意义）。
-pub(crate) fn withdraw_tool_confirm<R: tauri::Runtime>(app: &AppHandle<R>, interaction_id: &str) {
+pub(crate) fn withdraw_tool_confirm<R: crate::host::Runtime>(
+    app: &AppHandle<R>,
+    interaction_id: &str,
+) {
     crate::chat::protocol::withdraw_tool_approval(app, interaction_id);
 }
 
@@ -1132,9 +1271,14 @@ pub(crate) async fn request_user_response(
     interaction_id: &str,
     prompt: crate::chat::ask_user::AskUserPromptPayload,
 ) -> crate::chat::ask_user::AskUserResponseResult {
-    let rx = state
-        .chat_interactions()
-        .begin_user_prompt(interaction_id, run_id, prompt.clone());
+    let user_only =
+        record.source == "external_cli" && record.name.eq_ignore_ascii_case("exit_plan_mode");
+    let rx = state.chat_interactions().begin_user_prompt(
+        interaction_id,
+        run_id,
+        prompt.clone(),
+        user_only,
+    );
 
     let empty_answers = HashMap::new();
     let structured_content = crate::chat::ask_user::structured_content(
@@ -1155,10 +1299,43 @@ pub(crate) async fn request_user_response(
         },
     );
 
+    struct QuestionWakeCleanup<'a> {
+        app: &'a AppHandle,
+        interaction_id: &'a str,
+        active: bool,
+    }
+    impl Drop for QuestionWakeCleanup<'_> {
+        fn drop(&mut self) {
+            if self.active {
+                if let Some(queue) = self
+                    .app
+                    .try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
+                {
+                    queue.on_child_question_resolved(self.app, self.interaction_id);
+                }
+            }
+        }
+    }
+    let is_public_question = state
+        .chat_interactions()
+        .is_public_question_pending(interaction_id);
+    if is_public_question {
+        if let Some(queue) = app.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
+        {
+            queue.on_child_question_requested(app, conversation_id, run_id, interaction_id);
+        }
+    }
+    let mut question_wake_cleanup = QuestionWakeCleanup {
+        app,
+        interaction_id,
+        active: is_public_question,
+    };
+
     let result = tokio::select! {
         result = timeout(Duration::from_secs(600), rx) => result,
         _ = wait_for_chat_cancel(state, conversation_id, generation) => {
             state.chat_interactions().cancel_user_prompt(interaction_id);
+            question_wake_cleanup.active = false;
             crate::chat::protocol::resolve_user_prompt(app, run_id, interaction_id);
             return crate::chat::ask_user::cancelled_response();
         }
@@ -1174,6 +1351,7 @@ pub(crate) async fn request_user_response(
             crate::chat::ask_user::timeout_response()
         }
     };
+    question_wake_cleanup.active = false;
     crate::chat::protocol::resolve_user_prompt(app, run_id, interaction_id);
     response
 }
@@ -1232,17 +1410,41 @@ pub(super) struct ToolApprovalSummary {
 
 pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolApprovalSummary {
     let parsed = serde_json::from_str::<Value>(&record.arguments).ok();
+    let nested_input = parsed
+        .as_ref()
+        .and_then(|value| value.get("rawInput").or_else(|| value.get("args")));
+    let sources = [
+        parsed.as_ref(),
+        nested_input,
+        parsed.as_ref().and_then(|value| value.get("_meta")),
+    ];
+    let get = |name: &str| {
+        sources
+            .into_iter()
+            .flatten()
+            .filter_map(|value| value.get(name))
+            .find(|value| {
+                !value.is_null() && value.as_str().is_none_or(|text| !text.trim().is_empty())
+            })
+    };
     let field = |names: &[&str]| -> Option<String> {
         names.iter().find_map(|name| {
-            parsed
-                .as_ref()
-                .and_then(|value| value.get(*name))
-                .and_then(|value| value.as_str())
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string)
+            sources
+                .into_iter()
+                .flatten()
+                .filter_map(|value| value.get(name).and_then(Value::as_str))
+                .filter(|text| !text.trim().is_empty())
+                .map(strip_control_chars)
+                .find(|text| !text.is_empty())
         })
     };
+    let approval_warning = parsed
+        .as_ref()
+        .and_then(|value| value.get("_kivioApprovalWarning"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
     if record.server_id.as_deref() == Some(crate::app_mcp::SERVER_NAME) {
         match record.name.as_str() {
             "kivio_feedback" => {
@@ -1273,7 +1475,27 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
     // 自己的原名**（claude 的 `Bash` / `Write` / `Edit` / `Read` 是 PascalCase）。不归一化
     // 的话外部 CLI 的审批卡永远落进 `_` 分支、只剩一坨截断的 JSON（与 spec 第 23 条前端
     // 工具卡踩过的是同一个坑）。字段名同理：claude 用 `file_path`，我们用 `path`。
-    match record.name.to_ascii_lowercase().as_str() {
+    let acp_kind = parsed
+        .as_ref()
+        .and_then(|value| value.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let lowered_name = record.name.to_ascii_lowercase();
+    let normalized_name = match (lowered_name.as_str(), acp_kind) {
+        (
+            name @ ("bash" | "run_command" | "write_stdin" | "open_url" | "write" | "edit" | "read"
+            | "write_file" | "edit_file" | "read_file" | "notebookedit" | "exitplanmode"
+            | "enterplanmode" | "shell" | "apply_patch" | "glob" | "grep" | "powershell"
+            | "exec_command" | "commandexecution" | "mcp tool approval"),
+            _,
+        ) => name,
+        (name, _) if name == crate::chat::interaction_state::DELEGATED_RUNTIME_APPROVAL => name,
+        (_, "execute") => "run_command",
+        (_, "edit") => "edit_file",
+        (_, "read") => "read_file",
+        (name, _) => name,
+    };
+    match normalized_name {
         crate::chat::interaction_state::DELEGATED_RUNTIME_APPROVAL => {
             target = field(&["agent"]);
             let mode = match (field(&["sandbox_label"]), field(&["sandbox"])) {
@@ -1290,17 +1512,51 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
                 lines.push(format!("任务：{}", truncate_chars(&task, 600)));
             }
         }
-        "bash" | "run_command" | "write_stdin" => {
-            if let Some(command) = field(&["command"]) {
+        "bash" | "run_command" | "write_stdin" | "shell" | "powershell" | "exec_command"
+        | "commandexecution" => {
+            if let Some(command) = field(&[
+                "command",
+                "CommandLine",
+                "commandLine",
+                "command_line",
+                "shell",
+                "chars",
+            ]) {
                 target = Some(truncate_chars(
                     command.lines().next().unwrap_or(&command),
                     120,
                 ));
                 lines.push(command);
             }
-            if let Some(cwd) = field(&["cwd", "working_directory"]) {
+            if let Some(cwd) = field(&[
+                "cwd",
+                "Cwd",
+                "working_directory",
+                "WorkingDirectory",
+                "working_dir",
+                "workingDir",
+            ]) {
                 lines.push(format!("Working directory: {cwd}"));
             }
+            if let Some(reason) = field(&["reason"]) {
+                lines.push(truncate_chars(&reason, 400));
+            }
+        }
+        "mcp tool approval" => {
+            let server = field(&["serverName", "server_name", "server"]);
+            let tool = field(&["toolName", "tool_name", "name"]);
+            target = match (&server, &tool) {
+                (Some(server), Some(tool)) => Some(format!("{server} / {tool}")),
+                _ => tool.or(server),
+            };
+            lines.push(
+                field(&["message", "reason", "description"]).unwrap_or_else(|| {
+                    target.as_ref().map_or_else(
+                        || "Allow this MCP tool call?".to_owned(),
+                        |target| format!("Allow MCP tool {target}?"),
+                    )
+                }),
+            );
         }
         // claude 转来的 MCP URL 请求（如登录）：卡片要露出完整链接和是哪个服务器在要。
         "open_url" => {
@@ -1315,27 +1571,48 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
                 lines.push(truncate_chars(&reason, 400));
             }
         }
-        "write" | "edit" | "read" | "write_file" | "edit_file" | "read_file" | "notebookedit" => {
-            if let Some(path) = field(&["path", "file_path", "notebook_path"]) {
+        "write" | "edit" | "read" | "write_file" | "edit_file" | "read_file" | "notebookedit"
+        | "apply_patch" | "glob" | "grep" => {
+            if let Some(path) = field(&[
+                "path",
+                "Path",
+                "file_path",
+                "filePath",
+                "subpath",
+                "TargetFile",
+                "target_file",
+                "AbsolutePath",
+                "absolute_path",
+                "DirectoryPath",
+                "notebook_path",
+            ]) {
                 target = Some(path.clone());
                 lines.push(path);
             }
-            if record.name.eq_ignore_ascii_case("edit")
-                || record.name.eq_ignore_ascii_case("edit_file")
-            {
+            if let Some(pattern) = field(&["glob_pattern", "globPattern", "pattern"]) {
+                target.get_or_insert_with(|| pattern.clone());
+                lines.push(format!("Pattern: {pattern}"));
+            }
+            if normalized_name == "apply_patch" {
+                if let Some(patch) = field(&["patch", "patchText", "patch_text", "input"]) {
+                    lines.push(truncate_chars(&patch, 800));
+                }
+            }
+            if let Some(reason) = field(&["reason"]) {
+                lines.push(truncate_chars(&reason, 400));
+            }
+            if matches!(normalized_name, "edit" | "edit_file") {
                 // Current shape: edits: [{old_string, new_string}, ...]. Preview the
                 // first edit's old_string; fall back to the legacy single-edit field.
-                let first_old = parsed
-                    .as_ref()
-                    .and_then(|value| value.get("edits"))
+                let first_old = get("edits")
                     .and_then(|value| value.as_array())
                     .and_then(|edits| edits.first())
-                    .and_then(|edit| edit.get("old_string"))
+                    .and_then(|edit| edit.get("old_string").or_else(|| edit.get("oldString")))
                     .and_then(|value| value.as_str())
                     .map(str::trim)
                     .filter(|value| !value.is_empty())
                     .map(str::to_string)
-                    .or_else(|| field(&["old_string", "old"]));
+                    .or_else(|| field(&["old_string", "oldString", "old"]));
                 if let Some(old) = first_old {
                     lines.push(format!("Replace: {}", truncate_chars(&old, 180)));
                 }
@@ -1371,26 +1648,24 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
                 }
                 lines.push(reason);
             }
-            if parsed
-                .as_ref()
-                .and_then(|value| value.pointer("/permissions/network/enabled"))
+            if get("permissions")
+                .and_then(|value| value.pointer("/network/enabled"))
                 .and_then(Value::as_bool)
                 == Some(true)
             {
                 lines.push("Network access".to_string());
             }
-            if let Some(writes) = parsed
-                .as_ref()
-                .and_then(|value| value.pointer("/permissions/fileSystem/write"))
-                .and_then(Value::as_array)
-            {
-                for path in writes.iter().filter_map(Value::as_str) {
-                    lines.push(format!("Write: {path}"));
+            for (access, label) in [("read", "Read"), ("write", "Write")] {
+                if let Some(paths) =
+                    get("permissions").and_then(|value| value["fileSystem"][access].as_array())
+                {
+                    for path in paths.iter().filter_map(Value::as_str) {
+                        lines.push(format!("{label}: {path}"));
+                    }
                 }
             }
-            if let Some(entries) = parsed
-                .as_ref()
-                .and_then(|value| value.pointer("/permissions/fileSystem/entries"))
+            if let Some(entries) = get("permissions")
+                .and_then(|value| value.pointer("/fileSystem/entries"))
                 .and_then(Value::as_array)
             {
                 for entry in entries {
@@ -1407,6 +1682,12 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
             }
         }
         _ => {}
+    }
+
+    if acp_kind == "execute" && !lines.is_empty() {
+        if let Some(title) = field(&["title"]).filter(|title| !lines.contains(title)) {
+            lines.push(title);
+        }
     }
 
     // ACP `session/request_permission` 的 toolCall（OpenCode 等）：`{title, kind, rawInput,
@@ -1447,15 +1728,92 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
     }
     // ponytail: 只有认不出操作对象时才退回裸 JSON。认出来了还把 `Raw arguments:` 追在后面，
     // 卡片就退化成一坨截断的 JSON（旧版本正是如此），用户看不出自己在批准什么。
-    if lines.is_empty() {
-        ToolApprovalSummary {
-            target: None,
-            detail: truncate_chars(&record.arguments, 800),
-        }
+    let mut detail = if lines.is_empty() {
+        truncate_chars(&record.arguments, 800)
     } else {
-        ToolApprovalSummary {
-            target,
-            detail: lines.join("\n"),
+        lines.join("\n")
+    };
+    if let Some(warning) = approval_warning {
+        let warning_line = format!("Security warning: {}", strip_control_chars(&warning));
+        detail = if detail.is_empty() {
+            warning_line
+        } else {
+            format!("{warning_line}\n{detail}")
+        };
+    }
+    ToolApprovalSummary {
+        target: if lines.is_empty() { None } else { target },
+        detail,
+    }
+}
+
+#[cfg(test)]
+mod batch_a_tests {
+    use super::*;
+
+    #[test]
+    fn approval_summaries_expose_provider_parameters_in_human_readable_form() {
+        for (name, arguments, target, detail) in [
+            (
+                "shell",
+                serde_json::json!({"rawInput":{"shell":"npm test","reason":"Run checks"}}),
+                Some("npm test"),
+                "Run checks",
+            ),
+            (
+                "shell",
+                serde_json::json!({"command":["node","check.js"],"rawInput":{"command":"node check.js","reason":"Run script"}}),
+                Some("node check.js"),
+                "Run script",
+            ),
+            (
+                "write_stdin",
+                serde_json::json!({"chars":"yes","reason":"Finish command"}),
+                Some("yes"),
+                "Finish command",
+            ),
+            (
+                "Edit",
+                serde_json::json!({"filePath":"notes.txt","oldString":"before"}),
+                Some("notes.txt"),
+                "Replace: before",
+            ),
+            (
+                "apply_patch",
+                serde_json::json!({"patch":"*** Update File: notes.txt"}),
+                None,
+                "*** Update File: notes.txt",
+            ),
+            (
+                "glob",
+                serde_json::json!({"subpath":"src","glob_pattern":"**/*.rs"}),
+                Some("src"),
+                "Pattern: **/*.rs",
+            ),
+            (
+                "request_permissions",
+                serde_json::json!({"cwd":"/tmp","permissions":{"fileSystem":{"read":["src"],"write":["out"]}}}),
+                Some("/tmp"),
+                "Read: src",
+            ),
+            (
+                "MCP tool approval",
+                serde_json::json!({"_meta":{"serverName":"Calendar","toolName":"list"}}),
+                Some("Calendar / list"),
+                "Allow MCP tool Calendar / list?",
+            ),
+        ] {
+            let record: ToolCallRecord = serde_json::from_value(serde_json::json!({
+                "id":"call", "name":name, "arguments":arguments.to_string(), "status":"pending",
+            }))
+            .unwrap();
+            let summary = format_tool_approval_summary(&record);
+            assert_eq!(summary.target.as_deref(), target, "{name}");
+            assert!(
+                summary.detail.contains(detail),
+                "{name}: {}",
+                summary.detail
+            );
         }
     }
 }

@@ -512,28 +512,7 @@ key = "oauth/kimi-code"
 
     #[tokio::test]
     async fn first_send_keeps_project_quota_after_native_writes_and_drops_changed_owners() {
-        // Isolate the process environment used by the real peek and validation paths.
-        const CHILD: &str = "KIVIO_TEST_QUOTA_FIRST_SEND";
-        if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    std::thread::current().name().unwrap(),
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .env_remove("CODEX_ACCESS_TOKEN")
-                .env_remove("CODEX_API_KEY")
-                .env_remove("OPENAI_API_KEY")
-                .env_remove("OPENAI_IDENTITY_TOKEN_FILE")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        if !crate::external_agents::in_isolated_cli_test() {
             return;
         }
         let profile = Profile::new("codex");

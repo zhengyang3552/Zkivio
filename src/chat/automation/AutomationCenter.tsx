@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
-import { open as openDialog } from '@tauri-apps/plugin-dialog'
+import { open as openDialog } from '../../api/environmentDialog'
 import { api, isTauriRuntime } from '../../api/tauri'
 import { useT } from '../../components/i18n'
 import { automationHash, getRouteAutomationId, setHash } from '../chatRoutes'

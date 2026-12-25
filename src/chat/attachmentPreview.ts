@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core'
+import { invokeEntity as invoke } from '../api/environmentIpc'
 import type { Attachment, PendingAttachment } from './types'
 import { isTauriRuntime } from './utils'
 

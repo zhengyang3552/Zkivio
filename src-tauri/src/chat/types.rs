@@ -9,17 +9,7 @@ fn default_context_usage_status() -> String {
     "unknown".to_string()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ContextUsageSegment {
-    pub id: String,
-    pub label: String,
-    pub estimated_tokens: usize,
-    /// Serialized/content UTF-16 length; independent of provider token usage.
-    #[serde(default)]
-    pub chars: usize,
-    #[serde(default)]
-    pub color: Option<String>,
-}
+pub use kivio_host_core::context::{ContextRequestMeasurement, ContextUsageSegment};
 
 /// Timeline marker for a context compaction event (user/auto compress or agent-loop L2).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -104,26 +94,6 @@ pub struct ConversationContextSummary {
     pub file_ledger: Option<FileLedger>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay: Option<CompactionReplay>,
-}
-
-/// Display measurement taken from one prepared main request.
-/// Sequence and lifecycle decide whether it may replace an older snapshot.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct ContextRequestMeasurement {
-    #[serde(default)]
-    pub seq: u64,
-    #[serde(default)]
-    pub lifecycle_id: u64,
-    #[serde(default)]
-    pub request_id: String,
-    #[serde(default)]
-    pub provider_id: String,
-    #[serde(default)]
-    pub model: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reported_tokens: Option<u64>,
-    #[serde(default)]
-    pub segments: Vec<ContextUsageSegment>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -540,6 +510,9 @@ pub struct ChatMessage {
     /// Final stream outcome for this assistant message: `completed`, `cancelled`, or `error`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_outcome: Option<String>,
+    /// For a failed external turn, whether its request may have reached the native session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_possibly_sent: Option<bool>,
     /// Elapsed time from reply start through generation, in milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_duration_ms: Option<u64>,

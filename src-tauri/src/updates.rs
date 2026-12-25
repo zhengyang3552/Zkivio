@@ -1,9 +1,9 @@
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop", target_os = "macos"))]
 use std::path::PathBuf;
 use std::{fs, io::Write};
 
-use tauri::{AppHandle, Emitter, State};
-#[cfg(target_os = "macos")]
+use crate::host::{AppHandle, Emitter, State};
+#[cfg(all(feature = "desktop", target_os = "macos"))]
 use uuid::Uuid;
 
 use crate::api::with_standard_request_timeout;
@@ -17,7 +17,7 @@ const REPO: &str = "ZMGID/kivio";
 /// 限流 / 解析）时回退查 `github.com` 的 releases atom feed —— 因为 `api.github.com` 在部分
 /// 网络下被单独墙掉或限流（60 次/小时/IP），而 `github.com` 本体仍可访问。两条都失败时返回
 /// `checkFailed:true`，让前端明确显示"检查失败"而不是伪装成"已是最新"（会误导用户）。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn check_github_latest_release(
     state: State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
@@ -200,7 +200,7 @@ fn release_download_url(repo: &str, version: &str, asset_name: &str) -> String {
 
 /// 下载新版本安装包到 OS temp dir，边下边 emit "update-download-progress" 事件。
 /// 返回本地文件绝对路径。失败 Err 含详细原因（前端显示）。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn download_update_asset(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -294,7 +294,7 @@ fn nsis_silent_update_params() -> &'static str {
 /// 用 ShellExecute `open` 拉起 NSIS，而不是 CreateProcess。
 /// 当前用户安装包不需要提权，静默参数可以直接跑；若安装包仍带 requireAdministrator
 /// （旧的 `installMode: both`），Shell 会弹出 UAC，而不会像 CreateProcess 那样直接 740。
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "desktop", target_os = "windows"))]
 fn launch_nsis_silent_update(path: &str) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use std::{ffi::OsStr, path::Path};
@@ -372,9 +372,9 @@ fn verified_installer(path: &std::path::Path, expected: &str) -> Result<fs::File
     Ok(file)
 }
 
-#[cfg(windows)]
+#[cfg(all(feature = "desktop", windows))]
 async fn install_windows_update(app: &AppHandle, path: String) -> Result<(), String> {
-    use tauri::Manager;
+    use crate::host::Manager;
     let version =
         windows_update_version(std::path::Path::new(&path)).ok_or("无效的更新包路径或版本")?;
     let asset = release_asset_name_for(&version, "windows", std::env::consts::ARCH)
@@ -388,7 +388,7 @@ async fn install_windows_update(app: &AppHandle, path: String) -> Result<(), Str
         .text()
         .await
         .map_err(|e| e.to_string())?;
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let _verified = verified_installer(std::path::Path::new(&path), &digest)?;
         launch_nsis_silent_update(&path)
     })
@@ -399,8 +399,10 @@ async fn install_windows_update(app: &AppHandle, path: String) -> Result<(), Str
 /// 启动安装包并退出当前应用。
 /// - macOS（.dmg）：hdiutil 挂载 → cp Kivio Desktop.app 到 /Applications → 卸载 → open 新版 → app.exit(0)
 /// - Windows（.exe）：ShellExecute 跑 NSIS 静默更新，立即 exit 让 installer 能覆盖正在运行的 exe
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub(crate) async fn install_update_and_quit(app: AppHandle, path: String) -> Result<(), String> {
+    app.desktop()?;
     // A successful launch keeps the slot while the event loop shuts the app down.
     static INSTALL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
     let _install_slot = INSTALL.try_acquire().map_err(|_| "更新安装正在进行")?;
@@ -483,6 +485,12 @@ pub(crate) async fn install_update_and_quit(app: AppHandle, path: String) -> Res
         let _ = Command::new("xattr")
             .args(["-rd", "com.apple.quarantine", &target.to_string_lossy()])
             .status();
+        {
+            use crate::host::Manager;
+            if let Ok(data_dir) = app.path().app_data_dir() {
+                let _ = crate::kivio_link::tunnel::write_update_restart_marker(&data_dir);
+            }
+        }
         // open -n 强制开新实例
         let _ = Command::new("open")
             .args(["-n", &target.to_string_lossy()])
@@ -495,6 +503,12 @@ pub(crate) async fn install_update_and_quit(app: AppHandle, path: String) -> Res
 
     #[cfg(target_os = "windows")]
     {
+        {
+            use crate::host::Manager;
+            if let Ok(data_dir) = app.path().app_data_dir() {
+                let _ = crate::kivio_link::tunnel::write_update_restart_marker(&data_dir);
+            }
+        }
         install_windows_update(&app, path).await?;
         _install_slot.forget();
         app.exit(0);

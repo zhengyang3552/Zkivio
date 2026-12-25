@@ -1,3 +1,4 @@
+import { selectEnvironmentView } from '../../api/environmentView'
 import { renderHook, act } from '@testing-library/react'
 import { describe, expect, it, vi, beforeEach } from 'vitest'
 import { useMessageQueue } from './useMessageQueue'
@@ -27,6 +28,49 @@ function setup(onSendResult = true) {
   const rendered = renderHook(() => useMessageQueue({ onSendMessage, onRestoreToComposer }))
   return { ...rendered, onSendMessage, onRestoreToComposer }
 }
+
+it('isolates pending messages and ignores stale queue settlement across devices', async ({ onTestFinished }) => {
+  onTestFinished(() => selectEnvironmentView('', true))
+  selectEnvironmentView('A')
+  const a = setup()
+  const commands = a.result.current.commands
+  act(() => { commands.enqueue(conversation.id, 'for A', []) })
+  a.unmount()
+  selectEnvironmentView('B')
+  const b = setup()
+  expect(b.result.current.queued).toEqual({})
+  await commands.settleAfterRun(conversation.id, conversation)
+  expect(a.onSendMessage).not.toHaveBeenCalled()
+  b.unmount()
+  selectEnvironmentView('A')
+  const next = setup()
+  expect(next.result.current.queued[conversation.id]).toMatchObject([{ content: 'for A' }])
+  await commands.drain(conversation)
+  expect(a.onSendMessage).not.toHaveBeenCalled()
+  await act(async () => { await next.result.current.commands.drain(conversation) })
+  expect(next.onSendMessage).toHaveBeenCalledOnce()
+})
+
+it('keeps an in-flight queued delivery for manual review without automatically replaying it', async ({ onTestFinished }) => {
+  onTestFinished(() => selectEnvironmentView('', true))
+  selectEnvironmentView('source')
+  const a = setup(false)
+  act(() => { a.result.current.commands.enqueue(conversation.id, 'pending', []) })
+  await act(async () => {
+    const delivery = a.result.current.commands.drain(conversation)
+    selectEnvironmentView('other')
+    await delivery
+  })
+  a.unmount()
+  selectEnvironmentView('source')
+  const resumed = setup()
+  expect(resumed.result.current.queued[conversation.id]).toMatchObject([{ content: 'pending', needsReview: true }])
+  await act(async () => { await resumed.result.current.commands.settleAfterRun(conversation.id, conversation) })
+  expect(resumed.onSendMessage).not.toHaveBeenCalled()
+  const id = resumed.result.current.queued[conversation.id][0].id
+  act(() => resumed.result.current.commands.restoreToComposer(conversation.id, id))
+  expect(resumed.onRestoreToComposer).toHaveBeenCalledOnce()
+})
 
 beforeEach(() => {
   mockSteer.mockReset()

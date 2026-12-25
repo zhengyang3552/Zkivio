@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use tauri::AppHandle;
+use crate::host::AppHandle;
 
 use crate::bots::peer::{automation_handoff_origin, automation_handoff_status};
 
@@ -50,13 +50,8 @@ pub(super) fn write_run_in(dir: &Path, run: &AutomationRun) -> Result<(), String
 }
 
 fn prune(dir: &Path) -> Result<(), String> {
-    let mut summaries = list_in(dir)?;
-    if summaries.len() <= MAX_RUNS_PER_AUTOMATION {
-        return Ok(());
-    }
-    summaries.sort_by(|a, b| a.started_at.cmp(&b.started_at));
-    let extra = summaries.len() - MAX_RUNS_PER_AUTOMATION;
-    for summary in summaries.into_iter().take(extra) {
+    // Retention and the catalog must agree on which runs are newest.
+    for summary in list_in(dir)?.into_iter().skip(MAX_RUNS_PER_AUTOMATION) {
         validate_id(&summary.id)?;
         let path = dir.join(format!("{}.json", summary.id));
         let _ = fs::remove_file(path);
@@ -104,7 +99,19 @@ fn list_in(dir: &Path) -> Result<Vec<AutomationRunSummary>, String> {
             Err(err) => eprintln!("skip automation run {}: {err}", path.display()),
         }
     }
-    items.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+    // Legacy timestamps use whole seconds. A lexical comparison would place
+    // 12:00:00Z ahead of 12:00:00.500Z. Never let directory enumeration order
+    // hide an active run behind an already cancelled run at the same instant.
+    items.sort_by_cached_key(|run| {
+        let parse = |s: &str| chrono::DateTime::parse_from_rfc3339(s).ok();
+        std::cmp::Reverse((
+            parse(&run.started_at),
+            run.status == "running",
+            run.finished_at.as_deref().and_then(parse),
+            run.started_at.clone(),
+            run.id.clone(),
+        ))
+    });
     Ok(items)
 }
 
@@ -208,6 +215,41 @@ mod tests {
             "upstream"
         );
         assert!(run.nodes[1..].iter().all(|node| node.handoff.is_none()));
+    }
+
+    #[test]
+    fn rapid_restart_is_visible_with_legacy_and_tied_timestamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut run = AutomationRun {
+            id: "z-cancelled".into(),
+            automation_id: "auto".into(),
+            origin: "manual".into(),
+            status: "cancelled".into(),
+            started_at: "2026-01-01T00:00:00Z".into(),
+            finished_at: Some("2026-01-01T00:00:00Z".into()),
+            error: None,
+            nodes: vec![],
+        };
+        write_run_in(dir.path(), &run).unwrap();
+        run.id = "a-next".into();
+        run.status = "running".into();
+        run.finished_at = None;
+        for start in [
+            "2026-01-01T00:00:00Z",
+            "2026-01-01T00:00:00.000Z",
+            "2026-01-01T00:00:00.001Z",
+        ] {
+            run.started_at = start.into();
+            write_run_in(dir.path(), &run).unwrap();
+            assert_eq!(list_in(dir.path()).unwrap()[0].id, run.id);
+        }
+        run.status = "success".into();
+        run.finished_at = Some("2026-01-01T00:00:00.002Z".into());
+        write_run_in(dir.path(), &run).unwrap();
+        assert_eq!(list_in(dir.path()).unwrap()[0].id, run.id);
+        run.started_at = "2026-01-01T00:00:00.000Z".into();
+        write_run_in(dir.path(), &run).unwrap();
+        assert_eq!(list_in(dir.path()).unwrap()[0].id, run.id);
     }
 
     #[test]

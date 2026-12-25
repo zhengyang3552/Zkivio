@@ -1,14 +1,14 @@
 //! Tauri commands for knowledge base management (library CRUD + document
 //! list/delete). Ingest (upload/index) commands are added in `ingest.rs`.
 
-use tauri::{AppHandle, Manager};
+use crate::host::{AppHandle, Manager};
 
 use super::{KnowledgeDocument, KnowledgeLibrary};
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn kb_list_libraries(app: AppHandle) -> Result<Vec<KnowledgeLibrary>, String> {
     let op = super::operation_guard().await;
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let _op = op;
         // 懒触发：首次打开知识库面板时才复位上次中断的 indexing 状态（避免在启动时同步开 SQLite）。
         super::heal_stale_indexing_once(&app);
@@ -18,7 +18,7 @@ pub(crate) async fn kb_list_libraries(app: AppHandle) -> Result<Vec<KnowledgeLib
     .map_err(|error| format!("kb_list_libraries failed: {error}"))?
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn kb_create_library(
     app: AppHandle,
     name: String,
@@ -26,7 +26,7 @@ pub(crate) async fn kb_create_library(
     model: String,
 ) -> Result<KnowledgeLibrary, String> {
     let op = super::operation_guard().await;
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let _op = op;
         // 防呆：库引用的 embedding 供应商必须已保存（存在于运行时设置）。否则会留下
         // 悬空 provider 引用 —— 检索时静默查不到模型（代码审查发现的根因）。
@@ -45,14 +45,14 @@ pub(crate) async fn kb_create_library(
     .map_err(|error| format!("kb_create_library failed: {error}"))?
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn kb_rename_library(
     app: AppHandle,
     kb_id: String,
     name: String,
 ) -> Result<(), String> {
     let op = super::operation_guard().await;
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let _op = op;
         super::rename_library(&app, &kb_id, &name)
     })
@@ -60,21 +60,21 @@ pub(crate) async fn kb_rename_library(
     .map_err(|error| format!("kb_rename_library failed: {error}"))?
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn kb_delete_library(app: AppHandle, kb_id: String) -> Result<(), String> {
     let _op = super::operation_guard().await;
     let _guard = super::ingest::kb_lock_for(&kb_id).lock_owned().await;
-    tauri::async_runtime::spawn_blocking(move || super::delete_library(&app, &kb_id))
+    crate::host::async_runtime::spawn_blocking(move || super::delete_library(&app, &kb_id))
         .await
         .map_err(|error| format!("kb_delete_library failed: {error}"))?
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn kb_list_documents(
     app: AppHandle,
     kb_id: String,
 ) -> Result<Vec<KnowledgeDocument>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let _write = super::LIBRARY_WRITES
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -84,7 +84,7 @@ pub(crate) async fn kb_list_documents(
     .map_err(|error| format!("kb_list_documents failed: {error}"))?
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn kb_delete_document(
     app: AppHandle,
     kb_id: String,
@@ -92,9 +92,11 @@ pub(crate) async fn kb_delete_document(
 ) -> Result<(), String> {
     let _op = super::operation_guard().await;
     let _guard = super::ingest::kb_lock_for(&kb_id).lock_owned().await;
-    tauri::async_runtime::spawn_blocking(move || super::delete_document(&app, &kb_id, &doc_id))
-        .await
-        .map_err(|error| format!("kb_delete_document failed: {error}"))?
+    crate::host::async_runtime::spawn_blocking(move || {
+        super::delete_document(&app, &kb_id, &doc_id)
+    })
+    .await
+    .map_err(|error| format!("kb_delete_document failed: {error}"))?
 }
 
 /// Run a retrieval against the given libraries through the SAME core the
@@ -102,7 +104,7 @@ pub(crate) async fn kb_delete_document(
 /// UI: returns per-lane ranks/scores, per-stage timings, rerank status and the
 /// effective config so the user can see exactly which stage surfaced or dropped
 /// each passage. `top_k` overrides the configured context size when > 0.
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn kb_retrieval_test(
     app: AppHandle,
     kb_ids: Vec<String>,
@@ -152,6 +154,7 @@ pub(crate) async fn kb_retrieval_test(
 }
 
 /// Open the exact snapshot used for the cited document.
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub(crate) async fn kb_open_source(
     app: AppHandle,
@@ -159,7 +162,7 @@ pub(crate) async fn kb_open_source(
     doc_id: String,
 ) -> Result<(), String> {
     let source_app = app.clone();
-    let path = tauri::async_runtime::spawn_blocking(move || {
+    let path = crate::host::async_runtime::spawn_blocking(move || {
         if !doc_id.starts_with("doc_")
             || !doc_id
                 .bytes()

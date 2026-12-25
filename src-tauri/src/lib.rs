@@ -1,5 +1,9 @@
 #![cfg_attr(target_os = "macos", allow(unexpected_cfgs))]
 
+mod daemon;
+pub mod host;
+pub use daemon::run_headless_daemon;
+
 pub mod agents;
 pub mod api;
 pub mod app_data;
@@ -9,11 +13,13 @@ pub use app_mcp::stdio::{run_stdio_mcp_bridge, STDIO_MCP_BRIDGE_ARG};
 pub mod automation;
 pub mod backup;
 pub mod bots;
+#[cfg(feature = "desktop")]
 pub mod capture_geometry;
 pub mod chat;
 pub mod commands;
 mod computer_control;
 pub mod connectors;
+#[cfg(feature = "desktop")]
 pub mod desktop_pet;
 pub mod dock;
 #[path = "../../extensions/sdk/native.rs"]
@@ -21,13 +27,18 @@ mod extension_sdk;
 mod extensions;
 pub mod external_agents;
 pub mod fonts;
+mod host_startup;
 mod html_preview;
 mod html_render;
+pub mod im;
+pub mod kivio_link;
+#[cfg(feature = "desktop")]
 pub mod lens;
+#[cfg(feature = "desktop")]
 pub mod lens_commands;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(all(feature = "desktop", any(target_os = "macos", test)))]
 mod macos_hang_watchdog;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop", target_os = "macos"))]
 pub mod macos_ocr;
 pub mod market;
 pub mod mcp;
@@ -37,6 +48,9 @@ pub mod notes;
 pub mod offline_models;
 mod opencode_free;
 pub mod path_env;
+pub mod peer_handoff;
+#[cfg(feature = "desktop")]
+mod plugin_link;
 pub mod plugins;
 pub mod proc;
 pub mod prompts;
@@ -45,58 +59,77 @@ pub mod provider_request;
 pub mod rapidocr;
 #[path = "../../extensions/study/native/mod.rs"]
 pub mod reading;
+pub mod remote_web;
+#[cfg(feature = "desktop")]
 pub mod replace_translation;
 pub mod scheduled_tasks;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop", target_os = "macos"))]
 pub mod sck;
+#[cfg(feature = "desktop")]
 pub mod screenshot;
 pub mod self_config;
 pub mod settings;
+#[cfg(feature = "desktop")]
 pub mod shortcuts;
 pub mod skills;
 pub mod state;
 pub mod updates;
 pub mod usage;
 pub mod utils;
+#[cfg(feature = "desktop")]
 mod voice_codex;
+#[cfg(feature = "desktop")]
 mod voice_live;
 pub mod web_search;
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(all(feature = "desktop", any(test, target_os = "macos")))]
 pub(crate) mod window_focus;
+#[cfg(feature = "desktop")]
 pub mod windows;
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "desktop", target_os = "windows"))]
 pub mod windows_ocr;
 
+#[cfg(feature = "desktop")]
 use std::time::Duration;
 
-use tauri::{Emitter, Manager, State};
-#[cfg(target_os = "macos")]
+#[cfg(feature = "desktop")]
+use plugin_link::PluginLink;
+#[cfg(feature = "desktop")]
+use tauri::Manager;
+#[cfg(feature = "desktop")]
+use tauri::State;
+#[cfg(all(feature = "desktop", target_os = "macos"))]
 use tauri_plugin_autostart::MacosLauncher;
+#[cfg(feature = "desktop")]
 use tauri_plugin_single_instance::init as init_single_instance;
 
-use api::shared_http_client;
+#[cfg(feature = "desktop")]
 use commands::initialize_launch_at_startup;
+#[cfg(feature = "desktop")]
 use native_tools::cleanup_stale_sandbox_exports;
+#[cfg(feature = "desktop")]
 use screenshot::cleanup_orphan_temp_files;
-use settings::load_settings;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop", target_os = "macos"))]
 use shortcuts::set_macos_regular_activation_policy;
+#[cfg(feature = "desktop")]
 use shortcuts::{
     display_hotkey_errors, hide_chat_window, open_chat_window, open_settings_window_for_activation,
     register_hotkeys, setup_tray,
 };
+#[cfg(feature = "desktop")]
 use state::AppState;
+#[cfg(feature = "desktop")]
 use updates::check_github_latest_release;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop", target_os = "macos"))]
 use windows::{ensure_overlay_panel, restore_previous_frontmost_app};
 
 /// 自启动参数，用于区分用户手动启动和系统自动启动
+#[cfg(feature = "desktop")]
 const AUTOSTART_ARG: &str = "--from-autostart";
 
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop", target_os = "macos"))]
 const USER_WINDOW_LABELS: &[&str] = &["chat", "translator"];
 
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop", target_os = "macos"))]
 fn first_visible_user_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
     USER_WINDOW_LABELS
         .iter()
@@ -110,7 +143,7 @@ fn first_visible_user_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWin
 /// Windows：让本进程退出 EcoQoS 执行速度节流，使其在无窗口/后台空闲时仍保持正常调度，
 /// 避免全局热键的 WM_HOTKEY 消息泵被饿死。ControlMask=EXECUTION_SPEED + StateMask=0 表示
 /// "由本进程接管该项节流并关闭它"。best-effort：失败静默忽略。
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "desktop", target_os = "windows"))]
 fn disable_process_power_throttling() {
     use ::windows::Win32::System::Threading::{
         GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation,
@@ -134,28 +167,22 @@ fn disable_process_power_throttling() {
 
 // Generate once: on macOS this macro embeds a process-wide Info.plist symbol.
 // The identity regression test must use the same context as the application.
+#[cfg(feature = "desktop")]
 fn app_context() -> tauri::Context<tauri::Wry> {
     tauri::generate_context!()
 }
 
+#[cfg(feature = "desktop")]
+use host::lifecycle::{
+    ensure_async_runtime, install_host_services, install_host_work, install_runtime,
+    load_runtime_settings, shutdown_host_workers, start_host_workers,
+};
+
 /// 应用入口函数
 /// 初始化 Tauri Builder，加载插件，配置窗口事件处理，设置全局状态、热键和托盘
+#[cfg(feature = "desktop")]
 pub fn run() {
-    // Agent runs await IPC → reply → session → loop in one task; tools run in their own tasks.
-    // 8 MiB is reserved headroom, not committed memory. Debug builds accept a smaller value so the
-    // stack regression can prove the structure on the 2 MiB default instead of relying on headroom.
-    static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
-        let stack = cfg!(debug_assertions)
-            .then(|| std::env::var("KIVIO_WORKER_STACK_BYTES").ok()?.parse().ok())
-            .flatten()
-            .unwrap_or(8 * 1024 * 1024);
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .thread_stack_size(stack)
-            .build()
-            .expect("failed to build the async runtime")
-    });
-    tauri::async_runtime::set(RUNTIME.handle().clone());
+    tauri::async_runtime::set(ensure_async_runtime().handle().clone());
     let context = app_context();
     assert_eq!(
         context.config().identifier,
@@ -201,10 +228,24 @@ pub fn run() {
         }
     };
 
+    // Installers register plugins.deep-link.desktop. Windows/Linux deliver an
+    // argv URL, while macOS can deliver Opened even before setup. Keep only the
+    // latest destination until the desktop is ready to create the chat window.
+    let (plugin_links, mut plugin_link_rx) =
+        tokio::sync::watch::channel(PluginLink::from_args(&std::env::args().collect::<Vec<_>>()));
+    let instance_links = plugin_links.clone();
+
     tauri::Builder::default()
-        .register_uri_scheme_protocol("kivio-preview", |context, request| html_preview::serve(context.app_handle(), request))
-        .plugin(init_single_instance(|app, _args, _cwd| {
-            if let Err(err) = open_settings_window_for_activation(app) {
+        .register_asynchronous_uri_scheme_protocol("kivio-preview", |context, request, responder| {
+            let app = host::AppHandle::from(context.app_handle().clone());
+            tauri::async_runtime::spawn_blocking(move || {
+                responder.respond(html_preview::serve(&app, request));
+            });
+        })
+        .plugin(init_single_instance(move |app, args, _cwd| {
+            if let Some(link) = PluginLink::from_args(&args) {
+                instance_links.send_replace(Some(link));
+            } else if let Err(err) = open_settings_window_for_activation(app) {
                 eprintln!("Single-instance activation failed: {err}");
             }
         }))
@@ -227,7 +268,11 @@ pub fn run() {
                         .app_handle()
                         .state::<AppState>()
                         .settings_read()
-                        .keep_chat_window_alive;
+                        .keep_chat_window_alive
+                        || window
+                            .app_handle()
+                            .try_state::<std::sync::Arc<remote_web::RemoteWebGateway>>()
+                            .is_some_and(|gateway| gateway.is_running());
                     if keep_alive {
                         api.prevent_close();
                         chat::notification_viewing::clear_window(window.label());
@@ -305,10 +350,35 @@ pub fn run() {
             }
             _ => {}
         })
-        .setup(|app| {
-            backup::recover_at_startup(&app.path().app_data_dir()?)
-                .map_err(std::io::Error::other)?;
-            extensions::resume(app.handle().clone());
+        .setup(move |app| {
+            let host = host::AppHandle::from(app.handle().clone());
+            let app_data_dir = app.path().app_data_dir()?;
+            let (desktop_ownership_guard, reused_daemon_bootstrap) =
+                match kivio_link::ownership::ServerOwnershipGuard::acquire(&app_data_dir) {
+                    Ok(guard) => (Some(guard), None),
+                    Err(kivio_link::ownership::OwnershipError::AlreadyOwned { .. }) => {
+                        match tauri::async_runtime::block_on(
+                            kivio_link::ownership::probe_reusable_local_daemon(&app_data_dir),
+                        ) {
+                            Some(reused) => (None, Some(reused)),
+                            None => {
+                                return Err(std::io::Error::other(format!(
+                                    "A Kivio server already owns {}. Stop that server before launching another owner.",
+                                    app_data_dir.display()
+                                ))
+                                .into());
+                            }
+                        }
+                    }
+                    Err(err) => return Err(std::io::Error::other(err.to_string()).into()),
+                };
+            let reusing_local_daemon = reused_daemon_bootstrap.is_some();
+
+            host_startup::recover_data(&app_data_dir, desktop_ownership_guard.as_ref())?;
+            if !reusing_local_daemon {
+                provider_oauth::enable_desktop_legacy_migration(app.handle());
+                extensions::resume(host.clone());
+            }
             let launched_from_autostart = std::env::args().any(|arg| arg == AUTOSTART_ARG);
 
             // Windows：退出后台执行速度节流（EcoQoS）。无可见窗口时进程会被 Win11 当后台空闲
@@ -328,47 +398,23 @@ pub fn run() {
                 }
             }
 
-            // 清理上次崩溃 / 强杀 / 旧版本遗留的截图 PNG（24h 之前的，避免误删并发实例的活文件）
-            // These legacy temp prefixes are shared with installed production builds.
-            // A Dev startup must not clean up another installation's files.
-            if !app_data::is_dev() {
-                cleanup_orphan_temp_files();
-                cleanup_stale_sandbox_exports();
-            }
-            // 会话副产物：空/孤儿工作区目录、已删会话残留的附件目录。只碰 Kivio 自己造的
-            // `conv_*` 目录，非空的孤儿工作区只报数不删（里面是用户产物）。
-            chat::gc::sweep_conversation_side_artifacts(app.handle());
-
-            // 周期性回收闲置的持久外部 CLI **进程**（10 分钟无活动即丢弃 → actor 关闭子进程）。
-            // 原生会话 id 仍落在 disk 上，下一轮（或重新打开这条对话）必须 resume，不是开新会话。
-            {
-                let sweeper = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    loop {
-                        tokio::time::sleep(std::time::Duration::from_secs(120)).await;
-                        // 启动竞态加固：AppState 可能尚未 manage（极早期 tick），此时跳过本轮，
-                        // 120s 后再试，避免 state() panic。
-                        let Some(state) = sweeper.try_state::<AppState>() else {
-                            continue;
-                        };
-                        state.external_live_sessions().sweep_default_idle();
-                    }
-                });
+            if !reusing_local_daemon {
+                if !app_data::is_dev() {
+                    cleanup_orphan_temp_files();
+                    cleanup_stale_sandbox_exports();
+                }
+                chat::gc::sweep_conversation_side_artifacts(&host);
             }
 
-            let mut settings = load_settings(&app.handle());
-            // Before any client, child process or window exists: everything follows one route.
-            network_proxy::install(&settings.network_proxy);
-            external_agents::overrides::sync_from_settings(&settings);
-            if let Err(err) = chat::storage::sync_builtin_assistants(&app.handle()) {
-                eprintln!("Failed to sync built-in assistants: {err}");
-            }
-
-            if let Err(err) = initialize_launch_at_startup(&app.handle(), &mut settings) {
-                eprintln!("Failed to initialize launch-at-startup setting: {err}");
+            let mut settings = load_runtime_settings(&host, desktop_ownership_guard.as_ref())?;
+            if !reusing_local_daemon {
+                if let Err(err) = initialize_launch_at_startup(&host, &mut settings) {
+                    eprintln!("Failed to initialize launch-at-startup setting: {err}");
+                }
             }
             // 开机自启带 `--from-autostart` 时不弹窗；用户显式打开「启动后最小化到托盘」时
             // 任何启动路径都不弹（含参数丢失的自启、开始菜单快捷方式）。
+            app.manage(chat::popout::PopoutCreation::default());
             let skip_chat_on_launch =
                 launched_from_autostart || settings.launch_minimized_to_tray;
             #[cfg(target_os = "macos")]
@@ -377,75 +423,22 @@ pub fn run() {
                     .handle()
                     .set_activation_policy(tauri::ActivationPolicy::Accessory);
             }
-            let usage_dir = usage::usage_dir(&app.handle()).unwrap_or_else(|err| {
+            let usage_dir = usage::usage_dir(&host).unwrap_or_else(|err| {
                 eprintln!("Failed to initialize usage ledger dir: {err}");
                 std::env::temp_dir().join("kivio-usage")
             });
 
-            let offline_models =
-                offline_models::OfflineModelManager::new(&app.handle(), shared_http_client());
-            app.manage(AppState::base(
-                settings,
-                usage_dir,
-                shared_http_client(),
-                #[cfg(target_os = "macos")]
-                macos_ocr::MacOcrClient::new(&app.handle()),
-                offline_models.clone(),
-                rapidocr::RapidOcrClient::new(offline_models),
-            ));
-            app.manage(chat::repository::ConversationRepository::default());
-            usage::start_price_refresh(app.handle().clone());
-            app.manage(scheduled_tasks::ScheduledTasks::load(
-                app.path()
-                    .app_data_dir()
-                    .map_err(|err| format!("app_data_dir unavailable: {err}"))?
-                    .join("scheduled_tasks"),
-            )?);
-            app.manage(bots::Bots::load(
-                app.path()
-                    .app_data_dir()
-                    .map_err(|err| format!("app_data_dir unavailable: {err}"))?
-                    .join("bots"),
-            )?);
-            app.manage(chat::media_station::MediaStation::default());
-            app.manage(connectors::OAuthFlows::default());
+            install_runtime(&host, settings, usage_dir);
             app.manage(voice_codex::VoiceCodexService::default());
-            app.manage(app_mcp::KivioServer::default());
-            match chat::orchestration_queue::OrchestrationQueue::load(
-                &app.path().app_data_dir()?.join("orchestration"),
-            ) {
-                Ok(queue) => { app.manage(queue); }
-                Err(error) => eprintln!("Failed to load orchestration queue: {error}"),
+            install_host_work(&host, &app_data_dir, desktop_ownership_guard.as_ref())?;
+            if let Some(guard) = desktop_ownership_guard {
+                install_host_services(&host, &app_data_dir, guard, "desktop")?;
+            } else if let Some(client) = reused_daemon_bootstrap {
+                // Client state only. Opening a second gateway also opens the owner's
+                // shell database and reaps its relay worker ledger.
+                app.manage(client);
+                app.manage(chat::draft_journal::RecoveryFailures::default());
             }
-
-            // 崩溃残留的中断草稿日志:按每个 message_id 的最后一行合并回会话文件后删除。
-            // setup 返回前完成草稿恢复，确保 UI run 不与日志恢复/删除并发。
-            // 必须放在 ConversationRepository manage 之后：恢复路径要取仓库状态，
-            // 曾在 manage 之前 spawn，有草稿残留且调度赶巧时直接 state() panic、启动即崩。
-            {
-                let handle = app.handle().clone();
-                // Recovery only awaits filesystem/repository work, never the UI event loop.
-                let failures = tauri::async_runtime::block_on(
-                    chat::draft_journal::recover_orphan_drafts(&handle),
-                )
-                .map_err(std::io::Error::other)?;
-                app.manage(failures);
-                tauri::async_runtime::spawn(async move {
-                    if let Err(error) = chat::goal::pause_unfinished_after_restart(&handle).await {
-                        eprintln!("Failed to pause unfinished Goals after restart: {error}");
-                    }
-                });
-            }
-            // Dock 的 workspace 文件监听服务（文件树 / Git 面板的秒级刷新源）。
-            app.manage(std::sync::Arc::new(dock::watch::WorkspaceWatchService::new(
-                app.handle().clone(),
-            )));
-            // Dock 终端面板的 PTY 会话登记表（会话 drop 时兜底 kill 子进程）。
-            app.manage(std::sync::Arc::new(dock::terminal::TerminalService::new(
-                app.handle().clone(),
-            )));
-
-            crate::chat::sub_agent::delivery::install(app.handle());
 
             if let Err(err) = register_hotkeys(&app.handle()) {
                 eprintln!(
@@ -456,14 +449,10 @@ pub fn run() {
             if let Err(err) = desktop_pet::initialize(&app.handle()) {
                 eprintln!("Failed to initialize desktop pet: {err}");
             }
-            crate::automation::spawn_scheduler(app.handle().clone());
-            crate::scheduled_tasks::spawn_scheduler(app.handle().clone());
-            crate::bots::tidy_up::spawn_scheduler(app.handle().clone());
-            if let Some(queue) = app.try_state::<chat::orchestration_queue::OrchestrationQueue>() {
-                queue.resume(app.handle());
-                app.state::<app_mcp::KivioServer>().resume_developer(app.handle());
+            if !reusing_local_daemon {
+                start_host_workers(&host);
+                crate::remote_web::install(&host);
             }
-            crate::bots::peer::spawn_delivery_worker(app.handle().clone());
             if let Err(err) = setup_tray(&app.handle()) {
                 eprintln!("Failed to setup tray: {err}");
             }
@@ -471,11 +460,11 @@ pub fn run() {
             // 启动后 5s 静默检查更新（settings.auto_check_update 控制）
             // 发现新版 → emit "update-available" 事件，前端 Settings 打开时会展示提示
             // 失败 / 限流 / 网络问题全部静默，不打扰用户
-            let app_handle = app.handle().clone();
+            let app_handle = host.clone();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 // 启动竞态加固：若 AppState 尚未 manage（异常早期），直接跳过本次更新检查。
-                let Some(state) = app_handle.try_state::<AppState>() else {
+                let Some(state) = host::Manager::try_state::<AppState>(&app_handle) else {
                     return;
                 };
                 if !state.settings_read().auto_check_update {
@@ -487,63 +476,46 @@ pub fn run() {
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false)
                     {
-                        let _ = app_handle.emit("update-available", value);
+                        let _ = host::Emitter::emit(&app_handle, "update-available", value);
                     }
                 }
             });
 
-            // MCP 持久连接空闲回收 + HTTP 保活：每 60s 扫描连接池。stdio 空闲会话
-            // Drop 杀子进程；活着的 HTTP 会话不收，改发 ping（失败则按握手配置重连，
-            // 含 OAuth 刷新）。
-            {
-                let app_handle = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    let mut ticker = tokio::time::interval(Duration::from_secs(60));
-                    loop {
-                        ticker.tick().await;
-                        // 启动竞态加固：AppState 可能尚未 manage（极早期 tick），跳过本轮，60s 后再试。
-                        let Some(state) = app_handle.try_state::<AppState>() else {
-                            continue;
-                        };
-                        let idle_timeout = state.mcp_idle_timeout();
-                        let evicted = state.mcp_reap_idle(idle_timeout).await;
-                        for (server_id, _) in evicted {
-                            let _ = app_handle.emit(
-                                "mcp-server-state",
-                                serde_json::json!({
-                                    "serverId": server_id,
-                                    "state": { "kind": "disconnected" },
-                                }),
-                            );
-                        }
-                        state.mcp_keepalive_http(Some(&app_handle)).await;
-                    }
-                });
-            }
-
             // 无头测试通道（probe）——仅 debug 构建。轮询 <app_data>/chat_probe/request.json，
             // 走与聊天窗口相同的生成路径并把结果写 result.json，供自动化真实验证工具调用。
             #[cfg(debug_assertions)]
-            {
+            if !reusing_local_daemon {
                 let app_handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    crate::chat::probe::run_probe_watcher(app_handle).await;
+                    crate::chat::probe::run_probe_watcher(app_handle.into()).await;
                 });
             }
 
             // MCP connects when generation discovers tools or the user explicitly
             // enables/tests a server. Tray startup must not launch tool processes.
 
-            // 手动启动默认打开聊天窗口；自启 / 「启动后最小化到托盘」则只留托盘常驻。
-            if !skip_chat_on_launch {
-                let app_handle = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                    if let Err(err) = open_chat_window(&app_handle) {
-                        eprintln!("Failed to open chat on launch: {err}");
+            // An explicit plugin link supersedes launch-to-tray. Keep the
+            // normal delayed opener from resetting the plugin page to chat.
+            let app_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let mut initial = true;
+                loop {
+                    let link = plugin_link_rx.borrow_and_update().clone();
+                    let opened = match link {
+                        Some(link) => shortcuts::open_plugin_details(&app_handle, &link),
+                        None if initial && !skip_chat_on_launch => open_chat_window(&app_handle),
+                        None => Ok(()),
+                    };
+                    if let Err(err) = opened {
+                        eprintln!("Failed to open desktop window: {err}");
                     }
-                });
-            }
+                    initial = false;
+                    if plugin_link_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            });
             #[cfg(target_os = "macos")]
             macos_hang_watchdog::start(app.handle());
             Ok(())
@@ -671,6 +643,9 @@ pub fn run() {
             chat::commands::catalog::chat_get_conversations,
             chat::commands::catalog::chat_get_conversation_summaries,
             app_mcp::peers::kivio_peer_settings,
+            peer_handoff::kivio_peer_client_pairing,
+            peer_handoff::kivio_peer_thread_relay,
+            peer_handoff::kivio_peer_handoff,
             chat::commands::interaction::chat_list_background_tasks,
             chat::commands::interaction::chat_clear_finished_background_tasks,
             chat::commands::interaction::chat_stop_external_background_task,
@@ -698,6 +673,8 @@ pub fn run() {
             chat::commands::catalog::chat_update_assistant,
             chat::commands::catalog::chat_duplicate_assistant,
             chat::commands::catalog::chat_delete_assistant,
+            chat::commands::catalog::device_pending_interactions,
+            chat::commands::catalog::device_project_identities,
             chat::commands::catalog::chat_get_projects,
             chat::commands::catalog::chat_reorder_projects,
             chat::commands::catalog::chat_get_conversation_pins,
@@ -769,6 +746,8 @@ pub fn run() {
             chat::workspace_board::workspace_board_update_items,
             chat::workspace_board::workspace_board_create_workspace,
             chat::commands::prompt_optimize::chat_optimize_prompt,
+            chat::commands::side_ask::chat_side_ask_stream,
+            chat::commands::side_ask::chat_side_ask_cancel,
             chat::commands::mutations::chat_bulk_update_conversations,
             chat::commands::mutations::chat_bulk_delete_conversations,
             chat::commands::reasoning::chat_thinking_capabilities_for_model,
@@ -844,6 +823,7 @@ pub fn run() {
             connectors::connector_oauth_connect,
             connectors::connector_oauth_cancel,
             market::market_snapshot,
+            market::market_refresh,
             market::market_install,
             market::market_uninstall,
             market::market_set_enabled,
@@ -943,6 +923,7 @@ pub fn run() {
             dock::fs::dock_open_in_editor,
             dock::fs::dock_available_editors,
             dock::git::dock_git_status,
+            dock::git::dock_project_repositories,
             dock::git::dock_git_snapshot,
             dock::git::dock_git_diff,
             dock::git::dock_git_log,
@@ -966,6 +947,8 @@ pub fn run() {
             dock::git::dock_git_add_to_gitignore,
             dock::pull_requests::dock_pr_list,
             dock::pull_requests::dock_pr_links,
+            app_mcp::developer::dock_pr_watch,
+            html_render::live::dock_project_preview,
             dock::pull_requests::dock_pr_detail,
             dock::pull_requests::dock_pr_checkout,
             dock::pull_requests::dock_pr_create,
@@ -973,10 +956,24 @@ pub fn run() {
             html_render::live::dock_preview_control,
             dock::watch::dock_workspace_watch_set,
             dock::terminal::dock_terminal_create,
+            dock::terminal::dock_terminal_read,
             dock::terminal::dock_terminal_write,
             dock::terminal::dock_terminal_resize,
             dock::terminal::dock_terminal_close,
             bots::commands::bots_get_snapshot,
+            bots::commands::bots_transfer_return,
+            bots::commands::bots_transfer_host,
+            chat::inbox::device_notifications,
+            chat::inbox::device_notifications_read,
+            automation::notify::show_device_notification,
+            bots::commands::bots_get_usage,
+            bots::commands::bots_list_pages,
+            bots::commands::bots_open_page_preview,
+            bots::commands::bots_open_page_in_browser,
+            bots::commands::bots_delete_page,
+            bots::commands::bots_vault_list,
+            bots::commands::bots_vault_upsert,
+            bots::commands::bots_vault_delete,
             bots::commands::bots_get_peer_request,
             bots::commands::bot_dm_contacts,
             bots::commands::bot_dm_receiving_topics,
@@ -1001,99 +998,80 @@ pub fn run() {
             bots::commands::bots_list_memory_history,
             bots::commands::bots_undo_memory_change,
             bots::commands::bots_run_tidy_up_now,
+            im::commands::im_snapshot,
+            im::commands::im_create_channel,
+            im::commands::im_update_channel,
+            im::commands::im_delete_channel,
+            im::commands::im_reconnect_channel,
+            im::commands::im_test_channel,
+            im::commands::im_approve_pairing,
+            im::commands::im_reject_pairing,
+            im::commands::im_remove_allowed_sender,
+            im::commands::im_start_wechat_qr,
+            im::commands::im_poll_wechat_qr,
+            im::commands::im_start_feishu_qr,
+            im::commands::im_poll_feishu_qr,
+            im::commands::im_start_qq_qr,
+            im::commands::im_poll_qq_qr,
+            remote_web::commands::remote_web_snapshot,
+            remote_web::commands::remote_web_update_config,
+            remote_web::commands::remote_web_create_pairing,
+            remote_web::commands::remote_web_copy_master_token,
+            remote_web::commands::remote_web_revoke_session,
+            remote_web::commands::remote_web_reset_master_token,
+            kivio_link::commands::kivio_client_store_read,
+            kivio_link::commands::kivio_client_store_write,
+            kivio_link::commands::kivio_primary_local_info,
+            kivio_link::commands::kivio_primary_local_proof,
+            kivio_link::commands::kivio_link_host_snapshot,
+            kivio_link::commands::kivio_link_host_update,
+            kivio_link::commands::kivio_link_approve_device,
+            kivio_link::commands::kivio_link_revoke_device,
+            kivio_link::commands::kivio_ssh_environments_list,
+            kivio_link::commands::kivio_ssh_environment_connect,
+            kivio_link::commands::kivio_ssh_environment_disconnect,
+            kivio_link::commands::kivio_preview_tunnels_list,
+            kivio_link::commands::kivio_preview_tunnel_open,
+            kivio_link::commands::kivio_preview_tunnel_close,
+            kivio_link::commands::host_resources_snapshot,
+            kivio_link::commands::remote_sign_asset_url,
         ];
             handler(invoke)
         })
         .build(context)
         .expect("error while building tauri application")
-        .run(|app_handle, event| match event {
+        .run(move |app_handle, event| match event {
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Opened { urls } => {
+                if let [url] = urls.as_slice() {
+                    if let Some(link) = PluginLink::parse(url.as_str()) {
+                        plugin_links.send_replace(Some(link));
+                    }
+                }
+            }
             tauri::RunEvent::ExitRequested { api, code, .. } => {
                 if code.is_none() {
                     api.prevent_exit();
                 } else {
                     // 真正退出：同步排干 MCP 连接池，杀掉所有持久子进程，避免孤儿进程。
-                    let state: State<AppState> = app_handle.state();
                     let voice: State<voice_codex::VoiceCodexService> = app_handle.state();
                     if tauri::async_runtime::block_on(voice.shutdown()).is_err() {
                         eprintln!("Voice cleanup has not completed; keeping the application alive.");
                         api.prevent_exit();
                         return;
                     }
-                    tauri::async_runtime::block_on(extensions::shutdown());
-                    // 自动化先于 MCP：运行中的图可能正跑 agent loop（依赖 MCP/供应商）或
-                    // 命令节点（Child 靠 kill_on_drop 收尸）。先标记取消、限时等收尾，
-                    // 此时运行时还活着，select! 的取消分支才来得及 drop 掉 Child。
-                    let cancelled = crate::automation::cancel_all_runs(app_handle);
-                    if cancelled > 0 {
-                        // 同上：timeout 必须在 async 块里构造。
-                        let finished = tauri::async_runtime::block_on(async {
-                            tokio::time::timeout(
-                                std::time::Duration::from_secs(3),
-                                crate::automation::wait_runs_finished(app_handle),
-                            )
-                            .await
-                        });
-                        if finished.is_err() {
-                            eprintln!("Automation runs did not finish in time on exit.");
-                        }
-                    }
-                    // 带超时：一个卡在握手里的 server 会占着会话锁不放，没有这层
-                    // 上限的话退出钩子会永久阻塞在主线程上 —— 表现是「点关闭没反应、
-                    // 进程不退」，连带其余所有 MCP 子进程全留在系统里。
-                    //
-                    // ⚠️ `timeout(..)` **必须在 async 块里构造**，不能当参数传给 block_on。
-                    // 参数在进入运行时之前就求值了，而 `tokio::time::Sleep` 构造时就要求时间
-                    // 驱动在场，否则 panic「there is no reactor running」。这条 panic 会让
-                    // 下面整段退出清理（外部 CLI 会话 / 后台命令进程组 / 插件预览）全部不执行
-                    // —— 表现是每次退出漏一批孤儿子进程，外加退出码 101。
-                    let drained = tauri::async_runtime::block_on(async {
-                        tokio::time::timeout(
-                            std::time::Duration::from_secs(3),
-                            state.mcp_disconnect_all(),
-                        )
-                        .await
-                    });
-                    if drained.is_err() {
-                        // 超时说明某个会话锁拿不到（多半卡在握手里）。优雅关停这条路已经走不通，
-                        // 按 pid 杀进程树兜底 —— 否则那句「falling back to process kill」就是空话，
-                        // stdio 子进程（及它自己拉起的孙子）会留在系统里。
-                        let killed = state.kill_mcp_children_now();
-                        eprintln!(
-                            "MCP disconnect timed out on exit; killed {killed} stdio child process tree(s)."
-                        );
-                    }
-                    // 外部 CLI 会话：必须**同步**等它们关完。只 clear 掉 sender 是不够的
-                    // —— actor 要等下一次被 poll 才会走 close()，而运行时马上就随进程走了，
-                    // `kill_on_drop` 也因此不会触发（Child 在那个永不 drop 的帧里）。
-                    // 结果是每次退出留下一批 CLI 进程，各自还挂着自己拉起的 MCP 子进程。
-                    // 同上：timeout 必须在 async 块里构造。
-                    let closed = tauri::async_runtime::block_on(async {
-                        tokio::time::timeout(
-                            std::time::Duration::from_secs(3),
-                            state.external_live_sessions().close_all(),
-                        )
-                        .await
-                    });
-                    if closed.is_err() {
-                        eprintln!("External CLI sessions did not close in time on exit.");
-                    }
-                    app_handle.state::<app_mcp::KivioServer>().shutdown();
-                    // 杀掉所有跟踪中的后台 run_command 进程组（跨 turn 存活，只在这里或
-                    // 显式 kill_background 才清理），删除其 per-job 日志，避免孤儿进程/文件。
-                    tauri::async_runtime::block_on(state.lsp.shutdown());
-                    let killed = state.background_commands_handle().kill_all();
-                    if killed > 0 {
-                        eprintln!("Killed {killed} background command process group(s) on exit.");
-                    }
+                    shutdown_host_workers(&app_handle.clone().into());
                     #[cfg(target_os = "macos")]
-                    state.macos_ocr.shutdown();
-                    // OfficeCLI live preview (`officecli watch`) 等插件附属进程
+                    app_handle.state::<AppState>().macos_ocr.shutdown();
                     crate::plugins::stop_all_previews();
                 }
             }
             // 桌宠只在最终退出时拆掉。ExitRequested 在用户关窗（code 为空）
             // 和子进程清理未完成时都会 prevent_exit，那种路径进程还活着。
             tauri::RunEvent::Exit => {
+                let host = host::AppHandle::from(app_handle.clone());
+                crate::im::shutdown(&host);
+                drop(crate::remote_web::shutdown(&host));
                 desktop_pet::shutdown(app_handle);
             }
             #[cfg(target_os = "macos")]

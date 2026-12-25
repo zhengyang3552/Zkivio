@@ -1049,6 +1049,9 @@ mod tests {
     async fn codex_retry_reuses_the_same_credit_and_key_after_an_unconfirmed_reset() {
         use std::{fs, os::unix::fs::PermissionsExt};
 
+        if !crate::external_agents::in_isolated_cli_test() {
+            return;
+        }
         let fixture = tempfile::tempdir().unwrap();
         let cwd = fixture.path();
         let bin = cwd.join("codex-fixture");

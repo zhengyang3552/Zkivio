@@ -22,9 +22,9 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use crate::host::{AppHandle, Manager};
 use kivio_agent_sdk::agent::{EntryId, SessionHistory, SessionSnapshot};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager};
 
 use super::storage;
 use super::types::{ChatMessage, ToolCallStatus};
@@ -514,6 +514,7 @@ mod tests {
             active_skill_id: None,
             run_entry: None,
             stream_outcome: Some("interrupted".to_string()),
+            external_possibly_sent: None,
             usage: None,
             anchor_usage: None,
             cache_pair_input: None,
@@ -651,11 +652,7 @@ mod tests {
         const DIRECTORY: &str = "KIVIO_TEST_COMPACTION_WRITER";
         if let Some(root) = std::env::var_os(DIRECTORY) {
             let root = PathBuf::from(root);
-            let mut context = tauri::test::mock_context(tauri::test::noop_assets());
-            context.config_mut().app.app_directories_override = Some(
-                tauri::utils::config::AppDirectoriesOverride::Root(root.clone()),
-            );
-            let app = tauri::test::mock_builder().build(context).unwrap();
+            let app = crate::host::AppHandle::new(root.clone());
             let mut conversation: Conversation = serde_json::from_value(serde_json::json!({
                 "id":"conv_checkpoint", "title":"fixture", "provider_id":"provider", "model":"model",
                 "created_at":1, "updated_at":1, "messages":[
@@ -698,7 +695,7 @@ mod tests {
                 "token_estimate_after":4,"created_at":4,"provider_id":"summary-provider","model":"summary-model"
             })).unwrap();
             let mut journal = stream_journal::StreamJournal::new(
-                app.handle(),
+                &app,
                 &conversation,
                 protocol::empty_run_snapshot("conv_checkpoint", "run", "msg_reply", 0, None),
                 |_| {},

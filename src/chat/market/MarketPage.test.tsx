@@ -8,6 +8,8 @@ import { claudeMarketplaceIcon, pluginAction } from './marketModel'
 import { marketApi, marketplaceApi, type Marketplace, type MarketPlugin, type MarketSnapshot } from '../../api/market'
 import { listen } from '@tauri-apps/api/event'
 import { packageApi, type PluginPackage } from '../../api/pluginPackages'
+import { api } from '../../api/tauri'
+import { invokeOnEnvironment } from '../../environment-runtime/public/index'
 import { confirmDialog } from '../../components/dialogQueue'
 import { open } from '@tauri-apps/plugin-dialog'
 
@@ -16,9 +18,18 @@ vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn() }))
 vi.mock('../../api/settingsCache', () => ({ refreshSettings: vi.fn() }))
 vi.mock('../../components/dialogQueue', () => ({ confirmDialog: vi.fn().mockResolvedValue(true) }))
 
-vi.mock('../../api/market', () => ({
+const devices = vi.hoisted(() => ({ ids: [] as string[] }))
+vi.mock('../../environment-runtime/public/index', () => ({
+  useEnvironmentRuntimeSnapshot: () => ({
+    entries: devices.ids.map(id => ({ enabled: true, target: { environmentId: id, label: id } })),
+    primaryLocalEnvironmentId: devices.ids[0] ?? null,
+  }),
+  invokeOnEnvironment: vi.fn(),
+}))
+vi.mock('../../api/market', async importOriginal => ({
+  ...await importOriginal<typeof import('../../api/market')>(),
   MARKET_CHANGED_EVENT: 'kivio-market-changed',
-  marketApi: { snapshot: vi.fn(), install: vi.fn(), uninstall: vi.fn(), setEnabled: vi.fn() },
+  marketApi: { refresh: vi.fn(), snapshot: vi.fn(), install: vi.fn(), uninstall: vi.fn(), setEnabled: vi.fn() },
   marketplaceApi: { describe: vi.fn(), list: vi.fn(), add: vi.fn(), refresh: vi.fn(), remove: vi.fn(), install: vi.fn() },
 }))
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(() => Promise.resolve(() => {})) }))
@@ -50,8 +61,10 @@ function notifyMarketChange() {
 }
 
 beforeEach(() => {
+  devices.ids = []
   resetMarketWindow()
   vi.resetAllMocks()
+  vi.mocked(marketApi.refresh).mockRejectedValue(new Error('Offline'))
   const details = { author: null, version: null, homepage: null, license: null, groups: [], diagnostics: [] }
   vi.mocked(packageApi.describe).mockResolvedValue(details)
   vi.mocked(marketplaceApi.describe).mockResolvedValue(details)
@@ -80,6 +93,125 @@ describe('pluginAction', () => {
 })
 
 describe('MarketPage', () => {
+  it('recovers a new website listing in place without installing or switching devices', async () => {
+    devices.ids = ['Local', 'Remote']
+    vi.mocked(marketApi.snapshot).mockResolvedValue({ categories: [], plugins: [] })
+    render(<MarketPage selectedId="feishu-cli" onSelectId={vi.fn()} onUse={vi.fn()} onSkillsChanged={vi.fn()} />)
+    await screen.findByText('未能更新插件目录，请检查网络后重试。')
+    vi.mocked(marketApi.refresh).mockResolvedValue(snapshot(plugin()))
+    fireEvent.click(screen.getByRole('button', { name: '检查更新' }))
+    expect(await screen.findByRole('heading', { name: '飞书 CLI' })).toBeVisible()
+    expect(screen.getByRole('button', { name: '安装' })).toBeEnabled()
+    expect(marketApi.install).not.toHaveBeenCalled()
+    expect(invokeOnEnvironment).not.toHaveBeenCalled()
+  })
+
+  it('keeps the local catalog offline, throttles automatic checks and accepts an explicit retry', async () => {
+    vi.mocked(marketApi.snapshot).mockResolvedValue(snapshot(plugin()))
+    render(<MarketPage onUse={vi.fn()} onSkillsChanged={vi.fn()} />)
+    await screen.findByText('检查失败 · 使用本地目录')
+    expect(screen.getByRole('button', { name: '安装' })).toBeEnabled()
+    fireEvent.focus(window)
+    await act(async () => {})
+    expect(marketApi.refresh).toHaveBeenCalledTimes(1)
+    vi.mocked(marketApi.refresh).mockResolvedValue({
+      ...snapshot(plugin()),
+      registry: { sequence: 9, commit: '1'.repeat(40), publishedAt: '2026-12-14T12:00:00Z' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: '检查更新' }))
+    expect(await screen.findByText('市场版本 #9')).toBeVisible()
+    expect(marketApi.refresh).toHaveBeenCalledTimes(2)
+    expect(marketApi.install).not.toHaveBeenCalled()
+    expect(marketApi.setEnabled).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByText('飞书 CLI'))
+    fireEvent.click(await screen.findByRole('button', { name: 'GitHub' }))
+    expect(api.openExternal).toHaveBeenCalledWith(`https://github.com/kivio-app/kivio-plugins/tree/${'1'.repeat(40)}/plugins/feishu-cli`)
+  })
+
+  it('filters by publisher, opens the contribution guide and does not install incompatible versions', async () => {
+    const community = plugin()
+    Object.assign(community.manifest, { id: 'community', name: '社区工具', channel: 'community', minHostVersion: '5.0.0', compatible: false })
+    vi.mocked(marketApi.snapshot).mockResolvedValue({ ...snapshot(plugin()), plugins: [plugin(), community] })
+    render(<MarketPage onUse={vi.fn()} onSkillsChanged={vi.fn()} />)
+    await screen.findByText('社区工具')
+    fireEvent.click(screen.getByRole('button', { name: '添加' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: '贡献插件' }))
+    expect(api.openExternal).toHaveBeenCalledWith('https://github.com/kivio-app/kivio-plugins')
+    fireEvent.click(screen.getByRole('tab', { name: '官方' }))
+    expect(screen.queryByText('社区工具')).not.toBeInTheDocument()
+    fireEvent.keyDown(screen.getByRole('tab', { name: '官方' }), { key: 'ArrowRight' })
+    expect(screen.getByRole('tab', { name: '社区' })).toHaveAttribute('aria-selected', 'true')
+    expect(screen.queryByText('飞书 CLI')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '版本要求' }))
+    expect(await screen.findByText(/此版本需要 Kivio 5.0.0/)).toBeVisible()
+    expect(screen.queryByRole('button', { name: '安装' })).not.toBeInTheDocument()
+    expect(marketApi.install).not.toHaveBeenCalled()
+  })
+
+  it('updates without launching the plugin or changing its disabled state', async () => {
+    const before = plugin({ status: 'ready', enabled: false, error: null, installedVersion: '1.0.0', updateAvailable: true })
+    Object.assign(before.manifest, { channel: 'community', version: '1.1.0', minHostVersion: '4.0.7', compatible: true })
+    const after = plugin({ status: 'ready', enabled: false, error: null, installedVersion: '1.1.0', updateAvailable: false })
+    after.manifest = before.manifest
+    const onUse = vi.fn()
+    vi.mocked(marketApi.snapshot).mockResolvedValue(snapshot(before))
+    vi.mocked(marketApi.install).mockResolvedValue(snapshot(after))
+    render(<MarketPage onUse={onUse} onSkillsChanged={vi.fn()} />)
+    fireEvent.click(await screen.findByRole('button', { name: '飞书 CLI' }))
+    expect(await screen.findByText('1.0.0')).toBeVisible()
+    expect(screen.getByText('1.1.0')).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: '更新' }))
+    await waitFor(() => expect(screen.queryByRole('button', { name: '更新' })).not.toBeInTheDocument())
+    expect(marketApi.install).toHaveBeenCalledWith('feishu-cli')
+    expect(marketApi.setEnabled).not.toHaveBeenCalled()
+    expect(screen.getByRole('button', { name: '加载并使用' })).toBeEnabled()
+    expect(onUse).not.toHaveBeenCalled()
+  })
+
+  it('scopes remote installs and ignores late responses from a different device', async () => {
+    devices.ids = ['Laptop', 'Studio']
+    const pending = deferred<MarketSnapshot>()
+    const local = plugin()
+    local.manifest.name = 'Laptop tool'
+    vi.mocked(marketApi.snapshot).mockResolvedValue(snapshot(local))
+    vi.mocked(marketApi.refresh).mockReturnValue(pending.promise)
+    const remote = plugin()
+    remote.manifest.name = 'Studio tool'
+    remote.manifest.compatible = true
+    const installed = { ...remote, local: { status: 'ready' as const, enabled: true, error: null } }
+    vi.mocked(invokeOnEnvironment).mockImplementation(async (_id, cmd) => snapshot(cmd === 'market_install' ? installed : remote))
+    render(<MarketPage onUse={vi.fn()} onSkillsChanged={vi.fn()} />)
+    await screen.findByText('Laptop tool')
+    fireEvent.click(screen.getByRole('button', { name: '插件安装设备' }))
+    fireEvent.click(await screen.findByRole('option', { name: 'Studio' }))
+    await screen.findByText('Studio tool')
+    await act(async () => { pending.resolve(snapshot(local)) })
+    expect(screen.queryByText('Laptop tool')).not.toBeInTheDocument()
+    expect(screen.queryByRole('tab', { name: '个人' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '安装' }))
+    await screen.findByRole('button', { name: 'Studio tool' })
+    expect(invokeOnEnvironment).toHaveBeenCalledWith('Studio', 'market_install', { id: 'feishu-cli' })
+    expect(marketApi.install).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Studio tool' }))
+    await screen.findByRole('heading', { name: 'Studio tool' })
+    expect(screen.queryByRole('button', { name: '使用' })).not.toBeInTheDocument()
+  })
+
+  it('keeps older devices browse-only and never falls back to a local install', async () => {
+    devices.ids = ['Laptop', 'Older']
+    vi.mocked(marketApi.snapshot).mockResolvedValue(snapshot(plugin()))
+    vi.mocked(invokeOnEnvironment).mockResolvedValue(snapshot(plugin()))
+    render(<MarketPage onUse={vi.fn()} onSkillsChanged={vi.fn()} />)
+    fireEvent.click(await screen.findByRole('button', { name: '插件安装设备' }))
+    fireEvent.click(await screen.findByRole('option', { name: 'Older' }))
+    await screen.findByText('旧版设备 · 只读')
+    fireEvent.click(screen.getByText('飞书 CLI'))
+    expect(await screen.findByText(/请更新「Older」上的 Kivio/)).toBeVisible()
+    expect(screen.queryByRole('button', { name: '安装' })).not.toBeInTheDocument()
+    expect(invokeOnEnvironment).toHaveBeenCalledTimes(1)
+    expect(marketApi.install).not.toHaveBeenCalled()
+  })
+
   it('reuses a fresh inventory on focus and re-entry and picks up changes received while closed', async () => {
     vi.mocked(marketApi.snapshot).mockResolvedValue(snapshot(plugin()))
     const first = render(<MarketPage onUse={vi.fn()} onSkillsChanged={vi.fn()} />)

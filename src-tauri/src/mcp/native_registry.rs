@@ -19,8 +19,8 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 
+use crate::host::{AppHandle, Manager};
 use serde_json::Value;
-use tauri::{AppHandle, Manager};
 
 use crate::chat::tools::{call_typed, ArgumentPolicy, ToolTimeout};
 use crate::native_tools::{
@@ -832,6 +832,20 @@ pub static NATIVE_TOOLS: &[NativeToolEntry] = &[
     },
     NativeToolEntry {
         load_mode: ToolLoadMode::OnDemand,
+        name: crate::chat::orchestration::PENDING_REQUEST_TOOL_NAME,
+        def: crate::chat::orchestration::native_pending_request_definition,
+        enabled: |_, _, _| false,
+        parallel_safe: false,
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
+        bypasses_approval: true,
+        read_only: false,
+        read_only_actions: &["list", "read"],
+        requires_session_consent: false,
+        call: NativeToolCall::Conversation(crate::chat::orchestration::call_native_pending_request),
+    },
+    NativeToolEntry {
+        load_mode: ToolLoadMode::OnDemand,
         name: crate::chat::orchestration::SUBMIT_OUTPUT_TOOL_NAME,
         def: crate::chat::orchestration::native_submit_output_definition,
         enabled: |_, _, _| false,
@@ -1446,8 +1460,7 @@ pub(crate) fn search_knowledge<'a>(
         let Some(conversation_id) = conversation_id else {
             return Err("Knowledge search requires a conversation.".to_string());
         };
-        let conversation = crate::chat::storage::load_conversation(app, conversation_id)?;
-        let kb_ids = conversation.knowledge_base_ids;
+        let kb_ids = crate::bots::effective_knowledge_base_ids_for_id(app, conversation_id)?;
         if kb_ids.is_empty() {
             return Ok(text_tool_result(
                 "No knowledge base is attached to this conversation. Ask the user to attach one before searching.".to_string(),
@@ -1729,6 +1742,8 @@ fn call_run_command(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
             ctx.arguments,
             Some(ctx.state),
             owner.as_deref(),
+            ctx.native_ctx
+                .map_or(&[], |context| context.vault_environment),
         )
         .await?;
         outcome.workspace_busy_at_start = workspace_busy_at_start;
@@ -1991,16 +2006,9 @@ mod tests {
         use serde_json::json;
 
         let directory = tempfile::tempdir().unwrap();
-        let mut context = tauri::generate_context!();
-        context.config_mut().identifier = directory.path().to_string_lossy().into_owned();
-        context.config_mut().app.windows.clear();
-        let application = tauri::Builder::default()
-            .any_thread()
-            .manage(crate::state::test_app_state())
-            .build(context)
-            .unwrap();
-        let app = application.handle();
-        tauri::async_runtime::block_on(async {
+        let app = &crate::host::AppHandle::new(directory.path().to_path_buf());
+        app.manage(crate::state::test_app_state());
+        crate::host::async_runtime::block_on(async {
             let state = app.state::<AppState>();
             let bash = native_run_command_tool();
             let output = native_bash_output_tool();
@@ -2119,6 +2127,7 @@ mod tests {
             "kivio_thread_send",
             "kivio_thread_wait",
             "kivio_thread_interrupt",
+            "kivio_pending_request",
             "kivio_submit_output",
             "bot_items",
             "bot_memory_forget",
@@ -2451,6 +2460,7 @@ mod tests {
         "kivio_thread_send",
         "kivio_thread_wait",
         "kivio_thread_interrupt",
+        "kivio_pending_request",
         "kivio_submit_output",
         "bot_items",
         "bot_memory_forget",
@@ -2534,6 +2544,7 @@ mod tests {
                 "wait",
                 "task_status",
                 "kivio_thread_wait",
+                "kivio_pending_request",
                 "kivio_submit_output",
                 "bot_items",
                 "bot_memory_forget",

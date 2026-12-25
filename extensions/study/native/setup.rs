@@ -1,6 +1,7 @@
 //! Study component installation owns its disk state and the background job.
 //! Downloads are isolated from the user's Python and existing PDF2zh installations.
 use crate::extension_sdk::NoConsoleWindow;
+use crate::host::{AppHandle, Manager};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -11,7 +12,6 @@ use std::{
     sync::Mutex,
     time::Duration,
 };
-use tauri::{AppHandle, Manager};
 
 pub(super) mod pandoc;
 
@@ -19,7 +19,7 @@ const PDF2ZH: &str = "2.9.0";
 const UV: &str = "0.13.1";
 const INSTALL_REVISION: &str = "pdf2zh-next-2.9.0-babeldoc-0.6.2-bitstring-4.3.1";
 static JOB: Mutex<Option<Progress>> = Mutex::new(None);
-static TASK: Mutex<Option<tauri::async_runtime::JoinHandle<()>>> = Mutex::new(None);
+static TASK: Mutex<Option<crate::host::async_runtime::JoinHandle<()>>> = Mutex::new(None);
 
 /// Abort and drop the process tree before the desktop runtime exits.
 pub async fn shutdown() {
@@ -139,14 +139,14 @@ fn progress(phase: &str, step: u8) {
     *JOB.lock().unwrap_or_else(|e| e.into_inner()) = Some(Progress::new("pdf2zh", phase, step));
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn reading_setup_status(app: AppHandle) -> Result<Status, String> {
     let _lease = crate::extension_sdk::command_lease("study").await?;
     snapshot(&root(&app)?)
 }
 
 /// Saving an unselected component never uninstalls existing files.
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn reading_setup_save(
     app: AppHandle,
     pdf2zh: bool,
@@ -179,7 +179,7 @@ pub async fn reading_setup_save(
     snapshot(&dir)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn reading_setup_start(app: AppHandle, repair: Option<bool>) -> Result<Status, String> {
     let _lease = crate::extension_sdk::command_lease("study").await?;
     let dir = root(&app)?;
@@ -211,7 +211,7 @@ pub async fn reading_setup_start(app: AppHandle, repair: Option<bool>) -> Result
         }
     }
     let task_dir = dir.clone();
-    let task = tauri::async_runtime::spawn(async move {
+    let task = crate::host::async_runtime::spawn(async move {
         let result = async {
             if need_pdf2zh {
                 install_pdf2zh(&task_dir).await?;

@@ -3,7 +3,37 @@ use super::*;
 
 struct ConversationIndexCacheEntry {
     index: ConversationIndex,
+    positions: HashMap<String, usize>,
     needs_persist: bool,
+}
+
+impl ConversationIndexCacheEntry {
+    fn new(index: ConversationIndex, needs_persist: bool) -> Self {
+        let positions = index
+            .conversations
+            .iter()
+            .enumerate()
+            .map(|(pos, row)| (row.id.clone(), pos))
+            .collect();
+        Self {
+            index,
+            positions,
+            needs_persist,
+        }
+    }
+
+    fn select(&self, ids: &HashSet<String>) -> Vec<ConversationListItem> {
+        let mut positions: Vec<_> = ids
+            .iter()
+            .filter_map(|id| self.positions.get(id).copied())
+            .collect();
+        // Preserve the index order expected by existing sidebar callers.
+        positions.sort_unstable();
+        positions
+            .into_iter()
+            .map(|i| self.index.conversations[i].clone())
+            .collect()
+    }
 }
 
 fn conversation_index_cache() -> &'static Mutex<HashMap<PathBuf, ConversationIndexCacheEntry>> {
@@ -17,12 +47,8 @@ pub(super) fn verified_legacy_revision(path: &Path, source: &str) -> Option<u64>
     let cache = conversation_index_cache()
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let row = cache
-        .get(path.parent()?)?
-        .index
-        .conversations
-        .iter()
-        .find(|row| row.id == id)?;
+    let entry = cache.get(path.parent()?)?;
+    let row = &entry.index.conversations[*entry.positions.get(id)?];
     row.legacy_header
         .as_ref()
         .filter(|header| header.source == source)?;
@@ -37,19 +63,14 @@ pub(super) fn forget_index_cache(dir: &Path) {
 }
 
 fn remember_conversation_index_cache(dir: PathBuf, index: ConversationIndex, needs_persist: bool) {
+    let entry = ConversationIndexCacheEntry::new(index, needs_persist);
     conversation_index_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(
-            dir,
-            ConversationIndexCacheEntry {
-                index,
-                needs_persist,
-            },
-        );
+        .insert(dir, entry);
 }
 
-pub(crate) fn conversation_index_needs_persist(app: &AppHandle) -> bool {
+pub(crate) fn conversation_index_needs_persist(app: &dyn ChatDataRoot) -> bool {
     let Ok(dir) = conversations_dir(app) else {
         return false;
     };
@@ -61,7 +82,7 @@ pub(crate) fn conversation_index_needs_persist(app: &AppHandle) -> bool {
 }
 
 /// 把内存里补齐的索引写回 `index.json`。调用方必须持有 `index_lock`。
-pub(crate) fn persist_healed_conversation_index(app: &AppHandle) -> Result<(), String> {
+pub(crate) fn persist_healed_conversation_index(app: &dyn ChatDataRoot) -> Result<(), String> {
     if !conversation_index_needs_persist(app) {
         return Ok(());
     }
@@ -69,23 +90,35 @@ pub(crate) fn persist_healed_conversation_index(app: &AppHandle) -> Result<(), S
     save_index(app, &index)
 }
 
-pub(crate) fn load_index_or_scan(app: &AppHandle) -> Result<ConversationIndex, String> {
-    let dir = conversations_dir(app)?;
+pub(crate) fn load_index_or_scan(app: &dyn ChatDataRoot) -> Result<ConversationIndex, String> {
+    with_cached_index(&conversations_dir(app)?, |entry| entry.index.clone())
+}
+
+pub(crate) fn index_rows_by_id(
+    app: &dyn ChatDataRoot,
+    ids: &HashSet<String>,
+) -> Result<Vec<ConversationListItem>, String> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    with_cached_index(&conversations_dir(app)?, |entry| entry.select(ids))
+}
+
+fn with_cached_index<T>(
+    dir: &Path,
+    read: impl FnOnce(&ConversationIndexCacheEntry) -> T,
+) -> Result<T, String> {
     let mut cache = conversation_index_cache()
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(entry) = cache.get(&dir) {
-        return Ok(entry.index.clone());
+        .unwrap_or_else(|p| p.into_inner());
+    if let Some(entry) = cache.get(dir) {
+        return Ok(read(entry));
     }
-    let (index, needs_persist) = load_index_or_scan_in_dir(&dir)?;
-    cache.insert(
-        dir,
-        ConversationIndexCacheEntry {
-            index: index.clone(),
-            needs_persist,
-        },
-    );
-    Ok(index)
+    let (index, needs_persist) = load_index_or_scan_in_dir(dir)?;
+    let entry = ConversationIndexCacheEntry::new(index, needs_persist);
+    let result = read(&entry);
+    cache.insert(dir.to_owned(), entry);
+    Ok(result)
 }
 
 /// Reconcile only when the in-process index is cold. Existing rows need a
@@ -134,7 +167,7 @@ pub(super) fn load_index_or_scan_in_dir(dir: &Path) -> Result<(ConversationIndex
 /// Called under the index publication lock. A concurrent save or delete can replace
 /// a file while background verification is reading its old inode.
 pub(crate) fn publish_verified_legacy_rows(
-    app: &AppHandle,
+    app: &dyn ChatDataRoot,
     rows: Vec<ConversationListItem>,
 ) -> Result<bool, String> {
     let dir = conversations_dir(app)?;
@@ -194,7 +227,7 @@ pub(crate) fn conversation_file_ids_in_dir(dir: &Path) -> Result<Vec<String>, St
 }
 
 /// 加载对话索引
-pub fn load_index(app: &AppHandle) -> Result<ConversationIndex, String> {
+pub fn load_index(app: &dyn ChatDataRoot) -> Result<ConversationIndex, String> {
     load_index_in_dir(&conversations_dir(app)?)
 }
 
@@ -209,7 +242,7 @@ pub(super) fn load_index_in_dir(dir: &Path) -> Result<ConversationIndex, String>
 }
 
 /// 保存对话索引
-pub(crate) fn save_index(app: &AppHandle, index: &ConversationIndex) -> Result<(), String> {
+pub(crate) fn save_index(app: &dyn ChatDataRoot, index: &ConversationIndex) -> Result<(), String> {
     let path = index_file_path(app)?;
     let content = serde_json::to_string(index).map_err(|e| format!("serialize index: {e}"))?;
     let result = atomic_write(&path, &content, "index");
@@ -219,4 +252,100 @@ pub(crate) fn save_index(app: &AppHandle, index: &ConversationIndex) -> Result<(
         remember_conversation_index_cache(dir.to_path_buf(), index.clone(), result.is_err());
     }
     result
+}
+
+#[cfg(test)]
+mod selected_rows_tests {
+    use super::*;
+
+    fn history(count: usize) -> ConversationIndex {
+        let row: ConversationListItem = serde_json::from_value(serde_json::json!({
+            "id": "conv_0", "title": "Review a change", "preview": "x".repeat(100),
+            "provider_id": "provider", "model": "model", "message_count": 10,
+            "created_at": 1, "updated_at": 1
+        }))
+        .unwrap();
+        ConversationIndex {
+            conversations: (0..count)
+                .map(|i| ConversationListItem {
+                    id: format!("conv_{i}"),
+                    updated_at: ((i * 7919) % count) as i64,
+                    ..row.clone()
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn targeted_reads_follow_published_index_order_across_replacement_and_eviction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let ids = HashSet::from([
+            "conv_7".to_string(),
+            "conv_0".to_string(),
+            "conv_missing".to_string(),
+        ]);
+        let read = || {
+            with_cached_index(path, |entry| {
+                entry
+                    .select(&ids)
+                    .into_iter()
+                    .map(|r| r.id)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap()
+        };
+        let mut index = history(10);
+        remember_conversation_index_cache(path.to_owned(), index.clone(), false);
+        assert_eq!(read(), ["conv_0", "conv_7"]);
+        index.conversations.reverse();
+        remember_conversation_index_cache(path.to_owned(), index, true);
+        assert_eq!(read(), ["conv_7", "conv_0"]);
+        forget_index_cache(path);
+        assert!(read().is_empty());
+        forget_index_cache(path);
+        assert!(with_cached_index(&path.join("missing"), |entry| entry.select(&ids)).is_err());
+    }
+
+    // Run each case in a new process under /usr/bin/time -l for peak RSS.
+    // This isolates warm summary selection and encoding, excluding transport.
+    #[test]
+    #[ignore = "manual warm-index microbenchmark"]
+    fn measure_summary_selection() {
+        let count: usize = std::env::var("KIVIO_HISTORY").unwrap().parse().unwrap();
+        let dirty: usize = std::env::var("KIVIO_DIRTY").unwrap().parse().unwrap();
+        let indexed = std::env::var("KIVIO_LOOKUP").unwrap() == "indexed";
+        let ids: HashSet<_> = (0..dirty)
+            .map(|i| format!("conv_{}", count - 1 - i))
+            .collect();
+        let index = history(count);
+        let (cache, old) = if indexed {
+            (Some(ConversationIndexCacheEntry::new(index, false)), None)
+        } else {
+            (None, Some(index))
+        };
+        let mut samples = Vec::new();
+        let mut bytes = 0;
+        for n in 0..35 {
+            let start = std::time::Instant::now();
+            let selected = if let Some(cache) = &cache {
+                cache.select(&ids)
+            } else {
+                let mut rows = old.as_ref().unwrap().conversations.clone();
+                rows.sort_by_key(|r| std::cmp::Reverse(r.updated_at));
+                rows.retain(|row| ids.contains(&row.id));
+                rows
+            };
+            assert_eq!(selected.len(), dirty);
+            bytes = std::hint::black_box(serde_json::to_vec(&selected).unwrap()).len();
+            if n >= 5 {
+                samples.push(start.elapsed().as_nanos());
+            }
+        }
+        samples.sort_unstable();
+        println!(
+            "history={count} dirty={dirty} indexed={indexed} median_ns={} p95_ns={} bytes={bytes}",
+            samples[15], samples[28]
+        );
+    }
 }

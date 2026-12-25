@@ -16,12 +16,12 @@ use std::fs;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use crate::host::{AppHandle, Manager};
 use chrono::Timelike;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Manager};
 
 use crate::chat::model::{
     generate_request_from_openai_messages, generate_via_stream_collect, GenerateOptions,
@@ -610,7 +610,7 @@ pub fn should_auto_run_tidy_up(
 }
 
 pub fn spawn_scheduler(app: AppHandle) {
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         // Initial startup recovery of any crash-interrupted `owed` item mail
         super::items::drain_owed_item_mail(&app).await;
 

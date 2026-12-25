@@ -1,9 +1,9 @@
 //! Work-conversation consultations and silent item notes. Bot-to-Bot messages use direct messaging.
 
+use crate::host::{AppHandle, Emitter, Manager};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Emitter, Manager};
 use uuid::Uuid;
 
 use crate::chat::orchestration::BOT_EVENT_OWNER;
@@ -30,6 +30,10 @@ fn is_automation_handoff_origin(origin: &str) -> bool {
         .is_some_and(|(automation_id, run_id)| {
             !automation_id.is_empty() && Uuid::parse_str(run_id).is_ok()
         })
+}
+
+fn external_origin(id: &str) -> bool {
+    is_automation_handoff_origin(id) || super::remote::is_origin(id)
 }
 
 fn new_message_id() -> String {
@@ -102,7 +106,7 @@ pub struct AdmittedPeerDelivery {
     pub formatted_prompt: String,
 }
 
-fn admit_peer_send(
+pub(super) fn admit_peer_send(
     store: &BotStore,
     args: &PeerSendArgs,
 ) -> Result<Result<AdmittedPeerDelivery, PeerSendReceipt>, String> {
@@ -218,7 +222,7 @@ fn admit_peer_send(
             )
             .optional()
             .map_err(|error| format!("check duplicate send_key: {error}"))?;
-        if duplicate.is_some() {
+        if duplicate.is_some() && !super::remote::is_origin(&args.from_conversation_id) {
             return Ok((String::new(), 0, duplicate));
         }
 
@@ -314,7 +318,7 @@ fn admit_peer_send(
     }))
 }
 
-fn record_peer_request(
+pub(super) fn record_peer_request(
     store: &BotStore,
     message_id: &str,
     from_conversation_id: &str,
@@ -325,7 +329,7 @@ fn record_peer_request(
         "{}\n\n协作请求 ID：{message_id}。移交任务或需要多轮处理的问题：调用 bot_send(action=reply, request_id=该 ID, reply_kind=accepted|progress|needs_input|completed|failed, body=正文)。接手和进度静默更新；需要补充、完成或失败会回传。简单问题可直接回答。",
         admitted.formatted_prompt,
     );
-    OrchestrationQueue::validate_submission(&prompt, None)?;
+    OrchestrationQueue::validate_peer_submission(&prompt, message_id)?;
     store.with_conn(|conn| {
         let tx = conn.transaction().map_err(|error| error.to_string())?;
         tx.execute(
@@ -355,14 +359,103 @@ fn record_peer_request(
     })
 }
 
+// CI deduplication lasts for the lifetime of the request, including after delivery.
+// Ordinary peer messages keep their short duplicate window.
+pub(crate) fn ci_request(store: &BotStore, key: &str) -> Result<Option<String>, String> {
+    store.with_conn(|conn| {
+        conn.query_row(
+            "SELECT message_id FROM bot_work_requests WHERE send_key GLOB 'ci:*' AND send_key = ?1",
+            [key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())
+    })
+}
+
+pub(crate) async fn dispatch_ci(
+    app: &AppHandle,
+    key: &str,
+    bot: &str,
+    source: &str,
+    subject: String,
+    body: String,
+) -> Result<(), String> {
+    let bots = super::try_service(app).ok_or("Bots unavailable")?;
+    let args = PeerSendArgs {
+        from_bot_id: None,
+        from_label: Some("GitHub CI".into()),
+        from_conversation_id: source.into(),
+        triggering_message_id: None,
+        to_target: bot.into(),
+        purpose: "question".into(),
+        subject,
+        body,
+        destination: SendDestination::Home,
+    };
+    dispatch(app, &bots.store, args, Some(key)).await?;
+    Ok(())
+}
+
+// The queue can sit behind a busy Bot for hours. Revalidate after it becomes idle,
+// including on restored queues. Replies must not wake a different workspace either.
+pub(crate) async fn check_ci_delivery(
+    app: &AppHandle,
+    message: &str,
+) -> Result<Option<String>, String> {
+    if !message.starts_with(PEER_MESSAGE_PREFIX) {
+        return Ok(None);
+    }
+    let bots = super::try_service(app).ok_or("Bots unavailable")?;
+    let ci: Option<(String, bool)> = bots.store.with_conn(|conn| {
+        conn.query_row(
+            "SELECT r.send_key, m.kind = 'request' FROM bot_peer_mail m
+         JOIN bot_work_requests r ON m.request_id = r.message_id
+         WHERE m.message_id = ?1 AND r.send_key GLOB 'ci:*'",
+            [message],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|error| error.to_string())
+    })?;
+    if let Some((key, request)) = ci {
+        return crate::app_mcp::developer::verify_ci_delivery(app, &key, request).await;
+    }
+    Ok(None)
+}
+
 pub(crate) async fn dispatch_peer_send(
     app: &AppHandle,
     store: &BotStore,
     args: PeerSendArgs,
 ) -> Result<PeerSendReceipt, String> {
+    dispatch(app, store, args, None).await
+}
+
+async fn dispatch(
+    app: &AppHandle,
+    store: &BotStore,
+    args: PeerSendArgs,
+    ci_key: Option<&str>,
+) -> Result<PeerSendReceipt, String> {
     let bots = super::service(app);
     let _send = bots.peer_send_lock.lock().await;
-    let admitted = match admit_peer_send(store, &args)? {
+    if let Some(key) = ci_key {
+        let bot = store.get_bot(&args.to_target)?;
+        if let Some(id) = ci_request(store, key)? {
+            return Ok(PeerSendReceipt {
+                receipt_kind: "work_request",
+                status: "deduplicated",
+                to_bot_id: bot.id,
+                to_bot_name: bot.name,
+                purpose: args.purpose,
+                target_conversation_id: None,
+                message_id: Some(id),
+                note: "CI request already recorded".into(),
+            });
+        }
+    }
+    let mut admitted = match admit_peer_send(store, &args)? {
         Ok(admitted) => admitted,
         Err(receipt) => return Ok(receipt),
     };
@@ -370,6 +463,12 @@ pub(crate) async fn dispatch_peer_send(
         return Err("协作队列不可用".into());
     }
 
+    if let Some(key) = ci_key {
+        if admitted.to_bot_id != args.to_target {
+            return Err("CI bot identity changed".into());
+        }
+        admitted.send_key = key.into();
+    }
     let target_conversation_id = routing::resolve_destination(
         app,
         store,
@@ -443,7 +542,7 @@ pub(crate) fn build_work_reply_receipt(
         .flatten()
         .map(|(id, label)| (Some(id), label))
         .unwrap_or((None, None));
-    let target_conv_id = target_conv_id.filter(|id| !is_automation_handoff_origin(id));
+    let target_conv_id = target_conv_id.filter(|id| !external_origin(id));
     let target_title = target_conv_id
         .as_deref()
         .and_then(|id| crate::chat::storage::load_conversation(app, id).ok())
@@ -565,8 +664,8 @@ pub fn record_peer_reply(
             return Err("只有收到请求的 Bot 对话可以回复".into());
         }
         let kind_name = kind.as_str();
-        let automation = is_automation_handoff_origin(&origin.sender_chat);
-        let needs_chat_delivery = !automation && !kind.is_silent();
+        let external = external_origin(&origin.sender_chat);
+        let needs_chat_delivery = !external && !kind.is_silent();
         let payload = if !needs_chat_delivery {
             body.to_owned()
         } else {
@@ -604,7 +703,7 @@ pub fn record_peer_reply(
             params![message_id, request_id, responder_chat, origin.sender_chat, kind_name, payload,
                 if needs_chat_delivery { "pending" } else { "delivered" }],
         ).map_err(|error| error.to_string())?;
-        if automation && matches!(kind, PeerReplyKind::Completed | PeerReplyKind::Failed) {
+        if external && matches!(kind, PeerReplyKind::Completed | PeerReplyKind::Failed) {
             tx.execute(
                 "UPDATE bot_requests SET awaiting = 0, outcome = 'answered' WHERE message_id = ?1",
                 [request_id],
@@ -638,7 +737,7 @@ pub(crate) fn automation_handoff_status(
     request_status(store, request_id, Some(origin))
 }
 
-fn request_status(
+pub(super) fn request_status(
     store: &BotStore,
     request_id: &str,
     origin: Option<&str>,
@@ -666,7 +765,7 @@ fn request_status(
                 let automation = is_automation_handoff_origin(&source);
                 let (phase, detail) = match (delivery.as_str(), reply_kind.as_deref(), reply_delivery.as_deref()) {
                     (_, Some(kind @ ("completed" | "failed" | "needs_input")), Some("delivered"))
-                        if automation => (kind, reply_body),
+                        if automation || (origin.is_some() && super::remote::is_origin(&source)) => (kind, reply_body),
                     (_, Some("completed"), Some("delivered")) => ("completed", None),
                     ("failed", _, _) => ("failed", request_error),
                     (_, _, Some("failed")) => ("reply_failed", reply_error),
@@ -817,21 +916,24 @@ fn finish_mail(store: &BotStore, mail: &PendingMail, error: Option<&str>) -> Res
 }
 
 fn finish_request_turn(store: &BotStore, mail: &PendingMail, text: &str) -> Result<(), String> {
-    let is_simple_question = store.with_conn(|conn| {
+    let auto_reply = store.with_conn(|conn| {
         conn.query_row(
-            "SELECT purpose = 'question' AND awaiting = 1 AND NOT EXISTS (
+            "SELECT (purpose = 'question' OR ?2) AND awaiting = 1 AND NOT EXISTS (
                  SELECT 1 FROM bot_peer_mail WHERE request_id = ?1 AND kind <> 'request'
              ) FROM bot_requests WHERE message_id = ?1",
-            [&mail.request_id],
+            params![
+                mail.request_id,
+                super::remote::is_remote_message(&mail.request_id)
+            ],
             |row| row.get::<_, bool>(0),
         )
         .map_err(|error| error.to_string())
     })?;
-    if is_simple_question {
+    if auto_reply {
         if super::connector::should_suppress_outbound_reply(text) {
             return fail_mail(store, mail, "接收方本轮没有可回传的答复");
         }
-        let body = automatic_reply_body(text);
+        let body = automatic_reply_body(text, super::remote::is_remote_message(&mail.request_id));
         record_peer_reply(
             store,
             &mail.request_id,
@@ -844,12 +946,16 @@ fn finish_request_turn(store: &BotStore, mail: &PendingMail, text: &str) -> Resu
     finish_mail(store, mail, None)
 }
 
-fn automatic_reply_body(text: &str) -> String {
+fn automatic_reply_body(text: &str, remote: bool) -> String {
     let text = text.trim();
     let end = text.floor_char_boundary(text.len().min(12 * 1024));
     let mut body: String = text[..end].chars().take(7900).collect();
     if body.len() < text.len() {
-        body.push_str("\n\n［完整答复见来源对话］");
+        body.push_str(if remote {
+            "\n\n［答复已截断，全文见接收方 Bot 的原话题］"
+        } else {
+            "\n\n［完整答复见来源对话］"
+        });
     }
     body
 }
@@ -956,7 +1062,7 @@ async fn advance_mail(
 
 fn fail_mail(store: &BotStore, mail: &PendingMail, reason: &str) -> Result<(), String> {
     if mail.kind == "request" {
-        let body = automatic_reply_body(reason);
+        let body = automatic_reply_body(reason, super::remote::is_remote_message(&mail.request_id));
         if let Err(error) = record_peer_reply(
             store,
             &mail.request_id,
@@ -993,7 +1099,8 @@ fn defer_mail(
 }
 
 pub fn spawn_delivery_worker(app: AppHandle) {
-    tauri::async_runtime::spawn(async move {
+    super::remote::watch_replies(app.clone());
+    crate::host::async_runtime::spawn(async move {
         let Some(bots) = super::try_service(&app) else {
             return;
         };
@@ -1097,6 +1204,51 @@ mod tests {
         store.delete_bot(&sender.id).unwrap();
         assert!(pending_mail(&store).unwrap().is_empty());
         assert!(peer_request_status(&store, "retired").unwrap().is_none());
+    }
+
+    #[test]
+    fn long_remote_reply_preserves_utf8_and_points_to_the_complete_answer() {
+        let body = automatic_reply_body(&"任务".repeat(6000), true);
+        assert!(body.ends_with("［答复已截断，全文见接收方 Bot 的原话题］"));
+        assert!(body.chars().count() <= 8000);
+        assert_eq!(automatic_reply_body("完整", true), "完整");
+    }
+
+    #[test]
+    fn remote_cancelled_turn_stays_failed_across_restart_and_is_scoped_to_its_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || BotStore::open(dir.path().to_path_buf()).unwrap();
+        let store = open();
+        let (bot, _) = store
+            .create_bot(BotCreateInput {
+                name: "Receiver".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let origin = format!("remote_bot:{}", "a".repeat(64));
+        let args = PeerSendArgs {
+            from_bot_id: None,
+            from_label: None,
+            from_conversation_id: origin.clone(),
+            triggering_message_id: None,
+            to_target: bot.id,
+            purpose: "handoff".into(),
+            subject: "Transfer".into(),
+            body: "Check the result".into(),
+            destination: SendDestination::Home,
+        };
+        let delivery = admit_peer_send(&store, &args).unwrap().unwrap();
+        let id = "msg_peer_12345678-1234-8123-8123-123456789abc";
+        record_peer_request(&store, id, &origin, "home", &delivery).unwrap();
+        let mail = pending_mail(&store).unwrap().pop().unwrap();
+        fail_mail(&store, &mail, "Run cancelled").unwrap();
+        drop(store);
+        let store = open();
+        let status = request_status(&store, id, Some(&origin)).unwrap().unwrap();
+        assert_eq!(status.phase, "failed");
+        assert_eq!(status.detail.as_deref(), Some("Run cancelled"));
+        assert!(request_status(&store, id, Some("other")).unwrap().is_none());
+        assert!(pending_mail(&store).unwrap().is_empty());
     }
 
     #[test]

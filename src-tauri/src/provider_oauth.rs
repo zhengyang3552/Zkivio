@@ -194,6 +194,16 @@ fn common_headers(request: reqwest::RequestBuilder, provider: &str) -> reqwest::
         request
     }
 }
+// Only a desktop process owning the data directory may migrate pre-JSON credentials.
+// A packaged `kivio up` uses the same binary but must never access the OS credential store.
+#[cfg(feature = "desktop")]
+static DESKTOP_LEGACY_MIGRATION: OnceLock<()> = OnceLock::new();
+
+#[cfg(feature = "desktop")]
+pub(crate) fn enable_desktop_legacy_migration(_desktop: &tauri::AppHandle) {
+    let _ = DESKTOP_LEGACY_MIGRATION.set(());
+}
+
 fn device_id() -> &'static str {
     static ID: OnceLock<String> = OnceLock::new();
     ID.get_or_init(|| {
@@ -207,14 +217,17 @@ fn device_id() -> &'static str {
                 return saved;
             }
         }
-        let saved = keyring::Entry::new(crate::app_data::oauth_service(), "device-id")
-            .ok()
+        #[cfg(not(feature = "desktop"))]
+        let saved = id;
+        #[cfg(feature = "desktop")]
+        let saved = DESKTOP_LEGACY_MIGRATION
+            .get()
+            .and_then(|_| keyring::Entry::new(crate::app_data::oauth_service(), "device-id").ok())
             .and_then(|entry| entry.get_password().ok())
             .unwrap_or(id);
-        if std::fs::create_dir_all(&root).is_ok() {
-            if let Ok(json) = serde_json::to_string(&saved) {
-                let _ = crate::chat::storage::atomic_write(&path, &json, "OAuth device ID");
-            }
+        if crate::kivio_link::storage::ensure_private_dir(&root).is_ok() {
+            let _ =
+                crate::kivio_link::storage::write_private_json(&path, &saved, "OAuth device ID");
         }
         saved
     })
@@ -296,16 +309,19 @@ fn tokens_from(value: &Value, provider: &str, old_refresh: &str) -> Result<Token
         chatgpt: None,
     })
 }
+#[cfg(feature = "desktop")]
 fn entry(id: &str) -> Result<keyring::Entry, String> {
     uuid::Uuid::parse_str(id).map_err(|_| "Invalid OAuth credential reference".to_string())?;
     keyring::Entry::new(crate::app_data::oauth_service(), id)
         .map_err(|_| "System credential store is unavailable".into())
 }
 #[derive(Serialize, Deserialize)]
+#[cfg(any(feature = "desktop", test))]
 struct CredentialManifest {
     version: String,
     chunks: usize,
 }
+#[cfg(feature = "desktop")]
 fn chunk_entry(id: &str, version: &str, index: usize) -> Result<keyring::Entry, String> {
     uuid::Uuid::parse_str(version).map_err(|_| "Invalid credential version".to_string())?;
     keyring::Entry::new(
@@ -314,6 +330,7 @@ fn chunk_entry(id: &str, version: &str, index: usize) -> Result<keyring::Entry, 
     )
     .map_err(|_| "System credential store is unavailable".into())
 }
+#[cfg(feature = "desktop")]
 fn manifest(id: &str) -> Result<CredentialManifest, String> {
     let data = entry(id)?.get_secret().map_err(|error| match error {
         keyring::Error::NoEntry => "OAuth session is missing; sign in again".to_string(),
@@ -326,6 +343,7 @@ fn manifest(id: &str) -> Result<CredentialManifest, String> {
     }
     Ok(m)
 }
+#[cfg(feature = "desktop")]
 fn delete_chunks(id: &str, m: &CredentialManifest) {
     for i in 0..m.chunks {
         if let Ok(e) = chunk_entry(id, &m.version, i) {
@@ -405,6 +423,7 @@ fn read_tokens_in(root: &std::path::Path, id: &str) -> Result<Tokens, String> {
     serde_json::from_reader(std::io::BufReader::new(file))
         .map_err(|_| "OAuth session is invalid; sign in again".into())
 }
+#[cfg(feature = "desktop")]
 fn read_legacy_tokens(id: &str) -> Result<(Tokens, CredentialManifest), String> {
     let m = manifest(id)?;
     let mut data = Vec::new();
@@ -419,6 +438,7 @@ fn read_legacy_tokens(id: &str) -> Result<(Tokens, CredentialManifest), String> 
         serde_json::from_slice(&data).map_err(|_| "OAuth session is invalid; sign in again")?;
     Ok((tokens, m))
 }
+#[cfg(any(feature = "desktop", test))]
 fn read_or_migrate_tokens_in(
     root: &std::path::Path,
     id: &str,
@@ -441,26 +461,27 @@ fn read_or_migrate_tokens_in(
     }
 }
 fn read_tokens(id: &str) -> Result<Tokens, String> {
-    if id.starts_with(chatgpt::CREDENTIAL_PREFIX) {
-        return read_tokens_in(&credential_root()?, id);
+    #[cfg(feature = "desktop")]
+    if DESKTOP_LEGACY_MIGRATION.get().is_some() && !id.starts_with(chatgpt::CREDENTIAL_PREFIX) {
+        return read_or_migrate_tokens_in(
+            &credential_root()?,
+            id,
+            || read_legacy_tokens(id),
+            |previous| {
+                if entry(id)
+                    .and_then(|entry| {
+                        entry
+                            .delete_credential()
+                            .map_err(|_| "Cannot remove legacy credential".into())
+                    })
+                    .is_ok()
+                {
+                    delete_chunks(id, previous);
+                }
+            },
+        );
     }
-    read_or_migrate_tokens_in(
-        &credential_root()?,
-        id,
-        || read_legacy_tokens(id),
-        |previous| {
-            if entry(id)
-                .and_then(|entry| {
-                    entry
-                        .delete_credential()
-                        .map_err(|_| "Cannot remove legacy credential".into())
-                })
-                .is_ok()
-            {
-                delete_chunks(id, previous);
-            }
-        },
-    )
+    read_tokens_in(&credential_root()?, id)
 }
 
 pub(crate) fn export_credentials(settings: &crate::settings::Settings) -> Result<Value, String> {
@@ -554,9 +575,9 @@ pub(crate) fn discard_imported_credentials(ids: &[String]) {
     }
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn provider_oauth_start(
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
     credential_id: Option<String>,
     provider: String,
     proxy_mode: ProviderProxyMode,
@@ -653,7 +674,7 @@ pub async fn provider_oauth_start(
     })
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn provider_oauth_poll(login_id: String) -> Result<PollResult, String> {
     if let Some(result) = chatgpt::poll(&login_id).await {
         return result;
@@ -774,14 +795,14 @@ pub async fn provider_oauth_poll(login_id: String) -> Result<PollResult, String>
     })
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn provider_oauth_cancel(login_id: String) {
     chatgpt::cancel(&login_id).await;
     antigravity::cancel(&login_id).await;
     pending().lock().await.remove(&login_id);
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn provider_oauth_disconnect(
     credential_id: String,
     proxy_mode: ProviderProxyMode,
@@ -803,11 +824,14 @@ pub async fn provider_oauth_disconnect(
         Err(_) => return Err("Cannot remove OAuth credential JSON".into()),
     }
     // Best-effort cleanup of a pre-migration entry; JSON-only installations need no keyring.
-    if let Ok(previous) = manifest(&credential_id) {
-        entry(&credential_id)?
-            .delete_credential()
-            .map_err(|_| "Cannot remove legacy OAuth session")?;
-        delete_chunks(&credential_id, &previous);
+    #[cfg(feature = "desktop")]
+    if DESKTOP_LEGACY_MIGRATION.get().is_some() {
+        if let Ok(previous) = manifest(&credential_id) {
+            entry(&credential_id)?
+                .delete_credential()
+                .map_err(|_| "Cannot remove legacy OAuth session")?;
+            delete_chunks(&credential_id, &previous);
+        }
     }
     Ok(None)
 }

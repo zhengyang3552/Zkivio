@@ -1,3 +1,6 @@
+import { insertTextIntoComposer } from '../composerInsert'
+import { Input } from '../../settings/public/controls'
+import { isEmbeddedDock, useDockCapabilities } from './useDockCapabilities'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ExternalLink, RefreshCw, X } from 'lucide-react'
 import { ErrorNotice } from '../../components/AppNotice'
@@ -7,10 +10,65 @@ import { i18n, type I18n, type Lang } from '../../components/i18n'
 import { useTauriEvent } from '../hooks/useTauriEvent'
 import { previewApi, type PreviewFrame } from './previewApi'
 
-export function PreviewPanel({ conversationId, lang }: { conversationId: string | null; lang: Lang }) {
+export function PreviewPanel({ conversationId, lang, workdir = '', previewUrl }: {
+  conversationId: string | null; lang: Lang; workdir?: string; previewUrl?: string
+}) {
   const t = i18n[lang]
-  if (!conversationId) return <p className="p-4 text-xs text-neutral-500">{t.dockPreviewEmpty}</p>
-  return <PreviewSessions key={conversationId} conversationId={conversationId} t={t} />
+  if (!conversationId) return <p className="p-4 text-xs text-muted-foreground">{t.dockPreviewEmpty}</p>
+  const local = isEmbeddedDock()
+  return <>
+    {workdir && <ProjectPreview key={JSON.stringify([conversationId, workdir])}
+      conversationId={conversationId} workdir={workdir} initialUrl={previewUrl} lang={lang} />}
+    {local && <PreviewSessions key={conversationId} conversationId={conversationId} t={t} />}
+  </>
+}
+
+function ProjectPreview({ conversationId, workdir, initialUrl, lang }: {
+  conversationId: string; workdir: string; initialUrl?: string; lang: Lang
+}) {
+  const zh = lang === 'zh'
+  const [typedUrl, setUrl] = useState<string>()
+  const url = typedUrl ?? initialUrl ?? ''
+  const [frame, setFrame] = useState<Awaited<ReturnType<typeof previewApi.capture>>>()
+  const [pending, setPending] = useState(false)
+  const { terminal, loading } = useDockCapabilities(workdir)
+  const label = zh ? '开发服务器地址' : 'Development server address'
+  const capture = async () => {
+    if (pending || !url.trim() || !terminal) return
+    setUrl(url)
+    setPending(true)
+    setFrame(undefined)
+    try {
+      setFrame(await previewApi.capture(workdir, conversationId, url.trim()))
+    } catch (err) {
+      if (!(err instanceof DOMException && err.name === 'AbortError')) notifyError(String(err))
+    } finally {
+      setPending(false)
+    }
+  }
+  return (
+    <section className="custom-scrollbar min-h-0 overflow-y-auto border-b border-border p-3" aria-label={label}>
+      <form className="flex items-center gap-1" onSubmit={event => { event.preventDefault(); void capture() }}>
+        <div className="min-w-0 flex-1"><Input aria-label={label} value={url} disabled={pending} placeholder="http://localhost:3000"
+          onChange={next => { setFrame(undefined); setUrl(next) }} /></div>
+        <Button size="sm" type="submit" disabled={!terminal || pending || !url.trim()}>
+          {pending ? i18n[lang].dockPreviewLoading : zh ? '采集预览' : 'Capture'}
+        </Button>
+      </form>
+      <p className="mt-1 text-xs text-muted-foreground">{!loading && !terminal ? i18n[lang].dockDevelopmentReadOnly
+        : zh ? '在项目所在设备上打开本地地址。选择元素可带回对话。' : 'Captured on the project host. Pick an element to add it to chat.'}</p>
+      {frame && <>
+        <img className="mt-2 w-full rounded-md" src={frame.src} alt={i18n[lang].dockPreviewScreen} />
+        {frame.truncated && <p className="text-xs text-muted-foreground">{zh ? '长页面仅显示上半部分' : 'Long page clipped'}</p>}
+        <div className="mt-2 flex flex-wrap gap-1">
+          {frame.elements.map(({ role, name }, index) => <Button key={index} variant="ghost" size="sm"
+            title={role + ' · ' + name} onClick={() => insertTextIntoComposer([url.trim(), role, name].join(' · '))}>
+            <span className="max-w-48 truncate">{role} · {name}</span>
+          </Button>)}
+        </div>
+      </>}
+    </section>
+  )
 }
 
 function PreviewSessions({ conversationId, t }: { conversationId: string; t: I18n }) {

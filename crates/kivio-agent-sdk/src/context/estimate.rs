@@ -154,13 +154,35 @@ fn estimate_model_message_tokens(message: &ModelMessage) -> usize {
                     .sum(),
             ),
             MessagePart::ChatReasoning {
-                blocks, details, ..
+                blocks,
+                details,
+                reasoning_opaque,
+                extra_content,
+                tool_call_extras,
+                ..
             } => Some(estimate_tokens(
-                &serde_json::to_string(&(blocks, details)).unwrap_or_default(),
+                &serde_json::to_string(&(
+                    blocks,
+                    details,
+                    reasoning_opaque,
+                    extra_content,
+                    tool_call_extras,
+                ))
+                .unwrap_or_default(),
             )),
             _ => None,
         })
         .sum();
+    let has_native_reasoning_text = message.content.iter().any(|part| match part {
+        MessagePart::ReasoningItem { item, .. } => estimate_reasoning_item_tokens(item) != 0,
+        MessagePart::XaiOutput { items, .. } => items
+            .iter()
+            .any(|item| item["type"] == "reasoning" && estimate_reasoning_item_tokens(item) != 0),
+        MessagePart::ChatReasoning {
+            blocks, details, ..
+        } => !blocks.is_empty() || !details.is_empty(),
+        _ => false,
+    });
     let parts: usize = message
         .content
         .iter()
@@ -168,10 +190,10 @@ fn estimate_model_message_tokens(message: &ModelMessage) -> usize {
             MessagePart::Text { text } => estimate_tokens(text),
             MessagePart::AnthropicThinking { thinking, .. } => estimate_tokens(thinking),
             MessagePart::Reasoning { text } => {
-                if native_reasoning == 0 {
-                    estimate_tokens(text)
-                } else {
+                if has_native_reasoning_text {
                     0
+                } else {
+                    estimate_tokens(text)
                 }
             }
             MessagePart::ToolCall {

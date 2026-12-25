@@ -1,8 +1,9 @@
 //! Writing uses the saved reading library as its sole source of bibliographic truth.
 use super::{directory, list, ReadingDocument};
+use crate::host::AppHandle;
 use serde::Serialize;
 use std::io::Write;
-use tauri::AppHandle;
+#[cfg(feature = "desktop")]
 pub mod word;
 
 #[derive(Serialize)]
@@ -97,14 +98,14 @@ fn bibtex(docs: &[ReadingDocument]) -> String {
     }
     out
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn reading_export_bib(
     app: AppHandle,
     ids: Vec<String>,
     path: String,
 ) -> Result<(), String> {
     let _lease = crate::extension_sdk::command_lease("study").await?;
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let all = list(&directory(&app)?)?;
         let docs = ids
             .iter()

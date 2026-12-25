@@ -9,6 +9,15 @@ import {
   type SettingsMergeConflict,
 } from './rebaseSettingsDraft'
 import { stableStringify } from './utils'
+import type { ViewVersion } from '../api/clientPreferences'
+
+function alreadyApplied(previous: ViewVersion | null, next: ViewVersion) {
+  if (!previous || previous.epoch !== next.epoch) return false
+  if (previous.revision !== next.revision) return previous.revision > next.revision
+  if (!previous.client || !next.client) return previous.client === next.client
+  return previous.client.epoch === next.client.epoch && previous.client.revision >= next.client.revision
+}
+
 export interface SettingsCloseOptions {
   /** Ordinary close waits for flush; navigation can leave while saving continues. */
   waitForSave?: boolean
@@ -82,7 +91,7 @@ export class SettingsEditorController {
       this.pendingSnapshot = snapshot
       return
     }
-    if (this.version?.epoch === snapshot.version.epoch && this.version.revision >= snapshot.version.revision) return
+    if (alreadyApplied(this.version, snapshot.version)) return
     this.version = snapshot.version
     this.editor = this.editor
       ? receiveSettingsSnapshot(this.editor, snapshot.settings)
@@ -200,7 +209,7 @@ export class SettingsEditorController {
   }
 
   private acceptDirect(snapshot: SettingsSnapshot) {
-    if (this.version?.epoch === snapshot.version.epoch && this.version.revision >= snapshot.version.revision) return
+    if (alreadyApplied(this.version, snapshot.version)) return
     this.version = snapshot.version
     this.editor = this.editor
       ? receiveSettingsSnapshot(this.editor, snapshot.settings)

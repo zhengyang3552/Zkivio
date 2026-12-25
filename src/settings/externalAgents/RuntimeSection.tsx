@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { Eye, EyeOff, FolderOpen, FolderSearch, Plus, X } from 'lucide-react'
-import { open } from '@tauri-apps/plugin-dialog'
+import { open } from '../../api/environmentDialog'
 import { externalCliSettingsApi } from '../../api/externalCliSettings'
 import type { ExternalCliAgentConfig } from '../../api/tauri'
 import { notifyError } from '../../components/appNoticeStore'

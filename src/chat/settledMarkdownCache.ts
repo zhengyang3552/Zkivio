@@ -1,15 +1,22 @@
+import { parseMarkdownIntoBlocks } from 'streamdown'
 import { normalizeMarkdownForRender, preserveLocalMarkdownLinks } from './markdownUtils'
+import { normalizeCodexDirectivesForMarkdown } from './codexMarkdownDirectives'
 import { normalizeLegacyCliReport } from './cliCommandReportData'
 import { inlineArtifactReferenceLinks } from './artifactReferences'
-import { parseMarkdownHeadingOutline, type ParsedMarkdownHeading } from './markdownHeadingOutline'
+import {
+  parseMarkdownHeadingOutlineFromBlocks,
+  type ParsedMarkdownHeading,
+} from './markdownHeadingOutline'
 
 export type SettledMarkdownCacheEntry = {
   normalized: string
+  /** Top-level Markdown blocks split once and reused across virtual-row remounts. */
+  blocks?: string[]
   /** Filled on demand when the conversation timeline requests an outline. */
   outline?: ParsedMarkdownHeading[]
 }
 
-const MAX_ENTRIES = 96
+const MAX_ENTRIES = 512
 // Text is budgeted at two bytes per character; heading objects include estimated overhead.
 const MAX_BYTES = 4 * 1024 * 1024
 const sizes = new Map<string, number>()
@@ -65,19 +72,19 @@ function normalizeLegacyErrorDetails(content: string): string {
 export function buildMarkdownEntry(content: string): SettledMarkdownCacheEntry {
   return {
     normalized: preserveLocalMarkdownLinks(
-      normalizeMarkdownForRender(inlineArtifactReferenceLinks(normalizeLegacyCliReport(normalizeLegacyErrorDetails(content)))),
+      normalizeMarkdownForRender(inlineArtifactReferenceLinks(normalizeLegacyCliReport(normalizeLegacyErrorDetails(normalizeCodexDirectivesForMarkdown(content))))),
     ),
   }
 }
 
 export function getSettledMarkdownOutline(content: string): SettledMarkdownCacheEntry & { outline: ParsedMarkdownHeading[] } {
   const entry = getSettledMarkdownCacheEntry(content, () => buildMarkdownEntry(content))
-  const outline = entry.outline ?? parseMarkdownHeadingOutline(entry.normalized)
   if (!entry.outline) {
-    entry.outline = outline
+    const blocks = (entry.blocks ??= parseMarkdownIntoBlocks(entry.normalized))
+    entry.outline = parseMarkdownHeadingOutlineFromBlocks(blocks, entry.normalized)
     touch(content, entry)
   }
-  return { normalized: entry.normalized, outline }
+  return entry as SettledMarkdownCacheEntry & { outline: ParsedMarkdownHeading[] }
 }
 
 export function clearSettledMarkdownCache(): void {

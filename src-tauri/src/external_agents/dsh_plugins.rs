@@ -15,7 +15,9 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_yaml::Mapping;
+#[cfg(feature = "desktop")]
 use tauri::AppHandle;
+#[cfg(feature = "desktop")]
 use tauri_plugin_shell::ShellExt;
 use tokio::time::timeout;
 
@@ -772,6 +774,7 @@ async fn dump_kivio_config() -> Result<String, String> {
     Ok(stdout)
 }
 
+#[cfg(feature = "desktop")]
 fn open_settings_file(app: &AppHandle, path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|err| format!("创建 dsh 配置目录失败：{err}"))?;
@@ -791,7 +794,7 @@ fn open_settings_file(app: &AppHandle, path: &Path) -> Result<(), String> {
         .map_err(|err| format!("打开配置文件失败：{err}"))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn chat_dsh_plugin_settings_get() -> Result<DshPluginSettingsSnapshot, String> {
     let path = settings_path()?;
     let doc = SettingsDocument::open(&path)?;
@@ -860,7 +863,7 @@ fn save_plugin_patch(
     document.save(next)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn chat_dsh_plugin_settings_save(
     patch: DshPluginSettingsPatch,
 ) -> Result<DshPluginSettingsSnapshot, String> {
@@ -895,7 +898,7 @@ pub fn chat_dsh_plugin_settings_save(
     Ok(snapshot)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_dsh_plugin_inventory() -> Result<Vec<DshPluginEntry>, String> {
     let dump_result = dump_kivio_config().await;
     if let Ok(dump) = &dump_result {
@@ -912,6 +915,7 @@ pub async fn chat_dsh_plugin_inventory() -> Result<Vec<DshPluginEntry>, String> 
     }
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub fn chat_dsh_open_settings_file(app: AppHandle) -> Result<(), String> {
     let _agent = super::session::live::ResourceLease::acquire(vec!["agent:dsh".into()], true)?;
@@ -1322,12 +1326,12 @@ pub(crate) fn sync_kivio_model_capabilities_at(
     Ok(())
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn chat_dsh_native_provider_get(id: String) -> Result<DshNativeProviderDetail, String> {
     native_provider_detail_at(&settings_path()?, &credentials_path()?, id.trim())
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn chat_dsh_native_provider_delete(id: String) -> Result<(), String> {
     let _agent = super::session::live::ResourceLease::acquire(vec!["agent:dsh".into()], true)?;
     let path = settings_path()?;
@@ -1335,7 +1339,7 @@ pub fn chat_dsh_native_provider_delete(id: String) -> Result<(), String> {
     delete_native_provider_at(&path, id.trim())
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn chat_dsh_official_credential_status() -> Result<DshOfficialCredential, String> {
     let (configured, writable) = credential_status(&official_credential_ref());
     Ok(DshOfficialCredential {
@@ -1348,7 +1352,7 @@ pub(crate) fn official_deepseek_key_ready() -> bool {
     credential_status(&official_credential_ref()).0
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn chat_dsh_official_credential_save(api_key: String) -> Result<DshOfficialCredential, String> {
     let key = api_key.trim();
     if key.is_empty() {

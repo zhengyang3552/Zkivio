@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use tauri::AppHandle;
+use crate::host::AppHandle;
 
 use crate::chat::{
     storage::{projects_file_path, register_project, validate_folder_name, ProjectRoot},
@@ -146,11 +146,13 @@ pub(crate) async fn clone_project_checked(
         created_at: now,
         updated_at: now,
     };
-    register_project(
+    let created = register_project(
         &projects_file_path(app)?,
         project,
         ProjectRoot::Cloned(&staged),
-    )
+    )?;
+    crate::remote_web::record_shell_project_upserted(app, &created);
+    Ok(created)
 }
 
 #[cfg(test)]

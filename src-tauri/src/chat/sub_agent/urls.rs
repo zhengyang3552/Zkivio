@@ -4,8 +4,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::host::{AppHandle, Manager};
 use serde_json::Value;
-use tauri::{AppHandle, Manager};
 use tokio::io::AsyncReadExt;
 
 use super::jobs::JobManager;

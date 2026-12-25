@@ -490,11 +490,12 @@ mod tests {
             skill_roots: vec!["skills".into()],
             skill_count: 1,
         };
-        let installed = packages::import_catalog_package(source.path(), |content, _| async move {
-            archive.extract(bytes, &content)
-        })
-        .await
-        .unwrap();
+        let installed =
+            packages::import_catalog_package(source.path(), None, |content, _| async move {
+                archive.extract(bytes, &content)
+            })
+            .await
+            .unwrap();
 
         assert!(
             installed.diagnostics.is_empty(),

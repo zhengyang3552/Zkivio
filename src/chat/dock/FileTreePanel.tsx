@@ -1,6 +1,8 @@
+import { isEmbeddedDock, useDockCapabilities } from './useDockCapabilities'
 import { FolderIcon as Folder, FolderIcon as FolderOpen } from '../../components/FileIcon'
 // 文件树面板：懒加载树（@tanstack/react-virtual 虚拟化）+ 搜索 + 内联新建/重命名 + 右键菜单 + 删除确认。
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { environmentView, subscribeEnvironmentView } from '../../api/environmentView'
 import { FixedVirtualList, type FixedVirtualListHandle } from './FixedVirtualList'
 import { FILE_TREE_DENSITY_PRESETS } from '@pierre/trees'
 import { AtSign, Copy, ExternalLink, Eye, EyeOff, FilePlus2, FolderPlus, Loader2, Pencil, RefreshCw, Trash2, X } from 'lucide-react'
@@ -77,6 +79,8 @@ export function FileTreePanel({
   onInsertMention,
 }: FileTreePanelProps) {
   const t = i18n[lang]
+  const { fileWrite, loading: checkingAccess } = useDockCapabilities(workdir)
+  const local = isEmbeddedDock()
   const [showHidden, setShowHidden] = useState(false)
   const expandedSet = useMemo(() => new Set(expandedPaths), [expandedPaths])
   const tree = useFileTree({ workdir, active, showHidden, expandedPaths: expandedSet })
@@ -117,7 +121,8 @@ export function FileTreePanel({
     [onExpandedChange],
   )
 
-  useEffect(() => {
+  const owner = useSyncExternalStore(subscribeEnvironmentView, environmentView, environmentView)
+  useLayoutEffect(() => {
     setSelected(new Set())
     selectionAnchorRef.current = null
     setEditing(null)
@@ -126,7 +131,12 @@ export function FileTreePanel({
     setViewer(null)
     setDropTarget(null)
     dropTargetRef.current = null
-  }, [workdir])
+    pendingRevealRef.current = null
+    setMarqueeRect(null)
+    setDragGhost(null)
+    dragStateRef.current = null
+    setDeleting(false)
+  }, [workdir, owner])
 
   // ---------- 行数据 ----------
 
@@ -161,10 +171,10 @@ export function FileTreePanel({
 
   const pendingRevealRef = useRef<string | null>(null)
   const windowDragCleanupRef = useRef<(() => void) | null>(null)
-  useEffect(() => () => {
+  useLayoutEffect(() => () => {
     windowDragCleanupRef.current?.()
     windowDragCleanupRef.current = null
-  }, [])
+  }, [workdir, owner])
   useEffect(() => {
     if (!revealPath || revealNonce === 0) return
     let next = expandedSet
@@ -236,7 +246,7 @@ export function FileTreePanel({
 
   const confirmEditing = async () => {
     const current = editingRef.current
-    if (!current || submittingRef.current) return
+    if (!fileWrite || !current || submittingRef.current) return
     const name = current.value.trim()
     if (!name) {
       setEditing(null)
@@ -266,6 +276,7 @@ export function FileTreePanel({
       }
       setEditing(null)
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return
       // 函数式更新：只给「还开着的」编辑器挂错误，不把已关闭的输入行复活。
       const message = err instanceof Error ? err.message : String(err)
       setEditing((value) => (value ? { ...value, error: message } : value))
@@ -286,7 +297,7 @@ export function FileTreePanel({
 
   const handleDeleteConfirm = async () => {
     const targets = deleteTarget
-    if (!targets?.length) return
+    if (!fileWrite || !targets?.length) return
     setDeleting(true)
     try {
       for (const target of targets) {
@@ -303,7 +314,7 @@ export function FileTreePanel({
       setSelected((prev) => new Set([...prev].filter((path) => !removed.has(path))))
       setDeleteTarget(null)
     } catch (err) {
-      notifyError(err instanceof Error ? err.message : String(err))
+      if (!(err instanceof DOMException && err.name === 'AbortError')) notifyError(err instanceof Error ? err.message : String(err))
     } finally {
       setDeleting(false)
     }
@@ -418,7 +429,8 @@ export function FileTreePanel({
       if (targetDir !== ROOT_PATH && targetDir.startsWith(`${src}/`)) continue
       try {
         moved.push(await tree.moveEntry(src, targetDir))
-      } catch {
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return
         // 单项失败（如目标重名）跳过，其余继续；树刷新呈现实际结果。
       }
     }
@@ -560,7 +572,10 @@ export function FileTreePanel({
         onSelect: () => tree.refreshVisible(),
       })
     }
-    return items
+    return items.filter(({ key }) => {
+      if (key === 'open' || key === 'reveal') return local
+      return fileWrite || ['copy-path', 'mention', 'refresh'].includes(key)
+    })
   }
 
   // ---------- 行渲染 ----------
@@ -585,13 +600,13 @@ export function FileTreePanel({
               : 'hover:bg-neutral-500/8 dark:hover:bg-neutral-400/8'
         } ${node.hidden ? 'opacity-55' : ''}`}
         style={{ paddingLeft: 2 + depth * 14 }}
-        onMouseDown={(e) => startRowDrag(e, path)}
+        onMouseDown={(e) => fileWrite && startRowDrag(e, path)}
         onClick={(e) => {
           if (suppressClickRef.current) return
           handleRowSelect(e, path, node)
         }}
         onDoubleClick={() => {
-          if (!isDir) handleOpenEntry(path, 'open')
+          if (!isDir && local) handleOpenEntry(path, 'open')
         }}
         onKeyDown={(e) => {
           if (e.key === 'Enter') handleRowSelect(e, path, node)
@@ -677,6 +692,7 @@ export function FileTreePanel({
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
       {/* 工具栏 */}
+      {!checkingAccess && !fileWrite && workdir && <p className="px-3 py-1 text-xs text-muted-foreground">{t.dockDevelopmentReadOnly}</p>}
       <div className="flex items-center gap-1 px-3 pb-2 pt-1">
         <SearchInput
           className="flex-1"
@@ -697,10 +713,10 @@ export function FileTreePanel({
         >
           <RefreshCw size={13} />
         </IconButton>
-        <IconButton label={t.dockNewFile} size="sm" variant="ghost" onClick={() => startCreate(ROOT_PATH, 'file')}>
+        <IconButton disabled={!fileWrite} label={t.dockNewFile} size="sm" variant="ghost" onClick={() => startCreate(ROOT_PATH, 'file')}>
           <FilePlus2 size={13} />
         </IconButton>
-        <IconButton label={t.dockNewFolder} size="sm" variant="ghost" onClick={() => startCreate(ROOT_PATH, 'dir')}>
+        <IconButton disabled={!fileWrite} label={t.dockNewFolder} size="sm" variant="ghost" onClick={() => startCreate(ROOT_PATH, 'dir')}>
           <FolderPlus size={13} />
         </IconButton>
         <IconButton
@@ -856,7 +872,6 @@ export function FileTreePanel({
       )}
       {viewer?.kind === 'file' && (
         <FileViewer
-          key={JSON.stringify([viewer.workdir, viewer.path])}
           workdir={viewer.workdir}
           path={viewer.path}
           line={viewer.line}

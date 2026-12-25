@@ -1,6 +1,6 @@
 //! Explicit Bot-to-Bot mail. The chat queue runs each recipient independently.
+use crate::host::{AppHandle, Emitter, Manager};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Manager};
 
 use crate::chat::{
     orchestration::{enqueue_peer_bot_message, BOT_EVENT_OWNER},
@@ -51,7 +51,7 @@ pub(crate) fn receipt(store: &BotStore, m: &DirectMessage) -> Result<Value, Stri
     }))
 }
 
-fn prompt(sender: &str, subject: &str, body: &str, id: &str) -> Result<String, String> {
+pub(crate) fn prompt(sender: &str, subject: &str, body: &str, id: &str) -> Result<String, String> {
     let quoted = format!("来自「{sender}」 · {subject}\n{body}").replace('\n', "\n> ");
     let text = format!(
         "[Bot 私聊]\n> {quoted}\n\n本条消息 ID：{id}。请用 bot_send(action=reply, reply_to=本条消息 ID, kind=follow_up|answer|correction|blocked|progress|acknowledged|completed, body=正文) 显式发信。progress 和 acknowledged 只记录。内置运行时可读取 tool://bot_send，本地 CLI 可用 tool_search 查找 bot_send。每次新发信使用独立 operation_key，重试复用同一键。"

@@ -58,12 +58,74 @@ impl JobSnapshot {
 
 struct Job {
     snapshot: JobSnapshot,
+    // Process-only ownership. Promotion to background never changes the originating turn.
+    reservation: Option<String>,
+    generation: Option<u64>,
     cancel: watch::Sender<bool>,
     /// Active `wait` calls watching this job; watched results skip auto-delivery.
     watchers: usize,
     inline: bool,
     delivery_in_flight: bool,
     expires_at: Option<tokio::time::Instant>,
+}
+
+enum Source {
+    Independent,
+    Restored,
+    Main(Option<String>),
+    Nested(u64),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct JobOrigin<'a> {
+    pub root: &'a str,
+    pub owner: &'a str,
+    pub generation: u64,
+}
+
+impl super::SubAgentManager {
+    /// Use the same lock order as Stop. A delayed tool call cannot register after
+    /// a cancellation sweep or acquire a successor's reservation.
+    pub(super) fn register_turn_job(
+        &self,
+        runtime: &crate::chat::runtime_state::ChatRuntimeState,
+        origin: JobOrigin<'_>,
+        agent: &str,
+        label: &str,
+        inline: bool,
+    ) -> Result<(String, watch::Receiver<bool>), String> {
+        let JobOrigin {
+            root,
+            owner,
+            generation,
+        } = origin;
+        let child = if owner == super::MAIN_AGENT_ID {
+            None
+        } else {
+            Some(
+                self.registry
+                    .get(root, owner)
+                    .ok_or("Originating agent ended")?,
+            )
+        };
+        let conversation = child
+            .as_ref()
+            .map_or(root, |record| &record.child_conversation_id);
+        self.with_interruption_epoch(root, |_| {
+            runtime
+                .while_generation_active(conversation, generation, || {
+                    let source = if child.is_some() {
+                        Source::Nested(generation)
+                    } else {
+                        Source::Main(runtime.active_send_reservation(root))
+                    };
+                    self.jobs
+                        .register_identity(root, owner, agent, label, inline, agent, source)
+                })
+                .flatten()
+        })
+        .ok_or_else(|| "Originating agent turn ended".into())
+    }
 }
 
 /// Called with `(root, owner_id)` whenever an owner may have a deliverable result.
@@ -156,7 +218,7 @@ impl JobManager {
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(task);
         } else {
-            tauri::async_runtime::spawn(task);
+            crate::host::async_runtime::spawn(task);
         }
     }
 
@@ -211,7 +273,7 @@ impl JobManager {
         id: &str,
         label: &str,
     ) -> Option<(String, watch::Receiver<bool>)> {
-        self.register_identity(root, owner, agent, label, false, id, true)
+        self.register_identity(root, owner, agent, label, false, id, Source::Restored)
     }
 
     pub(crate) fn cancel_agent(&self, root: &str, agent: &str) {
@@ -237,8 +299,16 @@ impl JobManager {
         label: &str,
         inline: bool,
     ) -> (String, watch::Receiver<bool>) {
-        self.register_identity(root, owner_id, agent_id, label, inline, agent_id, false)
-            .expect("new jobs always allocate an unused identity")
+        self.register_identity(
+            root,
+            owner_id,
+            agent_id,
+            label,
+            inline,
+            agent_id,
+            Source::Independent,
+        )
+        .expect("new jobs always allocate an unused identity")
     }
 
     fn register_identity(
@@ -249,9 +319,26 @@ impl JobManager {
         label: &str,
         inline: bool,
         preferred_id: &str,
-        restored: bool,
+        source: Source,
     ) -> Option<(String, watch::Receiver<bool>)> {
         let mut jobs = self.lock();
+        let restored = matches!(source, Source::Restored);
+        let reservation = match source {
+            Source::Main(reservation) => reservation,
+            // Resolve against the issuing job, never the current top-level send.
+            // Its cancellation and our insertion are serialized by the jobs lock.
+            Source::Nested(generation) => jobs
+                .values()
+                .find(|job| {
+                    job.snapshot.root == root
+                        && job.snapshot.agent_id == owner_id
+                        && job.generation == Some(generation)
+                        && job.snapshot.status == JobStatus::Running
+                })?
+                .reservation
+                .clone(),
+            Source::Independent | Source::Restored => None,
+        };
         let mut identities = self.identities.lock().unwrap_or_else(|e| e.into_inner());
         prune(&mut jobs);
         if restored {
@@ -295,6 +382,8 @@ impl JobManager {
         jobs.insert(
             id.clone(),
             Job {
+                reservation,
+                generation: None,
                 snapshot: JobSnapshot {
                     id: id.clone(),
                     execution_id: uuid::Uuid::new_v4().to_string(),
@@ -324,9 +413,10 @@ impl JobManager {
         Some((id, cancelled))
     }
 
-    pub fn mark_execution_started(&self, job_id: &str) {
+    pub fn mark_execution_started(&self, job_id: &str, generation: u64) {
         if let Some(job) = self.lock().get_mut(job_id) {
             job.snapshot.execution_started = true;
+            job.generation = Some(generation);
         }
     }
 
@@ -478,11 +568,18 @@ impl JobManager {
 
     /// Cancel every running job of `root` (parent conversation stopped).
     pub fn cancel_root(&self, root: &str) {
+        self.cancel_jobs(root, None);
+    }
+
+    pub(super) fn cancel_jobs(&self, root: &str, reservation: Option<&str>) {
         let evictions = {
             let mut jobs = self.lock();
             let mut evictions = Vec::new();
             for job in jobs.values_mut() {
-                if job.snapshot.root == root && job.snapshot.status == JobStatus::Running {
+                if job.snapshot.root == root
+                    && job.snapshot.status == JobStatus::Running
+                    && reservation.is_none_or(|id| job.reservation.as_deref() == Some(id))
+                {
                     job.snapshot.status = JobStatus::Cancelled;
                     job.snapshot.finished_at = Some(now_ms());
                     if !job.inline {
@@ -846,7 +943,114 @@ fn prune(jobs: &mut HashMap<String, Job>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chat::runtime_state::ChatRuntimeState;
+    use crate::chat::sub_agent::{registry, SubAgentManager, MAIN_AGENT_ID};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn stopping_one_send_keeps_previous_background_work_and_its_descendants() {
+        let manager = SubAgentManager::default();
+        let runtime = ChatRuntimeState::default();
+        let main = |generation| JobOrigin {
+            root: "root",
+            owner: MAIN_AGENT_ID,
+            generation,
+        };
+        let start = |reservation: &str| {
+            assert!(runtime.try_reserve_send("root", reservation));
+            runtime
+                .admit_reply("root", |_| format!("run-{reservation}"))
+                .unwrap()
+        };
+        let (first, first_run) = start("first");
+        let (old, old_cancel) = manager
+            .register_turn_job(&runtime, main(first), "Scout", "old", true)
+            .unwrap();
+        assert!(manager.jobs.promote_inline("root", &old));
+        runtime.finish_reply_generation("root", &first_run, first);
+        runtime.end_reply("root", "first");
+        let (next, _) = start("next");
+        let (new, new_cancel) = manager
+            .register_turn_job(&runtime, main(next), "Editor", "new", true)
+            .unwrap();
+        assert!(manager.jobs.promote_inline("root", &new));
+        let (_, pool_cancel) = manager
+            .register_turn_job(&runtime, main(next), "pool:test", "aggregate", false)
+            .unwrap();
+        let child = |owner: &'static str, job: &str| {
+            let conversation = format!("child-{owner}");
+            manager.registry.register(registry::AgentRecord {
+                root: "root".into(),
+                id: owner.into(),
+                parent_id: MAIN_AGENT_ID.into(),
+                generation: 0,
+                display_name: owner.into(),
+                agent_type: "worker".into(),
+                status: registry::AgentStatus::Running,
+                depth: 1,
+                child_conversation_id: conversation.clone(),
+                run_id: Some(format!("run-{owner}")),
+                session_file: Default::default(),
+                output_file: Default::default(),
+                last_activity: 0,
+                activity: None,
+                published: true,
+            });
+            let generation = runtime.begin_generation(&conversation);
+            manager.jobs.mark_execution_started(job, generation);
+            JobOrigin {
+                root: "root",
+                owner,
+                generation,
+            }
+        };
+        let scout = child("Scout", &old);
+        let editor = child("Editor", &new);
+        let nested = |origin| manager.register_turn_job(&runtime, origin, "Helper", "nested", true);
+        let (_, previous_descendant) = nested(scout).unwrap();
+        let (_, current_descendant) = nested(editor).unwrap();
+        assert!(runtime.cancel_reserved_turn("root", Some("next")));
+        manager.stop_reserved_turn("root", "next");
+        assert!(*new_cancel.borrow() && *pool_cancel.borrow() && *current_descendant.borrow());
+        assert!(!*old_cancel.borrow() && !*previous_descendant.borrow());
+        // The child generation has not yet observed the parent's cancellation.
+        assert!(nested(editor).is_err());
+        assert!(nested(scout).is_ok());
+        manager.stop_conversation("root");
+        assert!(*old_cancel.borrow() && *previous_descendant.borrow());
+    }
+
+    #[test]
+    fn concurrent_stop_rejects_or_cancels_an_inflight_registration() {
+        let manager = SubAgentManager::default();
+        let runtime = ChatRuntimeState::default();
+        assert!(runtime.try_reserve_send("root", "send"));
+        let (generation, _) = runtime.admit_reply("root", |_| "run".into()).unwrap();
+        let origin = JobOrigin {
+            root: "root",
+            owner: MAIN_AGENT_ID,
+            generation,
+        };
+        let register = || manager.register_turn_job(&runtime, origin, "Scout", "task", true);
+        let barrier = std::sync::Barrier::new(2);
+        let result = std::thread::scope(|scope| {
+            let pending = scope.spawn(|| {
+                barrier.wait();
+                register()
+            });
+            barrier.wait();
+            manager.with_interruption_epoch("root", |_| {
+                assert!(runtime.cancel_reserved_turn("root", Some("send")));
+                manager.stop_reserved_turn("root", "send");
+            });
+            pending.join().unwrap()
+        });
+        if let Ok((_, cancelled)) = result {
+            assert!(*cancelled.borrow());
+        }
+        assert!(register().is_err());
+        assert!(!manager.jobs.has_running_in_root("root"));
+    }
 
     #[test]
     fn ids_suffix_on_collision_and_results_deliver_once() {

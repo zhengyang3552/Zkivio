@@ -12,8 +12,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 
+use crate::host::{AppHandle, Manager};
 use serde_json::Value;
-use tauri::{AppHandle, Manager};
 
 use crate::chat::agent::{AgentHost, AgentHostFuture, AgentRunEntry, ToolExecutorFuture};
 use crate::chat::agent_preparation::{available_builtin_tool_names, build_chat_prompt};
@@ -52,11 +52,15 @@ pub(crate) fn automation_runs_empty(app: &AppHandle) -> bool {
     app.state::<AppState>().automation_runs.is_empty()
 }
 
-pub(crate) fn mark_run_cancelled(app: &AppHandle, automation_id: &str) -> bool {
+pub(crate) fn cancel_matching_run(
+    app: &AppHandle,
+    automation_id: &str,
+    expected: Option<&str>,
+    effects: impl FnOnce(),
+) -> Result<(), String> {
     app.state::<AppState>()
         .automation_runs
-        .mark_cancelled(automation_id)
-        .is_some()
+        .cancel_matching(automation_id, expected, effects)
 }
 
 pub(crate) fn is_run_cancelled(app: &AppHandle, run_id: &str) -> bool {
@@ -180,7 +184,7 @@ pub(crate) fn cleanup_deleted_automation(
         }
     }
     let app_handle = app.clone();
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         let state = app_handle.state::<AppState>();
         let repo = crate::chat::repository::repository(&app_handle);
         for cid in conv_ids {
@@ -261,17 +265,17 @@ impl AgentHost for WorkflowAgentHost {}
 impl crate::chat::tool_runtime::ApplicationHost for WorkflowAgentHost {
     fn request_tool_approval<'a>(
         &'a self,
-        _ctx: &'a crate::chat::tool_runtime::ToolExecutionContext<'a>,
+        ctx: &'a crate::chat::tool_runtime::ToolExecutionContext<'a>,
         _record: &'a crate::chat::agent::content::AgentToolCall,
     ) -> AgentHostFuture<'a, bool> {
-        Box::pin(async { true })
+        Box::pin(async move { ctx.bot_tools.is_none() })
     }
 
     fn request_session_consent<'a>(
         &'a self,
-        _ctx: &'a crate::chat::tool_runtime::ToolExecutionContext<'a>,
+        ctx: &'a crate::chat::tool_runtime::ToolExecutionContext<'a>,
     ) -> AgentHostFuture<'a, bool> {
-        Box::pin(async { true })
+        Box::pin(async move { ctx.bot_tools.is_none() })
     }
 
     fn request_user_response<'a>(
@@ -325,6 +329,7 @@ impl ToolExecutor for WorkflowToolExecutor {
                 tool,
                 &result_arguments,
                 output,
+                ctx.vault_redactions,
             )
             .await
         })
@@ -666,6 +671,11 @@ async fn run_builtin_agent_node(
 
     let catalog = crate::mcp::registry::list_enabled_tool_catalog(app, state).await;
     let mut tools = catalog.tools;
+    let bot_kb_ids: &[String] = bot_ctx
+        .as_ref()
+        .map(|ctx| ctx.bot.knowledge_base_ids.as_slice())
+        .unwrap_or(&[]);
+    crate::chat::commands::apply_knowledge_base_tool_filter(&mut tools, bot_kb_ids);
     let is_chat = bot_ctx.is_none() && spec.runtime_kind == AgentRuntimeKind::Chat;
     if is_chat {
         crate::chat::commands::apply_chat_mode_tool_filter(
@@ -693,7 +703,7 @@ async fn run_builtin_agent_node(
     };
     let workdir_str = workdir.as_ref().map(|p| p.to_string_lossy().into_owned());
     let registry = state
-        .chat_runtime()
+        .chat_resources()
         .skill_registry(
             app,
             &conversation_id,
@@ -704,10 +714,11 @@ async fn run_builtin_agent_node(
         .await?;
     let catalog = registry.clone();
     let selected = spec.skill_ids.clone();
-    let loaded =
-        tauri::async_runtime::spawn_blocking(move || skills::read_selected(&catalog, &selected))
-            .await
-            .map_err(|e| e.to_string())??;
+    let loaded = crate::host::async_runtime::spawn_blocking(move || {
+        skills::read_selected(&catalog, &selected)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     let active_skill_id = spec.skill_ids.first().map(|id| id.as_str());
     let active_skill_detail = active_skill_id
         .and_then(|id| loaded.find(id))
@@ -731,13 +742,16 @@ async fn run_builtin_agent_node(
             .enabled
             .then(|| crate::chat::memory::l1_prompt_block(app).ok().flatten())
             .flatten();
-        Some(crate::bots::runtime::build_bot_standing_instructions(
+        let mounted_kbs = crate::bots::resolve_mounted_knowledge_bases(app, bot_kb_ids);
+        Some(crate::bots::runtime::build_bot_headless_instructions(
             &bots.store,
             ctx.bot,
-            &conversation_id,
             global_l1.as_deref(),
+            &mounted_kbs,
+            &crate::bots::vault::prompt_handles(app, &ctx.bot.id),
         ))
     });
+    let kb_prompt = crate::chat::knowledge_base::mount_system_prompt(app, bot_kb_ids, false);
     let additional_directories: [crate::chat::types::AdditionalDirectory; 0] = [];
     let mut system_prompt = build_chat_prompt(
         &language,
@@ -758,7 +772,7 @@ async fn run_builtin_agent_node(
         None,
         None,
         workdir_str.as_deref(),
-        None,
+        kb_prompt.as_deref(),
         &additional_directories,
     );
     if bot_ctx.is_none() {
@@ -820,6 +834,7 @@ async fn run_builtin_agent_node(
         model,
         history: crate::chat::agent::history::import_history(runtime_messages).into(),
         runtime_context: Some(system_prompt.context.clone()),
+        bot_turn_context: None,
         request_projection: None,
         tools,
         blocked_tool_calls: Vec::new(),
@@ -828,6 +843,10 @@ async fn run_builtin_agent_node(
         mcp_server_ids,
         settings,
         effective_chat_tools,
+        bot_tools: bot_ctx
+            .as_ref()
+            .map(|ctx| crate::chat::tool_runtime::BotToolScope::for_bot(app, &ctx.bot.id, true))
+            .transpose()?,
         language,
         thinking_enabled: true,
         thinking_level: bot_ctx
@@ -1045,6 +1064,7 @@ fn workflow_user_message(content: String) -> ChatMessage {
         active_skill_id: None,
         run_entry: None,
         stream_outcome: None,
+        external_possibly_sent: None,
         usage: None,
         anchor_usage: None,
         cache_pair_input: None,
@@ -1121,9 +1141,14 @@ async fn run_external_agent_node(
         .map_err(crate::chat::repository::repository_error)?;
 
     if let Some(ctx) = bot_ctx.as_ref() {
+        // Workflow runs start with a fresh CLI history even when reusing the conversation ID.
+        if let Some(bots) = crate::bots::try_service(app) {
+            bots.context_cache
+                .evict_conversations(&std::collections::HashSet::from([conversation.id.clone()]));
+        }
         crate::bots::runtime::on_bot_turn_started(app, &ctx.bot.id, &conversation.id);
     }
-    let reply_outcome = crate::external_agents::run_external_cli_reply_in(
+    let reply_outcome = crate::chat::commands::external_reply::run_external_cli_reply_in(
         app,
         &state,
         &mut conversation,
@@ -1134,15 +1159,22 @@ async fn run_external_agent_node(
         spec.skill_ids.first().map(|id| id.as_str()),
         AgentRunEntry::Send,
         workdir.as_deref(),
+        None,
+        None,
     )
     .await;
     if let Some(ctx) = bot_ctx.as_ref() {
-        if let Some(bots) = crate::bots::try_service(app) {
-            let _ = bots
-                .memory_turns
-                .finish_turn_guard(&bots.store, &ctx.bot.id, &conversation.id);
-            crate::bots::emit_changed(app);
-        }
+        let completed_ok = matches!(
+            reply_outcome,
+            Ok(crate::external_agents::ExternalCliTurnOutcome::Completed)
+        );
+        crate::bots::runtime::on_bot_turn_finished(
+            app,
+            &ctx.bot.id,
+            &conversation.id,
+            Some(&prompt),
+            completed_ok,
+        );
     }
     reply_outcome?.require_completed()?;
 

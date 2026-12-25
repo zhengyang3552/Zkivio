@@ -19,19 +19,23 @@ use std::{collections::HashSet, fs, future::Future, path::Path, time::Duration};
 use base64::{engine::general_purpose, Engine as _};
 use reqwest::{header::HeaderMap, Client, RequestBuilder, StatusCode};
 use serde::Deserialize;
+#[cfg(feature = "desktop")]
 use tauri::{AppHandle, Emitter, State};
 
 use crate::chat::model::{
-    generate_with_chat_provider, stream_with_chat_provider, GenerateOptions, GenerateRequest,
-    MessagePart, ModelError, ModelErrorKind, ModelMessage, ModelRole, RequestMetadata, StreamPart,
-    StreamSink,
+    generate_with_chat_provider, GenerateOptions, GenerateRequest, MessagePart, ModelError,
+    ModelErrorKind, ModelMessage, ModelRole, RequestMetadata,
 };
+#[cfg(feature = "desktop")]
+use crate::chat::model::{stream_with_chat_provider, StreamPart, StreamSink};
 use crate::chat::provider_runtime::ProviderRuntimeState;
+#[cfg(feature = "desktop")]
 use crate::lens_commands::resolve_explain_image_path;
+#[cfg(feature = "desktop")]
 use crate::prompts::COMBINED_TRANSLATE_SEPARATOR;
-use crate::settings::{
-    self, default_lens_system_prompt, no_think_instruction, ExplainMessage, Settings,
-};
+use crate::settings::{self, Settings};
+#[cfg(feature = "desktop")]
+use crate::settings::{default_lens_system_prompt, no_think_instruction, ExplainMessage};
 use crate::state::AppState;
 
 // ===== Provider 凭据 =====
@@ -877,7 +881,7 @@ pub fn ocr_image_message(image_path: &Path, prompt: &str) -> Result<ModelMessage
 /// 纯文本模型调用（翻译器 / 选中文本翻译 / 本地 OCR 后翻译的非流式路径）。
 /// temperature / thinking 禁用字段由适配器按 provider/model 元数据处理。
 pub async fn call_openai_text(
-    state: &State<'_, AppState>,
+    state: &AppState,
     config: &settings::ModelProvider,
     model: &str,
     prompt: String,
@@ -897,7 +901,7 @@ pub async fn call_openai_text(
         options: thinking.apply(GenerateOptions::default()),
         metadata: legacy_request_metadata("Text API", usage_source, usage_operation),
     };
-    let output = generate_with_chat_provider(state.inner(), config, retry_attempts, request)
+    let output = generate_with_chat_provider(state, config, retry_attempts, request)
         .await
         .map_err(|err| err.to_string())?;
     Ok(output.text.trim().to_string())
@@ -906,7 +910,7 @@ pub async fn call_openai_text(
 /// 带图的 OCR/视觉调用（截图翻译非流式路径）。
 /// 将图片作为 image part 发送，各协议的图像编码走对应适配器的 message 组装。
 pub async fn call_openai_ocr(
-    state: &State<'_, AppState>,
+    state: &AppState,
     config: &settings::ModelProvider,
     model: &str,
     image_path: &Path,
@@ -927,7 +931,7 @@ pub async fn call_openai_ocr(
         options: thinking.apply(GenerateOptions::default()),
         metadata: legacy_request_metadata("OCR API", usage_source, usage_operation),
     };
-    let output = generate_with_chat_provider(state.inner(), config, retry_attempts, request)
+    let output = generate_with_chat_provider(state, config, retry_attempts, request)
         .await
         .map_err(|err| err.to_string())?;
     Ok(output.text.trim().to_string())
@@ -937,6 +941,7 @@ pub async fn call_openai_ocr(
 /// 支持流式输出：如果 stream 为 true，通过 `LensEventSink` 逐段 emit `event_name` 事件。
 /// `provider_id_override` 非空时使用指定 provider/model（用于 lens 选择独立模型）；空则走 explain 配置。
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "desktop")]
 pub async fn call_vision_api(
     app: &AppHandle,
     state: &State<'_, AppState>,
@@ -1067,6 +1072,7 @@ pub async fn call_vision_api(
 /// 复用 Lens owner 的 stream generation 作取消代号（lens-stream / lens-translate-stream 共用）。
 /// 取消不是错误：emit done("cancelled") 并返回已累积的部分文本。
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "desktop")]
 pub async fn stream_chat_call(
     app: &AppHandle,
     state: &State<'_, AppState>,
@@ -1128,6 +1134,7 @@ pub async fn stream_chat_call(
 /// - 分隔符可能跨 SSE chunk 边界 → 用 tail 缓冲住末尾 (SEPARATOR.len()-1) 字节防止把分隔符前缀当成译文 emit 出去
 /// - tail 切片必须落在 UTF-8 char boundary，否则 String::drain 会 panic（用户截图常含 CJK，每字 3 字节）
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "desktop")]
 pub async fn stream_translate_combined(
     app: &AppHandle,
     state: &State<'_, AppState>,
@@ -1207,6 +1214,7 @@ pub(crate) fn stream_cancelled_error() -> ModelError {
 /// 每次 emit 前通过 Lens owner 检查 stream generation：失配即返回 `Cancelled` 错。
 /// 事件发送通过注入闭包完成（调用方包一层 `app.emit(event_name, …)`），便于脱离
 /// `AppHandle` 单测。
+#[cfg(feature = "desktop")]
 pub(crate) struct LensEventSink<'a, F: FnMut(serde_json::Value) + Send> {
     emit_event: F,
     image_id: &'a str,
@@ -1216,6 +1224,7 @@ pub(crate) struct LensEventSink<'a, F: FnMut(serde_json::Value) + Send> {
     full: String,
 }
 
+#[cfg(feature = "desktop")]
 impl<'a, F: FnMut(serde_json::Value) + Send> LensEventSink<'a, F> {
     pub(crate) fn new(
         emit_event: F,
@@ -1256,6 +1265,7 @@ impl<'a, F: FnMut(serde_json::Value) + Send> LensEventSink<'a, F> {
     }
 }
 
+#[cfg(feature = "desktop")]
 impl<F: FnMut(serde_json::Value) + Send> StreamSink for LensEventSink<'_, F> {
     fn emit(&mut self, part: StreamPart) -> Result<(), ModelError> {
         if self.is_stale() {
@@ -1294,6 +1304,7 @@ impl<F: FnMut(serde_json::Value) + Send> StreamSink for LensEventSink<'_, F> {
 
 /// 合并翻译流的一段拆分产物：分隔符前为译文、后为原文。
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(feature = "desktop")]
 pub(crate) enum CombinedSplitPiece {
     Translated(String),
     Original(String),
@@ -1309,6 +1320,7 @@ pub(crate) enum CombinedSplitPiece {
 ///   （用户截图常含 CJK，每字 3 字节）
 /// - 分隔符命中时：前段 trim 尾部换行、后段 trim 头部换行（仅限同一 delta 内的相邻换行）
 #[derive(Debug, Default)]
+#[cfg(feature = "desktop")]
 pub(crate) struct CombinedTranslateSplitter {
     tail: String,
     sep_seen: bool,
@@ -1316,6 +1328,7 @@ pub(crate) struct CombinedTranslateSplitter {
     original: String,
 }
 
+#[cfg(feature = "desktop")]
 impl CombinedTranslateSplitter {
     pub(crate) fn new() -> Self {
         Self::default()
@@ -1406,6 +1419,7 @@ impl CombinedTranslateSplitter {
 /// - done    → `{ imageId, delta: "", done: true, reason }`（`Finish` 时 flush tail 后 reason="done"）
 ///
 /// 与 `LensEventSink` 相同的代际取消语义。
+#[cfg(feature = "desktop")]
 pub(crate) struct CombinedTranslateEventSink<'a, F: FnMut(serde_json::Value) + Send> {
     emit_event: F,
     image_id: &'a str,
@@ -1414,6 +1428,7 @@ pub(crate) struct CombinedTranslateEventSink<'a, F: FnMut(serde_json::Value) + S
     splitter: CombinedTranslateSplitter,
 }
 
+#[cfg(feature = "desktop")]
 impl<'a, F: FnMut(serde_json::Value) + Send> CombinedTranslateEventSink<'a, F> {
     pub(crate) fn new(
         emit_event: F,
@@ -1467,6 +1482,7 @@ impl<'a, F: FnMut(serde_json::Value) + Send> CombinedTranslateEventSink<'a, F> {
     }
 }
 
+#[cfg(feature = "desktop")]
 impl<F: FnMut(serde_json::Value) + Send> StreamSink for CombinedTranslateEventSink<'_, F> {
     fn emit(&mut self, part: StreamPart) -> Result<(), ModelError> {
         if self.is_stale() {
@@ -2177,14 +2193,17 @@ mod tests {
 
     // ===== LensEventSink / CombinedTranslateSplitter（StreamPart → 事件桥）=====
 
+    #[cfg(feature = "desktop")]
     const TEST_SEP: &str = "<<<ORIGINAL>>>";
 
+    #[cfg(feature = "desktop")]
     fn text_delta(delta: &str) -> StreamPart {
         StreamPart::TextDelta {
             delta: delta.to_string(),
         }
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn lens_event_sink_translates_stream_parts_to_event_payloads() {
         let generation = crate::lens::LensRuntimeState::default();
@@ -2228,6 +2247,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn lens_event_sink_cancelled_generation_errors_on_first_emit() {
         let generation = crate::lens::LensRuntimeState::default();
@@ -2255,6 +2275,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn combined_sink_cancelled_generation_errors_on_first_emit() {
         let generation = crate::lens::LensRuntimeState::default();
@@ -2272,6 +2293,7 @@ mod tests {
         assert!(events.is_empty());
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn combined_splitter_separator_across_delta_boundary() {
         let mut splitter = CombinedTranslateSplitter::new();
@@ -2290,6 +2312,7 @@ mod tests {
         assert!(splitter.flush_tail().is_none());
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn combined_splitter_holds_separator_prefix_in_tail() {
         let mut splitter = CombinedTranslateSplitter::new();
@@ -2305,6 +2328,7 @@ mod tests {
         assert_eq!(splitter.translated(), "");
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn combined_splitter_separator_prefix_turns_out_to_be_text() {
         let mut splitter = CombinedTranslateSplitter::new();
@@ -2327,6 +2351,7 @@ mod tests {
         assert_eq!(splitter.translated(), "<<<ORIX more text");
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn combined_splitter_cjk_multibyte_boundary_does_not_panic() {
         // tail 安全前缀切点落在 CJK 多字节字符中间时必须回退到 char boundary。
@@ -2347,6 +2372,7 @@ mod tests {
         assert_eq!(emitted, "这是一段很长的中文译文继续累积文本");
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn combined_splitter_separator_exactly_at_delta_end() {
         let mut splitter = CombinedTranslateSplitter::new();
@@ -2366,6 +2392,7 @@ mod tests {
         assert_eq!(splitter.original(), "\n原文");
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn combined_splitter_flush_tail_preserves_trailing_chars() {
         // 无分隔符的流：结束时残留 tail 必须 flush 为译文（对齐旧取消/结束语义）。
@@ -2384,6 +2411,7 @@ mod tests {
         assert!(splitter.flush_tail().is_none());
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn combined_sink_emits_split_events_and_done() {
         let generation = crate::lens::LensRuntimeState::default();

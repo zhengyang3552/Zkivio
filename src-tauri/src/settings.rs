@@ -1,6 +1,6 @@
+use crate::host::{AppHandle, Emitter};
 use chrono::{Datelike, Local};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter};
 
 // 设置存储文件名
 const SETTINGS_STORE: &str = "settings.json";
@@ -336,6 +336,25 @@ impl ProviderApiFormat {
 }
 
 pub(crate) const NO_ENABLED_API_KEYS: &str = "没有已启用的 API Key / No enabled API keys";
+
+/// Only fields consumed by register_hotkeys_for_settings require unregister_all.
+/// Unrelated saves must not temporarily remove every global shortcut.
+pub(crate) fn hotkey_bindings_changed(previous: &Settings, next: &Settings) -> bool {
+    previous.hotkey != next.hotkey
+        || previous.chat_hotkey != next.chat_hotkey
+        || previous.close_chat_hotkey != next.close_chat_hotkey
+        || previous.screenshot_translation.enabled != next.screenshot_translation.enabled
+        || previous.screenshot_translation.hotkey != next.screenshot_translation.hotkey
+        || previous.screenshot_translation.text_hotkey != next.screenshot_translation.text_hotkey
+        || previous.screenshot_translation.replace_enabled
+            != next.screenshot_translation.replace_enabled
+        || previous.screenshot_translation.replace_hotkey
+            != next.screenshot_translation.replace_hotkey
+        || previous.screenshot_annotate.enabled != next.screenshot_annotate.enabled
+        || previous.screenshot_annotate.hotkey != next.screenshot_annotate.hotkey
+        || previous.lens.enabled != next.lens.enabled
+        || previous.lens.hotkey != next.lens.hotkey
+}
 
 /// An empty configuration permits anonymous requests. An explicitly disabled pool does not.
 pub(crate) fn enabled_request_keys(
@@ -1682,6 +1701,9 @@ pub struct ChatToolsConfig {
     pub max_tool_output_chars: Option<usize>,
     #[serde(default = "default_chat_approval_policy")]
     pub approval_policy: String,
+    /// Host-owned overrides, keyed by the stable project ID, never a repository file.
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub project_approval_policies: std::collections::HashMap<String, String>,
     /// Maximum concurrent tasks per spawning session; 0 means unlimited.
     #[serde(default = "default_task_max_concurrency")]
     pub task_max_concurrency: usize,
@@ -1761,6 +1783,12 @@ pub struct ChatToolsConfig {
 }
 
 impl ChatToolsConfig {
+    pub(crate) fn approval_for_project(&self, project_id: Option<&str>) -> &str {
+        project_id
+            .and_then(|id| self.project_approval_policies.get(id))
+            .unwrap_or(&self.approval_policy)
+    }
+
     pub(crate) fn ensure_subagent_role_enabled(&self, name: &str) -> Result<(), String> {
         if self
             .task_disabled_agents
@@ -1788,6 +1816,7 @@ impl Default for ChatToolsConfig {
             mcp_idle_timeout_ms: default_mcp_idle_timeout_ms(),
             max_tool_output_chars: default_max_tool_output_chars(),
             approval_policy: default_chat_approval_policy(),
+            project_approval_policies: Default::default(),
             task_max_concurrency: default_task_max_concurrency(),
             task_max_recursion_depth: default_task_max_recursion_depth(),
             task_soft_request_budget: default_task_soft_request_budget(),
@@ -3209,6 +3238,16 @@ pub fn sanitize_settings(mut settings: Settings) -> Settings {
     ) {
         settings.chat_tools.approval_policy = default_chat_approval_policy();
     }
+    settings
+        .chat_tools
+        .project_approval_policies
+        .retain(|project, policy| {
+            !project.trim().is_empty()
+                && matches!(
+                    policy.as_str(),
+                    "readonly_auto_sensitive_confirm" | "always_confirm" | "auto"
+                )
+        });
     sanitize_hooks(&mut settings.chat_tools.hooks);
     // One-shot green-light migration: bring a pre-green-light install (native
     // tools defaulted OFF) to the capability baseline. Approval is never weakened. Idempotent
@@ -3721,7 +3760,7 @@ fn write_settings_document(
 
 pub fn persist_settings(app: &AppHandle, settings: &Settings) -> Result<(), String> {
     let (canonical, to_persist) = settings_for_persistence(settings);
-    use tauri::Manager;
+    use crate::host::Manager;
     let path = app
         .path()
         .app_data_dir()
@@ -3806,19 +3845,11 @@ pub fn persist_settings(app: &AppHandle, settings: &Settings) -> Result<(), Stri
  *
  * 幂等：新目录已存在 settings.json → 跳过；旧目录不存在 → 跳过（全新安装）。
  */
-fn migrate_legacy_app_data(app: &AppHandle) {
+pub(crate) fn migrate_legacy_app_data(new_dir: &std::path::Path) {
     // Development installations must never import existing production data.
     if crate::app_data::is_dev() {
         return;
     }
-    use tauri::Manager;
-    let new_dir = match app.path().app_data_dir() {
-        Ok(d) => d,
-        Err(err) => {
-            eprintln!("[migrate-app-data] app_data_dir unavailable: {err}");
-            return;
-        }
-    };
     if new_dir.join(SETTINGS_STORE).exists() {
         return;
     }
@@ -3832,12 +3863,12 @@ fn migrate_legacy_app_data(app: &AppHandle) {
         return;
     }
 
-    if let Err(err) = std::fs::create_dir_all(&new_dir) {
+    if let Err(err) = std::fs::create_dir_all(new_dir) {
         eprintln!("[migrate-app-data] mkdir new dir failed: {err}");
         return;
     }
 
-    match copy_dir_recursive(&legacy_dir, &new_dir) {
+    match copy_dir_recursive(&legacy_dir, new_dir) {
         Ok(()) => eprintln!(
             "[migrate-app-data] copied legacy app data: {} → {}",
             legacy_dir.display(),
@@ -3863,14 +3894,9 @@ fn copy_dir_recursive(from: &std::path::Path, to: &std::path::Path) -> std::io::
     Ok(())
 }
 
-/**
- * 从存储文件加载设置
- * 执行清理迁移（legacy identifier 目录、sanitize）
- */
+/// 旧目录迁移只在持锁宿主启动时执行。桌面客户端和普通读取不得触发整目录复制。
 pub fn load_settings(app: &AppHandle) -> Settings {
-    // 入口先把旧 identifier 目录的数据搬到新目录（幂等）
-    migrate_legacy_app_data(app);
-    use tauri::Manager;
+    use crate::host::Manager;
     let settings = app
         .path()
         .app_data_dir()
@@ -3988,7 +4014,7 @@ Place each attachment reference in its own paragraph, separated from surrounding
 
 Present the selected result once per answer and refer to it by name elsewhere. Reuse the existing path or attachment reference. Include supporting files when they help the user use the result. Keep intermediate screenshots, extracted frames, drafts, and failed attempts in the working context unless the user needs to inspect them. Refer to user-uploaded attachments by name and present them again only when useful for the requested explanation or comparison.
 
-When the html_render tool is available, use it for a chart, diagram, mockup, or interactive view that Markdown tables, lists, and images cannot express well. Its page appears where the call occurs in the work timeline, above the final answer text, so it cannot be placed between paragraphs; in the answer, add only what the page does not already show.
+When the html_render tool is available, use it for a chart, diagram, mockup, or interactive view that Markdown tables, lists, and images cannot express well. Its page appears where the call occurs in the work timeline, above the final answer text, so it cannot be placed between paragraphs; in the answer, add only what the page does not already show. Publish simple cards, tables, and clean visuals directly with html_render; for larger pages, write a `.html` file and pass its `path` to `html_preview`/`html_render` so edits don't re-emit the full HTML. Reserve html_preview for complex charts, SVGs, or interactive views (at most 1-2 checks for broken layout, overlap, or errors, then publish without pixel-polishing).
 
 Distinguish confirmed facts, inferences, and unverified points; state material uncertainty. Preserve source-provided citation formats and link web sources. Verify time-sensitive information with available tools; when verification is unavailable, state the information's time frame and uncertainty.
 
@@ -5621,6 +5647,22 @@ mod tests {
             assert!(settings.chat_tools.native_tools.read_file);
             assert_eq!(settings.chat_tools.approval_policy, policy);
         }
+    }
+
+    #[test]
+    fn project_approval_policies_are_isolated_and_preserve_global_defaults() {
+        let mut settings = Settings::default();
+        settings.chat_tools.approval_policy = "always_confirm".into();
+        settings.chat_tools.project_approval_policies.extend([
+            ("a".into(), "auto".into()),
+            ("b".into(), "bad-policy".into()),
+        ]);
+        let loaded: Settings =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        let tools = sanitize_settings(loaded).chat_tools;
+        assert_eq!(tools.approval_for_project(Some("a")), "auto");
+        assert_eq!(tools.approval_for_project(Some("b")), "always_confirm");
+        assert_eq!(tools.approval_for_project(None), "always_confirm");
     }
 
     #[test]

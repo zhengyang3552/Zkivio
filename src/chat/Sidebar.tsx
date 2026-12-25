@@ -1,9 +1,10 @@
+import { DeviceGlyph } from '../components/DeviceGlyph'
 import { FolderIcon as Folder } from '../components/FileIcon'
 import { SidebarNavItem as NavRow } from '../components/SidebarNavItem'
 import { notifyError } from '../components/appNoticeStore'
 import { memo, useCallback, useEffect, useLayoutEffect, useImperativeHandle, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from 'react'
 import { createPortal } from 'react-dom'
-import { save } from '@tauri-apps/plugin-dialog'
+import { save } from '../api/environmentDialog'
 import { ChevronRight, ChevronsDownUp, ChevronsUpDown, CircleArrowUp, FolderPlus, Layers, MoreHorizontal, Plus, Settings, SquarePen } from 'lucide-react'
 import type { ChatAssistant, ChatProject, ChatSet, ConversationListItem, ConversationSearchHit } from './types'
 import { AgentIcon, ComposeIcon, ExtensionsIcon, KnowledgeIcon, MediaIcon, NotesIcon, TasksIcon, SearchNavIcon } from '../settings/public/icons'
@@ -22,11 +23,13 @@ import { SetContextMenu } from './SetContextMenu'
 import { SetDialog } from './SetDialog'
 import { SidebarAccountMenu } from './SidebarAccountMenu'
 import { VoiceTrigger } from './voice/VoiceTrigger'
+import { isRemoteWebSession } from '../api/remoteBridge'
 import { getSettingsCached, peekSettingsSnapshot } from '../api/settingsCache'
 import { IconButton } from '../components/Button'
 import { Select } from '../settings/public/controls'
 import { getSharedAppUpdateStore } from '../settings/public/updates'
-import { chatApi, type SidebarConversations } from './api'
+import { environmentView, subscribeEnvironmentView } from '../api/environmentView'
+import { chatApi as standaloneApi, chatApiFor, type SidebarConversations } from './api'
 import { applyIdOrder, moveIdToIndex } from '../utils/pointerReorder'
 import { useInsertionReorder } from '../utils/insertionReorder'
 import { applyConversationPins, withPinAt, type ConversationPin } from './conversationPins'
@@ -36,12 +39,19 @@ import { clampSidebarWidth, SIDEBAR_DEFAULT_WIDTH, getRememberedRecentHidesProje
 import { useChatPerfRenderProbe } from './chatPerformanceProbe'
 import type { ConversationMenuAnchor } from './ConversationContextMenu'
 import type { ChatUserProfile } from './types'
+import { useRemoteWebSession } from '../components/remoteWebSession'
 import { UserAvatar } from './UserAvatar'
 import { i18n, useT, type I18n, type Lang } from '../components/i18n'
 import { conversationMarkdownFilename } from './conversationExport'
 import { displayConversationTitle, isPlaceholderTitle, isProvisionalTitle } from './conversationTitle'
 import { ProjectIcon } from './ProjectIcon'
+import { ProjectEnvironmentBadge } from './MultiMachineEnvironmentBadge'
+import { useDeviceNotices } from './deviceNotifications'
+import { otherDeviceThreads, useSidebarDevices, useSidebarDisclosure } from './useSidebarDevices'
+import { DeviceGroups, type NavigateDevice } from './SidebarDevices'
+import { scopedEntityKey, setListScrolling } from '../environment-runtime/public/index'
 import { confirmDialog } from '../components/dialogQueue'
+import type { BotEndpoint } from './bots/crossDeviceDelivery'
 import { SidebarBotsSection } from './bots/SidebarBotsSection'
 import { useBotsSnapshot } from './bots/botsStore'
 import { ConversationSearchDialog } from './ConversationSearchDialog'
@@ -207,6 +217,8 @@ export interface SidebarProps {
     conversation?: ConversationSearchHit | ConversationListItem,
     scope?: ConversationSelectionScope,
   ) => void
+  onOpenDevices?: (initialBot?: BotEndpoint, inbox?: boolean) => void
+  onNavigateDevice?: NavigateDevice
   onNewConversation: () => void
   onOpenInPopout?: (conversationId: string) => void | Promise<void>
   onConversationDeleted?: (id: string) => void
@@ -250,6 +262,7 @@ function SidebarUserFooter({
   const rowRef = useRef<HTMLDivElement>(null)
   const t = i18n[lang]
 
+  const webSession = useRemoteWebSession(lang)
   const updateStore = getSharedAppUpdateStore()
   const updateSnapshot = useSyncExternalStore(
     updateStore.subscribe,
@@ -306,7 +319,14 @@ function SidebarUserFooter({
           aria-haspopup="menu"
           aria-expanded={menuRect !== null}
         >
-          <UserAvatar profile={profile} size={22} />
+          <span className="relative flex shrink-0" title={webSession?.label}>
+            <UserAvatar profile={profile} size={22} />
+            {webSession && (
+              <span className="remote-session-dot" data-status={webSession.status} role="status">
+                <span className="sr-only">{webSession.label}</span>
+              </span>
+            )}
+          </span>
           <span
             className="min-w-0 flex-1 truncate text-[12px] text-neutral-700"
             title={profile.displayName || undefined}
@@ -330,7 +350,7 @@ function SidebarUserFooter({
             <CircleArrowUp strokeWidth={1.75} color="var(--accent)" />
           </IconButton>
         )}
-        <VoiceTrigger lang={lang} />
+        {!isRemoteWebSession() && <VoiceTrigger lang={lang} />}
         <IconButton
           size="xs"
           label={`${t.settings} (${isMac ? '⌘,' : 'Ctrl+,'})`}
@@ -473,6 +493,16 @@ function setSidebarResizing(aside: HTMLElement | null, resizing: boolean) {
   }
 }
 
+function initialFlatScope(flatView: boolean) {
+  if (!flatView || !location.hash.startsWith('#chat?')) return 'all'
+  const params = new URLSearchParams(location.hash.slice(6))
+  for (const kind of ['project', 'set']) {
+    const id = params.get(kind)
+    if (id) return kind + ':' + id
+  }
+  return 'all'
+}
+
 export const Sidebar = memo(function Sidebar({
   lang,
   currentConversationId,
@@ -488,6 +518,8 @@ export const Sidebar = memo(function Sidebar({
   onSelectSet,
   onSelectConversation,
   onNewConversation,
+  onOpenDevices,
+  onNavigateDevice,
   onOpenInPopout,
   onConversationDeleted,
   onForceDropConversation,
@@ -577,10 +609,11 @@ export const Sidebar = memo(function Sidebar({
   const [conversations, setConversations] = useState<ConversationListItem[]>([])
   const [delegatedParents, setDelegatedParents] = useState<SidebarConversations['delegatedParents']>({})
   const [pendingParents, setPendingParents] = useState<string[]>([])
+  const view = useSyncExternalStore(subscribeEnvironmentView, environmentView)
   useTauriEvent(watchPendingDelegationParents, parents => {
     setPendingParents(previous => previous.length === parents.length && previous.every((id, i) => id === parents[i])
       ? previous : parents)
-  }, [])
+  }, [view])
   const waitingConversations = useMemo(() => {
     if (!pendingParents.length) return interactionWaits
     const waits = new Map<string, SidebarWaitKind>(interactionWaits)
@@ -591,6 +624,7 @@ export const Sidebar = memo(function Sidebar({
     return waits
   }, [pendingParents, delegatedParents, generatingConversationIds, interactionWaits])
   const { tasks: scheduledTasks } = useScheduledTasks()
+  const chatApi = useMemo(() => view.environmentId ? chatApiFor(view) : standaloneApi, [view])
   const { bots } = useBotsSnapshot()
   const botHomeIds = useMemo(
     () => new Set(bots.map((b) => b.homeConversationId).filter((id): id is string => Boolean(id))),
@@ -628,7 +662,7 @@ export const Sidebar = memo(function Sidebar({
   const [activeTab, setActiveTab] = useState(getRememberedSidebarTab)
   const [sidebarView, setSidebarView] = useState(getRememberedSidebarView)
   const flatView = sidebarView === 'flat'
-  const [flatScope, setFlatScope] = useState('all')
+  const [flatScope, setFlatScope] = useState(() => initialFlatScope(flatView))
   const toggleSidebarView = () => {
     const next = flatView ? 'classic' : 'flat'
     setSidebarView(next)
@@ -647,16 +681,9 @@ export const Sidebar = memo(function Sidebar({
     rememberRecentHidesSets(next)
   }
 
-  const [collapsedProjectIds, setCollapsedProjectIds] = useState<Set<string>>(
-    () => new Set(),
-  )
-  const [expandedProjectConversationIds, setExpandedProjectConversationIds] = useState<Set<string>>(
-    () => new Set(),
-  )
-  const [collapsedSetIds, setCollapsedSetIds] = useState<Set<string>>(() => new Set())
-  const [expandedSetConversationIds, setExpandedSetConversationIds] = useState<Set<string>>(
-    () => new Set(),
-  )
+  const [collapsedGroups, setCollapsedGroups] = useSidebarDisclosure('collapsed')
+  const [expandedLists, setExpandedLists] = useSidebarDisclosure('expandedLists')
+  const [groupsReady, setGroupsReady] = useState(false)
   const [loading, setLoading] = useState(true)
   const [sectionMenuAnchor, setSectionMenuAnchor] = useState<ConversationMenuAnchor | null>(null)
   const [projectMenuState, setProjectMenuState] = useState<{
@@ -674,6 +701,35 @@ export const Sidebar = memo(function Sidebar({
   const [dialogSet, setDialogSet] = useState<ChatSet | null | undefined>(undefined)
   const [setDialogSaving, setSetDialogSaving] = useState(false)
   const [setDialogError, setSetDialogError] = useState('')
+  // Forget unscoped lists before rendering a different editor's summaries.
+  // The window's tab, collapsed groups, scroll container and bot rows stay mounted.
+  const [source, setSource] = useState(view)
+  if (source !== view) {
+    setSource(view)
+    setConversations([])
+    setDelegatedParents({})
+    setPendingParents([])
+    setProjects([])
+    setSets([])
+    setAssistants([])
+    setConversationPins({})
+    setPinOverrides({})
+    setSuppressedConversationIds(new Set())
+    setTitleGeneratingIds(new Set())
+    setProjectMenuState(null)
+    setSetMenuState(null)
+    setDialogProject(undefined)
+    setDialogSet(undefined)
+    setImportProject(null)
+    setProjectError('')
+    setSetDialogError('')
+    setProjectSaving(false)
+    setSetDialogSaving(false)
+    setSectionMenuAnchor(null)
+    setFlatScope(initialFlatScope(flatView))
+    setGroupsReady(false)
+    setLoading(true)
+  }
   const sectionMenuButtonRef = useRef<HTMLButtonElement>(null)
   const [userProfile, setUserProfile] = useState(() => resolveChatUserProfile())
   useChatPerfRenderProbe('Sidebar', {
@@ -704,16 +760,16 @@ export const Sidebar = memo(function Sidebar({
   type LoadOptions = { silent?: boolean }
   const sidebarRequestRef = useRef<{ promise: Promise<void>; queued?: LoadOptions } | null>(null)
   const sidebarMountedRef = useRef(false)
-  useEffect(() => {
+  useLayoutEffect(() => {
     sidebarMountedRef.current = true
     return () => {
       sidebarMountedRef.current = false
       sidebarRequestRef.current = null
     }
-  }, [])
+  }, [view])
 
   const loadSidebarData = useCallback((options: LoadOptions = {}): Promise<void> => {
-    if (!sidebarMountedRef.current) return Promise.resolve()
+    if (!sidebarMountedRef.current || view !== environmentView()) return Promise.resolve()
     const pending = sidebarRequestRef.current
     if (pending) {
       // Mutations arriving during a read need one fresh snapshot afterwards,
@@ -751,6 +807,7 @@ export const Sidebar = memo(function Sidebar({
               if (setResult.status === 'rejected') throw setResult.reason
               if (assistantResult.status === 'rejected') throw assistantResult.reason
               if (pinResult.status === 'rejected') throw pinResult.reason
+              setGroupsReady(true)
               setProjects(projectResult.value)
               setSets(setResult.value)
               setConversationPins(pinResult.value)
@@ -781,7 +838,7 @@ export const Sidebar = memo(function Sidebar({
       if (sidebarRequestRef.current === request) sidebarRequestRef.current = null
     })
     return request.promise
-  }, [t.chatSidebarLoadFailed])
+  }, [chatApi, t.chatSidebarLoadFailed, view])
 
   useEffect(() => {
     // Initial state already shows the skeleton. Subsequent invalidations keep
@@ -1212,6 +1269,36 @@ export const Sidebar = memo(function Sidebar({
     return map
   }, [conversationPins, isBotConversation, projects, visibleConversations])
 
+  const { unread: unreadNotices } = useDeviceNotices()
+  const directory = useSidebarDevices(!!onNavigateDevice)
+  const otherThreads = useMemo(() => otherDeviceThreads(directory.devices), [directory.devices])
+  // Keep each host's position stable as its summaries become editable rows.
+  const deviceOrder = directory.hosts.map(entry => entry.target.environmentId)
+  const activeIndex = deviceOrder.indexOf(directory.owner)
+  const groupKey = (kind: 'project' | 'set', id: string) =>
+    scopedEntityKey(directory.owner, kind + ':' + id)
+  // Keep all project headers in place until the newly opened host is editable.
+  const groupHosts = groupsReady ? directory.devices : directory.catalog
+  const groupThreads = useMemo(() => groupHosts === directory.devices ? otherThreads : otherDeviceThreads(groupHosts),
+    [groupHosts, directory.devices, otherThreads])
+  const toggleGroup = (key: string) => (previous: Set<string>) => {
+    const next = new Set(previous)
+    if (!next.delete(key)) next.add(key)
+    return next
+  }
+  const deviceGroups = (kind: 'project' | 'set', position: 'before' | 'after') => {
+    if (!onNavigateDevice) return null
+    const collection = { project: 'projects', set: 'sets' } as const
+    const hosts = groupHosts.filter(host => host.snapshot?.[collection[kind]].length &&
+      (deviceOrder.indexOf(host.environmentId) < activeIndex) === (position === 'before'))
+    if (!hosts.length) return null
+    return hosts.map(host => (
+      <DeviceGroups key={host.environmentId} host={host} kind={kind} threads={groupThreads} previewLimit={PROJECT_PREVIEW_LIMIT}
+        navigate={onNavigateDevice} lang={lang} collapsed={collapsedGroups} showAll={expandedLists}
+        onToggle={key => setCollapsedGroups(toggleGroup(key))}
+        onToggleAll={key => setExpandedLists(toggleGroup(key))} />
+    ))
+  }
   const visibleProjects = projects
 
   // ── 侧栏分组的手动顺序（docs/adr/0004）。数组顺序就是显示顺序，时间不参与。
@@ -1327,11 +1414,27 @@ export const Sidebar = memo(function Sidebar({
     [isBotConversation, visibleConversations],
   )
 
+  const linkedScopes = flatView ? directory.devices.flatMap(host => {
+    if (!host.ready || !host.snapshot) return []
+    const environmentId = host.environmentId
+    const scope = (kind: 'project' | 'set', id: string, name: string) => ({
+      value: 'linked:' + scopedEntityKey(environmentId, kind + ':' + id),
+      label: (kind === 'project' ? t.chatTabProjects : t.chatSetPrefix) + ' · ' + name,
+      title: name + ' · ' + host.label,
+      trailingIcon: <ProjectEnvironmentBadge project={{ id, environmentId }} />,
+      target: { kind, environmentId, id },
+    })
+    return [
+      ...host.snapshot.projects.filter(p => p.archivedAt == null).map(p => scope('project', p.id, p.name)),
+      ...host.snapshot.sets.map(set => scope('set', set.id, set.name)),
+    ]
+  }) : []
   const flatScopeOptions = [
     { value: 'all', label: t.chatSidebarAll },
     { value: 'ungrouped', label: t.chatSidebarUngrouped },
-    ...projects.map(project => ({ value: `project:${project.id}`, label: `${t.chatTabProjects} · ${project.name}` })),
-    ...sets.map(set => ({ value: `set:${set.id}`, label: `${t.chatSetPrefix} · ${set.name}` })),
+    ...projects.map(project => ({ value: `project:${project.id}`, label: `${t.chatTabProjects} · ${project.name}`, trailingIcon: flatView ? <ProjectEnvironmentBadge project={project} /> : null })),
+    ...sets.map(set => ({ value: `set:${set.id}`, label: `${t.chatSetPrefix} · ${set.name}`, trailingIcon: flatView ? <ProjectEnvironmentBadge project={{ id: set.id }} /> : null })),
+    ...linkedScopes,
   ]
   // A removed group falls back to the full list, without changing navigation.
   const effectiveFlatScope = flatScopeOptions.some(option => option.value === flatScope) ? flatScope : 'all'
@@ -1353,7 +1456,15 @@ export const Sidebar = memo(function Sidebar({
     : recentConversations.filter(conversation =>
       (!recentHidesProjects || !projects.some(project => conversationBelongsToProject(conversation, project)))
       && (!recentHidesSets || !(conversation.set_id ?? conversation.setId)))
+  const listedDeviceThreads = otherThreads.filter(({ thread }) => flatView
+    ? effectiveFlatScope === 'all' || (effectiveFlatScope === 'ungrouped' && !thread.projectId && !thread.setId)
+    : (!recentHidesProjects || !thread.projectId) && (!recentHidesSets || !thread.setId))
   const openFlatScope = (scope: string) => {
+    const linked = linkedScopes.find(item => item.value === scope)
+    if (linked) {
+      onNavigateDevice?.(linked.target)
+      return
+    }
     setFlatScope(scope)
     const project = projects.find(item => scope === `project:${item.id}`)
     const set = sets.find(item => scope === `set:${item.id}`)
@@ -1376,11 +1487,14 @@ export const Sidebar = memo(function Sidebar({
     ? conversations.filter((conv) => !isBotConversation(conv) && conversationBelongsToProject(conv, selectedProject)).length
     : conversations.filter((conv) => !isBotConversation(conv)).length
 
-  const allVisibleProjectsCollapsed = visibleProjects.length > 0 &&
-    visibleProjects.every((project) => collapsedProjectIds.has(project.id))
+  const canShowGroups = !flatView && activeTab !== 'conversations' && directory.catalog.some(host => host.snapshot)
+  const projectGroupIds = [...projectIds.map(id => groupKey('project', id)), ...groupHosts.flatMap(host =>
+    host.snapshot?.projects.filter(project => project.archivedAt == null).map(project => scopedEntityKey(host.environmentId, 'project:' + project.id)) ?? [])]
+  const allVisibleProjectsCollapsed = projectGroupIds.length > 0 && projectGroupIds.every(id => collapsedGroups.has(id))
 
-  const allVisibleSetsCollapsed =
-    sets.length > 0 && sets.every((set) => collapsedSetIds.has(set.id))
+  const setGroupIds = [...setIds.map(id => groupKey('set', id)), ...groupHosts.flatMap(host =>
+    host.snapshot?.sets.map(set => scopedEntityKey(host.environmentId, 'set:' + set.id)) ?? [])]
+  const allVisibleSetsCollapsed = setGroupIds.length > 0 && setGroupIds.every(id => collapsedGroups.has(id))
 
   const menuSet = setMenuState ? sets.find((set) => set.id === setMenuState.setId) : undefined
 
@@ -1470,6 +1584,20 @@ export const Sidebar = memo(function Sidebar({
           onClick={() => onOpenExtensionsItem('tasks')}
           active={extensionsActive === 'tasks'}
         />
+        {onOpenDevices && (
+          <div className="flex items-center gap-1 pr-1">
+            <NavRow icon={<DeviceGlyph size={18} />} label={lang === 'zh' ? '多设备工作台' : 'Device workbench'}
+              onClick={() => onOpenDevices()} />
+            {unreadNotices > 0 && (
+              <IconButton size="md" variant="ghost" label={(lang === 'zh' ? '未读通知' : 'Unread notifications') + ' · ' + unreadNotices}
+                onClick={() => onOpenDevices(undefined, true)}>
+                <span className="rounded-md bg-[var(--accent)] px-1.5 text-[11px] leading-[18px] tabular-nums text-[var(--text-onaccent)]">
+                  {unreadNotices > 99 ? '99+' : unreadNotices}
+                </span>
+              </IconButton>
+            )}
+          </div>
+        )}
         <ExtensionsNav
           entries={extensionEntries}
           activeItem={extensionsActive === 'tasks' ? null : extensionsActive}
@@ -1480,6 +1608,9 @@ export const Sidebar = memo(function Sidebar({
       <div className="mx-2 border-t border-[color-mix(in_srgb,var(--text)_8%,transparent)]" />
 
       <SidebarBotsSection
+        onCollaborate={directory.hosts.length > 1 ? onOpenDevices : undefined}
+        directory={directory}
+        onNavigateDevice={onNavigateDevice}
         lang={lang}
         conversations={visibleConversations}
         conversationPins={conversationPins}
@@ -1511,7 +1642,7 @@ export const Sidebar = memo(function Sidebar({
       />
 
       <div className="flex min-h-0 flex-1 flex-col" data-tauri-drag-region="false">
-        {loading ? (
+        {loading && !canShowGroups ? (
           <div className="space-y-1.5 px-1 py-3" aria-label={t.chatLoading} aria-busy="true">
             {[0, 1, 2, 3, 4, 5].map((i) => (
               <div key={i} className="kv-skeleton h-8 rounded-lg" />
@@ -1599,12 +1730,12 @@ export const Sidebar = memo(function Sidebar({
                     <IconButton
                       size="sm"
                       onClick={() => {
-                        setCollapsedSetIds((previous) => {
+                        setCollapsedGroups((previous) => {
                           const next = new Set(previous)
                           if (allVisibleSetsCollapsed) {
-                            sets.forEach((set) => next.delete(set.id))
+                            setGroupIds.forEach(id => next.delete(id))
                           } else {
-                            sets.forEach((set) => next.add(set.id))
+                            setGroupIds.forEach(id => next.add(id))
                           }
                           return next
                         })
@@ -1629,12 +1760,12 @@ export const Sidebar = memo(function Sidebar({
                     <IconButton
                       size="sm"
                       onClick={() => {
-                        setCollapsedProjectIds((previous) => {
+                        setCollapsedGroups((previous) => {
                           const next = new Set(previous)
                           if (allVisibleProjectsCollapsed) {
-                            visibleProjects.forEach((project) => next.delete(project.id))
+                            projectGroupIds.forEach(id => next.delete(id))
                           } else {
-                            visibleProjects.forEach((project) => next.add(project.id))
+                            projectGroupIds.forEach(id => next.add(id))
                           }
                           return next
                         })
@@ -1660,6 +1791,10 @@ export const Sidebar = memo(function Sidebar({
 
             <div
               ref={groupScrollRef}
+              onScroll={() => {
+                setListScrolling(true)
+                window.setTimeout(() => setListScrolling(false), 160)
+              }}
               className="kv-sidebar-groups custom-scrollbar kv-scrollbar-autohide relative min-h-0 flex-1 overflow-y-auto"
               data-tauri-drag-region="false"
             >
@@ -1684,24 +1819,26 @@ export const Sidebar = memo(function Sidebar({
             {!flatView && activeTab === 'projects' && (
             <section key="projects" className="chat-motion-tab-in group/projects px-1 pb-2 pt-1">
                 <div className="mt-1.5 space-y-1">
+                  {deviceGroups('project', 'before')}
                   {visibleProjects.map((project) => {
-                    const active = selectedProject?.id === project.id
+                    const active = selectedProject?.id === project.id && (!selectedProject.environmentId || selectedProject.environmentId === directory.owner)
                     const projectConversations = projectConversationMap.get(project.id) ?? []
-                    const collapsedProject = collapsedProjectIds.has(project.id)
-                    const expanded = expandedProjectConversationIds.has(project.id)
+                    const groupId = groupKey('project', project.id)
+                    const collapsedProject = collapsedGroups.has(groupId)
+                    const expanded = expandedLists.has(groupId)
                     const previewConversations = expanded
                       ? projectConversations
                       : projectConversations.slice(0, PROJECT_PREVIEW_LIMIT)
                     const isDragging = projectDrag.draggingId === project.id
                     return (
                       <div
-                        key={project.id}
+                        key={groupId}
                         data-reorder-id={project.id}
                         onPointerDown={(e) => projectDrag.startDrag(e, project.id)}
                         className={`kv-sidebar-group${isDragging ? ' is-dragging' : ''}`}
                       >
                         <div
-                          className={`kv-sidebar-group-row group flex min-w-0 items-center rounded-lg ${
+                          className={`kv-sidebar-group-row group relative flex min-w-0 items-center rounded-lg ${
                             active
                               ? 'bg-neutral-900/[0.04]'
                               : 'hover:bg-neutral-900/[0.035]'
@@ -1710,12 +1847,7 @@ export const Sidebar = memo(function Sidebar({
                           <button
                             type="button"
                             onClick={() => {
-                              setCollapsedProjectIds((previous) => {
-                                const next = new Set(previous)
-                                if (next.has(project.id)) next.delete(project.id)
-                                else next.add(project.id)
-                                return next
-                              })
+                              setCollapsedGroups(toggleGroup(groupId))
                             }}
                             className={`flex min-w-0 flex-1 items-center gap-1.5 px-2 py-1 text-left text-[13px] ${
                               active
@@ -1731,40 +1863,39 @@ export const Sidebar = memo(function Sidebar({
                               size={15}
                               className="shrink-0 text-neutral-500"
                             />
-                            <span className="min-w-0 truncate">{project.name}</span>
+                            <span className={`min-w-0 truncate group-hover:mr-14 group-focus-within:mr-14 ${projectMenuState?.projectId === project.id ? 'mr-14' : ''}`}>
+                              {project.name}
+                            </span>
+                            <ProjectEnvironmentBadge project={project} />
                           </button>
-                          <IconButton
-                            size="sm"
-                            data-no-drag
-                            onClick={(e) => {
-                              e.stopPropagation()
-                              openProjectMenu(project.id, e.currentTarget)
-                            }}
-                            className={`shrink-0 transition-opacity ${
-                              projectMenuState?.projectId === project.id
-                                ? 'opacity-100'
-                                : 'opacity-0 group-hover:opacity-100'
-                            }`}
-                            label={t.chatProjectActions}
-                          >
-                            <MoreHorizontal size={15} />
-                          </IconButton>
-                          <IconButton
-                            size="sm"
-                            onClick={(e) => {
-                              e.stopPropagation()
-                              setCollapsedProjectIds((previous) => {
-                                const next = new Set(previous)
-                                next.delete(project.id)
-                                return next
-                              })
-                              onSelectProject(project)
-                            }}
-                            className="mr-1 shrink-0 opacity-0 transition-opacity group-hover:opacity-100"
-                            label={t.chatNewChat}
-                          >
-                            <SquarePen size={15} strokeWidth={1.75} />
-                          </IconButton>
+                          <div className={`absolute right-1 flex items-center transition-opacity group-has-[.project-device]:right-8 group-hover:opacity-100 group-focus-within:opacity-100 ${projectMenuState?.projectId === project.id ? '' : 'opacity-0'}`}>
+                            <IconButton
+                              size="sm"
+                              data-no-drag
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                openProjectMenu(project.id, e.currentTarget)
+                              }}
+                              label={t.chatProjectActions}
+                            >
+                              <MoreHorizontal size={15} />
+                            </IconButton>
+                            <IconButton
+                              size="sm"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                setCollapsedGroups((previous) => {
+                                  const next = new Set(previous)
+                                  next.delete(groupId)
+                                  return next
+                                })
+                                onSelectProject(project)
+                              }}
+                              label={t.chatNewChat}
+                            >
+                              <SquarePen size={15} strokeWidth={1.75} />
+                            </IconButton>
+                          </div>
                         </div>
 
                       {!collapsedProject && previewConversations.length > 0 && (
@@ -1801,12 +1932,7 @@ export const Sidebar = memo(function Sidebar({
                         <button
                           type="button"
                           onClick={() => {
-                            setExpandedProjectConversationIds((previous) => {
-                              const next = new Set(previous)
-                              if (next.has(project.id)) next.delete(project.id)
-                              else next.add(project.id)
-                              return next
-                            })
+                            setExpandedLists(toggleGroup(groupId))
                           }}
                           className="ml-5 rounded-md px-1.5 py-0.5 text-left text-[13px] font-medium text-neutral-400 transition-colors hover:bg-neutral-900/[0.035] hover:text-neutral-600 dark:text-neutral-500"
                         >
@@ -1816,6 +1942,7 @@ export const Sidebar = memo(function Sidebar({
                       </div>
                     )
                   })}
+                  {deviceGroups('project', 'after')}
                 </div>
             </section>
             )}
@@ -1823,7 +1950,8 @@ export const Sidebar = memo(function Sidebar({
             {!flatView && activeTab === 'sets' && (
             <section key="sets" className="chat-motion-tab-in group/sets px-1 pb-2 pt-1">
                 <div className="mt-1.5 space-y-1">
-                  {sets.length === 0 ? (
+                  {deviceGroups('set', 'before')}
+                  {setGroupIds.length === 0 ? (
                     <button
                       type="button"
                       onClick={openCreateSetDialog}
@@ -1834,17 +1962,18 @@ export const Sidebar = memo(function Sidebar({
                     </button>
                   ) : (
                     sets.map((set) => {
-                      const active = selectedSet?.id === set.id
+                      const active = selectedSet?.id === set.id && (!selectedSet.environmentId || selectedSet.environmentId === directory.owner)
                       const setConversations = setConversationMap.get(set.id) ?? []
-                      const collapsedSet = collapsedSetIds.has(set.id)
-                      const expanded = expandedSetConversationIds.has(set.id)
+                      const groupId = groupKey('set', set.id)
+                      const collapsedSet = collapsedGroups.has(groupId)
+                      const expanded = expandedLists.has(groupId)
                       const previewConversations = expanded
                         ? setConversations
                         : setConversations.slice(0, PROJECT_PREVIEW_LIMIT)
                       const isDragging = setDrag.draggingId === set.id
                       return (
                         <div
-                          key={set.id}
+                          key={groupId}
                           data-reorder-id={set.id}
                           onPointerDown={(e) => setDrag.startDrag(e, set.id)}
                           className={`kv-sidebar-group${isDragging ? ' is-dragging' : ''}`}
@@ -1859,12 +1988,7 @@ export const Sidebar = memo(function Sidebar({
                             <button
                               type="button"
                               onClick={() => {
-                                setCollapsedSetIds((previous) => {
-                                  const next = new Set(previous)
-                                  if (next.has(set.id)) next.delete(set.id)
-                                  else next.add(set.id)
-                                  return next
-                                })
+                                setCollapsedGroups(toggleGroup(groupId))
                               }}
                               className={`flex min-w-0 flex-1 items-center gap-1.5 px-2 py-1 text-left text-[13px] ${
                                 active
@@ -1907,9 +2031,9 @@ export const Sidebar = memo(function Sidebar({
                               size="sm"
                               onClick={(e) => {
                                 e.stopPropagation()
-                                setCollapsedSetIds((previous) => {
+                                setCollapsedGroups((previous) => {
                                   const next = new Set(previous)
-                                  next.delete(set.id)
+                                  next.delete(groupId)
                                   return next
                                 })
                                 onSelectSet(set)
@@ -1955,12 +2079,7 @@ export const Sidebar = memo(function Sidebar({
                             <button
                               type="button"
                               onClick={() => {
-                                setExpandedSetConversationIds((previous) => {
-                                  const next = new Set(previous)
-                                  if (next.has(set.id)) next.delete(set.id)
-                                  else next.add(set.id)
-                                  return next
-                                })
+                                setExpandedLists(toggleGroup(groupId))
                               }}
                               className="ml-5 rounded-md px-1.5 py-0.5 text-left text-[13px] font-medium text-neutral-400 transition-colors hover:bg-neutral-900/[0.035] hover:text-neutral-600 dark:text-neutral-500"
                             >
@@ -1971,6 +2090,7 @@ export const Sidebar = memo(function Sidebar({
                       )
                     })
                   )}
+                  {deviceGroups('set', 'after')}
                 </div>
             </section>
             )}
@@ -1993,10 +2113,12 @@ export const Sidebar = memo(function Sidebar({
                 />
               )}
 
-              {listedConversations.length > 0 ? (
+              {listedConversations.length > 0 || listedDeviceThreads.length > 0 ? (
                 <div className="mt-1.5">
                     <ConversationList
                       conversations={listedConversations}
+                      deviceThreads={listedDeviceThreads}
+                      onNavigateDevice={onNavigateDevice}
                       cardLayout={flatView}
                       currentConversationId={sidebarConversationId}
                       generatingConversationIds={generatingConversationIds}
@@ -2122,6 +2244,8 @@ export const Sidebar = memo(function Sidebar({
 
     {searchOpen && (
       <ConversationSearchDialog
+        devices={directory.devices}
+        onNavigateDevice={onNavigateDevice}
         conversations={visibleConversations}
         currentConversationId={currentConversationId}
         generatingConversationIds={generatingConversationIds}

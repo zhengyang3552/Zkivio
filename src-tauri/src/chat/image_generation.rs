@@ -4,9 +4,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::host::AppHandle;
 use base64::{engine::general_purpose, Engine as _};
 use serde_json::Value;
-use tauri::AppHandle;
 
 use crate::api::send_with_failover;
 use crate::chat::model_metadata::normalize_model_name;

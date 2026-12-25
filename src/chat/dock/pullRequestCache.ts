@@ -1,12 +1,13 @@
-// 拉取请求列表缓存：键为「工作目录 + 状态」。负责内存缓存、本地持久化（重启后先显示上次列表）、
+// 拉取请求列表缓存：键为「设备 + 工作目录 + 状态」。负责内存缓存、本地持久化（重启后先显示上次列表）、
 // 同键并发请求合并，以及在没有该状态缓存时由其他状态的缓存拼出占位列表。
+import { environmentView } from '../../api/environmentView'
 import { dockApi } from './api'
 import { isTauriRuntime } from '../utils'
 import type { PullRequestItem, PullRequestList, PullRequestStateFilter } from '../../api/dockContracts'
 
 export type CachedList = { data: PullRequestList; at: number }
 
-const STORAGE_KEY = 'kivio-dock-pr-cache-v1'
+const STORAGE_KEY = 'kivio-dock-pr-cache-v2'
 /** 持久化的键数上限（按最近写入保留）。每键约 30 条 PR，体积在几十 KB 内。 */
 const MAX_KEYS = 12
 const SIDEBAR_WARM_STALE_MS = 5 * 60_000
@@ -33,7 +34,7 @@ export function getPullRequestCacheVersion(): number {
 }
 
 export function cacheKey(workdir: string, state: PullRequestStateFilter) {
-  return `${workdir}\n${state}`
+  return JSON.stringify([environmentView().environmentId, workdir, state])
 }
 
 function store(): Map<string, CachedList> {
@@ -78,11 +79,12 @@ export function writeCache(key: string, data: PullRequestList, at = Date.now()) 
 export function warmPullRequests(workdir: string) {
   if (!workdir || !isTauriRuntime()) return
   const now = Date.now()
-  const lastAttempt = warmAttemptedAt.get(workdir) ?? 0
+  const key = cacheKey(workdir, 'open')
+  const lastAttempt = warmAttemptedAt.get(key) ?? 0
   if (now - lastAttempt < SIDEBAR_WARM_STALE_MS) return
-  const cached = readCache(cacheKey(workdir, 'open'))
+  const cached = readCache(key)
   if (cached && now - cached.at < SIDEBAR_WARM_STALE_MS) return
-  warmAttemptedAt.set(workdir, now)
+  warmAttemptedAt.set(key, now)
   void fetchFirstPage(workdir, 'open').catch(() => {})
 }
 

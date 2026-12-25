@@ -1,3 +1,4 @@
+import { selectEnvironmentView } from './environmentView'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type {
   ChatRunEventEnvelope,
@@ -539,6 +540,27 @@ describe('chat protocol sync', () => {
   beforeEach(() => {
     chatProtocolTesting.reset()
     invokeMock.mockReset()
+  })
+
+  it('isolates revision cursors and discards a previous device’s pending sync', async ({ onTestFinished }) => {
+    onTestFinished(() => selectEnvironmentView('', true))
+    selectEnvironmentView('A')
+    let complete!: () => void
+    const stale = new Promise<unknown>((resolve) => { complete = () => resolve(syncResult(90)) })
+    let calls = 0
+    invokeMock.mockImplementation(async (cmd) => {
+      if (cmd !== 'chat_sync_state') return
+      return ++calls === 1 ? stale : syncResult(2)
+    })
+    const pending = syncChatProtocol('same')
+    await vi.waitFor(() => expect(calls).toBe(1))
+    selectEnvironmentView('B')
+    await syncChatProtocol('same')
+    complete()
+    await pending
+    expect(knownChatConversationRevision('same')).toBe(2)
+    selectEnvironmentView('A')
+    expect(knownChatConversationRevision('same')).toBe(0)
   })
 
   it('seeds the revision on first sight instead of demanding a resync', async () => {

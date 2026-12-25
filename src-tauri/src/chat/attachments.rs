@@ -4,8 +4,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::host::AppHandle;
 use base64::{engine::general_purpose, Engine as _};
-use tauri::AppHandle;
 use uuid::Uuid;
 
 use crate::chat::model::MessagePart;
@@ -281,7 +281,7 @@ const ARTIFACT_THUMBNAIL_MAX_DIM: u32 = 256;
 /// 返回是否发生了修改。已带 `path` 且文件在盘上的 artifact 只缩 `data_url` 不再写盘，
 /// 因此可重复安全调用（极噪的图缩略后可能仍超阈值、被再缩一次，幂等无害）。
 pub(crate) fn externalize_message_artifacts(
-    app: &AppHandle,
+    app: &dyn super::storage::ChatDataRoot,
     conversation_id: &str,
     message: &mut ChatMessage,
 ) -> bool {
@@ -314,7 +314,7 @@ const MODEL_IMAGE_FILE_PREFIX: &str = "msgimg-";
 /// 已有 `path` 的部件直接跳过 ⇒ 可重复安全调用（每次落盘都会跑）。写盘失败保守留着
 /// base64 不动：宁可文件大，也不要让模型丢一张已经看过的图。
 fn externalize_model_message_images(
-    app: &AppHandle,
+    app: &dyn super::storage::ChatDataRoot,
     conversation_id: &str,
     message: &mut ChatMessage,
 ) -> bool {
@@ -546,7 +546,7 @@ fn copy_history_resources_in_dirs(
 }
 
 pub(crate) fn externalize_builtin_history_media(
-    app: &AppHandle,
+    app: &dyn super::storage::ChatDataRoot,
     conversation_id: &str,
     state: &mut super::session_history::BuiltinHistory,
 ) -> Result<(), String> {
@@ -754,7 +754,7 @@ const API_IMAGE_PART_TYPES: [&str; 4] = ["image_url", "input_image", "image", "v
 /// 完成态消息走 `build_assistant_message`，`model_messages` 非空时 `api_messages` 会被清空，
 /// 所以那条路径上这个函数是空转（廉价谓词直接返回）。
 fn externalize_api_message_images(
-    app: &AppHandle,
+    app: &dyn super::storage::ChatDataRoot,
     conversation_id: &str,
     message: &mut ChatMessage,
 ) -> bool {
@@ -1043,7 +1043,7 @@ pub(crate) fn message_has_inline_artifact_to_externalize(message: &ChatMessage) 
 }
 
 fn externalize_artifact(
-    app: &AppHandle,
+    app: &dyn super::storage::ChatDataRoot,
     conversation_id: &str,
     artifact: &mut ChatToolArtifact,
 ) -> bool {
@@ -2896,7 +2896,7 @@ mod tests {
 
 /// Reuse the existing attachment store for the compacted provider tail.
 pub(crate) fn externalize_compaction_images(
-    app: &AppHandle,
+    app: &dyn super::storage::ChatDataRoot,
     conversation_id: &str,
     messages: &mut [serde_json::Value],
 ) {

@@ -3,11 +3,13 @@ import { createChatRunSettlement, type ChatRunTerminal } from './chatRunSettleme
 import { createChatSendReservations } from './chatSendReservations'
 import { createOptimisticUserPresentation } from './optimisticUserPresentation'
 import { chatApi } from './api'
+import { environmentView } from '../api/environmentView'
+import { trackSend, verifySend } from './pendingSends'
 import type { Conversation, PendingAttachment } from './types'
 
 type Reservation = NonNullable<ReturnType<ReturnType<typeof createChatSendReservations>['claim']>>
 type SettlementPorts = Parameters<ReturnType<typeof createChatRunSettlement>['settleInvoke']>[3]
-type SendPort = Pick<typeof chatApi, 'sendMessage'>
+type SendPort = Pick<typeof chatApi, 'sendMessage'> & Partial<Pick<typeof chatApi, 'getConversationWindow'>>
 declare const sendClaimBrand: unique symbol
 export type SendClaim = { readonly [sendClaimBrand]: true }
 
@@ -42,6 +44,7 @@ type StreamPayloadIdentity = {
 export type PreparedRunOutcome =
   | { kind: 'persisted'; conversation: Conversation }
   | { kind: 'persisted_error'; conversation: Conversation; error: Error }
+  | { kind: 'unconfirmed'; error: Error }
   | { kind: 'not_committed'; error: Error }
 
 type PreparedRunIntent = {
@@ -401,6 +404,11 @@ export function createChatExecutionOwner(
       }
       let outcome: PreparedRunOutcome
       let persistedForSettlement: Conversation | null = null
+      const view = environmentView()
+      const { conversationId } = intent.lease
+      const messageId = active.get(conversationId)?.userMessageId ?? undefined
+      const settleReceipt = messageId && (!view.primaryLocal || (typeof document !== 'undefined' && document.documentElement.dataset.remoteWeb === '1'))
+        ? trackSend(view, conversationId, messageId) : undefined
       try {
         const conversation = await sendPort.sendMessage(
           intent.lease.conversationId,
@@ -408,7 +416,7 @@ export function createChatExecutionOwner(
           intent.attachments,
           intent.attachmentSkillId,
           intent.planMessageId,
-          active.get(intent.lease.conversationId)?.userMessageId ?? undefined,
+          messageId,
           ...(intent.botDirectReplyTo ? [intent.botDirectReplyTo] : []),
         )
         persistedForSettlement = conversation
@@ -422,10 +430,20 @@ export function createChatExecutionOwner(
               ? (value as { message: string }).message
               : '发送失败')
         const kept = (value as { conversation?: Conversation } | null)?.conversation
-        outcome = kept
-          ? { kind: 'persisted_error', conversation: kept, error }
-          : { kind: 'not_committed', error }
+        if (kept) {
+          outcome = { kind: 'persisted_error', conversation: kept, error }
+        } else if (error.name === 'UnconfirmedCommandError' || (settleReceipt && error.name === 'AbortError')) {
+          // A lost response is not a rejected input. Read the original user row
+          // without replaying the model turn or guessing by message text.
+          const found = messageId && sendPort.getConversationWindow
+            ? await verifySend(view, conversationId, messageId, sendPort.getConversationWindow) : null
+          persistedForSettlement = found
+          outcome = found ? { kind: 'persisted', conversation: found } : { kind: 'unconfirmed', error }
+        } else {
+          outcome = { kind: 'not_committed', error }
+        }
       }
+      settleReceipt?.(outcome.kind === 'unconfirmed')
       try {
         await effects.onOutcome(outcome)
       } catch (error) {

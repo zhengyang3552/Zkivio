@@ -406,7 +406,7 @@ pub struct NetworkProxyTestResult {
 }
 
 /// Probe a (possibly unsaved) setting with one request to an external endpoint.
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn network_proxy_test(
     settings: NetworkProxySettings,
 ) -> Result<NetworkProxyTestResult, String> {

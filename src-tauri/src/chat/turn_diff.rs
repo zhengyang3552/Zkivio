@@ -26,9 +26,9 @@ use std::sync::{LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::host::AppHandle;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tauri::AppHandle;
 use wait_timeout::ChildExt;
 
 const TURN_DIFF_PREFIX: &str = "turndiff-";
@@ -326,10 +326,10 @@ pub(crate) fn spawn_baseline(
     conversation_id: &str,
     workdir: Option<PathBuf>,
     isolated_worktree: bool,
-) -> Option<tauri::async_runtime::JoinHandle<Option<TurnDiffBaseline>>> {
+) -> Option<crate::host::async_runtime::JoinHandle<Option<TurnDiffBaseline>>> {
     let dir = workdir.filter(|p| !p.as_os_str().is_empty())?;
     let conv_id = conversation_id.to_string();
-    Some(tauri::async_runtime::spawn_blocking(move || {
+    Some(crate::host::async_runtime::spawn_blocking(move || {
         capture_baseline_sync(&conv_id, &dir, isolated_worktree)
     }))
 }
@@ -337,7 +337,7 @@ pub(crate) fn spawn_baseline(
 pub(crate) async fn finish_turn_diff(
     app: &AppHandle,
     conversation_id: &str,
-    baseline_task: Option<tauri::async_runtime::JoinHandle<Option<TurnDiffBaseline>>>,
+    baseline_task: Option<crate::host::async_runtime::JoinHandle<Option<TurnDiffBaseline>>>,
     tool_calls: &[crate::chat::ToolCallRecord],
 ) -> Option<TurnDiffSummary> {
     let baseline = baseline_task?.await.ok()??;
@@ -372,7 +372,7 @@ pub(crate) async fn finish_turn_diff(
     }
 
     let capture =
-        tauri::async_runtime::spawn_blocking(move || finish_capture_sync(baseline, scope))
+        crate::host::async_runtime::spawn_blocking(move || finish_capture_sync(baseline, scope))
             .await
             .ok()??;
 
@@ -425,7 +425,7 @@ fn write_turn_diff_patch(
     write_res
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_get_turn_diff(
     app: AppHandle,
     conversation_id: String,
@@ -1311,7 +1311,7 @@ pub(crate) fn is_non_mutating_shell_command(raw: &str) -> bool {
     {
         return false;
     }
-    let Some(segments) = split_shell_segments(&sanitized) else {
+    let Some(segments) = split_shell_segments(&sanitized, false) else {
         return false;
     };
     !segments.is_empty() && segments.iter().all(|seg| is_non_mutating_segment(seg))
@@ -1339,7 +1339,10 @@ fn strip_benign_redirections(input: &str) -> String {
     s
 }
 
-fn split_shell_segments(input: &str) -> Option<Vec<Vec<String>>> {
+pub(crate) fn split_shell_segments(
+    input: &str,
+    allow_background: bool,
+) -> Option<Vec<Vec<String>>> {
     let mut segments: Vec<Vec<String>> = Vec::new();
     let mut current_tokens: Vec<String> = Vec::new();
     let mut token = String::new();
@@ -1370,12 +1373,12 @@ fn split_shell_segments(input: &str) -> Option<Vec<Vec<String>>> {
                     token.push('\\');
                 }
             }
-            c if c.is_ascii_whitespace() => {
+            c if c.is_ascii_whitespace() && c != '\n' => {
                 if !token.is_empty() {
                     current_tokens.push(std::mem::take(&mut token));
                 }
             }
-            ';' => {
+            ';' | '\n' => {
                 if !token.is_empty() {
                     current_tokens.push(std::mem::take(&mut token));
                 }
@@ -1395,8 +1398,11 @@ fn split_shell_segments(input: &str) -> Option<Vec<Vec<String>>> {
                 }
             }
             '&' => {
-                if chars.peek() == Some(&'&') {
-                    let _ = chars.next();
+                let conjunction = chars.peek() == Some(&'&');
+                if conjunction || allow_background {
+                    if conjunction {
+                        chars.next();
+                    }
                     if !token.is_empty() {
                         current_tokens.push(std::mem::take(&mut token));
                     }
@@ -1423,7 +1429,7 @@ fn split_shell_segments(input: &str) -> Option<Vec<Vec<String>>> {
     Some(segments)
 }
 
-fn is_env_assignment(tok: &str) -> bool {
+pub(crate) fn is_env_assignment(tok: &str) -> bool {
     let Some((name, _)) = tok.split_once('=') else {
         return false;
     };

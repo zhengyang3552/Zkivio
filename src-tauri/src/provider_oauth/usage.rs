@@ -615,9 +615,9 @@ async fn api_key_usage(provider: &ModelProvider) -> Result<AccountUsage, String>
 }
 
 /// Account quota for OAuth sessions and API-key plans that publish a quota endpoint.
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn provider_oauth_usage(
-    state: tauri::State<'_, AppState>,
+    state: crate::host::State<'_, AppState>,
     provider: ModelProvider,
 ) -> Result<AccountUsage, String> {
     if provider.request.oauth.is_none() {

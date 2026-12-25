@@ -1,3 +1,4 @@
+use crate::host::{AppHandle, Manager};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufReader, ErrorKind, Read, Write};
@@ -5,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
-use tauri::{AppHandle, Manager};
 
 use serde::Deserialize;
 
@@ -53,8 +53,8 @@ pub use conversations::{
 };
 pub use index::load_index;
 pub(crate) use index::{
-    conversation_index_needs_persist, load_index_or_scan, persist_healed_conversation_index,
-    publish_verified_legacy_rows, save_index,
+    conversation_index_needs_persist, index_rows_by_id, load_index_or_scan,
+    persist_healed_conversation_index, publish_verified_legacy_rows, save_index,
 };
 pub(crate) use migration::rewrite_conversation_artifact_paths;
 pub use migration::{
@@ -244,12 +244,35 @@ pub(crate) fn atomic_write_bytes(path: &Path, content: &[u8], label: &str) -> Re
     Err(format!("write {label} file failed"))
 }
 
+/// The conversation body, attachments, progress journal and import binding
+/// must be resolved from the same application data directory.
+pub trait ChatDataRoot: Sync {
+    fn chat_data_root(&self) -> Result<PathBuf, String>;
+}
+
+impl ChatDataRoot for AppHandle {
+    fn chat_data_root(&self) -> Result<PathBuf, String> {
+        self.path()
+            .app_data_dir()
+            .map_err(|e| format!("app_data_dir unavailable: {e}"))
+    }
+}
+
+impl ChatDataRoot for PathBuf {
+    fn chat_data_root(&self) -> Result<PathBuf, String> {
+        Ok(self.clone())
+    }
+}
+
+impl<T: ChatDataRoot + ?Sized> ChatDataRoot for &T {
+    fn chat_data_root(&self) -> Result<PathBuf, String> {
+        (**self).chat_data_root()
+    }
+}
+
 /// 获取对话存储根目录：{app_data_dir}/conversations/
-pub fn conversations_dir(app: &AppHandle) -> Result<PathBuf, String> {
-    let base = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("app_data_dir unavailable: {e}"))?;
+pub fn conversations_dir(app: &dyn ChatDataRoot) -> Result<PathBuf, String> {
+    let base = app.chat_data_root()?;
     let dir = base.join("conversations");
     if !dir.exists() {
         fs::create_dir_all(&dir).map_err(|e| format!("create conversations dir: {e}"))?;
@@ -258,7 +281,7 @@ pub fn conversations_dir(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 /// 获取对话索引文件路径
-pub fn index_file_path(app: &AppHandle) -> Result<PathBuf, String> {
+pub fn index_file_path(app: &dyn ChatDataRoot) -> Result<PathBuf, String> {
     Ok(conversations_dir(app)?.join("index.json"))
 }
 
@@ -273,7 +296,7 @@ pub fn assistants_file_path(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 /// 获取对话文件路径
-pub fn conversation_file_path(app: &AppHandle, id: &str) -> Result<PathBuf, String> {
+pub fn conversation_file_path(app: &dyn ChatDataRoot, id: &str) -> Result<PathBuf, String> {
     validate_conversation_id(id)?;
     conversation_path_in_dir(&conversations_dir(app)?, id)
 }
@@ -294,13 +317,16 @@ pub(crate) fn draft_journal_path(app: &AppHandle, id: &str) -> Result<PathBuf, S
     Ok(conversations_dir(app)?.join(format!("{id}.draft.jsonl")))
 }
 
-pub(crate) fn conversation_attachments_path(app: &AppHandle, id: &str) -> Result<PathBuf, String> {
+pub(crate) fn conversation_attachments_path(
+    app: &dyn ChatDataRoot,
+    id: &str,
+) -> Result<PathBuf, String> {
     validate_conversation_id(id)?;
     Ok(conversations_dir(app)?.join(format!("{id}_attachments")))
 }
 
 /// 获取对话附件目录
-pub fn conversation_attachments_dir(app: &AppHandle, id: &str) -> Result<PathBuf, String> {
+pub fn conversation_attachments_dir(app: &dyn ChatDataRoot, id: &str) -> Result<PathBuf, String> {
     let dir = conversation_attachments_path(app, id)?;
     if !dir.exists() {
         fs::create_dir_all(&dir).map_err(|e| format!("create attachments dir: {e}"))?;

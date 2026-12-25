@@ -1,9 +1,9 @@
 //! A Study source is attached once, then remains readable through ordinary file tools.
 use std::{io::Write, path::Path};
 
+use crate::host::AppHandle;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tauri::AppHandle;
 
 use crate::extension_sdk::{
     atomic_write, conversation_attachments_dir, conversation_file_path, conversations_dir,
@@ -12,13 +12,13 @@ use crate::extension_sdk::{
 
 /// Only confirmed absence permits unlinking. Unreadable or corrupt files must
 /// retain their Study associations so a temporary storage failure loses no work.
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn reading_missing_conversations(
     app: AppHandle,
     ids: Vec<String>,
 ) -> Result<Vec<String>, String> {
     let _lease = crate::extension_sdk::command_lease("study").await?;
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let mut missing = Vec::new();
         for id in ids {
             if !conversation_file_path(&app, &id)?
@@ -191,7 +191,7 @@ fn cache_text(path: &Path, pages: Vec<String>) -> Result<(), String> {
         "Study text cache",
     )
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn reading_text(
     app: AppHandle,
     id: String,
@@ -200,7 +200,7 @@ pub async fn reading_text(
     pages: Option<Vec<String>>,
 ) -> Result<Option<Vec<String>>, String> {
     let _lease = crate::extension_sdk::command_lease("study").await?;
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let folder = super::document_dir(&super::directory(&app)?, &id)?;
         let path =
             super::operations::pdf_path(&folder, kind.unwrap_or_default(), run_id.as_deref())?;
@@ -242,7 +242,7 @@ fn associate(root: &Path, source: &Source) -> Result<(), String> {
     }
     Ok(())
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn reading_prepare_chat(
     app: AppHandle,
     id: String,
@@ -252,7 +252,7 @@ pub async fn reading_prepare_chat(
     run_id: Option<String>,
 ) -> Result<PreparedChat, String> {
     let _lease = crate::extension_sdk::command_lease("study").await?;
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let conversation = load_conversation(&app, &conversation_id)?;
         let folder = super::document_dir(&super::directory(&app)?, &id)?;
         let document: super::ReadingDocument = serde_json::from_str(

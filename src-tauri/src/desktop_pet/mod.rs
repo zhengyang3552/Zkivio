@@ -753,6 +753,7 @@ mod tests {
                 ChatRunEvent::RunCompleted {
                     full: String::new(),
                     conversation_revision: 0,
+                    withdrawn: None,
                 },
             ),
             now,
@@ -887,6 +888,7 @@ mod tests {
                 ChatRunEvent::RunCompleted {
                     full: String::new(),
                     conversation_revision: 0,
+                    withdrawn: None,
                 },
             ),
             now,
@@ -937,6 +939,7 @@ mod tests {
                 ChatRunEvent::RunCompleted {
                     full: String::new(),
                     conversation_revision: 0,
+                    withdrawn: None,
                 },
             ),
             later,

@@ -53,7 +53,7 @@ pub(super) fn is_viewing(conversation_id: &str) -> bool {
     cached_is_viewing(&VIEWING, conversation_id)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn chat_report_notification_view(
     window: tauri::WebviewWindow,
     route: String,

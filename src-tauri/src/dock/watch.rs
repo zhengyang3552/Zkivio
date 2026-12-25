@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::host::Emitter;
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
-use tauri::Emitter;
 
 pub const WORKSPACE_ACTIVITY_EVENT: &str = "workspace:activity";
 
@@ -39,7 +39,7 @@ struct WatchInner {
 }
 
 pub struct WorkspaceWatchService {
-    app_handle: tauri::AppHandle,
+    app_handle: crate::host::AppHandle,
     inner: Mutex<WatchInner>,
     // 每目录单调 revision：放在 WatchInner 外，watcher 重建不归零
     // （前端把 revision 回退视为强制失效）。
@@ -47,7 +47,7 @@ pub struct WorkspaceWatchService {
 }
 
 impl WorkspaceWatchService {
-    pub fn new(app_handle: tauri::AppHandle) -> Self {
+    pub fn new(app_handle: crate::host::AppHandle) -> Self {
         Self {
             app_handle,
             inner: Mutex::new(WatchInner::default()),
@@ -112,9 +112,9 @@ impl WorkspaceWatchService {
 }
 
 /// 前端声明关注的工作目录集合（全量替换语义）。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_workspace_watch_set(
-    state: tauri::State<'_, Arc<WorkspaceWatchService>>,
+    state: crate::host::State<'_, Arc<WorkspaceWatchService>>,
     workdirs: Vec<String>,
 ) -> Result<(), String> {
     let service: &Arc<WorkspaceWatchService> = state.inner();

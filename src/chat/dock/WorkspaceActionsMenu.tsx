@@ -1,3 +1,5 @@
+import { environmentView, requireCurrentView } from '../../api/environmentView'
+import { isEmbeddedDock, useDockCapabilities } from './useDockCapabilities'
 import { FolderIcon as FolderOpen } from '../../components/FileIcon'
 // 标题栏工作区面板，参照 T3 Code 的 ThreadDetailsPanel：
 // 段一 = 项目行 / Open in 拆分按钮；段二 = 分支 / Git 主操作拆分按钮 / Changes（仅项目对话）；
@@ -222,6 +224,11 @@ function WorkspaceActionsPanel({
   const presence = usePresence(open, conversationChanged)
   const panelMotion = !inline || presence.closing ? motionClass(presence.closing) : ''
   const showGit = Boolean(projectName)
+  const local = isEmbeddedDock()
+  const rights = useDockCapabilities(open && showGit ? workdir : '')
+  const gitDisabled = !rights.gitWrite
+  const gitHint = rights.loading ? t.dockLoading : lang === 'zh' ? '当前连接没有 Git 写入权限' : 'Git write access unavailable'
+  const owner = environmentView()
   const { state, diffStat, loading: gitLoading, applyMutationState, refresh } = useGitBadge(open && showGit ? workdir : '', true)
   const tasks = useBackgroundTasks(conversationId)
   const { running: activeTasks, finished: finishedTasks } = partitionTasks(tasks)
@@ -315,11 +322,11 @@ function WorkspaceActionsPanel({
   }, [open, inline])
 
   useEffect(() => {
-    if (!open) return
+    if (!open || !local) return
     let cancelled = false
     dockApi.availableEditors().then((ids) => { if (!cancelled) setEditors(ids) }).catch(() => { if (!cancelled) setEditors([]) })
     return () => { cancelled = true }
-  }, [open])
+  }, [open, local])
 
   const isRepo = state?.status === 'ready'
   const head = isRepo ? state.head : ''
@@ -411,7 +418,7 @@ function WorkspaceActionsPanel({
   }
 
   const pickBranch = (pick: BranchPick) => {
-    if (busy) return
+    if (busy || gitDisabled || owner !== environmentView()) return
     setBusy('branch')
     void run(async () => {
       const result = pick.kind === 'create'
@@ -421,24 +428,24 @@ function WorkspaceActionsPanel({
       if (!result.ok) throw new Error(result.message)
     }).finally(() => {
       setBusy(null)
-      loadBranches()
+      if (owner === environmentView()) loadBranches()
     })
   }
 
   const initRepo = async () => {
-    if (busy) return
+    if (busy || gitDisabled || owner !== environmentView()) return
     setBusy('init')
     await run(async () => {
       const result = await dockApi.gitInit(workdir)
       applyMutationState(result.state)
       if (!result.ok) throw new Error(result.message)
-      loadBranches()
+      if (owner === environmentView()) loadBranches()
     })
     setBusy(null)
   }
 
   const gitAction = async (action: GitAction) => {
-    if (busy) return
+    if (busy || gitDisabled || owner !== environmentView()) return
     // 发布需要先填仓库名：展开就地表单，不弹窗。
     if (action === 'publish') {
       setPublishing(true)
@@ -457,13 +464,16 @@ function WorkspaceActionsPanel({
           const staged = await dockApi.gitStageAll(workdir)
           if (!staged.ok) throw new Error(staged.message)
           // 参照 T3：不弹窗，由标题摘要模型按暂存区改动写提交信息；模型不可用时按文件名生成。
+          requireCurrentView(owner)
           const message = await chatApi.generateCommitMessage(workdir, conversationId)
             .catch(() => defaultCommitMessage(entries))
+          requireCurrentView(owner)
           const committed = await dockApi.gitCommit(workdir, message)
           applyMutationState(committed.state)
           if (!committed.ok) throw new Error(committed.message)
         }
         if (action !== 'commit') {
+          requireCurrentView(owner)
           const pushed = await dockApi.gitPush(workdir)
           applyMutationState(pushed.state)
           if (!pushed.ok) throw new Error(pushed.message)
@@ -471,13 +481,13 @@ function WorkspaceActionsPanel({
       }
       setDone(doneLabel[action])
       void refresh({ silent: true })
-      loadBranches()
+      if (owner === environmentView()) loadBranches()
     })
     setBusy(null)
   }
 
   const publishRepository = async (repository: string, isPrivate: boolean) => {
-    if (busy) return
+    if (busy || gitDisabled || owner !== environmentView()) return
     setBusy('publish')
     setDone(null)
     await run(async () => {
@@ -486,7 +496,7 @@ function WorkspaceActionsPanel({
       if (!published.ok) throw new Error(published.message)
       setPublishing(false)
       setDone(doneLabel.publish)
-      loadBranches()
+      if (owner === environmentView()) loadBranches()
     })
     setBusy(null)
   }
@@ -610,11 +620,11 @@ function WorkspaceActionsPanel({
               icon={<Monitor className={PANEL_ICON} />}
               title={workdir}
               trailing={<FolderOpen open className={PANEL_ICON} />}
-              onClick={() => void run(() => dockApi.fsOpenPath(workdir, '', 'open'))}
+              onClick={local ? () => void run(() => dockApi.fsOpenPath(workdir, '', 'open')) : undefined}
             >
               <span className="min-w-0 flex-1 truncate">{name}</span>
             </PanelRow>}
-            {show.openIn && workdir && <SplitRow
+            {local && show.openIn && workdir && <SplitRow
               key={`open-in:${conversationId}`}
               icon={<OpenTargetIcon id={preferred} />}
               label={t.workspaceOpenIn.replace('{editor}', targetName(preferred))}
@@ -634,7 +644,7 @@ function WorkspaceActionsPanel({
                 icon={environment.worktree ? <FolderGit2 className={PANEL_ICON} /> : <Laptop className={PANEL_ICON} />}
                 label={environment.worktree ? t.workspaceEnvWorktree : t.workspaceEnvLocal}
                 meta={environment.worktreeBranch ?? (environment.locked ? undefined : t.workspaceEnvChoose)}
-                hint={environment.locked ? t.workspaceEnvLocked : undefined}
+                hint={environment.locked ? t.workspaceEnvLocked : gitDisabled ? gitHint : undefined}
                 disabled={environment.locked}
                 menuLabel={t.workspaceItemEnvironment}
                 menu={environment.locked ? null : (close) => (
@@ -645,6 +655,7 @@ function WorkspaceActionsPanel({
                         type="button"
                         role="menuitemradio"
                         aria-checked={environment.worktree === worktree}
+                        disabled={worktree && (gitDisabled || !isRepo)}
                         className={ITEM}
                         onClick={() => { close(); environment.onChange(worktree) }}
                       >
@@ -672,18 +683,19 @@ function WorkspaceActionsPanel({
 
           {showGit && state && !gitPending && (isRepo ? ((show.branch || show.gitActions || show.changes) &&
             <PanelSection>
+              {gitDisabled && <p role="status" className="px-2.5 py-1 text-xs text-[var(--text-muted)]">{gitHint}</p>}
               {show.branch && <SplitRow
                 key={`branch:${conversationId}`}
                 icon={busy === 'branch' ? <Loader2 className={`${PANEL_ICON} animate-spin`} /> : <GitBranch className={PANEL_ICON} />}
                 label={state.head || 'HEAD'}
                 meta={syncMeta}
-                disabled={Boolean(busy)}
+                disabled={gitDisabled || Boolean(busy)}
                 menuLabel={t.dockGitBranchLabel}
-                menu={(close) => (
+                menu={gitDisabled ? null : (close) => (
                   <WorkspaceBranchPicker
                     data={branchData}
                     lang={lang}
-                    disabled={Boolean(busy)}
+                    disabled={gitDisabled || Boolean(busy)}
                     onPick={(pick) => { close(); pickBranch(pick) }}
                   />
                 )}
@@ -693,11 +705,11 @@ function WorkspaceActionsPanel({
                 icon={done ? <Check className={`${PANEL_ICON} !text-emerald-500`} /> : busy && busy !== 'branch' && busy !== 'init' ? <Loader2 className={`${PANEL_ICON} animate-spin`} /> : quick.action === 'publish' ? <Globe className={PANEL_ICON} /> : quick.action === 'pull' ? <CloudDownload className={PANEL_ICON} /> : quick.action === 'commit' ? <GitCommitHorizontal className={PANEL_ICON} /> : <CloudUpload className={PANEL_ICON} />}
                 label={done ? <span role="status" aria-live="polite">{done}</span> : busy && busy !== 'branch' && busy !== 'init' ? busyLabel[busy] : actionLabel[quick.action]}
                 meta={!done && quick.kind === 'hint' && quick.hint !== 'busy' && !busy ? hintShort[quick.hint] : undefined}
-                disabled={Boolean(done) || quick.kind === 'hint'}
-                hint={quick.kind === 'hint' ? hintLabel[quick.hint] || undefined : undefined}
+                disabled={gitDisabled || Boolean(done) || quick.kind === 'hint'}
+                hint={gitDisabled ? gitHint : quick.kind === 'hint' ? hintLabel[quick.hint] || undefined : undefined}
                 onPrimary={() => { if (quick.kind === 'run') void gitAction(quick.action) }}
                 menuLabel={t.workspaceGitOptions}
-                menu={(close) => (
+                menu={gitDisabled ? null : (close) => (
                   <>
                     <button type="button" role="menuitem" disabled={!menuState.commit} className={ITEM} onClick={() => { close(); void gitAction('commit') }}>
                       <GitCommitHorizontal size={14} strokeWidth={1.8} className="shrink-0" />
@@ -724,7 +736,7 @@ function WorkspaceActionsPanel({
                   </>
                 )}
               />}
-              {show.gitActions && publishing && (
+              {!gitDisabled && show.gitActions && publishing && (
                 <WorkspacePublishForm
                   workdir={workdir}
                   defaultName={(state.repoRoot || workdir).split(/[\\/]/).filter(Boolean).pop() || name}
@@ -753,9 +765,10 @@ function WorkspaceActionsPanel({
             </PanelSection>
           ) : state.status === 'not_repo' && show.gitActions ? (
             <PanelSection>
+              {gitDisabled && <p role="status" className="px-2.5 py-1 text-xs text-[var(--text-muted)]">{gitHint}</p>}
               <PanelRow
                 icon={busy === 'init' ? <Loader2 className={`${PANEL_ICON} animate-spin`} /> : <GitBranch className={PANEL_ICON} />}
-                disabled={Boolean(busy)}
+                disabled={gitDisabled || Boolean(busy)}
                 onClick={() => void initRepo()}
               >
                 <span className="min-w-0 flex-1 truncate">{t.dockGitInitRepo}</span>

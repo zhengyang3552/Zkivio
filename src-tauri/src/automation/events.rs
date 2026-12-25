@@ -1,4 +1,4 @@
-use tauri::{AppHandle, Emitter};
+use crate::host::{AppHandle, Emitter};
 
 use super::types::{AutomationChangedEvent, AutomationRunEvent};
 

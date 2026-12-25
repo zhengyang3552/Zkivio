@@ -83,7 +83,19 @@ pub struct AskUserResponseResult {
 pub struct PendingAskUserPrompt {
     pub run_id: String,
     pub prompt: AskUserPromptPayload,
+    pub user_only: bool,
     pub sender: oneshot::Sender<AskUserResponseResult>,
+}
+
+impl PendingAskUserPrompt {
+    pub(crate) fn is_public(&self) -> bool {
+        !self.user_only
+            && !self
+                .prompt
+                .questions
+                .iter()
+                .any(|question| question.is_secret)
+    }
 }
 
 pub fn is_ask_user_tool_name(name: &str) -> bool {
@@ -591,6 +603,7 @@ mod tests {
         let mut pending = HashMap::from([(
             "ask".into(),
             PendingAskUserPrompt {
+                user_only: false,
                 run_id: "run".into(),
                 prompt,
                 sender,
@@ -636,6 +649,7 @@ mod tests {
         let pending = Arc::new(Mutex::new(HashMap::from([(
             "ask".into(),
             PendingAskUserPrompt {
+                user_only: false,
                 run_id: "run".into(),
                 prompt,
                 sender,

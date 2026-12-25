@@ -6,8 +6,8 @@ use std::fs;
 use std::io::Read;
 use std::path::PathBuf;
 
+use crate::host::{AppHandle, Emitter, Manager};
 use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Emitter, Manager};
 
 use crate::api::effective_retry_attempts;
 use crate::state::AppState;
@@ -151,7 +151,7 @@ async fn build_doc_index(
 
     // Built-in parse (txt/md/html/pdf-text/docx/xlsx), or image → OCR per the config.
     let parsed = super::process::process_document(state, &doc_cfg, &path).await?;
-    let pieces = tauri::async_runtime::spawn_blocking(move || {
+    let pieces = crate::host::async_runtime::spawn_blocking(move || {
         let split = |text: &str| {
             chunking::chunk_with(
                 text,
@@ -356,7 +356,7 @@ async fn run_index(
 /// Import a file into a library. Reads the dropped path, snapshots it under
 /// `sources/`, registers the document as `indexing`, and kicks off background
 /// indexing. Returns the freshly-created (or existing, on hash dedup) document.
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn kb_upload_document(
     app: AppHandle,
     kb_id: String,
@@ -365,7 +365,7 @@ pub(crate) async fn kb_upload_document(
     let op = super::operation_guard().await;
     super::heal_stale_indexing_once(&app);
     let _slot = UPLOAD_SLOTS.acquire().await.map_err(|e| e.to_string())?;
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let _slot = _slot;
         let src = PathBuf::from(&file_path);
         if !parse::is_supported_ext(&src) {
@@ -394,7 +394,7 @@ pub(crate) async fn kb_upload_document(
                 let app2 = app.clone();
                 let doc_id = existing.id.clone();
                 drop(write);
-                tauri::async_runtime::spawn(run_index(app2, kb_id, doc_id, op));
+                crate::host::async_runtime::spawn(run_index(app2, kb_id, doc_id, op));
             }
             return Ok(existing);
         }
@@ -425,7 +425,7 @@ pub(crate) async fn kb_upload_document(
         let _ = refresh_library_counts(&app, &kb_id);
 
         let app2 = app.clone();
-        tauri::async_runtime::spawn(async move {
+        crate::host::async_runtime::spawn(async move {
             run_index(app2, kb_id, doc_id, op).await;
         });
 
@@ -436,7 +436,7 @@ pub(crate) async fn kb_upload_document(
 }
 
 /// Import a new URL or replace its current revision after the new one is indexed.
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn kb_import_url(
     app: AppHandle,
     kb_id: String,
@@ -550,7 +550,7 @@ pub(crate) async fn kb_import_url(
             return Err(error);
         }
         let _ = refresh_library_counts(&app, &kb_id);
-        tauri::async_runtime::spawn(run_index(app, kb_id, doc.id.clone(), op));
+        crate::host::async_runtime::spawn(run_index(app, kb_id, doc.id.clone(), op));
     }
     Ok(doc)
 }
@@ -607,7 +607,7 @@ fn truncate_name(s: &str) -> String {
 
 /// Rebuild each document independently. Its last successful index remains
 /// searchable until its replacement commits.
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn kb_reindex_library(
     app: AppHandle,
     kb_id: String,
@@ -642,7 +642,7 @@ pub(crate) async fn kb_reindex_library(
 
 /// Build a complete index alongside the published one, then publish its model
 /// and database together by switching the library's atomically written pointer.
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn kb_update_embedding(
     app: AppHandle,
     kb_id: String,
@@ -749,7 +749,7 @@ pub(super) fn remove_index_files(path: &std::path::Path) {
 
 /// Set a library's embedding-request batch size (0 = use the built-in default).
 /// Only affects future indexing requests — no reindex, existing vectors untouched.
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn kb_set_embed_batch_size(
     app: AppHandle,
     kb_id: String,

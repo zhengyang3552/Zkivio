@@ -2398,6 +2398,12 @@
             "type": {
               "const": "run_completed",
               "type": "string"
+            },
+            "withdrawn": {
+              "type": [
+                "boolean",
+                "null"
+              ]
             }
           },
           "required": [
@@ -3000,6 +3006,12 @@
             "type": {
               "const": "run_completed",
               "type": "string"
+            },
+            "withdrawn": {
+              "type": [
+                "boolean",
+                "null"
+              ]
             }
           },
           "required": [

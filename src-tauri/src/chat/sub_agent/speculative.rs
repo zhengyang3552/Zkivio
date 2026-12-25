@@ -6,9 +6,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use crate::host::{AppHandle, Manager};
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Manager};
 use tokio::{sync::mpsc, task::JoinHandle};
 
 use super::task::{self, SpeculativeRun};
@@ -138,6 +138,8 @@ impl OwnedContext {
             mcp_tool_ids: &self.mcp_tool_ids,
             mcp_server_ids: &self.mcp_server_ids,
             approval_policy: &self.approval_policy,
+            vault_environment: &[],
+            vault_redactions: None,
             interactive_host: self.interactive_host,
         }
     }

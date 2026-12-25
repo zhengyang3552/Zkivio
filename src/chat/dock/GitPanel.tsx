@@ -1,3 +1,4 @@
+import { useDockCapabilities } from './useDockCapabilities'
 // Git 面板：Changes（分组列表 + 提交框）/ History（提交线图 + 文件统计）两视图。
 import { useEffect, useMemo, useState } from 'react'
 import {
@@ -61,6 +62,7 @@ export function GitPanel({ workdir, active, lang, onRevealInTree }: GitPanelProp
   const t = i18n[lang]
   const review = useGitReview({ workdir, active })
   const { status, busy } = review
+  const { gitWrite, loading: checkingAccess } = useDockCapabilities(workdir)
 
   const [view, setView] = useState<'changes' | 'history'>('changes')
   const [commitMessage, setCommitMessage] = useState('')
@@ -108,6 +110,7 @@ export function GitPanel({ workdir, active, lang, onRevealInTree }: GitPanelProp
   )
 
   const mutate = (action: Parameters<typeof review.runMutation>[0]) => {
+    if (!gitWrite) return
     void review.runMutation(action).catch(() => {
       // 错误已落到 review.mutationError，这里只吞掉 rejection。
     })
@@ -115,7 +118,7 @@ export function GitPanel({ workdir, active, lang, onRevealInTree }: GitPanelProp
 
   const handleCommit = () => {
     const message = commitMessage.trim()
-    if (!message || partitioned.staged.length === 0) return
+    if (!gitWrite || !message || partitioned.staged.length === 0) return
     void review
       .runMutation(() => dockApi.gitCommit(workdir, message))
       .then(() => setCommitMessage(''))
@@ -173,7 +176,7 @@ export function GitPanel({ workdir, active, lang, onRevealInTree }: GitPanelProp
         onSelect: () => onRevealInTree(entry.path),
       })
     }
-    return items
+    return gitWrite ? items : items.filter(item => item.key === 'reveal')
   }
 
   const renderSection = (
@@ -247,7 +250,7 @@ export function GitPanel({ workdir, active, lang, onRevealInTree }: GitPanelProp
                   </span>
                 )}
                 <span className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
-                  {entry.staged ? (
+                  {!gitWrite ? null : entry.staged ? (
                     <IconButton
                       label={t.dockGitUnstage}
                       size="xs"
@@ -320,6 +323,7 @@ export function GitPanel({ workdir, active, lang, onRevealInTree }: GitPanelProp
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
+      {!checkingAccess && !gitWrite && <p className="px-3 py-1 text-xs text-muted-foreground">{t.dockDevelopmentReadOnly}</p>}
       {/* 顶栏：分支选择 + 视图切换 + 刷新 */}
       <div className="relative flex items-center gap-1 border-b border-neutral-200/70 px-2 py-1.5">
         <button
@@ -383,7 +387,7 @@ export function GitPanel({ workdir, active, lang, onRevealInTree }: GitPanelProp
                   label={t.dockGitNewBranch}
                   size="xs"
                   variant="ghost"
-                  disabled={!newBranch.trim() || busy}
+                  disabled={!gitWrite || !newBranch.trim() || busy}
                   onClick={() => {
                     mutate(() => dockApi.gitCreateBranch(workdir, newBranch.trim()))
                     setNewBranch('')
@@ -406,7 +410,7 @@ export function GitPanel({ workdir, active, lang, onRevealInTree }: GitPanelProp
                         ? 'font-medium text-neutral-900'
                         : 'text-neutral-600'
                     }`}
-                    disabled={branch.current || busy}
+                    disabled={!gitWrite || branch.current || busy}
                     onClick={() => {
                       setBranchOpen(false)
                       mutate(() => dockApi.gitSwitchBranch(workdir, branch.name))
@@ -472,7 +476,7 @@ export function GitPanel({ workdir, active, lang, onRevealInTree }: GitPanelProp
                       label={t.dockGitUnstage}
                       size="xs"
                       variant="ghost"
-                      disabled={busy}
+                      disabled={!gitWrite || busy}
                       onClick={() => mutate(() => dockApi.gitUnstageAll(workdir))}
                     >
                       <Minus size={12} />
@@ -488,7 +492,7 @@ export function GitPanel({ workdir, active, lang, onRevealInTree }: GitPanelProp
                       label={t.dockGitStage}
                       size="xs"
                       variant="ghost"
-                      disabled={busy}
+                      disabled={!gitWrite || busy}
                       onClick={() => mutate(() => dockApi.gitStageAll(workdir))}
                     >
                       <Plus size={12} />
@@ -535,7 +539,7 @@ export function GitPanel({ workdir, active, lang, onRevealInTree }: GitPanelProp
               variant="primary"
               fullWidth
               className="mt-1.5"
-              disabled={partitioned.staged.length === 0 || !commitMessage.trim() || busy}
+              disabled={!gitWrite || partitioned.staged.length === 0 || !commitMessage.trim() || busy}
               onClick={handleCommit}
             >
               {busy ? <Loader2 className="animate-spin" /> : <Check strokeWidth={2} />}

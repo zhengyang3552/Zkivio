@@ -6,6 +6,7 @@ import {
   Clock,
   FolderOpen,
   ListTodo,
+  MessagesSquare,
   MoreHorizontal,
   Pause,
   Pencil,
@@ -33,11 +34,19 @@ import { isChatWindowViewing } from '../notificationView'
 import type { ConversationListItem } from '../types'
 import { useClampedMenuPosition } from '../useClampedMenuPosition'
 import { useCloseAnimation } from '../useCloseAnimation'
+import { MachineGlyph } from '../../components/DeviceGlyph'
+import { DeviceThreadLink, type NavigateDevice } from '../SidebarDevices'
+import { environmentView } from '../../api/environmentView'
+import type { BotEndpoint } from './crossDeviceDelivery'
+import { botCommands, scopedEntityKey } from '../../environment-runtime/public/index'
+import { useSidebarDisclosure, type SidebarDirectory } from '../useSidebarDevices'
+import { sidebarBotRows, type SidebarBotRow } from './sidebarBotRows'
 import { BotAvatar } from './BotAvatar'
 import { NewBotModal } from './NewBotModal'
 import {
   botErrorMessage,
   confirmAndDeleteBot,
+  isPendingBotsSnapshot,
   markBotActivitySeen,
   refreshBotsSnapshot,
   setBotsSnapshotLocal,
@@ -80,6 +89,7 @@ function BotContextMenu({
   bot,
   anchor,
   lang,
+  onCollaborate,
   onOpenHome,
   onRename,
   onNewTopic,
@@ -89,15 +99,16 @@ function BotContextMenu({
   onDelete,
   onClose: onCloseProp,
 }: {
-  bot: BotSummary
+  bot: SidebarBotRow['bot']
   anchor: ConversationMenuAnchor
   lang: Lang
+  onCollaborate?: () => void
   onOpenHome: () => void
   onRename: () => void
   onNewTopic: () => void
-  onOpenDockTab: (tab: DockTab) => void
+  onOpenDockTab: (tab: 'bot_items' | 'bot_memory' | 'bot_settings') => void
   onTogglePause: () => void
-  onOpenFolder: () => void
+  onOpenFolder?: () => void
   onDelete: () => void
   onClose: () => void
 }) {
@@ -168,6 +179,15 @@ function BotContextMenu({
         <Plus strokeWidth={1.75} />
         {zh ? '新建子话题' : 'New Topic Chat'}
       </button>
+      {onCollaborate && (
+        <button type="button" role="menuitem" className="kv-menu-item" onClick={() => {
+          onClose()
+          onCollaborate()
+        }}>
+          <MessagesSquare strokeWidth={1.75} />
+          {zh ? '跨设备协作' : 'Collaborate across devices'}
+        </button>
+      )}
       <div className="my-1 border-t border-[var(--theme-surface-border)]" />
       <button
         type="button"
@@ -222,7 +242,7 @@ function BotContextMenu({
         {bot.paused ? <Play strokeWidth={1.75} /> : <Pause strokeWidth={1.75} />}
         {bot.paused ? (zh ? '恢复运行' : 'Resume Bot') : zh ? '暂停此 Bot' : 'Pause Bot'}
       </button>
-      <button
+      {onOpenFolder && <button
         type="button"
         role="menuitem"
         className="kv-menu-item"
@@ -233,7 +253,7 @@ function BotContextMenu({
       >
         <FolderOpen strokeWidth={1.75} />
         {zh ? '打开家目录' : 'Open Home Folder'}
-      </button>
+      </button>}
       <div className="my-1 border-t border-[var(--theme-surface-border)]" />
       <button
         type="button"
@@ -253,6 +273,9 @@ function BotContextMenu({
 }
 
 export interface SidebarBotsSectionProps {
+  onCollaborate?: (bot: BotEndpoint) => void
+  directory?: SidebarDirectory
+  onNavigateDevice?: NavigateDevice
   lang: Lang
   conversations: ConversationListItem[]
   conversationPins: Record<string, ConversationPin[]>
@@ -280,6 +303,9 @@ export interface SidebarBotsSectionProps {
 }
 
 export const SidebarBotsSection = memo(function SidebarBotsSection({
+  directory,
+  onCollaborate,
+  onNavigateDevice,
   lang,
   conversations,
   conversationPins,
@@ -303,13 +329,15 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
 }: SidebarBotsSectionProps) {
   const zh = lang === 'zh'
   const showDockTab = useContext(ChatDockTabContext)
-  const { bots } = useBotsSnapshot()
+  const snapshot = useBotsSnapshot()
+  const { bots } = snapshot
+  const hostId = directory?.owner ?? ''
   const [sectionCollapsed, setSectionCollapsed] = useState(getRememberedBotsCollapsed)
-  const [expandedBotIds, setExpandedBotIds] = useState<Set<string>>(() => new Set())
-  const [showAllTopicBotIds, setShowAllTopicBotIds] = useState<Set<string>>(() => new Set())
+  const [expandedBotIds, setExpandedBotIds] = useSidebarDisclosure('botTopics')
+  const [showAllTopicBotIds, setShowAllTopicBotIds] = useSidebarDisclosure('allBotTopics')
   const [newBotOpen, setNewBotOpen] = useState(false)
-  const [menuState, setMenuState] = useState<{ botId: string; anchor: ConversationMenuAnchor } | null>(null)
-  const [renamingBotId, setRenamingBotId] = useState<string | null>(null)
+  const [menuState, setMenuState] = useState<{ key: string; anchor: ConversationMenuAnchor } | null>(null)
+  const [renamingKey, setRenamingKey] = useState<string | null>(null)
   const [renameDraft, setRenameDraft] = useState('')
   const renameInputRef = useRef<HTMLInputElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
@@ -397,48 +425,54 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
     const owner = bots.find((b) => b.id === activeBotId)
     if (owner && owner.homeConversationId !== currentConversationId) {
       setExpandedBotIds((prev) => {
-        if (prev.has(owner.id)) return prev
+        if (prev.has(scopedEntityKey(hostId, owner.id))) return prev
         const next = new Set(prev)
-        next.add(owner.id)
+        next.add(scopedEntityKey(hostId, owner.id))
         return next
       })
     }
-  }, [bots, conversations, currentConversationId])
+  }, [bots, conversations, currentConversationId, hostId, setExpandedBotIds])
 
   useEffect(() => {
-    if (renamingBotId) {
+    if (renamingKey) {
       window.setTimeout(() => {
         renameInputRef.current?.focus()
         renameInputRef.current?.select()
       }, 15)
     }
-  }, [renamingBotId])
+  }, [renamingKey])
 
-  const totalNeedsYou = useMemo(
-    () => bots.reduce((sum, b) => sum + (b.needsYouCount || 0), 0),
-    [bots],
-  )
+  const rows = useMemo(() => sidebarBotRows(snapshot.bots, directory, !isPendingBotsSnapshot(snapshot)), [snapshot, directory])
+  const totalNeedsYou = rows.reduce((sum, { bot }) => sum + bot.needsYouCount, 0)
 
-  const startRenameBot = useCallback((bot: BotSummary) => {
-    setRenamingBotId(bot.id)
-    setRenameDraft(bot.name)
-  }, [])
+  const startRenameBot = (row: SidebarBotRow) => {
+    setRenamingKey(row.key)
+    setRenameDraft(row.bot.name)
+  }
 
-  const commitRenameBot = useCallback(
-    async (bot: BotSummary) => {
-      const trimmed = renameDraft.trim()
-      setRenamingBotId(null)
-      if (!trimmed || trimmed === bot.name) return
-      try {
-        await api.botsUpdate(bot.id, { name: trimmed })
-        await refreshBotsSnapshot()
-        onSidebarMutated()
-      } catch (err) {
-        notifyError(botErrorMessage(err))
-      }
-    },
-    [onSidebarMutated, renameDraft],
-  )
+  const refreshRow = async (row: SidebarBotRow) => {
+    directory?.refresh()
+    if (row.editable) {
+      await refreshBotsSnapshot()
+      onSidebarMutated()
+    }
+  }
+
+  const updateBot = async (row: SidebarBotRow, patch: { name: string } | { paused: boolean }) => {
+    try {
+      if (row.environmentId) await botCommands(row.environmentId, row.bot.id).update(patch)
+      else await api.botsUpdate(row.bot.id, patch)
+      await refreshRow(row)
+    } catch (err) {
+      notifyError(botErrorMessage(err))
+    }
+  }
+
+  const commitRenameBot = (row: SidebarBotRow) => {
+    const name = renameDraft.trim()
+    setRenamingKey(null)
+    if (name && name !== row.bot.name) void updateBot(row, { name })
+  }
 
   const openBotHome = useCallback(
     async (bot: BotSummary) => {
@@ -452,14 +486,14 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
         const homeIsUnread =
           (homeId ? conversationRunMarks?.get(homeId) === 'unread' : false)
           || Boolean(homeConv?.triage?.unread)
-        if (!homeIsUnread && !expandedBotIds.has(bot.id)) {
+        if (!homeIsUnread && !expandedBotIds.has(scopedEntityKey(hostId, bot.id))) {
           const unreadTopic = topics.find(
             (t) => conversationRunMarks?.get(t.id) === 'unread' || Boolean(t.triage?.unread),
           )
           if (unreadTopic) {
             setExpandedBotIds((prev) => {
               const next = new Set(prev)
-              next.add(bot.id)
+              next.add(scopedEntityKey(hostId, bot.id))
               return next
             })
             onSelectConversation(unreadTopic.id, unreadTopic, { project: null, set: null })
@@ -480,30 +514,32 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
     [
       conversationRunMarks,
       conversations,
-      expandedBotIds,
+      expandedBotIds, hostId, setExpandedBotIds,
       onSelectConversation,
       onSidebarMutated,
       topicsByBot,
     ],
   )
 
-  const createBotTopic = useCallback(
-    async (bot: BotSummary) => {
-      try {
-        const { conversation } = await api.botsCreateTopicChat(bot.id)
-        setExpandedBotIds((prev) => {
-          const next = new Set(prev)
-          next.add(bot.id)
-          return next
-        })
+  const createBotTopic = async (row: SidebarBotRow) => {
+    const origin = environmentView()
+    try {
+      const { conversation } = row.environmentId
+        ? await botCommands(row.environmentId, row.bot.id).createTopic()
+        : await api.botsCreateTopicChat(row.bot.id)
+      directory?.refresh()
+      if (origin !== environmentView()) return
+      setExpandedBotIds(prev => new Set(prev).add(row.key))
+      if (row.editable) {
         onSidebarMutated()
         onSelectConversation(conversation.id, undefined, { project: null, set: null })
-      } catch (err) {
-        notifyError(botErrorMessage(err))
+      } else {
+        onNavigateDevice?.({ kind: 'conversation', environmentId: row.environmentId, id: conversation.id })
       }
-    },
-    [onSelectConversation, onSidebarMutated],
-  )
+    } catch (err) {
+      notifyError(botErrorMessage(err))
+    }
+  }
 
   const openBotDockSurface = useCallback(
     async (bot: BotSummary, tab: DockTab) => {
@@ -519,47 +555,40 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
     [conversations, currentConversationId, openBotHome, showDockTab],
   )
 
-  const toggleBotPaused = useCallback(async (bot: BotSummary) => {
+  const deleteBot = async (row: SidebarBotRow) => {
     try {
-      await api.botsUpdate(bot.id, { paused: !bot.paused })
-      await refreshBotsSnapshot()
+      const { bot } = row
+      const remove = row.environmentId ? botCommands(row.environmentId, bot.id).remove : undefined
+      if (!await confirmAndDeleteBot(bot, zh, remove)) return
+      if (row.editable && currentConversationId) {
+        const active = conversations.find(c => c.id === currentConversationId)
+        if ((active?.bot_id ?? active?.botId) === bot.id || currentConversationId === bot.homeConversationId) {
+          onConversationDeleted?.(currentConversationId)
+        }
+      }
+      await refreshRow(row)
     } catch (err) {
       notifyError(botErrorMessage(err))
     }
-  }, [])
-
-  const deleteBot = useCallback(
-    async (bot: BotSummary) => {
-      try {
-        const activeConv = conversations.find((c) => c.id === currentConversationId)
-        const activeBelongsToBot =
-          (activeConv?.bot_id ?? activeConv?.botId) === bot.id
-          || currentConversationId === bot.homeConversationId
-        if (!await confirmAndDeleteBot(bot, zh)) return
-        if (activeBelongsToBot && currentConversationId) {
-          onConversationDeleted?.(currentConversationId)
-        }
-        await refreshBotsSnapshot()
-        onSidebarMutated()
-      } catch (err) {
-        notifyError(botErrorMessage(err))
-      }
-    },
-    [conversations, currentConversationId, onConversationDeleted, onSidebarMutated, zh],
-  )
+  }
 
   const handleBotCreated = useCallback(
-    (result: BotCreatedResult) => {
+    (result: BotCreatedResult, environmentId?: string) => {
       setNewBotOpen(false)
       if (sectionCollapsed) {
         setSectionCollapsed(false)
         rememberBotsCollapsed(false)
       }
+      if (environmentId && environmentId !== directory?.owner) {
+        directory?.refresh()
+        onNavigateDevice?.({ kind: 'bot', environmentId, id: result.bot.id, homeConversationId: result.homeConversation.id })
+        return
+      }
       void refreshBotsSnapshot()
       onSidebarMutated()
       onSelectConversation(result.homeConversation.id, undefined, { project: null, set: null })
     },
-    [onSelectConversation, onSidebarMutated, sectionCollapsed],
+    [directory, onNavigateDevice, onSelectConversation, onSidebarMutated, sectionCollapsed],
   )
 
   const dragGhost = useMemo(() => {
@@ -574,24 +603,34 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
     return null
   }, [botDrag, bots, conversations, topicDrag, zh])
 
-  const menuBot = menuState ? bots.find((b) => b.id === menuState.botId) : undefined
+  const menuRow = menuState ? rows.find(row => row.key === menuState.key && row.ready) : undefined
 
-  const collapsedPreviewBots = useMemo(() => {
-    if (!sectionCollapsed || bots.length === 0) return []
-    return [...bots]
-      .sort((a, b) => {
-        const aScore =
-          (a.needsYouCount > 0 ? 100 : 0)
-          + ((a.homeConversationId && generatingConversationIds.has(a.homeConversationId)) ? 40 : 0)
-          + (a.workingCount > 0 ? 10 : 0)
-        const bScore =
-          (b.needsYouCount > 0 ? 100 : 0)
-          + ((b.homeConversationId && generatingConversationIds.has(b.homeConversationId)) ? 40 : 0)
-          + (b.workingCount > 0 ? 10 : 0)
-        return bScore - aScore
-      })
-      .slice(0, 5)
-  }, [bots, generatingConversationIds, sectionCollapsed])
+  const openRow = async (row: SidebarBotRow, botPanel?: 'bot_items' | 'bot_memory' | 'bot_settings') => {
+    if (row.editable) return botPanel ? openBotDockSurface(row.editable, botPanel) : openBotHome(row.editable)
+    if (!row.ready || !onNavigateDevice) return
+    const { bot, environmentId } = row
+    const unread = !botPanel && !row.homeUnread && !expandedBotIds.has(row.key)
+      ? row.linkedTopics.find(topic => topic.thread.unread) : undefined
+    if (unread) return onNavigateDevice({ kind: 'conversation', environmentId, id: unread.thread.id })
+    const origin = environmentView()
+    try {
+      const homeConversationId = bot.homeConversationId ??
+        (await botCommands(environmentId, bot.id).openHome()).conversation.id
+      if (origin === environmentView()) {
+        onNavigateDevice({ kind: 'bot', environmentId, id: bot.id, homeConversationId, ...(botPanel ? { botPanel } : {}) })
+      }
+    } catch (err) {
+      notifyError(botErrorMessage(err))
+    }
+  }
+  const isRunning = (row: SidebarBotRow) => row.editable
+    ? (!!row.bot.homeConversationId && generatingConversationIds.has(row.bot.homeConversationId))
+      || (topicsByBot.get(row.bot.id) ?? []).some(c => generatingConversationIds.has(c.id))
+    : !!row.running
+  const priority = (row: SidebarBotRow) =>
+    (row.bot.needsYouCount > 0 ? 100 : 0) + (isRunning(row) ? 40 : 0) + (row.bot.workingCount > 0 ? 10 : 0)
+  const collapsedPreviewBots = sectionCollapsed
+    ? [...rows].sort((a, b) => priority(b) - priority(a)).slice(0, 5) : []
 
   return (
     <>
@@ -632,17 +671,18 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
 
             {sectionCollapsed && collapsedPreviewBots.length > 0 && (
               <div className="flex min-w-0 items-center gap-0.5 overflow-hidden py-0.5 pl-0.5">
-                {collapsedPreviewBots.map((bot) => {
-                  const running =
-                    (Boolean(bot.homeConversationId) && generatingConversationIds.has(bot.homeConversationId!))
-                    || (topicsByBot.get(bot.id) ?? []).some((c) => generatingConversationIds.has(c.id))
+                {collapsedPreviewBots.map((row) => {
+                  const { bot } = row
+                  const running = isRunning(row)
                   const hasDot = bot.needsYouCount > 0 || running
                   return (
                     <button
-                      key={bot.id}
+                      key={row.key}
                       type="button"
-                      title={bot.name}
-                      onClick={() => void openBotHome(bot)}
+                      title={row.owner ? bot.name + ' · ' + row.owner.label : bot.name}
+                      aria-label={row.owner ? bot.name + ' · ' + row.owner.label : bot.name}
+                      disabled={!row.ready}
+                      onClick={() => openRow(row)}
                       className="relative inline-flex shrink-0 items-center justify-center rounded-full transition-transform duration-[var(--kv-dur-fast)] ease-[var(--kv-ease-spring)] hover:z-10 hover:scale-110"
                     >
                       <BotAvatar
@@ -694,7 +734,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                   document.body,
                 )}
 
-              {bots.length === 0 ? (
+              {rows.length === 0 ? (
                 <button
                   type="button"
                   onClick={() => setNewBotOpen(true)}
@@ -721,17 +761,18 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                   </span>
                 </button>
               ) : (
-              bots.map((bot) => {
-                const topics = topicsByBot.get(bot.id) ?? []
-                const expandedTopics = expandedBotIds.has(bot.id)
-                const showAllTopics = showAllTopicBotIds.has(bot.id)
+              rows.map((row) => {
+                const { bot, editable, linkedTopics } = row
+                const id = row.key
+                const topics = editable ? topicsByBot.get(bot.id) ?? [] : []
+                const topicCount = topics.length + linkedTopics.length
+                const expandedTopics = expandedBotIds.has(id)
+                const showAllTopics = showAllTopicBotIds.has(id)
                 const previewTopics = showAllTopics ? topics : topics.slice(0, TOPIC_PREVIEW_LIMIT)
-                const homeId = bot.homeConversationId ?? undefined
+                const homeId = editable ? bot.homeConversationId ?? undefined : undefined
                 const isHomeActive = Boolean(homeId) && currentConversationId === homeId
                 const isTopicActive = topics.some((c) => c.id === currentConversationId)
-                const isBotGenerating =
-                  (Boolean(homeId) && generatingConversationIds.has(homeId!))
-                  || topics.some((c) => generatingConversationIds.has(c.id))
+                const isBotGenerating = isRunning(row)
                 const homeWait =
                   (homeId ? waitingConversations?.get(homeId) : undefined)
                   ?? (!expandedTopics
@@ -749,33 +790,36 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                   && !isTopicActive
                   && (homeRunMark === 'unread'
                     || Boolean(homeConv?.triage?.unread)
+                    || row.homeUnread
+                    || (!expandedTopics && linkedTopics.some(topic => topic.thread.unread))
                     || collapsedUnreadTopic
                     || bot.unseenItemActivity)
                 const homeScheduleNames = homeId ? scheduledTaskNamesByConversation?.get(homeId) : undefined
-                const isDragging = botDrag.draggingId === bot.id
-                const isRenaming = renamingBotId === bot.id
+                const isDragging = editable && botDrag.draggingId === bot.id
+                const isRenaming = row.ready && renamingKey === row.key
 
                 return (
                   <div
-                    key={bot.id}
-                    data-reorder-id={bot.id}
+                    key={row.key}
+                    data-reorder-id={editable?.id}
                     onPointerDown={(e) => {
-                      if (!isRenaming) botDrag.startDrag(e, bot.id)
+                      if (editable && !isRenaming) botDrag.startDrag(e, bot.id)
                     }}
-                    className={`kv-bot-sidebar-group kv-sidebar-group${isDragging ? ' is-dragging' : ''}`}
+                    className={`${editable ? 'kv-bot-sidebar-group ' : ''}kv-sidebar-group${isDragging ? ' is-dragging' : ''}`}
                   >
                     <div
                       onContextMenu={(e) => {
+                        if (!row.ready) return
                         e.preventDefault()
                         e.stopPropagation()
                         setMenuState({
-                          botId: bot.id,
+                          key: row.key,
                           anchor: { left: e.clientX, top: e.clientY },
                         })
                       }}
                       className={`kv-sidebar-group-row kv-bot-sidebar-row group flex min-w-0 items-center rounded-lg ${
                         isHomeActive ? 'is-active' : isTopicActive ? 'is-topic-active' : ''
-                      }${menuState?.botId === bot.id ? ' is-menu-open' : ''}`}
+                      }${menuState?.key === row.key ? ' is-menu-open' : ''}`}
                     >
                       {isRenaming ? (
                         <div className="flex h-full min-w-0 flex-1 items-center gap-[9px] pl-[11px] pr-2" data-no-drag>
@@ -788,14 +832,14 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                             maxLength={64}
                             value={renameDraft}
                             onChange={(e) => setRenameDraft(e.target.value)}
-                            onBlur={() => void commitRenameBot(bot)}
+                            onBlur={() => void commitRenameBot(row)}
                             onKeyDown={(e) => {
                               if (e.key === 'Enter') {
                                 e.preventDefault()
-                                void commitRenameBot(bot)
+                                void commitRenameBot(row)
                               } else if (e.key === 'Escape') {
                                 e.preventDefault()
-                                setRenamingBotId(null)
+                                setRenamingKey(null)
                               }
                             }}
                             className="h-6 min-w-0 flex-1 rounded border border-[var(--accent)] bg-transparent px-1.5 text-[13px] font-medium leading-none text-[var(--text)] outline-none"
@@ -805,8 +849,9 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                         <>
                           <button
                             type="button"
-                            onClick={() => void openBotHome(bot)}
-                            onDoubleClick={() => startRenameBot(bot)}
+                            disabled={!row.ready}
+                            onClick={() => openRow(row)}
+                            onDoubleClick={() => startRenameBot(row)}
                             title={bot.soulSummary ? `${bot.name} — ${bot.soulSummary}` : bot.name}
                             className={`flex h-full min-w-0 flex-1 items-center gap-[9px] pl-[11px] pr-1 text-left text-[13px] ${
                               isHomeActive ? 'font-medium text-[var(--text)]' : 'font-medium'
@@ -830,7 +875,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                             <span className="min-w-0 flex-1 truncate">{bot.name}</span>
                           </button>
 
-                          {topics.length > 0 && (
+                          {topicCount > 0 && (
                             <button
                               type="button"
                               data-no-drag
@@ -838,8 +883,8 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                                 e.stopPropagation()
                                 setExpandedBotIds((prev) => {
                                   const next = new Set(prev)
-                                  if (next.has(bot.id)) next.delete(bot.id)
-                                  else next.add(bot.id)
+                                  if (next.has(id)) next.delete(id)
+                                  else next.add(id)
                                   return next
                                 })
                               }}
@@ -875,8 +920,9 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                                   data-no-drag
                                   onClick={(e) => {
                                     e.stopPropagation()
-                                    void openBotDockSurface(bot, 'bot_items')
+                                    void openRow(row, 'bot_items')
                                   }}
+                                  disabled={!row.ready}
                                   title={zh ? '有事项等待你拍板' : 'Items need your input'}
                                   className="kv-bot-pop pointer-events-auto inline-flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-amber-500/16 px-[5.5px] text-[10.5px] font-semibold leading-none tabular-nums text-amber-700 transition-colors hover:bg-amber-500/25 dark:text-amber-300"
                                 >
@@ -909,7 +955,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                               ) : null}
                             </span>
 
-                            <div className="kv-bot-row-actions">
+                            {row.ready && <div className="kv-bot-row-actions">
                               <IconButton
                                 size="xs"
                                 data-no-drag
@@ -917,7 +963,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                                   e.stopPropagation()
                                   const rect = e.currentTarget.getBoundingClientRect()
                                   setMenuState({
-                                    botId: bot.id,
+                                    key: row.key,
                                     anchor: { left: Math.max(8, rect.right - 180), top: rect.bottom + 4 },
                                   })
                                 }}
@@ -931,23 +977,29 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                                 data-no-drag
                                 onClick={(e) => {
                                   e.stopPropagation()
-                                  void createBotTopic(bot)
+                                  void createBotTopic(row)
                                 }}
                                 label={zh ? '新建子话题' : 'New topic'}
                               >
                                 <SquarePen size={13} strokeWidth={1.75} />
                               </IconButton>
-                            </div>
+                            </div>}
                           </div>
+                          {row.owner && (
+                            <span role="img" title={row.owner.label} aria-label={row.owner.label}
+                              className="mr-1 inline-flex size-5 shrink-0 items-center justify-center text-[var(--text-muted)]">
+                              <MachineGlyph machine={row.owner.machine} />
+                            </span>
+                          )}
                         </>
                       )}
                     </div>
 
-                    {topics.length > 0 && (
+                    {topicCount > 0 && (
                       <div className={`kv-bot-collapse ${expandedTopics ? 'is-open' : ''}`}>
                         <div className="kv-bot-collapse-clip">
                           <div className="kv-bot-collapse-body ml-[21px] mt-0.5 border-l border-[color-mix(in_srgb,var(--text)_10%,transparent)] pl-1.5">
-                            <ConversationList
+                            {editable ? <ConversationList
                               conversations={previewTopics}
                               reorder={topicReorderFor(bot.id)}
                               currentConversationId={currentConversationId}
@@ -973,15 +1025,17 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                               onDeleteConversation={onDeleteConversation}
                               onMoveConversationToProject={NOOP_ASYNC}
                               onMoveConversationToSet={NOOP_ASYNC}
-                            />
-                            {topics.length > TOPIC_PREVIEW_LIMIT && (
+                            /> : onNavigateDevice && (showAllTopics ? linkedTopics : linkedTopics.slice(0, TOPIC_PREVIEW_LIMIT)).map(topic => (
+                              <DeviceThreadLink key={topic.key} row={topic} nested lang={lang} navigate={onNavigateDevice} />
+                            ))}
+                            {topicCount > TOPIC_PREVIEW_LIMIT && (
                               <button
                                 type="button"
                                 onClick={() => {
                                   setShowAllTopicBotIds((prev) => {
                                     const next = new Set(prev)
-                                    if (next.has(bot.id)) next.delete(bot.id)
-                                    else next.add(bot.id)
+                                    if (next.has(id)) next.delete(id)
+                                    else next.add(id)
                                     return next
                                   })
                                 }}
@@ -992,8 +1046,8 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                                     ? '收起'
                                     : 'Show less'
                                   : zh
-                                    ? `展开全部 (${topics.length})`
-                                    : `Show all (${topics.length})`}
+                                    ? `展开全部 (${topicCount})`
+                                    : `Show all (${topicCount})`}
                               </button>
                             )}
                           </div>
@@ -1012,22 +1066,30 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
 
       <NewBotModal
         open={newBotOpen}
+        lang={lang}
+        directory={onNavigateDevice ? directory : undefined}
+        rows={rows}
         onClose={() => setNewBotOpen(false)}
         onCreated={handleBotCreated}
       />
 
-      {menuState && menuBot && (
+      {menuState && menuRow && (
         <BotContextMenu
-          bot={menuBot}
+          bot={menuRow.bot}
           anchor={menuState.anchor}
           lang={lang}
-          onOpenHome={() => void openBotHome(menuBot)}
-          onRename={() => startRenameBot(menuBot)}
-          onNewTopic={() => void createBotTopic(menuBot)}
-          onOpenDockTab={(tab) => void openBotDockSurface(menuBot, tab)}
-          onTogglePause={() => void toggleBotPaused(menuBot)}
-          onOpenFolder={() => void api.openLocalFile(menuBot.homePath).catch((err) => notifyError(botErrorMessage(err)))}
-          onDelete={() => void deleteBot(menuBot)}
+          onCollaborate={onCollaborate && menuRow.environmentId && !menuRow.bot.paused && menuRow.bot.homeConversationId
+            ? () => onCollaborate({ environmentId: menuRow.environmentId, id: menuRow.bot.id, homeConversationId: menuRow.bot.homeConversationId! })
+            : undefined}
+          onOpenHome={() => void openRow(menuRow)}
+          onRename={() => startRenameBot(menuRow)}
+          onNewTopic={() => void createBotTopic(menuRow)}
+          onOpenDockTab={(tab) => void openRow(menuRow, tab)}
+          onTogglePause={() => void updateBot(menuRow, { paused: !menuRow.bot.paused })}
+          onOpenFolder={menuRow.editable && (!directory || menuRow.environmentId === directory.runtime.primaryLocalEnvironmentId)
+            ? () => void api.openLocalFile(menuRow.editable!.homePath).catch((err) => notifyError(botErrorMessage(err)))
+            : undefined}
+          onDelete={() => void deleteBot(menuRow)}
           onClose={() => setMenuState(null)}
         />
       )}

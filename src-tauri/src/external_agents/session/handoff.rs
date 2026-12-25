@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 
 use crate::chat::types::{ChatMessage, Conversation, ExternalHistoryMethod};
 use crate::external_agents::types::{ExternalAgentSession, RuntimeAgentDef, StreamFormat};
+use crate::host::AppHandle;
 use serde::{Deserialize, Serialize};
-use tauri::AppHandle;
 
 use super::LiveSessionHandle;
 

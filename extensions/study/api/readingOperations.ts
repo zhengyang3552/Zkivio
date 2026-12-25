@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core'
+import { invoke } from '../../../src/api/environmentIpc'
 import type { ReadingNote } from './reading'
 
 export type ReadingTranslation = {

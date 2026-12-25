@@ -66,6 +66,8 @@ fn main() {
         ("POST","repos/owner/project/actions/jobs/19/rerun") if body == "{}" => "{}".to_owned(),
         ("POST","graphql") if body.contains("closedByPullRequestsReferences") =>
             r#"{"data":{"repository":{"issue":{"comments":{"totalCount":1,"nodes":[{"id":"c1","body":"Latest feedback"}]},"closedByPullRequestsReferences":{"nodes":[{"url":"https://github.com/owner/project/pull/42","title":"Fixture PR","state":"OPEN"}]}}}}}"#.to_owned(),
+        ("POST","graphql") if body.contains("pullRequest(number:") && body.contains("statusCheckRollup") =>
+            fs::read_to_string("watch.json").unwrap(),
         ("POST","graphql") if body.contains("reviewThreads") =>
             r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"test-thread","isResolved":false,"comments":{"totalCount":0,"nodes":[]}}]}}}}}"#.to_owned(),
         ("POST","graphql") if body.contains("search(query:") =>

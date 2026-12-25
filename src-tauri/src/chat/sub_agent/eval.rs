@@ -7,9 +7,9 @@ use std::sync::{
 };
 use std::time::Duration;
 
+use crate::host::AppHandle;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::AppHandle;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::oneshot;
@@ -63,6 +63,8 @@ impl Context {
             mcp_tool_ids: &self.mcp_tool_ids,
             mcp_server_ids: &self.mcp_server_ids,
             approval_policy: &self.approval_policy,
+            vault_environment: &[],
+            vault_redactions: None,
             interactive_host: self.interactive_host,
         }
     }
@@ -98,7 +100,7 @@ impl Drop for EvalOperation {
     fn drop(&mut self) {
         if !self.completed {
             let kernel = self.kernel.clone();
-            tauri::async_runtime::spawn(async move {
+            crate::host::async_runtime::spawn(async move {
                 kernel.stop().await;
             });
         }
@@ -484,7 +486,7 @@ impl Kernels {
     pub(crate) fn forget_root(&self, root: &str) {
         let manager = self.clone();
         let root = root.to_string();
-        tauri::async_runtime::spawn(async move {
+        crate::host::async_runtime::spawn(async move {
             let removed = {
                 let mut kernels = manager.kernels.lock().await;
                 let keys: Vec<_> = kernels

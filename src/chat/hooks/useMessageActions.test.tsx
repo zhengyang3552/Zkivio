@@ -1,4 +1,4 @@
-import { act, renderHook } from '@testing-library/react'
+import { act, renderHook, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { api } from '../../api/tauri'
 import { chatApi } from '../api'
@@ -211,8 +211,9 @@ describe('useMessageActions', () => {
     const view = setup()
     let pending = Promise.resolve()
     act(() => { pending = view.result.current.rewindToMessage('m1') })
+    // Wait for the confirmed request, independent of how the dialog resolves.
+    await waitFor(() => expect(chatApi.rewindToMessage).toHaveBeenCalledWith('c1', 'm1'))
     await act(async () => {
-      await Promise.resolve()
       view.currentConversationRef.current = conversation({ id: 'c2' })
       finish()
       await pending

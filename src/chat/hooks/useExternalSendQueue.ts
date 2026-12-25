@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef } from 'react'
+import { environmentView } from '../../api/environmentView'
 import { api, type ChatExternalSendRequest } from '../../api/tauri'
 import type { Conversation, PendingAttachment } from '../types'
 
@@ -46,6 +47,7 @@ export function useExternalSendQueue({
   onSendMessage,
   onError,
 }: UseExternalSendQueueParams) {
+  const view = useRef(environmentView()).current
   const queueRef = useRef<ChatExternalSendRequest[]>([])
   const ownerIdRef = useRef<string | null>(null)
   if (ownerIdRef.current === null) ownerIdRef.current = nextOwnerId()
@@ -66,7 +68,7 @@ export function useExternalSendQueue({
   const drainExternalSends = useCallback(async () => {
     const ownerId = ownerIdRef.current
     const mountEpoch = mountEpochRef.current
-    const stale = () => disposedRef.current || mountEpochRef.current !== mountEpoch
+    const stale = () => !view.primaryLocal || environmentView() !== view || disposedRef.current || mountEpochRef.current !== mountEpoch
     if (!ownerId || stale()) return
     if (retryTimerRef.current !== null) {
       window.clearTimeout(retryTimerRef.current)
@@ -204,7 +206,7 @@ export function useExternalSendQueue({
         }
       }
     }
-  }, [])
+  }, [view])
 
   /** A completed run can retry immediately; timer remains the bounded fallback. */
   const wakeAfterRun = useCallback(async () => {

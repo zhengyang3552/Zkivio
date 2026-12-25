@@ -3,11 +3,10 @@ use std::fs;
 use std::{cmp::Ordering, collections::HashSet};
 
 use serde::{Deserialize, Serialize};
-use tauri::AppHandle;
 
 use crate::chat::{Conversation, ConversationListItem, ConversationSearchHit};
 
-use super::{conversation_file_path, load_index_or_scan};
+use super::{conversation_file_path, load_index_or_scan, ChatDataRoot};
 
 /// 对话库查询参数（扩展 → 对话库）。
 #[derive(Debug, Clone, Default)]
@@ -45,7 +44,7 @@ pub struct ConversationLibraryPage {
 /// 对话库统一查询：在 index 上筛选/排序/分页；`q` 非空时可全文扫正文。
 /// 与 `search_conversations` 一样**不拿写锁**——成本与命中正文的会话数成正比。
 pub fn query_conversations(
-    app: &AppHandle,
+    app: &dyn ChatDataRoot,
     query: ConversationLibraryQuery,
 ) -> Result<ConversationLibraryPage, String> {
     let limit = query.limit.clamp(1, 200);
@@ -257,7 +256,7 @@ impl ConversationSearchScope {
 /// 不敏感子串匹配，按更新时间倒序返回前 limit 个。元数据未命中的条目才读正文；
 /// 损坏或不可读的单个会话按未命中处理，不阻断其他搜索结果。
 pub fn search_conversations(
-    app: &AppHandle,
+    app: &dyn ChatDataRoot,
     query: &str,
     limit: usize,
     scope: &ConversationSearchScope,
@@ -324,7 +323,7 @@ pub(super) fn rank_conversations_for_search(
 }
 
 fn match_conversation_for_search(
-    app: &AppHandle,
+    app: &dyn ChatDataRoot,
     item: ConversationListItem,
     needle: &str,
 ) -> Option<ConversationSearchHit> {
@@ -517,7 +516,7 @@ where
 }
 
 fn conversation_matches_with_meta(
-    app: &AppHandle,
+    app: &dyn ChatDataRoot,
     item: &ConversationListItem,
     needle: &str,
     tokens: &[&str],
@@ -558,7 +557,7 @@ fn conversation_matches_with_meta(
 }
 
 fn load_conversation_for_search(
-    app: &AppHandle,
+    app: &dyn ChatDataRoot,
     id: &str,
     needle_lower: &str,
 ) -> Option<Conversation> {

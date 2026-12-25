@@ -1,4 +1,7 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(
+    all(feature = "desktop", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
 
 use std::process::ExitCode;
 
@@ -16,8 +19,46 @@ fn main() -> ExitCode {
         if first == kivio::STDIO_MCP_BRIDGE_ARG {
             return kivio::run_stdio_mcp_bridge();
         }
+        if let Some(first_str) = first.to_str() {
+            let rest: Vec<String> = args.map(|os| os.to_string_lossy().into_owned()).collect();
+            match kivio::kivio_link::cli::parse_headless_cli(first_str, rest) {
+                Ok(Some(cmd)) => {
+                    // The packaged Windows GUI has no console by default. CLI commands need
+                    // the parent console for Ctrl+C, while GUI launches should stay silent.
+                    #[cfg(all(feature = "desktop", target_os = "windows", not(debug_assertions)))]
+                    {
+                        use windows::Win32::System::Console::{
+                            AttachConsole, ATTACH_PARENT_PROCESS,
+                        };
+                        // SAFETY: the constant selects the invoking process, with no pointers.
+                        let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+                    }
+                    return kivio::kivio_link::cli::run_headless_command(cmd);
+                }
+                #[cfg(feature = "desktop")]
+                Ok(None) => {}
+                #[cfg(not(feature = "desktop"))]
+                Ok(None) => {
+                    eprintln!("Unknown Kivio command. See kivio --help.");
+                    return ExitCode::from(2);
+                }
+                Err(err) => {
+                    eprintln!("Error: {err}");
+                    return ExitCode::from(2);
+                }
+            }
+        }
     }
 
-    kivio::run();
-    ExitCode::SUCCESS
+    #[cfg(feature = "desktop")]
+    {
+        kivio::run();
+        ExitCode::SUCCESS
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        kivio::kivio_link::cli::run_headless_command(
+            kivio::kivio_link::cli::HeadlessCliCommand::Help,
+        )
+    }
 }

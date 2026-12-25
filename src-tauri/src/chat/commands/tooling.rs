@@ -1,4 +1,4 @@
-use tauri::AppHandle;
+use crate::host::AppHandle;
 
 use crate::mcp::{self, ChatToolDefinition};
 use crate::settings::{skill_globally_available, SessionModel, Settings};

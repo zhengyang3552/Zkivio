@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use tauri::AppHandle;
+use crate::host::AppHandle;
 
 use crate::chat::vision;
 use crate::mcp;

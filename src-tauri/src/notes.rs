@@ -18,9 +18,10 @@ use std::{
     time::SystemTime,
 };
 
+use crate::host::{AppHandle, Manager};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager};
+#[cfg(feature = "desktop")]
 use tauri_plugin_shell::ShellExt;
 use uuid::Uuid;
 
@@ -668,9 +669,9 @@ fn list_folders(app: AppHandle) -> Result<Vec<String>, String> {
     Ok(folders)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn notes_folder_create(app: AppHandle, name: String) -> Result<Vec<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let _write = NOTE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
 
         let name = sanitize_line(&name);
@@ -688,13 +689,13 @@ pub async fn notes_folder_create(app: AppHandle, name: String) -> Result<Vec<Str
     .map_err(|error| format!("notes_folder_create failed: {error}"))?
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn notes_folder_rename(
     app: AppHandle,
     old: String,
     new: String,
 ) -> Result<Vec<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let _write = NOTE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
 
         let new = sanitize_line(&new);
@@ -727,9 +728,9 @@ pub async fn notes_folder_rename(
 }
 
 /// 删除文件夹：清单移除，其中的笔记回到库根（folder=""），不删笔记。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn notes_folder_delete(app: AppHandle, name: String) -> Result<Vec<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let _write = NOTE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
 
         let mut folders = read_folders_raw(&app);
@@ -748,9 +749,9 @@ pub async fn notes_folder_delete(app: AppHandle, name: String) -> Result<Vec<Str
     .map_err(|error| format!("notes_folder_delete failed: {error}"))?
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn notes_read(app: AppHandle, id: String) -> Result<Note, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let _write = NOTE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
 
         read_note(&app, &id).map(|(_, file)| file.note)
@@ -759,7 +760,7 @@ pub async fn notes_read(app: AppHandle, id: String) -> Result<Note, String> {
     .map_err(|error| format!("notes_read failed: {error}"))?
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn notes_create(
     app: AppHandle,
     title: String,
@@ -767,7 +768,7 @@ pub async fn notes_create(
     folder: String,
     origin: String,
 ) -> Result<Note, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let _write = NOTE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
         create_note(&notes_dir(&app)?, title, content, folder, origin)
     })
@@ -877,13 +878,13 @@ fn write_note_folder(path: &Path, file: &NoteFile, folder: &str) -> Result<(), S
 }
 
 /// 更新：origin 保持不变（笔记来源不因编辑而变），folder 可改（移动文件夹）。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn notes_update(
     app: AppHandle,
     id: String,
     edit: NoteEdit,
 ) -> Result<Note, NoteWriteError> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let _write = NOTE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
 
         let (path, file) = read_note(&app, &id)?;
@@ -982,9 +983,9 @@ fn restore_trashed_note(dir: &Path, id: Uuid) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn notes_delete(app: AppHandle, id: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let _write = NOTE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
 
         let path = match read_note(&app, &id) {
@@ -1004,9 +1005,9 @@ pub async fn notes_delete(app: AppHandle, id: String) -> Result<(), String> {
     .map_err(|error| format!("notes_delete failed: {error}"))?
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn notes_trash_list(app: AppHandle) -> Result<Vec<NoteMeta>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let _write = lock_storage();
         list_trashed_notes(&notes_dir(&app)?)
     })
@@ -1014,10 +1015,10 @@ pub async fn notes_trash_list(app: AppHandle) -> Result<Vec<NoteMeta>, String> {
     .map_err(|err| err.to_string())?
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn notes_restore(app: AppHandle, id: String) -> Result<(), String> {
     let id = Uuid::try_parse(&id).map_err(|_| "invalid deleted note ID")?;
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let _write = lock_storage();
         restore_trashed_note(&notes_dir(&app)?, id)
     })
@@ -1025,9 +1026,9 @@ pub async fn notes_restore(app: AppHandle, id: String) -> Result<(), String> {
     .map_err(|err| err.to_string())?
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn notes_search(app: AppHandle, query: String) -> Result<Vec<NoteMeta>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         app.state::<crate::state::AppState>()
             .note_catalog
             .search(&notes_dir(&app)?, &query)
@@ -1038,16 +1039,17 @@ pub async fn notes_search(app: AppHandle, query: String) -> Result<Vec<NoteMeta>
 
 /// 笔记目录的绝对路径。前端用它订阅 `workspace:activity`，这样用户往目录里拖进
 /// 外部 `.md` 后列表自己刷新，不需要手动触发。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn notes_dir_path(app: AppHandle) -> Result<String, String> {
     Ok(notes_dir(&app)?.display().to_string())
 }
 
 /// 在系统文件管理器里打开笔记目录，让用户直接拖入外部 `.md`。
 /// 拖进来的文件会被下一次 `notes_list` 读到，无需导入步骤。
+#[cfg(feature = "desktop")]
 #[tauri::command]
-pub fn notes_open_folder(app: AppHandle) -> Result<String, String> {
-    let dir = notes_dir(&app)?;
+pub fn notes_open_folder(app: tauri::AppHandle) -> Result<String, String> {
+    let dir = notes_dir(&app.clone().into())?;
     let path = dir.display().to_string();
     app.shell()
         .open(&path, None)
@@ -1366,18 +1368,18 @@ mod tests {
     }
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn notes_list(app: AppHandle) -> Result<Vec<NoteMeta>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let _write = NOTE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
         list_notes(app)
     })
     .await
     .map_err(|error| format!("notes_list failed: {error}"))?
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn notes_folders_list(app: AppHandle) -> Result<Vec<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let _write = NOTE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
         list_folders(app)
     })

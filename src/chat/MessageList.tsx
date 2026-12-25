@@ -4,11 +4,11 @@ import { chatApi } from './api'
 import { notifyError } from '../components/appNoticeStore'
 import {
   memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore,
-  type ComponentProps,
+  type ComponentProps, type RefObject,
 } from 'react'
-import { flushSync } from 'react-dom'
 import { ChevronDown, CircleStop, GitFork, RotateCcw } from 'lucide-react'
 import {
+  observeElementOffset as observeVirtualOffset,
   observeElementRect as observeVirtualRect,
   useVirtualizer,
   type Range,
@@ -31,7 +31,7 @@ import {
   parseBotSystemTurnMessage,
   parseBotWorkRequestId,
 } from '../api/botContracts'
-import { messageBodyText } from './messageBody'
+import { hasExplicitOrSubstantiveAnswer, messageBodyText } from './messageBody'
 import { kivioMcpInvocation } from './kivioMcpTool'
 import {
   BotDirectReceiptOwners,
@@ -90,11 +90,12 @@ import {
   unobservedChatRowSize,
 } from './messageListVirtualization'
 import { i18n, type I18n, type Lang } from '../components/i18n'
-import { measureChatSurface, recordChatPerfSample, useChatPerfRenderProbe } from './chatPerformanceProbe'
+import { isChatPerfProbeEnabled, measureChatSurface, recordChatPerfSample, useChatPerfRenderProbe } from './chatPerformanceProbe'
 import {
   beginMessageNavigationHydrate,
   beginStreamSettleEagerHydrate,
   endMessageNavigationHydrate,
+  noteChatViewportScrollActivity,
   resetMessageNavigationStore,
 } from './messageNavigationStore'
 import { createLiveRowModel } from './liveRowModel'
@@ -212,13 +213,499 @@ const NAVIGATOR_ALIGN_EPSILON_PX = 1
 const HEADING_NAVIGATOR_TOP_INSET_PX = 16
 // 布局稳定后尽早揭开；慢媒体或持续重排最多挡住已挂载的正文 2 秒。
 const OPEN_SETTLE_MAX_MS = 2_000
-const OPEN_SETTLE_QUIET_MS = 80
+const MAX_RETAINED_HTML_FRAMES = 2
 
+type CachedMessageEstimate = { width: number; cost: number; height: number }
+const estimatedMessageMetricsCache = new WeakMap<ChatMessage, CachedMessageEstimate>()
 
+function estimateSingleMessageMetrics(message: ChatMessage, width: number): CachedMessageEstimate {
+  const cached = estimatedMessageMetricsCache.get(message)
+  if (cached && cached.width === width) return cached
+  const textSegments = (message.segments ?? []).filter((segment) => segment.kind === 'text')
+  const texts = textSegments.length > 0
+    ? textSegments.map((segment) => segment.text ?? '')
+    : [message.content ?? '']
+  const toolCalls = message.tool_calls ?? message.toolCalls ?? []
+  const artifactCount = (message.artifacts ?? []).length
+    + toolCalls.reduce((sum, toolCall) => sum + (toolCall.artifacts ?? []).length, 0)
+  const cost = estimateMessageRenderCost({
+    texts,
+    toolCallCount: toolCalls.length,
+    timelineSegmentCount: (message.segments ?? []).length,
+    attachmentCount: (message.attachments ?? []).length,
+    artifactCount,
+  })
+  const height = estimateMessageRenderHeight({
+    texts,
+    width,
+    toolCallCount: toolCalls.length,
+    attachmentCount: (message.attachments ?? []).length,
+    artifactCount,
+  })
+  const computed = { width, cost, height }
+  estimatedMessageMetricsCache.set(message, computed)
+  return computed
+}
 
+type CachedSettledTimelineProjection = {
+  folded: ReturnType<typeof foldMessageGroups>
+  historyItems: HistoryRenderItem[]
+  hasGroupItems: boolean
+  measurementKeys: string[]
+  measurementRevision: string
+  renderIndexByKey: Map<string, number>
+  outlineRenderIndexByOwner: Map<string, number>
+  loadedNavigatorNodes: MessageNavigatorNode[]
+}
 
-// 列表里每一项的统一形态。已加载的历史窗口交给虚拟列表（virtualizer 只渲可见项），
-// 屏外的气泡连同其 KaTeX host / Markdown / 图片 DOM 真正从 DOM 卸载。
+type CachedBaseMessageProjection = {
+  botId: string | null
+  historyArtifacts: readonly ChatToolArtifact[]
+  messages: ChatMessage[]
+  messageIndexById: Map<string, number>
+  historyAssistantIds: string[]
+  historyGroupIds: string[]
+  hasSubagentWorkInHistory: boolean
+  botDirectReceiptOwners: Map<string, { messageId: string; toolId: string }>
+  botDirectReplyTargets: Map<string, { peerBotId?: string; peerName?: string }>
+  botWorkRequestTargets: Map<string, { sourceConversationId?: string; senderName: string; subject?: string }>
+  conversationArtifactsById: Map<string, ChatToolArtifact>
+  settledAutoWorkReplies: Map<string, BotWorkReplyReceiptData>
+  liveAutoWorkReplies: Map<string, BotWorkReplyReceiptData>
+  settledTimeline?: CachedSettledTimelineProjection
+}
+type SingleMessageBaseFacts = {
+  hasSubagentTimeline: boolean
+  hasSubagentWork: boolean
+  isSubagentResult: boolean
+  isIrc: boolean
+  retiredInBotChat: boolean
+  retiredOutsideBotChat: boolean
+  incomingDirect: { messageId: string; senderBotId?: string; senderName?: string } | null
+  workRequest: {
+    reqId: string
+    alsoMessageId: boolean
+    target: { sourceConversationId?: string; senderName: string; subject?: string }
+    isQuestion: boolean
+    sourceConversationId?: string
+    senderName: string
+  } | null
+  hasExplicitBotReply: boolean
+  hasCompletedNonEmptyAnswer: boolean
+  directReceipts: Array<{ id: string; recipientBotId?: string; peerName?: string; silent: boolean; toolId: string }>
+  artifacts: Array<[string, ChatToolArtifact]>
+}
+const singleMessageBaseFactsCache = new WeakMap<ChatMessage, SingleMessageBaseFacts>()
+
+function getSingleMessageBaseFacts(message: ChatMessage): SingleMessageBaseFacts {
+  const cached = singleMessageBaseFactsCache.get(message)
+  if (cached) return cached
+  const hasSubagentTimeline = Boolean(message.segments?.some(isSubagentTimelineSegment))
+  const isSubagentResult = message.role === 'assistant' && message.id.startsWith('subagent-result-')
+  const toolCalls = message.tool_calls ?? message.toolCalls ?? []
+  const hasSubagentWork = hasSubagentTimeline
+    || (message.role === 'assistant' && (isSubagentResult || toolCalls.some(isNativeTaskToolCall)))
+  const isIrc = Boolean(message.irc_message ?? message.ircMessage)
+
+  let retiredInBotChat = false
+  let retiredOutsideBotChat = false
+  let incomingDirect: SingleMessageBaseFacts['incomingDirect'] = null
+  let workRequest: SingleMessageBaseFacts['workRequest'] = null
+  let hasExplicitBotReply = false
+  let hasCompletedNonEmptyAnswer = false
+
+  if (message.role === 'user') {
+    retiredInBotChat = isRetiredBotRelay(message.content, true)
+    retiredOutsideBotChat = isRetiredBotRelay(message.content, false)
+    const incoming = botDirectMessageRef(message.botDirectMessage ?? message.bot_direct_message)
+    if (incoming) {
+      const header = parseBotDirectPromptHeader(message.content)
+      incomingDirect = {
+        messageId: incoming.messageId,
+        senderBotId: incoming.senderBotId,
+        senderName: header?.senderName,
+      }
+    }
+    const systemTurn = parseBotSystemTurnMessage(message.content)
+    if (systemTurn?.kind === 'work_request') {
+      const reqId = parseBotWorkRequestId(message.content)
+        ?? ((message.id.startsWith('msg_peer_') || message.id.startsWith('msg_ord_')) ? message.id : undefined)
+      if (reqId) {
+        workRequest = {
+          reqId,
+          alsoMessageId: message.id !== reqId && (message.id.startsWith('msg_peer_') || message.id.startsWith('msg_ord_')),
+          target: {
+            ...(systemTurn.sourceConversationId ? { sourceConversationId: systemTurn.sourceConversationId } : {}),
+            senderName: systemTurn.senderName,
+            ...(systemTurn.subject ? { subject: systemTurn.subject } : {}),
+          },
+          isQuestion: systemTurn.purpose === 'question',
+          sourceConversationId: systemTurn.sourceConversationId,
+          senderName: systemTurn.senderName,
+        }
+      }
+    }
+  } else if (message.role === 'assistant') {
+    for (const tool of toolCalls) {
+      const call = kivioMcpInvocation(tool)
+      if (call?.name === 'bot_send' && call.args.action === 'reply') {
+        hasExplicitBotReply = true
+        break
+      }
+    }
+    const outcome = message.stream_outcome ?? message.streamOutcome
+    if (!outcome || outcome === 'completed') {
+      const text = messageBodyText(message).trim()
+      hasCompletedNonEmptyAnswer = text.length > 0 && text !== 'NO_REPLY'
+    }
+  }
+
+  const directReceipts: SingleMessageBaseFacts['directReceipts'] = []
+  const artifacts: Array<[string, ChatToolArtifact]> = []
+  for (const tool of toolCalls) {
+    const receipt = directMessageReceipt(tool)
+    if (receipt) {
+      directReceipts.push({
+        id: receipt.reference.messageId,
+        recipientBotId: receipt.reference.recipientBotId,
+        peerName: receipt.peerName,
+        silent: Boolean(receipt.silent),
+        toolId: toolRecordId(tool),
+      })
+    }
+    for (const artifact of tool.artifacts ?? []) {
+      const id = artifactId(artifact)
+      if (id) artifacts.push([id, artifact])
+    }
+  }
+  for (const artifact of message.artifacts ?? []) {
+    const id = artifactId(artifact)
+    if (id) artifacts.push([id, artifact])
+  }
+
+  const computed: SingleMessageBaseFacts = {
+    hasSubagentTimeline,
+    hasSubagentWork,
+    isSubagentResult,
+    isIrc,
+    retiredInBotChat,
+    retiredOutsideBotChat,
+    incomingDirect,
+    workRequest,
+    hasExplicitBotReply,
+    hasCompletedNonEmptyAnswer,
+    directReceipts,
+    artifacts,
+  }
+  singleMessageBaseFactsCache.set(message, computed)
+  return computed
+}
+
+const EMPTY_NAVIGATOR_NODE_IDS: string[] = []
+const EMPTY_OUTLINE_ITEMS: MarkdownHeadingOutlineItem[] = []
+
+type NavigatorNavSnapshot = {
+  activeNavigatorNodeId: string | null
+  visibleNavigatorNodeIds: string[]
+}
+
+type NavigatorOutlineSnapshot = {
+  activeOutlineOwnerId: string | null
+  activeOutlineAnchorId: string | null
+  activeOutlineItems: MarkdownHeadingOutlineItem[]
+  hasHeadingNavigator: boolean
+}
+
+function createNavigatorOverlayStore() {
+  const navListeners = new Set<() => void>()
+  const outlineListeners = new Set<() => void>()
+  const outlineSources = new Map<string, OutlineSourceRecord>()
+  let outlineItemsByOwner = new Map<string, MarkdownHeadingOutlineItem[]>()
+  let byAnchor = new Map<string, MarkdownHeadingOutlineItem>()
+  let lastBySource = new Map<string, MarkdownHeadingOutlineItem>()
+  let multiHeadingOwnerCount = 0
+  let navSnapshot: NavigatorNavSnapshot = {
+    activeNavigatorNodeId: null,
+    visibleNavigatorNodeIds: EMPTY_NAVIGATOR_NODE_IDS,
+  }
+  let outlineSnapshot: NavigatorOutlineSnapshot = {
+    activeOutlineOwnerId: null,
+    activeOutlineAnchorId: null,
+    activeOutlineItems: EMPTY_OUTLINE_ITEMS,
+    hasHeadingNavigator: false,
+  }
+
+  const emitNav = () => {
+    for (const listener of navListeners) listener()
+  }
+
+  const emitOutline = () => {
+    for (const listener of outlineListeners) listener()
+  }
+
+  const recomputeActiveOutline = (
+    ownerId: string | null,
+    anchorId: string | null,
+    forceEmit = false,
+  ) => {
+    const items = ownerId ? (outlineItemsByOwner.get(ownerId) ?? EMPTY_OUTLINE_ITEMS) : EMPTY_OUTLINE_ITEMS
+    const hasHeading = Boolean(ownerId && items.length >= 2)
+    if (
+      !forceEmit
+      && outlineSnapshot.activeOutlineOwnerId === ownerId
+      && outlineSnapshot.activeOutlineAnchorId === anchorId
+      && outlineSnapshot.activeOutlineItems === items
+      && outlineSnapshot.hasHeadingNavigator === hasHeading
+    ) {
+      return
+    }
+    outlineSnapshot = {
+      activeOutlineOwnerId: ownerId,
+      activeOutlineAnchorId: anchorId,
+      activeOutlineItems: items,
+      hasHeadingNavigator: hasHeading,
+    }
+    emitOutline()
+  }
+
+  const rebuildOutlineIndex = () => {
+    const nextByOwner = new Map<string, MarkdownHeadingOutlineItem[]>()
+    for (const source of outlineSources.values()) {
+      const current = nextByOwner.get(source.ownerMessageId)
+      if (current) current.push(...source.items)
+      else nextByOwner.set(source.ownerMessageId, [...source.items])
+    }
+    const nextByAnchor = new Map<string, MarkdownHeadingOutlineItem>()
+    const nextLastBySource = new Map<string, MarkdownHeadingOutlineItem>()
+    let nextMultiCount = 0
+    for (const items of nextByOwner.values()) {
+      if (items.length >= 2) nextMultiCount++
+      for (const item of items) {
+        nextByAnchor.set(item.anchorId, item)
+        nextLastBySource.set(encodeURIComponent(item.sourceId), item)
+      }
+    }
+    outlineItemsByOwner = nextByOwner
+    byAnchor = nextByAnchor
+    lastBySource = nextLastBySource
+    multiHeadingOwnerCount = nextMultiCount
+    if (outlineSnapshot.activeOutlineOwnerId !== null) {
+      recomputeActiveOutline(outlineSnapshot.activeOutlineOwnerId, outlineSnapshot.activeOutlineAnchorId)
+    }
+  }
+
+  return {
+    subscribeNav(listener: () => void) {
+      navListeners.add(listener)
+      return () => { navListeners.delete(listener) }
+    },
+    subscribeOutline(listener: () => void) {
+      outlineListeners.add(listener)
+      return () => { outlineListeners.delete(listener) }
+    },
+    getNavSnapshot: () => navSnapshot,
+    getOutlineSnapshot: () => outlineSnapshot,
+    hasOutlineSources: () => outlineSources.size > 0,
+    hasMultiHeadingOwners: () => multiHeadingOwnerCount > 0,
+    getOutlineItemsForOwner: (ownerId: string) => outlineItemsByOwner.get(ownerId) ?? EMPTY_OUTLINE_ITEMS,
+    getHeadingByAnchor: (id: string) => byAnchor.get(id),
+    getLastHeadingByEncodedSource: (encoded: string) => lastBySource.get(encoded),
+    getActiveOutlineOwnerId: () => outlineSnapshot.activeOutlineOwnerId,
+    setActiveNavigatorNode(nodeId: string | null) {
+      if (navSnapshot.activeNavigatorNodeId === nodeId) return
+      navSnapshot = { ...navSnapshot, activeNavigatorNodeId: nodeId }
+      emitNav()
+    },
+    setVisibleNavigatorNodes(nodeIds: string[]) {
+      const prev = navSnapshot.visibleNavigatorNodeIds
+      if (prev.length === nodeIds.length && prev.every((id, index) => id === nodeIds[index])) return
+      navSnapshot = { ...navSnapshot, visibleNavigatorNodeIds: nodeIds.length === 0 ? EMPTY_NAVIGATOR_NODE_IDS : nodeIds }
+      emitNav()
+    },
+    setActiveOutline(ownerId: string | null, anchorId: string | null) {
+      recomputeActiveOutline(ownerId, anchorId)
+    },
+    setActiveOutlineAnchor(anchorId: string | null) {
+      recomputeActiveOutline(outlineSnapshot.activeOutlineOwnerId, anchorId)
+    },
+    updateOutlineSource(update: MarkdownOutlineSourceUpdate): boolean {
+      const existing = outlineSources.get(update.sourceId)
+      if (update.items == null) {
+        if (!existing) return false
+        outlineSources.delete(update.sourceId)
+        rebuildOutlineIndex()
+        return false
+      }
+      if (
+        existing
+        && existing.ownerMessageId === update.ownerMessageId
+        && sameOutlineItems(existing.items, update.items)
+      ) {
+        return false
+      }
+      outlineSources.set(update.sourceId, {
+        ownerMessageId: update.ownerMessageId,
+        sourceId: update.sourceId,
+        items: update.items,
+      })
+      rebuildOutlineIndex()
+      return multiHeadingOwnerCount > 0
+    },
+  }
+}
+
+type NavigatorOverlayStore = ReturnType<typeof createNavigatorOverlayStore>
+
+const ConnectedChatHeadingOutline = memo(function ConnectedChatHeadingOutline({
+  store,
+  listRootRef,
+  conversationId,
+  onNavigate,
+}: {
+  store: NavigatorOverlayStore
+  listRootRef: RefObject<HTMLDivElement | null>
+  conversationId: string | null | undefined
+  onNavigate: (item: MarkdownHeadingOutlineItem) => void
+}) {
+  const snap = useSyncExternalStore(store.subscribeOutline, store.getOutlineSnapshot)
+  useLayoutEffect(() => {
+    const el = listRootRef.current
+    if (!el) return
+    if (snap.hasHeadingNavigator) el.setAttribute('data-has-heading-navigator', 'true')
+    else el.removeAttribute('data-has-heading-navigator')
+    return () => { el.removeAttribute('data-has-heading-navigator') }
+  }, [listRootRef, snap.hasHeadingNavigator])
+  if (!snap.activeOutlineOwnerId || snap.activeOutlineItems.length < 2) return null
+  return (
+    <ChatHeadingOutline
+      conversationId={conversationId}
+      items={snap.activeOutlineItems}
+      activeAnchorId={snap.activeOutlineAnchorId}
+      onNavigate={onNavigate}
+    />
+  )
+})
+
+const ConnectedMessageNavigator = memo(function ConnectedMessageNavigator({
+  store,
+  nodes,
+  onBrowse,
+  onNavigate,
+}: {
+  store: NavigatorOverlayStore
+  nodes: MessageNavigatorNode[]
+  onBrowse: () => void
+  onNavigate: (node: MessageNavigatorNode) => void
+}) {
+  const snap = useSyncExternalStore(store.subscribeNav, store.getNavSnapshot)
+  return (
+    <MessageNavigator
+      nodes={nodes}
+      onBrowse={onBrowse}
+      activeNodeId={snap.activeNavigatorNodeId}
+      visibleNodeIds={snap.visibleNavigatorNodeIds}
+      onNavigate={onNavigate}
+    />
+  )
+})
+
+function syncVirtualizerDomPositions(
+  instance: Virtualizer<HTMLDivElement, HTMLDivElement>,
+  sizerEl: HTMLDivElement | null,
+  tailWrapEl: HTMLDivElement | null,
+): void {
+  const totalPx = `${instance.getTotalSize()}px`
+  if (sizerEl && sizerEl.style.height !== totalPx) {
+    sizerEl.style.height = totalPx
+  }
+  const virtualItems = instance.getVirtualItems()
+  let fallbackByIndex: Map<number, HTMLElement> | null = null
+  for (const vItem of virtualItems) {
+    let el: HTMLElement | undefined = instance.elementsCache.get(vItem.key)
+    if (!(el instanceof HTMLElement) && tailWrapEl) {
+      if (!fallbackByIndex) {
+        fallbackByIndex = new Map()
+        for (let i = 0; i < tailWrapEl.children.length; i++) {
+          const child = tailWrapEl.children[i]
+          if (!(child instanceof HTMLElement)) continue
+          const rawIdx = child.dataset.chatRowIndex
+          if (rawIdx !== undefined) fallbackByIndex.set(Number(rawIdx), child)
+        }
+      }
+      el = fallbackByIndex.get(vItem.index)
+    }
+    if (el instanceof HTMLElement) {
+      const topPx = `${vItem.start}px`
+      if (el.style.top !== topPx) el.style.top = topPx
+    }
+  }
+}
+
+const baseMessageProjectionCache = new WeakMap<readonly ChatMessage[], CachedBaseMessageProjection>()
+const EMPTY_WORK_DISCLOSURE_MAP: ReadonlyMap<string, TurnWorkDisclosure> = new Map()
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set()
+
+// Read the committed DOM before the virtualizer removes departing rows. This
+// also sees a newly mounted iframe whose document has not finished loading.
+function retainedHtmlIndexes(
+  root: HTMLElement | null,
+  retention: { layoutKey: string; lastSeen: WeakMap<Element, number> },
+  indexByKey: ReadonlyMap<string, number>,
+  range: Range,
+) {
+  if (root?.dataset.chatLayoutKey !== retention.layoutKey) return []
+  const frames = root.getElementsByClassName('chat-published-html-frame')
+  const candidates: Array<{ index: number; count: number; seen: number }> = []
+  const now = performance.now()
+  for (let i = 0; i < frames.length;) {
+    const row = frames[i].closest<HTMLElement>('[data-chat-row-key]')
+    if (!row) { i++; continue }
+    const count = row.getElementsByClassName('chat-published-html-frame').length
+    i += count
+    const index = indexByKey.get(row.dataset.chatRowKey ?? '')
+    if (index === undefined || count > MAX_RETAINED_HTML_FRAMES) continue
+    const seen = index >= range.startIndex && index <= range.endIndex ? now : retention.lastSeen.get(row) ?? now
+    retention.lastSeen.set(row, seen)
+    candidates.push({ index, count, seen })
+  }
+  candidates.sort((a, b) => b.seen - a.seen)
+  let remaining = MAX_RETAINED_HTML_FRAMES
+  const retained: number[] = []
+  for (const { index, count } of candidates) {
+    if (count > remaining) continue
+    retained.push(index)
+    remaining -= count
+    if (!remaining) break
+  }
+  return retained
+}
+
+// Pin only rows the browser actually selected. A range can cross a gap
+// between two mounted windows and must never materialize the missing history.
+function useSelectedRowKeys(root: HTMLElement | null, layoutKey: string) {
+  const [selection, setSelection] = useState<{ layout: string; keys: string[] } | null>(null)
+  useEffect(() => {
+    if (!root) return
+    let last: string[] | undefined
+    const update = () => {
+      const current = document.getSelection()
+      const range = current && !current.isCollapsed && current.rangeCount ? current.getRangeAt(0) : null
+      const keys = range && range.intersectsNode(root)
+        ? [...root.querySelectorAll<HTMLElement>('[data-chat-row-key]')]
+          .filter(row => range.intersectsNode(row)).map(row => row.dataset.chatRowKey!)
+        : []
+      if (last && keys.length === last.length && keys.every((key, i) => key === last?.[i])) return
+      last = keys
+      setSelection(keys.length ? { layout: layoutKey, keys } : null)
+    }
+    document.addEventListener('selectionchange', update)
+    update()
+    return () => document.removeEventListener('selectionchange', update)
+  }, [root, layoutKey])
+  return selection?.layout === layoutKey ? selection.keys : null
+}
+
+// 历史窗口按行虚拟化，额外保留选区和最近使用的 HTML 页面。
 type HistoryRenderItem =
   | { kind: 'spacer'; key: 'padding-top' | 'padding-bottom'; size: number }
   | { kind: 'message'; key: string; message: ChatMessage; sentModels?: GroupModelLabel[]; estimatedWorkDurationMs?: number }
@@ -248,7 +735,7 @@ type LiveRenderItem =
   }
 
 type RenderItem = HistoryRenderItem | LiveRenderItem
-  | { kind: 'error'; key: 'error'; degraded: DegradedAnswer; retryMessageId: string | null }
+  | { kind: 'error'; key: 'error'; degraded?: DegradedAnswer; retryMessageId: string | null }
 
 function readingRowKey(item: RenderItem): string {
   if (item.kind === 'message') return item.message.id
@@ -303,17 +790,133 @@ function streamErrorDegraded(error: string, t: I18n): DegradedAnswer {
 // R8（多模型一问多答）：多答组的「本次所发模型」列表，渲染在该组对应 user 消息顶部。
 type GroupModelLabel = { providerId: string | null; model: string | null }
 
+function collectSentModelsByGroup(
+  folded: ReturnType<typeof foldMessageGroups>,
+): Map<string, GroupModelLabel[]> {
+  const map = new Map<string, GroupModelLabel[]>()
+  for (const item of folded) {
+    if (item.type === 'group') {
+      map.set(
+        item.groupId,
+        item.messages.map((m) => ({
+          providerId: m.provider_id ?? m.providerId ?? null,
+          model: m.model ?? null,
+        })),
+      )
+    }
+  }
+  return map
+}
+
+function appendInterruptionItem(list: HistoryRenderItem[], message: ChatMessage): void {
+  const outcome = message.stream_outcome ?? message.streamOutcome
+  if (outcome === 'cancelled' || outcome === 'interrupted') {
+    list.push({ kind: 'interruption', key: `interrupted-${message.id}`, message })
+  }
+}
+
+function computeEstimatedWorkDurationMs(
+  message: ChatMessage,
+  previous: ChatMessage | undefined,
+  beforeGap?: ReadonlySet<string> | null,
+): number | undefined {
+  if (
+    message.role === 'assistant'
+    && message.run_duration_ms == null
+    && (message.run_entry ?? message.runEntry) === 'send'
+    && (message.stream_outcome ?? message.streamOutcome) === 'completed'
+    && previous?.role === 'user'
+    && previous.timestamp > 0
+    && !(previous.group_id ?? previous.groupId)
+    && !(previous.irc_message ?? previous.ircMessage)
+    && (!beforeGap || beforeGap.has(previous.id) === beforeGap.has(message.id))
+  ) {
+    const elapsed = (message.timestamp - previous.timestamp) * 1000
+    if (Number.isFinite(elapsed) && elapsed > 0) return elapsed
+  }
+  return undefined
+}
+
 // 列表本体只关心流式快照里「边沿才变」的这几项；正文逐帧变化由 MessageRowBubble 自己订阅。
 type LiveStreamEdges = { messageId: string | null; hasSubagentWork: boolean; injectionIds: string }
 
+let cachedLiveEdgeTools: {
+  toolCalls: ConversationStreamSnapshot['toolCalls']
+  hasTaskTool: boolean
+  injectionIds: string
+} | null = null
+let cachedLiveEdgeSegments: {
+  segments: ConversationStreamSnapshot['segments']
+  prefixHasSubagent: boolean
+  hasSubagent: boolean
+} | null = null
+
 function selectLiveStreamEdges(snapshot: ConversationStreamSnapshot): LiveStreamEdges {
+  let toolFacts = cachedLiveEdgeTools
+  if (!toolFacts || toolFacts.toolCalls !== snapshot.toolCalls) {
+    const injectionParts: string[] = []
+    let hasTaskTool = false
+    for (const tool of snapshot.toolCalls) {
+      if (!hasTaskTool && isNativeTaskToolCall(tool)) hasTaskTool = true
+      const steer = userSteerId(tool)
+      if (steer) injectionParts.push(steer)
+      const followUp = userFollowUpId(tool)
+      if (followUp) injectionParts.push(followUp)
+    }
+    toolFacts = {
+      toolCalls: snapshot.toolCalls,
+      hasTaskTool,
+      injectionIds: injectionParts.join('\0'),
+    }
+    cachedLiveEdgeTools = toolFacts
+  }
+
+  let hasSegmentSubagent = false
+  if (!toolFacts.hasTaskTool) {
+    const segs = snapshot.segments
+    const prev = cachedLiveEdgeSegments
+    if (prev && prev.segments === segs) {
+      hasSegmentSubagent = prev.hasSubagent
+    } else {
+      let prefixMatches = Boolean(prev && segs.length >= 2 && segs.length === prev.segments.length)
+      if (prefixMatches && prev) {
+        for (let i = 0; i < segs.length - 1; i++) {
+          if (segs[i] !== prev.segments[i]) {
+            prefixMatches = false
+            break
+          }
+        }
+      }
+      if (prefixMatches && prev) {
+        const prefixHasSubagent = prev.prefixHasSubagent
+        hasSegmentSubagent = prefixHasSubagent || isSubagentTimelineSegment(segs[segs.length - 1])
+        cachedLiveEdgeSegments = {
+          segments: segs,
+          prefixHasSubagent,
+          hasSubagent: hasSegmentSubagent,
+        }
+      } else {
+        let prefixHasSubagent = false
+        for (let i = 0; i < segs.length - 1; i++) {
+          if (isSubagentTimelineSegment(segs[i])) {
+            prefixHasSubagent = true
+            break
+          }
+        }
+        hasSegmentSubagent = prefixHasSubagent || (segs.length > 0 && isSubagentTimelineSegment(segs[segs.length - 1]))
+        cachedLiveEdgeSegments = {
+          segments: segs,
+          prefixHasSubagent,
+          hasSubagent: hasSegmentSubagent,
+        }
+      }
+    }
+  }
+
   return {
     messageId: snapshot.messageId ?? null,
-    hasSubagentWork: snapshot.toolCalls.some(isNativeTaskToolCall)
-      || snapshot.segments.some(isSubagentTimelineSegment),
-    injectionIds: snapshot.toolCalls
-      .flatMap(tool => [userSteerId(tool), userFollowUpId(tool)].filter(Boolean))
-      .join('\0'),
+    hasSubagentWork: toolFacts.hasTaskTool || hasSegmentSubagent,
+    injectionIds: toolFacts.injectionIds,
   }
 }
 
@@ -329,6 +932,8 @@ function sameLiveStreamEdges(a: LiveStreamEdges, b: LiveStreamEdges): boolean {
  * 流式正文在这里订阅，而不是在 MessageList：每个 token 只重渲这一行，列表本体
  * （虚拟列表、导航、其余所有行）不跟着逐帧重渲、重测。
  */
+const EMPTY_LIVE_ARTIFACTS: ChatToolArtifact[] = []
+
 const MessageRowBubble = memo(function MessageRowBubble({
   message,
   live = null,
@@ -346,7 +951,7 @@ const MessageRowBubble = memo(function MessageRowBubble({
     role: 'assistant',
     content: snapshot.content,
     reasoning: snapshot.reasoning || undefined,
-    artifacts: [],
+    artifacts: EMPTY_LIVE_ARTIFACTS,
     tool_calls: snapshot.toolCalls,
     segments: snapshot.segments,
     timestamp: Math.floor(Date.now() / 1000),
@@ -462,88 +1067,146 @@ function MessageListBase({
   }, [completeDirectory, conversationId, historyRevision, paged, railInterest])
   // Subagent reports enter model context; their visible results live in task cards.
   // Match the reserved receipt identity, not quoted report text in ordinary messages.
-  const messages = useMemo(() => {
-    const inBotChat = Boolean(botId)
+  const baseProjection = useMemo<CachedBaseMessageProjection>(() => {
+    const normalizedBotId = botId ?? null
+    const cached = baseMessageProjectionCache.get(storedMessages)
+    if (cached && cached.botId === normalizedBotId && cached.historyArtifacts === historyArtifacts) {
+      return cached
+    }
+    const inBotChat = Boolean(normalizedBotId)
     const seenIncomingDirectIds = new Set<string>()
-    return storedMessages.filter(message => {
-      if (message.role === 'assistant' && message.id.startsWith('subagent-result-')) return false
+    let hasSubagentWorkInHistory = false
+    const visibleMessages: ChatMessage[] = []
+    const visibleFacts: SingleMessageBaseFacts[] = []
+    for (const message of storedMessages) {
+      const facts = getSingleMessageBaseFacts(message)
+      if (!hasSubagentWorkInHistory && facts.hasSubagentWork) {
+        hasSubagentWorkInHistory = true
+      }
+      if (facts.isSubagentResult) continue
       if (message.role === 'user') {
-        if (isRetiredBotRelay(message.content, inBotChat)) return false
-        const directId = botDirectMessageRef(message.botDirectMessage ?? message.bot_direct_message)?.messageId
+        if (inBotChat ? facts.retiredInBotChat : facts.retiredOutsideBotChat) continue
+        const directId = facts.incomingDirect?.messageId
         if (directId) {
-          if (seenIncomingDirectIds.has(directId)) return false
+          if (seenIncomingDirectIds.has(directId)) continue
           seenIncomingDirectIds.add(directId)
         }
       }
-      return !(message.irc_message ?? message.ircMessage) || Boolean(message.segments?.some(isSubagentTimelineSegment))
-    })
-  }, [botId, storedMessages])
-  const { botDirectReceiptOwners, botDirectReplyTargets, botWorkRequestTargets } = useMemo(() => {
+      if (facts.isIrc && !facts.hasSubagentTimeline) continue
+      visibleMessages.push(message)
+      visibleFacts.push(facts)
+    }
+
+    const messageIndexById = new Map<string, number>()
+    const historyAssistantIds: string[] = []
+    const historyGroupIds: string[] = []
+    const seenHistoryGroupIds = new Set<string>()
     const owners = new Map<string, { messageId: string; toolId: string }>()
     const replyTargets = new Map<string, { peerBotId?: string; peerName?: string }>()
     const workTargets = new Map<string, { sourceConversationId?: string; senderName: string; subject?: string }>()
-    for (const message of messages) {
+    const artifacts = new Map(historyArtifacts.map(artifact => [artifactId(artifact), artifact]))
+
+    const settledAutoWorkReplies = new Map<string, BotWorkReplyReceiptData>()
+    const liveAutoWorkReplies = new Map<string, BotWorkReplyReceiptData>()
+    let activeQuestion: { requestId: string; sourceConversationId?: string; senderName: string } | null = null
+    let hasExplicitReply = false
+    let lastCompletedAnswerId: string | null = null
+    const flushQuestion = (includeSettledTail: boolean) => {
+      if (activeQuestion && !hasExplicitReply && lastCompletedAnswerId) {
+        const receipt: BotWorkReplyReceiptData = {
+          resource: 'bot-work-reply',
+          requestId: activeQuestion.requestId,
+          ...(activeQuestion.sourceConversationId ? { targetConversationId: activeQuestion.sourceConversationId } : {}),
+          targetConversationTitle: activeQuestion.senderName,
+        }
+        settledAutoWorkReplies.set(lastCompletedAnswerId, receipt)
+        if (!includeSettledTail) liveAutoWorkReplies.set(lastCompletedAnswerId, receipt)
+      }
+      activeQuestion = null
+      hasExplicitReply = false
+      lastCompletedAnswerId = null
+    }
+
+    for (let visibleIndex = 0; visibleIndex < visibleMessages.length; visibleIndex++) {
+      const message = visibleMessages[visibleIndex]
+      const facts = visibleFacts[visibleIndex]
+      messageIndexById.set(message.id, visibleIndex)
+      if (message.role === 'assistant') {
+        historyAssistantIds.push(message.id)
+        const groupId = message.group_id ?? message.groupId
+        if (groupId && !seenHistoryGroupIds.has(groupId)) {
+          seenHistoryGroupIds.add(groupId)
+          historyGroupIds.push(groupId)
+        }
+      }
       if (message.role === 'user') {
-        const incoming = botDirectMessageRef(message.botDirectMessage ?? message.bot_direct_message)
-        if (incoming) {
-          const header = parseBotDirectPromptHeader(message.content)
-          replyTargets.set(incoming.messageId, {
-            peerBotId: incoming.senderBotId,
-            peerName: header?.senderName,
+        flushQuestion(false)
+        if (facts.incomingDirect) {
+          replyTargets.set(facts.incomingDirect.messageId, {
+            peerBotId: facts.incomingDirect.senderBotId,
+            peerName: facts.incomingDirect.senderName,
           })
         }
-        const systemTurn = parseBotSystemTurnMessage(message.content)
-        if (systemTurn?.kind === 'work_request') {
-          const reqId = parseBotWorkRequestId(message.content)
-            ?? ((message.id.startsWith('msg_peer_') || message.id.startsWith('msg_ord_')) ? message.id : undefined)
-          if (reqId) {
-            const target = {
-              ...(systemTurn.sourceConversationId ? { sourceConversationId: systemTurn.sourceConversationId } : {}),
-              senderName: systemTurn.senderName,
-              ...(systemTurn.subject ? { subject: systemTurn.subject } : {}),
-            }
-            workTargets.set(reqId, target)
-            if (message.id !== reqId && (message.id.startsWith('msg_peer_') || message.id.startsWith('msg_ord_'))) {
-              workTargets.set(message.id, target)
+        if (facts.workRequest) {
+          workTargets.set(facts.workRequest.reqId, facts.workRequest.target)
+          if (facts.workRequest.alsoMessageId) {
+            workTargets.set(message.id, facts.workRequest.target)
+          }
+          if (facts.workRequest.isQuestion) {
+            activeQuestion = {
+              requestId: facts.workRequest.reqId,
+              sourceConversationId: facts.workRequest.sourceConversationId,
+              senderName: facts.workRequest.senderName,
             }
           }
         }
+      } else if (message.role === 'assistant' && activeQuestion) {
+        if (facts.hasExplicitBotReply) hasExplicitReply = true
+        if (facts.hasCompletedNonEmptyAnswer) lastCompletedAnswerId = message.id
       }
-      for (const tool of message.tool_calls ?? message.toolCalls ?? []) {
-        const receipt = directMessageReceipt(tool)
-        if (!receipt) continue
-        const id = receipt.reference.messageId
-        if (!replyTargets.has(id)) {
-          replyTargets.set(id, {
-            peerBotId: receipt.reference.recipientBotId,
+
+      for (const receipt of facts.directReceipts) {
+        if (!replyTargets.has(receipt.id)) {
+          replyTargets.set(receipt.id, {
+            peerBotId: receipt.recipientBotId,
             peerName: receipt.peerName,
           })
         }
-        if (!receipt.silent && !owners.has(id)) {
-          owners.set(id, { messageId: message.id, toolId: toolRecordId(tool) })
+        if (!receipt.silent && !owners.has(receipt.id)) {
+          owners.set(receipt.id, { messageId: message.id, toolId: receipt.toolId })
         }
       }
+      for (const [id, artifact] of facts.artifacts) {
+        artifacts.set(id, artifact)
+      }
     }
-    return {
+    flushQuestion(true)
+
+    const computed: CachedBaseMessageProjection = {
+      botId: normalizedBotId,
+      historyArtifacts,
+      messages: visibleMessages,
+      messageIndexById,
+      historyAssistantIds,
+      historyGroupIds,
+      hasSubagentWorkInHistory,
       botDirectReceiptOwners: owners,
       botDirectReplyTargets: replyTargets,
       botWorkRequestTargets: workTargets,
+      conversationArtifactsById: artifacts,
+      settledAutoWorkReplies,
+      liveAutoWorkReplies,
     }
-  }, [messages])
-  const conversationArtifactsById = useMemo(() => {
-    const artifacts = new Map(historyArtifacts.map(artifact => [artifactId(artifact), artifact]))
-    for (const message of messages) {
-      const toolCalls = message.tool_calls ?? message.toolCalls ?? []
-      for (const artifact of [
-        ...(message.artifacts ?? []),
-        ...toolCalls.flatMap(toolCall => toolCall.artifacts ?? []),
-      ]) {
-        const id = artifactId(artifact)
-        if (id) artifacts.set(id, artifact)
-      }
-    }
-    return artifacts
-  }, [messages, historyArtifacts])
+    baseMessageProjectionCache.set(storedMessages, computed)
+    return computed
+  }, [botId, historyArtifacts, storedMessages])
+  const {
+    messages,
+    botDirectReceiptOwners,
+    botDirectReplyTargets,
+    botWorkRequestTargets,
+    conversationArtifactsById,
+  } = baseProjection
   useChatPerfRenderProbe('MessageList', {
     conversationId,
     messages: messages.length,
@@ -584,58 +1247,7 @@ function MessageListBase({
     : waitingForBackgroundTasks ? 'subagent'
       : delegationProjection.children.some(child => isDelegationPending(child.status)) ? 'delegation' : undefined
 
-  const autoWorkReplies = useMemo(() => {
-    const map = new Map<string, BotWorkReplyReceiptData>()
-    let activeQuestion: { requestId: string; sourceConversationId?: string; senderName: string } | null = null
-    let hasExplicitReply = false
-    let lastCompletedAnswerId: string | null = null
-    const flush = () => {
-      if (activeQuestion && !hasExplicitReply && lastCompletedAnswerId) {
-        map.set(lastCompletedAnswerId, {
-          resource: 'bot-work-reply',
-          requestId: activeQuestion.requestId,
-          ...(activeQuestion.sourceConversationId ? { targetConversationId: activeQuestion.sourceConversationId } : {}),
-          targetConversationTitle: activeQuestion.senderName,
-        })
-      }
-      activeQuestion = null
-      hasExplicitReply = false
-      lastCompletedAnswerId = null
-    }
-    for (const message of messages) {
-      if (message.role === 'user') {
-        flush()
-        const systemTurn = parseBotSystemTurnMessage(message.content)
-        if (systemTurn?.kind === 'work_request' && systemTurn.purpose === 'question') {
-          const reqId = parseBotWorkRequestId(message.content)
-            ?? ((message.id.startsWith('msg_peer_') || message.id.startsWith('msg_ord_')) ? message.id : undefined)
-          if (reqId) {
-            activeQuestion = {
-              requestId: reqId,
-              sourceConversationId: systemTurn.sourceConversationId,
-              senderName: systemTurn.senderName,
-            }
-          }
-        }
-      } else if (message.role === 'assistant' && activeQuestion) {
-        for (const tool of message.tool_calls ?? message.toolCalls ?? []) {
-          const call = kivioMcpInvocation(tool)
-          if (call?.name === 'bot_send' && call.args.action === 'reply') {
-            hasExplicitReply = true
-          }
-        }
-        const outcome = message.stream_outcome ?? message.streamOutcome
-        if (!outcome || outcome === 'completed') {
-          const text = messageBodyText(message).trim()
-          if (text.length > 0 && text !== 'NO_REPLY') {
-            lastCompletedAnswerId = message.id
-          }
-        }
-      }
-    }
-    if (!liveRowActive) flush()
-    return map
-  }, [liveRowActive, messages])
+  const autoWorkReplies = liveRowActive ? baseProjection.liveAutoWorkReplies : baseProjection.settledAutoWorkReplies
 
   const error = coarse.streamError
 
@@ -665,6 +1277,9 @@ function MessageListBase({
   } | null>(null)
   const liveHasSubagentWork = liveRowActive && !liveGroupId && liveEdges.hasSubagentWork
   const { workByMessageId, liveTurnWork } = useMemo(() => {
+    if (!baseProjection.hasSubagentWorkInHistory && !liveHasSubagentWork) {
+      return { workByMessageId: EMPTY_WORK_DISCLOSURE_MAP, liveTurnWork: undefined }
+    }
     const visible = new Set(historyMessages.map(message => message.id))
     const workByMessageId = new Map<string, TurnWorkDisclosure>()
     let liveTurnWork: TurnWorkDisclosure | undefined
@@ -695,7 +1310,7 @@ function MessageListBase({
           open,
           showHeader: index === 0,
           foldAnswer: message.role === 'assistant' && !active && !includeLive && message !== lastAnswer
-            && !message.segments?.some(segment => segment.kind === 'text' && segment.phase === 'answer')
+            && !hasExplicitOrSubstantiveAnswer(message)
             && (!outcome || outcome === 'completed'),
           onOpenChange,
           reveal,
@@ -733,7 +1348,7 @@ function MessageListBase({
     }
     addTurn(true)
     return { workByMessageId, liveTurnWork }
-  }, [beforeGap, conversationId, historyMessages, liveGroupId, liveHasSubagentWork, liveRowActive,
+  }, [baseProjection.hasSubagentWorkInHistory, beforeGap, conversationId, historyMessages, liveGroupId, liveHasSubagentWork, liveRowActive,
     storedMessages, streamFrozen, streaming, temporaryTurnWork, turnWorkOverrides, waitingForBackgroundTasks])
 
   // A committed answer adopts its live key for both measurements and React
@@ -741,26 +1356,15 @@ function MessageListBase({
   // A discarded conversation render must not reset the committed list's row identities.
   // eslint-disable-next-line react-hooks/exhaustive-deps -- conversationId owns this mutable model's lifetime.
   const liveRowModel = useMemo(() => createLiveRowModel(), [conversationId])
-  const historyAssistantIds = useMemo(
-    () => messages.filter((message) => message.role === 'assistant').map((message) => message.id),
-    [messages],
-  )
-  const historyGroupIds = useMemo(() => {
-    const ids: string[] = []
-    for (const message of messages) {
-      const groupId = message.group_id ?? message.groupId
-      if (groupId && message.role === 'assistant' && !ids.includes(groupId)) ids.push(groupId)
-    }
-    return ids
-  }, [messages])
   const { liveKey: liveRowKey } = liveRowModel.sync({
     conversationId,
     liveActive: liveRowActive,
     liveGroupId: liveGroup && liveRowActive ? liveGroup.groupId : null,
     preferredTwinId: liveMessageId,
-    historyAssistantIds,
-    historyGroupIds,
+    historyAssistantIds: baseProjection.historyAssistantIds,
+    historyGroupIds: baseProjection.historyGroupIds,
   })
+  const hasLiveAliases = liveRowModel.hasAliases()
 
   const scrollRef = useRef<HTMLDivElement | null>(null)
   // hook 需要通过 state 拿到元素以便重新绑定监听；virtualizer 需要 RefObject。回调 ref 同时喂两者。
@@ -794,12 +1398,22 @@ function MessageListBase({
     let timeoutId: number | null = null
     let previousLayout = ''
     let stableFrames = 0
-    let stableSince = performance.now()
+    // Overscan may contain lazy images and HTML documents which never report a
+    // size. Only pending content in the reading viewport can delay the reveal.
+    const pendingSelector = `img, ${NAVIGATOR_PENDING_SELECTOR}, [data-chat-html-placeholder], [data-chat-deferred-equation]`
+    const hasVisiblePending = (bounds: DOMRect) => {
+      for (const node of contentEl.querySelectorAll(pendingSelector)) {
+        if (node instanceof HTMLImageElement && node.complete && !node.matches(NAVIGATOR_PENDING_SELECTOR)) continue
+        const rect = node.getBoundingClientRect()
+        if (!bounds.height || (rect.bottom >= bounds.top && rect.top <= bounds.bottom
+          && (!bounds.width || (rect.right >= bounds.left && rect.left <= bounds.right)))) return true
+      }
+      return false
+    }
 
     const completeNow = () => {
       if (cancelled || committedRenderRequestRef.current === renderRequestId) return
       committedRenderRequestRef.current = renderRequestId
-      observer.disconnect()
       if (readyRaf !== null) cancelAnimationFrame(readyRaf)
       if (timeoutId !== null) window.clearTimeout(timeoutId)
       onInitialRender?.(conversationId, renderRequestId)
@@ -811,15 +1425,10 @@ function MessageListBase({
         completeNow()
         return true
       }
-      const pendingMedia = [...contentEl.querySelectorAll('img')].some(image => !image.complete)
-        || document.fonts?.status === 'loading'
-      const pendingBlock = Boolean(contentEl.querySelector(NAVIGATOR_PENDING_SELECTOR))
-      // Images update their aspect ratio on load; a stable placeholder is not
-      // their final geometry. Failed images are complete and do not block.
-      if (pendingMedia || pendingBlock) {
+      const bounds = viewportEl.getBoundingClientRect()
+      if (document.fonts?.status === 'loading' || hasVisiblePending(bounds)) {
         previousLayout = ''
         stableFrames = 0
-        stableSince = now
         return false
       }
       // 虚拟列表总高是估算值；相邻行一增一减、宽度重排、滚动补偿都可能
@@ -828,7 +1437,6 @@ function MessageListBase({
       // 只比较整像素、且不受 transform 影响的几何：进场动画（如 chat-motion-pane-in）会逐帧
       // 平移 rect.top，并让行高在 88.37/88.38 这类亚像素值间抖动；计入签名的话，动画播完前
       // 永远判不稳定。
-      const bounds = viewportEl.getBoundingClientRect()
       const layout = JSON.stringify([
         Math.round(viewportEl.scrollTop), viewportEl.scrollHeight, viewportEl.clientWidth, viewportEl.clientHeight,
         contentEl.scrollHeight, contentEl.clientWidth,
@@ -844,9 +1452,10 @@ function MessageListBase({
       else {
         previousLayout = layout
         stableFrames = 0
-        stableSince = now
       }
-      if (stableFrames < 2 || now - stableSince < OPEN_SETTLE_QUIET_MS) return false
+      // Three consecutive identical layouts suffice. Text deltas and offscreen
+      // mutations that do not move the reading surface must not restart a timer.
+      if (stableFrames < 2) return false
 
       completeNow()
       return true
@@ -859,24 +1468,11 @@ function MessageListBase({
       })
     }
 
-    const observer = new MutationObserver(() => {
-      // 内容在两个采样之间换过，即使占位高度相同也重新等待布局交接。
-      stableFrames = 0
-      stableSince = performance.now()
-      scheduleReadyCheck()
-    })
-    observer.observe(contentEl, {
-      attributes: true,
-      attributeFilter: ['data-chat-heavy-hydrated', 'data-chat-async-pending'],
-      childList: true,
-      subtree: true,
-    })
     // rAF 暂停时也能结束等待；媒体加载和虚拟列表测高在揭开后继续。
     timeoutId = window.setTimeout(completeNow, Math.max(0, deadline - performance.now()))
     scheduleReadyCheck()
     return () => {
       cancelled = true
-      observer.disconnect()
       if (readyRaf !== null) cancelAnimationFrame(readyRaf)
       if (timeoutId !== null) window.clearTimeout(timeoutId)
     }
@@ -894,14 +1490,9 @@ function MessageListBase({
   }, [conversationId, contentEl])
 
   const prevMessagesRef = useRef({ conversationId, count: messages.length, lastId: messages[messages.length - 1]?.id })
-  const [activeNavigatorNodeId, setActiveNavigatorNodeId] = useState<string | null>(null)
-  const [visibleNavigatorNodeIds, setVisibleNavigatorNodeIds] = useState<string[]>([])
-  const [outlineSources, setOutlineSources] = useState<Map<string, OutlineSourceRecord>>(() => new Map())
-  const [activeOutlineOwnerId, setActiveOutlineOwnerId] = useState<string | null>(null)
-  const [activeOutlineAnchorId, setActiveOutlineAnchorId] = useState<string | null>(null)
+  const [navOverlayStore] = useState(createNavigatorOverlayStore)
+  const listRootRef = useRef<HTMLDivElement | null>(null)
   const navigatorNodesRef = useRef<MessageNavigatorNode[]>([])
-  const activeNavigatorNodeIdRef = useRef<string | null>(null)
-  const visibleNavigatorNodeIdsRef = useRef<string[]>([])
   const navigatorSettleRafRef = useRef<number | null>(null)
   const navigatorSettleGenerationRef = useRef(0)
   // endNavigatorSession 的解锁 rAF 链；clear 时必须 cancel，避免卸载后 setState。
@@ -965,6 +1556,7 @@ function MessageListBase({
   // 回到底部按钮：消失时收缩淡出再卸载。
   const jumpButton = usePresence(showJumpButton)
   const followContext = useMemo(() => ({
+    viewportRef: scrollRef,
     following,
     isFollowing: followHandle.isFollowing,
     notifyContentGrowth: followHandle.notifyContentGrowth,
@@ -994,11 +1586,7 @@ function MessageListBase({
       ?.id ?? null
   }, [agentPlanState, historyMessages])
 
-  const messageIndexById = useMemo(() => {
-    const map = new Map<string, number>()
-    messages.forEach((message, index) => map.set(message.id, index))
-    return map
-  }, [messages])
+  const messageIndexById = baseProjection.messageIndexById
 
   // 最后一轮回答的成员与已占用模型，整轮算一次：逐行调 isLastAssistantTurn /
   // occupiedReplyModels 是每行一次全量扫描，而且每次返回新数组，会让该行的 memo 失效。
@@ -1054,7 +1642,83 @@ function MessageListBase({
     return map
   }, [clearBoundaries])
 
-  const folded = useMemo(() => foldMessageGroups(historyMessages), [historyMessages])
+  const isSettledStandardHistory =
+    historyMessages === messages
+    && !beforeGap
+    && !forkOrigin
+    && !agentHandoffs?.length
+    && boundaries.length === 0
+    && clearBoundaries.length === 0
+    && !liveGroupModels
+    && !animateClearBoundaryId
+    && !hasLiveAliases
+
+  const settledTimeline = useMemo<CachedSettledTimelineProjection | null>(() => {
+    if (!isSettledStandardHistory) return null
+    if (baseProjection.settledTimeline) return baseProjection.settledTimeline
+    const foldedList = foldMessageGroups(messages)
+    const list: HistoryRenderItem[] = [
+      { kind: 'spacer', key: 'padding-top', size: LIST_EDGE_PADDING_PX },
+    ]
+    const sentModelsByGroup = collectSentModelsByGroup(foldedList)
+    let hasGroupItems = false
+    for (const item of foldedList) {
+      if (item.type === 'group') {
+        hasGroupItems = true
+        list.push({
+          kind: 'group',
+          key: `group-${item.groupId}`,
+          groupId: item.groupId,
+          messages: item.messages,
+        })
+        for (const message of item.messages) appendInterruptionItem(list, message)
+      } else {
+        const message = item.message
+        const groupId = message.role === 'user' ? (message.group_id ?? message.groupId ?? null) : null
+        const sentModels = groupId ? sentModelsByGroup.get(groupId) : undefined
+        const index = messageIndexById.get(message.id)
+        const previous = index != null ? messages[index - 1] : undefined
+        const estimatedWorkDurationMs = computeEstimatedWorkDurationMs(message, previous)
+        list.push({ kind: 'message', key: message.id, message, sentModels, estimatedWorkDurationMs })
+        appendInterruptionItem(list, message)
+      }
+    }
+    const renderIndex = new Map<string, number>()
+    const outlineIndexByOwner = new Map<string, number>()
+    const revisionParts = new Array<string>(list.length)
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i]
+      renderIndex.set(item.key, i)
+      revisionParts[i] = measurementKey(item)
+      if (item.kind === 'message' && item.message.role === 'assistant') {
+        outlineIndexByOwner.set(item.message.id, i)
+      } else if (item.kind === 'group') {
+        for (const message of item.messages) outlineIndexByOwner.set(message.id, i)
+      }
+    }
+    const cachedTimeline: CachedSettledTimelineProjection = {
+      folded: foldedList,
+      historyItems: list,
+      hasGroupItems,
+      measurementKeys: revisionParts,
+      measurementRevision: revisionParts.join('|'),
+      renderIndexByKey: renderIndex,
+      outlineRenderIndexByOwner: outlineIndexByOwner,
+      loadedNavigatorNodes: buildMessageNavigatorNodes({
+        folded: foldedList,
+        boundaries: [],
+        clearBoundaries: [],
+        renderIndexByKey: renderIndex,
+      }),
+    }
+    baseProjection.settledTimeline = cachedTimeline
+    return cachedTimeline
+  }, [baseProjection, isSettledStandardHistory, messageIndexById, messages])
+
+  const folded = useMemo(
+    () => settledTimeline?.folded ?? foldMessageGroups(historyMessages),
+    [historyMessages, settledTimeline],
+  )
 
   const appendCompactionItems = useCallback((
     list: HistoryRenderItem[],
@@ -1127,6 +1791,9 @@ function MessageListBase({
   // 历史项只在消息/压缩边界/组模型身份变化时重建。高频流式文本不进入依赖；
   // live 行单独挂在 virtualizer 外的文档流尾部。
   const { historyItems, gapIndex } = useMemo(() => {
+    if (settledTimeline) {
+      return { historyItems: settledTimeline.historyItems, gapIndex: null }
+    }
     const list: HistoryRenderItem[] = [
       { kind: 'spacer', key: 'padding-top', size: LIST_EDGE_PADDING_PX },
     ]
@@ -1153,27 +1820,10 @@ function MessageListBase({
       })
     }
 
-    const appendInterruption = (message: ChatMessage) => {
-      const outcome = message.stream_outcome ?? message.streamOutcome
-      if (outcome === 'cancelled' || outcome === 'interrupted') {
-        list.push({ kind: 'interruption', key: `interrupted-${message.id}`, message })
-      }
-    }
     // 多模型一问多答（任务 06-30）：把同一 group_id 的连续 assistant 消息折成一个 group item，
     // 横向并排多列；其余消息线性 push（折叠逻辑是纯函数 foldMessageGroups，便于单测）。
     // R8：先收集 group_id → 本次所发模型列表，给该组对应 user 消息加模型标签行。
-    const sentModelsByGroup = new Map<string, GroupModelLabel[]>()
-    for (const item of folded) {
-      if (item.type === 'group') {
-        sentModelsByGroup.set(
-          item.groupId,
-          item.messages.map((m) => ({
-            providerId: m.provider_id ?? m.providerId ?? null,
-            model: m.model ?? null,
-          })),
-        )
-      }
-    }
+    const sentModelsByGroup = collectSentModelsByGroup(folded)
     // 流式态下本组 assistant 尚未落库 → 从实时列补出模型列表，让 user 消息标签即时出现。
     if (
       liveGroupModels
@@ -1201,7 +1851,7 @@ function MessageListBase({
         })
         const boundaryIndices = new Set<number>()
         for (const message of item.messages) {
-          appendInterruption(message)
+          appendInterruptionItem(list, message)
           if (forkRow && message.id === forkAnchor) list.push(forkRow)
           const index = messageIndexById.get(message.id)
           if (index != null) boundaryIndices.add(index)
@@ -1215,18 +1865,9 @@ function MessageListBase({
         const sentModels = groupId ? sentModelsByGroup.get(groupId) : undefined
         const index = messageIndexById.get(message.id)
         const previous = index != null ? messages[index - 1] : undefined
-        let estimatedWorkDurationMs: number | undefined
-        if (message.role === 'assistant' && message.run_duration_ms == null
-          && (message.run_entry ?? message.runEntry) === 'send'
-          && (message.stream_outcome ?? message.streamOutcome) === 'completed'
-          && previous?.role === 'user' && previous.timestamp > 0
-          && !(previous.group_id ?? previous.groupId) && !(previous.irc_message ?? previous.ircMessage)
-          && beforeGap?.has(previous.id) === beforeGap?.has(message.id)) {
-          const elapsed = (message.timestamp - previous.timestamp) * 1000
-          if (Number.isFinite(elapsed) && elapsed > 0) estimatedWorkDurationMs = elapsed
-        }
+        const estimatedWorkDurationMs = computeEstimatedWorkDurationMs(message, previous, beforeGap)
         list.push({ kind: 'message', key: liveRowModel.resolveMessageKey(message.id), message, sentModels, estimatedWorkDurationMs })
-        appendInterruption(message)
+        appendInterruptionItem(list, message)
         if (forkRow && message.id === forkAnchor) list.push(forkRow)
         if (index != null) appendBoundaries(index)
       }
@@ -1236,18 +1877,22 @@ function MessageListBase({
   // liveRowKey / origins intentionally omitted: settle aliases are applied when
   // historyMessages/folded change (the twin re-enters history). Token frames must
   // not rebuild committed rows.
-  }, [agentHandoffs, appendCompactionSlot, beforeGap, externalHistory, folded, forkOrigin, messages, paged, liveGroupModels, liveRowModel, messageIndexById])
+  }, [agentHandoffs, appendCompactionSlot, beforeGap, externalHistory, folded, forkOrigin, messages, paged, liveGroupModels, liveRowModel, messageIndexById, settledTimeline])
 
   const errorItem = useMemo<RenderItem | null>(() => {
     const last = tail.at(-1)
     let index = tail.length - 1
     let degraded: DegradedAnswer | undefined
+    let hasExternalError = false
     let hasOtherReply = false
     // 只检查当前轮。按原问题重试会替换此后的回复，所以要保留同轮其他有效回答。
     for (; index >= 0 && tail[index].role === 'assistant'; index--) {
       const message = tail[index]
       if (message.degraded && message.degraded.kind !== 'collaboration_incomplete') {
         degraded ??= message.degraded
+      } else if ((message.stream_outcome ?? message.streamOutcome) === 'error'
+        && !message.id.startsWith('subagent-result-') && !(message.irc_message ?? message.ircMessage)) {
+        hasExternalError = true
       } else if ((message.stream_outcome ?? message.streamOutcome) !== 'error'
         && !message.id.startsWith('subagent-result-') && !(message.irc_message ?? message.ircMessage)) {
         hasOtherReply = true
@@ -1259,14 +1904,22 @@ function MessageListBase({
         ? saved
         : streamErrorDegraded(error, i18n[lang])
     }
-    if (!degraded) return null
-    const retryMessageId = hasOtherReply ? null : tail[index]?.id ?? null
+    const retryMessageId = hasOtherReply ? null : tail[index]?.role === 'user' ? tail[index].id : null
+    if (!degraded) {
+      if (!hasExternalError || !retryMessageId || !onRegenerateMessage || streaming || streamFrozen) {
+        return null
+      }
+      return { kind: 'error', key: 'error', retryMessageId }
+    }
     return { kind: 'error', key: 'error', degraded, retryMessageId }
-  }, [error, lang, tail])
+  }, [error, lang, onRegenerateMessage, streamFrozen, streaming, tail])
 
   const [multiAnswerViewMode] = useMultiAnswerViewMode()
-  const hasWideGroups = multiAnswerViewMode === 'columns'
-    && (Boolean(liveGroup) || historyItems.some((item) => item.kind === 'group'))
+  const hasHistoryGroup = useMemo(
+    () => settledTimeline?.hasGroupItems ?? historyItems.some((item) => item.kind === 'group'),
+    [historyItems, settledTimeline],
+  )
+  const hasWideGroups = multiAnswerViewMode === 'columns' && (Boolean(liveGroup) || hasHistoryGroup)
   const layoutKey = `${conversationId ?? 'empty'}:${contentWidth}:${multiAnswerViewMode}`
   const rememberedReadingPosition = useMemo(
     () => conversationId ? recallChatReadingPosition(conversationId) : null,
@@ -1276,24 +1929,30 @@ function MessageListBase({
     || rememberedReadingPosition.rowKey !== readingRowKey(liveItem)
   const { liveRowRef, getLiveRowSize, measureRow } = useLiveRowMeasurement(layoutKey, liveRowKey)
   const measurementRevision = useMemo(
-    () => historyItems.map(measurementKey).join('|'),
-    [historyItems],
+    () => settledTimeline?.measurementRevision ?? historyItems.map(measurementKey).join('|'),
+    [historyItems, settledTimeline],
   )
 
   // Persistent measurements apply only to history. The live handoff has one
   // temporary estimate, consumed by measureRow when the committed row mounts.
   const viewportHeight = viewportEl?.clientHeight || 800
-  const estimatedSizeByKey = useMemo(() => {
+  const { estimatedSizeByKey, totalEstimatedHeight, getItemKey } = useMemo(() => {
     const map = new Map<string, number>()
-    for (const item of historyItems) {
+    let totalHeight = 0
+    const precomputedKeys = settledTimeline?.measurementKeys
+    const estimateWidth = Math.min(contentWidth, 848)
+    for (let i = 0; i < historyItems.length; i++) {
+      const item = historyItems[i]
       if (item.kind === 'spacer') {
         map.set(item.key, item.size)
+        totalHeight += item.size
         continue
       }
-      const rowKey = measurementKey(item)
+      const rowKey = precomputedKeys?.[i] ?? measurementKey(item)
       const cached = getCachedRowMeasurement(layoutKey, rowKey)
       if (cached !== undefined) {
         map.set(item.key, cached)
+        totalHeight += cached
         continue
       }
       let messages = item.kind === 'message' && !item.message.delegation_task_id
@@ -1305,30 +1964,11 @@ function MessageListBase({
       }
       let cost = 0
       let height = 0
+      // Ordinary replies keep their reading width even when a group widens the list.
       for (const message of messages) {
-        const textSegments = (message.segments ?? []).filter((segment) => segment.kind === 'text')
-        const texts = textSegments.length > 0
-          ? textSegments.map((segment) => segment.text ?? '')
-          : [message.content ?? '']
-        const toolCalls = message.tool_calls ?? message.toolCalls ?? []
-        const artifactCount = (message.artifacts ?? []).length
-          + toolCalls.reduce((sum, toolCall) => sum + (toolCall.artifacts ?? []).length, 0)
-        cost += estimateMessageRenderCost({
-          texts,
-          toolCallCount: toolCalls.length,
-          timelineSegmentCount: (message.segments ?? []).length,
-          attachmentCount: (message.attachments ?? []).length,
-          artifactCount,
-        })
-        const messageHeight = estimateMessageRenderHeight({
-          texts,
-          // Ordinary replies keep their reading width even when a group widens the list.
-          width: Math.min(contentWidth, 848),
-          toolCallCount: toolCalls.length,
-          attachmentCount: (message.attachments ?? []).length,
-          artifactCount,
-        })
-        height = Math.max(height, messageHeight)
+        const metrics = estimateSingleMessageMetrics(message, estimateWidth)
+        cost += metrics.cost
+        height = Math.max(height, metrics.height)
       }
       // Columns scroll independently inside one height-limited row. A tabbed
       // group lays out only its active answer. Both also render a model picker.
@@ -1339,10 +1979,18 @@ function MessageListBase({
       const base = item.kind === 'group' ? 180 : 88
       // Mount cost decides the virtualized window; row size must be estimated in
       // rendered pixels so a long answer does not begin hundreds of pixels short.
-      map.set(item.key, Math.max(base, height + (cost > 800 ? 24 : 0)))
+      const estimated = Math.max(base, height + (cost > 800 ? 24 : 0))
+      map.set(item.key, estimated)
+      totalHeight += estimated
     }
-    return map
-  }, [contentWidth, groupSelections, historyItems, layoutKey, multiAnswerViewMode, viewportHeight])
+    // TanStack rebuilds positions when this callback changes. Refresh it with
+    // the row data and geometry estimates, not on every scroll render.
+    return {
+      estimatedSizeByKey: map,
+      totalEstimatedHeight: totalHeight,
+      getItemKey: (index: number) => layoutScopedVirtualKey(layoutKey, historyItems[index]?.key ?? `row-${index}`),
+    }
+  }, [contentWidth, groupSelections, historyItems, layoutKey, multiAnswerViewMode, settledTimeline, viewportHeight])
 
   // Live is not a virtualizer row — chrome tail below carries live +
   // status/error/send-reserve, so token growth never remeasures a combined tail.
@@ -1373,10 +2021,27 @@ function MessageListBase({
     }
     return observeVirtualRect(instance, callback)
   }, [viewportEl])
+  const syncVirtualOffsetRef = useRef<((offset: number) => void) | null>(null)
+  const observeOffset: ReactVirtualizerOptions<HTMLDivElement, HTMLDivElement>['observeElementOffset'] = useCallback((instance, callback) => {
+    syncVirtualOffsetRef.current = offset => callback(offset, false)
+    const cleanup = observeVirtualOffset(instance, callback)
+    return () => {
+      syncVirtualOffsetRef.current = null
+      cleanup?.()
+    }
+  }, [])
   const initialMeasurementsCache = useMemo(
     () => restoreMeasurementSnapshot(conversationId, layoutKey, measurementRevision),
     [conversationId, layoutKey, measurementRevision],
   )
+  // Start the first virtual range at the reading position. Mounting the top
+  // of a long history just to unmount it when the viewport attaches parses
+  // and measures messages the reader never sees.
+  const openingOffset = () => {
+    if (focusMessageId) return 0
+    if (rememberedReadingPosition && !rememberedReadingPosition.following) return rememberedReadingPosition.scrollTop
+    return Math.max(0, totalEstimatedHeight - viewportHeight)
+  }
   const switchingVirtualizer = virtualizerRef.current
   if (switchingVirtualizer && virtualizerConversationRef.current !== conversationId) {
     virtualizerConversationRef.current = conversationId
@@ -1390,8 +2055,15 @@ function MessageListBase({
       switchingVirtualizer.options.onChange = onChange
     }
     for (const item of initialMeasurementsCache) switchingVirtualizer.itemSizeCache.set(item.key, item.size)
+    switchingVirtualizer.scrollOffset = openingOffset()
   }
   const widthAnchorIndex = widthAnchorRef.current?.index ?? null
+  const selectedRows = useSelectedRowKeys(contentEl, layoutKey)
+  const htmlRowRetention = useMemo(() => ({ layoutKey, lastSeen: new WeakMap<Element, number>() }), [layoutKey])
+  const renderIndexByKey = useMemo(
+    () => settledTimeline?.renderIndexByKey ?? new Map(historyItems.map((item, index) => [item.key, index])),
+    [historyItems, settledTimeline],
+  )
   const virtualizer = useVirtualizer<HTMLDivElement, HTMLDivElement>({
     count: itemCount,
     enabled: true,
@@ -1399,6 +2071,7 @@ function MessageListBase({
     // All scroll writes go through the same follow controller.
     scrollToFn: (offset, options) => followHandle.scrollToOffset(offset, options),
     observeElementRect: observeRect,
+    observeElementOffset: observeOffset,
     estimateSize: (index) => {
       const item = itemAt(index)
       if (!item) return 96
@@ -1408,10 +2081,7 @@ function MessageListBase({
     // message key must remain stable within one layout, but a width change is
     // a different geometry universe: old internal itemSizeCache entries must
     // not be reused for rows that have not been mounted again yet.
-    getItemKey: (index) => {
-      const item = itemAt(index)
-      return layoutScopedVirtualKey(layoutKey, item?.key ?? `row-${index}`)
-    },
+    getItemKey,
     initialMeasurementsCache,
     measureElement: (element, entry, instance) => {
       if (entry) prepareWidthChange(entry.borderBoxSize?.[0]?.inlineSize ?? element.offsetWidth)
@@ -1445,17 +2115,21 @@ function MessageListBase({
         // 行内还有未 hydrate 的 heavy island（Mermaid/HTML 预览等 fallback 与真身
         // 几何不同）时，只让 TanStack 内部照常测量，不写持久 measurement cache：
         // fallback 高度一旦入缓存，下次打开该会话会先按错误高度布局、hydrate 后再跳。
-        if (!element.querySelector(NAVIGATOR_PENDING_SELECTOR)) {
+        if (!element.querySelector(`${NAVIGATOR_PENDING_SELECTOR}, [data-chat-html-placeholder]`)) {
           if (logicalKey) estimateSizeRef.current.set(logicalKey, size)
           setCachedRowMeasurement(layoutKey, key, size)
         }
         // ResizeObserver runs before paint. Commit measurements and sibling
-        // positions together: scroll compensation is synchronous, so deferring
-        // the transforms exposes a frame with the new scrollTop and old rows.
+        // positions synchronously to the DOM while letting React batch any
+        // range updates across all entries in the same observer delivery.
         // Ref measurements have no entry and must never flush inside React.
         if (Number.isInteger(index) && previousSize !== size) {
-          if (entry) flushSync(() => instance.resizeItem(index, size))
-          else if (previousSize !== undefined) instance.resizeItem(index, size)
+          if (entry) {
+            instance.resizeItem(index, size)
+            syncVirtualizerDomPositions(instance, historySizerRef.current, tailWrapRef.current)
+          } else if (previousSize !== undefined) {
+            instance.resizeItem(index, size)
+          }
         }
         return size
       }
@@ -1487,18 +2161,24 @@ function MessageListBase({
         height = nextHeight
         to++
       }
-      let indexes = Array.from({ length: to - from + 1 }, (_, index) => from + index)
+      const indexes = Array.from({ length: to - from + 1 }, (_, index) => from + index)
+      const retained = retainedHtmlIndexes(contentEl, htmlRowRetention, renderIndexByKey, range)
+      if (!retained.length && !selectedRows && forceMountRenderIndex == null && widthAnchorIndex == null) return indexes
+      const set = new Set(indexes)
+      for (const index of retained) set.add(index)
+      for (const key of selectedRows ?? []) {
+        const index = renderIndexByKey.get(key)
+        if (index !== undefined) set.add(index)
+      }
       // 消息导航：目标行附近强制挂载渲染测高，再一次性跳转。
       for (const forced of [forceMountRenderIndex, widthAnchorIndex]) {
         if (forced == null || itemCount === 0) continue
         const from = Math.max(0, forced - NAVIGATOR_FORCE_MOUNT_RADIUS)
         const to = Math.min(itemCount - 1, forced + NAVIGATOR_FORCE_MOUNT_RADIUS)
-        const set = new Set(indexes)
         for (let index = from; index <= to; index += 1) set.add(index)
-        indexes = [...set].sort((a, b) => a - b)
       }
-      return indexes
-    }, [forceMountRenderIndex, historyItems, itemCount, viewportHeight, widthAnchorIndex]),
+      return [...set].sort((a, b) => a - b)
+    }, [contentEl, forceMountRenderIndex, historyItems, htmlRowRetention, itemCount, renderIndexByKey, selectedRows, viewportHeight, widthAnchorIndex]),
 
 
     overscan: 6,
@@ -1506,6 +2186,7 @@ function MessageListBase({
     // a conservative initial viewport keeps the first render useful while the
     // real browser immediately replaces it with the measured client rect.
     initialRect: { width: 0, height: viewportHeight },
+    initialOffset: openingOffset,
     // TanStack's end anchoring bypasses shouldAdjustScrollPositionOnItemSizeChange.
     // Disable it when the reader takes over, including disclosure clicks at bottom.
     anchorTo: following ? 'end' : 'start',
@@ -1562,10 +2243,17 @@ function MessageListBase({
     return changed
   }, [])
   const mountedVirtualRows = useCallback((): HTMLDivElement[] => {
-    const root = contentEl
-    if (!root) return []
-    return [...root.querySelectorAll<HTMLDivElement>('[data-index]')]
-  }, [contentEl])
+    const wrap = tailWrapRef.current
+    if (!wrap) return []
+    const rows: HTMLDivElement[] = []
+    for (let i = 0; i < wrap.children.length; i++) {
+      const child = wrap.children[i]
+      if (child instanceof HTMLDivElement && child.dataset.index !== undefined) {
+        rows.push(child)
+      }
+    }
+    return rows
+  }, [])
   // Same as LegendList (T3code's list): re-read every mounted row after each
   // commit, so a stale cache is fixed before paint instead of waiting for an
   // observer delivery that may never come. Unchanged rows are a no-op.
@@ -1574,6 +2262,7 @@ function MessageListBase({
   // chain per frame; ResizeObserver still delivers the final box after layout.
   const commitCorrectionRef = useRef({ passes: 0, frame: 0 })
   useLayoutEffect(() => {
+    syncVirtualizerDomPositions(virtualizer, historySizerRef.current, tailWrapRef.current)
     const chain = commitCorrectionRef.current
     if (chain.passes >= MAX_COMMIT_ROW_CORRECTIONS) return
     if (!correctMountedRows(mountedVirtualRows())) {
@@ -1640,6 +2329,7 @@ function MessageListBase({
           if (!element) continue
           // Live tokens sit outside virtual rows. Skip them before scanning
           // descendants for a table or code block that just finished loading.
+          if (element.hasAttribute('data-index')) continue
           const row = element.closest<HTMLDivElement>('[data-index]')
           if (!row) continue
           if (!element.matches('table, pre, figure, img') && !element.querySelector('table, pre, figure, img')) continue
@@ -1789,11 +2479,16 @@ function MessageListBase({
     virtualizer.getTotalSize()
     const start = virtualizer.measurementsCache[index]?.start
       ?? virtualizer.getOffsetForIndex(index, 'start')?.[0]
-    if (start !== undefined) followHandle.restoreReadingPosition(start + anchor.offset)
-  }, [conversationId, followHandle, historyGap, historyItems, historyStart, virtualizer])
+    if (start !== undefined && viewportEl) {
+      followHandle.restoreReadingPosition(start + anchor.offset)
+      // Row measurements can arrive before the browser's scroll event. Use the
+      // restored position when deciding which height changes need compensation.
+      syncVirtualOffsetRef.current?.(viewportEl.scrollTop)
+    }
+  }, [conversationId, followHandle, historyGap, historyItems, historyStart, viewportEl, virtualizer])
 
   useLayoutEffect(() => {
-    if (!contentEl) return
+    if (!contentEl || !isChatPerfProbeEnabled()) return
     recordChatPerfSample({
       name: 'message-list-window',
       durationMs: 0,
@@ -1804,10 +2499,10 @@ function MessageListBase({
   }, [contentEl, conversationId, historyItems.length, virtualItems.length])
 
   const loadedNavigatorNodes = useMemo(() => {
+    if (settledTimeline) return settledTimeline.loadedNavigatorNodes
     // targetRenderIndex 仍是「全历史逻辑下标」，导航时用 data-chat-row-index 查找。
-    const renderIndexByKey = new Map(historyItems.map((item, index) => [item.key, index]))
     return buildMessageNavigatorNodes({ folded, boundaries, clearBoundaries, renderIndexByKey })
-  }, [boundaries, clearBoundaries, folded, historyItems])
+  }, [boundaries, clearBoundaries, folded, renderIndexByKey, settledTimeline])
   const navigatorNodes = useMemo(() => {
     if ((!historyGap && historyStart === 0) || historyDirectory.length === 0) return loadedNavigatorNodes
     const loadedById = new Map(loadedNavigatorNodes.map((node) => [node.id, node]))
@@ -1827,16 +2522,8 @@ function MessageListBase({
     const directoryIds = new Set(historyDirectory.map((entry) => entry.id))
     return [...directoryNodes, ...loadedNavigatorNodes.filter((node) => !directoryIds.has(node.id))]
   }, [botId, historyDirectory, historyGap, historyStart, loadedNavigatorNodes])
-  const outlineItemsByOwner = useMemo(() => {
-    const byOwner = new Map<string, MarkdownHeadingOutlineItem[]>()
-    for (const source of outlineSources.values()) {
-      const current = byOwner.get(source.ownerMessageId) ?? []
-      current.push(...source.items)
-      byOwner.set(source.ownerMessageId, current)
-    }
-    return byOwner
-  }, [outlineSources])
   const outlineRenderIndexByOwner = useMemo(() => {
+    if (settledTimeline) return settledTimeline.outlineRenderIndexByOwner
     const indexByOwner = new Map<string, number>()
     historyItems.forEach((item, index) => {
       if (item.kind === 'message' && item.message.role === 'assistant') {
@@ -1847,10 +2534,7 @@ function MessageListBase({
       }
     })
     return indexByOwner
-  }, [historyItems])
-  const activeOutlineItems = activeOutlineOwnerId
-    ? outlineItemsByOwner.get(activeOutlineOwnerId) ?? []
-    : []
+  }, [historyItems, settledTimeline])
   navigatorNodesRef.current = loadedNavigatorNodes
   const navigatorTurnCount = (paged ? historyTurnCount : undefined) ?? navigatorNodes.reduce(
     (count, node) => count + (node.kind === 'turn' ? 1 : 0),
@@ -1858,46 +2542,29 @@ function MessageListBase({
   )
   // 标题目录在第一轮即可出现，也需要滚动同步；两个导航器都没有时才跳过测量。
   const navigatorEnabledRef = useRef(false)
-  navigatorEnabledRef.current = navigatorTurnCount >= MESSAGE_NAVIGATOR_MIN_TURNS || outlineSources.size > 0
+  navigatorEnabledRef.current = navigatorTurnCount >= MESSAGE_NAVIGATOR_MIN_TURNS || navOverlayStore.hasMultiHeadingOwners()
 
   const updateActiveNavigatorNode = useCallback((nodeId: string | null) => {
-    if (activeNavigatorNodeIdRef.current === nodeId) return
-    activeNavigatorNodeIdRef.current = nodeId
-    setActiveNavigatorNodeId(nodeId)
-  }, [])
+    navOverlayStore.setActiveNavigatorNode(nodeId)
+  }, [navOverlayStore])
 
   const updateVisibleNavigatorNodes = useCallback((nodeIds: string[]) => {
-    const previous = visibleNavigatorNodeIdsRef.current
-    if (previous.length === nodeIds.length && previous.every((id, index) => id === nodeIds[index])) return
-    visibleNavigatorNodeIdsRef.current = nodeIds
-    setVisibleNavigatorNodeIds(nodeIds)
-  }, [])
+    navOverlayStore.setVisibleNavigatorNodes(nodeIds)
+  }, [navOverlayStore])
+
+  const pendingOutlineSyncRafRef = useRef<number | null>(null)
+  const syncNavigatorFromDomRef = useRef<() => void>(() => {})
 
   const handleOutlineSourceChange = useCallback((update: MarkdownOutlineSourceUpdate) => {
-    setOutlineSources((current) => {
-      const existing = current.get(update.sourceId)
-      if (update.items == null) {
-        if (!existing) return current
-        const next = new Map(current)
-        next.delete(update.sourceId)
-        return next
-      }
-      if (
-        existing
-        && existing.ownerMessageId === update.ownerMessageId
-        && sameOutlineItems(existing.items, update.items)
-      ) {
-        return current
-      }
-      const next = new Map(current)
-      next.set(update.sourceId, {
-        ownerMessageId: update.ownerMessageId,
-        sourceId: update.sourceId,
-        items: update.items,
+    const shouldSyncHeadingOutline = navOverlayStore.updateOutlineSource(update)
+    navigatorEnabledRef.current = navigatorEnabledRef.current || navOverlayStore.hasMultiHeadingOwners()
+    if (shouldSyncHeadingOutline && pendingOutlineSyncRafRef.current === null) {
+      pendingOutlineSyncRafRef.current = requestAnimationFrame(() => {
+        pendingOutlineSyncRafRef.current = null
+        syncNavigatorFromDomRef.current()
       })
-      return next
-    })
-  }, [])
+    }
+  }, [navOverlayStore])
 
   const cancelNavigatorSettle = useCallback(() => {
     if (navigatorSettleRafRef.current !== null) {
@@ -2293,10 +2960,10 @@ function MessageListBase({
 
   const navigateToOutlineHeading = useCallback((item: MarkdownHeadingOutlineItem) => {
     cancelHistoryNavigation()
-    const targetIndex = outlineRenderIndexByOwner.get(activeOutlineOwnerId ?? '')
+    const targetIndex = outlineRenderIndexByOwner.get(navOverlayStore.getActiveOutlineOwnerId() ?? '')
     if (targetIndex == null || targetIndex < 0 || targetIndex >= historyItems.length) return
     followHandle.releaseFollow()
-    setActiveOutlineAnchorId(item.anchorId)
+    navOverlayStore.setActiveOutlineAnchor(item.anchorId)
     const generation = beginMessageNavigationHydrate()
     navigatorSettleGenerationRef.current = generation
     clearNavigatorPrepare()
@@ -2304,11 +2971,11 @@ function MessageListBase({
     setForceMountRenderIndex(targetIndex)
     prepareThenJumpToNavigatorNode(generation, targetIndex)
   }, [
-    activeOutlineOwnerId,
     cancelHistoryNavigation,
     clearNavigatorPrepare,
     followHandle,
     historyItems.length,
+    navOverlayStore,
     outlineRenderIndexByOwner,
     prepareThenJumpToNavigatorNode,
   ])
@@ -2330,10 +2997,9 @@ function MessageListBase({
     updateVisibleNavigatorNodes([])
     // Sources unregister on unmount. Clearing here would also erase the new
     // timeline registered by child layout effects in this same commit.
-    setActiveOutlineOwnerId(null)
-    setActiveOutlineAnchorId(null)
+    navOverlayStore.setActiveOutline(null, null)
     setMsgMenu(null)
-  }, [clearNavigatorPrepare, conversationId, updateActiveNavigatorNode, updateVisibleNavigatorNodes])
+  }, [clearNavigatorPrepare, conversationId, navOverlayStore, updateActiveNavigatorNode, updateVisibleNavigatorNodes])
 
   const handledFocusRef = useRef<{ conversationId: string; messageId: string } | null>(null)
   const [focusedGroupAnswer, setFocusedGroupAnswer] = useState<{
@@ -2529,23 +3195,11 @@ function MessageListBase({
   ])
 
 
-  const headingLookup = useMemo(() => {
-    const byAnchor = new Map<string, MarkdownHeadingOutlineItem>()
-    const lastBySource = new Map<string, MarkdownHeadingOutlineItem>()
-    for (const items of outlineItemsByOwner.values()) {
-      for (const item of items) {
-        byAnchor.set(item.anchorId, item)
-        lastBySource.set(encodeURIComponent(item.sourceId), item)
-      }
-    }
-    return { byAnchor, lastBySource }
-  }, [outlineItemsByOwner])
-
   const syncHeadingOutlineFromDom = useCallback((readingY: number, viewportTop: number, viewportBottom: number) => {
     const el = scrollRef.current
-    if (!el) return
+    if (!el || !navOverlayStore.hasMultiHeadingOwners()) return
     const roots = [...el.querySelectorAll<HTMLElement>('[data-chat-outline-owner]')]
-      .filter((root) => (outlineItemsByOwner.get(root.dataset.chatOutlineOwner ?? '')?.length ?? 0) >= 2)
+      .filter((root) => navOverlayStore.getOutlineItemsForOwner(root.dataset.chatOutlineOwner ?? '').length >= 2)
       .filter((root) => root.closest('[data-chat-message-group-focused]')?.getAttribute('data-chat-message-group-focused') !== 'false')
     let target = roots.find((root) => {
       const rect = root.getBoundingClientRect()
@@ -2560,63 +3214,61 @@ function MessageListBase({
         .sort((left, right) => left.getBoundingClientRect().top - right.getBoundingClientRect().top)[0]
     }
     const ownerMessageId = target?.dataset.chatOutlineOwner ?? null
-    setActiveOutlineOwnerId((current) => current === ownerMessageId ? current : ownerMessageId)
     if (!target || !ownerMessageId) {
-      setActiveOutlineAnchorId((current) => current == null ? current : null)
+      navOverlayStore.setActiveOutline(null, null)
       return
     }
-    const items = outlineItemsByOwner.get(ownerMessageId) ?? []
+    const items = navOverlayStore.getOutlineItemsForOwner(ownerMessageId)
     const column = target.closest<HTMLElement>('.chat-message-group-col-body')
     const headingReadingY = column
       ? column.getBoundingClientRect().top + column.clientHeight * 0.3
       : readingY
     let active: MarkdownHeadingOutlineItem | null = null
-    const byAnchor = headingLookup.byAnchor
     for (const node of target.querySelectorAll<HTMLElement>('[data-chat-work-sources], h1[id], h2[id], h3[id]')) {
       const bounds = node.getBoundingClientRect()
       if (node.dataset.chatWorkSources && bounds.bottom <= headingReadingY) {
         // Even an unmounted block above the viewport contributes its last heading.
         const source = node.dataset.chatWorkSources.split(' ').at(-1)!
-        active = headingLookup.lastBySource.get(source) ?? active
+        active = navOverlayStore.getLastHeadingByEncodedSource(source) ?? active
       } else if (node.id && bounds.top <= headingReadingY) {
-        active = byAnchor.get(node.id) ?? active
+        active = navOverlayStore.getHeadingByAnchor(node.id) ?? active
       }
     }
     active ??= items[0] ?? null
-    setActiveOutlineAnchorId((current) => current === active?.anchorId ? current : active?.anchorId ?? null)
-  }, [headingLookup, outlineItemsByOwner])
+    navOverlayStore.setActiveOutline(ownerMessageId, active?.anchorId ?? null)
+  }, [navOverlayStore])
 
-  // 滚动监听：用 DOM 行几何更新导航器（兼容「上方虚拟 + 底部实挂载」）。
+  // 滚动监听：优先用 virtualizer 已持有的行偏移更新轮次导航器，避免滚动帧里
+  // querySelectorAll + 逐行 getBoundingClientRect 触发强制同步重排。
   // 跟随钉底由 useScrollFollow 独立处理。
   const syncNavigatorFromDom = useCallback(() => {
     const el = scrollRef.current
     if (!el) return
-    const { clientHeight } = el
-    const viewportTop = el.getBoundingClientRect().top
-    const viewportBottom = viewportTop + clientHeight
-    const readingY = viewportTop + clientHeight * 0.3
-    syncHeadingOutlineFromDom(readingY, viewportTop, viewportBottom)
-    const rows = el.querySelectorAll<HTMLElement>('[data-chat-row-index]')
+    const { clientHeight, scrollTop, scrollHeight } = el
+    if (navOverlayStore.hasMultiHeadingOwners()) {
+      const viewportTop = el.getBoundingClientRect().top
+      syncHeadingOutlineFromDom(viewportTop + clientHeight * 0.3, viewportTop, viewportTop + clientHeight)
+    } else {
+      navOverlayStore.setActiveOutline(null, null)
+    }
+    const viewportEnd = scrollTop + clientHeight
+    const readingOffset = scrollTop + clientHeight * 0.3
     let activeIndex: number | null = null
     let firstVisible = Number.POSITIVE_INFINITY
     let lastVisible = -1
-    // 行按文档顺序 = 纵向顺序：一旦某行顶边越过视口底边，后面的行全在屏下，直接停。
-    for (const row of rows) {
-      const index = Number(row.dataset.chatRowIndex)
-      if (!Number.isFinite(index)) continue
-      const rect = row.getBoundingClientRect()
-      if (rect.top >= viewportBottom) break
-      if (rect.bottom > viewportTop && rect.top < viewportBottom) {
-        firstVisible = Math.min(firstVisible, index)
-        lastVisible = Math.max(lastVisible, index)
+    for (const item of virtualizer.getVirtualItems()) {
+      if (item.start >= viewportEnd) break
+      if (item.end > scrollTop && item.start < viewportEnd) {
+        firstVisible = Math.min(firstVisible, item.index)
+        lastVisible = Math.max(lastVisible, item.index)
       }
-      if (rect.top <= readingY && rect.bottom >= readingY) {
-        activeIndex = index
+      if (item.start <= readingOffset && item.end >= readingOffset) {
+        activeIndex = item.index
       }
     }
     if (activeIndex == null && lastVisible >= 0) activeIndex = lastVisible
     const loadedNodes = navigatorNodesRef.current
-    const isAtBottom = el.scrollHeight - el.scrollTop - clientHeight <= 1
+    const isAtBottom = scrollHeight - scrollTop - clientHeight <= 1
     if (isAtBottom) {
       updateActiveNavigatorNode(loadedNodes.at(-1)?.id ?? null)
     } else if (activeIndex != null) {
@@ -2629,7 +3281,8 @@ function MessageListBase({
         lastVisible,
       ))
     }
-  }, [syncHeadingOutlineFromDom, updateActiveNavigatorNode, updateVisibleNavigatorNodes])
+  }, [navOverlayStore, syncHeadingOutlineFromDom, updateActiveNavigatorNode, updateVisibleNavigatorNodes, virtualizer])
+  syncNavigatorFromDomRef.current = syncNavigatorFromDom
 
   // 滚动回调只保留导航器的低频同步；虚拟窗口和尺寸补偿由同一个 virtualizer 管理。
   // 导航器同步是整列表测量（querySelectorAll + 逐行 gBCR，virtualizer 同帧写过 DOM 时
@@ -2664,6 +3317,10 @@ function MessageListBase({
   }, [syncNavigatorFromDom])
 
   useEffect(() => () => {
+    if (pendingOutlineSyncRafRef.current !== null) {
+      cancelAnimationFrame(pendingOutlineSyncRafRef.current)
+      pendingOutlineSyncRafRef.current = null
+    }
     if (navigatorSyncRafRef.current !== null) {
       cancelAnimationFrame(navigatorSyncRafRef.current)
       navigatorSyncRafRef.current = null
@@ -2673,12 +3330,6 @@ function MessageListBase({
       navigatorSyncTrailingRef.current = null
     }
   }, [conversationId])
-
-  useEffect(() => {
-    if (outlineSources.size === 0) return
-    const frame = requestAnimationFrame(syncNavigatorFromDom)
-    return () => cancelAnimationFrame(frame)
-  }, [outlineSources, syncNavigatorFromDom])
 
   const handleNavigatorScroll = useCallback(() => {
     // hold 期间硬钉：消息导航钉目标行；回到底部钉底。
@@ -2692,6 +3343,8 @@ function MessageListBase({
           alignViewportToNavigationTarget(hold.targetIndex, hold.rowOffset, hold.readingBlock)
         }
       }
+    } else {
+      noteChatViewportScrollActivity()
     }
     if (!followHandle.isFollowing()) capturePageAnchor()
     prefetchOlderHistory()
@@ -2958,10 +3611,14 @@ function MessageListBase({
   // conversation opens do not inherit this send-time whitespace.
   const reserveTurnRef = useRef<string | null>(null)
   const reserveConversationRef = useRef(conversationId)
+  const applyReserveRef = useRef<(() => void) | null>(null)
   useLayoutEffect(() => {
     const wrap = tailWrapRef.current
     const spacer = tailSpacerRef.current
-    if (!wrap || !spacer || !viewportEl) return
+    if (!wrap || !spacer || !viewportEl) {
+      applyReserveRef.current = null
+      return
+    }
     // 列表跨会话复用：上一会话留下的 minHeight 和跟随意图不属于这个会话，清掉但不贴底。
     const switched = reserveConversationRef.current !== conversationId
     reserveConversationRef.current = conversationId
@@ -2969,31 +3626,41 @@ function MessageListBase({
       reserveTurnRef.current = null
       wrap.style.minHeight = ''
     }
-    const lastUser = [...messages].reverse().find((message) => message.role === 'user')
+    let lastUserId: string | null = null
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].role === 'user') {
+        lastUserId = messages[i].id
+        break
+      }
+    }
     // Whitespace belongs to the sent turn, not to the lifetime of this list.
     // Rewind/delete must never transfer it to an earlier question.
-    if (streaming) reserveTurnRef.current = lastUser?.id ?? null
-    else if (reserveTurnRef.current !== lastUser?.id) reserveTurnRef.current = null
+    if (streaming) reserveTurnRef.current = lastUserId
+    else if (reserveTurnRef.current !== lastUserId) reserveTurnRef.current = null
 
     const apply = () => {
-      // Use the measured model even when the question is outside the mounted
-      // window. DOM presence must not change the document's total height.
-      const index = historyItems.findIndex((item) => item.kind === 'message' && item.message.id === lastUser?.id)
       const totalSize = virtualizer.getTotalSize()
       // Settling ref callbacks update virtualizer before React re-renders historySize.
       // Sync the history sizer box now so scrollHeight matches totalSize in this layout pass.
-      if (historySizerRef.current) {
-        historySizerRef.current.style.height = `${totalSize}px`
+      const nextTotalHeight = `${totalSize}px`
+      if (historySizerRef.current && historySizerRef.current.style.height !== nextTotalHeight) {
+        historySizerRef.current.style.height = nextTotalHeight
       }
-      const anchor = index >= 0 ? virtualizer.measurementsCache[index] : undefined
-      const reserve = sendReserveHeight(viewportEl.clientHeight, anchor?.size ?? 0, LIST_EDGE_PADDING_PX)
-      // Clear minHeight in the handoff commit; retaining it would count the reserve twice.
+      const needAnchor = streaming || streamFrozen || Boolean(reserveTurnRef.current)
+      let anchor: (typeof virtualizer.measurementsCache)[number] | undefined
+      if (needAnchor && lastUserId) {
+        const index = renderIndexByKey.get(lastUserId)
+          ?? historyItems.findIndex((item) => item.kind === 'message' && item.message.id === lastUserId)
+        anchor = index !== undefined && index >= 0 ? virtualizer.measurementsCache[index] : undefined
+      }
       if (streaming || streamFrozen) {
+        const reserve = sendReserveHeight(viewportEl.clientHeight, anchor?.size ?? 0, LIST_EDGE_PADDING_PX)
         const previousMinHeight = wrap.style.minHeight
         const nextMinHeight = `${Math.round(reserve)}px`
-        wrap.style.minHeight = nextMinHeight
+        if (previousMinHeight !== nextMinHeight) wrap.style.minHeight = nextMinHeight
         // 留白交还给 minHeight：不还的话上一轮量出来的高度会和 minHeight 叠成两段预留。
-        spacer.style.height = `${LIST_EDGE_PADDING_PX}px`
+        const edgePx = `${LIST_EDGE_PADDING_PX}px`
+        if (spacer.style.height !== edgePx) spacer.style.height = edgePx
         if (!previousMinHeight && nextMinHeight !== previousMinHeight && followHandle.isFollowing()) {
           followHandle.markLayoutCompensation()
           followHandle.pinIfFollowing()
@@ -3002,14 +3669,17 @@ function MessageListBase({
       }
       const hadStreamingMinHeight = Boolean(wrap.style.minHeight)
       const previousSpacerHeight = spacer.style.height
-      wrap.style.minHeight = ''
+      if (hadStreamingMinHeight) wrap.style.minHeight = ''
       if (!reserveTurnRef.current || !anchor) {
-        spacer.style.height = `${LIST_EDGE_PADDING_PX}px`
+        const edgePx = `${LIST_EDGE_PADDING_PX}px`
+        if (previousSpacerHeight !== edgePx) spacer.style.height = edgePx
       } else {
+        const reserve = sendReserveHeight(viewportEl.clientHeight, anchor.size, LIST_EDGE_PADDING_PX)
         // 跨度用 spacer 自己的顶边量，与 spacer 当前高度无关，避免自反馈。
         const span = totalSize - anchor.end
           + spacer.getBoundingClientRect().top - wrap.getBoundingClientRect().top
-        spacer.style.height = `${Math.max(LIST_EDGE_PADDING_PX, Math.round(reserve - span))}px`
+        const nextSpacerHeight = `${Math.max(LIST_EDGE_PADDING_PX, Math.round(reserve - span))}px`
+        if (previousSpacerHeight !== nextSpacerHeight) spacer.style.height = nextSpacerHeight
       }
       // minHeight → spacer transfer changes scrollHeight. Re-pin so we don't
       // freeze on the old (too large) bottom and leave a blank band under the answer.
@@ -3021,13 +3691,17 @@ function MessageListBase({
       }
     }
 
+    applyReserveRef.current = apply
     apply()
-    // 视口高度会变（ask_user 面板出现/消失、输入框长高、窗口 resize），每次都得重算预留。
-    if (typeof ResizeObserver === 'undefined') return
-    const observer = new ResizeObserver(apply)
+  }, [conversationId, streaming, streamFrozen, messages, historyItems, renderIndexByKey, viewportEl, reserveEpoch, followHandle, virtualizer, historySize])
+
+  // 视口高度会变（ask_user 面板出现/消失、输入框长高、窗口 resize），仅在视口实例变化时绑定一次 RO。
+  useLayoutEffect(() => {
+    if (!viewportEl || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(() => applyReserveRef.current?.())
     observer.observe(viewportEl)
     return () => observer.disconnect()
-  }, [conversationId, streaming, streamFrozen, messages, historyItems, viewportEl, reserveEpoch, followHandle, virtualizer, historySize])
+  }, [viewportEl])
 
   // 墨墨状态行：生成中贴底跟随时固定在底部（sticky），正文从它上方滚上去，不再被一行行往下挤。
   // 离开底部、按住指针（跟随暂停）或生成结束时松开，贴着内容走。
@@ -3196,7 +3870,7 @@ function MessageListBase({
           // the preview state, guards against concurrent regeneration.
           return (
             <div className="chat-motion-fade-up flex w-full min-w-0 flex-col items-start gap-2 py-3">
-              <DegradedAnswerCard degraded={degraded} />
+              {degraded && <DegradedAnswerCard degraded={degraded} />}
               {retryMessageId && onRegenerateMessage && (
                 <Button size="sm" onClick={() => void onRegenerateMessage(retryMessageId)}>
                   <RotateCcw size={13} strokeWidth={2} />
@@ -3257,11 +3931,14 @@ function MessageListBase({
 
   // Delivery events and queue receipts may render in either order. Match by identity,
   // not text, so repeated user messages remain distinct and acknowledgements never duplicate them.
-  const deliveredInjectionIds = useMemo(() => new Set([
-    ...liveEdges.injectionIds.split('\0').filter(Boolean),
-    ...messages.flatMap(message => message.tool_calls ?? message.toolCalls ?? [])
-      .flatMap(tool => [userSteerId(tool), userFollowUpId(tool)].filter(Boolean)),
-  ]), [liveEdges.injectionIds, messages])
+  const deliveredInjectionIds = useMemo(() => {
+    if (!pendingInjections?.length) return EMPTY_STRING_SET
+    return new Set([
+      ...liveEdges.injectionIds.split('\0').filter(Boolean),
+      ...messages.flatMap(message => message.tool_calls ?? message.toolCalls ?? [])
+        .flatMap(tool => [userSteerId(tool), userFollowUpId(tool)].filter(Boolean)),
+    ])
+  }, [liveEdges.injectionIds, messages, pendingInjections?.length])
   const visibleInjections = (pendingInjections ?? []).filter(message =>
     !deliveredInjectionIds.has(message.id))
 
@@ -3276,6 +3953,7 @@ function MessageListBase({
           data-index={virtualItem?.index}
           data-chat-item-key={virtualItem ? measurementKey(item) : undefined}
           data-chat-row-index={virtualItem?.index}
+          data-chat-row-key={item.key}
           data-chat-reading-row={item.kind !== 'spacer' ? '' : undefined}
           data-chat-live-reading-row={virtualItem ? undefined : ''}
           data-chat-reading-key={virtualItem ? undefined : readingRowKey(item)}
@@ -3302,7 +3980,10 @@ function MessageListBase({
         </div>
       )}
       {/* 墨墨、排队消息和尾部留白一起贴底固定：槽位就是完全滚到底时的位置，排队消息变高也不用另算。 */}
-      <div style={pinStatusLine ? { position: 'sticky', bottom: TAIL_BOTTOM_PADDING_PX } : undefined}>
+      <div
+        className={pinStatusLine ? 'z-[1] bg-[var(--theme-surface)]' : undefined}
+        style={pinStatusLine ? { position: 'sticky', bottom: TAIL_BOTTOM_PADDING_PX, boxShadow: `0 ${TAIL_BOTTOM_PADDING_PX}px 0 var(--theme-surface)` } : undefined}
+      >
         {(messages.length > 0 || streaming || Boolean(botId)) && (
           <div className="chat-reading-content">
             <StreamStatusLine conversationId={conversationId} botId={botId} active={streaming && !streamFrozen && !liveGroup}
@@ -3320,24 +4001,20 @@ function MessageListBase({
   )
 
   return (
-    <div data-chat-density={density} className={`chat-message-list chat-content-inset relative flex min-h-0 flex-1 flex-col ${navigatorTurnCount >= MESSAGE_NAVIGATOR_MIN_TURNS ? 'has-message-navigator' : ''} ${activeOutlineItems.length >= 2 ? 'has-heading-navigator' : ''}`}>
-      {activeOutlineOwnerId && activeOutlineItems.length >= 2 && (
-        <ChatHeadingOutline
-          conversationId={conversationId}
-          items={activeOutlineItems}
-          activeAnchorId={activeOutlineAnchorId}
-          onNavigate={navigateToOutlineHeading}
-        />
-      )}
+    <div ref={listRootRef} data-chat-density={density} className={`chat-message-list chat-content-inset relative flex min-h-0 flex-1 flex-col ${navigatorTurnCount >= MESSAGE_NAVIGATOR_MIN_TURNS ? 'has-message-navigator' : ''}`}>
+      <ConnectedChatHeadingOutline
+        store={navOverlayStore}
+        listRootRef={listRootRef}
+        conversationId={conversationId}
+        onNavigate={navigateToOutlineHeading}
+      />
       {navigatorTurnCount >= MESSAGE_NAVIGATOR_MIN_TURNS && (
-        <MessageNavigator
+        <ConnectedMessageNavigator
           key={conversationId}
+          store={navOverlayStore}
           nodes={navigatorNodes}
           onBrowse={openRail}
-          activeNodeId={activeNavigatorNodeId}
-          visibleNodeIds={visibleNavigatorNodeIds}
           onNavigate={navigateToNavigatorNode}
-
         />
       )}
       {historyLoadError && <ErrorNotice message={historyLoadError} />}
@@ -3368,7 +4045,7 @@ function MessageListBase({
         <BotDirectReceiptOwners.Provider value={botDirectReceiptOwners}>
         <BotDirectReplyTargets.Provider value={botDirectReplyTargets}>
         <BotWorkRequestTargets.Provider value={botWorkRequestTargets}>
-        <div ref={setContentEl} className={`chat-message-list-inner mx-auto w-full px-6 ${hasWideGroups ? 'chat-message-list-inner--wide' : 'max-w-4xl'}`}>
+        <div ref={setContentEl} data-chat-layout-key={layoutKey} className={`chat-message-list-inner mx-auto w-full px-6 ${hasWideGroups ? 'chat-message-list-inner--wide' : 'max-w-4xl'}`}>
           <div data-chat-rows-root className="relative w-full">
             <div ref={historySizerRef} aria-hidden="true" style={{ height: historySize }} />
             <div data-chat-message-list-item="tail" className="w-full" style={{ paddingBottom: TAIL_BOTTOM_PADDING_PX }}>

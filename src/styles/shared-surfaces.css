@@ -291,6 +291,14 @@ html[data-focus-source="pointer"] :focus-visible:not(
   outline-offset: -2px;
 }
 
+.kv-modal.kv-handoff {
+  display: flex;
+  flex-direction: column;
+  max-width: 514px;
+  max-height: calc(var(--kv-vvh, 100dvh) - 48px);
+  padding: 20px 22px;
+}
+
 /* 应用内确认 / 提示框（src/components/AppDialog.tsx）。外框、配色、阴影沿用 .kv-modal，
    这里只管内部排版。原生 <dialog> 进顶层，背景遮罩走 dialog.kv-modal::backdrop。 */
 .kv-modal.kv-app-dialog {

@@ -12,13 +12,13 @@ pub mod watch;
 /// 解析 Dock 显示的工作目录。关键约束：必须与 agent 实际写文件的目录一致——
 /// 项目使用项目根，新普通对话共用默认工作目录；已有会话保留原目录。
 /// 外部 CLI 还需遵守原生会话绑定的目录。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_resolve_cwd(
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
     conversation_id: Option<String>,
     project_id: Option<String>,
 ) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let conversation_id = conversation_id
             .map(|id| id.trim().to_string())
             .filter(|id| !id.is_empty());

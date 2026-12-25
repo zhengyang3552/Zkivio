@@ -164,31 +164,15 @@
 }
 .kv-nav-item:hover { background: var(--bg-hover); }
 .kv-nav-item.active { background: var(--bg-active); font-weight: 500; }
-.kv-nav-item svg {
-  width: 14px;
-  height: 14px;
+.kv-nav-item :is(svg, .kv-nav-logo-mark) {
   flex-shrink: 0;
   color: var(--text-muted);
 }
-.kv-nav-item.active svg { color: var(--accent); }
-/* Kivio logo mark：纯黑 PNG，尺寸对齐其它线性图标；暗色反白。 */
+.kv-nav-item.active :is(svg, .kv-nav-logo-mark) { color: var(--accent); }
 .kv-nav-logo-mark {
   display: block;
-  width: 14px;
-  height: 14px;
-  flex-shrink: 0;
-  object-fit: contain;
-  opacity: 0.72;
-}
-.kv-nav-item.active .kv-nav-logo-mark {
-  opacity: 1;
-}
-.dark .kv-nav-logo-mark {
-  filter: invert(1);
-}
-.settings-embedded-nav-icon .kv-nav-logo-mark {
-  width: 17px;
-  height: 17px;
+  background: currentColor;
+  mask: url('/logo-mark.png') center / 136% no-repeat;
 }
 .kv-nav-spacer { flex: 1; }
 

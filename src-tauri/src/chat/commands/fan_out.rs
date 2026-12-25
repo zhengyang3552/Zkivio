@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use tauri::{AppHandle, State};
+use crate::host::{AppHandle, State};
 
 use crate::state::AppState;
 
@@ -38,6 +38,7 @@ pub(super) async fn run_reply_fan_out(
     // 各臂独立克隆，互不写盘。arm 模式不走 push_assistant_message 的标题生成路径，
     // 故各臂统一传 title=None：多答首条回复的标题留给后续单模型轮或手动重命名
     // （避免 N 个克隆各自异步生成标题再丢弃）。
+    let _preview_streak = super::reply::PreviewStreakGuard::begin(&conversation.id);
     let run_entry = agent_run_entry_label(crate::chat::agent::AgentRunEntry::Send);
     let source_branch_id = conversation
         .builtin_history
@@ -74,6 +75,7 @@ pub(super) async fn run_reply_fan_out(
                 Some(arm),
                 false,
                 None,
+                Default::default(),
             )
             .await
         }

@@ -1,11 +1,18 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
+#[cfg(feature = "desktop")]
 use std::time::Duration;
 
+use crate::host::{AppHandle, Manager, State};
+#[cfg(feature = "desktop")]
 use arboard::Clipboard;
+#[cfg(feature = "desktop")]
 use base64::Engine as _;
-use tauri::{AppHandle, Manager, State};
+#[cfg(feature = "desktop")]
+use tauri::Manager as _;
+#[cfg(feature = "desktop")]
 use tauri_plugin_autostart::ManagerExt as _;
+#[cfg(feature = "desktop")]
 use tauri_plugin_shell::ShellExt;
 
 use crate::api::{
@@ -20,20 +27,29 @@ use crate::prompts::{
 use crate::rapidocr;
 use crate::settings::{
     commit_settings, default_chat_system_prompt, default_lens_system_prompt,
-    default_question_prompt, persist_settings, sanitize_settings, settings_snapshot,
-    update_settings, ProviderApiFormat, Settings, SettingsError, SettingsSnapshot, SettingsVersion,
+    default_question_prompt, sanitize_settings, settings_snapshot, update_settings,
+    ProviderApiFormat, Settings, SettingsError, SettingsSnapshot, SettingsVersion,
 };
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop", target_os = "macos"))]
 use crate::shortcuts::{check_accessibility, check_screen_recording_permission};
+#[cfg(feature = "desktop")]
 use crate::shortcuts::{
     open_chat_settings_window as open_settings_window_impl, register_hotkeys_for_settings,
     restore_runtime_settings, send_paste_shortcut, setup_tray,
 };
 use crate::state::AppState;
 use crate::utils::{language_name, resolve_target_lang};
+#[cfg(feature = "desktop")]
 use crate::windows::get_translator_window;
 
-pub(crate) fn apply_launch_at_startup(app: &AppHandle, enabled: bool) -> Result<(), String> {
+#[cfg(feature = "desktop")]
+pub(crate) fn apply_launch_at_startup(app: &tauri::AppHandle, enabled: bool) -> Result<(), String> {
+    if app
+        .try_state::<tauri_plugin_autostart::AutoLaunchManager>()
+        .is_none()
+    {
+        return Ok(());
+    }
     let auto_launch = app.autolaunch();
     let current = auto_launch.is_enabled().map_err(|e| e.to_string())?;
 
@@ -49,27 +65,38 @@ pub(crate) fn apply_launch_at_startup(app: &AppHandle, enabled: bool) -> Result<
 /// Windows owns the effective startup state (including Task Manager overrides).
 /// Only an explicit preference change may write it; unrelated saves must not
 /// undo the user's OS-level choice. Other platforms retain their existing policy.
+#[cfg(any(feature = "desktop", test))]
 pub(crate) fn should_apply_launch_at_startup(previous: Option<bool>, enabled: bool) -> bool {
     !cfg!(target_os = "windows") || previous.is_some_and(|previous| previous != enabled)
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) fn initialize_launch_at_startup(
-    app: &AppHandle,
+    host: &AppHandle,
     settings: &mut Settings,
 ) -> Result<(), String> {
+    let Ok(app) = host.desktop() else {
+        return Ok(());
+    };
+    if app
+        .try_state::<tauri_plugin_autostart::AutoLaunchManager>()
+        .is_none()
+    {
+        return Ok(());
+    }
     if should_apply_launch_at_startup(None, settings.launch_at_startup) {
         return apply_launch_at_startup(app, settings.launch_at_startup);
     }
     let enabled = app.autolaunch().is_enabled().map_err(|e| e.to_string())?;
     if settings.launch_at_startup != enabled {
         settings.launch_at_startup = enabled;
-        persist_settings(app, settings)?;
+        crate::settings::persist_settings(host, settings)?;
     }
     Ok(())
 }
 
 /// 获取当前应用设置
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn get_settings(app: AppHandle, state: State<AppState>) -> SettingsSnapshot {
     crate::plugins::heal_and_persist_disabled_plugin_mcp(&app, &state);
     let mut snapshot = settings_snapshot(&state);
@@ -79,7 +106,7 @@ pub(crate) fn get_settings(app: AppHandle, state: State<AppState>) -> SettingsSn
 
 /// 获取默认提示词模板
 /// 返回翻译模板、截图翻译模板，以及 lens 视觉对话用的系统/提问提示词
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn get_default_prompt_templates() -> serde_json::Value {
     serde_json::json!({
       "translationTemplate": DEFAULT_TRANSLATION_TEMPLATE,
@@ -112,7 +139,7 @@ pub(crate) fn get_default_prompt_templates() -> serde_json::Value {
 /// 保存设置
 /// 先对传入的设置进行清理（sanitize），然后应用开机自启动、重新注册热键、持久化设置、更新托盘菜单
 /// 如果热键注册失败，则回滚运行时设置到之前的状态
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn save_settings(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -142,7 +169,7 @@ fn dedup_preserve_order(items: Vec<String>) -> Vec<String> {
 /// 轻量持久化收藏模型："providerId:model" 列表。
 /// 只更新内存 settings + 写盘，**不**走 apply_settings 的运行时重应用（热键/托盘/自启），
 /// 因为收藏切换与这些无关，没必要承担其开销与副作用。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn set_favorite_models(
     app: AppHandle,
     state: State<AppState>,
@@ -156,7 +183,7 @@ pub(crate) fn set_favorite_models(
 }
 
 /// 轻量记录已读的重大版本更新弹窗 ID（追加去重，不重跑热键/托盘重注册）。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn mark_release_highlights_seen(
     app: AppHandle,
     state: State<AppState>,
@@ -175,19 +202,21 @@ pub(crate) fn mark_release_highlights_seen(
 /// 轻量持久化快速翻译卡宽度（拖拽缩放的记忆；高度始终自动不持久化）。
 /// 与 set_favorite_models 同理：不走 apply_settings 的热键/托盘重应用。
 /// clamp 到 360–720 与设置页一致。
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub(crate) fn set_translate_card_size(
     app: AppHandle,
     state: State<AppState>,
     width: u32,
 ) -> Result<SettingsSnapshot, SettingsError> {
+    let desktop = app.desktop()?;
     let clamped = width.clamp(360, 720);
     let canonical = update_settings(&app, &state, |settings| {
         settings.screenshot_translation.card_width = clamped;
         Ok(())
     })?;
     // 通知可能开着的设置页同步草稿里的宽度，避免其随后 save_settings 用陈旧草稿覆盖掉这次拖拽。
-    let _ = tauri::Emitter::emit_to(&app, "chat", "translate-card-width", clamped);
+    let _ = tauri::Emitter::emit_to(desktop, "chat", "translate-card-width", clamped);
     Ok(canonical)
 }
 
@@ -225,20 +254,22 @@ async fn apply_settings(
         .external_live_sessions()
         .prepare_settings_change(&profile_agents, profile_keys)
         .await?;
-    if should_apply_launch_at_startup(
-        Some(previous_settings.launch_at_startup),
-        sanitized.launch_at_startup,
-    ) {
-        apply_launch_at_startup(app, sanitized.launch_at_startup)?;
-    }
-    if crate::shortcuts::hotkey_bindings_changed(&previous_settings, &sanitized) {
-        if let Err(err) = register_hotkeys_for_settings(app, &sanitized) {
-            // 热键被系统/其他应用占用不该阻断保存——能注册的已注册,失败的作为警告推给前端,
-            // 设置照常落盘(否则用户连"删掉这个冲突热键"的改动都存不下)。
-            let _ = tauri::Emitter::emit(app, "hotkey-warning", err);
+    #[cfg(feature = "desktop")]
+    if let Ok(desktop) = app.desktop() {
+        if should_apply_launch_at_startup(
+            Some(previous_settings.launch_at_startup),
+            sanitized.launch_at_startup,
+        ) {
+            apply_launch_at_startup(desktop, sanitized.launch_at_startup)?;
+        }
+        if crate::settings::hotkey_bindings_changed(&previous_settings, &sanitized) {
+            if let Err(err) = register_hotkeys_for_settings(desktop, &sanitized) {
+                // 热键被系统/其他应用占用不该阻断保存——能注册的已注册,失败的作为警告推给前端,
+                // 设置照常落盘(否则用户连"删掉这个冲突热键"的改动都存不下)。
+                let _ = crate::host::Emitter::emit(app, "hotkey-warning", err);
+            }
         }
     }
-
     let old_working_directory = previous_settings
         .chat_tools
         .native_tools
@@ -254,7 +285,10 @@ async fn apply_settings(
         )
         .await
         {
-            restore_runtime_settings(app, state);
+            #[cfg(feature = "desktop")]
+            if let Ok(desktop) = app.desktop() {
+                restore_runtime_settings(desktop, state);
+            }
             return Err(format!("Failed to migrate conversation workspaces: {err}").into());
         }
     }
@@ -291,25 +325,35 @@ async fn apply_settings(
                     );
                 }
             }
-            restore_runtime_settings(app, state);
+            #[cfg(feature = "desktop")]
+            if let Ok(desktop) = app.desktop() {
+                restore_runtime_settings(desktop, state);
+            }
             return Err(err);
         }
     };
 
     drop(profile_lease);
 
-    if previous_settings.keep_chat_window_alive && !committed.settings.keep_chat_window_alive {
-        crate::shortcuts::destroy_hidden_chat_window(app);
-    }
+    #[cfg(feature = "desktop")]
+    if let Ok(desktop) = app.desktop() {
+        if previous_settings.keep_chat_window_alive
+            && !committed.settings.keep_chat_window_alive
+            && !app
+                .try_state::<std::sync::Arc<crate::remote_web::RemoteWebGateway>>()
+                .is_some_and(|gateway| gateway.is_running())
+        {
+            crate::shortcuts::destroy_hidden_chat_window(desktop);
+        }
 
-    if previous_settings.settings_language != committed.settings.settings_language
-        || app.tray_by_id("main").is_none()
-    {
-        if let Err(err) = setup_tray(app) {
-            eprintln!("Failed to update tray: {err}");
+        if previous_settings.settings_language != committed.settings.settings_language
+            || desktop.tray_by_id("main").is_none()
+        {
+            if let Err(err) = setup_tray(desktop) {
+                eprintln!("Failed to update tray: {err}");
+            }
         }
     }
-
     Ok(committed)
 }
 
@@ -333,6 +377,7 @@ pub(crate) fn prepare_imported_settings(
         hook.enabled = false;
     }
     settings.chat_tools.approval_policy = "always_confirm".into();
+    settings.chat_tools.project_approval_policies.clear();
 }
 /// Sharing is deliberately separate from a complete local recovery backup. Free-form executable
 /// configuration may embed credentials, so omit it together with credential-bearing fields.
@@ -399,7 +444,7 @@ fn redact_shared_backup(value: &mut serde_json::Value) {
 }
 
 /// 普通备份直接打包配置文件；分享导出保留脱敏 JSON 格式。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn export_settings(
     app: AppHandle,
     state: State<AppState>,
@@ -427,7 +472,7 @@ pub(crate) fn export_settings(
 }
 
 /// 从备份文件导入设置，覆盖当前全部设置并立即生效（与保存同样走 sanitize/回滚）。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn import_settings(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -488,13 +533,15 @@ pub(crate) async fn import_settings(
     Ok(snapshot)
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
-pub(crate) fn open_settings_window(app: AppHandle) -> Result<(), String> {
+pub(crate) fn open_settings_window(app: tauri::AppHandle) -> Result<(), String> {
     open_settings_window_impl(&app)
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
-pub(crate) fn close_translator_window(app: AppHandle, _state: State<'_, AppState>) {
+pub(crate) fn close_translator_window(app: tauri::AppHandle, _state: State<'_, AppState>) {
     if let Some(window) = get_translator_window(&app) {
         #[cfg(target_os = "macos")]
         {
@@ -510,14 +557,14 @@ pub(crate) fn close_translator_window(app: AppHandle, _state: State<'_, AppState
 }
 
 /// 输入翻译浮窗展示实际目标语言，复用翻译请求的同一解析规则。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn resolve_translation_target_lang(state: State<'_, AppState>, text: String) -> String {
     resolve_target_lang(&state.settings_read().target_lang, text.trim())
 }
 
 /// 翻译文本命令
 /// 根据设置中的翻译供应商和模型进行翻译；OAuth 模式仍需先登录
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn translate_text(
     state: State<'_, AppState>,
     text: String,
@@ -559,9 +606,10 @@ pub(crate) async fn translate_text(
 
 /// 提交翻译结果
 /// 将翻译后的文本写入剪贴板，隐藏主窗口，如果启用了自动粘贴则发送粘贴快捷键到之前的应用
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub(crate) async fn commit_translation(
-    app: AppHandle,
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     text: String,
 ) -> Result<(), String> {
@@ -609,12 +657,14 @@ pub(crate) async fn commit_translation(
 /// 情况下可能被调用多次，take 会让第一次取走、随后被 reqId 作废丢弃，第二次拿到空 → 选区丢失。
 /// 每次打开 lens 时 lens_request_internal 都会覆盖 pending_selection（有选区写文本、无选区写
 /// None），所以读不清除不会产生跨次 stale：当前这次打开读到的始终是这次的值。
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub(crate) fn take_lens_selection(state: State<'_, AppState>) -> Result<String, String> {
     Ok(state.lens().selection().unwrap_or_default())
 }
 
 /// 使用系统默认浏览器打开外部链接（仅限 http/https）
+#[cfg(feature = "desktop")]
 #[tauri::command]
 #[allow(deprecated)]
 pub(crate) fn open_external(app: AppHandle, url: String) -> Result<(), String> {
@@ -622,7 +672,29 @@ pub(crate) fn open_external(app: AppHandle, url: String) -> Result<(), String> {
         return Err("Invalid URL".to_string());
     }
 
-    app.shell().open(url, None).map_err(|e| e.to_string())
+    app.desktop()?
+        .shell()
+        .open(url, None)
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(not(feature = "desktop"))]
+pub(crate) fn open_external(_: AppHandle, _: String) -> Result<(), String> {
+    Err("Opening a browser requires a desktop session".into())
+}
+
+#[cfg(not(feature = "desktop"))]
+pub(crate) async fn open_local_file(
+    _: AppHandle,
+    _: String,
+    _: Option<String>,
+) -> Result<(), String> {
+    Err("Opening a local file requires a desktop session".into())
+}
+
+#[cfg(not(feature = "desktop"))]
+pub(crate) fn open_html_preview(_: AppHandle, _: String) -> Result<(), String> {
+    Err("Opening an HTML preview requires a desktop session".into())
 }
 
 /// 模型输出里的本地文件链接**禁止**打开的扩展名。
@@ -791,6 +863,7 @@ pub(crate) async fn resolve_local_file_link(
     local_file_path_from_href(href, base.as_deref())
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 #[allow(deprecated)]
 pub(crate) async fn open_local_file(
@@ -798,17 +871,23 @@ pub(crate) async fn open_local_file(
     href: String,
     conversation_id: Option<String>,
 ) -> Result<(), String> {
+    let desktop = app.desktop()?;
     let path = resolve_local_file_link(app.clone(), &href, conversation_id).await?;
     let path_str = crate::dock::fs::shell_path_string(&path)?;
-    app.shell().open(path_str, None).map_err(|e| e.to_string())
+    desktop
+        .shell()
+        .open(path_str, None)
+        .map_err(|e| e.to_string())
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub(crate) async fn reveal_local_file(
     app: AppHandle,
     path: String,
     conversation_id: Option<String>,
 ) -> Result<(), String> {
+    app.desktop()?;
     let base = resolve_local_file_base(app, &path, conversation_id).await;
     // 在文件管理器中定位不会执行文件，因此不按可执行扩展名拦截脚本或无扩展名文件。
     let path = resolve_existing_local_file_path(&path, base.as_deref())?;
@@ -816,6 +895,7 @@ pub(crate) async fn reveal_local_file(
 }
 
 /// data URL → 临时文件名（只保留 basename，挡住 `../` 与目录分隔符）。
+#[cfg(any(feature = "desktop", test))]
 fn temp_file_name_from_artifact_name(name: &str) -> String {
     let base = name
         .rsplit(['/', '\\'])
@@ -839,10 +919,11 @@ fn temp_file_name_from_artifact_name(name: &str) -> String {
 ///
 /// 扩展名同样过 `ensure_openable_extension`：这里是**先落盘再交给默认程序**，一个 `.command`
 /// 产物落地就成了可执行文件。
+#[cfg(feature = "desktop")]
 #[tauri::command]
 #[allow(deprecated)]
 pub(crate) fn open_data_url_file(
-    app: AppHandle,
+    app: tauri::AppHandle,
     name: String,
     data_url: String,
 ) -> Result<(), String> {
@@ -867,9 +948,11 @@ pub(crate) fn open_data_url_file(
 }
 
 /// 将 Chat 里的 HTML 预览写成临时文件，并用系统默认浏览器打开。
+#[cfg(feature = "desktop")]
 #[tauri::command]
 #[allow(deprecated)]
 pub(crate) fn open_html_preview(app: AppHandle, html: String) -> Result<(), String> {
+    let app = app.desktop()?;
     let path =
         std::env::temp_dir().join(format!("kivio-html-preview-{}.html", uuid::Uuid::new_v4()));
     std::fs::write(&path, html).map_err(|e| format!("Write HTML preview failed: {e}"))?;
@@ -888,19 +971,19 @@ pub(crate) fn open_html_preview(app: AppHandle, html: String) -> Result<(), Stri
 /// 查询 RapidOCR 模型 + dylib 是否就绪。
 /// async + spawn_blocking:validation_state 对未缓存文件做同步 SHA-256(~150MB),
 /// 同步 command 会在主线程上执行并冻结 UI(每次启动后首个调用都会全量校验)。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn rapidocr_status(
     state: State<'_, AppState>,
 ) -> Result<rapidocr::RapidOcrStatus, String> {
     let client = state.rapidocr.clone();
-    tauri::async_runtime::spawn_blocking(move || client.status())
+    crate::host::async_runtime::spawn_blocking(move || client.status())
         .await
         .map_err(|e| format!("rapidocr status task failed: {e}"))
 }
 
 /// 下载 RapidOCR 包(onnxruntime dylib + PP-OCRv6 medium 模型 + 字典)到 app data 目录。
 /// 阻塞到全部完成(成功或失败),前端转圈圈等返回。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn rapidocr_install(
     state: State<'_, AppState>,
     tier: String,
@@ -912,20 +995,20 @@ pub(crate) async fn rapidocr_install(
 
 /// 查询替换翻译完整离线包（ONNX Runtime + RapidOCR）的校验状态与实际字节数。
 /// async + spawn_blocking:同 rapidocr_status,SHA-256 校验不能占用主线程。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn replace_translation_pack_status(
     state: State<'_, AppState>,
     tier: String,
 ) -> Result<crate::offline_models::ReplaceTranslationPackStatus, String> {
     let manager = state.offline_models.clone();
     let tier = crate::offline_models::OcrModelTier::parse(&tier);
-    tauri::async_runtime::spawn_blocking(move || manager.replace_translation_status(tier))
+    crate::host::async_runtime::spawn_blocking(move || manager.replace_translation_status(tier))
         .await
         .map_err(|e| format!("replace translation pack status task failed: {e}"))
 }
 
 /// 显式安装替换翻译离线包。替换翻译执行路径本身不会触发任何静默下载。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn replace_translation_pack_install(
     state: State<'_, AppState>,
     tier: String,
@@ -1094,7 +1177,7 @@ fn model_item_is_listable(item: &serde_json::Value) -> bool {
     })
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn fetch_models(
     state: State<'_, AppState>,
     provider_id: String,
@@ -1223,7 +1306,7 @@ async fn fetch_models_with_state(
 /// 也不依赖供应商支持 /models；无 model 时回退到 /models 探测。
 /// 请求按供应商的 api_format 走对应协议（URL + 鉴权 + body），
 /// 否则 Anthropic/Gemini/Responses 供应商会对本可用的模型误报失败。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn test_provider_connection(
     state: State<'_, AppState>,
     provider_id: String,
@@ -1381,7 +1464,7 @@ fn connection_test_url_and_body(
 
 /// 测试网络搜索：用传入的（可能未保存的）配置真实跑一次搜索，返回结果或错误。
 /// 供设置页「测试搜索」用，验证 key/endpoint 是否可用。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn test_web_search(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1415,6 +1498,7 @@ pub(crate) async fn test_web_search(
 }
 
 /// 获取平台权限状态（仅限 macOS：辅助功能和屏幕录制权限）
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub(crate) fn get_permission_status() -> serde_json::Value {
     #[cfg(target_os = "macos")]
@@ -1439,6 +1523,7 @@ pub(crate) fn get_permission_status() -> serde_json::Value {
 }
 
 /// 打开系统权限设置面板（仅限 macOS）
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub(crate) fn open_permission_settings(kind: String) -> Result<(), String> {
     #[cfg(target_os = "macos")]
@@ -1471,6 +1556,20 @@ pub(crate) fn open_permission_settings(kind: String) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn packaged_daemon_never_applies_desktop_startup_or_opens_previews() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = crate::host::AppHandle::new(dir.path().to_owned());
+        let mut settings = crate::settings::Settings::default();
+        settings.launch_at_startup = true;
+        super::initialize_launch_at_startup(&app, &mut settings).unwrap();
+        assert!(settings.launch_at_startup);
+        assert!(super::open_html_preview(app.clone(), String::new()).is_err());
+        assert!(super::open_external(app, "https://example.invalid".into()).is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
     #[test]
     fn backup_import_requires_explicit_trust_and_shared_export_omits_credentials() {
         let mut settings = crate::settings::Settings::default();

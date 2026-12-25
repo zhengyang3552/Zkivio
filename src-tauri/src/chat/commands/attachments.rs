@@ -1,5 +1,7 @@
+use crate::host::AppHandle;
+#[cfg(feature = "desktop")]
 use serde_json::Value;
-use tauri::AppHandle;
+#[cfg(feature = "desktop")]
 use tauri_plugin_shell::ShellExt;
 
 use crate::chat::attachments::{
@@ -9,7 +11,7 @@ use crate::chat::attachments::{
 };
 
 /// 读取附件为 data URL。工作目录图片则按对话解析相对路径，并返回原图的绝对路径。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_read_attachment(
     app: AppHandle,
     conversation_id: Option<String>,
@@ -34,7 +36,7 @@ pub(crate) async fn chat_read_attachment(
     } else {
         None
     };
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let full = match &workspace_path {
             Some(path) => path.clone(),
             None => resolve_attachment_file_path(&app, conversation_id.as_deref(), &path)?,
@@ -55,6 +57,7 @@ pub(crate) async fn chat_read_attachment(
 }
 
 /// 用系统默认应用打开附件。
+#[cfg(feature = "desktop")]
 #[tauri::command]
 #[allow(deprecated)]
 pub(crate) fn chat_open_attachment(
@@ -64,19 +67,27 @@ pub(crate) fn chat_open_attachment(
 ) -> Result<(), String> {
     let full = resolve_attachment_file_path(&app, conversation_id.as_deref(), &path)?;
     let path_str = crate::dock::fs::shell_path_string(&full)?;
-    app.shell().open(path_str, None).map_err(|e| e.to_string())
+    app.desktop()?
+        .shell()
+        .open(path_str, None)
+        .map_err(|e| e.to_string())
 }
 
 /// 用系统默认应用打开生成产物文件。
+#[cfg(feature = "desktop")]
 #[tauri::command]
 #[allow(deprecated)]
 pub(crate) fn chat_open_generated_artifact(app: AppHandle, path: String) -> Result<(), String> {
     let full = crate::native_tools::resolve_sandbox_export_file_path(&path)?;
     let path_str = crate::dock::fs::shell_path_string(&full)?;
-    app.shell().open(path_str, None).map_err(|e| e.to_string())
+    app.desktop()?
+        .shell()
+        .open(path_str, None)
+        .map_err(|e| e.to_string())
 }
 
 /// 在文件管理器中定位生成产物。
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub(crate) fn chat_reveal_generated_artifact(path: String) -> Result<(), String> {
     let full = crate::native_tools::resolve_sandbox_export_file_path(&path)?;
@@ -84,6 +95,7 @@ pub(crate) fn chat_reveal_generated_artifact(path: String) -> Result<(), String>
 }
 
 /// 定位对话中持久化的附件；复用预览/打开附件的路径解析。
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub(crate) fn chat_reveal_attachment(
     app: AppHandle,
@@ -94,13 +106,13 @@ pub(crate) fn chat_reveal_attachment(
     crate::dock::fs::reveal_file_in_manager(&full)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_save_pasted_image(
     name: String,
     mime_type: String,
     data_base64: String,
 ) -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         match save_pasted_image(&name, &mime_type, &data_base64)? {
             PastedImageSave::Saved {
                 path,
@@ -122,12 +134,12 @@ pub(crate) async fn chat_save_pasted_image(
     .map_err(|error| format!("chat_save_pasted_image failed: {error}"))?
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_save_pasted_attachment(
     name: String,
     data_base64: String,
 ) -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         match save_pasted_attachment(&name, &data_base64)? {
             PastedAttachmentSave::Saved { path, name } => Ok(serde_json::json!({
                 "success": true,
@@ -145,6 +157,7 @@ pub(crate) async fn chat_save_pasted_attachment(
 }
 
 /// 读取系统剪贴板中的文件路径（Finder / 资源管理器复制文件）。
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub(crate) fn chat_read_clipboard_files() -> Result<serde_json::Value, String> {
     use arboard::Clipboard;
@@ -172,13 +185,14 @@ pub(crate) fn chat_read_clipboard_files() -> Result<serde_json::Value, String> {
     }))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn chat_inspect_attachment_paths(paths: Vec<String>) -> Vec<InspectedAttachment> {
     inspect_attachment_sources(paths)
 }
 
 // 菜单粘贴的同步快路只认输入框规则的安全子集：制表符或 <table 单词边界。
 // 完整选择规则留在输入框；这里仅跳过明确无用的 PNG 编码，不扩大文本优先范围。
+#[cfg(any(test, feature = "desktop"))]
 fn has_spreadsheet_clipboard_text(text: &str, html: &str) -> bool {
     if text.is_empty() {
         return false;
@@ -197,9 +211,10 @@ fn has_spreadsheet_clipboard_text(text: &str, html: &str) -> bool {
 /// Explicit paste action in the desktop editor. Read through the OS clipboard,
 /// never through WebView clipboard permissions. File lists take priority; image
 /// results also carry text/HTML so the composer can prefer spreadsheet cells.
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub(crate) async fn chat_read_clipboard() -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(|| {
+    crate::host::async_runtime::spawn_blocking(|| {
         use base64::Engine;
         use image::{ExtendedColorType, ImageEncoder};
         use image::codecs::png::{CompressionType, FilterType, PngEncoder};
@@ -249,6 +264,7 @@ pub(crate) async fn chat_read_clipboard() -> Result<Value, String> {
     }).await.map_err(|e| e.to_string())?
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub(crate) fn chat_write_clipboard_text(text: String) -> Result<(), String> {
     let mut clipboard = arboard::Clipboard::new().map_err(|e| e.to_string())?;

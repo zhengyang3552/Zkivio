@@ -1,9 +1,11 @@
 //! Unified `OnDemand` Bot tools (`bot_items`, `bot_memory_forget`, `bot_send`),
 //! shared across Kivio's built-in runtime (`tool://` & direct calls) and `Kivio-server` MCP.
 
+use std::path::Path;
+
+use crate::host::{AppHandle, Manager};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tauri::{AppHandle, Manager};
 
 use crate::mcp::native_registry::NativeToolFuture;
 use crate::mcp::registry::NativeToolContext;
@@ -259,7 +261,7 @@ pub fn bot_send_definition() -> ChatToolDefinition {
     ChatToolDefinition {
         id: "native__bot_send".into(),
         name: BOT_SEND_TOOL.into(),
-        description: "管理与协作数字员工（Bots）。templates 查看内置模板；create 新建持久数字员工（可传入 task 或 body 跳过破冰直接派活开干，默认跟随全局聊天默认大脑，也可指定 agent/model）；list 查看名录；chats 查询可用话题；items 查看对方事项；send 向已有 Bot 发信（默认主对话，可指定已有话题、事项或新建话题；status 只写事项备注）；两位 Bot 私聊用 reply_to、kind、body 显式回复或更正。每次发信使用独立 operation_key，重试复用原键。工作会话咨询请求用 request_id、reply_kind 回报。".into(),
+        description: "管理与协作数字员工（Bots）。templates 查看内置模板；create 新建持久数字员工（可传入 task 或 body 跳过破冰直接派活开干，默认跟随全局聊天默认大脑，也可指定 agent/model）；list 查看名录和已授权的跨设备连接。可自行按工作需要协作，跨设备时先带 environment_id 执行 list，再用同一 environment_id 和目标 Bot ID 执行 send，答复自动唤醒发起话题，无需用户中转；chats 查询可用话题；items 查看对方事项；send 向已有 Bot 发信（默认主对话，可指定已有话题、事项或新建话题；status 只写事项备注）；两位 Bot 私聊用 reply_to、kind、body 显式回复或更正。每次发信使用独立 operation_key，重试复用原键。工作会话咨询请求用 request_id、reply_kind 回报。".into(),
         source: "native".into(),
         server_id: None,
         server_name: Some("Kivio".into()),
@@ -278,7 +280,7 @@ pub fn bot_send_definition() -> ChatToolDefinition {
                 "role": {
                     "type": "string",
                     "maxLength": 4000,
-                    "description": "action=create 时可选：Bot 的职责定位与工作方式说明，用于生成初始 SOUL.md。"
+                    "description": "action=create 时可选：Bot 的职责定位与工作方式说明，用于生成初始 SOUL.md（严禁引用通用临时工作空间路径；属于该 Bot 的长期资料目录请写家目录相对路径如 references/）。"
                 },
                 "template_id": {
                     "type": "string",
@@ -304,10 +306,15 @@ pub fn bot_send_definition() -> ChatToolDefinition {
                     "type": "string",
                     "description": "action=create 时可选：指定思考/推理档位。"
                 },
+                "knowledge_base_ids": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "action=create 时可选：挂载给新 Bot 的知识库 ID 或精确名称列表。"
+                },
                 "task": {
                     "type": "string",
                     "maxLength": 8000,
-                    "description": "action=create 时可选：创建后立即交给新 Bot 执行的首项任务说明（与 body 等效；传入后跳过首轮只打招呼破冰，直接写好 SOUL.md 并派活开干）。"
+                    "description": "action=create 时可选：创建后立即交给新 Bot 执行的首项任务说明（与 body 等效；传入后跳过首轮只打招呼破冰，直接写好 SOUL.md 并派活开干。新 Bot 默认工作目录即为其永久家目录，长期资料目录请写家目录相对路径如 references/；若需留给新 Bot 长期参考的文件当前在通用工作空间，请在任务中指示新 Bot 接手时先拷入自家 references/）。"
                 },
                 "to": {
                     "type": "string",
@@ -337,6 +344,7 @@ pub fn bot_send_definition() -> ChatToolDefinition {
                     "type": "boolean",
                     "description": "question、handoff 或带初始任务的 create 可以新建对方的独立子话题。省略目的地时发往主对话。"
                 },
+                "environment_id": { "type": "string", "format": "uuid", "description": "仅用于跨设备 list/send，取自 linkedEnvironments。send 需目标 Bot ID、question 或 handoff、subject、body 和 operation_key，发送到其主话题。" },
                 "operation_key": { "type": "string", "description": "本次显式操作的唯一键。重试必用原键，新消息须用新键；无键且结果不明时请先查回执。" },
                 "reply_to": { "type": "string", "description":"要回复或更正的私聊消息 ID。" },
                 "kind": { "type": "string", "enum": ["follow_up", "answer", "correction", "blocked", "progress", "acknowledged", "completed"] },
@@ -493,6 +501,8 @@ pub(super) struct BotSendCallArgs {
     pub(super) reasoning: Option<String>,
     #[serde(default)]
     pub(super) task: Option<String>,
+    #[serde(default)]
+    pub(super) knowledge_base_ids: Option<Vec<String>>,
     #[serde(default)]
     pub(super) to: Option<String>,
     #[serde(default)]
@@ -665,6 +675,179 @@ fn prepare_create_initial_task(
     )))
 }
 
+fn contains_path_prefix_with_boundary(text: &str, prefix: &str) -> bool {
+    let trimmed = prefix.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return false;
+    }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let (haystack, needle) = (text.to_lowercase(), trimmed.to_lowercase());
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let (haystack, needle) = (text, trimmed);
+    for (idx, _) in haystack.match_indices(&needle) {
+        let after = &haystack[idx + needle.len()..];
+        let boundary = after.chars().next().is_none_or(|ch| {
+            matches!(
+                ch,
+                '/' | '\\'
+                    | '`'
+                    | '"'
+                    | '\''
+                    | ')'
+                    | ']'
+                    | '>'
+                    | ','
+                    | ';'
+                    | '，'
+                    | '。'
+                    | '；'
+                    | '）'
+            ) || ch.is_whitespace()
+        });
+        if boundary {
+            return true;
+        }
+    }
+    false
+}
+
+fn validate_bot_role_not_in_generic_workspace(
+    generic_workspace: Option<&Path>,
+    user_home: Option<&Path>,
+    bot_homes_root: &Path,
+    role: Option<&str>,
+) -> Result<(), String> {
+    let Some(role_text) = role.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let Some(ws) = generic_workspace else {
+        return Ok(());
+    };
+    // Skip degenerate root / user-home configurations or workspaces enclosing `bots/` itself.
+    if ws.components().count() <= 3
+        || user_home.is_some_and(|home| ws == home)
+        || bot_homes_root.starts_with(ws)
+    {
+        return Ok(());
+    }
+    let ws_display = ws.to_string_lossy();
+    let mut hit = contains_path_prefix_with_boundary(role_text, &ws_display);
+    if !hit {
+        if let Some(home) = user_home {
+            if let Ok(rel) = ws.strip_prefix(home) {
+                let rel_slash = rel.to_string_lossy().replace('\\', "/");
+                if !rel_slash.is_empty() {
+                    let tilde_form = format!("~/{rel_slash}");
+                    hit = contains_path_prefix_with_boundary(role_text, &tilde_form);
+                }
+            }
+        }
+    }
+    if hit {
+        return Err(format!(
+            "role（初始 SOUL.md）不能引用通用临时工作空间路径「{}」（工作空间清理会导致 Bot 失效）。新 Bot 默认在其独立永久家目录运行：属于该 Bot 的长期目录请直接写相对路径（如 `references/` 或自建子目录）；若已有需长期复用的参考文件，可在 `task` 中指示新 Bot 接手时先拷入家目录 `references/`",
+            ws_display
+        ));
+    }
+    Ok(())
+}
+
+fn check_bot_role_workspace_boundary(
+    app: &AppHandle,
+    store: &super::store::BotStore,
+    role: Option<&str>,
+) -> Result<(), String> {
+    let configured = app
+        .try_state::<crate::state::AppState>()
+        .map(|state| {
+            state
+                .settings_read()
+                .chat_tools
+                .native_tools
+                .working_directory
+                .clone()
+        })
+        .unwrap_or_default();
+    let generic_ws = crate::native_tools::default_working_directory(&configured).ok();
+    let user_home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+    validate_bot_role_not_in_generic_workspace(
+        generic_ws.as_deref(),
+        user_home.as_deref(),
+        store.root_dir(),
+        role,
+    )
+}
+
+fn resolve_requested_knowledge_base_ids_from_pairs(
+    libraries: &[(&str, &str)],
+    requested: Option<&[String]>,
+    allowed_for_bot: Option<&[String]>,
+) -> Result<Option<Vec<String>>, String> {
+    let Some(raw_list) = requested else {
+        return Ok(None);
+    };
+    let cleaned: Vec<&str> = raw_list
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if cleaned.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let visible: Vec<&(&str, &str)> = if let Some(allowed) = allowed_for_bot {
+        libraries
+            .iter()
+            .filter(|(id, _)| allowed.iter().any(|allowed_id| allowed_id == id))
+            .collect()
+    } else {
+        libraries.iter().collect()
+    };
+    let mut resolved = Vec::with_capacity(cleaned.len());
+    for needle in cleaned {
+        let Some((matched_id, _)) = visible
+            .iter()
+            .find(|(id, name)| *id == needle || name.eq_ignore_ascii_case(needle))
+        else {
+            if allowed_for_bot.is_some() {
+                return Err(format!(
+                    "找不到当前 Bot 已授权的知识库「{needle}」（Bot 只能为新 Bot 挂载自身已挂载的知识库）"
+                ));
+            }
+            let available: Vec<String> = visible
+                .iter()
+                .map(|(id, name)| format!("{name} ({id})"))
+                .collect();
+            let hint = if available.is_empty() {
+                "当前应用尚未创建任何知识库".to_string()
+            } else {
+                format!("可用知识库：{}", available.join("、"))
+            };
+            return Err(format!("找不到知识库「{needle}」；{hint}"));
+        };
+        if !resolved.iter().any(|id| id == matched_id) {
+            resolved.push((*matched_id).to_string());
+        }
+    }
+    Ok(Some(resolved))
+}
+
+fn resolve_requested_knowledge_base_ids(
+    app: &AppHandle,
+    requested: Option<&[String]>,
+    allowed_for_bot: Option<&[String]>,
+) -> Result<Option<Vec<String>>, String> {
+    if requested.is_none() {
+        return Ok(None);
+    }
+    let libraries = crate::chat::knowledge_base::load_libraries(app)?;
+    let pairs: Vec<(&str, &str)> = libraries
+        .iter()
+        .map(|lib| (lib.id.as_str(), lib.name.as_str()))
+        .collect();
+    resolve_requested_knowledge_base_ids_from_pairs(&pairs, requested, allowed_for_bot)
+}
+
 fn build_bot_created_receipt(summary: &BotSummary, delivery: Option<Value>) -> Value {
     let runtime_agent = if summary.bot.runtime.follow_default {
         "default"
@@ -694,6 +877,7 @@ fn build_bot_created_receipt(summary: &BotSummary, delivery: Option<Value>) -> V
             "soulSummary": summary.soul_summary,
             "followDefaultRuntime": summary.bot.runtime.follow_default,
             "agent": runtime_agent,
+            "knowledgeBaseIds": summary.bot.knowledge_base_ids,
         },
     });
     if let Some(delivery_val) = delivery {
@@ -788,6 +972,14 @@ pub async fn execute_bot_tool(
                     } else {
                         conversation_id
                     };
+                    let previous = args
+                        .number
+                        .map(|number| {
+                            bots.store.with_conn(|conn| {
+                                items::load_item_by_number(conn, Some(&bot.id), number)
+                            })
+                        })
+                        .transpose()?;
                     let item = items::save_item(
                         &bots.store,
                         &bot.id,
@@ -811,6 +1003,28 @@ pub async fn execute_bot_tool(
                         },
                     )?;
                     super::emit_changed(app);
+                    if item.status == BotItemStatus::NeedsYou
+                        && previous.as_ref().is_none_or(|before| {
+                            before.status != BotItemStatus::NeedsYou
+                                || before.question != item.question
+                        })
+                    {
+                        let q_summary = item
+                            .question
+                            .as_ref()
+                            .and_then(|q| {
+                                q.comment
+                                    .clone()
+                                    .or_else(|| q.asks.first().map(|a| a.question.clone()))
+                            })
+                            .unwrap_or_else(|| item.description.clone());
+                        crate::im::notify_proactive_for_bot(
+                            app,
+                            &bot.id,
+                            &format!("{} · 事项 #{} 需要你拍板", bot.name, item.number),
+                            &format!("**{}**\n\n{}", item.title, q_summary),
+                        );
+                    }
                     Ok(json!({ "item": item }))
                 }
                 "comment" => {
@@ -872,6 +1086,18 @@ pub async fn execute_bot_tool(
         }
         BOT_SEND_TOOL => {
             let args = BotSendCallArgs::parse(arguments)?;
+            if arguments.get("environment_id").is_some() || arguments.get("environmentId").is_some()
+            {
+                let thread = loaded_conv
+                    .as_ref()
+                    .filter(|_| !is_headless_automation)
+                    .ok_or("跨设备协作需要已授权的 Bot 会话")?;
+                let environment = arguments["environment_id"]
+                    .as_str()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or("需要有效的 environment_id")?;
+                return super::remote::call(app, thread, environment, &args).await;
+            }
             if matches!(args.action.as_str(), "send" | "reply") {
                 if let Some(conv) = loaded_conv.as_ref() {
                     // Ordinary Chat exposes bot_send for consultations and silent item notes.
@@ -1004,6 +1230,18 @@ pub async fn execute_bot_tool(
                         _ => None,
                     };
 
+                    check_bot_role_workspace_boundary(app, &bots.store, effective_role.as_deref())?;
+                    let caller_bot_allowed_kbs = conv
+                        .bot_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .map(|_| super::effective_knowledge_base_ids(app, conv));
+                    let knowledge_base_ids = resolve_requested_knowledge_base_ids(
+                        app,
+                        args.knowledge_base_ids.as_deref(),
+                        caller_bot_allowed_kbs.as_deref(),
+                    )?;
                     let (summary, _home_conv) = super::create_bot_and_home_chat_with_kickoff(
                         app,
                         BotCreateInput {
@@ -1012,6 +1250,7 @@ pub async fn execute_bot_tool(
                             template_id,
                             include_schedules: args.include_schedules,
                             runtime: Some(runtime_selection),
+                            knowledge_base_ids,
                             ..Default::default()
                         },
                         initial_task.is_none(),
@@ -1042,6 +1281,7 @@ pub async fn execute_bot_tool(
                                 model: None,
                                 reasoning: None,
                                 task: None,
+                                knowledge_base_ids: None,
                                 to: Some(summary.bot.id.clone()),
                                 include_closed: None,
                                 purpose: Some(delivery_purpose),
@@ -1122,6 +1362,7 @@ pub async fn execute_bot_tool(
                                 "paused": s.bot.paused,
                                 "soulSummary": s.soul_summary,
                                 "homeConversationId": s.bot.home_conversation_id,
+                                "knowledgeBaseIds": s.bot.knowledge_base_ids,
                                 "needsYouCount": s.needs_you_count,
                                 "workingCount": s.working_count,
                                 "waitingCount": s.waiting_count,
@@ -1129,7 +1370,14 @@ pub async fn execute_bot_tool(
                             })
                         })
                         .collect();
-                    Ok(json!({ "bots": entries }))
+                    let mut result = json!({ "bots": entries });
+                    if let Some(thread) = &loaded_conv {
+                        let links = super::remote::available(app, thread);
+                        if !links.is_empty() {
+                            result["linkedEnvironments"] = Value::Array(links);
+                        }
+                    }
+                    Ok(result)
                 }
                 "chats" => {
                     let to = args.to.as_deref().ok_or("bot_send(action=chats) 需要 to")?;
@@ -1259,6 +1507,9 @@ pub async fn execute_bot_tool(
 
 /// Execution entrypoint for Voice Orchestrator (`Caller::Voice`) calling `bot_send`.
 pub async fn execute_voice_bot_tool(app: &AppHandle, arguments: &Value) -> Result<Value, String> {
+    if arguments.get("environment_id").is_some() || arguments.get("environmentId").is_some() {
+        return Err("跨设备协作需要 Bot 会话".into());
+    }
     let bots = super::try_service(app).ok_or_else(|| "Bots 服务尚未初始化".to_string())?;
     let args = BotSendCallArgs::parse(arguments)?;
     match args.action.as_str() {
@@ -1359,6 +1610,12 @@ pub async fn execute_voice_bot_tool(app: &AppHandle, arguments: &Value) -> Resul
                 _ => None,
             };
 
+            check_bot_role_workspace_boundary(app, &bots.store, effective_role.as_deref())?;
+            let knowledge_base_ids = resolve_requested_knowledge_base_ids(
+                app,
+                args.knowledge_base_ids.as_deref(),
+                None,
+            )?;
             let (summary, _home_conv) = super::create_bot_and_home_chat_with_kickoff(
                 app,
                 BotCreateInput {
@@ -1367,6 +1624,7 @@ pub async fn execute_voice_bot_tool(app: &AppHandle, arguments: &Value) -> Resul
                     template_id,
                     include_schedules: args.include_schedules,
                     runtime: Some(runtime_selection),
+                    knowledge_base_ids,
                     ..Default::default()
                 },
                 initial_task.is_none(),
@@ -1613,5 +1871,78 @@ mod send_argument_tests {
         assert_eq!(receipt["bot"]["homeConversationId"], "conv_b1");
         assert!(receipt["bot"]["avatar"].is_object());
         assert_eq!(receipt["messageId"], "msg_peer_1");
+
+        let home_dir = Path::new("/Users/demo");
+        let generic_ws = Path::new("/Users/demo/Kivio/workspace");
+        let bots_root = Path::new("/Users/demo/Library/Application Support/com.zmair.kivio/bots");
+        assert!(validate_bot_role_not_in_generic_workspace(
+            Some(generic_ws),
+            Some(home_dir),
+            bots_root,
+            Some("在 `/Users/demo/Kivio/workspace/prompt-master-vault/` 维护资产库"),
+        )
+        .is_err());
+        assert!(validate_bot_role_not_in_generic_workspace(
+            Some(generic_ws),
+            Some(home_dir),
+            bots_root,
+            Some("长期参考资料放 ~/Kivio/workspace/refs 目录"),
+        )
+        .is_err());
+        assert!(validate_bot_role_not_in_generic_workspace(
+            Some(generic_ws),
+            Some(home_dir),
+            bots_root,
+            Some("长期参考资料统一存放在家目录 `references/` 或 `./prompt-master-vault/`"),
+        )
+        .is_ok());
+        assert!(validate_bot_role_not_in_generic_workspace(
+            Some(generic_ws),
+            Some(home_dir),
+            bots_root,
+            Some("负责审查项目 /Users/demo/Kivio/workspace-other 与 /Users/demo/Projects/app"),
+        )
+        .is_ok());
+        // Degenerate workspace == user home must never false-positive.
+        assert!(validate_bot_role_not_in_generic_workspace(
+            Some(home_dir),
+            Some(home_dir),
+            bots_root,
+            Some("审查 /Users/demo/Projects/app"),
+        )
+        .is_ok());
+
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        assert!(validate_bot_role_not_in_generic_workspace(
+            Some(generic_ws),
+            Some(home_dir),
+            bots_root,
+            Some("把资料放到 /users/demo/kivio/workspace/refs/ 目录"),
+        )
+        .is_err());
+
+        // Bot callers can only mount KBs already authorized on themselves and errors must not leak unmounted KBs.
+        let libs = [
+            ("kb_public", "Public Docs"),
+            ("kb_secret", "Secret Finance"),
+        ];
+        let allowed = vec!["kb_public".to_string()];
+        assert_eq!(
+            resolve_requested_knowledge_base_ids_from_pairs(
+                &libs,
+                Some(&["Public Docs".into()]),
+                Some(&allowed),
+            )
+            .unwrap(),
+            Some(vec!["kb_public".into()])
+        );
+        let err = resolve_requested_knowledge_base_ids_from_pairs(
+            &libs,
+            Some(&["kb_secret".into()]),
+            Some(&allowed),
+        )
+        .unwrap_err();
+        assert!(!err.contains("Secret Finance"));
+        assert!(!err.contains("Public Docs"));
     }
 }

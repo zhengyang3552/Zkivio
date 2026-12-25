@@ -1,9 +1,9 @@
-use tauri::{AppHandle, State};
+use crate::host::{AppHandle, State};
 
+use crate::chat::commands::external_reply::run_external_cli_slash_command;
 use crate::chat::types::{Conversation, ConversationContextState};
 use crate::external_agents::context::compute_external_context_state_with_probe;
 use crate::external_agents::registry::get_agent_def;
-use crate::external_agents::run::run_external_cli_slash_command;
 use crate::external_agents::types::{RuntimeAgentDef, SlashStrategy};
 use crate::external_agents::workspace::resolve_effective_cwd;
 use crate::state::AppState;

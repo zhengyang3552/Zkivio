@@ -26,6 +26,12 @@ pub enum ExternalAgentErrorKind {
     Quota,
     /// The model provider refused the submitted content.
     ContentRefused,
+    PermissionDenied,
+    ContextOverflow,
+    InvalidHistory,
+    Overloaded,
+    DatabaseLocked,
+    RootPermissionMode,
     /// Handshake or turn timed out — usually slow network or an unresponsive CLI.
     Timeout,
     /// The provider's streaming response was interrupted before the turn completed.
@@ -72,6 +78,7 @@ const STDERR_DETAIL_CAP: usize = 2000;
 pub(super) const ACP_SLASH_NEEDS_HISTORY: &str = "ACP slash requires history recovery";
 pub(super) const ACP_COMPACT_NOT_ADVERTISED: &str = "ACP compact command not advertised";
 pub(super) const CODEX_TERMINAL_COMMAND_PREFIX: &str = "Codex terminal-only command: ";
+pub(super) const ACP_CONTENT_REFUSED_PREFIX: &str = "ACP content refused: ";
 pub(super) const DSH_CONTENT_REFUSED_PREFIX: &str = "dsh CONTENT_REFUSED: ";
 
 /// These host-side rejections occur before dispatch. The resident session can serve the next turn.
@@ -91,26 +98,60 @@ fn agent_error_policy(agent_id: &str) -> (&'static str, AgentErrorPolicy) {
         .unwrap_or(("外部 Agent", AgentErrorPolicy::GENERIC))
 }
 
-/// `needle` 作为独立 token 出现（前后都不是字母/数字）才算命中——避免 "401" 误伤
-/// 行号（app.js:4012）、端口（localhost:40100）等无关数字串。
-fn contains_token(hay: &str, needle: &str) -> bool {
-    let mut start = 0;
-    while let Some(pos) = hay[start..].find(needle) {
-        let abs = start + pos;
-        let before_ok = hay[..abs]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !c.is_alphanumeric());
-        let after_ok = hay[abs + needle.len()..]
-            .chars()
-            .next()
-            .is_none_or(|c| !c.is_alphanumeric());
-        if before_ok && after_ok {
-            return true;
-        }
-        start = abs + needle.len();
-    }
-    false
+fn has_http_status(hay: &str, code: &str) -> bool {
+    static STATUS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r#"\b(?:http(?:/\d+(?:\.\d+)?)?(?:[ \t_-]*status(?:[_ ]?code)?|[ \t]+error)?"#,
+            r#"|status(?:[_ ]?code)?|error|response)[ \t"'\x60:=]+([1-5][0-9]{2})\b"#,
+            r#"|\b(401)[ \t]+unauthorized\b|\b(402)[ \t]+payment[ \t]+required\b"#,
+            r#"|\b(403)[ \t]+forbidden\b|\b(429)[ \t]+too[ \t]+many[ \t]+requests\b"#,
+            r#"|\b(529)[ \t]+(?:server[ \t]*)?overloaded\b"#,
+        ))
+        .expect("valid HTTP status patterns")
+    });
+    STATUS.captures_iter(hay).any(|captures| {
+        captures
+            .iter()
+            .skip(1)
+            .flatten()
+            .any(|status| status.as_str() == code)
+    })
+}
+
+fn has_rate_limit_error(hay: &str) -> bool {
+    has_http_status(hay, "429")
+        || has_any(
+            hay,
+            &[
+                "rate limited",
+                "rate limit exceeded",
+                "too many requests",
+                "ratelimitexceeded",
+                "provider.rate-limit",
+                "provider.rate_limit",
+            ],
+        )
+}
+
+fn has_quota_error(hay: &str) -> bool {
+    has_http_status(hay, "402")
+        || has_any(
+            hay,
+            &[
+                "provider.quota",
+                "billing_error",
+                "budget_exhausted",
+                "subscription_sharing_usage_limit_exceeded",
+                "subscription_sharing_workplace_individual_usage_limit_exceeded",
+                "quota exhausted",
+                "quota_exhausted",
+                "quota exceeded",
+                "quota is exhausted",
+                "resource_exhausted",
+                "individual quota",
+                "ai credits balance is too low",
+            ],
+        )
 }
 
 pub(crate) fn is_launch_configuration_error(raw: &str) -> bool {
@@ -131,7 +172,7 @@ fn detect_kind(
     stderr_tail: &str,
     policy: AgentErrorPolicy,
 ) -> ExternalAgentErrorKind {
-    if raw.starts_with(DSH_CONTENT_REFUSED_PREFIX) {
+    if raw.starts_with(DSH_CONTENT_REFUSED_PREFIX) || raw.starts_with(ACP_CONTENT_REFUSED_PREFIX) {
         return ExternalAgentErrorKind::ContentRefused;
     }
     if is_launch_configuration_error(raw) {
@@ -145,7 +186,69 @@ fn detect_kind(
     {
         return ExternalAgentErrorKind::SessionInUse;
     }
-    if hay.contains("authentication required")
+    if hay.contains("validation_required") {
+        ExternalAgentErrorKind::Auth
+    } else if has_any(
+        &hay,
+        &[
+            "subscription_sharing_usage_unavailable",
+            "subscription_sharing_v2_user_unavailable",
+        ],
+    ) {
+        ExternalAgentErrorKind::Transport
+    } else if has_any(
+        &hay,
+        &[
+            "subscription_sharing_usage_limit_exceeded",
+            "subscription_sharing_workplace_individual_usage_limit_exceeded",
+        ],
+    ) {
+        ExternalAgentErrorKind::Quota
+    } else if has_any(
+        &hay,
+        &[
+            "permission_error",
+            "forbidden",
+            "oauth_org_not_allowed",
+            "chatpass_v2_scope_not_authorized",
+            "chatpass_v2_invalid_authorization_context",
+            "subscription_sharing_unsupported_capability",
+            "subscription_sharing_v2_client_not_enabled",
+            "subscription_sharing_v2_route_not_supported",
+            "subscription_sharing_v2_user_not_eligible",
+        ],
+    ) || has_http_status(&hay, "403")
+    {
+        ExternalAgentErrorKind::PermissionDenied
+    } else if hay.contains("--dangerously-skip-permissions") && has_any(&hay, &["root", "sudo"]) {
+        ExternalAgentErrorKind::RootPermissionMode
+    } else if has_any(
+        &hay,
+        &[
+            "invalid_encrypted_content",
+            "invalid `signature` in `thinking` block",
+            "thinking.signature: field required",
+        ],
+    ) {
+        ExternalAgentErrorKind::InvalidHistory
+    } else if has_any(
+        &hay,
+        &[
+            "prompt_too_long",
+            "contextoverflowerror",
+            "contextwindowexceeded",
+            "上下文窗口",
+        ],
+    ) {
+        ExternalAgentErrorKind::ContextOverflow
+    } else if has_any(&hay, &["sqlite_busy", "database is locked"]) {
+        ExternalAgentErrorKind::DatabaseLocked
+    } else if has_http_status(&hay, "529") || hay.contains("overloaded") {
+        ExternalAgentErrorKind::Overloaded
+    } else if has_rate_limit_error(&hay) || has_quota_error(&hay) {
+        ExternalAgentErrorKind::Quota
+    } else if has_api_key_error(&hay)
+        || hay.contains("authentication required")
         || hay.contains("authentication expired")
         || hay.contains("authentication failed")
         || hay.contains("unauthorized")
@@ -157,30 +260,27 @@ fn detect_kind(
         // 见 `stream/claude.rs::assistant_error_report`。不认它们的话这类失败会落进
         // Protocol，用户拿不到 `claude /login` 这条可操作提示。
         || hay.contains("authentication_failed")
-        || hay.contains("oauth_org_not_allowed")
         || hay.contains("missing credential")
         || hay.contains("missing_credential")
-        || contains_token(&hay, "401")
+        || has_http_status(&hay, "401")
     {
         ExternalAgentErrorKind::Auth
-    } else if hay.contains("quota exhausted")
-        || hay.contains("quota exceeded")
-        || hay.contains("quota is exhausted")
-        || hay.contains("individual quota")
-        || hay.contains("ai credits balance is too low")
-    {
-        ExternalAgentErrorKind::Quota
+    } else if hay.contains("stream idle timeout") {
+        ExternalAgentErrorKind::Transport
     } else if hay.contains("timeout") || hay.contains("timed out") {
         ExternalAgentErrorKind::Timeout
     } else if hay.contains("stream_read_error")
         || hay.contains("stream read error")
+        || hay.contains("stream reading error")
         || hay.contains("stream ended unexpectedly")
         || hay.contains("stream ended before")
+        || hay.contains("there was a network issue connecting to the server")
         || hay.contains("reconnecting")
         || hay.contains("responsestreamdisconnected")
         || hay.contains("responsestreamconnectionfailed")
         || hay.contains("forcibly closed by the remote host")
         || hay.contains("connection reset by peer")
+        || hay.contains("broken pipe")
         || hay.contains("unexpected eof")
         || hay
             .lines()
@@ -195,6 +295,98 @@ fn detect_kind(
     } else {
         ExternalAgentErrorKind::Protocol
     }
+}
+
+fn has_any(hay: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|needle| hay.contains(needle))
+}
+
+fn has_api_key_error(hay: &str) -> bool {
+    has_any(hay, &["no api key", "invalid_api_key", "invalid api key"])
+}
+
+pub(super) fn validation_url_in_text(raw: &str) -> Option<&str> {
+    static LINK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)\b(?:validation_url["'\\]*\s*[:=]\s*["'\\]*|validation_required\s*[:=]?\s+)(https://[^\s"'\\<>()\[\]{},]+)"#)
+            .expect("valid verification link pattern")
+    });
+    let url = LINK.captures(raw)?.get(1)?.as_str().trim_end_matches('.');
+    let parsed = url::Url::parse(url).ok()?;
+    (parsed.scheme() == "https" && parsed.username().is_empty() && parsed.password().is_none())
+        .then_some(url)
+}
+
+fn extract_validation_url(raw: &str) -> Option<String> {
+    raw.to_ascii_lowercase()
+        .contains("validation_required")
+        .then(|| validation_url_in_text(raw).map(str::to_owned))
+        .flatten()
+}
+
+fn extract_quota_reset_hint(raw: &str) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    if let Some(pos) = lower.find("resets in ") {
+        let tail = &raw[pos + "Resets in ".len()..];
+        let end = tail
+            .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '.' || ch == 'µ' || ch == 'μ'))
+            .unwrap_or(tail.len());
+        let duration = tail[..end].trim().trim_end_matches('.');
+        if !duration.is_empty() {
+            return Some(format!("{duration} 后"));
+        }
+    }
+    if let Some(pos) = lower.find("resets at ") {
+        let value = raw[pos + "resets at ".len()..]
+            .split(['.', ',', '\n'])
+            .next()?
+            .trim();
+        if !value.is_empty() {
+            return Some(value.to_owned());
+        }
+    }
+    for key in ["quotaresettimestamp", "quotaresetdelay", "retrydelay"] {
+        if let Some(pos) = lower.find(key) {
+            let after = &raw[pos + key.len()..];
+            let trimmed = after.trim_start_matches(|ch: char| {
+                ch.is_whitespace() || matches!(ch, '"' | '\'' | ':' | '=')
+            });
+            let end = trimmed
+                .find(|ch: char| {
+                    ch.is_whitespace() || matches!(ch, '"' | '\'' | ',' | ']' | '}' | ')')
+                })
+                .unwrap_or(trimmed.len());
+            let value = trimmed[..end].trim().trim_end_matches('.');
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn summarize_opencode_error(raw: &str) -> String {
+    static HTML: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)<!doctype\s+html\b|<html\b|<title\b").expect("valid HTML start")
+    });
+    static TITLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?is)<title\b[^>]*>\s*([^<]*?)\s*</title>").expect("valid HTML title")
+    });
+    let raw = raw.replace("<none>", "（无错误详情）");
+    if let Some(start) = HTML.find(&raw) {
+        let title = TITLE
+            .captures(&raw)
+            .and_then(|captures| captures.get(1))
+            .map(|title| title.as_str().trim())
+            .filter(|title| !title.is_empty())
+            .unwrap_or("上游返回了 HTML 错误页面");
+        let prefix = raw[..start.start()].trim_end();
+        return [prefix, title]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    raw
 }
 
 fn tail_chars(value: &str, max_chars: usize) -> String {
@@ -215,6 +407,19 @@ pub fn classify(
     stderr_tail: &str,
     agent_id: &str,
 ) -> ClassifiedError {
+    classify_with_delivery(raw, exit_code, stderr_tail, agent_id, true)
+}
+
+/// Same as [`classify`], plus whether the user prompt may have been written to the CLI.
+/// When `possibly_sent` is `false` (failed during spawn, handshake, resume, or pre-turn config),
+/// the bubble states explicitly that this turn's message was never sent.
+pub fn classify_with_delivery(
+    raw: &str,
+    exit_code: Option<i32>,
+    stderr_tail: &str,
+    agent_id: &str,
+    possibly_sent: bool,
+) -> ClassifiedError {
     let (name, policy) = agent_error_policy(agent_id);
     if let Some(user_message) = command_rejection(raw, name) {
         return ClassifiedError {
@@ -234,7 +439,26 @@ pub fn classify(
     }
     let raw = strip_control_chars(raw);
     let stderr_tail = strip_control_chars(stderr_tail);
+    let (raw, stderr_tail) = if agent_id == "opencode" {
+        (
+            summarize_opencode_error(&raw),
+            summarize_opencode_error(&stderr_tail),
+        )
+    } else {
+        (raw, stderr_tail)
+    };
     let kind = detect_kind(&raw, exit_code, &stderr_tail, policy);
+    let validation_url =
+        extract_validation_url(&raw).or_else(|| extract_validation_url(&stderr_tail));
+    let redact = |text: &str| {
+        if let Some(url) = validation_url.as_deref() {
+            super::spawn::redact_stderr_diagnostic(&text.replace(url, "[redacted]"))
+        } else {
+            super::spawn::redact_stderr_diagnostic(text)
+        }
+    };
+    let raw = redact(&raw);
+    let stderr_tail = redact(&stderr_tail);
 
     let user_message = match kind {
         ExternalAgentErrorKind::SessionInUse => {
@@ -243,34 +467,77 @@ pub fn classify(
         ExternalAgentErrorKind::Configuration => format!(
             "{name} 的启动配置在连接期间发生变化，本轮消息尚未发送。请等待配置更新完成后重试。"
         ),
+        ExternalAgentErrorKind::PermissionDenied => format!(
+            "{name} 的请求被拒绝。请检查账号或 API 密钥对当前组织、项目及模型的访问权限。"
+        ),
+        ExternalAgentErrorKind::ContextOverflow => format!(
+            "{name} 的上下文窗口已满。请使用 /compact 压缩对话，或开启新对话。"
+        ),
+        ExternalAgentErrorKind::InvalidHistory => {
+            if has_any(&format!("{raw}\n{stderr_tail}").to_ascii_lowercase(), &["invalid `signature`", "thinking.signature"]) {
+                format!("{name} 的历史思考块签名已失效。请开启新对话继续。")
+            } else {
+                format!("{name} 无法读取原会话的加密历史。请开启新对话继续。")
+            }
+        }
+        ExternalAgentErrorKind::Overloaded => format!("{name} 的上游服务暂时过载，请稍后重试。"),
+        ExternalAgentErrorKind::DatabaseLocked => format!("{name} 的数据库暂时被锁定，请稍后重试。"),
+        ExternalAgentErrorKind::RootPermissionMode => format!(
+            "{name} 不允许以 root 或 sudo 使用 `--dangerously-skip-permissions`。请以普通用户启动 CLI 后重试。"
+        ),
         ExternalAgentErrorKind::Auth => {
-            match policy.auth_recovery {
-                AgentAuthRecovery::SettingsApiKey => format!(
-                    "{name} 缺少 API 密钥。请到设置 → 本地 CLI 管理 → {name} 填写官方 DeepSeek 密钥后重试。"
-                ),
-                AgentAuthRecovery::LoginCommand(login) => format!(
-                    "{name} 未登录或登录凭证已失效。请在终端运行 `{login}` 重新登录，然后重试。"
-                ),
-                AgentAuthRecovery::Generic => {
-                    format!("{name} 未登录或登录凭证已失效，请重新登录后重试。")
+            let diagnostic = format!("{raw}\n{stderr_tail}").to_ascii_lowercase();
+            if let Some(url) = validation_url {
+                format!("{name} 需要先完成账号安全验证才能继续，请在浏览器中打开验证链接：{url}")
+            } else if diagnostic.contains("validation_required") {
+                format!("{name} 需要先完成账号安全验证。请在 CLI 中查看验证方式。")
+            } else if has_api_key_error(&diagnostic) {
+                format!("{name} 的 API 密钥缺失或无效。请检查 CLI 或提供商配置中的 API 密钥后重试。")
+            } else {
+                match policy.auth_recovery {
+                    AgentAuthRecovery::SettingsApiKey => format!(
+                        "{name} 缺少 API 密钥。请到设置 → 本地 CLI 管理 → {name} 填写官方 DeepSeek 密钥后重试。"
+                    ),
+                    AgentAuthRecovery::LoginCommand(login) => format!(
+                        "{name} 未登录或登录凭证已失效。请在终端运行 `{login}` 重新登录，然后重试。"
+                    ),
+                    AgentAuthRecovery::Generic => {
+                        format!("{name} 未登录或登录凭证已失效，请重新登录后重试。")
+                    }
                 }
             }
         }
         ExternalAgentErrorKind::Timeout => {
-            format!("{name} 握手或响应超时。可能是网络缓慢或 CLI 无响应，请稍后重试。")
+            if !possibly_sent {
+                format!("{name} 连接或握手超时，本轮消息尚未发出。可能是网络缓慢或 CLI 无响应，请稍后重试。")
+            } else {
+                format!("{name} 握手或响应超时。可能是网络缓慢或 CLI 无响应，请稍后重试。")
+            }
         }
         ExternalAgentErrorKind::Transport => format!(
             "{name} 的模型流式响应中途断开，本轮未完成。通常是模型中转站、上游服务或网络连接暂时异常，请重试。"
         ),
-        ExternalAgentErrorKind::Exited => match exit_code {
-            Some(code) => {
+        ExternalAgentErrorKind::Exited => match (possibly_sent, exit_code) {
+            (false, Some(code)) => format!(
+                "{name} 进程在发送前意外退出（退出码 {code}），本轮消息尚未发出。请确认 CLI 可正常启动后重试。"
+            ),
+            (false, None) => format!(
+                "{name} 进程在发送前意外退出，本轮消息尚未发出。请确认 CLI 可正常启动后重试。"
+            ),
+            (true, Some(code)) => {
                 format!("{name} 进程意外退出（退出码 {code}），请确认 CLI 可正常启动后重试。")
             }
-            None => format!("{name} 进程意外退出，请确认 CLI 可正常启动后重试。"),
+            (true, None) => format!("{name} 进程意外退出，请确认 CLI 可正常启动后重试。"),
         },
-        ExternalAgentErrorKind::Quota => format!(
-            "{name} 的可用额度已耗尽。请等待额度恢复或检查账号配额与 AI credits 后再试。"
-        ),
+        ExternalAgentErrorKind::Quota => {
+            if let Some(reset_hint) = extract_quota_reset_hint(&raw).or_else(|| extract_quota_reset_hint(&stderr_tail)) {
+                format!("{name} 的请求达到频率、额度或计费限制（预计恢复：{reset_hint}）。请等待额度恢复或检查账号配额与 AI credits 后再试。")
+            } else {
+                format!(
+                    "{name} 的请求达到频率、额度或计费限制。请等待额度恢复或检查账号配额与 AI credits 后再试。"
+                )
+            }
+        }
         ExternalAgentErrorKind::ContentRefused => {
             "模型提供方在内容审核中拒绝了本次请求。请调整消息或附件后再试。".to_string()
         }
@@ -280,10 +547,6 @@ pub fn classify(
                 && (lower.contains("usagelimitexceeded") || lower.contains("sessionbudgetexceeded"))
             {
                 format!("{name} 已达到用量上限，请稍后再试或检查配额。")
-            } else if policy.detail == AgentErrorDetailStrategy::CodexAppServer
-                && lower.contains("contextwindowexceeded")
-            {
-                format!("{name} 上下文已满，请压缩对话或开新会话。")
             } else if policy.detail == AgentErrorDetailStrategy::CodexAppServer
                 && lower.contains("responsetoomanyfailedattempts")
             {
@@ -302,6 +565,11 @@ pub fn classify(
                 format!("{name} 通信出错，请重试；若持续失败请检查 CLI 版本与登录状态。")
             }
         }
+    };
+    let user_message = if !possibly_sent && !user_message.contains("尚未发") {
+        format!("本轮消息尚未发出。{user_message}")
+    } else {
+        user_message
     };
 
     let mut detail = format!("原始错误：{raw}");
@@ -323,23 +591,52 @@ pub fn classify(
 /// Convenience for the retry gate: whether a raw error is an auth failure (never auto-retried).
 pub fn is_auth_error(raw: &str, agent_id: &str) -> bool {
     let (_, policy) = agent_error_policy(agent_id);
+    let summarized;
+    let raw = if agent_id == "opencode" {
+        summarized = summarize_opencode_error(raw);
+        &summarized
+    } else {
+        raw
+    };
     detect_kind(raw, None, "", policy) == ExternalAgentErrorKind::Auth
 }
 
 /// 由代理定义声明的终止类错误不应重试；重复发送同一 prompt 只会继续消耗配额。
 pub fn is_non_retryable_error(raw: &str, agent_id: &str) -> bool {
     let (_, policy) = agent_error_policy(agent_id);
-    if policy.detail != AgentErrorDetailStrategy::CodexAppServer {
-        return false;
-    }
-    let hay = raw.to_ascii_lowercase();
-    hay.contains("usagelimitexceeded")
-        || hay.contains("sessionbudgetexceeded")
-        || hay.contains("contextwindowexceeded")
-        || hay.contains("misalignmentpolicyviolation")
-        || hay.contains("badrequest")
-        || hay.contains("responsetoomanyfailedattempts")
-        || hay.contains("toomanydenials")
+    let summarized;
+    let raw = if agent_id == "opencode" {
+        summarized = summarize_opencode_error(raw);
+        &summarized
+    } else {
+        raw
+    };
+    let kind = detect_kind(raw, None, "", policy);
+    let lower = raw.to_ascii_lowercase();
+    let codex = policy.detail == AgentErrorDetailStrategy::CodexAppServer;
+    (kind == ExternalAgentErrorKind::Quota
+        && (!codex || !has_rate_limit_error(&lower) || has_quota_error(&lower)))
+        || matches!(
+            kind,
+            ExternalAgentErrorKind::Auth
+                | ExternalAgentErrorKind::PermissionDenied
+                | ExternalAgentErrorKind::ContextOverflow
+                | ExternalAgentErrorKind::InvalidHistory
+                | ExternalAgentErrorKind::RootPermissionMode
+                | ExternalAgentErrorKind::ContentRefused
+        )
+        || (codex
+            && has_any(
+                &lower,
+                &[
+                    "usagelimitexceeded",
+                    "sessionbudgetexceeded",
+                    "misalignmentpolicyviolation",
+                    "badrequest",
+                    "responsetoomanyfailedattempts",
+                    "toomanydenials",
+                ],
+            ))
 }
 
 /// `thread/resume` 撞上已归档的 rollout（Codex 桌面版 / `codex archive`）：
@@ -473,14 +770,12 @@ mod tests {
     /// 否则用户拿到的是无从下手的 Protocol 提示，而不是 `claude /login`。
     #[test]
     fn classifies_claude_machine_auth_codes_as_auth() {
-        for raw in [
-            "claude 报告错误：authentication_failed",
-            "claude 报告错误：oauth_org_not_allowed",
-        ] {
-            let classified = classify(raw, None, "", "claude");
-            assert_eq!(classified.kind, ExternalAgentErrorKind::Auth, "{raw}");
-            assert!(classified.user_message.contains("claude /login"), "{raw}");
-        }
+        let classified = classify("claude 报告错误：authentication_failed", None, "", "claude");
+        assert_eq!(classified.kind, ExternalAgentErrorKind::Auth);
+        assert!(classified.user_message.contains("claude /login"));
+        let denied = classify("claude 报告错误：oauth_org_not_allowed", None, "", "claude");
+        assert_eq!(denied.kind, ExternalAgentErrorKind::PermissionDenied);
+        assert!(denied.user_message.contains("访问权限"));
         // 计费错误不是认证错误，不得被顺手归进 Auth。
         assert_ne!(
             classify("claude 报告错误：billing_error", None, "", "claude").kind,
@@ -642,6 +937,189 @@ mod tests {
     }
 
     #[test]
+    fn batch_a_cross_cli_errors_have_actionable_recovery_and_retry_policy() {
+        use ExternalAgentErrorKind::*;
+        for (raw, expected_kind, hint, retryable) in [
+            ("529 serverOverloaded", Overloaded, "重试", true),
+            (
+                "responseTooManyFailedAttempts: HTTP 429. Resets at 2026-12-12T10:30:00+08:00",
+                Quota,
+                "2026-12-12T10:30:00+08:00",
+                false,
+            ),
+            ("provider.rate-limit", Quota, "频率", false),
+            ("402 billing_error", Quota, "计费", false),
+            ("chatpass_v2_expired", Protocol, "通信出错", true),
+            (
+                "subscription_sharing_usage_limit_exceeded",
+                Quota,
+                "额度",
+                false,
+            ),
+            (
+                "subscription_sharing_workplace_individual_usage_limit_exceeded",
+                Quota,
+                "额度",
+                false,
+            ),
+            (
+                "subscription_sharing_usage_unavailable",
+                Transport,
+                "重试",
+                true,
+            ),
+            (
+                "subscription_sharing_v2_user_unavailable",
+                Transport,
+                "重试",
+                true,
+            ),
+            (
+                "chatpass_v2_scope_not_authorized",
+                PermissionDenied,
+                "访问权限",
+                false,
+            ),
+            (
+                "chatpass_v2_invalid_authorization_context",
+                PermissionDenied,
+                "访问权限",
+                false,
+            ),
+            (
+                "subscription_sharing_unsupported_capability",
+                PermissionDenied,
+                "访问权限",
+                false,
+            ),
+            (
+                "subscription_sharing_v2_client_not_enabled",
+                PermissionDenied,
+                "访问权限",
+                false,
+            ),
+            (
+                "subscription_sharing_v2_route_not_supported",
+                PermissionDenied,
+                "访问权限",
+                false,
+            ),
+            (
+                "subscription_sharing_v2_user_not_eligible",
+                PermissionDenied,
+                "访问权限",
+                false,
+            ),
+            ("ContextOverflowError", ContextOverflow, "/compact", false),
+            ("invalid_encrypted_content", InvalidHistory, "新对话", false),
+            ("invalid_api_key", Auth, "API 密钥", false),
+            (
+                "SQLITE_BUSY: database is locked",
+                DatabaseLocked,
+                "重试",
+                true,
+            ),
+            (
+                "--dangerously-skip-permissions cannot be used with root/sudo privileges",
+                RootPermissionMode,
+                "普通用户",
+                false,
+            ),
+            (
+                "403 forbidden: not logged in to this org",
+                PermissionDenied,
+                "访问权限",
+                false,
+            ),
+        ] {
+            let classified = classify(raw, None, "", "opencode");
+            assert_eq!(classified.kind, expected_kind, "{raw}");
+            assert!(
+                classified.user_message.contains(hint),
+                "{}",
+                classified.user_message
+            );
+            assert_eq!(!is_non_retryable_error(raw, "opencode"), retryable, "{raw}");
+            assert!(!classified.user_message.contains("/login"));
+        }
+        let error = classify(
+            "provider.rate-limit: <none> <!DOCTYPE html><html><TITLE>Rate Limited</TITLE><body>gateway boilerplate</body></html>",
+            None, "", "opencode",
+        );
+        assert!(error.detail.contains("Rate Limited"));
+        assert!(error.detail.contains("无错误详情"));
+        assert!(!error.detail.contains("gateway boilerplate"));
+    }
+
+    #[test]
+    fn account_validation_preserves_the_action_url_from_raw_or_stderr() {
+        let url = "https://accounts.google.com/oauth/verify?code=example";
+        let diagnostic = format!("HTTP 403 Forbidden VALIDATION_REQUIRED {url}");
+        for (raw, stderr) in [
+            (diagnostic.as_str(), ""),
+            ("request failed", diagnostic.as_str()),
+        ] {
+            let raw = super::super::spawn::redact_stderr_secrets(raw);
+            let stderr = super::super::spawn::redact_stderr_secrets(stderr);
+            let error = classify(&raw, None, &stderr, "antigravity");
+            assert_eq!(error.kind, ExternalAgentErrorKind::Auth);
+            assert!(error.user_message.contains(url));
+            assert!(!error.detail.contains(url));
+        }
+        let incidental = "https://accounts.google.com/oauth/verify?code=unrelated";
+        for raw in [
+            format!("{incidental} later VALIDATION_REQUIRED"),
+            format!("VALIDATION_REQUIRED other URL: {incidental}"),
+        ] {
+            let error = classify(&raw, None, "", "antigravity");
+            assert!(!error.user_message.contains(incidental));
+            assert!(!error.detail.contains(incidental));
+        }
+    }
+
+    #[test]
+    fn http_status_context_excludes_incidental_numbers_and_codex_backoff_can_finish() {
+        use ExternalAgentErrorKind::*;
+        for raw in [
+            "cli.js:403:12",
+            "elapsed 429 ms",
+            "read 402 bytes",
+            "cli.js:529:3",
+        ] {
+            assert_eq!(classify(raw, None, "", "opencode").kind, Protocol, "{raw}");
+        }
+        for (raw, kind) in [
+            ("statusCode: 403", PermissionDenied),
+            ("error 529", Overloaded),
+            ("status_code: 429", Quota),
+            ("HTTP/1.1 402 Payment Required", Quota),
+            ("provider.rate_limit", Quota),
+        ] {
+            assert_eq!(classify(raw, None, "", "opencode").kind, kind, "{raw}");
+        }
+        for raw in [
+            "HTTP 429",
+            "rate limited",
+            "subscription_sharing_usage_unavailable",
+        ] {
+            assert!(!is_non_retryable_error(raw, "codex"), "{raw}");
+        }
+        let error = classify("request failed: <html><title>Provider unavailable</title><body>HTTP 403 forbidden</body></html>", None, "", "opencode");
+        assert_eq!(error.kind, Protocol);
+        assert!(!is_non_retryable_error(
+            "request failed: <html><body>HTTP 403 forbidden</body></html>",
+            "opencode"
+        ));
+        let error = classify(
+            "HTTP 429. RESETS AT 2026-12-12 10:30 UTC. Try again.",
+            None,
+            "",
+            "codex",
+        );
+        assert!(error.user_message.contains("2026-12-12 10:30 UTC）"));
+    }
+
+    #[test]
     fn codex_usage_and_window_errors_are_not_retried() {
         assert!(is_non_retryable_error("UsageLimitExceeded: quota", "codex"));
         assert!(is_non_retryable_error(
@@ -670,5 +1148,37 @@ mod tests {
         assert!(classify("no capacity [flexUnavailable]", None, "", "codex")
             .user_message
             .contains("Flex"));
+    }
+
+    #[test]
+    fn classify_with_delivery_marks_unsent_pre_dispatch_failures() {
+        let timeout = classify_with_delivery(
+            "session/load: ACP handshake timeout",
+            None,
+            "",
+            "antigravity",
+            false,
+        );
+        assert_eq!(timeout.kind, ExternalAgentErrorKind::Timeout);
+        assert!(timeout.user_message.contains("本轮消息尚未发出"));
+
+        let exited = classify_with_delivery("spawn exited", Some(1), "", "codex", false);
+        assert_eq!(exited.kind, ExternalAgentErrorKind::Exited);
+        assert!(exited.user_message.contains("本轮消息尚未发出"));
+
+        let auth = classify_with_delivery("Authentication required", None, "", "claude", false);
+        assert_eq!(auth.kind, ExternalAgentErrorKind::Auth);
+        assert!(auth.user_message.contains("本轮消息尚未发出"));
+        assert!(auth.user_message.contains("claude /login"));
+
+        let config = classify_with_delivery(
+            "external CLI launch configuration changed",
+            None,
+            "",
+            "antigravity",
+            false,
+        );
+        assert_eq!(config.kind, ExternalAgentErrorKind::Configuration);
+        assert_eq!(config.user_message.matches("尚未发").count(), 1);
     }
 }

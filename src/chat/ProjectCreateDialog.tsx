@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
-import { open } from '@tauri-apps/plugin-dialog'
+import { open } from '../api/environmentDialog'
 import { ArrowLeft, CornerDownLeft, FolderOpen, FolderPlus, Github, MessagesSquare, Search, X, type LucideIcon } from 'lucide-react'
 import { Button, IconButton } from '../components/Button'
 import { FolderIcon } from '../components/FileIcon'

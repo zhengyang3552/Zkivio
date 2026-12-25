@@ -1,5 +1,6 @@
 use std::{collections::HashMap, time::Duration};
 
+use crate::host::AppHandle;
 use axum::{
     body::{to_bytes, Body},
     http::{Method, Request, StatusCode},
@@ -10,7 +11,6 @@ use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tauri::AppHandle;
 
 use crate::{
     automation::workflow,
@@ -193,13 +193,13 @@ struct HookPayload {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+    use crate::host::Manager;
     use crate::{
         chat::{orchestration::credential_grant, orchestration_queue::OrchestrationQueue},
         external_agents::run::regression_tests::{
             conversation, isolated_peer_test, run_peer, with_acp_peer,
         },
     };
-    use tauri::Manager;
 
     #[test]
     fn workflow_webhook_posts_are_idempotent_and_bound_to_the_approved_definition() {

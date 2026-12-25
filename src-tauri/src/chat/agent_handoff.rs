@@ -1,4 +1,4 @@
-use tauri::{AppHandle, Manager};
+use crate::host::{AppHandle, Manager};
 
 use super::types::{
     AgentHandoff, AgentIdentity, AgentProvider, AgentRuntimeConfig, Conversation,

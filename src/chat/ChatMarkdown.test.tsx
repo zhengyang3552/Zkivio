@@ -16,6 +16,34 @@ describe('ChatMarkdown settled cache', () => {
     render(<ChatMarkdown content={content} />)
     expect(settledMarkdownCacheSize()).toBe(1)
   })
+
+  it('preserves literal source and trailing blank lines in long fenced code blocks', async () => {
+    const line = '\tconst sample = "<em>literal &amp; text</em>" // **code**'
+    const source = Array.from({ length: 24 }, () => line).join('\n') + '\n'
+    const content = ['```ts', source, '```', '', '```ts title=example', source, '```'].join('\n')
+    const { container } = render(<ChatMarkdown content={content} />)
+    await waitFor(() => expect(container.querySelectorAll('figure pre code span').length).toBeGreaterThan(0))
+    const blocks = [...container.querySelectorAll('figure pre code')]
+    expect(blocks.map(block => block.textContent)).toEqual([source, source])
+    expect(container.querySelector('figure em')).toBeNull()
+  })
+
+  it('keeps nested list blocks and email autolinks on the full parser while accelerating flat inline blocks', () => {
+    const content = [
+      '- **关键约束**：复用 `Virtualizer` 测高快照。',
+      '',
+      '- ## Nested heading inside list',
+      '',
+      '- 1. Nested ordered item',
+      '',
+      'Contact team@example.com for details.',
+    ].join('\n')
+    const { container } = render(<ChatMarkdown content={content} />)
+    expect(container.querySelector('ul li h2')?.textContent).toBe('Nested heading inside list')
+    expect(container.querySelector('ul li ol li')?.textContent).toBe('Nested ordered item')
+    expect(container.querySelector('a[href="mailto:team@example.com"]')?.textContent).toBe('team@example.com')
+    expect(container.querySelector('[data-streamdown="strong"]')?.textContent).toBe('关键约束')
+  })
 })
 
 // 回归测试：ChatMarkdown 因 props 变化（如 artifacts/citations 换引用）重渲时，公式节点
@@ -237,6 +265,32 @@ describe('ChatMarkdown 行内统一对象（Bot、本地文件、命令与技能
       unsubscribe()
       clearComposerPluginsLocal()
       setBotsSnapshotLocal({ bots: [] })
+    }
+  })
+
+  it('renders Codex file citations, sandbox:/ links, and follow-up chips interactively', () => {
+    const dockPreview = vi.fn()
+    const onSendPrompt = vi.fn()
+    const unsubscribe = onDockPreviewRequest(dockPreview)
+    try {
+      const { getByRole } = render(
+        <ChatMarkdown
+          conversationId="conv_codex"
+          onSendPrompt={onSendPrompt}
+          content={[
+            'Inspect :codex-file-citation{path="sandbox:/repo/src/app.ts" line_range_start=42 line_range_end=50} now.',
+            '',
+            ':codex-followup[Run tests]{prompt="Run cargo test"}',
+          ].join('\n')}
+        />,
+      )
+      fireEvent.click(getByRole('link', { name: /app\.ts:42-50/ }))
+      expect(dockPreview).toHaveBeenCalledWith('/repo/src/app.ts', { line: 42, conversationId: 'conv_codex' })
+
+      fireEvent.click(getByRole('button', { name: 'Run tests' }))
+      expect(onSendPrompt).toHaveBeenCalledWith('Run cargo test')
+    } finally {
+      unsubscribe()
     }
   })
 })

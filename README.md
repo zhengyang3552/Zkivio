@@ -13,7 +13,7 @@
 [![Downloads](https://img.shields.io/github/downloads/ZMGID/kivio/total?style=flat-square&color=0ea5e9)](https://github.com/ZMGID/kivio/releases/latest)
 [![License](https://img.shields.io/badge/license-GPL--3.0-2563eb?style=flat-square)](LICENSE)
 
-**简体中文** · [English](README.en.md) · [发行说明](docs/releases/v4.0.7.md) · [更新日志](https://github.com/ZMGID/kivio/releases)
+**简体中文** · [English](README.en.md) · [发行说明](docs/releases/v4.0.8.md) · [更新日志](https://github.com/ZMGID/kivio/releases)
 
 [下载安装](#下载与安装) · [本地 CLI 编排](#1-本地多-cli-接入与跨代理编排) · [Rust 引擎实测](#2-纯-rust-内置-agent-与轻量控制) · [翻译与 Lens](#3-屏幕级工具翻译ocr-与-lens) · [默认热键](#默认热键) · [开发指南](#本地开发) · QQ 群 **1104450740**
 
@@ -118,6 +118,7 @@
 </tr>
 </table>
 
+- **数字员工（Bots）与多平台消息渠道（IM）** — 为专项角色创建拥有独立家目录、长期记忆与事项看板的数字员工，并可在「设置 → 消息渠道」一键挂载 **13 大免公网 IP 平台**（飞书 / 企业微信 / 个人微信 / QQ 官方 & OneBot 个人号 / Telegram / 钉钉 / Discord / Slack / KOOK / Mattermost / Matrix / macOS iMessage），支持扫码接入、智能私聊/群聊路由、实时分段气泡、本地文转图、语音转文字、群聊上下文与 IM 侧远程审批（详见 [消息渠道说明](docs/im-channels.md)）。
 - **节点自动化与定时任务** — 侧栏「任务」同时提供类 n8n 的可视化 **自动化** 画布（串联触发器、可插拔槽位 Agent、HTTP、命令与条件分支）与按日历/Cron 向绑定对话投递消息的 **定时任务**。
 - **Kivio Study 论文精读** — 可按需启用的内置扩展，支持多级文献集、DOI 书目检索、自动隔离环境的 **PDF2zh** 论文双语对照翻译、带页码溯源问答与 Pandoc 多格式导出。
 - **完整知识与创作组件** — 内置本地知识库、Milkdown 富文本笔记、图像/视频生成媒体站、Skills 与 MCP 插件市场、12 套明暗主题及进程内原生绘制的墨墨桌宠。
@@ -162,6 +163,10 @@
 
 ---
 
+## 独立运行 Kivio
+
+服务器可通过 Rust 构建 `kivio up`，无需安装 Tauri 或启动图形界面。要带上网页和内置资源，在仓库根目录运行 `npm ci` 和 `npm run build:host`，再运行 `./src-tauri/target/host/kivio up`。默认只监听本机。参见[部署、数据目录与验收](docs/design/kivio-platform/standalone-host.md)。
+
 ## 本地开发
 
 需要 Node.js `20.19+`、npm、Rust 工具链及 Tauri 2 平台依赖（macOS 另需 Swift 编译 OCR 助手）：
@@ -180,7 +185,7 @@ cargo test --manifest-path src-tauri/Cargo.toml   # Windows 用 powershell -File
 
 - **开发环境隔离**：`Kivio Dev` 使用 `com.zmair.kivio.dev` 独立数据目录、技能目录与端口，不会覆盖正式版 `com.zmair.kivio` 数据（请勿在两个版本同时续聊同一条外部 CLI 原生会话）。修改 `chat-protocol` 后请执行 `npm run protocol:generate && npm run protocol:check`；模型资料库由 [`kivio-models`](https://github.com/ZMGID/kivio-models) 维护。
 - **多 Worktree 共享 Rust 构建缓存（可选）**：频繁开多个 Git Worktree 并行开发导致 `src-tauri/target` 体积膨胀或重复编译时，可按需在本机选用第三方 Cargo 分支 [`huacnlee/cargo`](https://huacnlee.github.io/cargo/)（自动跨 worktree 共享依赖并按配额回收，非必需；CI 与正式发包仍使用官方 Cargo）。
-- **深入阅读**：[架构总览](docs/ARCHITECTURE.md) · [领域术语](CONTEXT.md) · [统一工程规范](docs/engineering-standards.md) · [Kivio Agent SDK](crates/kivio-agent-sdk/README.md) · [备份与恢复](docs/backup.md) · [无头测试探针](docs/chat-probe.md)
+- **深入阅读**：[架构总览](docs/ARCHITECTURE.md) · [领域术语](CONTEXT.md) · [统一工程规范](docs/engineering-standards.md) · [消息渠道（IM）](docs/im-channels.md) · [Kivio Agent SDK](crates/kivio-agent-sdk/README.md) · [备份与恢复](docs/backup.md) · [无头测试探针](docs/chat-probe.md)
 - **数据存储路径**：无需注册账号，数据保存在本机 `~/Library/Application Support/com.zmair.kivio`（macOS）或 `%APPDATA%\com.zmair.kivio`（Windows）。
 - **导入的原生会话为何固定原 CLI 续聊**：导入仅生成本地展示快照并建立会话绑定，历史真身仍由原 CLI 维护（见 [ADR-0001](docs/adr/0001-imported-cli-conversations-stay-on-their-cli.md)、[ADR-0002](docs/adr/0002-imported-history-is-a-snapshot.md)）。
 

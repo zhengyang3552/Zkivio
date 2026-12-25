@@ -12,6 +12,8 @@ import { mockIPC } from '@tauri-apps/api/mocks'
 import { AppNoticeHost } from '../components/AppNotice'
 import { dismissNotice, getNotices } from '../components/appNoticeStore'
 import { Sidebar, type SidebarProps } from './Sidebar'
+import { getSharedEnvironmentRegistry, normalizeShellSnapshot } from '../environment-runtime/public/index'
+import * as sidebarDevices from './useSidebarDevices'
 import type { ChatProject, Conversation, ConversationListItem } from './types'
 
 vi.mock('../api/settingsCache', () => ({
@@ -348,13 +350,13 @@ describe('Sidebar delegated conversations', () => {
     expect(screen.getByRole('button', { name: ordinary.title })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: child.title })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: running.title })).not.toBeInTheDocument()
-    expect(await screen.findByRole('status', { name: 'Waiting for subtasks' })).toBeVisible()
-    expect(row).toHaveAccessibleDescription('Waiting for subtasks')
-    expect(screen.getByRole('button', { name: ordinary.title })).not.toHaveAccessibleDescription('Waiting for subtasks')
+    expect(await screen.findByRole('status', { name: 'Waiting' })).toBeVisible()
+    expect(row).toHaveAccessibleDescription('Waiting')
+    expect(screen.getByRole('button', { name: ordinary.title })).not.toHaveAccessibleDescription('Waiting')
     await act(() => emit('chat-delegation-changed', []))
-    expect(screen.queryByRole('status', { name: 'Waiting for subtasks' })).toBeNull()
+    expect(screen.queryByRole('status', { name: 'Waiting' })).toBeNull()
     await act(() => emit('chat-delegation-changed', [child.id]))
-    expect(row).toHaveAccessibleDescription('Waiting for subtasks')
+    expect(row).toHaveAccessibleDescription('Waiting')
     pane.rerender(sidebar(new Set([parent.id])))
     expect(screen.getByRole('status', { name: 'Generating' })).toBeVisible()
     pane.rerender(sidebar(new Set([parent.id]), new Map([[parent.id, 'approval']])))
@@ -858,6 +860,48 @@ describe('Sidebar view choice', () => {
     }
     return { props, projectChat, setChat, looseChat, set }
   }
+
+  it.each([0, 1])('routes duplicate IDs to their owner and keeps Studio at device index %i', async index => {
+    const user = userEvent.setup()
+    const { props, projectChat } = setup()
+    const navigate = vi.fn()
+    const hosts = ['Local', 'Studio'].map(label => ({
+      target: { kind: 'KivioLink' as const, environmentId: label, label }, enabled: true, profile: null,
+    }))
+    if (index === 0) hosts.reverse()
+    const runtime = { ...getSharedEnvironmentRegistry().getSnapshot(), defaultEnvironmentId: 'Local', entries: hosts }
+    const devices = [{
+      environmentId: 'Studio', label: 'Studio', ready: true, online: true,
+      loading: false, partial: false, tasks: [], pending: [],
+      snapshot: normalizeShellSnapshot({
+        projects: [{ id: project1.id, name: project1.name }],
+        threads: [{ id: projectChat.id, projectId: project1.id, title: '远端对话', updatedAt: 1 }],
+      }),
+    }]
+    vi.spyOn(sidebarDevices, 'useSidebarDevices').mockReturnValue({ runtime, owner: 'Local', hosts, catalog: devices, devices, refresh: vi.fn() })
+    render(<Sidebar {...props} onNavigateDevice={navigate} />)
+    expect(screen.queryByLabelText('侧栏设备范围')).toBeNull()
+    await user.click(await screen.findByRole('button', { name: '项目', current: false }))
+    await screen.findByText(projectChat.title)
+    expect(screen.getAllByText(project1.name)).toHaveLength(2)
+    const studio = screen.getByRole('button', { name: /项目1 Studio/ })
+    expect(studio).toContainElement(screen.getAllByText(project1.name)[index])
+    await user.click(studio)
+    expect(navigate).toHaveBeenCalledWith(expect.objectContaining({ environmentId: 'Studio', kind: 'project', id: project1.id }))
+    await user.click(screen.getByText('远端对话'))
+    expect(navigate).toHaveBeenCalledWith({ environmentId: 'Studio', kind: 'conversation', id: projectChat.id })
+    expect(props.onSelectProject).not.toHaveBeenCalled()
+    expect(props.onSelectConversation).not.toHaveBeenCalled()
+    await user.click(screen.getByText(projectChat.title))
+    expect(props.onSelectConversation).toHaveBeenCalledOnce()
+    expect(navigate).toHaveBeenCalledTimes(2)
+    await user.click(screen.getByRole('button', { name: '最近' }))
+    await toggleView(user, '切换为扁平视图')
+    await user.click(screen.getByRole('button', { name: '筛选对话归属' }))
+    await user.click(await screen.findByTitle('项目1 · Studio'))
+    expect(navigate).toHaveBeenLastCalledWith({ kind: 'project', id: project1.id, environmentId: 'Studio' })
+    expect(props.onSelectProject).not.toHaveBeenCalled()
+  })
 
   async function toggleView(user: ReturnType<typeof userEvent.setup>, name: string) {
     await user.click(await screen.findByRole('button', { name: '对话列表操作' }))

@@ -64,12 +64,36 @@ _Avoid_: 清除对话、删除上下文、reset context、new chat
 对最后一轮同一条用户问题再请另一个模型作答。已有回答保留，新回答进入多答组；续聊默认用新回答。仅内置运行时（Kivio Agent / Kivio Chat），规划模式不可用。
 _Avoid_: 切换模型、重新生成、@模型
 
+**旁路提问（Side Ask）**：
+在右侧边栏打开的临时追问面板（macOS `⌘E` / Windows `Ctrl+E`，或划词浮动胶囊触发），可附带当前对话的只读上下文与划词引用，独立流式作答而不污染主对话的持久化消息历史，支持一键将结论摘要带回主输入框。旁路会话仅驻留内存（不落盘、不纳入备份），后端活动流由 `SideAskState` 统一管理取消句柄。Bot 页面右侧边栏默认不展示旁路提问标签，但仍支持按需唤起并返回。
+_Avoid_: 子对话、分叉对话、主对话追问
+
+### 远程网页访问
+
+**远程网页控制面（Remote Web）**：
+由宿主机内置 `remote_web::RemoteWebGateway` 可选开启的本机 HTTP/WebSocket 网关（默认回环 `127.0.0.1:3773`，支持局域网 / Tailscale / SSH 隧道访问与移动端 PWA 界面）。HTTPS 和浏览器认可的本机安全上下文使用设备密钥和 DPoP 进行直连授权。局域网 HTTP 网页只向同源宿主提交 5 分钟一次性配对码，通过 `HttpOnly; SameSite=Strict` 会话 Cookie 维持登录。宿主的 Remote Web 认证文件保存在应用数据目录 `remote_web/auth.json`（`0700`/`0600` 原子写入，不入库、不纳入备份、严禁系统钥匙串）。远端复用桌面 React 前端与 Tauri 协议桥，但受宿主机安全边界约束：静态资产仅按白名单开放媒体/附件子目录（显式排除 `external-cli-providers/` 与凭据/配置/SQLite），禁止远端修改项目根目录、调用 MCP 探针、改动 hooks/stdio MCP/工作目录设置、编写或测试宿主命令/文件/剪贴板自动化节点以及修改定时任务 Shell 预检。独立宿主 `kivio up` 可直接处理远程 RPC，无需启动桌面窗口。
+
+**Kivio Mobile**：
+独立的手机控制端，通过同账号 Kivio Link 或可信 HTTPS 直连已授权宿主。项目、Bot、对话和任务归属执行环境，连接线路和授权主体各自独立。写操作在原环境和原授权主体下按命令编号核对。原生提醒可在双方支持时单独续租，提醒授权不授予远程操作权。详见[手机端接入约定](docs/prd/mobile/04-integration-handoff.md)。
+
+**多设备工作台**
+用户通过[多设备工作台](docs/design/kivio-platform/multi-device-workbench.md)查看已授权设备的项目、Bot、最近对话、待处理事项和定时任务。每个实体的地址包含所属环境、类型和本地 ID。切换视图或更换连接线路不改变执行归属。已建立完全访问的持久宿主连接后，符合权限的 Bot 可通过 `bot_send` 自行发现、询问和委派对端 Bot，答复自动唤醒发起话题。工作台保留手动转交，默认自动回传，也可按次选择先确认。
+_Avoid_: 云端 Web 版、远程 SSH 终端
+
 ### 侧栏分组
 
 **Bot（数字员工）**：
-侧栏一级「Bots」分区中拥有独立家目录（`<appDataDir>/bots/<slug>/`）、长期灵魂（`SOUL.md`）、受守卫长期记忆（`MEMORY.md` + `memory/`）与交付事项看板（`Items`）的持久协作实体。一条对话的 `bot_id` 与 `project_id`、`set_id` 三者严格互斥；Bot 的主对话（Home Chat，常驻禁止直接删除或归档）与子话题对话只归属该 Bot，不进入普通「最近」列表。底层大脑可跟随聊天默认、固定为内置运行时，或绑定本机外部 CLI 代理，切换大脑时家目录文件、专属技能与事项看板保持不变。普通 Agent 对话、接入 `Kivio-server` 的本地 CLI、语音编排与已有顶层 Bot 均可通过按需工具 `bot_send` 查看内置模板（`templates`）并直接新建 Bot（`create`）；子代理、受委派子对话、定时轮次与只读模式禁止创建。附带初始任务创建时自动跳过首轮破冰问候、写入 `SOUL.md` 并将任务投递给新 Bot 立即执行；未附带任务时保留首轮破冰问候。Bot 既可直接在家目录完成日常检索、脚本计算、文件读写与页面回复，也可对已登记项目代码或耗时任务委派子代理并关联事项跟进（事项支持关联 `delegation`、`schedule`、`automation`、`url`、`file`；关联定时任务或画布自动化完结时自动唤醒 `waiting` 事项），还可在自动化画布的 `action.agent` 节点中作为运行身份无头执行步骤。每个 Bot 独立持有记忆，默认仅只读继承全局 L1 个人偏好，不反向改写全局记忆，并预留单个外部渠道连接器槽位。
+侧栏一级「Bots」分区中拥有独立家目录（`<appDataDir>/bots/<slug>/`，含默认 `memory/`、`skills/`、`references/` 与 `inbox/` 目录）、长期灵魂（`SOUL.md`）、受守卫长期记忆（`MEMORY.md` + `memory/`）、家目录专属技能（`skills/<id>/SKILL.md`，仅该 Bot 独享并按需读取，文件变更时自动热刷新会话技能目录与托管 `AGENTS.md`）、可选关联知识库（`knowledgeBaseIds`）与交付事项看板（`Items`）的持久协作实体。文件归属遵循「家目录 · 项目 · 通用临时工作空间」三方边界：支撑该 Bot 跨任务长期复用的专属参考资料、持续积累库、自用脚本与模板自包含在家目录（如 `references/`）内，严禁在 `SOUL.md`、`MEMORY.md` 或定时任务中依赖通用聊天工作空间路径；具体业务项目的代码与文档留在原项目目录；一次性外部草稿与临时测试产物不囤入家目录。一条对话的 `bot_id` 与 `project_id`、`set_id` 三者严格互斥；Bot 的主对话（Home Chat，常驻禁止直接删除或归档）与子话题对话只归属该 Bot，不进入普通「最近」列表。底层大脑可跟随聊天默认、固定为内置运行时，或绑定本机外部 CLI 代理，切换大脑时家目录文件、专属技能、关联知识库与事项看板保持不变。挂载知识库后，主对话、子话题、子代理与画布自动化无头执行自动开放知识库检索工具（内置运行时 `knowledge_search` / 外部 CLI 经 `Kivio-server` 调用 `kivio_knowledge_search`），并在常驻提示词中向 Bot 告知已挂载知识库的名称、ID 与文档计数。普通 Agent 对话、接入 `Kivio-server` 的本地 CLI、语音编排与已有顶层 Bot 均可通过按需工具 `bot_send` 查看内置模板（`templates`）并直接新建 Bot（`create`，可选附带 `knowledge_base_ids` 挂载知识库）；子代理、受委派子对话、定时轮次与只读模式禁止创建。附带初始任务创建时自动跳过首轮破冰问候、写入 `SOUL.md` 并将任务投递给新 Bot 立即执行；未附带任务时保留首轮破冰问候。Bot 既可直接在家目录完成日常检索、脚本计算、文件读写与页面回复，也可对已登记项目代码或耗时任务委派子代理并关联事项跟进（事项支持关联 `delegation`、`schedule`、`automation`、`url`、`file`；关联定时任务或画布自动化完结时自动唤醒 `waiting` 事项），还可在自动化画布的 `action.agent` 节点中作为运行身份无头执行步骤。每个 Bot 独立持有记忆，默认仅只读继承全局 L1 个人偏好，不反向改写全局记忆，并可挂载多个外部消息渠道连接器（通过全局消息渠道池统一管理状态与凭据，支持 1 Bot ↔ N 渠道）。
 同一用户的两个 Bot 共享一份私聊记录。每次提问或移交开启一次往来，回复引用具体原话，并沿该次往来返回原话题。双方继续用各自的执行会话和工具权限。
 _Avoid_: 把 Bot 等同于无状态「助手」或无目录对话「集」
+
+**消息渠道（IM）**：
+面向 Bot 的全局即时通讯接入网关，领域负责人为 `src-tauri/src/im/`，全部 13 大平台均采用免公网 IP 纯出站或本机直连：飞书/Lark（Protobuf WSS、流式卡片、`Typing` 表情、引用拉取与一键扫码建应用）、企业微信（智能机器人 WSS 原生流式与主动回退）、个人微信（腾讯 iLink 扫码登录、长轮询、`ref_msg` 引用与 CDN AES-128-ECB 双向媒体）、QQ（官方 Bot API v2 WSS、一键扫码 AES-256-GCM 解密、原生 Markdown 自动降级缓存、私聊原生流式与出站媒体）、Telegram（长轮询、代理、`sendMessageDraft` 流式草稿、内联引用与 `✍️` 表情）、钉钉（Stream Mode WSS、`sessionWebhook`/OpenAPI 回复与媒体收发）、Discord（Gateway v10 WSS、引用、附件、`typing` 与 `🤔` 表情）、Slack（Socket Mode WSS、`chat.update` 流式编辑、Thread 与 Block Kit 审批按钮）、QQ 个人号（OneBot v11 正向 WS、CQ/消息段解析、`get_msg` 引用与传图）、KOOK（Gateway v3 WSS、KMarkdown、引用与媒体）、Mattermost（WS v4、`root_id` 话题与文件）、Matrix（Client-Server v3 `/sync`、`m.mentions` 与 MXC 媒体）以及 macOS iMessage（只读 `chat.db` 轮询、`attributedBody` 解码与安全 `osascript` 发送）。
+
+每条渠道归属一个 Bot，一个 Bot 可以挂载多个渠道。智能会话路由（`smart`）默认将私聊汇入 Bot 主对话，并为每个群聊建立独立子话题。渠道支持 IM 聊天口吻优化、实时边生成边分段气泡（含句末句号轻清洗）、连发消息防抖合并（默认 1.5 秒，斜杠指令即时生效）、复用本地无头浏览器的浅色卡片文转图（T2I，弱渲染/长文自动转图并可无感回退纯文本）、入站语音自动转文字（STT）、耗时工具进度提示、引用消息解析、群聊背景记忆滑动窗口（Group ICL）、30 秒空 `@` 等待续接、唤醒前缀、忽略 `@全体成员`、每会话滑动窗口限流与发件人黑名单。
+
+渠道配置统一存放在 `im.sqlite`。凭据密钥仅保存于本机应用私有目录（`im/credentials/*.json`，Unix 下目录 `0700`、文件 `0600`，不写库且不触发系统钥匙串弹窗），唯一身份指纹防止同一凭证重复连接。「设置 → 消息渠道」（`#chat/settings?tab=im`）与 Bot 设置内联区共用后端状态。渠道提供实时状态灯、陌生人 6 位配对码审批、安全围栏、`NO_REPLY` 静默抑制、入站附件落盘、IM 侧工具审批（按钮或 `/approve`、`/always`、`/deny`）以及定时任务与 NeedsYou 事项主动推送。
+_Avoid_: 使用系统钥匙串（macOS Keychain / Windows 凭据管理器 / Rust `keyring`）保存凭据；在每个 Bot 记录中分散保存多份互不感知的 IM 凭据或将 Secret 写入业务 SQLite / 明文共享配置
 
 **集**：
 助手之上的人设分组，不带根目录；持有自己的系统提示词和默认助手。一条对话要么属于一个集，要么属于一个项目（或一个 Bot），三者互斥。
@@ -94,7 +118,7 @@ _Avoid_: 置顶、锁定、手动排序对话
 ### 定时与自动化
 
 **定时任务**：
-按计划（一次 / 每天 / 每周 / 每月 / 每隔 N 分钟 / 每年 / Cron）或本机 Webhook 回调把一段提示词当作用户消息发进**一条绑定的对话**。保存时选一条已有对话，或当场新建一条（标题为任务名）并绑定；之后每次运行都发到这条对话（原绑定对话被删除后，允许在编辑器中重新绑定或新建替代对话）。对话里由模型创建的定时任务绑定当前对话。目标对话正在回复时排队，等它结束再发；支持按单次运行取消排队/预检或中断正在进行的回复；编辑、暂停或删除任务会撤销尚未开始发送的排队运行，已开始发送的回复继续完成。支持按任务配置漏跑宽限期（默认 30 分钟，旧任务缺省 5 分钟）与仅对定时触发执行的 Shell 前置预检命令（退出码 0 才唤醒 AI，非 0/超时跳过）；连续相同的超时/预检跳过记录自动折叠为单条计数。Webhook 回调地址基于 `Kivio-server` 回环服务按需生成、轮换与吊销，提示词显式使用 `{{body}}`/`{{body.path}}`/`{{headers.*}}`/`{{query.*}}`/`{{request}}` 时以随机隔离标签安全注入请求数据。每次运行的绑定与提示词来自同一份任务定义，运行完成后记录回复摘要（8 KB 上限）与当轮 Token/费用汇总；旧运行结果不能停用修改后的任务，删除后的迟到结果不能重建运行记录。只有实际定时轮次限制递归创建/修改任务，排队不限制当前用户轮次。绑定的对话被删除后任务停用。Bot 主对话由系统重建时，原来绑定到主页的任务会迁移到新主页，并保留原有的启用状态和调度。日历计划遇到夏令时不存在的时刻跳过当次，仍继续寻找下一有效日期。与自动化是两套独立的东西。
+按计划（一次 / 每天 / 每周 / 每月 / 每隔 N 分钟 / 每年 / Cron）、本地文件变更监听（`FileWatch`）或本机 Webhook 回调把一段提示词当作用户消息发进**一条绑定的对话**。保存时选一条已有对话，或当场新建一条（标题为任务名）并绑定；之后每次运行都发到这条对话（原绑定对话被删除后，允许在编辑器中重新绑定或新建替代对话）。对话里由模型创建的定时任务绑定当前对话。目标对话正在回复时排队，等它结束再发；支持按单次运行取消排队/预检或中断正在进行的回复；编辑、暂停或删除任务会撤销尚未开始发送的排队运行，已开始发送的回复继续完成。支持按任务配置漏跑宽限期（默认 30 分钟，旧任务缺省 5 分钟）与对定时/文件变更触发执行的 Shell 前置预检命令（退出码 0 才唤醒 AI，非 0/超时跳过）；文件变更监听采用操作系统原生通知（自动忽略 `.git`、`node_modules`、临时文件及 Bot 家目录内部记忆文件，支持通配符过滤与防抖静默合并窗口，并以随机隔离标签注入 `{{files}}` / `{{watch_path}}` 变更路径）；Webhook 回调地址基于 `Kivio-server` 回环服务按需生成、轮换与吊销，支持配置唤醒前事件过滤器（匹配 `body` JSON 路径、`headers.*` 或 `query.*`，未命中请求零 Token 静默跳过且不消耗 60 秒限流冷却），提示词显式使用 `{{body}}`/`{{body.path}}`/`{{headers.*}}`/`{{query.*}}`/`{{request}}` 时以随机隔离标签安全注入请求数据；连续相同的超时、预检或前置过滤跳过记录自动折叠为单条计数。每次运行的绑定与提示词来自同一份任务定义，运行完成后记录回复摘要（8 KB 上限）与当轮 Token/费用汇总；旧运行结果不能停用修改后的任务，删除后的迟到结果不能重建运行记录。只有实际定时轮次限制递归创建/修改任务，排队不限制当前用户轮次。绑定的对话被删除后任务停用。Bot 主对话由系统重建时，原来绑定到主页的任务会迁移到新主页，并保留原有的启用状态和调度。日历计划遇到夏令时不存在的时刻跳过当次，仍继续寻找下一有效日期。与自动化是两套独立的东西。
 新建任务对话可以沿用默认代理，也可以选择 Kivio Agent、Kivio Chat 或已启用且可用的 CLI。选定项目后，编辑器从该项目探测 CLI 的模型。运行时、模型和权限保存在对话中。任务绑定已有对话时沿用它当前的配置。CLI 报错或回复被中断时，任务历史分别记为失败或中断。
 在接入 Kivio-server 的本地 CLI 对话中，用户可以直接要求安排未来的工作。仅要求安排时，模型用 `schedule` 将提示词保存到当前对话，到点再执行。每日任务省略时刻时采用本地 09:00。成功回执可直接进入对应定时任务详情页并提供快捷运行，任务卡片与详情页均可返回绑定对话。
 _Avoid_: 自动化、cron job、定时触发器、每次新建对话
@@ -114,14 +138,14 @@ Kivio 向外部 CLI 代理和 Codex 语音编排提供工具的统一本机 MCP 
 服务通过 `serverInfo.icons` 声明应用标志的透明 PNG。Kivio 作为 MCP 客户端时，在 MCP 列表自动显示服务声明的图标，按明暗主题选择，缺失或加载失败回退默认 MCP 图标。传输与图标校验规则仍以工程规范为准。
 _Avoid_: 将聊天 MCP 和语音 MCP 命名为两个长期独立的 Kivio 服务
 
-**编排子对话**：通过 Kivio-server 或内置运行时创建的独立聊天对话，可在侧栏打开。本地 CLI 与 Kivio Agent 均可调用 `orchestrator_capabilities` 或 `kivio_thread_list`（传入 `{"view":"agents"}`）查看可选代理（含已启用配置提供商的 `kivio` 及已安装的本地 CLI），再向 `delegate_task` 传入 `agent` 和 `task`。省略 `agent` 时沿用当前运行时。子对话继承工作区，按目标代理的权限模式运行。目标无法继承当前权限时，由用户确认这条子对话的权限。子对话可在配置的委派深度内继续派工，默认允许两层。任务 ID 对应首条消息，用 `task_status` 读取这条消息的执行结果。
+**编排子对话**：通过 Kivio-server 或内置运行时创建的独立聊天对话，可在侧栏打开。本地 CLI 与 Kivio Agent 均可调用 `orchestrator_capabilities` 或 `kivio_thread_list`（传入 `{"view":"agents"}`）查看可选代理（含已启用配置提供商的 `kivio` 及已安装的本地 CLI），再向 `delegate_task` 传入 `agent` 和 `task`。省略 `agent` 时沿用当前运行时。子对话默认继承工作区（显式指定已登记项目或工作树时保存独立工作区授权），按目标代理的权限模式运行；本机 Kivio-server 委派与相关工具调用在任意权限档位下均自动放行，不弹出确认卡。子对话可在配置的委派深度内继续派工，默认允许两层。各对话可在同一 Bot 隔离边界内通过 `kivio_thread_list`、`kivio_thread_search`、`kivio_thread_read`、`kivio_thread_wait` 与 `kivio_pending_request(list|read)` 全向发现与读取父子、兄弟及同工作区对话（暴露 `current_thread_id`、`parent_thread_id`、`relationship_to_parent`、`waiting_for_input` 与 `pending_question_ids`），并在不越过调用方运行时权限与工作区天花板的前提下，通过 `kivio_thread_send`、`kivio_thread_interrupt`、`kivio_pending_request(respond)` 等对可达目标对话执行全向消息投递、运行中引导（steer）与提问代答；非直属父发子消息自动附带发送方线程归属标头与 `sender_thread_id`。异步子对话在运行中发起公开用户提问时响应式唤醒父对话（活跃轮次内确认投递 steer，否则进入优先唤醒队列，提问已解或任务结束时自动消解过期唤醒），并在完成时按父对话合并多任务完成唤醒、内联最多 16 KB 的校验结构化输出与最终回复正文（超出上限或已截断时回退 `task_status` 读取）；父对话对已结项委派子对话继续发送新轮次会自动延续为新一轮委派并再次唤醒。
 
-**编排消息队列**：聊天 CLI 和语音编排提交的待发送文本，按目标对话持久化。待发项支持读取、编辑、取消和排序。聊天发送入口取得空闲预留后领取下一项，已领取的项保留同一消息 ID。用户在编辑器里的窗口内队列由编辑器管理。
+**编排消息队列**：聊天 CLI、内置运行时和语音编排提交的待发送文本，按目标对话持久化。待发项支持读取、编辑、取消、重排与提升为运行中引导（`promote_to_steer`），提问阻塞中的轮次拒绝盲目 steer 并引导先处理 `kivio_pending_request`。子代理提问唤醒享有优先出队通道。聊天发送入口取得空闲预留后领取下一项，已领取的项保留同一消息 ID。用户在编辑器里的窗口内队列由编辑器管理。
 
 ### 页面回复
 
 **页面回复**：
-代理用 `html_render` 发布一个自包含 HTML 页面（图表、表格、示意图、界面草图），页面无边框地显示在对话时间线里、回复正文上方，自动适配高度，跟随应用主题（T3 同名变量 `--background`、`--foreground`、`--card`、`--border`、`--chart-1..6`、`--radius` 等），悬停提供全屏与在浏览器打开。页面脚本可在用户点击事件中调用 `window.sendPrompt(text)`（或 `window.kivio.sendPrompt(text)`）将后续意图回传给当前对话；流式输出的 ` ```html ` 代码块支持按需开启单 iframe 增量 DOM diff 实时预览。`html_preview` 先在无头浏览器里按回复栏宽度（默认 728px）截图，返回截图、内容高度与控制台输出供自查，并支持通过可选 `guidelines` 参数按需返回分类设计规范（`html=""` 时不启动浏览器）。页面存为会话附件 `htmlrender-<uuid>.html`，随会话删除、分叉复制、未被引用时由附件回收清理；以沙箱、无同源、独立预览源加载。拒收 CSS 中的视口高度单位；本地图片只从会话工作目录与附件目录内联并校验文件头，单图 10 MiB、整页 25 MiB。截图优先使用系统 Edge/Chrome，没有时从官方 Chrome for Testing 下载一次到应用数据目录 `html-preview-browser/`；浏览器不可用不影响发布。内置运行时进程内直接调用。Claude、Codex、Pi、dsh 与本机 ACP 代理经 `Kivio-server` 调用，接入方式见[工程规范](docs/engineering-standards.md#kivio-server-统一提供本机-mcp-工具)。本机 Antigravity 通过 `tool_search` 和 `tool_call` 使用两个 HTML 工具。WSL 启动的代理仍可用 ```html 代码块预览。
+代理用 `html_render` 发布一个自包含 HTML 页面（图表、表格、示意图、界面草图；支持内联 `html` 或会话目录内绝对 `.html` 文件 `path`，免去微调时整页重传），页面无边框地显示在对话时间线里、回复正文上方，默认附带可覆盖的 `8px` 外留白并自动适配高度（`height` 可选，缺省 420px 占位后由 `ResizeObserver` 自适应至 20000px 上限），跟随应用主题（T3 同名变量 `--background`、`--foreground`、`--card`、`--border`、`--chart-1..6`、`--radius` 等），悬停提供全屏与在浏览器打开。页面脚本可在用户点击事件中调用 `window.sendPrompt(text)`（或 `window.kivio.sendPrompt(text)`）将后续意图回传给当前对话；流式输出的 ` ```html ` 代码块支持按需开启单 iframe 增量 DOM diff 实时预览。`html_preview` 供复杂图表/SVG/交互视图按需自查，同样支持 `html` 或 `.html` 文件 `path`，在无头浏览器里按回复栏宽度（默认 728px、截图高度上限 4000px）与当前应用外观的非透明画布底色截图，返回截图、内容高度以及控制台与资源加载报错（CDP `Log.entryAdded`），并支持通过可选 `guidelines` 参数按需返回分类设计规范（省略 `html`/`path` 时不启动浏览器）；同一对话连续未发布预览设有预算上限（2 次无错预览或 4 次总预览后跳过截屏直接提示发布，发布或闲置后重置），避免代理陷入无休止的像素微调循环。页面存为会话附件 `htmlrender-<uuid>.html`，随会话删除、分叉复制、未被引用时由附件回收清理；以沙箱、无同源、独立预览源加载。拒收 CSS 中的视口高度单位；本地 HTML 文件须位于会话允许目录且文件头为 `<!doctype html>`/`<html>`；本地图片只从会话工作目录与附件目录内联并校验文件头，单图 10 MiB、整页 25 MiB。截图优先使用系统 Edge/Chrome，没有时从官方 Chrome for Testing 下载一次到应用数据目录 `html-preview-browser/`；浏览器不可用不影响发布。内置运行时进程内直接调用。Claude、Codex、Pi、dsh 与本机 ACP 代理经 `Kivio-server` 调用，接入方式见[工程规范](docs/engineering-standards.md#kivio-server-统一提供本机-mcp-工具)。本机 Antigravity 通过 `tool_search` 和 `tool_call` 使用两个 HTML 工具。WSL 启动的代理仍可用 ```html 代码块预览。
 对于第三方 MCP Server 声明的 **MCP Apps（SEP-1865）** 交互界面：Kivio MCP 客户端在握手能力中声明 `io.modelcontextprotocol/ui`，保留工具 `_meta.ui.resourceUri` 与 `_meta.ui.visibility`（仅含 `app` 的工具对模型隐藏但允许同服务 UI 调用）。带 `ui://` 资源的工具完成调用后，宿主拉取 HTML 资源并按资源 `_meta.ui.csp` 收紧 CSP 在独立沙箱源中内联渲染，通过 JSON-RPC over `postMessage` 完成 `ui/initialize`、`tool-input` / `tool-result` 推送、主题同步、尺寸自适应、`ui/message` 回传对话及严格同服务的 `tools/call` 代理。
 _Avoid_: 网页卡片、artifact
 

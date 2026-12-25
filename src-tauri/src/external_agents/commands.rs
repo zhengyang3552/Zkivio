@@ -1,4 +1,4 @@
-use tauri::{AppHandle, Emitter, Manager};
+use crate::host::{AppHandle, Emitter, Manager};
 
 use crate::chat::types::AgentRuntimeConfig;
 use crate::external_agents::detection::{
@@ -34,10 +34,10 @@ fn save_availability_snapshot(state: &AppState, agents: &[DetectedAgent]) {
     }
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_detect_external_agents(
     app: AppHandle,
-    state: tauri::State<'_, AppState>,
+    state: crate::host::State<'_, AppState>,
     force_refresh: Option<bool>,
     conversation_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
@@ -116,7 +116,7 @@ async fn refresh_availability(app: &AppHandle, state: &AppState) -> Vec<Detected
 /// 后台重探可用性并广播结果。single-flight 锁用 `try_lock`：已经有人在探就直接算了，
 /// 那一轮探完自己会广播。
 fn spawn_availability_refresh(app: AppHandle) {
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         let state = app.state::<AppState>();
         let Some(_guard) = state.external_discovery().try_acquire_availability_probe() else {
             return;
@@ -126,7 +126,7 @@ fn spawn_availability_refresh(app: AppHandle) {
 }
 
 /// 解析 Pi 实际使用的 agent 目录（认 `PI_CODING_AGENT_DIR`）。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn chat_external_cli_pi_agent_dir() -> Option<String> {
     crate::external_agents::provider_profile::pi_agent_dir()
         .map(|path| path.to_string_lossy().into_owned())
@@ -134,9 +134,9 @@ pub fn chat_external_cli_pi_agent_dir() -> Option<String> {
 
 /// 供应商弹窗的「获取模型」：拿填好的 base_url + key 去中转站问模型列表。
 /// 只作建议用，拉不到就报错文案，不影响手填。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_external_cli_fetch_relay_models(
-    state: tauri::State<'_, AppState>,
+    state: crate::host::State<'_, AppState>,
     base_url: String,
     api_key: String,
 ) -> Result<Vec<String>, String> {
@@ -144,12 +144,12 @@ pub async fn chat_external_cli_fetch_relay_models(
 }
 
 /// 扫描本机 cc-switch 的库，列出可导入的供应商。只读，不写任何东西。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_external_cli_scan_cc_switch() -> Result<serde_json::Value, String> {
     let scan = crate::external_agents::cc_switch::scan()?;
     serde_json::to_value(scan).map_err(|e| e.to_string())
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_external_cli_import_cc_switch(
     selections: Vec<super::cc_switch::ImportSelection>,
 ) -> Result<Vec<super::cc_switch::ImportedProvider>, String> {
@@ -201,10 +201,10 @@ fn model_snapshot_key(agent_id: &str, cwd_key: &str) -> String {
 }
 
 /// Read a display snapshot without spawning a CLI; the same command owns the subsequent refresh.
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_detect_external_agent_models(
     app: AppHandle,
-    state: tauri::State<'_, AppState>,
+    state: crate::host::State<'_, AppState>,
     agent_id: String,
     conversation_id: Option<String>,
     project_id: Option<String>,
@@ -412,10 +412,10 @@ fn cached_models_payload(
     payload
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_list_external_cli_slash_commands(
     app: AppHandle,
-    state: tauri::State<'_, AppState>,
+    state: crate::host::State<'_, AppState>,
     agent_id: String,
     conversation_id: Option<String>,
     project_id: Option<String>,
@@ -432,7 +432,7 @@ pub async fn chat_list_external_cli_slash_commands(
     }))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_set_agent_runtime(
     app: AppHandle,
     conversation_id: String,
@@ -635,7 +635,7 @@ mod tests {
 // ---------------------------------------------------------------------------------------------
 
 /// 列出某个项目下可导入的原生会话（按项目工作目录过滤，已导入的带标记）。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_list_importable_cli_sessions(
     app: AppHandle,
     project_id: String,
@@ -653,7 +653,7 @@ pub struct ImportSessionRequest {
 }
 
 /// 批量导入。**单条失败不影响其它条**——一次勾十条，不该因为其中一条的文件损坏就全军覆没。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_import_cli_sessions(
     app: AppHandle,
     project_id: String,
@@ -690,21 +690,21 @@ pub async fn chat_import_cli_sessions(
 }
 
 /// 这条导入的对话，在 CLI 那边是不是已经有新内容了（ADR-0002 的过期提示）。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn chat_imported_history_stale(app: AppHandle, conversation_id: String) -> bool {
     crate::external_agents::import::imported_history_is_stale(&app, &conversation_id)
 }
 
 /// 本地 CLI 对话绑定的原生会话 id（live handle，否则 Claude 的 `{id}.json`）。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn chat_external_native_session_id(app: AppHandle, conversation_id: String) -> Option<String> {
     crate::external_agents::session::bound_native_session_id(&app, &conversation_id)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_external_cli_account(
     app: AppHandle,
-    state: tauri::State<'_, AppState>,
+    state: crate::host::State<'_, AppState>,
     agent_id: String,
     conversation_id: Option<String>,
     project_id: Option<String>,
@@ -813,10 +813,10 @@ pub struct CodexResetResult {
     refreshed: bool,
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_external_cli_redeem_codex_reset_credit(
     app: AppHandle,
-    state: tauri::State<'_, AppState>,
+    state: crate::host::State<'_, AppState>,
     target: super::account::CodexResetTarget,
     available_count: u64,
 ) -> Result<CodexResetResult, String> {

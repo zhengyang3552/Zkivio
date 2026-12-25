@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::sync::{Mutex, OnceLock};
 
+use crate::host::{AppHandle, Manager};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Manager};
 use uuid::Uuid;
 
 use super::store::{
@@ -728,6 +728,9 @@ pub fn on_schedule_settled(
     task: &crate::scheduled_tasks::types::ScheduledTask,
     run: &crate::scheduled_tasks::types::TaskRun,
 ) {
+    if run.skip_kind == Some(crate::scheduled_tasks::types::TaskSkipKind::NoChange) {
+        return;
+    }
     let Some(bots) = super::try_service(app) else {
         return;
     };
@@ -806,7 +809,7 @@ pub fn on_schedule_settled(
     super::emit_changed(app);
     if need_drain {
         let app_clone = app.clone();
-        tauri::async_runtime::spawn(async move {
+        crate::host::async_runtime::spawn(async move {
             drain_owed_item_mail(&app_clone).await;
         });
     }
@@ -883,7 +886,7 @@ pub fn on_automation_settled(
     if settle_waiting_automation_items(&bots.store, automation_id, automation_name, status) {
         super::emit_changed(app);
         let app_clone = app.clone();
-        tauri::async_runtime::spawn(async move {
+        crate::host::async_runtime::spawn(async move {
             drain_owed_item_mail(&app_clone).await;
         });
     }

@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::host::{AppHandle, Manager};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Manager};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 
@@ -59,6 +59,8 @@ pub(crate) struct Request {
 }
 
 const EMPTY_FINAL: &str = "SYSTEM WARNING: Subagent ended without a final message.";
+const UNANSWERED_TOOL_FINAL: &str =
+    "SYSTEM WARNING: Subagent ended after a tool result without answering.";
 const PREVIEW_CHARS: usize = 5_000;
 const INLINE_CHARS: usize = 11_500;
 
@@ -1454,6 +1456,7 @@ impl ToolExecutor for Executor {
                 tool,
                 &result_arguments,
                 output,
+                ctx.vault_redactions,
             )
             .await
         })
@@ -2033,8 +2036,32 @@ fn result_summary(
     format!("{}\n\n{}", summary.trim(), follow_up.trim())
 }
 
-fn empty_final_error(detail: &str) -> String {
-    format!("{EMPTY_FINAL}\n{}", detail.trim())
+fn final_missing_error(ended_after_tool: bool, detail: Option<&str>) -> String {
+    let header = if ended_after_tool {
+        UNANSWERED_TOOL_FINAL
+    } else {
+        EMPTY_FINAL
+    };
+    match detail.map(str::trim).filter(|detail| !detail.is_empty()) {
+        Some(detail) => format!("{header}\n{detail}"),
+        None => header.into(),
+    }
+}
+
+fn turn_answer_from_history(history: &[Value]) -> (String, bool) {
+    let after_input = history
+        .iter()
+        .rposition(|message| message["role"] != "assistant")
+        .map_or(0, |index| index + 1);
+    let ended_after_tool = after_input > 0 && history[after_input - 1]["role"] == "tool";
+    let output = history[after_input..]
+        .iter()
+        .rev()
+        .find(|message| message["role"] == "assistant")
+        .filter(|message| message["tool_calls"].as_array().is_none_or(Vec::is_empty))
+        .and_then(crate::chat::model::openai_message_text_content)
+        .unwrap_or_default();
+    (output, ended_after_tool)
 }
 
 fn terminal_preview(id: &str, output: &str, error: Option<&str>, output_available: bool) -> String {
@@ -2813,7 +2840,7 @@ async fn prepare(
         let parent = current_cwd.clone();
         let artifacts = registry::artifacts_dir(app, &host.record.root)?;
         Some(Arc::new(Mutex::new(
-            host.until_inactive(tauri::async_runtime::spawn_blocking(move || {
+            host.until_inactive(crate::host::async_runtime::spawn_blocking(move || {
                 super::isolation::IsolationLease::prepare(&parent, &artifacts)
             }))
             .await?
@@ -2850,7 +2877,7 @@ async fn prepare(
         return Err("Saved subagent directory is no longer authorized by its owner".into());
     }
     let resources = host
-        .until_inactive(state.chat_runtime().resource_catalog(
+        .until_inactive(state.chat_resources().resource_catalog(
             app,
             &host.record.root,
             &settings.chat_tools.skill_scan_paths,
@@ -2874,7 +2901,7 @@ async fn prepare(
     let catalog = skills.clone();
     let selected = definition.skills.clone();
     let loaded = host
-        .until_inactive(tauri::async_runtime::spawn_blocking(move || {
+        .until_inactive(crate::host::async_runtime::spawn_blocking(move || {
             crate::skills::read_selected(&catalog, &selected)
         }))
         .await?
@@ -2910,10 +2937,8 @@ async fn prepare(
         ))
         .await?
         .tools;
-    crate::chat::commands::apply_knowledge_base_tool_filter(
-        &mut tools,
-        &conversation.knowledge_base_ids,
-    );
+    let effective_kb_ids = crate::bots::effective_knowledge_base_ids(app, &conversation);
+    crate::chat::commands::apply_knowledge_base_tool_filter(&mut tools, &effective_kb_ids);
     retain_mcp_grants(&mut tools, &host.mcp_tool_ids, &host.mcp_server_ids);
     super::append_tool_definitions(&mut tools, &settings, &resources.agents);
     if let Some(tool) = tools
@@ -2924,7 +2949,6 @@ async fn prepare(
             &resources.agents,
             &settings,
             definition.spawns.as_deref(),
-            false,
         );
     }
     crate::chat::tool_filter::filter_tools_for_agent(
@@ -3059,7 +3083,7 @@ async fn prepare(
                 .ok_or("Historical consultation requires a source session")?;
             let destination = host.record.session_file.with_extension("evidence");
             let history = host
-                .until_inactive(tauri::async_runtime::spawn_blocking(move || {
+                .until_inactive(crate::host::async_runtime::spawn_blocking(move || {
                     let source = super::seance::read_source(std::path::Path::new(&source))?;
                     super::seance::fork_source(&source, &destination)?;
                     Ok::<_, String>(source.history)
@@ -3184,15 +3208,12 @@ async fn execute(
         ))
         .await?
         .tools;
-    crate::chat::commands::apply_knowledge_base_tool_filter(
-        &mut available,
-        crate::chat::storage::load_conversation(app, &host.record.root)
-            .ok()
-            .as_ref()
-            .map_or(&[], |conversation| {
-                conversation.knowledge_base_ids.as_slice()
-            }),
-    );
+    let root = crate::chat::storage::load_conversation(app, &host.record.root).ok();
+    let root_kb_ids = root
+        .as_ref()
+        .map(|conversation| crate::bots::effective_knowledge_base_ids(app, conversation))
+        .unwrap_or_default();
+    crate::chat::commands::apply_knowledge_base_tool_filter(&mut available, &root_kb_ids);
     super::append_tool_definitions(&mut available, &settings, &[]);
     tools.retain(|tool| {
         (tool.source == "eval"
@@ -3212,7 +3233,11 @@ async fn execute(
     );
     settings.chat_tools.approval_policy = current_approval_policy(
         &host.approval_policy,
-        &state.settings_read().chat_tools.approval_policy,
+        state.settings_read().chat_tools.approval_for_project(
+            root.as_ref()
+                .filter(|thread| thread.bot_id.is_none())
+                .and_then(|thread| thread.project_id.as_deref()),
+        ),
     );
     if policies.prewalk.target.is_some() {
         crate::chat::todo::append_tool_definitions(&mut tools);
@@ -3350,11 +3375,19 @@ async fn execute(
         mcp_tool_ids,
         mcp_server_ids,
         runtime_context: Some(prompt.context.clone()),
+        bot_turn_context: None,
         request_projection: None,
         tools,
         blocked_tool_calls: Vec::new(),
         settings,
         effective_chat_tools: effective,
+        bot_tools: crate::chat::storage::load_conversation(app, &host.record.root)
+            .ok()
+            .map(|conversation| {
+                crate::chat::tool_runtime::BotToolScope::for_conversation(app, &conversation)
+            })
+            .transpose()?
+            .flatten(),
         language,
         thinking_enabled,
         thinking_level,
@@ -3531,10 +3564,16 @@ async fn execute(
                 config.tools.clear();
                 continue;
             }
-            let result = attempt.map_err(|error| {
-                let error = error.to_string();
+            let result = attempt.map_err(|run_error| {
+                let ended_after_tool = match &run_error {
+                    crate::chat::session_policy::ApplicationRunError::Failed {
+                        partial, ..
+                    } => turn_answer_from_history(&export_history(partial.history.context())).1,
+                    _ => turn_answer_from_history(&export_history(&host.lock().history)).1,
+                };
+                let error = run_error.to_string();
                 if error.contains("empty assistant response") {
-                    empty_final_error(&error)
+                    final_missing_error(ended_after_tool, Some(&error))
                 } else if error == "cancelled"
                     || error.starts_with("Cannot ")
                     || error.starts_with("Subagent transcript")
@@ -3553,6 +3592,7 @@ async fn execute(
                 return Err("cancelled".into());
             }
             if let Some(degraded) = &result.degraded {
+                let ended_after_tool = turn_answer_from_history(&history).1;
                 host.lock().history = import_history(history);
                 let detail = degraded
                     .detail
@@ -3563,7 +3603,7 @@ async fn execute(
                     |detail| format!("{}: {detail}", degraded.reason),
                 );
                 if degraded.kind == "empty_response" {
-                    return Err(empty_final_error(&error));
+                    return Err(final_missing_error(ended_after_tool, Some(&error)));
                 }
                 return Err(attribute_model_error(
                     &error,
@@ -3630,14 +3670,7 @@ async fn execute(
                     &config.model,
                 ));
             }
-            let last = history
-                .iter()
-                .rev()
-                .find(|message| message["role"] == "assistant");
-            let output = last
-                .filter(|message| message["tool_calls"].as_array().is_none_or(Vec::is_empty))
-                .and_then(crate::chat::model::openai_message_text_content)
-                .unwrap_or_default();
+            let (output, ended_after_tool) = turn_answer_from_history(&history);
             if let Some(error) = host
                 .yielded_error
                 .lock()
@@ -3658,7 +3691,7 @@ async fn execute(
                 return serde_json::to_string(&result).map_err(|error| error.to_string());
             }
             return if output.trim().is_empty() {
-                Err(EMPTY_FINAL.into())
+                Err(final_missing_error(ended_after_tool, None))
             } else {
                 Ok(output)
             };
@@ -3688,8 +3721,9 @@ pub(crate) async fn prepare_idle(
         .ok_or("Subagent has no saved contract")?;
     let state = app.state::<AppState>();
     let settings = state.settings_read().clone();
+    let root = crate::chat::storage::load_conversation(app, &record.root)?;
     let catalog = state
-        .chat_runtime()
+        .chat_resources()
         .resource_catalog(
             app,
             &record.root,
@@ -3726,7 +3760,9 @@ pub(crate) async fn prepare_idle(
         mcp_server_ids: saved.mcp_server_ids.clone(),
         approval_policy: current_approval_policy(
             &saved.approval_policy,
-            &settings.chat_tools.approval_policy,
+            settings
+                .chat_tools
+                .approval_for_project(root.project_id.as_deref().filter(|_| root.bot_id.is_none())),
         ),
         interactive_host: false,
         completion_probe_enabled: false,
@@ -3815,7 +3851,6 @@ impl Drop for WakeReservation {
 struct CancelInlineOnDrop {
     app: AppHandle,
     root: String,
-    owner: String,
     job: String,
 }
 
@@ -3825,17 +3860,18 @@ impl Drop for CancelInlineOnDrop {
             .state::<AppState>()
             .sub_agents
             .jobs
-            .cancel(&self.root, &self.job, &self.owner);
+            .discard_inline(&self.root, &self.job);
     }
 }
 
 pub(crate) async fn run_inline_followup(
-    app: &AppHandle,
+    context: &super::eval::Context,
     record: &registry::AgentRecord,
     task: String,
     completion: super::spawn::CompletionPolicy,
     items: Vec<String>,
 ) -> Result<super::jobs::JobSnapshot, String> {
+    let app = &context.app;
     let record =
         super::lifecycle::ensure_live(app, &record.root, &record.id, record.generation).await?;
     let state = app.state::<AppState>();
@@ -3874,23 +3910,23 @@ pub(crate) async fn run_inline_followup(
             .contract
             .clone()
             .ok_or("Worker contract is unavailable")?;
+        let (job, mut cancel) = state.sub_agents.register_turn_job(
+            state.chat_runtime(),
+            context.job_origin(),
+            &record.id,
+            &task,
+            true,
+        )?;
+        let _cancel = CancelInlineOnDrop {
+            app: app.clone(),
+            root: record.root.clone(),
+            job: job.clone(),
+        };
         worker.history.push(json!({"role":"user","content":task}));
         session::append_context(&record.session_file, &worker.history).await?;
         let mut options = saved.options;
         options.workpool_items = items;
         options.completion = completion;
-        let (job, mut cancel) = state.sub_agents.jobs.register_inline(
-            &record.root,
-            &record.parent_id,
-            &record.id,
-            &task,
-        );
-        let _cancel = CancelInlineOnDrop {
-            app: app.clone(),
-            root: record.root.clone(),
-            owner: record.parent_id.clone(),
-            job: job.clone(),
-        };
         drop(guard);
         let permit = state
             .sub_agents
@@ -3920,7 +3956,7 @@ pub(crate) async fn run_inline_followup(
             permit,
         };
         let handle = app.clone();
-        tauri::async_runtime::spawn(async move {
+        crate::host::async_runtime::spawn(async move {
             let _reservation = reservation;
             run_turn(handle, request, false).await;
         })
@@ -4138,7 +4174,10 @@ async fn run_turn(app: AppHandle, req: Request, accept_irc: bool) {
             });
             match host.append_journal(&[start]).await {
                 Ok(()) => {
-                    state.sub_agents.jobs.mark_execution_started(&host.job_id);
+                    state
+                        .sub_agents
+                        .jobs
+                        .mark_execution_started(&host.job_id, generation);
                     crate::chat::protocol::record_subagent_started(
                         &app,
                         &host.record,
@@ -4193,7 +4232,7 @@ async fn run_turn(app: AppHandle, req: Request, accept_irc: bool) {
     {
         if let super::spawn::WorkspacePolicy::Isolated { mode, apply } = host.options.workspace {
             let cancelled = outcome.is_err() || host.cancelled() || !host.owns_turn();
-            let finalized = tauri::async_runtime::spawn_blocking(move || {
+            let finalized = crate::host::async_runtime::spawn_blocking(move || {
                 isolation
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
@@ -5151,9 +5190,12 @@ mod tests {
     #[test]
     fn empty_final_failure_keeps_partial_output_and_detail() {
         let detail = "empty assistant response (finish_reason=Stop, output_tokens=42)";
-        let error = empty_final_error(detail);
+        let error = final_missing_error(false, Some(detail));
         assert!(error.starts_with(EMPTY_FINAL));
         assert!(error.contains(detail));
+        let post_tool_error = final_missing_error(true, Some(detail));
+        assert!(post_tool_error.starts_with(UNANSWERED_TOOL_FINAL));
+        assert!(post_tool_error.contains(detail));
         assert_eq!(
             terminal_output(
                 Err(EMPTY_FINAL.into()),
@@ -5171,6 +5213,56 @@ mod tests {
         let preview = terminal_preview("A", "wrote draft; unchecked", Some(&error), false);
         assert!(preview.contains(detail));
         assert_eq!(preview.matches(EMPTY_FINAL).count(), 1);
+    }
+
+    #[test]
+    fn turn_answer_rejects_unanswered_tool_results_and_stale_prior_turn_output() {
+        let answered = vec![
+            json!({"role": "user", "content": "check file"}),
+            json!({"role": "assistant", "content": "Checking.", "tool_calls": [{"id": "c1"}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "contents"}),
+            json!({"role": "assistant", "content": "Found 3 items."}),
+        ];
+        assert_eq!(
+            turn_answer_from_history(&answered),
+            ("Found 3 items.".into(), true)
+        );
+
+        // Stopped right after a tool result without emitting an assistant answer.
+        let unanswered_tool = vec![
+            json!({"role": "user", "content": "check file"}),
+            json!({"role": "assistant", "content": "Checking.", "tool_calls": [{"id": "c1"}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "contents"}),
+        ];
+        let (output, ended_after_tool) = turn_answer_from_history(&unanswered_tool);
+        assert!(output.is_empty());
+        assert!(ended_after_tool);
+        assert_eq!(
+            final_missing_error(ended_after_tool, None),
+            UNANSWERED_TOOL_FINAL
+        );
+
+        // Reasoning-only stop after a tool result still counts as unanswered tool result.
+        let reasoning_only = vec![
+            json!({"role": "user", "content": "check file"}),
+            json!({"role": "assistant", "content": "Checking.", "tool_calls": [{"id": "c1"}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "contents"}),
+            json!({"role": "assistant", "content": "", "reasoning_content": "I read it."}),
+        ];
+        let (output, ended_after_tool) = turn_answer_from_history(&reasoning_only);
+        assert!(output.is_empty());
+        assert!(ended_after_tool);
+
+        // Resumed wake turn with no assistant reply must not reuse Turn 1's assistant text.
+        let stale_wake = vec![
+            json!({"role": "user", "content": "task 1"}),
+            json!({"role": "assistant", "content": "Turn 1 answer"}),
+            json!({"role": "user", "content": "follow-up question"}),
+        ];
+        assert_eq!(
+            turn_answer_from_history(&stale_wake),
+            (String::new(), false)
+        );
     }
 
     #[test]

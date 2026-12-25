@@ -1,4 +1,5 @@
 //! Manual configuration and chat backups. WebDAV credentials and transfer files are excluded.
+use crate::host::{AppHandle, Manager, State};
 use crate::state::AppState;
 use reqwest::{Client, Method, Response, StatusCode, Url};
 use serde::{Deserialize, Serialize};
@@ -8,7 +9,6 @@ use std::{
     sync::{Mutex, OnceLock},
     time::Duration,
 };
-use tauri::{AppHandle, Manager, State};
 use tokio::io::AsyncWriteExt;
 use ts_rs::TS;
 
@@ -509,11 +509,11 @@ pub(super) fn take_download(id: &str) -> Result<tempfile::TempDir, String> {
         .remove(id)
         .ok_or_else(|| "Downloaded backup no longer available".into())
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn webdav_load(app: AppHandle) -> Result<WebDavConfig, String> {
     Ok(view(load(&config_path(&app)?)?))
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn webdav_save(
     app: AppHandle,
     input: WebDavConfigInput,
@@ -530,7 +530,7 @@ pub(crate) async fn webdav_save(
     )?;
     Ok(view(config))
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn webdav_test(app: AppHandle, input: WebDavConfigInput) -> Result<(), String> {
     let _guard = TRANSFER
         .try_lock()
@@ -558,14 +558,14 @@ pub(crate) async fn webdav_test(app: AppHandle, input: WebDavConfigInput) -> Res
     result?;
     cleanup
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn webdav_list(app: AppHandle) -> Result<Vec<WebDavBackup>, String> {
     let _guard = TRANSFER
         .try_lock()
         .map_err(|_| "WebDAV operation in progress")?;
     Dav::new(&load(&config_path(&app)?)?)?.list().await
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn webdav_upload(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -598,7 +598,7 @@ pub(crate) async fn webdav_upload(
     dav.upload(&path, &name, BACKUP_UPLOAD_TIMEOUT).await?;
     Ok(())
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn webdav_download(
     app: AppHandle,
     name: String,
@@ -622,12 +622,12 @@ pub(crate) async fn webdav_download(
         path: path.to_string_lossy().into(),
     })
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn webdav_release(id: String) -> Result<(), String> {
     downloads().lock().map_err(err)?.remove(&id);
     Ok(())
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn webdav_delete(app: AppHandle, name: String) -> Result<(), String> {
     let _guard = TRANSFER
         .try_lock()

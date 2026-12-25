@@ -1,8 +1,8 @@
 use std::{collections::HashMap, fs, path::Path, time::Duration};
 
+use crate::host::{AppHandle, Manager, State};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tauri::{AppHandle, Manager, State};
 
 use crate::{
     chat::types::ToolCallStatus,
@@ -46,6 +46,8 @@ pub struct NativeToolContext<'a> {
     pub mcp_server_ids: &'a [String],
     pub approval_policy: &'a str,
     pub interactive_host: bool,
+    pub(crate) vault_environment: &'a [(String, String)],
+    pub(crate) vault_redactions: Option<&'a crate::bots::vault::VaultRedactions>,
 }
 
 impl<'a> NativeToolContext<'a> {
@@ -71,6 +73,8 @@ impl<'a> NativeToolContext<'a> {
             mcp_server_ids: ctx.mcp_server_ids,
             approval_policy: ctx.approval_policy,
             interactive_host: ctx.interactive_host,
+            vault_environment: ctx.vault_environment,
+            vault_redactions: ctx.vault_redactions,
         }
     }
 }
@@ -134,7 +138,7 @@ pub struct EnabledToolCatalog {
     pub discovery_pending: bool,
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_mcp_list_tools(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -332,7 +336,7 @@ async fn list_tools_bounded(
         Some(app) => {
             let app = app.clone();
             let owned = server.clone();
-            let task = tauri::async_runtime::spawn(async move {
+            let task = crate::host::async_runtime::spawn(async move {
                 let state = app.state::<AppState>();
                 state.mcp_list_tools(Some(&app), &owned).await
             });
@@ -373,7 +377,7 @@ fn select_warmup_servers(
 /// fire-and-forget：立即返回 Ok，结果经 `mcp-server-state` 事件推送呈现（连接中 → 已连接/错误）；
 /// 成功的 tools/list 会顺手写内存 + 落盘快照。连接池单飞门闩保证与手动「测试连接」/
 /// 对话触发的连接并发无害；单个 server 失败只打日志 + emit Error，不影响其他 server。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_mcp_warmup(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -382,7 +386,7 @@ pub async fn chat_mcp_warmup(
     let settings = state.settings_read().clone();
     for server in select_warmup_servers(&settings, server_ids.as_deref()) {
         let app = app.clone();
-        tauri::async_runtime::spawn(async move {
+        crate::host::async_runtime::spawn(async move {
             let state = app.state::<AppState>();
             if let Err(err) = state.mcp_list_tools(Some(&app), &server).await {
                 eprintln!("MCP warmup for {} failed: {err}", server.name);
@@ -413,7 +417,7 @@ fn mcp_server_tool_enabled(server: &ChatMcpServer, tool_name: &str) -> bool {
     server.enabled_tools.is_empty() || server.enabled_tools.iter().any(|name| name == tool_name)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_mcp_test_server(
     state: State<'_, AppState>,
     server: ChatMcpServer,
@@ -438,7 +442,7 @@ pub async fn chat_mcp_test_server(
     )
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn chat_mcp_import_json(path: String) -> McpImportResult {
     let raw = match fs::read_to_string(&path) {
         Ok(raw) => raw,
@@ -757,7 +761,7 @@ fn parse_pi_mcp_layers(candidates: impl IntoIterator<Item = std::path::PathBuf>)
 /// 扫描本机已安装的 Claude Code / Codex / OpenCode / Pi 配置，解析出可导入的
 /// MCP 服务器（按 CLI 分组）。缺配置文件 = 该组 `available:false`；单个 CLI
 /// 解析失败降级为空组，绝不 panic、绝不返回 Err。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn chat_cli_import_scan() -> CliImportScan {
     let Some(base) = directories::BaseDirs::new() else {
         return CliImportScan::default();
@@ -782,7 +786,7 @@ pub struct ConnectorToolInfo {
 /// 列出某个 MCP server 的工具（含描述）。连接器详情面板用来渲染「工具」列表
 /// 与逐工具允许/停用开关。不按 enabled_tools 过滤——前端需要拿到全部工具名
 /// 才能正确展开/收拢白名单。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_mcp_list_tool_defs(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -807,7 +811,7 @@ pub async fn chat_mcp_list_tool_defs(
 }
 
 /// 读取某个 MCP server 的持久连接状态快照（状态点 / handshake 次数 / stderr 尾巴）。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_mcp_server_status(
     state: State<'_, AppState>,
     server_id: String,
@@ -816,7 +820,7 @@ pub async fn chat_mcp_server_status(
 }
 
 /// 主动断开某个 MCP server 的持久会话（重连按钮）：下次调用透明重连。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_mcp_reload_server(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -984,7 +988,7 @@ async fn resolve_mcp_app_origin(
     Ok((server, tool_name, read_only))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn mcp_app_load_resource(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1029,7 +1033,7 @@ pub(crate) struct McpAppToolRequest {
     arguments: serde_json::Map<String, Value>,
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn mcp_app_call_tool(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1096,6 +1100,18 @@ pub async fn call_tool(
         .find(|server| server.id == server_id && mcp_server_is_runtime_eligible(server))
         .cloned()
         .ok_or_else(|| "MCP server is disabled or missing".to_string())?;
+    let progress = native_ctx.as_ref().and_then(|ctx| ctx.progress.as_ref());
+    let redactions = native_ctx.as_ref().and_then(|ctx| ctx.vault_redactions);
+    let report_progress = |output: String| {
+        if let Some(progress) = progress {
+            progress.report_output(match redactions {
+                Some(redactions) => {
+                    crate::chat::tool_runtime::redact_vault_secrets(&output, redactions)
+                }
+                None => output,
+            });
+        }
+    };
     // 走持久连接池：复用长连接、liveness 探活 + 透明重连、按 server_id 隔离。
     let mut result = state
         .mcp_manager()
@@ -1105,9 +1121,10 @@ pub async fn call_tool(
             &tool.name,
             arguments.clone(),
             native_ctx.as_ref().and_then(|ctx| ctx.control.as_ref()),
-            native_ctx.as_ref().and_then(|ctx| ctx.progress.as_ref()),
+            progress.map(|_| &report_progress as &(dyn Fn(String) + Sync)),
         )
         .await?;
+    crate::chat::tool_output::redact_mcp_output(&mut result, redactions);
     // R1：MCP 工具结果里的图片 artifact 直达模型——vision 主模型直喂原图，
     // 纯文本主模型走辅助视觉模型审查向分析（R2）。通用于所有 MCP server，非
     // officecli 专属；无 native_ctx（如独立调用场景）时无法解析会话 provider/
@@ -1125,6 +1142,7 @@ pub async fn call_tool(
         .await;
     }
     // OfficeCLI 插件：文档写/改成功后默认拉起 live preview（浏览器实时看）
+    #[cfg(feature = "desktop")]
     if let Some(note) =
         crate::plugins::note_after_officecli_tool(app, state, tool, &arguments, &result)
     {
@@ -1182,7 +1200,7 @@ fn normalize_imported_transport(server: &CursorMcpServer) -> String {
 }
 
 pub(crate) fn mcp_server_is_runtime_eligible(server: &ChatMcpServer) -> bool {
-    if !server.enabled {
+    if !server.enabled || crate::app_mcp::is_reserved_server_name(server.id.trim()) {
         return false;
     }
     // Package ownership must be resolved before the broader catalog-plugin prefix.
@@ -1340,7 +1358,7 @@ async fn call_skill_tool(
     } else {
         let app = app.clone();
         let paths = settings.chat_tools.skill_scan_paths.clone();
-        let registry = tauri::async_runtime::spawn_blocking(move || {
+        let registry = crate::host::async_runtime::spawn_blocking(move || {
             crate::skills::build_registry(&app, &paths)
         })
         .await
@@ -1841,9 +1859,6 @@ mod tests {
     #[test]
     fn resource_only_server_is_discovered_and_read_by_native_dispatch() {
         let directory = tempfile::tempdir().unwrap();
-        let mut context = tauri::generate_context!();
-        context.config_mut().identifier = directory.path().to_string_lossy().into_owned();
-        context.config_mut().app.windows.clear();
         let script = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../crates/kivio-agent-sdk/tests/fixtures/resource_server.py");
         let marker = directory.path().join("mcp-requests.txt");
@@ -1874,13 +1889,9 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let application = tauri::Builder::default()
-            .any_thread()
-            .manage(state)
-            .build(context)
-            .unwrap();
-        let app = application.handle();
-        tauri::async_runtime::block_on(async {
+        let app = &crate::host::AppHandle::new(directory.path().to_path_buf());
+        app.manage(state);
+        crate::host::async_runtime::block_on(async {
             let state = app.state::<AppState>();
             let catalog =
                 list_enabled_tool_catalog_for_run(app, &state, Some(&[server.id.clone()])).await;
@@ -1909,6 +1920,8 @@ mod tests {
                 mcp_tool_ids: &tool_ids,
                 mcp_server_ids: &server_ids,
                 approval_policy: "auto",
+                vault_environment: &[],
+                vault_redactions: None,
                 interactive_host: false,
             };
             state.runtime_injections.queue(

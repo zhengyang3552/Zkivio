@@ -1,4 +1,5 @@
 vi.mock('./ComposerEditor', () => import('./ComposerEditor.testSupport'))
+import { selectEnvironmentView } from '../api/environmentView'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { useState } from 'react'
 import { describe, expect, it } from 'vitest'
@@ -332,6 +333,34 @@ describe('InputBar 发送清草稿', () => {
     })
   })
 
+  it('retains the uploaded attachment on its owner when switching during a send', async ({ onTestFinished }) => {
+    onTestFinished(() => selectEnvironmentView('', true))
+    selectEnvironmentView('A')
+    const aKey = draftKey('same')
+    const image: PendingAttachment = { id: 'a-image', name: 'a.png', path: '/host-a/a.png', type: 'image' }
+    let finish!: (accepted: boolean) => void
+    const pending = new Promise<boolean>((resolve) => { finish = resolve })
+    const mounted = render(<InputBar conversationId="same" onSend={(_content, _files, options) => {
+      options?.onAccepted?.()
+      return pending
+    }} />)
+    act(() => insertTextIntoComposer('only A', [image]))
+    fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' })
+    await waitFor(() => expect(getComposerDraft(aKey)).toBeUndefined())
+    act(() => selectEnvironmentView('B'))
+    mounted.unmount()
+    expect(getComposerDraft(draftKey('same'))).toBeUndefined()
+    expect(getComposerDraft(aKey)).toMatchObject({
+      input: expect.stringContaining('only A'),
+      attachments: [expect.objectContaining({ path: image.path })],
+      attachmentError: expect.any(String),
+    })
+    selectEnvironmentView('A')
+    setComposerDraft(aKey, { input: 'new input', attachments: [], quotes: [] })
+    await act(async () => { finish(false) })
+    expect(getComposerDraft(aKey)?.input).toBe('new input')
+  })
+
   it('发送未被接受时保留输入草稿', async () => {
     render(<InputBar onSend={() => Promise.resolve(false)} conversationId="c-send-rejected" />)
     const textarea = screen.getByPlaceholderText(i18n.zh.chatComposerPlaceholder)
@@ -456,4 +485,25 @@ describe('InputBar 发送清草稿', () => {
     expect(textarea).toHaveValue('另一条会话自己的草稿')
     expect(getComposerDraft(draftKey('c-own-draft'))?.input).toBe('另一条会话自己的草稿')
   })
+})
+
+it('keeps separate welcome drafts for projects on one device and migrates only the committed one', () => {
+  const editor = (projectId?: string, conversationId?: string) =>
+    <InputBar projectId={projectId} conversationId={conversationId} onSend={() => false} />
+  const { rerender } = render(editor('alpha'))
+  const input = () => screen.getByRole('textbox')
+  fireEvent.change(input(), { target: { value: 'alpha only' } })
+  rerender(editor('beta'))
+  expect(input()).toHaveValue('')
+  fireEvent.change(input(), { target: { value: 'beta only' } })
+  rerender(editor('alpha'))
+  expect(input()).toHaveValue('alpha only')
+  const key = draftKey(null, undefined, { projectId: 'alpha' })
+  act(() => { migrateNewChatDraft(key, 'alpha-created', { projectId: 'alpha' }) })
+  rerender(editor('alpha', 'alpha-created'))
+  expect(input()).toHaveValue('alpha only')
+  rerender(editor('beta'))
+  expect(input()).toHaveValue('beta only')
+  rerender(editor('alpha'))
+  expect(input()).toHaveValue('')
 })

@@ -44,6 +44,12 @@ npx vite preview --outDir node_modules/.cache/chat-performance/current --port 57
 npx vite preview --outDir node_modules/.cache/chat-performance/baseline --port 5715
 ```
 
+The dedicated build uses Vite mode `chat-performance` to collect window samples
+in optimized builds. Normal release builds keep the probe disabled. The report
+checker requires an enabled probe and at least one populated message list sample.
+After switching fixtures, export `window.chatAcceptance.report()` to check the
+current run. For a long run, export its nested `report` property.
+
 Open `/scripts/fixtures/chat-performance.html` on each server. Run
 `await window.chatAcceptance.longRun(300, 'text')`, then `'tool'`, and repeat at
 1,000 steps for scale. Save the returned JSON. The baseline swaps the three

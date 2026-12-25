@@ -7,9 +7,11 @@ import { isTauriRuntime } from '../utils'
 import { scheduleIdleTask } from '../idleTask'
 import { readChatToolAvailability } from '../toolAvailability'
 import { useTauriEvent } from './useTauriEvent'
-import { DEFAULT_APPROVAL_POLICY } from '../approvalPolicies'
+import { updateProjectApproval } from '../projectApproval'
+import { APPROVAL_POLICY_OPTIONS, DEFAULT_APPROVAL_POLICY } from '../approvalPolicies'
 
 export interface UseChatToolIndicatorOptions {
+  projectId?: string | null
   /** 审批策略 / MCP 开关落盘后通知宿主（App 级 settings 变更回调）。 */
   onSettingsChange: () => void
 }
@@ -23,7 +25,7 @@ export interface UseChatToolIndicatorOptions {
  * 写入路径（审批策略、MCP 开关）一律读-改-写：后端 OAuth 刷新会改写 servers[].auth，
  * 拿缓存快照整体保存会把新 token 覆盖回旧值。
  */
-export function useChatToolIndicator({ onSettingsChange }: UseChatToolIndicatorOptions) {
+export function useChatToolIndicator({ onSettingsChange, projectId }: UseChatToolIndicatorOptions) {
   const [enabledTools, setEnabledTools] = useState<ChatToolDefinition[]>([])
   const [mcpServers, setMcpServers] = useState<ChatMcpServer[]>([])
   const [webSearchEnabled, setWebSearchEnabled] = useState(true)
@@ -35,6 +37,8 @@ export function useChatToolIndicator({ onSettingsChange }: UseChatToolIndicatorO
   const [toolsDisabledReason, setToolsDisabledReason] = useState('')
   const [toolsRequested, setToolsRequested] = useState(false)
   const [approvalPolicy, setApprovalPolicyState] = useState(DEFAULT_APPROVAL_POLICY)
+  const [projectPolicies, setProjectPolicies] = useState<Record<string, string>>({})
+  const projectPolicy = projectId ? projectPolicies[projectId] : undefined
   const [disabledSkillIds, setDisabledSkillIds] = useState<string[]>([])
 
   const resetToolCatalog = useCallback((reason = '') => {
@@ -70,6 +74,7 @@ export function useChatToolIndicator({ onSettingsChange }: UseChatToolIndicatorO
         Object.fromEntries((settings.providers ?? []).map((p) => [p.id, p.baseUrl ?? ''])),
       )
       setApprovalPolicyState(chatTools?.approvalPolicy || DEFAULT_APPROVAL_POLICY)
+      setProjectPolicies(chatTools?.projectApprovalPolicies ?? {})
       const nextDisabledSkillIds = chatTools?.disabledSkillIds ?? []
       setDisabledSkillIds((prev) =>
         prev.length === nextDisabledSkillIds.length
@@ -90,11 +95,26 @@ export function useChatToolIndicator({ onSettingsChange }: UseChatToolIndicatorO
       setToolsDisabledReason(availability.toolsDisabledReason)
     } catch (err) {
       resetToolCatalog(err instanceof Error ? err.message : String(err))
-      setApprovalPolicyState(DEFAULT_APPROVAL_POLICY)
+      // A transient read error cannot turn a known restricted policy into a
+      // full-access badge. Unknown legacy values retain the default fallback.
+      setApprovalPolicyState(current => APPROVAL_POLICY_OPTIONS.some(option => option.value === current)
+        ? current : DEFAULT_APPROVAL_POLICY)
     }
   }, [resetToolCatalog])
 
   const setApprovalPolicy = useCallback(async (nextApprovalPolicy: string) => {
+    // A project-scoped change never writes the device default, even if the
+    // settings snapshot has not loaded yet or the override was just removed.
+    if (projectId) {
+      try {
+        const saved = await updateSettingsCached(settings => updateProjectApproval(settings, projectId, nextApprovalPolicy))
+        setProjectPolicies(saved.chatTools.projectApprovalPolicies ?? {})
+        onSettingsChange()
+      } catch (err) {
+        notifyError(err instanceof Error ? err.message : String(err))
+      }
+      return
+    }
     setApprovalPolicyState(nextApprovalPolicy)
     try {
       await updateSettingsCached((settings) => ({
@@ -110,7 +130,7 @@ export function useChatToolIndicator({ onSettingsChange }: UseChatToolIndicatorO
       notifyError(err instanceof Error ? err.message : String(err))
       void refresh()
     }
-  }, [onSettingsChange, refresh])
+  }, [onSettingsChange, refresh, projectId])
 
   const toggleMcpServer = useCallback(async (serverId: string) => {
     try {
@@ -157,6 +177,8 @@ export function useChatToolIndicator({ onSettingsChange }: UseChatToolIndicatorO
   // 其他窗口 / 设置页改了 server 列表，MCP 开关列表立即跟上（工具目录仍等 server 状态事件）。
   useEffect(() => subscribeSettings((next) => {
     setMcpServers(next.chatTools?.servers ?? [])
+    setProjectPolicies(next.chatTools?.projectApprovalPolicies ?? {})
+    setApprovalPolicyState(next.chatTools?.approvalPolicy || DEFAULT_APPROVAL_POLICY)
   }), [])
 
   return {
@@ -170,7 +192,7 @@ export function useChatToolIndicator({ onSettingsChange }: UseChatToolIndicatorO
     toolDiscoveryPending,
     toolsDisabledReason,
     toolsRequested,
-    approvalPolicy,
+    approvalPolicy: projectPolicy ?? approvalPolicy,
     disabledSkillIds,
     refresh,
     setApprovalPolicy,

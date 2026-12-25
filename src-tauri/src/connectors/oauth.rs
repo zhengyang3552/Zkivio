@@ -13,7 +13,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rand::Rng;
 use sha2::{Digest, Sha256};
+#[cfg(feature = "desktop")]
 use tauri::AppHandle;
+#[cfg(feature = "desktop")]
 use tauri_plugin_shell::ShellExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -565,6 +567,7 @@ pub(super) fn now_unix() -> i64 {
 // ============================ IO 层（网络 / 浏览器 / loopback） ============================
 
 /// 跑完整 OAuth 流程，返回物化好的 ChatMcpServer（不写 settings，由前端保存）。
+#[cfg(feature = "desktop")]
 pub async fn run_oauth_connect(
     app: &AppHandle,
     http: &reqwest::Client,

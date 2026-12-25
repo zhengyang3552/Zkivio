@@ -124,7 +124,7 @@ fn installed_claude_and_pi_delegate_with_direct_tools() {
 #[ignore = "requires the installed, configured CLI selected by KIVIO_TEST_MCP_AGENT"]
 fn installed_chat_cli_calls_direct_capabilities() {
     let agent = std::env::var("KIVIO_TEST_MCP_AGENT").expect("select an installed CLI");
-    verify_direct_tools(&agent, "Call the directly listed Kivio-server orchestrator_capabilities tool with search=codex. Reply with just the scope string returned by the tool. Use no shell, files or other tools.", &["orchestrator_capabilities"], "current_thread_and_direct_children");
+    verify_direct_tools(&agent, "Call the directly listed Kivio-server orchestrator_capabilities tool with search=codex. Reply with just the scope string returned by the tool. Use no shell, files or other tools.", &["orchestrator_capabilities"], "threads_within_authority");
 }
 
 #[test]
@@ -139,7 +139,7 @@ fn verify_direct_tools(agent: &str, prompt: &str, direct: &[&str], expected: &st
         assert!(app.manage(OrchestrationQueue::load(&directory.join("queue")).unwrap()));
         app.manage(crate::app_mcp::TestWireCalls::default());
         configure_installed_clis(app, &[agent]);
-        tauri::async_runtime::block_on(async {
+        crate::host::async_runtime::block_on(async {
             let id = format!("conv_direct_{agent}");
             let mut parent = conversation(&id);
             parent.external_cwd = Some(directory.join("workspace").to_string_lossy().into_owned());
@@ -197,7 +197,7 @@ fn verify_delegation(source_agent: &str, target_agent: &str, sandbox: &str) {
         assert!(app.manage(OrchestrationQueue::load(&directory.join("queue")).unwrap()));
         app.manage(crate::app_mcp::TestWireCalls::default());
         configure_installed_clis(app, &[source_agent, target_agent]);
-        tauri::async_runtime::block_on(async {
+        crate::host::async_runtime::block_on(async {
             tokio::time::timeout(Duration::from_secs(300),async{
                 let thread_id=format!("conv_live_delegate_{source_agent}");
                 let id=thread_id.as_str();

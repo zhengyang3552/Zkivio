@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 
 #[derive(Clone)]
 pub(crate) struct MainRequestProjection {
-    pub app: tauri::AppHandle,
+    pub app: crate::host::AppHandle,
     pub include_video: bool,
     pub image_omission: Option<String>,
     pub user_message_id: Option<String>,
@@ -1134,6 +1134,7 @@ mod tests {
             active_skill_id: None,
             run_entry: None,
             stream_outcome: None,
+            external_possibly_sent: None,
             usage: None,
             anchor_usage: None,
             cache_pair_input: None,

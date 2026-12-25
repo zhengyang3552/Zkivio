@@ -1,3 +1,4 @@
+import { selectEnvironmentView } from '../api/environmentView'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   LAST_MODEL_KEY,
@@ -96,12 +97,24 @@ describe('loadLastModel / saveLastModel', () => {
   })
 
   afterEach(() => {
+    selectEnvironmentView('', true)
     vi.unstubAllGlobals()
   })
 
   it('读写顶栏最后一次选择', () => {
     saveLastModel('ds', 'deepseek-v4-flash')
     expect(loadLastModel()).toEqual(deepseek)
+  })
+
+  it('keeps the last provider and model on their owning host', () => {
+    saveLastModel('ds', 'deepseek-v4-flash')
+    selectEnvironmentView('studio')
+    expect(loadLastModel()).toBeNull()
+    saveLastModel('google', google.model)
+    selectEnvironmentView('laptop', true)
+    expect(loadLastModel()).toEqual(deepseek)
+    selectEnvironmentView('studio')
+    expect(loadLastModel()).toEqual(google)
   })
 
   it('垃圾数据返回 null', () => {

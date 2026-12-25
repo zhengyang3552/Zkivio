@@ -1,5 +1,6 @@
 //! Manifest-based, user-scoped plugins. Package files are copied into Kivio ownership;
 //! importing never executes an installer. Existing curated CLI plugins are independent.
+use crate::host::{AppHandle, State};
 use crate::{
     chat::workflow_hooks::{self, Hook},
     settings::ChatMcpServer,
@@ -12,7 +13,6 @@ use std::{
     fs,
     path::{Component, Path, PathBuf},
 };
-use tauri::{AppHandle, State};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -603,13 +603,44 @@ pub(crate) fn list() -> Result<Vec<Package>, String> {
     Ok(out)
 }
 fn copy_tree(source: &Path, target: &Path, budget: &mut u64, depth: usize) -> Result<(), String> {
+    copy_files(source, target, budget, depth, false)
+}
+
+/// Carry the plugin's writable data into a replacement without changing the previous
+/// installation. The host prepares CLI dependencies separately for the new version.
+pub(crate) fn preserve_catalog_data(old: &str, new: &str) -> Result<(), String> {
+    let source = package_dir(old)?.join("data");
+    let target = package_dir(new)?.join("data");
+    if !source.try_exists().map_err(|e| e.to_string())? {
+        return Ok(());
+    }
+    if source.is_symlink() || target.is_symlink() {
+        return Err("Cannot migrate linked plugin data".into());
+    }
+    copy_files(&source, &target, &mut (100 * 1024 * 1024), 0, true)
+}
+
+fn copy_files(
+    source: &Path,
+    target: &Path,
+    budget: &mut u64,
+    depth: usize,
+    data: bool,
+) -> Result<(), String> {
     if depth > 32 {
         return Err("Package nesting exceeds 32 directories".into());
     }
     fs::create_dir_all(target).map_err(|e| e.to_string())?;
     for entry in fs::read_dir(source).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
-        if entry.file_name() == ".git" || entry.file_name() == "node_modules" {
+        if !data && (entry.file_name() == ".git" || entry.file_name() == "node_modules") {
+            continue;
+        }
+        if data
+            && depth == 0
+            && (entry.file_name() == "bin" || entry.file_name() == "cli")
+            && target.join(entry.file_name()).is_dir()
+        {
             continue;
         }
         let meta = fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?;
@@ -622,7 +653,7 @@ fn copy_tree(source: &Path, target: &Path, budget: &mut u64, depth: usize) -> Re
         }
         let dest = target.join(entry.file_name());
         if meta.is_dir() {
-            copy_tree(&entry.path(), &dest, budget, depth + 1)?;
+            copy_files(&entry.path(), &dest, budget, depth + 1, data)?;
         } else if meta.is_file() {
             *budget = budget
                 .checked_sub(meta.len().max(1))
@@ -831,14 +862,14 @@ pub(super) async fn clone_repository(
     git_command(Some(target), &["checkout", "--detach", head]).await?;
     git_command(Some(target), &["rev-parse", "HEAD"]).await
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn plugin_packages_list() -> Result<Vec<Package>, String> {
-    tauri::async_runtime::spawn_blocking(move || list())
+    crate::host::async_runtime::spawn_blocking(move || list())
         .await
         .map_err(|error| format!("plugin_packages_list failed: {error}"))?
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn plugin_packages_import(
     source: String,
     subdirectory: Option<String>,
@@ -900,6 +931,7 @@ pub(super) async fn import_package(
 ) -> Result<Package, String> {
     import_with(
         source,
+        None,
         subdirectory,
         git_revision,
         marketplace,
@@ -910,17 +942,27 @@ pub(super) async fn import_package(
 
 pub(crate) async fn import_catalog_package<F, Prepare>(
     source: &Path,
+    registry_source: Option<String>,
     prepare: Prepare,
 ) -> Result<Package, String>
 where
     F: std::future::Future<Output = Result<(), String>>,
     Prepare: FnOnce(PathBuf, PathBuf) -> F,
 {
-    import_with(source.display().to_string(), None, None, None, prepare).await
+    import_with(
+        source.display().to_string(),
+        registry_source,
+        None,
+        None,
+        None,
+        prepare,
+    )
+    .await
 }
 
 async fn import_with<F, Prepare>(
     source: String,
+    registry_source: Option<String>,
     subdirectory: Option<String>,
     git_revision: Option<String>,
     marketplace: Option<(Value, PackageMarketplace)>,
@@ -959,7 +1001,7 @@ where
             description: String::new(),
             version: None,
             format: String::new(),
-            source,
+            source: registry_source.unwrap_or(source),
             revision,
             enabled: false,
             components: BTreeMap::new(),
@@ -978,7 +1020,7 @@ where
     result
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn plugin_packages_set_enabled(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1064,7 +1106,7 @@ async fn set_enabled(
         let _ = write_json(&package_dir(&id)?.join("record.json"), &old_package);
         return Err(error.into());
     }
-    state.chat_runtime().invalidate_resources();
+    state.chat_resources().invalidate();
     // IDs are deterministic; disconnect both enabled and disabled snapshots.
     for server in disconnect.into_inner() {
         state.mcp_disconnect_server(&server).await;
@@ -1072,7 +1114,7 @@ async fn set_enabled(
     Ok(resolved.package)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn plugin_packages_remove(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1131,7 +1173,7 @@ fn hooks_path() -> Result<PathBuf, String> {
         .map(|p| p.join("workflow-hooks.json"))
         .ok_or("Application data unavailable".into())
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn workflow_hooks_get() -> Result<Value, String> {
     let path = hooks_path()?;
     if path.exists() {
@@ -1140,7 +1182,7 @@ pub fn workflow_hooks_get() -> Result<Value, String> {
         Ok(json!({"enabled": false, "hooks": {}}))
     }
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn workflow_hooks_save(config: Value) -> Result<(), String> {
     let path = hooks_path()?;
     let root = path.parent().ok_or("No hooks root")?;

@@ -1,7 +1,7 @@
 use std::path::Path;
 
+use crate::host::AppHandle;
 use chrono::{Local, TimeZone};
-use tauri::AppHandle;
 
 use super::{
     storage::load_conversation, Attachment, ChatMessage, ChatMessageSegmentKind,
@@ -195,7 +195,7 @@ pub(crate) fn render_conversation_markdown(conversation: &Conversation, language
     format!("{}\n", sections.join("\n\n---\n\n"))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn chat_export_conversation_markdown(
     app: AppHandle,
     conversation_id: String,
@@ -211,7 +211,7 @@ pub(crate) fn chat_export_conversation_markdown(
         .map_err(|err| format!("write conversation export: {err}"))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_export_set_backup(
     app: AppHandle,
     set_id: String,
@@ -223,7 +223,7 @@ pub(crate) async fn chat_export_set_backup(
         .map_err(super::repository::repository_error)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_import_set_backup(
     app: AppHandle,
     path: String,
@@ -311,6 +311,7 @@ mod tests {
                     active_skill_id: None,
                     run_entry: None,
                     stream_outcome: None,
+                    external_possibly_sent: None,
                     usage: None,
                     anchor_usage: None,
                     cache_pair_input: None,
@@ -349,6 +350,7 @@ mod tests {
                     active_skill_id: None,
                     run_entry: None,
                     stream_outcome: Some("completed".to_string()),
+                    external_possibly_sent: None,
                     usage: None,
                     anchor_usage: None,
                     cache_pair_input: None,
@@ -442,6 +444,7 @@ mod tests {
             active_skill_id: None,
             run_entry: None,
             stream_outcome: None,
+            external_possibly_sent: None,
             usage: None,
             anchor_usage: None,
             cache_pair_input: None,

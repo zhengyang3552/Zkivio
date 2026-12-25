@@ -1,5 +1,5 @@
-import { invoke, isTauri } from '@tauri-apps/api/core'
-import { listen } from '@tauri-apps/api/event'
+import { invokeEntity as invoke, listen } from '../../api/environmentIpc'
+import { isTauri } from '@tauri-apps/api/core'
 
 export type LocalDevice = {
   id: string

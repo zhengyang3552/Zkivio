@@ -1,6 +1,5 @@
+import { invokeEntity as invoke, listen, type UnlistenFn } from '../api/environmentIpc'
 import { createContext, useCallback, useSyncExternalStore } from 'react'
-import { invoke } from '@tauri-apps/api/core'
-import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { record, text } from '../api/subagents'
 import { isTauriRuntime } from '../api/tauri'
 import { kivioMcpInvocation, kivioMcpResult } from './kivioMcpTool'
@@ -396,5 +395,6 @@ export function asRemoteSubagentMember(receipt: PeerReceipt, zh: boolean): Share
     statusLabel: isPeerStatus(status) ? peerStatuses[status]
       : delegationStatusLabel(status, false, true),
     error: receipt.error,
+    peerThreadId: receipt.threadId,
   }
 }

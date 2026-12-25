@@ -6,27 +6,39 @@ import {
   type SettingsSnapshot,
   type SettingsVersion,
 } from './tauri'
+import {
+  browserPreferencesKey, clientPreferences, clientStore, sameVersion, settingsConflict, withPreferences,
+  type ClientSnapshot, type ViewVersion,
+} from './clientPreferences'
+import { environmentView, requireCurrentView, subscribeEnvironmentView } from './environmentView'
 
 /**
- * Per-webview cache of the backend-owned canonical settings snapshot.
+ * Keep canonical host settings separate from the client-facing projection.
  *
  * Settings and their version are deliberately inseparable here. Full writes
  * must provide the version the edited value was read from; this module never
  * borrows a newer cache version to endorse an older full Settings object.
  */
+let host: SettingsSnapshot | null = null
+let client: ClientSnapshot | null = null
 let cached: SettingsSnapshot | null = null
 let inflight: Promise<SettingsSnapshot> | null = null
 let nextRequestSequence = 0
 let lastAcceptedRequestSequence = 0
+let firstViewRequestSequence = 0
+
+subscribeEnvironmentView(() => {
+  host = null
+  client = null
+  cached = null
+  inflight = null
+  firstViewRequestSequence = nextRequestSequence + 1
+})
 
 type SettingsListener = (settings: Settings) => void
 type SettingsSnapshotListener = (snapshot: SettingsSnapshot) => void
 const listeners = new Set<SettingsListener>()
 const snapshotListeners = new Set<SettingsSnapshotListener>()
-
-function sameVersion(a: SettingsVersion, b: SettingsVersion): boolean {
-  return a.epoch === b.epoch && a.revision === b.revision
-}
 
 function isEventAhead(event: SettingsChangedEvent): boolean {
   if (!cached) return true
@@ -60,27 +72,55 @@ function acceptSnapshot(
   incoming: SettingsSnapshot,
   requestSequence: number,
   notify: boolean,
+  local?: ClientSnapshot,
 ): SettingsSnapshot {
-  const current = cached
-  let accept = current === null
-  if (current) {
-    if (incoming.version.epoch === current.version.epoch) {
-      accept = incoming.version.revision > current.version.revision
-    } else {
-      accept = requestSequence >= lastAcceptedRequestSequence
-    }
+  if (requestSequence < firstViewRequestSequence) {
+    throw new DOMException('Settings target changed', 'AbortError')
   }
+  const newer = (next: SettingsVersion, current?: SettingsVersion) => !current ||
+    (next.epoch === current.epoch ? next.revision > current.revision : requestSequence >= lastAcceptedRequestSequence)
+  const changedHost = newer(incoming.version, host?.version)
+  const changedClient = local && newer(local.version, client?.version)
+  if (changedHost || !host) host = incoming
+  if (changedClient) client = local
+  if (sameVersion(host.version, incoming.version)) {
+    lastAcceptedRequestSequence = Math.max(lastAcceptedRequestSequence, requestSequence)
+  }
+  if (!cached || changedHost || changedClient) {
+    if (client) {
+      const version: ViewVersion = { ...host.version, client: client.version, viewRevision: environmentView().revision }
+      cached = { settings: withPreferences(host.settings, client.preferences), version }
+    } else cached = host
+    if (notify) notifySettingsUpdated(cached)
+  }
+  return cached
+}
 
-  if (accept) {
-    cached = incoming
-    lastAcceptedRequestSequence = Math.max(lastAcceptedRequestSequence, requestSequence)
-    if (notify) notifySettingsUpdated(incoming)
-  } else if (current && sameVersion(incoming.version, current.version)) {
-    // A later request confirming the same version still supersedes older
-    // cross-epoch requests, even though it does not need to notify consumers.
-    lastAcceptedRequestSequence = Math.max(lastAcceptedRequestSequence, requestSequence)
+async function readSnapshot(requestSequence: number, notify: boolean) {
+  const [snapshot, local] = await Promise.all([api.getSettings(), clientStore()?.read()])
+  return acceptSnapshot(snapshot, requestSequence, notify, local)
+}
+
+// The window can paint immediately, even if a remote conversation is offline.
+export async function getWindowPreferences() {
+  const store = clientStore()
+  if (!store) return getSettingsCached()
+  return client?.preferences ?? (await store.read()).preferences
+}
+
+function requireHostVersion(version: ViewVersion): SettingsVersion {
+  if (version.viewRevision !== undefined && version.viewRevision !== environmentView().revision) {
+    throw new DOMException('Settings target changed', 'AbortError')
   }
-  return cached ?? incoming
+  if (!clientStore()) {
+    if (version.client) throw new DOMException('Settings target changed', 'AbortError')
+    return version
+  }
+  if (!version.client || !host || !client || !sameVersion(version, host.version) ||
+      !sameVersion(version.client, client.version)) {
+    throw settingsConflict(version, cached?.version ?? version)
+  }
+  return host.version
 }
 
 function beginRequest(): number {
@@ -114,8 +154,7 @@ export function getSettingsSnapshotCached(): Promise<SettingsSnapshot> {
   if (cached) return Promise.resolve(cached)
   if (inflight) return inflight
   const requestSequence = beginRequest()
-  const request = api.getSettings()
-    .then((snapshot) => acceptSnapshot(snapshot, requestSequence, false))
+  const request = readSnapshot(requestSequence, false)
     .finally(() => {
       if (inflight === request) inflight = null
     })
@@ -130,7 +169,7 @@ export async function getSettingsCached(): Promise<Settings> {
 /** Force an authoritative read. Failure leaves the previous cache intact. */
 export function refreshSettingsSnapshot(): Promise<SettingsSnapshot> {
   const requestSequence = beginRequest()
-  return api.getSettings().then((snapshot) => acceptSnapshot(snapshot, requestSequence, true))
+  return readSnapshot(requestSequence, true)
 }
 
 export async function refreshSettings(): Promise<Settings> {
@@ -153,16 +192,25 @@ export async function startBackendSettingsSync(): Promise<() => void> {
   const unlisten = await api.onKivioSettingsChanged((event) => {
     if (!stopped && isEventAhead(event)) refresh()
   })
+  const onStorage = (event: StorageEvent) => {
+    if (event.key === browserPreferencesKey) refresh()
+  }
   const onFocus = () => refresh()
   const onVisibilityChange = () => {
     if (typeof document === 'undefined' || document.visibilityState === 'visible') refresh()
   }
-  if (typeof window !== 'undefined') window.addEventListener('focus', onFocus)
+  if (typeof window !== 'undefined') {
+    window.addEventListener('focus', onFocus)
+    window.addEventListener('storage', onStorage)
+  }
   if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibilityChange)
   return () => {
     stopped = true
     unlisten()
-    if (typeof window !== 'undefined') window.removeEventListener('focus', onFocus)
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('focus', onFocus)
+      window.removeEventListener('storage', onStorage)
+    }
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibilityChange)
   }
 }
@@ -173,8 +221,29 @@ export async function saveSettingsSnapshotCached(
   expectedVersion: SettingsVersion,
 ): Promise<SettingsSnapshot> {
   const requestSequence = beginRequest()
-  const saved = await api.saveSettings(settings, expectedVersion)
-  return acceptSnapshot(saved, requestSequence, true)
+  const hostVersion = requireHostVersion(expectedVersion)
+  const store = clientStore()
+  if (!store) {
+    const saved = await api.saveSettings(settings, hostVersion)
+    return acceptSnapshot(saved, requestSequence, true)
+  }
+
+  if (!host || !client || !cached) throw new DOMException('Settings unavailable', 'AbortError')
+  const view = environmentView()
+  const base = host
+  const local = client
+  const preferences = clientPreferences(settings)
+  // Restore the host's own appearance and profile before any full-object RPC.
+  const execution = withPreferences(settings, clientPreferences(base.settings))
+  let saved = base
+  if (JSON.stringify(execution) !== JSON.stringify(base.settings)) {
+    saved = await api.saveSettings(execution, hostVersion)
+    requireCurrentView(view)
+    acceptSnapshot(saved, requestSequence, true)
+  }
+  if (JSON.stringify(preferences) === JSON.stringify(local.preferences)) return cached
+  const updated = await store.save(preferences, local.version)
+  return acceptSnapshot(saved, requestSequence, true, updated)
 }
 
 /** Settings-only compatibility result; expectedVersion remains mandatory. */
@@ -193,7 +262,8 @@ export async function importSettingsSnapshotCached(
   trusted?: boolean,
 ): Promise<SettingsSnapshot> {
   const requestSequence = beginRequest()
-  const imported = trusted ? await api.importSettings(path, expectedVersion, true) : await api.importSettings(path, expectedVersion)
+  const version = requireHostVersion(expectedVersion)
+  const imported = trusted ? await api.importSettings(path, version, true) : await api.importSettings(path, version)
   return acceptSnapshot(imported, requestSequence, true)
 }
 
@@ -218,13 +288,16 @@ export async function updateSettingsCached(
   mutate: (current: Settings) => Settings,
   options: UpdateSettingsCachedOptions = {},
 ): Promise<Settings> {
+  const view = environmentView()
   const maxConflictRetries = Math.max(0, options.maxConflictRetries ?? 1)
   let base = await refreshSettingsSnapshot()
   for (let conflicts = 0; conflicts <= maxConflictRetries; conflicts += 1) {
+    requireCurrentView(view)
     const next = mutate(base.settings)
     try {
       return await saveSettingsCached(next, base.version)
     } catch (error) {
+      requireCurrentView(view)
       if (!isSettingsVersionConflict(error) || conflicts >= maxConflictRetries) throw error
       base = await refreshSettingsSnapshot()
     }
@@ -235,13 +308,19 @@ export async function updateSettingsCached(
 /** Lightweight backend mutations return the new canonical snapshot/version. */
 export async function setFavoriteModelsCached(models: string[]): Promise<void> {
   const requestSequence = beginRequest()
-  const saved = await api.setFavoriteModels(models)
-  acceptSnapshot(saved, requestSequence, true)
+  const [saved, local] = await Promise.all([api.setFavoriteModels(models), client ? undefined : clientStore()?.read()])
+  acceptSnapshot(saved, requestSequence, true, local)
 }
 
 export async function markReleaseHighlightsSeenCached(ids: string[]): Promise<void> {
   const cleaned = ids.map((id) => id.trim()).filter(Boolean)
   if (cleaned.length === 0) return
+  if (clientStore()) {
+    await updateSettingsCached(current => ({
+      ...current, seenReleaseHighlights: [...new Set([...(current.seenReleaseHighlights ?? []), ...cleaned])],
+    }))
+    return
+  }
   const requestSequence = beginRequest()
   const saved = await api.markReleaseHighlightsSeen(cleaned)
   acceptSnapshot(saved, requestSequence, true)
@@ -249,14 +328,17 @@ export async function markReleaseHighlightsSeenCached(ids: string[]): Promise<vo
 
 export async function setTranslateCardSizeCached(width: number): Promise<void> {
   const requestSequence = beginRequest()
-  const saved = await api.setTranslateCardSize(width)
-  acceptSnapshot(saved, requestSequence, true)
+  const [saved, local] = await Promise.all([api.setTranslateCardSize(width), client ? undefined : clientStore()?.read()])
+  acceptSnapshot(saved, requestSequence, true, local)
 }
 
 /** Test-only reset. */
 export function __resetSettingsCacheForTest(): void {
+  host = null
+  client = null
   cached = null
   inflight = null
+  firstViewRequestSequence = 0
   nextRequestSequence = 0
   lastAcceptedRequestSequence = 0
   listeners.clear()

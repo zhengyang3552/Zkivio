@@ -6,7 +6,7 @@ use crate::state::AppState;
 
 use super::ChatMessage;
 
-pub(crate) const CHAT_REPLY_BUSY_ERROR: &str = "该对话正在生成中，请稍后再试";
+pub(crate) use crate::chat::runtime_state::CHAT_REPLY_BUSY_ERROR;
 /// 多模型一问多答的并排上限（决策 D4）。超过此数不允许发送。
 pub(super) const MAX_REPLY_MODELS: usize = 4;
 
@@ -135,8 +135,47 @@ pub(crate) struct ChatReplyGuard<'a> {
 }
 
 impl<'a> ChatReplyGuard<'a> {
-    /// 注册一条 run 的回复槽位。返回 None 表示同一 (conversation_id, run_id) 已在进行中。
-    /// `generation` 一并登记，drop 时随槽位一起退役（不影响同会话其它在跑 run）。
+    pub(crate) fn admit(
+        state: &'a AppState,
+        conversation_id: &str,
+        make_run_id: impl FnOnce(u64) -> String,
+    ) -> Result<Self, String> {
+        let (generation, run_id) = state
+            .chat_runtime()
+            .admit_reply(conversation_id, make_run_id)?;
+        Ok(Self::registered(state, conversation_id, run_id, generation))
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(crate) fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
+    pub(super) fn register_single<R: crate::host::Runtime>(
+        &self,
+        app: &crate::host::AppHandle<R>,
+        conversation: &super::Conversation,
+        message_id: &str,
+    ) -> Result<crate::chat::protocol::RegisteredRunGuard<R>, String> {
+        crate::chat::protocol::register_reply_run(
+            app,
+            conversation,
+            self.run_id(),
+            message_id,
+            None,
+        )?;
+        Ok(crate::chat::protocol::RegisteredRunGuard::new(
+            app,
+            self.run_id(),
+            conversation.revision,
+        ))
+    }
+
+    // Fixtures that already own a generation can bind it to a test run.
+    #[cfg(test)]
     pub(crate) fn try_new(
         state: &'a AppState,
         conversation_id: &str,
@@ -149,16 +188,31 @@ impl<'a> ChatReplyGuard<'a> {
         {
             return None;
         }
+        Some(Self::registered(
+            state,
+            conversation_id,
+            run_id.to_owned(),
+            generation,
+        ))
+    }
+
+    fn registered(
+        state: &'a AppState,
+        conversation_id: &str,
+        run_id: String,
+        generation: u64,
+    ) -> Self {
+        let guard = Self {
+            state,
+            conversation_id: conversation_id.to_owned(),
+            run_id,
+            generation,
+        };
         state
             .sub_agents
             .irc
             .begin_turn(conversation_id, crate::chat::sub_agent::MAIN_AGENT_ID);
-        Some(Self {
-            state,
-            conversation_id: conversation_id.to_string(),
-            run_id: run_id.to_string(),
-            generation,
-        })
+        guard
     }
 }
 
@@ -215,9 +269,9 @@ impl ReplyArm {
         }
     }
 
-    pub(super) fn register<R: tauri::Runtime>(
+    pub(super) fn register<R: crate::host::Runtime>(
         &self,
-        app: &tauri::AppHandle<R>,
+        app: &crate::host::AppHandle<R>,
         conversation: &super::Conversation,
     ) -> Result<crate::chat::protocol::RegisteredRunGuard<R>, String> {
         crate::chat::protocol::register_reply_run(
@@ -305,9 +359,10 @@ mod tests {
 
     #[test]
     fn preflight_failure_finishes_the_registered_arm_without_losing_its_error_column() {
-        use tauri::Manager;
+        use crate::host::Manager;
 
-        let app = tauri::test::mock_app();
+        let temp = tempfile::tempdir().unwrap();
+        let app = crate::host::AppHandle::new(temp.path().to_path_buf());
         app.manage(crate::state::test_app_state());
         let state = app.state::<AppState>();
         let mut settings = Settings::default();
@@ -333,8 +388,8 @@ mod tests {
             "created_at":1,"updated_at":1,"messages":[],"revision":1
         }))
         .unwrap();
-        let _guard = arm.register(app.handle(), &conversation).unwrap();
-        let _sibling_guard = sibling.register(app.handle(), &conversation).unwrap();
+        let _guard = arm.register(&app, &conversation).unwrap();
+        let _sibling_guard = sibling.register(&app, &conversation).unwrap();
         let failure = match resolve_reply_provider(&settings, &arm.provider_id, &arm.model) {
             Ok(_) => panic!("an unsigned provider must fail preflight"),
             Err(error) => error,
@@ -355,7 +410,7 @@ mod tests {
         assert_eq!(message.id, arm.message_id);
         assert_eq!(message.stream_outcome.as_deref(), Some("error"));
         assert_eq!(message.content, failure);
-        crate::chat::protocol::finish_run(app.handle(), &arm.run_id, "error", &message.content, 2);
+        crate::chat::protocol::finish_run(&app, &arm.run_id, "error", &message.content, 2);
         assert!(state
             .chat_protocol()
             .running_snapshot(&conversation.id, &arm.run_id, &arm.message_id)
@@ -366,20 +421,56 @@ mod tests {
             .is_some());
         drop(_sibling_guard);
         for arm in [arm, sibling] {
-            crate::chat::stream_journal::clear(app.handle(), &conversation.id, &arm.message_id);
+            crate::chat::stream_journal::clear(&app, &conversation.id, &arm.message_id);
         }
+    }
+
+    #[test]
+    fn duplicate_reply_leaves_only_the_original_generation_and_can_retry_after_drop() {
+        let state = crate::state::test_app_state();
+        let runtime = state.chat_runtime();
+        let admit = || ChatReplyGuard::admit(&state, "thread", |_| "fan-out-arm".into());
+        let original = admit().unwrap();
+        assert!(matches!(admit(), Err(error) if error == CHAT_REPLY_BUSY_ERROR));
+        assert_eq!(
+            runtime.active_generation_ids("thread"),
+            vec![original.generation()]
+        );
+        assert_eq!(
+            runtime.reply_generation("thread", original.run_id()),
+            Some(original.generation())
+        );
+        drop(original);
+        assert!(!runtime.has_running_chats());
+        assert!(admit().is_ok());
+    }
+
+    #[test]
+    fn stop_during_run_id_preparation_cannot_leave_a_half_admitted_reply() {
+        let state = crate::state::test_app_state();
+        let reservation = ChatSendReservation::try_acquire(&state, "thread").unwrap();
+        let result = ChatReplyGuard::admit(&state, "thread", |_| {
+            state.chat_runtime().cancel_conversation("thread");
+            "cli".into()
+        });
+        assert!(matches!(result, Err(error) if error == "cancelled"));
+        assert!(!state.chat_runtime().has_active_generation("thread"));
+        assert_eq!(
+            state.chat_runtime().active_reply_ids("thread"),
+            vec![reservation.id()]
+        );
+        drop(reservation);
+        assert!(ChatSendReservation::try_acquire(&state, "thread").is_some());
     }
 
     #[tokio::test]
     async fn dropped_external_reply_retires_generation_and_allows_the_next_send() {
         let state = crate::state::test_app_state();
         let reservation = ChatSendReservation::try_acquire(&state, "external").unwrap();
-        let generation = state
-            .chat_runtime()
-            .begin_reply_generation("external")
-            .unwrap();
-        let reply = async {
-            let _guard = ChatReplyGuard::try_new(&state, "external", "run", generation).unwrap();
+        let guard = ChatReplyGuard::admit(&state, "external", |_| "run".into()).unwrap();
+        let generation = guard.generation();
+        let reply = async move {
+            let _guard = guard;
             std::future::pending::<()>().await;
         };
         let mut reply = Box::pin(reply);
@@ -404,39 +495,35 @@ mod tests {
         cancel_user_generation(&state, "conversation", UserStopScope::Generation, || ());
         assert!(!state.sub_agents.resume_user_turn("conversation", epoch));
         assert!(state.sub_agents.user_interrupted("conversation"));
-        assert!(state
-            .chat_runtime()
-            .begin_reply_generation("conversation")
-            .is_none());
+        assert!(matches!(
+            ChatReplyGuard::admit(&state, "conversation", |_| "late".into()),
+            Err(error) if error == "cancelled"
+        ));
         drop(first);
 
         let second = ChatSendReservation::try_acquire(&state, "conversation").unwrap();
         assert!(state
             .sub_agents
             .resume_user_turn("conversation", second.interruption_epoch()));
-        let generation = state
-            .chat_runtime()
-            .begin_reply_generation("conversation")
-            .unwrap();
+        let reply = ChatReplyGuard::admit(&state, "conversation", |_| "run".into()).unwrap();
+        let generation = reply.generation();
         cancel_user_generation(&state, "conversation", UserStopScope::Generation, || ());
         assert!(!state
             .chat_runtime()
             .is_generation_active("conversation", generation));
-        assert!(state
-            .chat_runtime()
-            .begin_reply_generation("conversation")
-            .is_none());
+        assert!(matches!(
+            ChatReplyGuard::admit(&state, "conversation", |_| "late".into()),
+            Err(error) if error == "cancelled"
+        ));
         assert!(state.sub_agents.user_interrupted("conversation"));
+        drop(reply);
         drop(second);
 
         let third = ChatSendReservation::try_acquire(&state, "conversation").unwrap();
         assert!(state
             .sub_agents
             .resume_user_turn("conversation", third.interruption_epoch()));
-        assert!(state
-            .chat_runtime()
-            .begin_reply_generation("conversation")
-            .is_some());
+        assert!(ChatReplyGuard::admit(&state, "conversation", |_| "next".into()).is_ok());
     }
 
     #[test]
@@ -454,7 +541,7 @@ mod tests {
 
         cancel_user_generation(&state, root, UserStopScope::BackgroundWait, || ());
         assert!(state.sub_agents.user_interrupted(root));
-        assert!(state.chat_runtime().begin_reply_generation(root).is_none());
+        assert!(ChatReplyGuard::admit(&state, root, |_| "late".into()).is_err());
         assert_eq!(state.sub_agents.jobs.status(&job), Some(JobStatus::Running));
         state
             .sub_agents
@@ -472,7 +559,7 @@ mod tests {
         assert!(state
             .sub_agents
             .resume_user_turn(root, next.interruption_epoch()));
-        assert!(state.chat_runtime().begin_reply_generation(root).is_some());
+        assert!(ChatReplyGuard::admit(&state, root, |_| "next".into()).is_ok());
     }
 
     #[tokio::test]
@@ -488,9 +575,6 @@ mod tests {
         assert!(state
             .sub_agents
             .resume_user_turn("conversation", next.interruption_epoch()));
-        assert!(state
-            .chat_runtime()
-            .begin_reply_generation("conversation")
-            .is_some());
+        assert!(ChatReplyGuard::admit(&state, "conversation", |_| "next".into()).is_ok());
     }
 }

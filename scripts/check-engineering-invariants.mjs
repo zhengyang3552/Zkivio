@@ -15,6 +15,10 @@ const CANONICAL_CONTROL_STYLE_OWNERS = new Set([
   'src/styles/chat-01-main.css',
 ])
 
+const LEGACY_KEYRING_MIGRATION_ALLOWLIST = new Set([
+  'src-tauri/src/provider_oauth.rs',
+])
+
 const PROGRESS_RING_DURATION_ALLOWLIST = new Set([
   'src/chat/ContextIndicator.tsx',
   'src/chat/ExternalCliAccount.tsx',
@@ -144,24 +148,35 @@ export function checkTsMotionAndScrollbarInvariants(root) {
   return violations
 }
 
+const MANAGED_STATE_STRUCTS = [
+  { file: 'src-tauri/src/state.rs', structName: 'AppState' },
+  { file: 'src-tauri/src/bots/mod.rs', structName: 'Bots' },
+  { file: 'src-tauri/src/im/mod.rs', structName: 'ImGateway' },
+  { file: 'src-tauri/src/remote_web/mod.rs', structName: 'RemoteWebGateway' },
+  { file: 'src-tauri/src/scheduled_tasks/mod.rs', structName: 'ScheduledTasks' },
+]
+
 export function checkAppStateEncapsulation(root) {
-  const statePath = path.join(root, 'src-tauri/src/state.rs')
-  if (!fs.existsSync(statePath)) return []
-  const source = fs.readFileSync(statePath, 'utf8')
   const violations = []
-  const structBody = source.split('pub struct AppState {')[1]?.split('\n}')[0] ?? ''
-  for (const rawLine of structBody.split('\n')) {
-    const line = rawLine.trim()
-    if (!line || line.startsWith('//') || line.startsWith('#')) continue
-    if (line.startsWith('pub ') || line.startsWith('pub(')) {
-      for (const forbidden of ['Mutex<', 'RwLock<', 'Atomic', 'HashMap<', 'BTreeMap<', 'HashSet<', 'BTreeSet<']) {
-        if (line.includes(forbidden)) {
-          violations.push({
-            kind: 'app_state_public_primitive',
-            file: 'src-tauri/src/state.rs',
-            line: 1,
-            detail: `AppState must encapsulate domain locks and maps behind owner handles: ${line}`,
-          })
+  for (const { file, structName } of MANAGED_STATE_STRUCTS) {
+    const statePath = path.join(root, file)
+    if (!fs.existsSync(statePath)) continue
+    const source = fs.readFileSync(statePath, 'utf8')
+    const marker = `pub struct ${structName} {`
+    const structBody = source.split(marker)[1]?.split('\n}')[0] ?? ''
+    for (const rawLine of structBody.split('\n')) {
+      const line = rawLine.trim()
+      if (!line || line.startsWith('//') || line.startsWith('#')) continue
+      if (line.startsWith('pub ') || line.startsWith('pub(')) {
+        for (const forbidden of ['Mutex<', 'RwLock<', 'Atomic', 'HashMap<', 'BTreeMap<', 'HashSet<', 'BTreeSet<']) {
+          if (line.includes(forbidden)) {
+            violations.push({
+              kind: 'app_state_public_primitive',
+              file,
+              line: 1,
+              detail: `${structName} must encapsulate domain locks and maps behind owner handles: ${line}`,
+            })
+          }
         }
       }
     }
@@ -200,7 +215,21 @@ export function checkLegacyLintCeilings(root) {
   return violations
 }
 
-export function checkMarkdownLinks(root, docRelPaths = ['AGENTS.md']) {
+const DEFAULT_MARKDOWN_LINK_DOCS = [
+  'AGENTS.md',
+  'README.md',
+  'README.en.md',
+  'CONTEXT.md',
+  'PRODUCT.md',
+  'docs/ARCHITECTURE.md',
+  'docs/architecture-state-ownership.md',
+  'docs/backup.md',
+  'docs/engineering-standards.md',
+  'docs/im-channels.md',
+  'docs/RELEASE_PACKAGING.md',
+]
+
+export function checkMarkdownLinks(root, docRelPaths = DEFAULT_MARKDOWN_LINK_DOCS) {
   const violations = []
   const linkRe = /\[[^\]]*\]\(([^)#\s]+)(?:#[^)]*)?\)/g
   for (const rel of docRelPaths) {
@@ -238,11 +267,54 @@ export function validateCommitMessage(message) {
   return violations
 }
 
+export function checkNoNewKeyringUsage(root) {
+  const violations = []
+  const rsFiles = [
+    ...walkFiles(path.join(root, 'src-tauri/src'), (name) => name.endsWith('.rs')),
+    ...walkFiles(path.join(root, 'crates'), (name) => name.endsWith('.rs')),
+  ]
+  for (const file of rsFiles) {
+    const rel = relPath(root, file)
+    if (LEGACY_KEYRING_MIGRATION_ALLOWLIST.has(rel)) continue
+    const stripped = stripJsComments(fs.readFileSync(file, 'utf8'))
+    for (const match of stripped.matchAll(/\b(?:use\s+keyring\b|keyring::)/g)) {
+      const line = stripped.slice(0, match.index).split('\n').length
+      violations.push({
+        kind: 'os_keyring_forbidden',
+        file: rel,
+        line,
+        detail: 'OS Keychain / `keyring` crate is strictly forbidden; store credentials in app_data_dir() private JSON files (0700 dir / 0600 file).',
+      })
+    }
+  }
+  return violations
+}
+
+// CLI adapters own transport and native sessions. Chat commits a turn once.
+export function checkChatExecutionOwnership(root) {
+  const violations = []
+  const adapters = path.join(root, 'src-tauri/src/external_agents')
+  for (const file of walkFiles(adapters, (name) => name.endsWith('.rs') && !/(^|_)tests\.rs$/.test(name))) {
+    const source = stripJsComments(fs.readFileSync(file, 'utf8'))
+    for (const match of source.matchAll(/\b(?:ChatReplyGuard|RegisteredRunGuard|register_reply_run|finish_reply_generation|push_assistant_message|finish_run|register_run)\b/g)) {
+      violations.push({
+        kind: 'chat_turn_ownership',
+        file: relPath(root, file),
+        line: source.slice(0, match.index).split('\n').length,
+        detail: `Move ${match[0]} into Chat. Return the CLI result through the Chat execution entry point.`,
+      })
+    }
+  }
+  return violations
+}
+
 export function collectEngineeringViolations(root) {
   return [
     ...checkCssInvariants(root),
     ...checkTsMotionAndScrollbarInvariants(root),
     ...checkAppStateEncapsulation(root),
+    ...checkChatExecutionOwnership(root),
+    ...checkNoNewKeyringUsage(root),
     ...checkLegacyLintCeilings(root),
     ...checkMarkdownLinks(root),
   ]
@@ -271,5 +343,5 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     }
     process.exit(1)
   }
-  console.log('Engineering invariants passed (CSS controls, scrollbars, motion tokens, AppState encapsulation, doc links).')
+  console.log('Engineering invariants passed (CSS controls, scrollbars, motion tokens, AppState encapsulation, Chat turn ownership, no OS keyring, doc links).')
 }

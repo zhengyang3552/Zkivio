@@ -17,6 +17,7 @@ import {
   PREVIEW_RELEASE_HIGHLIGHT,
   type ReleaseHighlightEntry,
 } from './catalog'
+import { whatsNew408 } from './WhatsNew408'
 import { ReleaseHighlightsModal } from './ReleaseHighlightsModal'
 
 describe('ReleaseHighlights catalog & modal', () => {
@@ -48,7 +49,15 @@ describe('ReleaseHighlights catalog & modal', () => {
     expect(findPendingReleaseHighlight('4.1.2', ['release-4.1-major'], entries)).toBeNull()
   })
 
-  it('navigates slides and triggers primary CTA action cleanly', async () => {
+  it('shows the new five-page tour once for 4.0.8, even after viewing 4.0.7', () => {
+    const previous = 'release-post-4.0.6-flagship'
+    expect(findPendingReleaseHighlight('4.0.7', [])?.id).toBe(previous)
+    expect(findPendingReleaseHighlight('v4.0.8', [previous])).toBe(whatsNew408)
+    expect(whatsNew408.slides).toHaveLength(5)
+    expect(findPendingReleaseHighlight('4.0.8', [whatsNew408.id])).toBeNull()
+  })
+
+  it('navigates the tour and opens remote access on the final page', async () => {
     // jsdom <dialog> polyfill if showModal is unimplemented
     if (!HTMLDialogElement.prototype.showModal) {
       HTMLDialogElement.prototype.showModal = function showModal() {
@@ -61,36 +70,27 @@ describe('ReleaseHighlights catalog & modal', () => {
 
     const onClose = vi.fn()
     const onAction = vi.fn()
-    const entry: ReleaseHighlightEntry = {
-      id: 'release-demo',
-      version: '4.1.0',
-      slides: [
-        PREVIEW_RELEASE_HIGHLIGHT.slides[0],
-        {
-          ...PREVIEW_RELEASE_HIGHLIGHT.slides[1],
-          primaryCta: {
-            label: { zh: '打开设置', en: 'Open Settings' },
-            action: { kind: 'settings', tab: 'about' },
-          },
-        },
-      ],
-    }
-
     render(
       <ReleaseHighlightsModal
-        entry={entry}
+        entry={whatsNew408}
         lang="zh"
         onClose={onClose}
         onAction={onAction}
       />,
     )
 
-    expect(screen.getByText('你的专属 AI 数字员工')).toBeInTheDocument()
+    expect(screen.getByText('换台设备，接着工作')).toBeInTheDocument()
     await userEvent.click(screen.getByRole('button', { name: '下一步' }))
-    expect(screen.getByText('自动化串联 Bot 与多类节点')).toBeInTheDocument()
+    expect(screen.getByText('给每个 Bot 配好专长')).toBeInTheDocument()
 
-    await userEvent.click(screen.getByRole('button', { name: '打开设置' }))
-    expect(onAction).toHaveBeenCalledWith({ kind: 'settings', tab: 'about' })
+    await userEvent.click(screen.getByRole('button', { name: '第 3 页' }))
+    expect(screen.getByText('在常用聊天软件里找 Bot')).toBeInTheDocument()
+    await userEvent.keyboard('{ArrowRight}')
+    expect(screen.getByText('把插件装到指定设备')).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: '下一步' }))
+    expect(screen.getByText('追问细节，不打断主对话')).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: '连接设备' }))
+    expect(onAction).toHaveBeenCalledWith({ kind: 'settings', tab: 'remote' })
     expect(onClose).toHaveBeenCalledOnce()
   })
 })

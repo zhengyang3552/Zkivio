@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use super::messages::{is_subagent_report, last_turn_user, last_turn_user_index};
 
-use tauri::{AppHandle, Manager, State};
+use crate::host::{AppHandle, Manager, State};
 use uuid::Uuid;
 
 use crate::chat::agent::execute::truncate_chars;
@@ -300,7 +300,7 @@ pub(super) fn apply_reply_with_model_result(
 }
 
 /// 更新单条消息（仅助手回复）
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_update_message(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -472,7 +472,7 @@ pub(super) fn restore_todo_state_from_history(conversation: &mut Conversation) {
 /// 重新生成助手回复（移除该条及之后的消息，再基于此前上下文请求新回复）。
 /// `new_content`：编辑用户提问并重新生成——仅当目标是 user 消息时有效，先替换其内容
 /// 再走截断+重生成（附件保留；一个原子命令，避免"改了历史但不重生成"的不一致状态）。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_regenerate_message(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -639,6 +639,7 @@ pub(crate) async fn chat_regenerate_message(
         None,
         crate::chat::agent::AgentRunEntry::Regenerate,
         None,
+        Default::default(),
     )
     .await;
     if reply_outcome.as_ref().is_err_and(|e| e == "cancelled") {
@@ -664,7 +665,7 @@ pub(crate) async fn chat_regenerate_message(
 }
 
 /// 删除单条消息
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_delete_message(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -754,7 +755,7 @@ pub(crate) async fn chat_delete_message(
 /// ponytail: 用户上传的附件（`att_*`）留在会话附件目录里 —— 原文回输入框但附件不回，
 /// 删掉就找不回来了，清理留给会话删除时的整目录清空。GC 托管的 `msgimg-*`、
 /// `artifact-*` 和 `htmlrender-*.html` 在下面按引用对账回收。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_rewind_to_message(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -923,14 +924,14 @@ pub(super) fn build_fork_messages_before_anchor(
 /// 分叉成新对话（方案 B）：把源对话某消息及其之前的消息复制进一个全新对话，之后独立继续。
 /// 纯复制 + 打开，不自动发送（决策 Q1）。新对话继承源的会话级配置、深拷被引用的附件/图片
 /// artifact，并记录 `forked_from` 供 UI 面包屑回跳。源对话完全只读、不受影响。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_fork_conversation(
     app: AppHandle,
     conversation_id: String,
     message_id: String,
     exclude_anchor: Option<bool>,
 ) -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         // Read committed history, not the live draft journal. Copying a prefix
         // neither needs the source send reservation nor pauses its running goal.
         let source = load_conversation(&app, &conversation_id)?;
@@ -1102,8 +1103,8 @@ pub(crate) async fn fork_conversation_snapshot(
         )?;
     }
 
-    let created = crate::chat::repository::repository(&app)
-        .create(&app, conversation)
+    let created = crate::chat::repository::repository(app)
+        .create(app, conversation)
         .await;
     let (conversation, warning) = match created {
         Ok(conversation) => (conversation, None),
@@ -1628,7 +1629,10 @@ async fn delete_single_conversation(
     let artifacts = crate::chat::sub_agent::registry::artifacts_dir(app, conversation_id)?;
     retire_runtime_for_deletion(app, state, conversation_id).await?;
     forget_subagents(state, conversation_id, || Ok(artifacts)).await?;
-    crate::chat::popout::close_popout_for_conversation(app, conversation_id);
+    #[cfg(feature = "desktop")]
+    if let Ok(desktop) = app.desktop() {
+        crate::chat::popout::close_popout_for_conversation(desktop, conversation_id);
+    }
     crate::chat::repository::repository(app)
         .delete(app, conversation_id)
         .await
@@ -1703,10 +1707,10 @@ async fn delete_conversation_with_delegations(
 }
 
 /// 删除对话
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_delete_conversation(
     app: AppHandle,
-    state: tauri::State<'_, crate::state::AppState>,
+    state: crate::host::State<'_, crate::state::AppState>,
     conversation_id: String,
 ) -> Result<serde_json::Value, String> {
     let (warnings, _) =
@@ -1718,7 +1722,7 @@ pub(crate) async fn chat_delete_conversation(
 }
 
 /// 更新对话（标题、置顶、归档、文件夹等）
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_update_conversation(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1996,7 +2000,7 @@ pub(crate) async fn chat_update_conversation(
 }
 
 /// 对话库批量更新：收藏/归档/移入集或项目。一次 IPC，走 repository bulk_mutate。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_bulk_update_conversations(
     app: AppHandle,
     ids: Vec<String>,
@@ -2114,7 +2118,7 @@ pub(crate) async fn chat_bulk_update_conversations(
 }
 
 /// 对话库批量删除。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_bulk_delete_conversations(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -2196,7 +2200,7 @@ pub(super) fn apply_group_selection(
 /// 设置某个多答组（task 06-30）的「选中条」（决策 D5）：用户点选某一列后续聊以它为准。
 /// `message_id` 必须是属于 `group_id` 这组的某条 assistant 消息；写入
 /// `conversation.group_selections[group_id] = message_id`，下一轮历史拼装据此只保留该条。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_set_group_selection(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -2242,7 +2246,7 @@ pub(crate) async fn chat_set_group_selection(
     }))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_get_branches(
     app: AppHandle,
     conversation_id: String,
@@ -2267,7 +2271,7 @@ pub(crate) async fn chat_get_branches(
     Ok(serde_json::json!({"success":true,"branches":branches}))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_switch_branch(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -2341,7 +2345,7 @@ pub(super) fn prepare_reply_with_model_history(
 }
 
 /// 对最后一轮同一问题再请一个模型作答。已有回答保留，新回答作为多答组的一列。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_reply_with_model(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -2455,6 +2459,7 @@ pub(crate) async fn chat_reply_with_model(
         model.trim().to_string(),
     );
     let _arm_guard = arm.register(&app, &arm_conversation)?;
+    let _preview_streak = super::reply::PreviewStreakGuard::begin(&conversation_id);
     let run_entry = agent_run_entry_label(crate::chat::agent::AgentRunEntry::Send);
     let _bot_activity = arm_conversation
         .bot_id
@@ -2486,6 +2491,7 @@ pub(crate) async fn chat_reply_with_model(
         Some(&arm),
         false,
         None,
+        Default::default(),
     )
     .await;
     if let Some((bot_id, conv_id)) = bot_guard {

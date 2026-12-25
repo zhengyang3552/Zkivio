@@ -13,8 +13,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::host::AppHandle;
 use serde::Serialize;
-use tauri::AppHandle;
 
 use crate::settings::HookDef;
 
@@ -130,7 +130,7 @@ pub struct HookDispatcher {
     tx: tokio::sync::mpsc::UnboundedSender<HookJob>,
     /// 生产路径不 join worker（detached，Drop 后自行排空退出）；只有单测的 `drain` 会等它。
     #[cfg_attr(not(test), allow(dead_code))]
-    worker: tauri::async_runtime::JoinHandle<()>,
+    worker: crate::host::async_runtime::JoinHandle<()>,
     shared: Arc<Shared>,
 }
 
@@ -306,7 +306,7 @@ impl HookDispatcher {
         });
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<HookJob>();
         let worker_shared = Arc::clone(&shared);
-        let worker = tauri::async_runtime::spawn(async move {
+        let worker = crate::host::async_runtime::spawn(async move {
             while let Some(job) = rx.recv().await {
                 worker_shared.queued.fetch_sub(1, Ordering::Relaxed);
                 run_job(&worker_shared, job).await;

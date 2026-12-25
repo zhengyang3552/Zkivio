@@ -1,4 +1,4 @@
-use tauri::State;
+use crate::host::State;
 
 use crate::chat::model_metadata::{
     thinking_capabilities_for_model, ThinkingCapabilities, ThinkingOffMode,
@@ -53,7 +53,7 @@ pub(crate) fn resolve_thinking(
 
 /// Return both the effort levels and Off semantics, including toggle-only models.
 /// 传 `provider_id` 而不是 api_format：override 挂在 provider 上，api_format 也能就地取到。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn chat_thinking_capabilities_for_model(
     state: State<'_, AppState>,
     model: String,

@@ -1,7 +1,7 @@
 use super::{SubAgentManager, MAIN_AGENT_ID};
+use crate::host::{AppHandle, Manager};
 use crate::{native_tools::BackgroundCommandStatus, state::AppState};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Manager};
 
 pub(crate) fn owner_for_run(manager: &SubAgentManager, root: &str, run: &str) -> String {
     manager

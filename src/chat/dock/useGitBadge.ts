@@ -1,5 +1,6 @@
-// 按工作目录共享 Git 快照、watcher 和兜底轮询；无消费者时释放缓存。
+// 按设备和工作目录共享 Git 快照、watcher 和兜底轮询；无消费者时释放缓存。
 import { useCallback, useSyncExternalStore } from 'react'
+import { environmentView, subscribeEnvironmentView } from '../../api/environmentView'
 import { dockApi } from './api'
 import { gitStatusSignature } from './gitReviewModel'
 import type { GitDiffStat, GitRepoState } from '../../api/dockContracts'
@@ -34,7 +35,7 @@ class GitBadgeStore {
   private pending = false
   private epoch = 0
 
-  constructor(private workdir: string) {}
+  constructor(private workdir: string, private key: string, private owner: ReturnType<typeof environmentView>) {}
 
   getSnapshot = (): Snapshot => this.snapshot
 
@@ -81,7 +82,7 @@ class GitBadgeStore {
         this.epoch += 1
         this.snapshot = EMPTY
         this.signature = gitStatusSignature(null)
-        if (stores.get(this.workdir) === this) stores.delete(this.workdir)
+        if (stores.get(this.key) === this) stores.delete(this.key)
       })
     }
   }
@@ -94,13 +95,13 @@ class GitBadgeStore {
     // 延迟到微任务：同轮挂载两个消费者/批量文件事件只查询一次。
     this.inFlight = Promise.resolve().then(async () => {
       try {
-        while (this.pending && this.listeners.size) {
+        while (this.pending && this.listeners.size && environmentView() === this.owner) {
           this.pending = false
           const epoch = this.epoch
           const includeDiffStat = this.wantsDiff()
           try {
             const next = await dockApi.gitSnapshot(this.workdir, includeDiffStat)
-            if (epoch !== this.epoch || !this.listeners.size) continue
+            if (epoch !== this.epoch || !this.listeners.size || environmentView() !== this.owner) continue
             this.publish({
               state: next.state,
               diffStat: this.wantsDiff() ? next.diffStat : null,
@@ -130,26 +131,28 @@ class GitBadgeStore {
 }
 
 export function useGitBadge(workdir: string, includeDiffStat = false): GitBadge {
+  const owner = useSyncExternalStore(subscribeEnvironmentView, environmentView, environmentView)
+  const key = JSON.stringify([owner.environmentId, owner.revision, workdir])
   // 仅在 React 提交订阅时创建缓存；放弃的并发 render 不留下仓库条目。
   const subscribe = useCallback(
     (listener: () => void) => {
-      let store = stores.get(workdir)
+      let store = stores.get(key)
       if (!store) {
-        store = new GitBadgeStore(workdir)
-        stores.set(workdir, store)
+        store = new GitBadgeStore(workdir, key, owner)
+        stores.set(key, store)
       }
       return store.subscribe(listener, includeDiffStat)
     },
-    [workdir, includeDiffStat],
+    [workdir, includeDiffStat, key, owner],
   )
-  const getSnapshot = useCallback(() => stores.get(workdir)?.getSnapshot() ?? EMPTY, [workdir])
+  const getSnapshot = useCallback(() => stores.get(key)?.getSnapshot() ?? EMPTY, [key])
   const refresh = useCallback(
-    (options?: { silent?: boolean }) => stores.get(workdir)?.refresh(options) ?? Promise.resolve(),
-    [workdir],
+    (options?: { silent?: boolean }) => stores.get(key)?.refresh(options) ?? Promise.resolve(),
+    [key],
   )
   const applyMutationState = useCallback((next: GitRepoState) => {
-    stores.get(workdir)?.applyMutationState(next)
-  }, [workdir])
+    stores.get(key)?.applyMutationState(next)
+  }, [key])
   const snapshot = useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
   return { ...snapshot, refresh, applyMutationState }
 }

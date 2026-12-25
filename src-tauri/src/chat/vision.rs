@@ -4,9 +4,9 @@ use std::{
     time::Instant,
 };
 
+use crate::host::{AppHandle, Manager};
 use base64::{engine::general_purpose, Engine as _};
 use serde_json::Value;
-use tauri::{AppHandle, Manager};
 use uuid::Uuid;
 
 use crate::chat::model_metadata::{model_supports_image_generation, model_supports_vision};

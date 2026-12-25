@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use tauri::{AppHandle, Manager};
+use crate::host::{AppHandle, Manager};
 
 use crate::chat::storage::{
     conversations_dir, find_project_by_id, load_conversation, resolve_conversation_project,

@@ -2,7 +2,7 @@ import { FolderIcon as FolderOpen } from '../components/FileIcon'
 import { ErrorNotice } from '../components/AppNotice'
 import { useEffect, useMemo } from 'react'
 import { ArrowLeft, BookOpen, FolderPlus, RefreshCw, Search, Trash2 } from 'lucide-react'
-import { open } from '@tauri-apps/plugin-dialog'
+import { open } from '../api/environmentDialog'
 import {
   externalCliSettingsApi as piSkillsSettingsApi,
   type PiSkillEntry,

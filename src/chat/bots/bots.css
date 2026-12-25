@@ -44,7 +44,7 @@
   transition: background var(--kv-dur-normal) var(--kv-ease-out);
 }
 
-/* 模板弹窗的表面：原先三者都是 bg-white / bg-neutral-*/ + dark: 变体，暗色下会整块发白。 */
+/* 模板弹窗跟随主题表面颜色，避免在暗色模式下发白。 */
 .kv-tpl-nav {
   background: color-mix(in srgb, var(--text) 3%, var(--theme-surface));
 }
@@ -82,6 +82,11 @@
   color: var(--text);
   outline: none !important;
   border-radius: 0;
+}
+
+.kv-bot-name-bare-input--compact {
+  font-size: 15.5px;
+  line-height: 24px;
 }
 
 .kv-bot-name-bare-input::placeholder {
@@ -333,14 +338,14 @@
   pointer-events: auto;
 }
 
-.kv-bot-sidebar-row:hover .kv-bot-row-meta,
-.kv-bot-sidebar-row:has(:focus-visible) .kv-bot-row-meta,
+.kv-bot-sidebar-row:hover .kv-bot-row-trailing:has(.kv-bot-row-actions) .kv-bot-row-meta,
+.kv-bot-sidebar-row:has(:focus-visible) .kv-bot-row-trailing:has(.kv-bot-row-actions) .kv-bot-row-meta,
 .kv-bot-sidebar-row.is-menu-open .kv-bot-row-meta {
   visibility: hidden;
 }
 
-.kv-bot-sidebar-row:hover .kv-bot-row-trailing,
-.kv-bot-sidebar-row:has(:focus-visible) .kv-bot-row-trailing,
+.kv-bot-sidebar-row:hover .kv-bot-row-trailing:has(.kv-bot-row-actions),
+.kv-bot-sidebar-row:has(:focus-visible) .kv-bot-row-trailing:has(.kv-bot-row-actions),
 .kv-bot-sidebar-row.is-menu-open .kv-bot-row-trailing {
   min-width: 50px;
 }
@@ -810,6 +815,167 @@ button:hover > .kv-bot-avatar-momo .kv-bot-momo-eyes {
   overflow-y: auto;
 }
 
+/* ---------- 7. Bot Right-Dock Inspector Cards & Rows ---------- */
+
+.kv-bot-panel-card {
+  border: 1px solid color-mix(in srgb, var(--text) 8%, transparent);
+  border-radius: 12px;
+  background: var(--theme-surface);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--text) 3.5%, transparent);
+  overflow: hidden;
+}
+
+.dark .kv-bot-panel-card {
+  border-color: var(--theme-surface-border);
+  background: color-mix(in srgb, var(--theme-surface) 92%, var(--text) 4%);
+  box-shadow: none;
+}
+
+.kv-bot-profile-card {
+  position: relative;
+  border: 1px solid color-mix(in srgb, var(--bot-accent, var(--accent)) 14%, color-mix(in srgb, var(--text) 8%, transparent));
+  border-radius: 14px;
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--bot-accent, var(--accent)) 7%, var(--theme-surface)) 0%,
+    var(--theme-surface) 76%
+  );
+  box-shadow: 0 1px 3px color-mix(in srgb, var(--text) 4%, transparent);
+  overflow: hidden;
+}
+
+.dark .kv-bot-profile-card {
+  border-color: color-mix(in srgb, var(--bot-accent, var(--accent)) 20%, var(--theme-surface-border));
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--bot-accent, var(--accent)) 12%, var(--theme-surface)) 0%,
+    color-mix(in srgb, var(--theme-surface) 92%, var(--text) 4%) 76%
+  );
+  box-shadow: none;
+}
+
+.kv-bot-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 24px;
+  padding: 0 2px;
+  margin-bottom: 6px;
+}
+
+.kv-bot-section-title {
+  display: inline-flex;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 550;
+  letter-spacing: 0.01em;
+  color: var(--text-muted);
+}
+
+.kv-bot-meta-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+}
+
+.kv-bot-paused-chip {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--warning) 14%, transparent);
+  color: var(--warning);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 16px;
+}
+
+.dark .kv-bot-paused-chip {
+  background: color-mix(in srgb, var(--warning) 20%, transparent);
+}
+
+.kv-bot-icon-tile {
+  display: inline-flex;
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--text) 4.5%, transparent);
+  color: var(--text-muted);
+}
+
+.kv-bot-panel-row {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  text-align: left;
+  transition: background-color var(--kv-dur-fast) var(--kv-ease-out);
+}
+
+.kv-bot-panel-row--top {
+  align-items: flex-start;
+}
+
+.kv-bot-panel-row--interactive {
+  transition: background-color var(--kv-dur-fast) var(--kv-ease-out);
+}
+
+.kv-bot-panel-row--interactive:hover {
+  background: color-mix(in srgb, var(--text) 3%, transparent);
+}
+
+.kv-bot-panel-row--interactive.is-selected {
+  background: color-mix(in srgb, var(--text) 5.5%, transparent);
+}
+
+.kv-bot-panel-divide > * + * {
+  border-top: 1px solid color-mix(in srgb, var(--text) 6%, transparent);
+}
+
+.kv-bot-panel-inset {
+  border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--text) 6.5%, transparent);
+  background: color-mix(in srgb, var(--text) 2.5%, transparent);
+  padding: 8px 10px;
+}
+
+.kv-bot-doc-sheet {
+  display: flex;
+  min-height: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
+  margin: 8px 14px 14px;
+  border: 1px solid color-mix(in srgb, var(--text) 8%, transparent);
+  border-radius: 12px;
+  background: var(--theme-surface);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--text) 3.5%, transparent);
+  overflow: hidden;
+}
+
+.dark .kv-bot-doc-sheet {
+  border-color: var(--theme-surface-border);
+  background: color-mix(in srgb, var(--theme-surface) 92%, var(--text) 4%);
+  box-shadow: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .kv-bot-create-modal[open],
   .kv-bot-templates-modal[open],
@@ -837,6 +1003,8 @@ button:hover > .kv-bot-avatar-momo .kv-bot-momo-eyes {
   .kv-bot-avatar-momo,
   .kv-bot-momo-rig,
   .kv-bot-momo-eyes,
+  .kv-bot-panel-row,
+  .kv-bot-panel-row--interactive,
   .kv-bot-runtime__default-row,
   .kv-bot-runtime__rail-btn,
   .kv-bot-runtime__effort-pill,

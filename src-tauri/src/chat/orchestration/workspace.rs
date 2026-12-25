@@ -4,9 +4,9 @@ use std::{
     sync::{LazyLock, Mutex},
 };
 
+use crate::host::{AppHandle, Emitter, Manager};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Manager};
 
 use super::super::{
     storage,
@@ -236,7 +236,7 @@ impl LaunchWorkspace {
                 let id = conversation_id.to_owned();
                 let base = base.clone();
                 let branch = branch.clone();
-                let (path, branch) = tauri::async_runtime::spawn_blocking(move || {
+                let (path, branch) = crate::host::async_runtime::spawn_blocking(move || {
                     crate::dock::git::prepare_project_worktree(
                         &root,
                         &id,
@@ -332,7 +332,7 @@ pub(crate) async fn queue_handoff(
     let app = app.clone();
     let source = source.to_owned();
     let grant = grant.map(str::to_owned);
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         let result = finish_handoff(&app, &source, grant.as_deref(), &strategy, plan).await;
         let mut status = match &result {
             Ok(worktree) => json!({"id":request_id,"status":"attached","worktree":worktree}),
@@ -345,11 +345,12 @@ pub(crate) async fn queue_handoff(
         if let (Ok(_), Some(prompt)) = (result, request.continuation_prompt) {
             let (_cancel, cancelled) = tokio::sync::watch::channel(false);
             let check_writable =
-                || super::workspace_source(&app, &source, grant.as_deref(), true).is_ok();
+                |_: &str| super::workspace_source(&app, &source, grant.as_deref(), true).is_ok();
             if let Err(error) = super::super::commands::send::send_user_message_when_idle(
                 &app,
                 &source,
                 prompt,
+                Default::default(),
                 cancelled,
                 &check_writable,
                 &|| {},

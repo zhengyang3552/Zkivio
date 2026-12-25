@@ -4,7 +4,7 @@ import { useModelDatabase } from '../data/useModelDatabase'
 // 知识库中心页（扩展 → 知识库）：与任务/插件中心同级同语汇的独立页面。
 // 库列表卡片网格 + 库详情（导入/进度/重建）+ 检索测试 + RAG 设置。
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
-import { open } from '@tauri-apps/plugin-dialog'
+import { open } from '../api/environmentDialog'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import {
   AlertCircle,

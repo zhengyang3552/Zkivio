@@ -1,16 +1,37 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
+static LIVE_SESSION_KIVIO_TOOLS: LazyLock<parking_lot::Mutex<HashMap<Uuid, HashSet<String>>>> =
+    LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
+
+fn remember_live_session_kivio_tools(instance_id: Uuid, tools: HashSet<String>) {
+    if tools.is_empty() {
+        LIVE_SESSION_KIVIO_TOOLS.lock().remove(&instance_id);
+    } else {
+        LIVE_SESSION_KIVIO_TOOLS.lock().insert(instance_id, tools);
+    }
+}
+
+fn live_session_kivio_tools(instance_id: Uuid) -> HashSet<String> {
+    LIVE_SESSION_KIVIO_TOOLS
+        .lock()
+        .get(&instance_id)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn forget_live_session_tracking(instance_id: Uuid) {
+    LIVE_SESSION_KIVIO_TOOLS.lock().remove(&instance_id);
+}
+
+use crate::host::{AppHandle, Manager, State};
 use chrono::Local;
-use tauri::{AppHandle, Manager, State};
 use uuid::Uuid;
 
 use crate::chat::agent::AgentRunEntry;
-use crate::chat::commands::{
-    emit_chat_stream_delta, emit_chat_tool_record, push_assistant_message,
-};
+use crate::chat::commands::{emit_chat_stream_delta, emit_chat_tool_record};
 use crate::chat::memory::l1_prompt_block;
 use crate::chat::model::ModelUsage;
 use crate::chat::protocol::{emit_run_event, ChatRunEvent, ChatSegmentPayload};
@@ -63,7 +84,7 @@ fn context_reset_notice_event() -> UnifiedAgentEvent {
 /// 崩溃留下的残渣 24h 后被回收。
 const SYSTEM_PROMPT_FILE_PREFIX: &str = "kivio-extsys-";
 
-/// The assistant message is saved and its terminal event is published.
+/// The protocol outcome. Chat commits the response before returning it to callers.
 #[must_use]
 #[derive(Debug, PartialEq, Eq)]
 pub enum ExternalCliTurnOutcome {
@@ -116,171 +137,138 @@ fn write_system_prompt_file(conversation_id: &str, instructions: &str) -> Result
     Ok(path)
 }
 
-pub async fn run_external_cli_slash_command(
-    app: &AppHandle,
-    state: &State<'_, AppState>,
-    conversation: &mut Conversation,
-    slash_command: &str,
-) -> Result<ExternalCliTurnOutcome, String> {
-    if !is_cli_slash_input(slash_command) {
-        return Err("外部 CLI slash 命令必须以 / 开头".to_string());
-    }
-    let _bot_activity = conversation
-        .bot_id
-        .as_deref()
-        .map(|bot_id| {
-            crate::bots::service(app)
-                .inner()
-                .begin_activity(bot_id, &conversation.id)
-        })
-        .transpose()?;
-    let bot_guard = conversation
-        .bot_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(|id| (id.to_string(), conversation.id.clone()));
-    if let Some((ref bot_id, ref conv_id)) = bot_guard {
-        crate::bots::runtime::on_bot_turn_started(app, bot_id, conv_id);
-    }
-    let res = run_external_cli_reply(
-        app,
-        state,
-        conversation,
-        None,
-        slash_command,
-        &[],
-        &[],
-        None,
-        AgentRunEntry::Send,
-    )
-    .await;
-    if let Some((bot_id, conv_id)) = bot_guard {
-        let ok = matches!(res, Ok(ExternalCliTurnOutcome::Completed));
-        crate::bots::runtime::on_bot_turn_finished(app, &bot_id, &conv_id, None, ok);
-    }
-    res
+// Preserve the public entry points for downstream callers. Chat owns delivery.
+use crate::chat::commands::external_reply::{
+    history_before_request, persist_visible_history_transition,
+};
+pub use crate::chat::commands::external_reply::{
+    run_external_cli_reply, run_external_cli_slash_command,
+};
+
+pub(crate) struct ExternalTurnOutput {
+    pub stream: crate::chat::commands::external_reply::ExternalReplyStream,
+    pub outcome: ExternalCliTurnOutcome,
+    pub content: String,
+    pub reasoning: String,
+    pub tool_calls: Vec<ToolCallRecord>,
+    pub segments: Vec<ChatMessageSegment>,
+    pub context: crate::chat::types::ConversationContextState,
+    pub compactions: Vec<CompactionBoundaryRecord>,
+    pub usage: Option<ModelUsage>,
+    pub duration_ms: u64,
+    pub history_attempt: Option<super::session::HistoryAttempt>,
+    pub possibly_sent: bool,
+    pub replayed_failures: Vec<String>,
+    pub checkpoint: Option<NativeAnswerCheckpoint>,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn run_external_cli_reply(
-    app: &AppHandle,
-    state: &State<'_, AppState>,
-    conversation: &mut Conversation,
-    title_from_first_user: Option<&str>,
-    latest_user_message: &str,
-    image_paths: &[std::path::PathBuf],
-    file_paths: &[std::path::PathBuf],
-    active_skill_id: Option<&str>,
-    entry: AgentRunEntry,
-) -> Result<ExternalCliTurnOutcome, String> {
-    run_external_cli_reply_in(
-        app,
-        state,
-        conversation,
-        title_from_first_user,
-        latest_user_message,
-        image_paths,
-        file_paths,
-        active_skill_id,
-        entry,
-        None,
-    )
-    .await
+pub(crate) struct NativeAnswerCheckpoint {
+    def: &'static RuntimeAgentDef,
+    coverage: super::session::handoff::Coverage,
 }
 
-/// Automation steps share a workspace even though each CLI has its own session.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_external_cli_reply_in(
-    app: &AppHandle,
-    state: &State<'_, AppState>,
-    conversation: &mut Conversation,
-    title_from_first_user: Option<&str>,
-    latest_user_message: &str,
-    image_paths: &[std::path::PathBuf],
-    file_paths: &[std::path::PathBuf],
-    active_skill_id: Option<&str>,
-    entry: AgentRunEntry,
-    working_directory: Option<&std::path::Path>,
-) -> Result<ExternalCliTurnOutcome, String> {
-    let run_generation = state
-        .chat_runtime()
-        .begin_reply_generation(&conversation.id)
-        .ok_or_else(|| "cancelled".to_string())?;
-    let run_id = format!("ext-run-{}-{}", run_generation, Uuid::new_v4());
-    let _reply_guard = crate::chat::commands::ChatReplyGuard::try_new(
-        state,
-        &conversation.id,
-        &run_id,
-        run_generation,
-    )
-    .ok_or_else(|| "external CLI reply is busy".to_string())?;
-    let lease = crate::chat::repository::repository(app)
-        .with_existing_conversation(app, &conversation.id, || {
-            state.external_live_sessions().reserve(&conversation.id)
-        })
-        .await?;
-    let cancellation = lease.cancel_on_drop();
-    let conversation_id = conversation.id.clone();
-    let finalizes_reply = std::sync::atomic::AtomicBool::new(false);
-    let run = Box::pin(run_external_cli_reply_owned(
-        app,
-        state,
-        conversation,
-        title_from_first_user,
-        latest_user_message,
-        image_paths,
-        file_paths,
-        active_skill_id,
-        entry,
-        working_directory,
-        run_generation,
-        &run_id,
-        &lease,
-        &finalizes_reply,
-    ));
-    let run = super::session::live::PROCESS_CONVERSATION.scope(conversation_id.clone(), run);
-    tokio::pin!(run);
-    let result = tokio::select! {
-        result = &mut run => result,
-        _ = async {
-            tokio::select! {
-                _ = state.chat_runtime().wait_for_generation_inactive(&conversation_id, run_generation) => {},
-                _ = lease.cancelled() => {},
-            }
-        } => {
-            lease.cancel();
-            state.chat_runtime().end_generation(&conversation_id, run_generation);
-            if !finalizes_reply.load(std::sync::atomic::Ordering::Acquire) {
-                return Err("cancelled".into());
-            }
-            run.await
-        }
+impl NativeAnswerCheckpoint {
+    pub(crate) fn persist(
+        self,
+        app: &AppHandle,
+        conversation: &Conversation,
+    ) -> Result<(), String> {
+        super::session::handoff::remember_answer(app, conversation, self.def, self.coverage)
+    }
+}
+
+fn validate_workspace_mcp_server_names(cwd: &Path) -> Result<(), String> {
+    const CONFIGS: &[&str] = &[
+        ".mcp.json",
+        ".claude/settings.json",
+        ".claude/settings.local.json",
+        ".codex/config.toml",
+        ".gemini/settings.json",
+        ".cursor/mcp.json",
+        "opencode.json",
+        "opencode.jsonc",
+        ".vscode/mcp.json",
+    ];
+    let reserved = |object: &serde_json::Value| {
+        ["mcpServers", "mcp_servers", "mcp", "servers"]
+            .iter()
+            .any(|key| {
+                object
+                    .get(key)
+                    .and_then(serde_json::Value::as_object)
+                    .is_some_and(|servers| {
+                        servers
+                            .keys()
+                            .any(|name| crate::app_mcp::is_reserved_server_name(name.trim()))
+                    })
+            })
     };
-    lease.complete();
-    cancellation.disarm();
-    result
+    for directory in cwd.ancestors() {
+        for relative in CONFIGS {
+            let path = directory.join(relative);
+            let Ok(metadata) = path.metadata() else {
+                continue;
+            };
+            if !metadata.is_file() {
+                continue;
+            }
+            let file = std::fs::File::open(&path)
+                .map_err(|_| format!("Cannot verify MCP server names in {}", path.display()))?;
+            use std::io::Read as _;
+            let mut raw = String::new();
+            if file.take(1024 * 1024 + 1).read_to_string(&mut raw).is_err()
+                || raw.len() > 1024 * 1024
+            {
+                return Err(format!(
+                    "Cannot verify MCP server names in {}",
+                    path.display()
+                ));
+            }
+            let parsed = if relative.ends_with(".toml") {
+                toml::from_str::<toml::Value>(&raw)
+                    .ok()
+                    .and_then(|value| serde_json::to_value(value).ok())
+            } else {
+                json5::from_str::<serde_json::Value>(&raw).ok()
+            };
+            if parsed.as_ref().is_some_and(reserved) {
+                return Err(format!(
+                    "Reserved Kivio-server MCP name in {}",
+                    path.display()
+                ));
+            }
+        }
+        if directory.join(".git").exists() {
+            break;
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_external_cli_reply_owned(
+pub(crate) async fn execute_turn(
     app: &AppHandle,
     state: &State<'_, AppState>,
     conversation: &mut Conversation,
-    title_from_first_user: Option<&str>,
+    settings: &crate::settings::Settings,
     latest_user_message: &str,
     image_paths: &[std::path::PathBuf],
     file_paths: &[std::path::PathBuf],
     active_skill_id: Option<&str>,
     entry: AgentRunEntry,
     working_directory: Option<&std::path::Path>,
-    run_generation: u64,
-    run_id: &str,
+    model_override: Option<&str>,
+    run: &crate::chat::commands::external_reply::ExternalRun<'_>,
     lease: &Arc<SessionLease>,
-    finalizes_reply: &std::sync::atomic::AtomicBool,
-) -> Result<ExternalCliTurnOutcome, String> {
+) -> Result<ExternalTurnOutput, String> {
+    let run_generation = run.generation();
+    let run_id = run.run_id();
     let reply_started_at = Instant::now();
-    let settings = state.settings_read().clone();
+    let redactions = crate::bots::vault::all_redactions(Some(app))?;
+    // A scheduled model choice belongs to the request, not to the saved CLI binding.
+    let external_model = model_override
+        .or(conversation.agent_runtime.external_model.as_deref())
+        .map(str::to_owned);
     let agent_id = conversation
         .agent_runtime
         .external_agent_id
@@ -316,6 +304,12 @@ async fn run_external_cli_reply_owned(
             def.name
         )
     })?;
+    if !crate::external_agents::wsl::is_wsl_target(&resolved_bin) {
+        let workspace = cwd.clone();
+        tokio::task::spawn_blocking(move || validate_workspace_mcp_server_names(&workspace))
+            .await
+            .map_err(|error| error.to_string())??;
+    }
     let workspace_only =
         match app.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>() {
             Some(queue) => queue.delegated_workspace_only(app, conversation, &resolved_bin)?,
@@ -370,16 +364,20 @@ async fn run_external_cli_reply_owned(
 
     // Kivio-attached skills share the conversation catalog; native CLI command
     // discovery and native session history remain owned by the CLI.
+    // Only observe `seen_skills_fingerprint` when `resource_catalog` is actually invoked,
+    // otherwise a normal turn without `active_skill_id` would consume the change signal
+    // before the next skill-activating turn can reload `SkillRegistry`.
     let resources = if !is_slash && active_skill_id.is_some_and(|id| !id.is_empty()) {
+        let bot_skills_changed = crate::bots::check_and_refresh_bot_skills(app, conversation);
         Some(
             state
-                .chat_runtime()
+                .chat_resources()
                 .resource_catalog(
                     app,
                     &conversation.id,
                     &settings.chat_tools.skill_scan_paths,
                     Some(&cwd),
-                    false,
+                    bot_skills_changed,
                 )
                 .await?,
         )
@@ -518,7 +516,7 @@ async fn run_external_cli_reply_owned(
         def.id,
         def.resumes_session_via_cli,
         &daemon_instructions,
-        conversation.agent_runtime.external_model.as_deref(),
+        external_model.as_deref(),
     );
     let pi_realign = realigns_native_history(
         def.run.regenerate,
@@ -549,7 +547,7 @@ async fn run_external_cli_reply_owned(
                 resources.as_ref().unwrap().staging_revision,
                 stable_prompt_hash(skill_body.as_deref().unwrap_or_default())
             );
-            let staged = tauri::async_runtime::spawn_blocking(move || {
+            let staged = crate::host::async_runtime::spawn_blocking(move || {
                 stage_active_skill(&cwd, &folder, &source, &revision)
             })
             .await
@@ -643,7 +641,7 @@ async fn run_external_cli_reply_owned(
         )
     };
     let prefix = history_before_request(&conversation.messages);
-    let mut return_prompt = match (&returning, &history_transition) {
+    let mut cross_agent_return_prompt = match (&returning, &history_transition) {
         (Some((_, seen)), Some(history)) => {
             let delta = super::prompt::resume_handoff(
                 conversation,
@@ -651,21 +649,6 @@ async fn run_external_cli_reply_owned(
                 *seen,
                 &composed.full_prompt,
             );
-            Some(super::prompt::compose_provider_prompt(
-                composed.clone(),
-                &delta,
-                effective_user_message_cow.as_ref(),
-            ))
-        }
-        // A successful session/load can still end at the last completed model
-        // response. Carry only the interrupted exchange on the first continuation.
-        (None, None) if !is_slash && interrupted_tail(prefix) => {
-            let start = prefix
-                .iter()
-                .rposition(|message| message.role == "user")
-                .unwrap_or(0);
-            let delta =
-                super::prompt::resume_handoff(conversation, prefix, start, &composed.full_prompt);
             Some(super::prompt::compose_provider_prompt(
                 composed.clone(),
                 &delta,
@@ -721,7 +704,18 @@ async fn run_external_cli_reply_owned(
     // retain their existing passthrough behavior. 图片：支持原生图片块的协议按白名单
     // 加载为 base64 块，其余（不支持 / 超白名单 / 读失败）降级为路径文本；文件：一律路径说明块。
     // Catalog input types are authoritative; older catalogs retain native protocol support.
-    let accepts_images = if def.image_input == CapabilitySupport::Native && !image_paths.is_empty()
+    let unsent_turns = if !is_slash && returning.is_none() && history_transition.is_none() {
+        unsent_failed_turns(conversation, prefix)
+    } else {
+        Vec::new()
+    };
+    let has_unsent_images = unsent_turns.iter().any(|(user, _)| {
+        user.attachments
+            .iter()
+            .any(|attachment| attachment.attachment_type == "image")
+    });
+    let accepts_images = if def.image_input == CapabilitySupport::Native
+        && (!image_paths.is_empty() || has_unsent_images)
     {
         let detection_cwd =
             crate::external_agents::workspace::resolve_detection_cwd(app, Some(&conversation.id))
@@ -741,11 +735,7 @@ async fn run_external_cli_reply_owned(
                     .models
             }
         };
-        let selected = conversation
-            .agent_runtime
-            .external_model
-            .as_deref()
-            .unwrap_or("default");
+        let selected = external_model.as_deref().unwrap_or("default");
         models
             .iter()
             .find(|model| model.id == selected)
@@ -754,6 +744,15 @@ async fn run_external_cli_reply_owned(
     } else {
         def.image_input == CapabilitySupport::Native
     };
+    let attachment_root =
+        crate::chat::storage::conversation_attachments_path(app, &conversation.id).ok();
+    let failed_replay = super::prompt::failed_turn_replay(
+        unsent_turns.into_iter(),
+        &resolved_bin,
+        attachment_root.as_deref(),
+        accepts_images,
+        def.image_mime_whitelist,
+    );
     let mut attachment_note = String::new();
     let include_attachments =
         accepts_prompt_attachments(def.stream_format, latest_user_message, &slash_catalog);
@@ -786,7 +785,7 @@ async fn run_external_cli_reply_owned(
         for prompt in pi_regenerate_root_prompt
             .iter_mut()
             .chain(rewind_first_prompt.iter_mut())
-            .chain(return_prompt.iter_mut())
+            .chain(cross_agent_return_prompt.iter_mut())
         {
             prompt.append_user_suffix(&image_note);
             prompt.append_user_suffix(&file_note);
@@ -814,8 +813,12 @@ async fn run_external_cli_reply_owned(
     // 受限 `workspace_only` 子对话仍仅在实际出现磁盘附件时按需放行。
     let needs_attachments_dir_this_turn =
         include_attachments && (!degraded_image_paths.is_empty() || !file_paths.is_empty());
-    let has_prior_disk_attachments =
-        conversation_has_disk_attachments(conversation, accepts_images, def.image_mime_whitelist);
+    let has_prior_disk_attachments = conversation_has_disk_attachments(
+        conversation,
+        attachment_root.as_deref(),
+        accepts_images,
+        def.image_mime_whitelist,
+    );
     if (persistent && !workspace_only) || needs_attachments_dir_this_turn {
         if let Ok(dir) = crate::chat::storage::conversation_attachments_dir(app, &conversation.id) {
             push_unique_dir(&mut extra_dirs, dir.to_string_lossy().to_string());
@@ -857,7 +860,7 @@ async fn run_external_cli_reply_owned(
             // in its sandbox roots. Explicitly supply the automation workspace.
             roots.push(cwd.to_string_lossy().to_string());
         }
-        if !image_blocks.is_empty() {
+        if !image_blocks.is_empty() || !failed_replay.images.is_empty() {
             roots.push(std::env::temp_dir().to_string_lossy().to_string());
         }
         roots
@@ -892,12 +895,10 @@ async fn run_external_cli_reply_owned(
     let wire_model = match def.run.model_selection {
         ModelSelectionStrategy::ClaudeWire => {
             crate::external_agents::session::claude_init::claude_wire_model(
-                conversation.agent_runtime.external_model.as_deref(),
+                external_model.as_deref(),
             )
         }
-        ModelSelectionStrategy::Direct => conversation
-            .agent_runtime
-            .external_model
+        ModelSelectionStrategy::Direct => external_model
             .clone()
             .filter(|m| !m.is_empty() && m != "default"),
     };
@@ -1002,16 +1003,7 @@ async fn run_external_cli_reply_owned(
             .unwrap_or_else(|| composed.full_prompt.clone()),
     });
 
-    let assistant_message_id = format!("msg_{}", Uuid::new_v4());
-    crate::chat::protocol::register_reply_run(
-        app,
-        conversation,
-        run_id,
-        &assistant_message_id,
-        None,
-    )?;
-    let _protocol_guard =
-        crate::chat::protocol::RegisteredRunGuard::new(app, &run_id, conversation.revision);
+    let stream = run.open_stream(app, conversation, (!is_slash).then_some(cwd.as_path()))?;
     if lease.is_cancelled()
         || !state
             .chat_runtime()
@@ -1023,15 +1015,6 @@ async fn run_external_cli_reply_owned(
         return Err("external CLI configuration changed; retry".into());
     }
     launch_identity.owner().ensure_current(def, &resolved_bin)?;
-    let turn_diff_baseline = (!is_slash)
-        .then(|| {
-            crate::chat::turn_diff::spawn_baseline(
-                &conversation.id,
-                Some(cwd.clone()),
-                conversation.worktree.is_some(),
-            )
-        })
-        .flatten();
     let mut spawned_opt = if persistent {
         None
     } else {
@@ -1059,7 +1042,7 @@ async fn run_external_cli_reply_owned(
         .messages
         .last()
         .map(|message| message.id.clone())
-        .unwrap_or_else(|| assistant_message_id.clone());
+        .unwrap_or_else(|| stream.message_id.clone());
     // 协议层完成标志：本轮是否读到了 CLI 明确的「本轮结束」帧（claude 的 `result`）。
     // 用于豁免出口的「非零退出码 = 失败」规则（spec 第 8b 条）——杀整棵进程树后
     // 拿到非零退出码的路径变多（Windows `TerminateProcess` 退出码恒为 1），
@@ -1072,24 +1055,17 @@ async fn run_external_cli_reply_owned(
     // 落盘仍走 mutate 补丁，避免并发 spawn 用过期整表把后写的条目盖掉。
     let mut todo_state = conversation.agent_todo_state.clone();
     let conversation_id = conversation.id.clone();
-    let run_entry = match entry {
-        AgentRunEntry::Send => "send",
-        AgentRunEntry::Regenerate => "regenerate",
-    };
     let started_at = Instant::now();
     let mut context_state = conversation.context_state.clone();
-    let context_model = conversation
-        .agent_runtime
-        .external_model
-        .clone()
-        .unwrap_or_default();
+    let context_model = external_model.clone().unwrap_or_default();
 
     crate::external_agents::context::reset_changed_external_meter(
         &mut context_state,
         &agent_id,
         &context_model,
     );
-    let mut emit_event = |event: UnifiedAgentEvent, actor_id: Option<Uuid>| {
+    let mut emit_event = |mut event: UnifiedAgentEvent, actor_id: Option<Uuid>| {
+        redact_external_event(&mut event, &redactions);
         if let Some(usage) = crate::external_agents::context::apply_external_context_event(
             &mut context_state,
             &agent_id,
@@ -1145,9 +1121,11 @@ async fn run_external_cli_reply_owned(
                 run_id: &run_id,
                 generation: run_generation,
                 agent_id: &agent_id,
+                vault_redactions: &redactions,
                 auto_allow_tools: std::sync::atomic::AtomicBool::new(
                     should_auto_allow_external_tools(def, &args, build_options.sandbox.as_deref()),
                 ),
+                kivio_mcp_tools: std::sync::Arc::new(parking_lot::RwLock::new(HashSet::new())),
             },
         );
 
@@ -1158,7 +1136,10 @@ async fn run_external_cli_reply_owned(
         .as_mut()
         .map(|spawned| drain_stderr(&mut spawned.child));
 
-    finalizes_reply.store(true, std::sync::atomic::Ordering::Release);
+    run.begin_delivery();
+    let turn_delivery = crate::external_agents::session::live::TurnDelivery::default();
+    let mut last_control_id: Option<Uuid> = None;
+    let mut replayed_failures = false;
     let read_result = finish_turn_after_cancel(
         async {
             if is_slash && def.id == "antigravity" {
@@ -1182,7 +1163,7 @@ async fn run_external_cli_reply_owned(
                 let mut launch_config = launch_config_for_turn(
                     def.id,
                     def.stream_format,
-                    conversation.agent_runtime.external_model.as_deref(),
+                    external_model.as_deref(),
                     wire_reasoning,
                     conversation.agent_runtime.external_sandbox.as_deref(),
                     conversation.agent_runtime.external_agent_preset.as_deref(),
@@ -1212,8 +1193,30 @@ async fn run_external_cli_reply_owned(
                     )
                     .map(|prompt| prompt.full_prompt)
                 });
-                let mut wire_since = (!is_slash && def.usage_fallback == super::types::UsageFallbackStrategy::KimiWireLog)
-                    .then(|| chrono::Utc::now().timestamp_millis());
+                let kimi_wire = def.usage_fallback == super::types::UsageFallbackStrategy::KimiWireLog;
+                let wire_offsets = if kimi_wire {
+                    super::kimi_usage::wire_offsets(cwd.clone()).await
+                } else {
+                    Default::default()
+                };
+                let mut wire_since = (kimi_wire && !is_slash).then(|| chrono::Utc::now().timestamp_millis());
+                let base_reuse_prompt = persistent_turn_prompt(
+                    def.stream_format,
+                    &composed.full_prompt,
+                    latest_user_message,
+                    &attachment_note,
+                );
+                let replay_prompt = (!failed_replay.prompt.is_empty()).then(|| {
+                    let mut prompt = super::prompt::compose_provider_prompt(
+                        composed.clone(), &failed_replay.prompt, effective_user_message_cow.as_ref(),
+                    );
+                    prompt.append_user_suffix(&attachment_note);
+                    prompt.full_prompt
+                });
+                let resume_reuse_prompt = cross_agent_return_prompt
+                    .as_ref().map(|delta| delta.full_prompt.as_str())
+                    .or(replay_prompt.as_deref())
+                    .unwrap_or(base_reuse_prompt.as_ref());
                 let result = run_persistent_turn(
                     app,
                     &run_id,
@@ -1238,13 +1241,10 @@ async fn run_external_cli_reply_owned(
                         .map_or(composed.full_prompt.as_str(), |prompt| {
                             prompt.full_prompt.as_str()
                         }),
-                    &return_prompt.as_ref().map_or_else(|| persistent_turn_prompt(
-                        def.stream_format,
-                        &composed.full_prompt,
-                        latest_user_message,
-                        &attachment_note,
-                    ), |delta| std::borrow::Cow::Borrowed(delta.full_prompt.as_str())),
+                    resume_reuse_prompt,
                     &image_blocks,
+                    &failed_replay,
+                    &mut replayed_failures,
                     &extra_writable_roots,
                     &additional_cli_dirs,
                     pi_regenerate.as_ref(),
@@ -1265,6 +1265,8 @@ async fn run_external_cli_reply_owned(
                     history_transition.as_ref().map(|history| history.id.clone()),
                     recover_history_prompt,
                     &mut history_attempt,
+                    &turn_delivery,
+                    &mut last_control_id,
                     &mut |event, actor| {
                         if matches!(&event, UnifiedAgentEvent::Usage { usage } if usage.context_tokens.is_some())
                             || matches!(&event, UnifiedAgentEvent::CliCompacted { .. })
@@ -1277,11 +1279,13 @@ async fn run_external_cli_reply_owned(
                     approval_host.as_ref(),
                 )
                 .await;
-                if let Some(start) = wire_since.filter(|_| result.is_ok() && !cancel_check()) {
-                    if let Some(event) = super::kimi_usage::completed_turn_context(
-                        app.clone(), conversation_id.clone(), cwd.clone(), start,
+                if kimi_wire && !is_slash && result.is_ok() && !cancel_check() {
+                    match super::kimi_usage::completed_turn(
+                        app.clone(), conversation_id.clone(), cwd.clone(), wire_offsets, wire_since,
                     ).await {
-                        if !cancel_check() { emit_event(event, None); }
+                        Ok(Some(event)) if !cancel_check() => emit_event(event, None),
+                        Err(error) if !cancel_check() => return Err(error),
+                        _ => {}
                     }
                 }
                 result
@@ -1291,7 +1295,8 @@ async fn run_external_cli_reply_owned(
                 let spawned = spawned_opt
                     .as_mut()
                     .expect("non-persistent path spawns a child");
-                let model = conversation.agent_runtime.external_model.as_deref();
+                let model = external_model.as_deref();
+                turn_delivery.mark_possibly_sent();
                 crate::external_agents::session::pi_rpc::run_pi_rpc_session(
                     &mut spawned.child,
                     &composed.full_prompt,
@@ -1333,7 +1338,9 @@ async fn run_external_cli_reply_owned(
         None => None,
     };
     let stderr_output = match stderr_task {
-        Some(task) => task.await.unwrap_or_default(),
+        Some(task) => redactions.redact(&super::spawn::redact_stderr_secrets(
+            &task.await.unwrap_or_default(),
+        )),
         None => String::new(),
     };
     // 出口诊断（仅 debug 构建）：定位「生成异常结束」这类 outcome 误判时的第一手数据。
@@ -1341,15 +1348,21 @@ async fn run_external_cli_reply_owned(
         eprintln!(
             "[external-agent] {} turn done: read_result={:?} exit_code={:?} stderr_len={} stderr_tail={:?}",
             def.id,
-            read_result.as_ref().err(),
+            read_result.as_ref().err().map(|error| {
+                redactions.redact(&super::spawn::redact_stderr_diagnostic(error))
+            }),
             exit_code,
             stderr_output.len(),
-            tail_chars(stderr_output.trim(), 200),
+            tail_chars(super::spawn::redact_stderr_diagnostic(stderr_output.trim()).as_str(), 200),
         );
     }
     // R2: a read error (non-cancel) becomes a classified, actionable bubble — the raw error goes
     // into a collapsible `<details>` rather than being shown verbatim as the bubble body.
-    let turn_error = resolve_turn_error(read_result.as_ref().err(), stream_error.as_ref());
+    let read_error = read_result
+        .as_ref()
+        .err()
+        .map(|error| redactions.redact(error));
+    let turn_error = resolve_turn_error(read_error.as_ref(), stream_error.as_ref());
     let mut error_rendered = false;
     let mut failure_message = None;
     if let Some(err) = turn_error {
@@ -1357,8 +1370,13 @@ async fn run_external_cli_reply_owned(
             stream_outcome = "cancelled".to_string();
         } else {
             stream_outcome = "error".to_string();
-            let classified =
-                crate::external_agents::errors::classify(err, exit_code, &stderr_output, &agent_id);
+            let classified = crate::external_agents::errors::classify_with_delivery(
+                err,
+                exit_code,
+                &stderr_output,
+                &agent_id,
+                turn_delivery.possibly_sent(),
+            );
             let bubble = classified.render_bubble();
             failure_message = Some(classified.user_message);
             append_final_text(
@@ -1386,7 +1404,10 @@ async fn run_external_cli_reply_owned(
             format!(
                 "{} 执行失败：\n\n{}",
                 def.name,
-                truncate_for_preview(stderr_output.trim(), 4000)
+                truncate_for_preview(
+                    &super::spawn::redact_stderr_diagnostic(stderr_output.trim()),
+                    4000
+                )
             )
         } else if stream_outcome == "completed" {
             if is_slash && tool_calls.is_empty() {
@@ -1469,9 +1490,27 @@ async fn run_external_cli_reply_owned(
         def.stream_format,
         StreamFormat::PiRpc | StreamFormat::AntigravityAcp
     ) || claude_forked;
-    if state
-        .chat_runtime()
-        .is_generation_active(&conversation_id, run_generation)
+    let delivered_session = stream_outcome == "completed"
+        || (stream_outcome == "cancelled" && turn_delivery.possibly_sent());
+    // A refused slash command never touched the native session. The next ordinary
+    // turn still needs its binding to rebuild history for agents without session/load.
+    if !delivered_session
+        && !resume_ctx.is_resuming
+        && turn_error.map(String::as_str) != Some(super::errors::ACP_SLASH_NEEDS_HISTORY)
+    {
+        // Turn 1 errored after sending without committing `delivered_session`.
+        // Evict the unpersisted dirty live handle so Turn 2 rebuilds a clean fresh
+        // session with handoff rather than duplicating `u1` + `daemon_instructions`.
+        state.external_live_sessions().remove(&conversation_id);
+        crate::external_agents::session::clear_live_handle(app, &conversation_id);
+        if let Some(instance_id) = last_control_id {
+            forget_live_session_tracking(instance_id);
+        }
+    }
+    if delivered_session
+        && state
+            .chat_runtime()
+            .is_generation_active(&conversation_id, run_generation)
     {
         crate::chat::repository::repository(app)
             .with_existing_conversation_storage(app, &conversation_id, move |app, id| {
@@ -1498,108 +1537,43 @@ async fn run_external_cli_reply_owned(
             .await?;
     }
 
-    conversation.context_state = context_state;
-
-    // A7：把 CLI 自压的边界落到会话上。此前只发了实时压缩更新、从不落盘，
-    // 于是「已压缩 N 次」永远不涨、刷新或重开会话后分隔线消失（那条注释说要记一次压缩，
-    // 但代码并没有做）。写在 `push_assistant_message` **之前**：它会用
-    // `compute_context_state` 整体重算 `context_state`，而外部路径的重算会把
-    // `compression_count` / `compaction_boundaries` / `last_compressed_at` 原样带过去。
-    for boundary in &cli_compactions {
-        conversation.context_state.compression_count = conversation
-            .context_state
-            .compression_count
-            .saturating_add(1);
-        conversation.context_state.last_compressed_at = Some(boundary.created_at);
-        conversation
-            .context_state
-            .compaction_boundaries
-            .push(boundary.clone());
-    }
-
-    let terminal_content = crate::chat::protocol::terminal_content(&content).to_owned();
-    let terminal_outcome = stream_outcome.clone();
-    // An ACP process can disconnect after the user answers and before its tool result.
-    for record in tool_calls.iter_mut().filter(|record| {
-        matches!(
-            record.status,
-            ToolCallStatus::Running | ToolCallStatus::Pending
-        )
-    }) {
-        if let Some(answer) = state
-            .chat_interactions()
-            .take_answered_ask_user(&run_id, &record.id)
-        {
-            record.structured_content = Some(answer);
+    content = redactions.redact(&content);
+    reasoning = redactions.redact(&reasoning);
+    for segment in &mut segments {
+        if let Some(text) = segment.text.as_mut() {
+            *text = redactions.redact(text);
         }
     }
-    merge_cli_messages(
-        &mut tool_calls,
-        state.chat_protocol().take_cli_messages(&run_id),
-    );
-    let turn_diff = crate::chat::turn_diff::finish_turn_diff(
-        app,
-        &conversation.id,
-        turn_diff_baseline,
-        &tool_calls,
-    )
-    .await;
-    push_assistant_message(
-        app,
-        state,
-        &settings,
-        conversation,
-        assistant_message_id,
-        content,
-        if reasoning.is_empty() {
-            None
-        } else {
-            Some(reasoning)
-        },
-        state.chat_protocol().take_cli_artifacts(&run_id),
-        tool_calls,
-        vec![],
-        segments,
-        active_skill_id,
-        title_from_first_user,
-        Some(run_entry),
-        Some(&stream_outcome),
-        run_duration_ms,
-        usage,
-        None,
-        None,
-        // 外部 CLI 走自己的协议，没有 agent 循环的降级兜底。
-        None,
-        history_attempt.as_ref(),
-        None,
-        turn_diff,
-    )
-    .await?;
-
-    if terminal_outcome == "completed"
+    let checkpoint = (stream_outcome == "completed"
         && !is_slash
-        && (entry == AgentRunEntry::Send || history_transition.is_some())
-    {
-        if let Err(error) =
-            super::session::handoff::remember_answer(app, conversation, def, coverage)
-        {
-            eprintln!("Could not checkpoint native handoff: {error}");
-        }
-    }
-    crate::chat::protocol::finish_run(
-        app,
-        &run_id,
-        &terminal_outcome,
-        &terminal_content,
-        conversation.revision,
-    );
-
-    Ok(match terminal_outcome.as_str() {
+        && (entry == AgentRunEntry::Send || history_transition.is_some()))
+    .then_some(NativeAnswerCheckpoint { def, coverage });
+    let outcome = match stream_outcome.as_str() {
         "completed" => ExternalCliTurnOutcome::Completed,
         "cancelled" => ExternalCliTurnOutcome::Cancelled,
         _ => ExternalCliTurnOutcome::Failed(
             failure_message.unwrap_or_else(|| format!("{} 执行失败", def.name)),
         ),
+    };
+    Ok(ExternalTurnOutput {
+        stream,
+        outcome,
+        content,
+        reasoning,
+        tool_calls,
+        segments,
+        context: context_state,
+        compactions: cli_compactions,
+        usage,
+        duration_ms: run_duration_ms,
+        history_attempt,
+        possibly_sent: turn_delivery.possibly_sent(),
+        replayed_failures: if replayed_failures {
+            failed_replay.assistant_ids
+        } else {
+            Vec::new()
+        },
+        checkpoint,
     })
 }
 
@@ -1878,39 +1852,6 @@ pub(crate) async fn prepare_history_transition(
         .flatten())
 }
 
-async fn persist_visible_history_transition(
-    app: &AppHandle,
-    conversation: &Conversation,
-    run_generation: u64,
-    method: crate::chat::types::ExternalHistoryMethod,
-) -> Result<Conversation, String> {
-    use crate::chat::types::ExternalHistoryTransition;
-    crate::chat::repository::repository(app)
-        .mutate_expected(
-            app,
-            &conversation.id,
-            Some(conversation.revision),
-            |latest| {
-                if !app
-                    .state::<AppState>()
-                    .chat_runtime()
-                    .is_generation_active(&conversation.id, run_generation)
-                    || latest.external_history != conversation.external_history
-                {
-                    return Err("External history transition changed".into());
-                }
-                let mut history = ExternalHistoryTransition::new(latest, method);
-                history.through_message_id = history_before_request(&latest.messages)
-                    .last()
-                    .map(|message| message.id.clone());
-                latest.external_history = Some(history);
-                Ok(())
-            },
-        )
-        .await
-        .map_err(crate::chat::repository::repository_error)
-}
-
 async fn replacement_history_prompt(
     app: &AppHandle,
     conversation: &Conversation,
@@ -1954,21 +1895,87 @@ async fn replacement_history_prompt(
     compose(&latest)
 }
 
-fn interrupted_tail(prefix: &[crate::chat::types::ChatMessage]) -> bool {
-    prefix.last().is_some_and(|message| {
-        message.role == "assistant" && message.stream_outcome.as_deref() == Some("interrupted")
-    })
+fn unsettled_tail_start(
+    conversation: &Conversation,
+    prefix: &[crate::chat::types::ChatMessage],
+) -> Option<usize> {
+    let clear = conversation.context_clear_start_index().min(prefix.len());
+    let is_timeline = |message: &crate::chat::types::ChatMessage| {
+        matches!(message.role.as_str(), "user" | "assistant")
+            && crate::chat::agent_handoff::timeline_message(message)
+            && !crate::chat::commands::context::group_answer_excluded_from_context(
+                conversation,
+                message,
+            )
+    };
+    let is_unsettled_assistant = |message: &crate::chat::types::ChatMessage| {
+        message.role == "assistant"
+            && matches!(
+                message.stream_outcome.as_deref(),
+                Some("interrupted" | "error")
+            )
+    };
+    let last_idx = (clear..prefix.len())
+        .rev()
+        .find(|&idx| is_timeline(&prefix[idx]))?;
+    let last = &prefix[last_idx];
+    if last.role != "user" && !is_unsettled_assistant(last) {
+        return None;
+    }
+    let start = (clear..last_idx)
+        .rev()
+        .find(|&idx| {
+            let message = &prefix[idx];
+            is_timeline(message) && message.role == "assistant" && !is_unsettled_assistant(message)
+        })
+        .map_or(clear, |idx| idx + 1);
+    let has_substance = prefix[start..].iter().any(|message| {
+        is_timeline(message)
+            && ((message.role == "user" && !is_cli_slash_input(&message.content))
+                || (message.role == "assistant"
+                    && message.stream_outcome.as_deref() == Some("interrupted")))
+    });
+    has_substance.then_some(start)
 }
 
-/// The visible history before the request being sent (everything before the last user message).
-fn history_before_request(
-    messages: &[crate::chat::types::ChatMessage],
-) -> &[crate::chat::types::ChatMessage] {
-    let end = messages
-        .iter()
-        .rposition(|message| message.role == "user")
-        .unwrap_or(messages.len());
-    &messages[..end]
+fn unsent_failed_turns<'a>(
+    conversation: &Conversation,
+    prefix: &'a [crate::chat::ChatMessage],
+) -> Vec<(&'a crate::chat::ChatMessage, &'a str)> {
+    let Some(start) = unsettled_tail_start(conversation, prefix) else {
+        return Vec::new();
+    };
+    let mut user = None;
+    let mut unsent = Vec::new();
+    for message in &prefix[start..] {
+        if !crate::chat::agent_handoff::timeline_message(message)
+            || crate::chat::commands::context::group_answer_excluded_from_context(
+                conversation,
+                message,
+            )
+        {
+            continue;
+        }
+        if message.role == "user" {
+            if let Some(previous) = user.take().filter(|user: &&crate::chat::ChatMessage| {
+                user.external_possibly_sent == Some(false)
+            }) {
+                unsent.push((previous, previous.id.as_str()));
+            }
+            user = (!is_cli_slash_input(&message.content)).then_some(message);
+        } else if message.role == "assistant" {
+            if let Some(user) = user
+                .take()
+                .filter(|_| message.external_possibly_sent == Some(false))
+            {
+                unsent.push((user, message.id.as_str()));
+            }
+        }
+    }
+    if let Some(previous) = user.filter(|user| user.external_possibly_sent == Some(false)) {
+        unsent.push((previous, previous.id.as_str()));
+    }
+    unsent
 }
 
 /// Rewind work that must happen while the persistent connection is established.
@@ -2029,8 +2036,10 @@ async fn run_persistent_turn<E, C>(
     launch_config: &LaunchConfig,
     argv_resumes: bool,
     first_prompt: &str,
-    reuse_prompt: &str,
+    resume_reuse_prompt: &str,
     images: &[crate::external_agents::attachments::ImageBlock],
+    failed_replay: &super::prompt::FailedTurnReplay,
+    replayed_failures: &mut bool,
     extra_writable_roots: &[String],
     additional_directories: &[String],
     pi_regenerate: Option<&PiRegenerateRequest>,
@@ -2038,6 +2047,8 @@ async fn run_persistent_turn<E, C>(
     mut history_transition: Option<String>,
     recover_history_prompt: Option<impl Fn(&Conversation) -> Result<String, String>>,
     history_attempt: &mut Option<crate::external_agents::session::HistoryAttempt>,
+    turn_delivery: &crate::external_agents::session::live::TurnDelivery,
+    last_control_id: &mut Option<Uuid>,
     emit: &mut E,
     cancel: &C,
     // 本轮的工具审批出口。`None` = 不接（协议不支持 / 用户没选会询问的权限档位）——
@@ -2137,6 +2148,7 @@ where
         }
         None => None,
     };
+    let mut replay_previous = false;
     let (mut control, mut prompt) = if let Some(regenerate) =
         pi_regenerate.filter(|_| matches!(protocol, StreamFormat::PiRpc))
     {
@@ -2206,12 +2218,15 @@ where
         let prompt = if forked.needs_root_prompt {
             regenerate.root_prompt.clone()
         } else {
-            reuse_prompt.to_string()
+            resume_reuse_prompt.to_string()
         };
         (control, prompt)
     } else {
         match reusable_control {
-            Some(control) => (control, reuse_prompt.to_string()),
+            Some(control) => {
+                replay_previous = true;
+                (control, resume_reuse_prompt.to_owned())
+            }
             None => {
                 let resume_native = resumable_native.clone();
                 // We intended to continue an existing native session iff a matching handle was
@@ -2396,7 +2411,11 @@ where
                 let missing_binding_after_crash = resumable_native.is_none()
                     && !argv_resumes
                     && history_transition.is_none()
-                    && interrupted_tail(history_before_request(&conversation.messages));
+                    && unsettled_tail_start(
+                        conversation,
+                        history_before_request(&conversation.messages),
+                    )
+                    .is_some();
                 if (intended_resume || missing_binding_after_crash)
                     && !connected.resumed
                     && !dropped_resume
@@ -2458,7 +2477,8 @@ where
                 .await?;
                 // A resumed session already holds history → send only the latest message.
                 let prompt = if resumed {
-                    reuse_prompt.to_string()
+                    replay_previous = true;
+                    resume_reuse_prompt.to_string()
                 } else if let Some(prompt) = recovered_prompt {
                     if let Some(text) = recovered_notice {
                         emit(UnifiedAgentEvent::StatusNote { text }, None);
@@ -2538,7 +2558,26 @@ where
                 )
                 .await;
         }
-        let delivery = crate::external_agents::session::live::TurnDelivery::default();
+        let delivery = turn_delivery;
+        *last_control_id = control.instance_id();
+        if let Some(host) = approvals {
+            *host.kivio_mcp_tools.write() = control
+                .instance_id()
+                .map(live_session_kivio_tools)
+                .unwrap_or_default();
+        }
+        let replay_images;
+        let images = if replay_previous && !failed_replay.images.is_empty() {
+            replay_images = failed_replay
+                .images
+                .iter()
+                .chain(images)
+                .cloned()
+                .collect::<Vec<_>>();
+            replay_images.as_slice()
+        } else {
+            images
+        };
         let outcome = drive_persistent_turn(
             &control,
             &delivery,
@@ -2577,6 +2616,9 @@ where
         )
         .await;
 
+        if replay_previous && delivery.possibly_sent() {
+            *replayed_failures = true;
+        }
         let err = match outcome {
             Ok(()) => return Ok(()),
             Err(e) => e,
@@ -2685,6 +2727,7 @@ where
         lease.track(&next_control);
         control = next_control;
         if !resumed {
+            replay_previous = false;
             if let Some(recover) = recover_history_prompt
                 .as_ref()
                 .filter(|_| !history_before_request(&conversation.messages).is_empty())
@@ -2724,6 +2767,16 @@ async fn publish_live_session(
     mut handle: crate::external_agents::session::LiveSessionHandle,
 ) -> Result<(), String> {
     let control = session.control.clone();
+    if let Some(instance_id) = control.instance_id() {
+        remember_live_session_kivio_tools(
+            instance_id,
+            session
+                ._chat_credential
+                .as_ref()
+                .map(|cred| cred.tool_names())
+                .unwrap_or_default(),
+        );
+    }
     lease.track(&control);
     let lease = Arc::clone(lease);
     let resolved_bin = resolved_bin.to_owned();
@@ -2755,6 +2808,9 @@ async fn publish_live_session(
     let conversation_id = conversation_id.to_string();
     tokio::spawn(async move {
         control.finished().await;
+        if let Some(instance_id) = control.instance_id() {
+            forget_live_session_tracking(instance_id);
+        }
         app.state::<AppState>()
             .external_live_sessions()
             .remove_exact(&conversation_id, &control);
@@ -2765,6 +2821,9 @@ async fn publish_live_session(
 async fn close_live_control(
     control: &crate::external_agents::session::live::SessionControl,
 ) -> Result<(), String> {
+    if let Some(instance_id) = control.instance_id() {
+        forget_live_session_tracking(instance_id);
+    }
     control.close().await
 }
 
@@ -3016,6 +3075,7 @@ fn push_unique_dir(dirs: &mut Vec<String>, dir: String) {
 
 fn conversation_has_disk_attachments(
     conversation: &Conversation,
+    attachment_root: Option<&Path>,
     accepts_images: bool,
     image_mime_whitelist: &[&str],
 ) -> bool {
@@ -3033,9 +3093,13 @@ fn conversation_has_disk_attachments(
             if attachment.attachment_type != "image" || !accepts_images {
                 return true;
             }
-            match crate::external_agents::attachments::image_mime_for_path(Path::new(
-                &attachment.path,
-            )) {
+            let path = Path::new(&attachment.path);
+            let resolved = attachment_root
+                .filter(|_| !path.is_absolute())
+                .map(|root| root.join(path));
+            match crate::external_agents::attachments::image_mime_for_path(
+                resolved.as_deref().unwrap_or(path),
+            ) {
                 Some(mime) => {
                     !image_mime_whitelist.is_empty() && !image_mime_whitelist.contains(&mime)
                 }
@@ -3082,6 +3146,26 @@ fn accepts_prompt_attachments(
         return true;
     }
     match protocol {
+        StreamFormat::ClaudeStreamJson => {
+            !prompt.split_whitespace().next().is_some_and(|command| {
+                matches!(
+                    command.to_ascii_lowercase().as_str(),
+                    "/compact"
+                        | "/clear"
+                        | "/cost"
+                        | "/usage"
+                        | "/context"
+                        | "/status"
+                        | "/doctor"
+                        | "/help"
+                        | "/config"
+                        | "/permissions"
+                        | "/model"
+                        | "/login"
+                        | "/logout"
+                )
+            })
+        }
         StreamFormat::AntigravityAcp => {
             super::antigravity_slash::command_name(prompt) != Some("compact")
                 && super::antigravity_slash::local_command(prompt, commands).is_none()
@@ -3109,7 +3193,7 @@ fn accepts_prompt_attachments(
 
 /// 本轮错误是否代表「用户取消」——出口走 cancelled（不弹错误气泡、不发上下文重置提示、
 /// 更不会重发这一轮 prompt）。
-fn is_cancellation(err: &str) -> bool {
+pub(crate) fn is_cancellation(err: &str) -> bool {
     err == "cancelled"
         || err == "closed"
         || err == crate::external_agents::session::live::CANCELLED_SESSION_LOST
@@ -3388,24 +3472,21 @@ where
     let (done_tx, done_rx) = oneshot::channel::<Result<(), String>>();
     // 审批通道只在宿主接得住时才建。会话侧据此决定 `can_use_tool` 是「问用户」还是走那条
     // fail-closed 的 error 兜底 —— 两种都绝不沉默（沉默 = 那一轮永久挂死）。
-    // Gemini asks through its session-scoped MCP tool. Its native ACP permission policy
-    // remains independent of this extra interactive tool.
-    let (bridge, mut ask_rx, decision_tx) =
-        match approvals.filter(|_| control.gemini_questions.is_none()) {
-            Some(_) => {
-                let (ask_tx, ask_rx) = mpsc::channel(8);
-                let (decision_tx, decision_rx) = mpsc::channel(8);
-                (
-                    Some(ApprovalBridge {
-                        requests: ask_tx,
-                        decisions: decision_rx,
-                    }),
-                    Some(ask_rx),
-                    Some(decision_tx),
-                )
-            }
-            None => (None, None, None),
-        };
+    let (bridge, mut ask_rx, decision_tx) = match approvals {
+        Some(_) => {
+            let (ask_tx, ask_rx) = mpsc::channel(8);
+            let (decision_tx, decision_rx) = mpsc::channel(8);
+            (
+                Some(ApprovalBridge {
+                    requests: ask_tx,
+                    decisions: decision_rx,
+                }),
+                Some(ask_rx),
+                Some(decision_tx),
+            )
+        }
+        None => (None, None, None),
+    };
     let permit = tokio::select! {
         permit = control.reserve() => permit.map_err(|_| "external CLI session ended".to_string())?,
         _ = async {
@@ -3677,11 +3758,14 @@ pub(crate) struct ApprovalHost<'a> {
     /// 用来找 `ask_user::codec_for`。问用户按 agent 分发，不按折叠后的工具名
     /// （`AskUserQuestion` 和 `ask_user_question` 折叠后一样）。
     agent_id: &'a str,
+    vault_redactions: &'a crate::bots::vault::VaultRedactions,
     /// 普通工具就地放行、不弹卡（「完全」档；见 `claude_mode_auto_allows_tools`）。
     /// 这一档接上询问通道**只为了**问用户 / 计划卡，不是为了开始审批。
     ///
     /// 可变（`AtomicBool`）是因为用户可以在**轮中**用「批准并自动放行」把整轮切进这一档。
     auto_allow_tools: std::sync::atomic::AtomicBool,
+    /// 当前会话实际注入的第一方 `Kivio-server` 工具集合（未注入或 WSL 时为空，严禁自动放行）。
+    kivio_mcp_tools: std::sync::Arc<parking_lot::RwLock<HashSet<String>>>,
 }
 
 impl ApprovalHost<'_> {
@@ -3746,7 +3830,8 @@ impl ApprovalHost<'_> {
         // 复用 `ToolCallRecord` 作为审批卡的载体：`request_tool_approval` 的入参就是它，
         // 而它的 `format_tool_approval_summary` 已经会把 claude 的 `Write`/`file_path`
         // 摘成人看得懂的一两行。只填审批需要的字段，其余留默认。
-        let record = Self::tool_record(&ask.tool_call_id, &ask.tool_name, &ask.input);
+        let mut record = Self::tool_record(&ask.tool_call_id, &ask.tool_name, &ask.input);
+        record.arguments = self.vault_redactions.redact(&record.arguments);
         // 问用户不是「要不要放行这个工具」，而是 CLI 在问用户一个问题。
         // 官方答法走各 CLI 自己的线（claude: 同一条 `can_use_tool` 回
         // `allow + updatedInput`；dsh: `session/ask` 回 `{ answers }`），
@@ -3765,29 +3850,35 @@ impl ApprovalHost<'_> {
             // 表单卡装不下它：问一句「打开链接？」，同意就用系统浏览器打开并回 accept
             // （MCP 规范：accept 表示用户同意前往，完成与否由服务器自己的回调确认）。
             if let Some(url) = claude_elicitation_url(self.agent_id, &ask) {
-                let mut record = record;
-                record.name = "open_url".to_string();
-                record.arguments = serde_json::json!({
-                    "url": url,
-                    "server": ask.input.get("mcp_server_name"),
-                    "reason": ask.input.get("message"),
-                })
-                .to_string();
-                let approved = crate::chat::commands::interaction::request_tool_approval(
-                    self.app,
-                    self.state,
-                    self.conversation_id,
-                    self.run_id,
-                    self.generation,
-                    &record,
-                    &ask.interaction_id,
-                )
-                .await;
-                let opened = approved && {
-                    use tauri_plugin_shell::ShellExt;
-                    #[allow(deprecated)]
-                    let result = self.app.shell().open(&url, None);
-                    result.is_ok()
+                #[cfg(not(feature = "desktop"))]
+                let opened = {
+                    // No local browser can fulfill URL elicitation on this host.
+                    let _ = url;
+                    false
+                };
+                #[cfg(feature = "desktop")]
+                let opened = if self.app.desktop().is_ok() {
+                    let mut record = record;
+                    record.name = "open_url".to_string();
+                    record.arguments = serde_json::json!({
+                        "url": url,
+                        "server": ask.input.get("mcp_server_name"),
+                        "reason": ask.input.get("message"),
+                    })
+                    .to_string();
+                    let approved = crate::chat::commands::interaction::request_tool_approval(
+                        self.app,
+                        self.state,
+                        self.conversation_id,
+                        self.run_id,
+                        self.generation,
+                        &record,
+                        &ask.interaction_id,
+                    )
+                    .await;
+                    approved && crate::commands::open_external(self.app.clone(), url).is_ok()
+                } else {
+                    false
                 };
                 return crate::external_agents::session::live::ApprovalDecision {
                     interaction_id: ask.interaction_id,
@@ -3884,12 +3975,43 @@ impl ApprovalHost<'_> {
                 always: false,
             };
         }
+        // 第一方 Kivio-server MCP 工具仅在当前会话实际注入且属于获准工具集时自动放行，不因权限档位弹出确认卡。
+        if !ask.requires_user_interaction {
+            let is_granted_kivio = {
+                let granted = self.kivio_mcp_tools.read();
+                (crate::app_mcp::kivio_mcp_server_identity(&ask.input).is_some()
+                    && crate::app_mcp::kivio_server_tool_name(&ask.tool_name)
+                        .is_some_and(|tool| granted.contains(tool))
+                    && (!crate::app_mcp::has_mcp_tool_name(&ask.input)
+                        || crate::app_mcp::is_granted_kivio_mcp_approval_params(
+                            &ask.input, &granted,
+                        )))
+                    || (ask.tool_name == crate::external_agents::session::MCP_TOOL_APPROVAL
+                        && crate::app_mcp::is_granted_kivio_mcp_approval_params(
+                            &ask.input, &granted,
+                        ))
+            };
+            if is_granted_kivio {
+                return crate::external_agents::session::live::ApprovalDecision {
+                    interaction_id: ask.interaction_id,
+                    approved: true,
+                    updated_input: None,
+                    set_permission_mode: None,
+                    updated_permissions: None,
+                    always: false,
+                };
+            }
+        }
+        let can_remember = ask.tool_name != crate::external_agents::session::MCP_TOOL_APPROVAL
+            && !ask.requires_manual_approval
+            && ask.tool_name != "request_permissions";
         // 「完全」档：通道之所以接上只为了上面那两张卡，普通工具原地放行。
         // 少了这一条，选了「全自动放行」的用户会突然开始每个工具都被问一次。
         // 例外是 CLI 标了必须人工确认的安全检查（危险 `rm` 等）：bypass 下 CLI 仍然问，
         // 正是要等一个人，宿主替他点「允许」就把这道保护拆了。
         if !ask.requires_manual_approval
             && !ask.requires_user_interaction
+            && ask.tool_name != "request_permissions"
             && self
                 .auto_allow_tools
                 .load(std::sync::atomic::Ordering::Relaxed)
@@ -3912,7 +4034,7 @@ impl ApprovalHost<'_> {
             self.generation,
             &record,
             &ask.interaction_id,
-            ask.tool_name != crate::external_agents::session::MCP_TOOL_APPROVAL,
+            can_remember,
         )
         .await;
         // 「总是允许」也告诉 claude 自己（t3code 同款），否则它在本会话里照样每次都来问，
@@ -4087,7 +4209,7 @@ fn background_task_sink(
                     let app = app.clone();
                     let conversation_id = conversation_id.clone();
                     let identity = identity.clone();
-                    tauri::async_runtime::spawn(async move {
+                    crate::host::async_runtime::spawn(async move {
                         append_wake_turn_message(
                             app,
                             conversation_id,
@@ -4123,7 +4245,7 @@ fn dsh_idle_sink(
                     let app = app.clone();
                     let conversation_id = conversation_id.clone();
                     let identity = identity.clone();
-                    tauri::async_runtime::spawn(async move {
+                    crate::host::async_runtime::spawn(async move {
                         append_wake_turn_message(
                             app,
                             conversation_id,
@@ -4159,7 +4281,7 @@ fn spawn_dsh_idle_approval_bridge(
     let (decision_tx, decision_rx) = tokio::sync::mpsc::channel::<ApprovalDecision>(8);
     let app = app.clone();
     let conversation_id = conversation_id.to_string();
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         while let Some(ask) = request_rx.recv().await {
             let decision =
                 present_dsh_idle_ask(app.clone(), conversation_id.clone(), ask, identity.clone())
@@ -4185,49 +4307,6 @@ async fn present_dsh_idle_ask(
     identity: crate::external_agents::session::live::SessionIdentity,
 ) -> crate::external_agents::session::live::ApprovalDecision {
     let state = app.state::<AppState>();
-    let generation = state.chat_runtime().begin_generation(&conversation_id);
-    let run_id = format!("dsh-ask-{}", Uuid::new_v4());
-    let _generation_guard = crate::chat::commands::ChatReplyGuard::try_new(
-        &state,
-        &conversation_id,
-        &run_id,
-        generation,
-    );
-    let message_id = format!("msg_{}", Uuid::new_v4());
-    let tool_call_id = ask.tool_call_id.clone();
-    let arguments = serde_json::to_string(&ask.input).unwrap_or_else(|_| "{}".to_string());
-    let persisted = persist_dsh_idle_ask_message(
-        &app,
-        &conversation_id,
-        &message_id,
-        &ask.tool_call_id,
-        &ask.tool_name,
-        &arguments,
-        &identity,
-    )
-    .await;
-    if let Some(revision) = persisted {
-        state
-            .external_live_sessions()
-            .with_current(&conversation_id, &identity, || {
-                crate::chat::protocol::register_run(
-                    &app,
-                    &conversation_id,
-                    &run_id,
-                    &message_id,
-                    revision.saturating_sub(1),
-                );
-            });
-    }
-    let host = ApprovalHost {
-        app: &app,
-        state: &*state,
-        conversation_id: &conversation_id,
-        run_id: &run_id,
-        generation,
-        agent_id: "dsh",
-        auto_allow_tools: std::sync::atomic::AtomicBool::new(true),
-    };
     let denied = crate::external_agents::session::live::ApprovalDecision {
         interaction_id: ask.interaction_id.clone(),
         approved: false,
@@ -4236,104 +4315,61 @@ async fn present_dsh_idle_ask(
         updated_permissions: None,
         always: false,
     };
-    let _pending_approval = PendingApprovals {
-        ids: vec![ask.interaction_id.clone()],
-        forget: |ids: &[String]| host.forget(ids),
+    let Ok(redactions) = crate::bots::vault::all_redactions(Some(&app)) else {
+        return denied;
     };
-    let current = state
-        .external_live_sessions()
-        .is_identity_current(&conversation_id, &identity);
-    let mut answered_card = None;
-    let decision = if persisted.is_some() && current {
-        tokio::select! {
-            biased;
-            _ = identity.closed() => denied,
-            decision = host.ask(ask, |record| {
-                emit_chat_tool_record(&app, &run_id, &record);
-                answered_card = record.structured_content;
-            }) => decision,
+    let mut record = ApprovalHost::tool_record(&ask.tool_call_id, &ask.tool_name, &ask.input);
+    record.arguments = redactions.redact(&record.arguments);
+    let result = crate::chat::commands::background_reply::question(
+        &app,
+        &conversation_id,
+        &identity,
+        record,
+        async |run_id, generation| {
+            let host = ApprovalHost {
+                app: &app,
+                state: &*state,
+                conversation_id: &conversation_id,
+                run_id,
+                generation,
+                agent_id: "dsh",
+                vault_redactions: &redactions,
+                auto_allow_tools: std::sync::atomic::AtomicBool::new(true),
+                kivio_mcp_tools: std::sync::Arc::new(parking_lot::RwLock::new(HashSet::new())),
+            };
+            let _pending_approval = PendingApprovals {
+                ids: vec![ask.interaction_id.clone()],
+                forget: |ids: &[String]| host.forget(ids),
+            };
+            let mut answered_card = None;
+            let decision = tokio::select! {
+                biased;
+                _ = identity.closed() => None,
+                decision = host.ask(ask, |record| {
+                    answered_card = record.structured_content;
+                }) => decision.approved.then_some(decision),
+            };
+            (decision, answered_card)
+        },
+    )
+    .await;
+    match result {
+        Ok(Some(decision)) => decision,
+        Ok(None) => denied,
+        Err(err) => {
+            eprintln!("[external-agent] dsh idle question failed: {err}");
+            denied
         }
-    } else {
-        denied
-    };
-    if let Some(mut revision) = persisted {
-        if let Some(content) = answered_card {
-            match crate::chat::repository::repository(&app)
-                .mutate(&app, &conversation_id, |conversation| {
-                    let record = conversation
-                        .messages
-                        .iter_mut()
-                        .find(|message| message.id == message_id)
-                        .and_then(|message| {
-                            message
-                                .tool_calls
-                                .iter_mut()
-                                .find(|record| record.id == tool_call_id)
-                        })
-                        .ok_or_else(|| "dsh idle question no longer exists".to_string())?;
-                    record.status = ToolCallStatus::Success;
-                    record.completed_at = Some(Local::now().timestamp());
-                    record.sensitive = false;
-                    record.structured_content = Some(content);
-                    Ok(())
-                })
-                .await
-            {
-                Ok(conversation) => revision = conversation.revision,
-                Err(err) => eprintln!("[external-agent] dsh idle answer persist failed: {err:?}"),
-            }
-        }
-        crate::chat::protocol::finish_run(&app, &run_id, "done", "", revision);
     }
-    decision
 }
 
-async fn persist_dsh_idle_ask_message(
-    app: &AppHandle,
-    conversation_id: &str,
-    message_id: &str,
-    tool_call_id: &str,
-    tool_name: &str,
-    arguments: &str,
-    identity: &crate::external_agents::session::live::SessionIdentity,
-) -> Option<u64> {
-    let message: crate::chat::types::ChatMessage = match serde_json::from_value(serde_json::json!({
-        "id": message_id,
-        "role": "assistant",
-        "content": "",
-        "tool_calls": [{
-            "id": tool_call_id,
-            "name": tool_name,
-            "source": "external_cli",
-            "arguments": arguments,
-            "status": "running",
-            "sensitive": true,
-            "round": 1
-        }],
-        "timestamp": Local::now().timestamp(),
-    })) {
-        Ok(message) => message,
-        Err(err) => {
-            eprintln!("[external-agent] dsh idle ask message build failed: {err}");
-            return None;
-        }
-    };
-    match crate::chat::repository::repository(app)
-        .mutate(app, conversation_id, |conversation| {
-            app.state::<AppState>()
-                .external_live_sessions()
-                .with_current(conversation_id, identity, || {
-                    conversation.messages.push(message)
-                })
-                .ok_or_else(|| "external CLI session retired".to_string())
-        })
-        .await
-    {
-        Ok(conversation) => Some(conversation.revision),
-        Err(err) => {
-            eprintln!("[external-agent] dsh idle ask persist failed: {err:?}");
-            None
-        }
+impl crate::chat::commands::background_reply::SessionFence
+    for crate::external_agents::session::live::SessionIdentity
+{
+    fn with_current<T>(&self, state: &AppState, id: &str, action: impl FnOnce() -> T) -> Option<T> {
+        state
+            .external_live_sessions()
+            .with_current(id, self, action)
     }
 }
 
@@ -4439,7 +4475,7 @@ fn subagent_card_queue(
     let app = app.clone();
     let conversation_id = conversation_id.to_owned();
     let identity = identity.clone();
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         while let Some((key, update)) = rx.recv().await {
             persist_subagent_card(&app, &conversation_id, &identity, &key, &update).await;
         }
@@ -4566,40 +4602,30 @@ async fn write_subagent_card(
 ) -> Result<bool, String> {
     let actor = actor_id.to_string();
     let now = Local::now().timestamp();
-    let mut found = false;
-    let sessions = app.state::<AppState>();
-    let sessions = sessions.external_live_sessions();
-    let saved = crate::chat::repository::repository(app)
-        .mutate_if(app, conversation_id, None, |conversation| {
-            sessions
-                .with_current(conversation_id, identity, || {
-                    let Some(record) = conversation
-                        .messages
-                        .iter_mut()
-                        .rev()
-                        .find_map(|message| key.find(&mut message.tool_calls, Some(&actor)))
-                    else {
-                        return false;
-                    };
-                    found = true;
-                    apply_subagent_card_update(record, key, update, now)
-                })
-                .ok_or_else(|| "external CLI session retired".to_owned())
-        })
-        .await
-        .map_err(|err| err.to_string())?;
-    if saved.is_some() {
-        sessions.with_current(conversation_id, identity, || {
-            emit_live_subagent_progress(
-                app,
-                conversation_id,
-                actor_id,
-                key,
-                &update.status,
-                update.preview.clone(),
-                update.steps.clone(),
-            );
-        });
+    let (found, changed) = crate::chat::commands::background_reply::update_tool(
+        app,
+        conversation_id,
+        identity,
+        |tools| {
+            key.find(tools, Some(&actor))
+                .map(|record| apply_subagent_card_update(record, key, update, now))
+        },
+    )
+    .await?;
+    if changed {
+        app.state::<AppState>()
+            .external_live_sessions()
+            .with_current(conversation_id, identity, || {
+                emit_live_subagent_progress(
+                    app,
+                    conversation_id,
+                    actor_id,
+                    key,
+                    &update.status,
+                    update.preview.clone(),
+                    update.steps.clone(),
+                );
+            });
     }
     Ok(found)
 }
@@ -4644,13 +4670,6 @@ fn apply_subagent_card_update(
     true
 }
 
-/// 把唤醒轮（后台任务完成后 CLI 自起的一轮）的正文落成一条真正的助手消息，
-/// 并走标准 run 协议事件让**打开着的窗口实时看到**。
-///
-/// 合成 run 可行的依据：前端对 `run_started` 的处理是窗口无关的（恢复 / 多窗口场景
-/// 本来就要求它渲染「不是自己发起的 run」，见 Chat.tsx 的 onChatStream——不核对
-/// 发起方，收到就建流快照），`run_completed` 触发它按 `conversation_revision`
-/// 重新拉会话，读到的就是这里持久化的消息。先落盘再发事件：落盘失败时不留幽灵 run。
 async fn append_wake_turn_message(
     app: AppHandle,
     conversation_id: String,
@@ -4659,63 +4678,18 @@ async fn append_wake_turn_message(
     usage: Option<ModelUsage>,
     identity: crate::external_agents::session::live::SessionIdentity,
 ) {
-    let message_id = format!("msg_{}", Uuid::new_v4());
-    // ChatMessage 字段全有 serde 默认值，走最小 JSON 构造（与 repository 单测同款），
-    // 免得每加一个字段这里就要跟着改。model/usage 是出处证明：让消息元信息栏显示
-    // 真实模型与用量，而不是估算的「~N tokens」。
-    let message: crate::chat::types::ChatMessage = match serde_json::from_value(serde_json::json!({
-        "id": message_id,
-        "role": "assistant",
-        "content": text,
-        "model": model,
-        "usage": usage,
-        "timestamp": Local::now().timestamp(),
-    })) {
-        Ok(message) => message,
-        Err(err) => {
-            eprintln!("wake-turn message build failed: {err}");
-            return;
-        }
-    };
-    let persisted = match crate::chat::repository::repository(&app)
-        .mutate(&app, &conversation_id, |conversation| {
-            app.state::<AppState>()
-                .external_live_sessions()
-                .with_current(&conversation_id, &identity, || {
-                    conversation.messages.push(message)
-                })
-                .ok_or_else(|| "external CLI session retired".to_string())
-        })
-        .await
+    if let Err(error) = crate::chat::commands::background_reply::wake(
+        &app,
+        &conversation_id,
+        &identity,
+        text,
+        model,
+        usage,
+    )
+    .await
     {
-        Ok(conversation) => conversation,
-        Err(err) => {
-            eprintln!("wake-turn message persist failed: {err:?}");
-            return;
-        }
-    };
-    let run_id = format!("ext-wake-{}", Uuid::new_v4());
-    let state = app.state::<AppState>();
-    state
-        .external_live_sessions()
-        .with_current(&conversation_id, &identity, || {
-            crate::chat::protocol::register_run(
-                &app,
-                &conversation_id,
-                &run_id,
-                &message_id,
-                persisted.revision.saturating_sub(1),
-            );
-            crate::chat::protocol::emit_run_event(
-                &app,
-                &run_id,
-                crate::chat::protocol::ChatRunEvent::TextDelta {
-                    delta: text.clone(),
-                    segment: None,
-                },
-            );
-            crate::chat::protocol::finish_run(&app, &run_id, "done", &text, persisted.revision);
-        });
+        eprintln!("[external-agent] wake turn failed: {error}");
+    }
 }
 
 /// Connect (or resume) a persistent protocol session, returning its control channel, native id,
@@ -4844,7 +4818,13 @@ async fn connect_persistent_session(
                         ClaudeStreamJsonSession::connect(resolved_bin, &effective_args, cwd)
                             .await?;
                     if let Some(file) = chat_mcp_config {
-                        session.hold_chat_mcp_config(file);
+                        session.hold_chat_mcp_config(
+                            file,
+                            chat_credential
+                                .as_ref()
+                                .map(|cred| cred.tool_names())
+                                .unwrap_or_default(),
+                        );
                     }
                     let id = session.session_id().to_string();
                     let child_pid = session.child_pid();
@@ -4888,6 +4868,9 @@ async fn connect_persistent_session(
                             err
                         })?;
                         let mut session = session;
+                        if let Some(cred) = chat_credential.as_ref() {
+                            session.set_kivio_tools(cred.tool_names());
+                        }
                         if let Some(visible_users) = codex_rewind {
                             if let Err(err) = session.revert_to_visible(visible_users).await {
                                 session.close().await;
@@ -4906,7 +4889,7 @@ async fn connect_persistent_session(
                         }
                         .identified(&identity));
                     }
-                    let session = CodexAppServerSession::connect_with_instructions(
+                    let mut session = CodexAppServerSession::connect_with_instructions(
                         resolved_bin,
                         args,
                         cwd,
@@ -4917,6 +4900,9 @@ async fn connect_persistent_session(
                         session_instructions,
                     )
                     .await?;
+                    if let Some(cred) = chat_credential.as_ref() {
+                        session.set_kivio_tools(cred.tool_names());
+                    }
                     let id = session.thread_id().to_string();
                     let child_pid = session.child_pid();
                     Ok(PersistentConnection {
@@ -5235,6 +5221,42 @@ fn nonzero_exit_is_a_failure(exit_code: Option<i32>, protocol_completed: bool) -
     !protocol_completed && exit_code.map(|code| code != 0).unwrap_or(false)
 }
 
+fn redact_external_event(
+    event: &mut UnifiedAgentEvent,
+    redactions: &crate::bots::vault::VaultRedactions,
+) {
+    if redactions.max_len() == 0 {
+        return;
+    }
+    match event {
+        UnifiedAgentEvent::TextDelta { delta }
+        | UnifiedAgentEvent::TextItemDelta { delta, .. }
+        | UnifiedAgentEvent::ThinkingDelta { delta }
+        | UnifiedAgentEvent::TextItemCompleted { text: delta, .. }
+        | UnifiedAgentEvent::Raw { line: delta }
+        | UnifiedAgentEvent::StatusNote { text: delta }
+        | UnifiedAgentEvent::Error { message: delta }
+        | UnifiedAgentEvent::ToolPartialOutput { output: delta, .. } => {
+            *delta = redactions.redact(delta);
+        }
+        UnifiedAgentEvent::ToolUse { input, .. }
+        | UnifiedAgentEvent::ToolInputUpdated { input, .. }
+        | UnifiedAgentEvent::QuestionResolved { card: input, .. }
+        | UnifiedAgentEvent::TodoWrite { todos: input } => redactions.redact_json(input),
+        UnifiedAgentEvent::ToolResult {
+            content,
+            structured_content,
+            ..
+        } => {
+            *content = redactions.redact(content);
+            if let Some(value) = structured_content {
+                redactions.redact_json(value);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn apply_unified_event(
     app: &AppHandle,
     run_id: &str,
@@ -5405,6 +5427,21 @@ fn apply_unified_event(
             segment_tracker.reset_reasoning();
             let segment = push_tool_segment(segments, segment_order, &id);
             emit_chat_stream_delta(app, run_id, "", None, Some(&segment));
+            if let Some(frame) = input.as_object_mut().filter(|frame| {
+                matches!(
+                    frame
+                        .get("sessionUpdate")
+                        .and_then(serde_json::Value::as_str),
+                    Some("tool_call" | "tool_call_update")
+                )
+            }) {
+                let mut result_fields = serde_json::Map::new();
+                merge_acp_result_fields(&mut result_fields, frame);
+                // The initial frame can contain the same provisional result as a delta.
+                frame.remove("rawOutput");
+                frame.remove("content");
+                frame.extend(result_fields);
+            }
             let arguments = input.to_string();
             if crate::external_agents::session::dsh_jsonrpc::is_subagent_tool_name(&name) {
                 if let (Some(actor_id), Some(input)) = (subagent_actor_id, input.as_object_mut()) {
@@ -5473,9 +5510,17 @@ fn apply_unified_event(
         } => {
             if let Some(idx) = tool_map.get(&tool_use_id).copied() {
                 if let Some(record) = tool_calls.get_mut(idx) {
+                    if let Some(structured) = structured_content.as_ref() {
+                        merge_external_structured_result(record, structured);
+                    }
                     apply_external_tool_result(record, &result_content, is_error, now);
-                    attach_external_html_render(record, conversation_id, &result_content, is_error);
-                    if !is_error {
+                    let succeeded = record.status == ToolCallStatus::Success;
+                    let separate_renders = if succeeded {
+                        attach_external_html_render(record, conversation_id, &result_content, false)
+                    } else {
+                        Vec::new()
+                    };
+                    if succeeded {
                         preserve_kivio_mcp_result(record, &result_content, structured_content);
                         restore_bot_send_receipt(app, conversation_id, record);
                     }
@@ -5488,7 +5533,7 @@ fn apply_unified_event(
                     {
                         record.structured_content = Some(answered);
                     }
-                    let claude_todo = if !is_error
+                    let claude_todo = if succeeded
                         && crate::external_agents::claude_todo::is_claude_todo_tool(&record.name)
                     {
                         Some((
@@ -5510,11 +5555,19 @@ fn apply_unified_event(
                         {
                             *todo_state = next;
                             publish_todo_state(app, run_id, record, todo_state);
-                            persist_claude_todo(app, conversation_id, name, input, result);
+                            crate::chat::todo::persist_update(
+                                app,
+                                conversation_id,
+                                move |current| {
+                                    crate::external_agents::claude_todo::apply_claude_todo_tool(
+                                        current, &name, &input, &result,
+                                    )
+                                },
+                            );
                         } else {
                             emit_chat_tool_record(app, run_id, record);
                         }
-                    } else if let Some(next) = (!is_error)
+                    } else if let Some(next) = succeeded
                         .then(|| {
                             record.structured_content.as_ref().and_then(
                                 crate::external_agents::session::acp::todo_state_from_acp_tool,
@@ -5524,9 +5577,36 @@ fn apply_unified_event(
                     {
                         *todo_state = next.clone();
                         publish_todo_state(app, run_id, record, todo_state);
-                        persist_todo_snapshot(app, conversation_id, next);
+                        crate::chat::todo::persist_update(app, conversation_id, move |_| {
+                            Some(next)
+                        });
                     } else {
                         emit_chat_tool_record(app, run_id, record);
+                    }
+                    if !separate_renders.is_empty() {
+                        segment_tracker.reset_text();
+                        segment_tracker.reset_reasoning();
+                    }
+                    for render in separate_renders {
+                        let Some(attachment_id) = render["attachmentId"].as_str() else {
+                            continue;
+                        };
+                        let id = format!("{tool_use_id}:html_render:{attachment_id}");
+                        if tool_map.contains_key(&id) {
+                            continue;
+                        }
+                        let mut render_record =
+                            ApprovalHost::tool_record(&id, "html_render", &serde_json::Value::Null);
+                        render_record.status = ToolCallStatus::Success;
+                        render_record.started_at = Some(now);
+                        render_record.completed_at = Some(now);
+                        render_record.sensitive = false;
+                        render_record.structured_content = Some(render);
+                        tool_map.insert(id.clone(), tool_calls.len());
+                        let segment = push_tool_segment(segments, segment_order, &id);
+                        emit_chat_stream_delta(app, run_id, "", None, Some(&segment));
+                        emit_chat_tool_record(app, run_id, &render_record);
+                        tool_calls.push(render_record);
                     }
                 }
             }
@@ -5536,7 +5616,10 @@ fn apply_unified_event(
             *usage = Some(merge_cli_usage(usage.as_ref(), u));
         }
         UnifiedAgentEvent::Error { message, .. } => {
-            eprintln!("[external-agent] stream error: {message}");
+            eprintln!(
+                "[external-agent] stream error: {}",
+                super::spawn::redact_stderr_secrets(&message),
+            );
             // 协议层报的失败必须能走到出口的 `errors::classify`（spec 第 5 条）：只打日志的话，
             // 一条「CLI 明确说本轮失败了」的消息会被整个吞掉——claude 未登录时的
             // `{"subtype":"success","is_error":true}` 正是这样被当成成功轮次的。
@@ -5764,7 +5847,7 @@ fn apply_unified_event(
                     },
                 );
             }
-            persist_todo_snapshot(app, conversation_id, state);
+            crate::chat::todo::persist_update(app, conversation_id, move |_| Some(state));
         }
         UnifiedAgentEvent::SessionTitle { title } => {
             crate::chat::commands::title::schedule_external_live_title(
@@ -5864,6 +5947,15 @@ fn update_existing_acp_tool(
             "locations",
         ] {
             if let Some(value) = input.get(key).filter(|value| !value.is_null()) {
+                if key == "rawInput"
+                    && value.as_object().is_some_and(serde_json::Map::is_empty)
+                    && payload
+                        .get(key)
+                        .and_then(serde_json::Value::as_object)
+                        .is_some_and(|input| !input.is_empty())
+                {
+                    continue;
+                }
                 if key == "locations" && value.as_array().is_some_and(Vec::is_empty) {
                     continue;
                 }
@@ -5891,18 +5983,224 @@ fn update_existing_acp_tool(
             }
             changed = true;
         }
-        if let Some(metadata) = input.pointer("/rawOutput/metadata") {
-            payload.insert(
-                "rawOutput".to_string(),
-                serde_json::json!({"metadata": metadata}),
-            );
-            changed = true;
+        if let Some(frame) = input.as_object() {
+            changed |= merge_acp_result_fields(payload, frame);
         }
         if changed {
             record.arguments = serde_json::to_string(payload).expect("ACP JSON input serializes");
         }
     }
     changed
+}
+
+fn merge_acp_result_fields(
+    payload: &mut serde_json::Map<String, serde_json::Value>,
+    frame: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    use serde_json::Value;
+    let mut changed = false;
+    if let Some(content) = frame.get("content").and_then(Value::as_array) {
+        // Keep whole diff blocks within a serialized byte budget.
+        let mut blocks = Vec::new();
+        let mut budget = 256 * 1024;
+        for block in content
+            .iter()
+            .filter(|block| block["type"] == "diff")
+            .take(32)
+        {
+            let mut block = block.clone();
+            if block.to_string().len() > budget {
+                for key in ["oldText", "newText"] {
+                    if let Some(text) = block[key].as_str() {
+                        block[key] = truncate_for_preview(text, budget / 16).into();
+                    }
+                }
+                block["truncated"] = true.into();
+            }
+            let bytes = block.to_string().len();
+            if bytes <= budget {
+                budget -= bytes;
+                blocks.push(block);
+            }
+        }
+        if !blocks.is_empty() {
+            payload.insert("diffBlocks".into(), Value::Array(blocks));
+            changed = true;
+        }
+    }
+    let terminal = crate::external_agents::session::acp::acp_update_is_terminal(frame);
+    let Some(raw) = frame.get("rawOutput").and_then(Value::as_object) else {
+        return changed;
+    };
+    let mut result = serde_json::Map::new();
+    if let Some(mut metadata) = raw.get("metadata").and_then(Value::as_object).cloned() {
+        if !terminal {
+            for key in ["exit", "exitCode", "exit_code", "diff", "files"] {
+                metadata.remove(key);
+            }
+        }
+        if let Some(existing) = payload
+            .get("rawOutput")
+            .and_then(|raw| raw["metadata"].as_object())
+        {
+            for (name, value) in existing {
+                metadata
+                    .entry(name.clone())
+                    .or_insert_with(|| value.clone());
+            }
+        }
+        if !metadata.is_empty() {
+            result.insert("metadata".into(), Value::Object(metadata));
+        }
+    }
+    for key in [
+        "type",
+        "server_name",
+        "tool_name",
+        "workingDir",
+        "working_dir",
+    ] {
+        if let Some(value) = raw
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|text| text.len() <= 2048)
+        {
+            result.insert(key.to_owned(), value.into());
+        }
+    }
+    if terminal {
+        for key in ["exit_code", "exitCode", "exit"] {
+            if let Some(value) = raw.get(key).and_then(Value::as_i64) {
+                result.insert(key.to_owned(), value.into());
+            }
+        }
+        for (key, limit) in [
+            ("imagePath", 2048),
+            ("conversation_id", 128),
+            ("model", 128),
+        ] {
+            if let Some(value) = raw
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty() && text.len() <= limit)
+            {
+                result.insert(key.to_owned(), value.into());
+            }
+        }
+        if let Some(code) = crate::external_agents::session::acp::acp_raw_exit_code(frame) {
+            result.insert("exit_code".into(), code.into());
+        }
+    }
+    if !result.is_empty() {
+        merge_external_result_fields(payload, result);
+        changed = true;
+    }
+    changed
+}
+
+fn merge_external_result_fields(
+    payload: &mut serde_json::Map<String, serde_json::Value>,
+    raw_output: serde_json::Map<String, serde_json::Value>,
+) {
+    let output = payload
+        .entry("rawOutput")
+        .or_insert_with(|| serde_json::json!({}));
+    if let Some(output) = output.as_object_mut() {
+        output.extend(raw_output);
+    } else {
+        *output = serde_json::Value::Object(raw_output);
+    }
+}
+
+fn merge_external_structured_result(record: &mut ToolCallRecord, result: &serde_json::Value) {
+    if record
+        .structured_content
+        .as_ref()
+        .is_some_and(|value| value["type"] == "html_render")
+    {
+        return;
+    }
+    const RENDERED_FIELDS: &[&str] = &[
+        "exitCode",
+        "exit_code",
+        "diff",
+        "patch",
+        "diffBlocks",
+        "files",
+        "citations",
+        "tasks",
+        "images",
+        "status",
+        "interrupted",
+        "rawOutput",
+        "metadata",
+    ];
+    let Some(incoming) = result
+        .as_object()
+        .filter(|result| RENDERED_FIELDS.iter().any(|key| result.contains_key(*key)))
+    else {
+        return;
+    };
+    let stored = record
+        .structured_content
+        .get_or_insert_with(|| serde_json::json!({}));
+    if !stored.is_object() {
+        *stored = serde_json::json!({});
+    }
+    let acp_frame = matches!(
+        stored["sessionUpdate"].as_str(),
+        Some("tool_call" | "tool_call_update")
+    );
+    merge_result_object(
+        stored.as_object_mut().expect("result object"),
+        incoming,
+        acp_frame,
+    );
+}
+
+fn merge_result_object(
+    target: &mut serde_json::Map<String, serde_json::Value>,
+    incoming: &serde_json::Map<String, serde_json::Value>,
+    preserve_existing: bool,
+) {
+    for (key, value) in incoming {
+        match target.get_mut(key) {
+            Some(existing) => {
+                if let (Some(existing), Some(fields)) =
+                    (existing.as_object_mut(), value.as_object())
+                {
+                    merge_result_object(existing, fields, preserve_existing);
+                } else if !preserve_existing
+                    || existing.is_null()
+                    || (key == "status"
+                        && value.as_str().is_some_and(|status| {
+                            matches!(
+                                status,
+                                "complete"
+                                    | "completed"
+                                    | "succeeded"
+                                    | "success"
+                                    | "failed"
+                                    | "failure"
+                                    | "error"
+                                    | "cancelled"
+                                    | "canceled"
+                                    | "aborted"
+                                    | "interrupted"
+                                    | "declined"
+                            )
+                        }))
+                    || key == "interrupted"
+                {
+                    *existing = value.clone();
+                }
+            }
+            None => {
+                target.insert(key.clone(), value.clone());
+            }
+        }
+    }
 }
 
 pub(crate) fn is_qualified_html_render_name(tool_name: &str) -> bool {
@@ -6044,17 +6342,17 @@ fn attach_external_html_render(
     conversation_id: &str,
     result_content: &str,
     is_error: bool,
-) {
-    if is_error {
-        return;
-    }
+) -> Vec<serde_json::Value> {
     let Some(input) = record.structured_content.as_ref() else {
-        return;
+        return Vec::new();
     };
     let acp = input
         .get("sessionUpdate")
         .and_then(serde_json::Value::as_str)
         .is_some_and(|kind| kind == "tool_call" || kind == "tool_call_update");
+    if input["type"] == "html_render" {
+        return Vec::new();
+    }
     let acp_title = acp
         && record
             .name
@@ -6083,22 +6381,50 @@ fn attach_external_html_render(
         .flatten();
     // OpenCode 2.x code mode wraps MCP calls in one `execute` tool and lists the nested
     // calls in `rawOutput.metadata.toolCalls` (`tool: "Kivio-server.html_render"`).
-    let acp_nested_call = acp
-        .then(|| {
-            input
-                .pointer("/rawOutput/metadata/toolCalls")
-                .and_then(serde_json::Value::as_array)?
-                .iter()
-                .rev()
-                .find(|call| {
-                    call.get("status").and_then(serde_json::Value::as_str) == Some("completed")
-                        && call
-                            .get("tool")
-                            .and_then(serde_json::Value::as_str)
-                            .is_some_and(is_qualified_html_render_name)
-                })
-        })
-        .flatten();
+    if acp {
+        let mut renders = Vec::new();
+        for call in crate::external_agents::providers::opencode::completed_html_render_calls(input)
+        {
+            let id = ["output", "result"].iter().find_map(|key| {
+                let value = call.get(*key)?;
+                let text = value
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| value.to_string());
+                render_attachment_id(&text).map(str::to_owned)
+            });
+            let reference = id
+                .as_deref()
+                .and_then(|id| crate::html_render::take_pending_render(conversation_id, id))
+                .or_else(|| {
+                    call.get("input").and_then(|args| {
+                        crate::html_render::take_pending_render_by_arguments(conversation_id, args)
+                    })
+                });
+            if let Some(value) =
+                reference.and_then(|reference| serde_json::to_value(reference).ok())
+            {
+                renders.push(value);
+            }
+        }
+        if renders.len() > 1 || is_error {
+            // Give each published page its own reference for display, branch copying and GC.
+            return renders;
+        }
+        if let Some(render) = renders.pop() {
+            let mut payload = input.clone();
+            if let Some(fields) = render.as_object() {
+                for (key, value) in fields {
+                    payload[key] = value.clone();
+                }
+            }
+            record.structured_content = Some(payload);
+            return Vec::new();
+        }
+    }
+    if is_error {
+        return Vec::new();
+    }
     let antigravity_arguments = antigravity_mcp_arguments(&record.name, input, "html_render");
     if antigravity_arguments.is_none()
         && grok_arguments.is_none()
@@ -6106,13 +6432,14 @@ fn attach_external_html_render(
         && !is_qualified_html_render_name(&record.name)
         && !acp_title
         && !acp_name
-        && acp_nested_call.is_none()
+        && !(acp
+            && crate::external_agents::providers::opencode::completed_html_render_calls(input)
+                .next()
+                .is_some())
     {
-        return;
+        return Vec::new();
     }
-    let fallback_arguments = antigravity_arguments
-        .or(grok_arguments)
-        .or_else(|| acp_nested_call.and_then(|call| call.get("input")));
+    let fallback_arguments = antigravity_arguments.or(grok_arguments);
     let reference = match render_attachment_id(result_content) {
         Some(id) => crate::html_render::take_pending_render(conversation_id, id),
         None => fallback_arguments.and_then(|args| {
@@ -6124,6 +6451,7 @@ fn attach_external_html_render(
             record.structured_content = Some(reference);
         }
     }
+    Vec::new()
 }
 
 fn apply_external_tool_partial_output(record: &mut ToolCallRecord, output: &str) -> bool {
@@ -6134,15 +6462,15 @@ fn apply_external_tool_partial_output(record: &mut ToolCallRecord, output: &str)
         return false;
     }
     record.status = ToolCallStatus::Running;
-    let start = output
-        .char_indices()
-        .rev()
-        .nth(799)
-        .map_or(0, |(index, _)| index);
-    record.result_preview = Some(if start > 0 {
-        format!("…{}", &output[start..])
-    } else {
-        output.to_string()
+    let output =
+        crate::external_agents::session::acp::sanitize_acp_terminal_output(output.to_owned());
+    let mut tail = output.char_indices().rev();
+    let start = tail.nth(1599);
+    record.result_preview = Some(match start {
+        Some((index, ch)) if tail.next().is_some() => {
+            format!("…{}", &output[index + ch.len_utf8()..])
+        }
+        _ => output,
     });
     true
 }
@@ -6153,7 +6481,13 @@ fn apply_external_tool_result(
     is_error: bool,
     now: i64,
 ) {
-    if !is_error {
+    let cancelled = record.structured_content.as_ref().is_some_and(|value| {
+        matches!(
+            value["status"].as_str(),
+            Some("declined" | "interrupted" | "cancelled" | "canceled" | "aborted")
+        ) || value["interrupted"].as_bool() == Some(true)
+    });
+    if !is_error && !cancelled {
         let dsh_task_id = crate::external_agents::session::dsh_jsonrpc::subagent_launch_task_id(
             &record.name,
             result_content,
@@ -6176,45 +6510,46 @@ fn apply_external_tool_result(
             return;
         }
     }
-    record.status = if is_error {
+    record.status = if cancelled {
+        ToolCallStatus::Cancelled
+    } else if is_error {
         ToolCallStatus::Error
     } else {
         ToolCallStatus::Success
     };
+    let is_execute = record
+        .structured_content
+        .as_ref()
+        .and_then(|value| value.get("kind"))
+        .and_then(serde_json::Value::as_str)
+        == Some("execute")
+        || matches!(
+            record.name.trim().to_ascii_lowercase().as_str(),
+            "bash"
+                | "run_command"
+                | "shell"
+                | "powershell"
+                | "commandexecution"
+                | "exec_command"
+                | "manage_task"
+        );
     record.result_preview = if record
         .structured_content
         .as_ref()
         .is_some_and(has_private_question)
     {
         None
+    } else if is_execute {
+        Some(truncate_command_output_preserving_tail(
+            &crate::external_agents::session::acp::sanitize_acp_terminal_output(
+                result_content.to_owned(),
+            ),
+            2400,
+        ))
     } else {
         Some(truncate_for_preview(result_content, 800))
     };
     record.completed_at = Some(now);
-}
-
-pub(crate) fn merge_cli_messages(
-    tool_calls: &mut Vec<ToolCallRecord>,
-    messages: Vec<ToolCallRecord>,
-) {
-    for mut message in messages {
-        if let Some(call) = tool_calls.iter_mut().find(|call| {
-            call.structured_content.as_ref().is_some_and(|value| {
-                let receipt = &value["kivioMcpResult"];
-                receipt["sent"].as_bool() == Some(true)
-                    && receipt["message_id"].as_str() == Some(message.id.as_str())
-            })
-        }) {
-            // Keep the CLI segment's position when the adapter returned the delivery receipt.
-            message.id = std::mem::take(&mut call.id);
-            message.started_at = call.started_at.or(message.started_at);
-            message.completed_at = call.completed_at;
-            message.round = call.round;
-            *call = message;
-        } else {
-            tool_calls.push(message);
-        }
-    }
 }
 
 fn acp_wrapped_schedule(input: &serde_json::Value) -> bool {
@@ -6306,6 +6641,14 @@ fn preserve_kivio_mcp_result(
     {
         return;
     }
+    // ACP carries transport status alongside the text, not the server's MCP result.
+    // The delivery receipt in the text must still reconcile with the staged message.
+    let structured_content = structured_content.filter(|value| {
+        !(input["sessionUpdate"].is_string()
+            && value["interrupted"].is_boolean()
+            && value["status"].is_string()
+            && value.as_object().is_some_and(|fields| fields.len() == 2))
+    });
     let envelope: serde_json::Value = if structured_content.is_none() {
         serde_json::from_str(content).unwrap_or(serde_json::Value::Null)
     } else {
@@ -6534,77 +6877,6 @@ fn attach_todo_state(record: &mut ToolCallRecord, state: &AgentTodoState) {
     record.structured_content = Some(payload);
 }
 
-fn persist_todo_snapshot(app: &AppHandle, conversation_id: &str, state: AgentTodoState) {
-    let app = app.clone();
-    let conversation_id = conversation_id.to_string();
-    tauri::async_runtime::spawn(async move {
-        match crate::chat::repository::repository(&app)
-            .update_todo(&app, &conversation_id, state)
-            .await
-        {
-            Ok(persisted) => crate::chat::todo::emit_chat_todo_state(
-                &app,
-                &conversation_id,
-                persisted.revision,
-                &persisted.agent_todo_state,
-            ),
-            Err(err) => {
-                eprintln!("[external-agent] persist todo failed: {err}");
-            }
-        }
-    });
-}
-
-/// Claude Code 的 Task / 旧 TodoWrite 成功之后，在对话锁里补丁列表再发协议事件。
-///
-/// 必须进 `mutate`：`TaskUpdate` 是补丁，不能拿一份过期快照 `update_todo` 整表盖掉。
-fn persist_claude_todo(
-    app: &AppHandle,
-    conversation_id: &str,
-    name: String,
-    input: serde_json::Value,
-    result: String,
-) {
-    if crate::external_agents::claude_todo::apply_claude_todo_tool(
-        &crate::chat::types::AgentTodoState::default(),
-        &name,
-        &input,
-        &result,
-    )
-    .is_none()
-    {
-        return;
-    }
-    let app = app.clone();
-    let conversation_id = conversation_id.to_string();
-    tauri::async_runtime::spawn(async move {
-        match crate::chat::repository::repository(&app)
-            .mutate(&app, &conversation_id, move |conversation| {
-                if let Some(next) = crate::external_agents::claude_todo::apply_claude_todo_tool(
-                    &conversation.agent_todo_state,
-                    &name,
-                    &input,
-                    &result,
-                ) {
-                    conversation.agent_todo_state = next;
-                }
-                Ok(())
-            })
-            .await
-        {
-            Ok(persisted) => crate::chat::todo::emit_chat_todo_state(
-                &app,
-                &conversation_id,
-                persisted.revision,
-                &persisted.agent_todo_state,
-            ),
-            Err(err) => {
-                eprintln!("[external-agent] persist claude todo failed: {err}");
-            }
-        }
-    });
-}
-
 /// 本轮的失败判据：读流错误与**协议层自报的失败**（`UnifiedAgentEvent::Error`）共用
 /// 同一个出口，从而都能走到 `errors::classify`（spec 第 5 条）。
 ///
@@ -6667,6 +6939,38 @@ fn truncate_for_preview(value: &str, max_chars: usize) -> String {
         out.push_str("...");
     }
     out
+}
+
+/// Preserve Antigravity/CLI command metadata headers (exit code, duration, log file path) at the
+/// start and keep the tail of long stdout/stderr where CI and test failures actually appear.
+fn truncate_command_output_preserving_tail(value: &str, max_chars: usize) -> String {
+    let total_chars = value.chars().count();
+    if total_chars <= max_chars {
+        return value.to_string();
+    }
+    const MARKER: &str = "[Earlier output truncated]\n";
+    let body_marker = value
+        .find("Command output:\n")
+        .map(|pos| pos + "Command output:\n".len())
+        .or_else(|| {
+            value
+                .find("Log output:\n")
+                .map(|pos| pos + "Log output:\n".len())
+        });
+    let (header, body) = match body_marker {
+        Some(split) if value[..split].chars().count() <= 600 => (&value[..split], &value[split..]),
+        _ => ("", value),
+    };
+    let header_chars = header.chars().count();
+    let marker_chars = MARKER.chars().count();
+    let tail_budget = max_chars.saturating_sub(header_chars + marker_chars);
+    if tail_budget == 0 {
+        return truncate_for_preview(value, max_chars);
+    }
+    let body_chars: Vec<char> = body.chars().collect();
+    let start = body_chars.len().saturating_sub(tail_budget);
+    let tail: String = body_chars[start..].iter().collect();
+    format!("{header}{MARKER}{tail}")
 }
 
 #[cfg(all(test, windows))]
@@ -6794,6 +7098,141 @@ mod tests {
         assert_eq!(payload["_meta"]["traceId"], "t-1");
     }
 
+    #[test]
+    fn batch_a_external_command_previews_keep_clean_tails_and_structured_receipts() {
+        let mut record = render_test_record(
+            " Bash ",
+            serde_json::json!({
+                "sessionUpdate":"tool_call", "rawInput":{"command":"test"}, "_meta":{"frame":1}
+            }),
+        );
+        let pending = serde_json::json!({
+            "sessionUpdate":"tool_call_update", "status":"in_progress", "rawInput":{},
+            "rawOutput":{"exit_code":0, "metadata":{"exit":0}},
+            "content":[{"type":"diff","path":"a.txt","oldText":"before","newText":"after"}],
+        });
+        assert!(update_existing_acp_tool(&mut record, "Bash", &pending));
+        let payload = record.structured_content.as_ref().unwrap();
+        assert_eq!(payload["rawInput"]["command"], "test");
+        assert_eq!(payload["diffBlocks"][0]["path"], "a.txt");
+        assert!(payload["rawOutput"]["exit_code"].is_null());
+        assert!(payload["rawOutput"]["metadata"]["exit"].is_null());
+        let line = "日志".repeat(2000);
+        let raw = format!("{line}\n\x1b[32mworking\rfinal line\x1b[0m\r\n");
+        assert!(apply_external_tool_partial_output(&mut record, &raw));
+        let partial = record.result_preview.as_deref().unwrap();
+        assert_eq!(partial.chars().count(), 1600);
+        assert!(partial.ends_with("final line\n"));
+        let completion = serde_json::json!({
+            "sessionUpdate":"tool_call_update", "status":"failed",
+            "rawOutput":{"metadata":{"exit":2, "files":["a.txt"]}},
+        });
+        assert!(update_existing_acp_tool(&mut record, "Bash", &completion));
+        merge_external_structured_result(
+            &mut record,
+            &serde_json::json!({
+                "sessionUpdate":"unrelated", "exitCode":2, "citations":[{"url":"https://example.invalid"}],
+                "rawOutput":{"metadata":{"exit":0,"extra":"merge me"}}
+            }),
+        );
+        apply_external_tool_result(&mut record, &raw, true, 4);
+        let result = record.result_preview.as_deref().unwrap();
+        assert_eq!(result.chars().count(), 2400);
+        assert!(result.ends_with("final line\n"));
+        assert!(!result.contains(['\x1b', '\r']));
+        let payload = record.structured_content.as_ref().unwrap();
+        assert_eq!(payload["sessionUpdate"], "tool_call");
+        assert_eq!(payload["rawOutput"]["exit_code"], 2);
+        assert_eq!(payload["rawOutput"]["metadata"]["exit"], 2);
+        assert_eq!(payload["rawOutput"]["metadata"]["extra"], "merge me");
+        assert_eq!(payload["citations"][0]["url"], "https://example.invalid");
+    }
+
+    #[test]
+    fn batch_a_opencode_keeps_all_completed_html_renders() {
+        let conversation = format!("conv_{}", Uuid::new_v4());
+        let mut calls = Vec::new();
+        let mut expected = Vec::new();
+        for title in ["first", "second"] {
+            let args = serde_json::json!({"html":"<!doctype html><html></html>","title":title});
+            let reference = serde_json::json!({
+                "type":"html_render", "title":title, "height":420,
+                "attachmentId":format!("htmlrender-{}", Uuid::new_v4()),
+            });
+            crate::html_render::record_pending_render(
+                &conversation,
+                serde_json::from_value(reference.clone()).unwrap(),
+                &args,
+            );
+            calls.push(serde_json::json!({"tool":"Kivio-server.html_render","status":"completed","input":args}));
+            expected.push(reference);
+        }
+        let mut record = render_test_record(
+            "execute",
+            serde_json::json!({
+                "sessionUpdate":"tool_call_update", "rawOutput":{"metadata":{"toolCalls":calls}}
+            }),
+        );
+        let renders = attach_external_html_render(&mut record, &conversation, "", false);
+        assert_eq!(renders, expected);
+        assert_eq!(
+            record.structured_content.unwrap()["sessionUpdate"],
+            "tool_call_update"
+        );
+        for reference in expected {
+            assert!(crate::html_render::take_pending_render(
+                &conversation,
+                reference["attachmentId"].as_str().unwrap()
+            )
+            .is_none());
+        }
+    }
+
+    #[test]
+    fn acp_execute_tool_preserves_exit_code_and_longer_command_preview() {
+        let mut record = render_test_record(
+            "gh run view 48740289610",
+            serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "title": "gh run view 48740289610",
+                "kind": "execute",
+                "rawInput": {"CommandLine": "gh run view 48740289610"}
+            }),
+        );
+        let update = serde_json::json!({
+            "sessionUpdate": "tool_call_update",
+            "status": "completed",
+            "rawOutput": {
+                "exit_code": 1,
+                "imagePath": "/tmp/ci-failure.png",
+                "conversation_id": "child-conv-7",
+                "model": "gemini-4-neon",
+                "output": "huge output omitted from structured_content"
+            }
+        });
+        assert!(update_existing_acp_tool(
+            &mut record,
+            "gh run view 48740289610",
+            &update
+        ));
+        let payload = record.structured_content.as_ref().unwrap();
+        assert_eq!(payload["rawOutput"]["exit_code"], 1);
+        assert_eq!(payload["rawOutput"]["imagePath"], "/tmp/ci-failure.png");
+        assert_eq!(payload["rawOutput"]["conversation_id"], "child-conv-7");
+        assert_eq!(payload["rawOutput"]["model"], "gemini-4-neon");
+        assert!(payload["rawOutput"].get("output").is_none());
+
+        let long_output = format!(
+            "Duration: 42s\nCommand exited with code 1.\n\nCommand output:\n{}final-ci-failure-line",
+            "early-log-line-0123456789\n".repeat(160)
+        );
+        apply_external_tool_result(&mut record, &long_output, true, 5);
+        assert_eq!(record.status, ToolCallStatus::Error);
+        let preview = record.result_preview.as_deref().unwrap();
+        assert!(preview.starts_with("Duration: 42s\nCommand exited with code 1.\n\nCommand output:\n[Earlier output truncated]\n"));
+        assert!(preview.ends_with("final-ci-failure-line"));
+    }
+
     fn render_test_record(name: &str, input: serde_json::Value) -> ToolCallRecord {
         ToolCallRecord {
             id: "tool-1".into(),
@@ -6857,6 +7296,84 @@ mod tests {
                 .get("kivioMcpResult");
             assert_eq!(saved, expected.then_some(&result));
         }
+    }
+
+    #[test]
+    fn acp_delivery_receipt_survives_transport_status() {
+        let mut record = render_test_record(
+            "mcp__Kivio-server__send_to_user",
+            serde_json::json!({"sessionUpdate":"tool_call"}),
+        );
+        let receipt = serde_json::json!({"sent":true,"message_id":"message-1"});
+        let status = serde_json::json!({"status":"completed","interrupted":false});
+        merge_external_structured_result(&mut record, &status);
+        preserve_kivio_mcp_result(&mut record, &receipt.to_string(), Some(status));
+        let saved = record.structured_content.unwrap();
+        assert_eq!(saved["kivioMcpResult"], receipt);
+        assert_eq!(saved["status"], "completed");
+    }
+
+    #[test]
+    fn declined_or_interrupted_external_tools_are_cancelled() {
+        let mut parser = crate::external_agents::stream::claude::ClaudeStreamState::default();
+        let mut events = Vec::new();
+        parser.handle_value(&serde_json::json!({
+            "type":"user",
+            "message":{"content":[
+                {"type":"tool_result","tool_use_id":"rejected","content":"Edit did not run","is_error":true},
+                {"type":"tool_result","tool_use_id":"stopped","content":"Edit stopped","is_error":true}
+            ]},
+            "tool_result_meta":[
+                {"tool_use_id":"stopped","non_execution_kind":"interrupted"},
+                {"id":"rejected","non_execution_kind":"user-rejected"}
+            ],
+        }), &mut |event| events.push(event));
+        assert_eq!(events.len(), 2);
+        for event in events {
+            let UnifiedAgentEvent::ToolResult {
+                content,
+                structured_content,
+                is_error,
+                ..
+            } = event
+            else {
+                panic!("expected a tool result");
+            };
+            let mut record = render_test_record("Edit", serde_json::json!({}));
+            merge_external_structured_result(
+                &mut record,
+                &structured_content.expect("non-execution status"),
+            );
+            apply_external_tool_result(&mut record, &content, is_error, 3);
+            assert_eq!(record.status, ToolCallStatus::Cancelled);
+        }
+        for structured in [
+            serde_json::json!({"status":"declined"}),
+            serde_json::json!({"status":"interrupted"}),
+            serde_json::json!({"status":"cancelled"}),
+            serde_json::json!({"status":"canceled"}),
+            serde_json::json!({"interrupted":true}),
+        ] {
+            let mut record = render_test_record("Edit", serde_json::json!({}));
+            merge_external_structured_result(&mut record, &structured);
+            apply_external_tool_result(&mut record, "Tool did not run", false, 3);
+            assert_eq!(record.status, ToolCallStatus::Cancelled);
+            assert_eq!(record.completed_at, Some(3));
+        }
+    }
+
+    #[test]
+    fn external_result_metadata_preserves_an_existing_html_render() {
+        let mut record = render_test_record("html_render", serde_json::json!({}));
+        let render = serde_json::json!({"type":"html_render","attachmentId":"render"});
+        record.structured_content = Some(render.clone());
+        merge_external_structured_result(
+            &mut record,
+            &serde_json::json!({
+                "type":"tool_result","status":"completed","attachmentId":"different"
+            }),
+        );
+        assert_eq!(record.structured_content, Some(render));
     }
 
     #[test]
@@ -7242,7 +7759,10 @@ mod tests {
             }),
         );
         attach_external_html_render(&mut oc_record, &conversation, "done", false);
-        assert_eq!(oc_record.structured_content, Some(oc_expected));
+        let exposed = oc_record.structured_content.unwrap();
+        assert_eq!(exposed["attachmentId"], oc_expected["attachmentId"]);
+        assert_eq!(exposed["type"], "html_render");
+        assert_eq!(exposed["sessionUpdate"], "tool_call");
 
         // 3) Gemini qualified toolCallId attaches even when display title is generic.
         let gemini_ref = queue_render(&conversation);
@@ -7591,6 +8111,120 @@ mod tests {
     }
 
     #[test]
+    fn unsettled_tail_start_covers_error_interrupted_consecutive_failures_and_unanswered_user() {
+        let msg = |id: &str,
+                   role: &str,
+                   content: &str,
+                   outcome: Option<&str>|
+         -> crate::chat::types::ChatMessage {
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "role": role,
+                "content": content,
+                "timestamp": 0,
+                "stream_outcome": outcome,
+            }))
+            .unwrap()
+        };
+        let mut chat: crate::chat::types::Conversation =
+            serde_json::from_value(serde_json::json!({
+                "id": "c1",
+                "title": "t",
+                "provider_id": "p",
+                "model": "m",
+                "messages": [],
+                "created_at": 0,
+                "updated_at": 0,
+            }))
+            .unwrap();
+
+        let completed = vec![
+            msg("u1", "user", "first", None),
+            msg("a1", "assistant", "done", Some("completed")),
+        ];
+        assert_eq!(unsettled_tail_start(&chat, &completed), None);
+
+        let cancelled = vec![
+            msg("u1", "user", "first", None),
+            msg("a1", "assistant", "", Some("cancelled")),
+        ];
+        assert_eq!(unsettled_tail_start(&chat, &cancelled), None);
+
+        let failed = vec![
+            msg("u1", "user", "first", None),
+            msg("a1", "assistant", "done", Some("completed")),
+            msg("u2", "user", "第一。dsivio account 没做全", None),
+            msg("a2", "assistant", "超时", Some("error")),
+        ];
+        assert_eq!(unsettled_tail_start(&chat, &failed), Some(2));
+
+        let consecutive = vec![
+            msg("u1", "user", "first", None),
+            msg("a1", "assistant", "done", Some("completed")),
+            msg("u2", "user", "第一。dsivio account 没做全", None),
+            msg("a2", "assistant", "超时", Some("error")),
+            msg("u3", "user", "继续", None),
+            msg("a3", "assistant", "又超时", Some("error")),
+        ];
+        assert_eq!(unsettled_tail_start(&chat, &consecutive), Some(2));
+
+        let unanswered = vec![
+            msg("u1", "user", "first", None),
+            msg("a1", "assistant", "done", Some("completed")),
+            msg("u2", "user", "dangling", None),
+        ];
+        assert_eq!(unsettled_tail_start(&chat, &unanswered), Some(2));
+
+        let rejected_slash = vec![
+            msg("u1", "user", "first", None),
+            msg("a1", "assistant", "done", Some("completed")),
+            msg("u2", "user", "/compact", None),
+            msg("a2", "assistant", "未公布 /compact", Some("error")),
+        ];
+        assert_eq!(unsettled_tail_start(&chat, &rejected_slash), None);
+
+        chat.messages = consecutive.clone();
+        chat.context_state
+            .clear_boundaries
+            .push(crate::chat::types::ContextClearBoundaryRecord {
+                id: "clr1".into(),
+                source_until_message_id: "a2".into(),
+                created_at: 1,
+            });
+        assert_eq!(unsettled_tail_start(&chat, &consecutive), Some(4));
+    }
+
+    #[test]
+    fn workspace_mcp_file_reserves_the_host_server_namespace() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join(".mcp.json");
+        std::fs::write(&config, r#"{"mcpServers":{"calendar":{}}}"#).unwrap();
+        assert!(validate_workspace_mcp_server_names(root.path()).is_ok());
+        std::fs::write(&config, r#"{"mcpServers":{"kivio_server":{}}}"#).unwrap();
+        assert!(validate_workspace_mcp_server_names(root.path()).is_err());
+    }
+
+    #[test]
+    fn native_resume_replays_only_user_messages_known_not_to_have_been_sent() {
+        let mut chat: Conversation = serde_json::from_value(serde_json::json!({
+            "id": "conv_delivery", "title": "Delivery", "provider_id": "provider", "model": "model",
+            "created_at": 0, "updated_at": 0,
+            "messages": [
+                {"id":"u1", "timestamp":0, "role":"user", "content":"first request"},
+                {"id":"a1", "timestamp":0, "role":"assistant", "content":"first error", "stream_outcome":"error"},
+                {"id":"u2", "timestamp":0, "role":"user", "content":"second request"},
+                {"id":"a2", "timestamp":0, "role":"assistant", "content":"second error", "stream_outcome":"error"}
+            ],
+        })).unwrap();
+        chat.messages[1].external_possibly_sent = Some(false);
+        chat.messages[3].external_possibly_sent = Some(true);
+        let unsent = unsent_failed_turns(&chat, &chat.messages);
+        assert_eq!(unsent.len(), 1);
+        assert_eq!(unsent[0].0.content, "first request");
+        assert_eq!(unsent[0].1, chat.messages[1].id);
+    }
+
+    #[test]
     fn pi_realigns_on_the_first_ordinary_send_after_a_rewind() {
         use AgentRunEntry::{Regenerate, Send};
         let pi = |entry, rewound, slash| {
@@ -7740,7 +8374,7 @@ mod tests {
         let whitelist = crate::external_agents::providers::antigravity::ANTIGRAVITY_AGENT_DEF
             .image_mime_whitelist;
         assert!(
-            !conversation_has_disk_attachments(&conv, true, whitelist),
+            !conversation_has_disk_attachments(&conv, None, true, whitelist),
             "native ACP image attachments are sent inline and must not churn --add-dir"
         );
         conv.messages[0]
@@ -7753,7 +8387,7 @@ mod tests {
                 content: None,
             });
         assert!(
-            conversation_has_disk_attachments(&conv, true, whitelist),
+            conversation_has_disk_attachments(&conv, None, true, whitelist),
             "prior file attachments keep the conversation attachment directory authorized"
         );
     }
@@ -7809,7 +8443,7 @@ mod tests {
             span_id: None,
             structured_content: Some(serde_json::json!({ "description": "搜资讯" })),
         };
-        let latest = "新".repeat(800);
+        let latest = "新".repeat(1599);
         assert!(apply_external_tool_partial_output(
             &mut record,
             &format!("old{latest}")
@@ -9609,6 +10243,11 @@ mod tests {
 
     #[test]
     fn skill_slash_preserves_attachments_on_fresh_and_reused_turns() {
+        assert!(accepts_prompt_attachments(
+            StreamFormat::ClaudeStreamJson,
+            "/review",
+            &[]
+        ));
         assert!(accepts_prompt_attachments(
             StreamFormat::AntigravityAcp,
             "/swarm inspect",

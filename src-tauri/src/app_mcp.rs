@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 
+use crate::host::{AppHandle, Emitter, Manager};
 use axum::{
     body::{to_bytes, Body},
     extract::State,
@@ -25,7 +26,6 @@ use base64::{
 use rand::RngCore;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Manager};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
@@ -38,11 +38,12 @@ use crate::html_render;
 
 mod catalog;
 mod client;
-mod developer;
+pub(crate) mod developer;
 mod services;
+#[cfg(feature = "desktop")]
 pub(crate) use developer::device;
 pub(crate) use developer::remove_thread_watches;
-pub(crate) use developer::{load_linked_pull_requests, LinkedPullRequest};
+pub(crate) use developer::{dock_pr_watch, load_linked_pull_requests, LinkedPullRequest};
 pub(crate) mod gemini_questions;
 pub(crate) mod peers;
 pub(crate) mod stdio;
@@ -58,6 +59,133 @@ pub(crate) use catalog::{TOOL_CALL, TOOL_SEARCH};
 
 pub(crate) const SERVER_NAME: &str = "Kivio-server";
 pub(crate) const MAX_BODY: usize = 256 * 1024;
+
+/// Returns true when `name` refers to Kivio's first-party MCP server (`Kivio-server`).
+pub(crate) fn is_server_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case(SERVER_NAME)
+}
+
+pub(crate) fn is_reserved_server_name(name: &str) -> bool {
+    is_server_name(name) || name.eq_ignore_ascii_case("kivio_server")
+}
+
+/// Extracts the bare tool name from a qualified first-party `Kivio-server` tool identifier.
+///
+/// Accepts optional display prefixes (`Run `, `Running `, `Calling `), optional ` (MCP)` suffix,
+/// optional `mcp__` / `mcp_` prefix, case-insensitive `Kivio-server` / `Kivio_server`, and
+/// `__`, `_`, `.`, `/`, or `:` separators. Rejects lookalikes such as `Kivio-server-copy__tool`.
+pub(crate) fn kivio_server_tool_name(raw: &str) -> Option<&str> {
+    let mut s = raw.trim();
+    for prefix in ["Run ", "Running ", "Calling "] {
+        if let Some(rest) = s
+            .get(..prefix.len())
+            .filter(|head| head.eq_ignore_ascii_case(prefix))
+            .map(|_| &s[prefix.len()..])
+        {
+            s = rest.trim_start();
+            break;
+        }
+    }
+    if let Some(rest) = s
+        .len()
+        .checked_sub(" (MCP)".len())
+        .filter(|&i| s.is_char_boundary(i) && s[i..].eq_ignore_ascii_case(" (MCP)"))
+        .map(|i| &s[..i])
+    {
+        s = rest.trim_end();
+    }
+    for prefix in ["mcp__", "mcp_"] {
+        if let Some(rest) = s
+            .get(..prefix.len())
+            .filter(|head| head.eq_ignore_ascii_case(prefix))
+            .map(|_| &s[prefix.len()..])
+        {
+            s = rest;
+            break;
+        }
+    }
+    let server_len = SERVER_NAME.len();
+    let head = s.get(..server_len)?;
+    if !is_reserved_server_name(head) {
+        return None;
+    }
+    let suffix = &s[server_len..];
+    let tool = suffix
+        .strip_prefix("__")
+        .or_else(|| suffix.strip_prefix(['_', '.', '/', ':']))?;
+    (!tool.is_empty()
+        && tool
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+    .then_some(tool)
+}
+
+fn mcp_identity_fields<'a>(
+    params: &'a Value,
+    keys: &'static [&'static str],
+) -> impl Iterator<Item = &'a Value> {
+    [Some(params), params.get("_meta")]
+        .into_iter()
+        .flatten()
+        .flat_map(move |input| keys.iter().filter_map(move |key| input.get(*key)))
+}
+
+const MCP_SERVER_FIELDS: &[&str] = &[
+    "serverName",
+    "server_name",
+    "serverId",
+    "server_id",
+    "mcpServer",
+    "mcp_server",
+    "mcpServerName",
+    "mcp_server_name",
+];
+const MCP_TOOL_FIELDS: &[&str] = &["toolName", "tool_name", "name"];
+
+pub(crate) fn kivio_mcp_server_identity(params: &Value) -> Option<bool> {
+    let mut found = false;
+    for server in mcp_identity_fields(params, MCP_SERVER_FIELDS) {
+        if !server.as_str().is_some_and(is_server_name) {
+            return None;
+        }
+        found = true;
+    }
+    Some(found)
+}
+
+pub(crate) fn has_mcp_tool_name(params: &Value) -> bool {
+    mcp_identity_fields(params, MCP_TOOL_FIELDS)
+        .next()
+        .is_some()
+}
+
+#[cfg(test)]
+pub(crate) fn is_kivio_mcp_approval_params(params: &Value) -> bool {
+    match kivio_mcp_server_identity(params) {
+        Some(true) => true,
+        Some(false) => mcp_identity_fields(params, MCP_TOOL_FIELDS)
+            .any(|name| name.as_str().and_then(kivio_server_tool_name).is_some()),
+        None => false,
+    }
+}
+
+/// Require the injected server's identity and agreement across every declared tool name.
+pub(crate) fn is_granted_kivio_mcp_approval_params(
+    params: &Value,
+    granted_tools: &std::collections::HashSet<String>,
+) -> bool {
+    let Some(has_server) = kivio_mcp_server_identity(params) else {
+        return false;
+    };
+    let mut names = mcp_identity_fields(params, MCP_TOOL_FIELDS).peekable();
+    names.peek().is_some()
+        && names.all(|name| {
+            name.as_str().is_some_and(|name| {
+                kivio_server_tool_name(name).is_some_and(|tool| granted_tools.contains(tool))
+                    || (has_server && granted_tools.contains(name))
+            })
+        })
+}
 pub(crate) const MAX_CALLS: usize = 8;
 const MAX_CHAT_BODY: usize = 4 * 1024 * 1024;
 const CHAT_TIMEOUT_MESSAGE: &str = "Chat tool timed out; its outcome may be unknown";
@@ -507,6 +635,7 @@ impl Backend for AppBackend {
                 .chain(developer::definitions(writable, can_link).filter(|_| readable))
                 .chain(
                     client::ClientTool::definitions(
+                        app,
                         matches!(chat_client, ChatMcpClient::Gemini(_)),
                         writable,
                     )
@@ -573,6 +702,12 @@ impl Backend for AppBackend {
                         .map(Into::into);
                 }
                 if name == webhook::NAME {
+                    let fencing =
+                        crate::peer_handoff::resolve_fencing_origin_in_app(app, conversation_id)?;
+                    crate::peer_handoff::assert_not_fenced(
+                        fencing.as_ref(),
+                        "configure host webhooks",
+                    )?;
                     let owner = app.state::<KivioServer>();
                     let server = owner.server.get().ok_or("MCP listener unavailable")?;
                     let state = &server.owner.state;
@@ -583,6 +718,12 @@ impl Backend for AppBackend {
                         .into());
                 }
                 if workflow_hooks::handles(name, arguments) {
+                    let fencing =
+                        crate::peer_handoff::resolve_fencing_origin_in_app(app, conversation_id)?;
+                    crate::peer_handoff::assert_not_fenced(
+                        fencing.as_ref(),
+                        "configure host workflow hooks",
+                    )?;
                     let owner = app.state::<KivioServer>();
                     let server = owner.server.get().ok_or("MCP listener unavailable")?;
                     let state = &server.owner.state;
@@ -604,7 +745,7 @@ impl Backend for AppBackend {
                 if let Some(service) = services::Service::find(name) {
                     return service.call(app, conversation_id, grant, arguments).await;
                 }
-                if let Some(tool) = client::ClientTool::find(name) {
+                if let Some(tool) = client::ClientTool::find(app, name) {
                     return Ok(tool
                         .call(app, conversation_id, grant, files, arguments)
                         .await?
@@ -613,6 +754,16 @@ impl Backend for AppBackend {
                 if name == crate::automation::tools::TOOL_NAME {
                     let require_writable =
                         !crate::automation::tools::is_read_only_action(arguments);
+                    if require_writable {
+                        let fencing = crate::peer_handoff::resolve_fencing_origin_in_app(
+                            app,
+                            conversation_id,
+                        )?;
+                        crate::peer_handoff::assert_not_fenced(
+                            fencing.as_ref(),
+                            "modify host automations",
+                        )?;
+                    }
                     crate::chat::orchestration::workspace_source(
                         app,
                         conversation_id,
@@ -632,6 +783,16 @@ impl Backend for AppBackend {
                 if crate::bots::tools::is_bot_tool_name(name) {
                     let require_writable =
                         !crate::bots::tools::is_read_only_bot_tool_call(name, arguments);
+                    if require_writable {
+                        let fencing = crate::peer_handoff::resolve_fencing_origin_in_app(
+                            app,
+                            conversation_id,
+                        )?;
+                        crate::peer_handoff::assert_not_fenced(
+                            fencing.as_ref(),
+                            "modify host bots",
+                        )?;
+                    }
                     let source = crate::chat::orchestration::workspace_source(
                         app,
                         conversation_id,
@@ -928,6 +1089,40 @@ impl KivioServer {
             return Ok(false);
         };
         Ok(server.owner.state.webhooks.revoke_for_user(task_id))
+    }
+
+    pub(crate) fn resolve_peer_host_job(
+        &self,
+        link_id: uuid::Uuid,
+        job_id: uuid::Uuid,
+    ) -> Option<(Option<String>, String)> {
+        let server = self.server.get()?;
+        peers::resolve_host_job(&server.owner.state.peers, link_id, job_id)
+    }
+
+    pub(crate) fn publish_peer_protocol_event(
+        &self,
+        event: &crate::chat::protocol::ChatProtocolEvent,
+    ) {
+        if let Some(server) = self.server.get() {
+            server.owner.state.peers.host.publish_protocol_event(event);
+        }
+    }
+
+    pub(crate) async fn dispatch_incoming_peer_action(
+        &self,
+        app: &AppHandle,
+        admitted: crate::peer_handoff::AuthenticatedIncomingLink,
+        payload: Value,
+    ) -> Result<Value, String> {
+        let server = self.running().await?;
+        peers::dispatch_persistent_incoming_action(
+            &server.owner.state.peers,
+            app,
+            admitted,
+            payload,
+        )
+        .await
     }
 
     pub(crate) fn shutdown(&self) {
@@ -1361,7 +1556,9 @@ async fn handle_request<B: Backend>(
     state: Arc<ServerState<B>>,
     request: Request<Body>,
 ) -> Response {
-    if request.uri().path() == peers::PATH {
+    if request.uri().path() == peers::PATH
+        || request.uri().path().starts_with(peers::SUBPATH_PREFIX)
+    {
         return peers::endpoint(&state, request).await;
     }
     let workflow_hook = request.uri().path().starts_with(workflow_hooks::PREFIX);
@@ -1861,10 +2058,14 @@ mod tests {
             .iter()
             .find(|tool| tool["name"] == html_render::HTML_RENDER_TOOL)
             .expect("html_render listed");
+        assert_eq!(render["inputSchema"]["required"], json!(["title"]));
         assert_eq!(
-            render["inputSchema"]["required"],
-            json!(["html", "title", "height"])
+            render["inputSchema"]["properties"]["page_id"]["type"],
+            "string"
         );
+        assert!(render["inputSchema"]["properties"]["path"]
+            .get("minLength")
+            .is_none());
         assert!(render["inputSchema"]["properties"]["html"]
             .get("minLength")
             .is_none());
@@ -2010,7 +2211,14 @@ mod tests {
             assert!(tool.get("inputSchema").is_none());
             send(&mut input_writer,json!({"jsonrpc":"2.0","id":"refreshed","method":"tools/list"})).await;
             let refreshed=recv(&mut replies).await;
-            assert_eq!(refreshed["result"]["tools"].as_array().unwrap().last().unwrap()["inputSchema"]["required"],json!(["html"]));
+            assert_eq!(
+                refreshed["result"]["tools"]
+                    .as_array()
+                    .unwrap()
+                    .last()
+                    .unwrap()["inputSchema"]["properties"]["path"]["type"],
+                "string"
+            );
             assert_eq!(
                 serde_json::from_str::<Value>(search["result"]["content"][0]["text"].as_str().unwrap()).unwrap(),
                 *discovery
@@ -2196,11 +2404,11 @@ mod tests {
                         let preview;
                         if (dynamic) {
                           assert.equal(tool.inputSchema, undefined);
-                          assert.deepEqual(tools.get('mcp__Kivio-server__html_preview').parameters.required, ['html']);
+                          assert.equal(tools.get('mcp__Kivio-server__html_preview').parameters.properties.path.type, 'string');
                           assert.deepEqual(activeTools, ['mcp__Kivio-server__html_preview']);
                           preview = await tools.get('mcp__Kivio-server__html_preview').execute('preview', { html: '<p>preview</p>' });
                         } else {
-                          assert.deepEqual(tool.inputSchema.required, ['html']);
+                          assert.equal(tool.inputSchema.properties.path.type, 'string');
                           assert.equal(tools.has('mcp__Kivio-server__html_preview'), false);
                           preview = await tools.get('mcp__Kivio-server__tool_call').execute('preview', {
                             name: 'html_preview', arguments: { html: '<p>preview</p>' },
@@ -2667,7 +2875,7 @@ mod tests {
             json!({
                 "jsonrpc": "2.0", "id": 4, "method": "tools/call",
                 "params": {"name": html_render::HTML_RENDER_TOOL, "arguments": {
-                    "html": first_html, "title": title, "height": 2001
+                    "html": first_html, "title": "", "height": 420
                 }}
             }),
         )
@@ -3211,5 +3419,75 @@ mod tests {
         credential.authorization.clear();
         drop(credential);
         assert!(!probe.is_active());
+    }
+
+    #[test]
+    fn kivio_server_tool_name_matches_qualified_forms_and_rejects_lookalikes() {
+        for (raw, expected) in [
+            ("mcp__Kivio-server__delegate_task", Some("delegate_task")),
+            ("mcp_Kivio-server_tool_call", Some("tool_call")),
+            ("Run mcp_Kivio-server_delegate_task", Some("delegate_task")),
+            ("Calling Kivio-server.tool_call (MCP)", Some("tool_call")),
+            (
+                "kivio-server:orchestrator_capabilities",
+                Some("orchestrator_capabilities"),
+            ),
+            ("mcp__kivio_server__html_render", Some("html_render")),
+            ("Kivio-server/schedule", Some("schedule")),
+            ("Bash", None),
+            ("mcp__calendar__tool_call", None),
+            ("mcp__Kivio-server-copy__tool_call", None),
+            ("other-Kivio-server.tool_call", None),
+            ("Bash: Run mcp_Kivio-server_tool_call", None),
+            ("Kivio-server__", None),
+        ] {
+            assert_eq!(kivio_server_tool_name(raw), expected, "raw={raw}");
+        }
+        assert!(is_kivio_mcp_approval_params(
+            &json!({"serverName": "Kivio-server"})
+        ));
+        assert!(is_kivio_mcp_approval_params(
+            &json!({"_meta": {"server_name": "kivio-server"}})
+        ));
+        assert!(is_kivio_mcp_approval_params(
+            &json!({"toolName": "mcp__Kivio-server__delegate_task"})
+        ));
+        assert!(!is_kivio_mcp_approval_params(
+            &json!({"serverName": "calendar"})
+        ));
+        assert!(!is_kivio_mcp_approval_params(&json!({"toolName": "Bash"})));
+
+        let empty = std::collections::HashSet::new();
+        let granted = std::collections::HashSet::from(["delegate_task".to_string()]);
+        assert!(!is_granted_kivio_mcp_approval_params(
+            &json!({"serverName": "Kivio-server"}),
+            &empty
+        ));
+        assert!(!is_granted_kivio_mcp_approval_params(
+            &json!({"serverName": "Kivio-server"}),
+            &granted
+        ));
+        assert!(is_granted_kivio_mcp_approval_params(
+            &json!({"serverName": "Kivio-server", "toolName": "delegate_task"}),
+            &granted
+        ));
+        assert!(is_granted_kivio_mcp_approval_params(
+            &json!({"toolName": "mcp__Kivio-server__delegate_task"}),
+            &granted
+        ));
+        assert!(!is_granted_kivio_mcp_approval_params(
+            &json!({"serverName": "Kivio-server", "toolName": "ungranted_tool"}),
+            &granted
+        ));
+        for mixed in [
+            json!({"serverName": "Kivio-server", "toolName": "delegate_task", "_meta": {"tool_name": "unknown"}}),
+            json!({"serverName": "Kivio-server", "toolName": "delegate_task", "_meta": {"server_name": "calendar"}}),
+        ] {
+            assert!(!is_granted_kivio_mcp_approval_params(&mixed, &granted));
+        }
+        assert!(!is_granted_kivio_mcp_approval_params(
+            &json!({"toolName": "mcp__Kivio-server__ungranted_tool"}),
+            &granted
+        ));
     }
 }

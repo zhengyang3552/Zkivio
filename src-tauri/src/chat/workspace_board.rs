@@ -11,9 +11,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use crate::host::{AppHandle, Emitter, Manager, State};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Emitter, Manager, State};
 use uuid::Uuid;
 
 use crate::chat::commands::catalog::{create_chat_conversation_configured, ConversationLaunch};
@@ -937,30 +937,30 @@ pub struct CreateBoardWorkspaceResult {
     pub warnings: Vec<String>,
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn workspace_board_snapshot(app: AppHandle) -> Result<WorkspaceBoardSnapshot, String> {
-    tauri::async_runtime::spawn_blocking(move || build_snapshot_sync(&app))
+    crate::host::async_runtime::spawn_blocking(move || build_snapshot_sync(&app))
         .await
         .map_err(|e| format!("workspace_board_snapshot join: {e}"))?
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn workspace_board_project_git(
     app: AppHandle,
     project_id: String,
 ) -> Result<Vec<WorkspaceBoardEntry>, String> {
-    tauri::async_runtime::spawn_blocking(move || load_project_git(&app, &project_id))
+    crate::host::async_runtime::spawn_blocking(move || load_project_git(&app, &project_id))
         .await
         .map_err(|e| format!("workspace_board_project_git join: {e}"))?
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn workspace_board_update_config(
     app: AppHandle,
     patch: WorkspaceBoardConfigPatch,
 ) -> Result<WorkspaceBoardConfig, String> {
     let app_for_emit = app.clone();
-    let config = tauri::async_runtime::spawn_blocking(move || {
+    let config = crate::host::async_runtime::spawn_blocking(move || {
         let _guard = board_mutation_lock();
         let path = board_file_path(&app)?;
         let mut file = read_board_file(&path)?;
@@ -974,7 +974,7 @@ pub async fn workspace_board_update_config(
     Ok(config)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn workspace_board_update_items(
     app: AppHandle,
     updates: Vec<WorkspaceBoardItemPatch>,
@@ -983,7 +983,7 @@ pub async fn workspace_board_update_items(
         return Ok(());
     }
     let app_for_emit = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let _guard = board_mutation_lock();
         let path = board_file_path(&app)?;
         let mut file = read_board_file(&path)?;
@@ -997,7 +997,7 @@ pub async fn workspace_board_update_items(
     Ok(())
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn workspace_board_create_workspace(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1033,16 +1033,17 @@ pub async fn workspace_board_create_workspace(
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
             let seed = seed_conv_id.clone();
-            let (created_path, created_branch) = tauri::async_runtime::spawn_blocking(move || {
-                crate::dock::git::create_project_worktree(
-                    &root_for_git,
-                    &seed,
-                    base.as_deref(),
-                    branch_req.as_deref(),
-                )
-            })
-            .await
-            .map_err(|e| format!("create_project_worktree join: {e}"))??;
+            let (created_path, created_branch) =
+                crate::host::async_runtime::spawn_blocking(move || {
+                    crate::dock::git::create_project_worktree(
+                        &root_for_git,
+                        &seed,
+                        base.as_deref(),
+                        branch_req.as_deref(),
+                    )
+                })
+                .await
+                .map_err(|e| format!("create_project_worktree join: {e}"))??;
             let norm = normalize_workspace_path(&created_path);
             let wt = ConversationWorktree {
                 path: norm.clone(),
@@ -1069,7 +1070,7 @@ pub async fn workspace_board_create_workspace(
                 .filter(|s| !s.is_empty())
             {
                 Some(explicit) => explicit.to_string(),
-                None => tauri::async_runtime::spawn_blocking(move || {
+                None => crate::host::async_runtime::spawn_blocking(move || {
                     git::list_repo_worktrees(&norm_for_git)
                         .ok()
                         .and_then(|list| {
@@ -1106,7 +1107,7 @@ pub async fn workspace_board_create_workspace(
         let status = input.status.clone();
         let display_name = input.display_name.clone();
         let comment = input.comment.clone();
-        let saved = tauri::async_runtime::spawn_blocking(move || {
+        let saved = crate::host::async_runtime::spawn_blocking(move || {
             let _guard = board_mutation_lock();
             let path = board_file_path(&app_for_save)?;
             let mut file = read_board_file(&path)?;

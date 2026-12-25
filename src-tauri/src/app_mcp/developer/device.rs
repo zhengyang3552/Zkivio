@@ -5,11 +5,13 @@ use std::{
     time::Duration,
 };
 
+use crate::host::{AppHandle, Emitter};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use image::{codecs::png::PngDecoder, ImageDecoder};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, WebviewWindow};
+#[cfg(feature = "desktop")]
+use tauri::WebviewWindow;
 
 use super::{
     command, executable, schema as object, Context, DeveloperTool, DeveloperTool::*, ToolOutput,
@@ -56,6 +58,7 @@ pub(crate) struct DevicePanelReply {
     image_png_base64: Option<String>,
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub(crate) async fn dock_device_control(
     app: AppHandle,
@@ -194,7 +197,7 @@ pub(super) async fn call(
 
 pub(crate) fn close_conversation_devices(conversation_id: &str) {
     let id = conversation_id.to_owned();
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         let mut opened = OPEN.lock().await;
         if let Some(open) = opened.as_mut() {
             open.remove(&id);

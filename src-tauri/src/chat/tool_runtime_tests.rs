@@ -1,19 +1,23 @@
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::ToolDispatcher as ToolExecutor;
-    use crate::chat::agent::execute::unknown_tool_record;
-    use std::time::Duration;
-    use crate::chat::types::{ToolCallRecord, ToolCallStatus, ChatMessageSegment};
-    use crate::chat::agent::control::{AgentRunControl, AgentRunHandle, InputAdmission, StopAdmission};
-    use crate::chat::agent::events::{AgentEvent, AgentEventKind, AgentEventSink, AgentRunIdentity, EventDelivery};
+    use super::*;
     use crate::chat::agent::content::InputKind;
-    use crate::chat::agent::steering::SteeringMessage;
     use crate::chat::agent::context::AgentContext;
+    use crate::chat::agent::control::{
+        AgentRunControl, AgentRunHandle, InputAdmission, StopAdmission,
+    };
+    use crate::chat::agent::events::{
+        AgentEvent, AgentEventKind, AgentEventSink, AgentRunIdentity, EventDelivery,
+    };
+    use crate::chat::agent::execute::unknown_tool_record;
+    use crate::chat::agent::steering::SteeringMessage;
+    use crate::chat::types::{ChatMessageSegment, ToolCallRecord, ToolCallStatus};
     use std::sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Mutex,
     };
+    use std::time::Duration;
 
     use crate::chat::agent::host::AgentHostFuture;
     use crate::mcp::types::native_skill_activate_tool;
@@ -33,16 +37,9 @@ mod tests {
     }
 
     impl AgentHost for ExecuteTestHost {
-        fn requires_tool_completion(&self) -> bool { self.finish_tool }
-
-
-
-
-
-
-
-
-
+        fn requires_tool_completion(&self) -> bool {
+            self.finish_tool
+        }
     }
 
     impl crate::chat::tool_runtime::ApplicationHost for ExecuteTestHost {
@@ -83,7 +80,7 @@ mod tests {
         }
     }
 
-impl ExecuteTestHost {
+    impl ExecuteTestHost {
         fn emit_stream_delta(
             &self,
             _conversation_id: &str,
@@ -106,8 +103,7 @@ impl ExecuteTestHost {
                 .unwrap_or_else(|err| err.into_inner())
                 .push(record.clone());
         }
-
-}
+    }
 
     #[derive(Default)]
     struct ExecuteTestExecutor {
@@ -117,12 +113,16 @@ impl ExecuteTestHost {
     }
 
     impl ToolExecutor for ExecuteTestExecutor {
-        fn read_workspace<'a>(&'a self, _: &'a ToolExecutionContext<'a>) -> AgentHostFuture<'a, Option<crate::native_tools::NativeToolWorkspace>> {
+        fn read_workspace<'a>(
+            &'a self,
+            _: &'a ToolExecutionContext<'a>,
+        ) -> AgentHostFuture<'a, Option<crate::native_tools::NativeToolWorkspace>> {
             Box::pin(async move { self.workspace.clone() })
         }
 
         fn call<'a>(
-            &'a self, _progress: &'a ToolProgress,
+            &'a self,
+            _progress: &'a ToolProgress,
             _ctx: &'a ToolExecutionContext<'a>,
             tool: &'a ChatToolDefinition,
             _arguments: Value,
@@ -131,14 +131,17 @@ impl ExecuteTestHost {
             let content = format!("result:{}", tool.name);
             let structured_content = self.structured_content.clone();
             Box::pin(async move {
-                crate::chat::tool_output::from_mcp(tool, crate::mcp::types::McpToolCallResult {
-                    content,
-                    is_error: false,
-                    raw: Value::Null,
-                    artifacts: Vec::new(),
-                    structured_content,
-                    follow_up_user_messages: Vec::new(),
-                })
+                crate::chat::tool_output::from_mcp(
+                    tool,
+                    crate::mcp::types::McpToolCallResult {
+                        content,
+                        is_error: false,
+                        raw: Value::Null,
+                        artifacts: Vec::new(),
+                        structured_content,
+                        follow_up_user_messages: Vec::new(),
+                    },
+                )
             })
         }
     }
@@ -172,6 +175,9 @@ impl ExecuteTestHost {
             mcp_tool_ids: &[],
             mcp_server_ids: &[],
             approval_policy: "auto",
+            bot_tools: None,
+            vault_environment: &[],
+            vault_redactions: None,
             interactive_host: false,
             tool_call_id: "call",
         }
@@ -186,6 +192,64 @@ impl ExecuteTestHost {
             arguments_parse_error: None,
             signature: None,
         }
+    }
+
+    #[tokio::test]
+    async fn bot_radar_reads_follow_the_configured_policy_and_remembered_grants() {
+        use crate::host::Manager;
+
+        let root = tempfile::tempdir().unwrap();
+        let app = crate::host::AppHandle::new(root.path().to_path_buf());
+        app.manage(crate::bots::Bots::load(root.path().join("bots")).unwrap());
+        let store = &crate::bots::service(&app).store;
+        let (bot, _) = store
+            .create_bot(crate::bots::types::BotCreateInput {
+                name: "Radar".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let scope = BotToolScope::for_bot(&app, &bot.id, true).unwrap();
+        let ctx = ToolExecutionContext {
+            bot_tools: Some(&scope),
+            ..test_execution_context()
+        };
+        let mut shell = named_test_tool("bash");
+        shell.sensitive = true;
+        let mut settings = Settings::default();
+        let host = Arc::new(ExecuteTestHost {
+            deny_approval: true,
+            ..Default::default()
+        });
+        let executor = Arc::new(ExecuteTestExecutor::default());
+        let run = |id: &str| {
+            test_pending_call(
+                id,
+                "bash",
+                serde_json::json!({
+                    "command": "cd /tmp/radar/s13 && python3 - <<'EOF'\nimport glob, html, datetime as dt\nfrom xml.etree import ElementTree as ET\nfor path in glob.glob('*.xml'):\n    print(html.unescape(ET.parse(path).getroot().tag))\nEOF"
+                }),
+            )
+        };
+
+        settings.chat_tools.approval_policy = "auto".into();
+        let (record, _, _) =
+            execute_tool_call(&host, &executor, &settings, &ctx, &shell, run("auto")).await;
+        assert!(matches!(record.status, ToolCallStatus::Success));
+        assert_eq!(host.approvals.load(Ordering::SeqCst), 0);
+        assert_eq!(host.consents.load(Ordering::SeqCst), 0);
+
+        settings.chat_tools.approval_policy = "always_confirm".into();
+        let (record, _, _) =
+            execute_tool_call(&host, &executor, &settings, &ctx, &shell, run("ask")).await;
+        assert!(matches!(record.status, ToolCallStatus::Skipped));
+        assert_eq!(host.approvals.load(Ordering::SeqCst), 1);
+
+        store.allow_tool(&bot.id, "native:bash".into()).unwrap();
+        let (record, _, _) =
+            execute_tool_call(&host, &executor, &settings, &ctx, &shell, run("granted")).await;
+        assert!(matches!(record.status, ToolCallStatus::Success));
+        assert_eq!(host.approvals.load(Ordering::SeqCst), 1);
+        assert_eq!(executor.calls.load(Ordering::SeqCst), 2);
     }
 
     fn sensitive_test_tool() -> ChatToolDefinition {
@@ -335,18 +399,22 @@ impl ExecuteTestHost {
         struct TaskExecutor(Mutex<Vec<Value>>);
         impl ToolExecutor for TaskExecutor {
             fn call<'a>(
-                &'a self, _progress: &'a ToolProgress,
+                &'a self,
+                _progress: &'a ToolProgress,
                 _ctx: &'a ToolExecutionContext<'a>,
                 tool: &'a ChatToolDefinition,
                 arguments: Value,
             ) -> ToolExecutorFuture<'a> {
                 self.0.lock().unwrap().push(arguments);
                 Box::pin(async {
-                    crate::chat::tool_output::from_mcp(tool, crate::mcp::types::McpToolCallResult {
-                        content: "dedicated batch preflight error".into(),
-                        is_error: true,
-                        ..Default::default()
-                    })
+                    crate::chat::tool_output::from_mcp(
+                        tool,
+                        crate::mcp::types::McpToolCallResult {
+                            content: "dedicated batch preflight error".into(),
+                            is_error: true,
+                            ..Default::default()
+                        },
+                    )
                 })
             }
         }
@@ -357,20 +425,33 @@ impl ExecuteTestHost {
         let mut settings = Settings::default();
         settings.chat_tools.approval_policy = "always_confirm".into();
         let executor = Arc::new(TaskExecutor(Mutex::new(Vec::new())));
-        let denied = Arc::new(ExecuteTestHost { deny_approval: true, ..Default::default() });
+        let denied = Arc::new(ExecuteTestHost {
+            deny_approval: true,
+            ..Default::default()
+        });
         let (record, _, _) = execute_tool_call(
-            &denied, &executor, &settings, &test_execution_context(), &tool,
+            &denied,
+            &executor,
+            &settings,
+            &test_execution_context(),
+            &tool,
             test_pending_call("denied", "task", arguments.clone()),
-        ).await;
+        )
+        .await;
         assert!(matches!(record.status, ToolCallStatus::Skipped));
         assert_eq!(denied.approvals.load(Ordering::SeqCst), 1);
         assert!(executor.0.lock().unwrap().is_empty());
 
         let allowed = Arc::new(ExecuteTestHost::default());
         let (record, content, _) = execute_tool_call(
-            &allowed, &executor, &settings, &test_execution_context(), &tool,
+            &allowed,
+            &executor,
+            &settings,
+            &test_execution_context(),
+            &tool,
             test_pending_call("allowed", "task", arguments.clone()),
-        ).await;
+        )
+        .await;
         assert!(matches!(record.status, ToolCallStatus::Error));
         assert!(content.contains("dedicated batch preflight error"));
         assert_eq!(allowed.approvals.load(Ordering::SeqCst), 1);
@@ -379,9 +460,14 @@ impl ExecuteTestHost {
         let mut remote = tool.clone();
         remote.source = "mcp".into();
         let (record, content, _) = execute_tool_call(
-            &allowed, &executor, &settings, &test_execution_context(), &remote,
+            &allowed,
+            &executor,
+            &settings,
+            &test_execution_context(),
+            &remote,
             test_pending_call("remote", "task", arguments),
-        ).await;
+        )
+        .await;
         assert!(matches!(record.status, ToolCallStatus::Error));
         assert!(content.contains("schema validation"));
         assert_eq!(executor.0.lock().unwrap().len(), 1);
@@ -440,20 +526,47 @@ impl ExecuteTestHost {
 
     #[tokio::test]
     async fn workflow_hook_errors_fail_with_source_and_preserve_executed_tool_results() {
-        for (event, hook, calls) in [("PreToolUse", "before_tool_call", 0), ("PostToolUse", "after_tool_call", 1)] {
+        for (event, hook, calls) in [
+            ("PreToolUse", "before_tool_call", 0),
+            ("PostToolUse", "after_tool_call", 1),
+        ] {
             let dir = tempfile::tempdir().unwrap();
-            let host = Arc::new(host_with_hook(dir.path(), event, serde_json::json!({"hookSpecificOutput":{"hookEventName":"invalid"}})));
-            let executor = Arc::new(ExecuteTestExecutor { structured_content: Some(serde_json::json!({"raw":true})), ..Default::default() });
+            let host = Arc::new(host_with_hook(
+                dir.path(),
+                event,
+                serde_json::json!({"hookSpecificOutput":{"hookEventName":"invalid"}}),
+            ));
+            let executor = Arc::new(ExecuteTestExecutor {
+                structured_content: Some(serde_json::json!({"raw":true})),
+                ..Default::default()
+            });
             let mut settings = Settings::default();
             settings.chat_tools.approval_policy = "auto".into();
-            let result = execute_tool_result(&host, &executor, &settings, &test_execution_context(), &sensitive_test_tool(), test_pending_call("c", "write", serde_json::json!({"path":"file","content":"text"}))).await;
-            assert!(matches!(result.failure, Some(kivio_agent_sdk::agent::AgentFailure::Hook { hook: actual, .. }) if actual == hook));
+            let result = execute_tool_result(
+                &host,
+                &executor,
+                &settings,
+                &test_execution_context(),
+                &sensitive_test_tool(),
+                test_pending_call(
+                    "c",
+                    "write",
+                    serde_json::json!({"path":"file","content":"text"}),
+                ),
+            )
+            .await;
+            assert!(
+                matches!(result.failure, Some(kivio_agent_sdk::agent::AgentFailure::Hook { hook: actual, .. }) if actual == hook)
+            );
             assert_eq!(executor.calls.load(Ordering::SeqCst), calls);
             if calls == 1 {
                 assert_eq!(result.record.status, AgentToolStatus::Success);
                 assert_eq!(result.content, "result:write");
                 assert_eq!(result.record.output.as_deref(), Some("result:write"));
-                assert_eq!(result.record.structured_content, Some(serde_json::json!({"raw":true})));
+                assert_eq!(
+                    result.record.structured_content,
+                    Some(serde_json::json!({"raw":true}))
+                );
             } else {
                 assert_eq!(result.record.status, AgentToolStatus::Skipped);
             }
@@ -682,7 +795,9 @@ impl ExecuteTestHost {
 
     #[tokio::test]
     async fn native_reads_only_skip_consent_inside_the_working_directory() {
-        use crate::mcp::types::{native_read_file_tool, native_search_files_tool, native_glob_files_tool};
+        use crate::mcp::types::{
+            native_glob_files_tool, native_read_file_tool, native_search_files_tool,
+        };
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("workspace");
         std::fs::create_dir(&root).unwrap();
@@ -695,39 +810,115 @@ impl ExecuteTestHost {
         let mut settings = Settings::default();
         settings.chat_tools.approval_policy = "readonly_auto_sensitive_confirm".into();
         for parallel_arm in [false, true] {
-            let host = Arc::new(ExecuteTestHost { parallel_arm, deny_consent: true, ..Default::default() });
+            let host = Arc::new(ExecuteTestHost {
+                parallel_arm,
+                deny_consent: true,
+                ..Default::default()
+            });
             for (tool, args, allowed) in [
-                (native_read_file_tool(), serde_json::json!({"path":"ok.txt"}), true),
-                (native_read_file_tool(), serde_json::json!({"path":"tool://"}), true),
-                (native_read_file_tool(), serde_json::json!({"path":"."}), true),
-                (native_search_files_tool(), serde_json::json!({"path":"ok.txt","query":"inside"}), true),
-                (native_search_files_tool(), serde_json::json!({"query":"inside"}), false),
-                (native_glob_files_tool(), serde_json::json!({"pattern":"*.txt"}), false),
-                (native_read_file_tool(), serde_json::json!({"path":"../outside.txt"}), false),
-                (native_read_file_tool(), serde_json::json!({"paths":["ok.txt","../outside.txt"]}), false),
-                (native_search_files_tool(), serde_json::json!({"path":"..","query":"outside"}), false),
+                (
+                    native_read_file_tool(),
+                    serde_json::json!({"path":"ok.txt"}),
+                    true,
+                ),
+                (
+                    native_read_file_tool(),
+                    serde_json::json!({"path":"tool://"}),
+                    true,
+                ),
+                (
+                    native_read_file_tool(),
+                    serde_json::json!({"path":"."}),
+                    true,
+                ),
+                (
+                    native_search_files_tool(),
+                    serde_json::json!({"path":"ok.txt","query":"inside"}),
+                    true,
+                ),
+                (
+                    native_search_files_tool(),
+                    serde_json::json!({"query":"inside"}),
+                    false,
+                ),
+                (
+                    native_glob_files_tool(),
+                    serde_json::json!({"pattern":"*.txt"}),
+                    false,
+                ),
+                (
+                    native_read_file_tool(),
+                    serde_json::json!({"path":"../outside.txt"}),
+                    false,
+                ),
+                (
+                    native_read_file_tool(),
+                    serde_json::json!({"paths":["ok.txt","../outside.txt"]}),
+                    false,
+                ),
+                (
+                    native_search_files_tool(),
+                    serde_json::json!({"path":"..","query":"outside"}),
+                    false,
+                ),
             ] {
-                let (record, _, _) = execute_tool_call(&host, &executor, &settings, &test_execution_context(),
-                    &tool, test_pending_call("r", &tool.name, args)).await;
-                assert_eq!(matches!(record.status, ToolCallStatus::Success), allowed, "{}", tool.name);
+                let (record, _, _) = execute_tool_call(
+                    &host,
+                    &executor,
+                    &settings,
+                    &test_execution_context(),
+                    &tool,
+                    test_pending_call("r", &tool.name, args),
+                )
+                .await;
+                assert_eq!(
+                    matches!(record.status, ToolCallStatus::Success),
+                    allowed,
+                    "{}",
+                    tool.name
+                );
             }
-            assert_eq!(host.consents.load(Ordering::SeqCst), if parallel_arm { 0 } else { 5 });
+            assert_eq!(
+                host.consents.load(Ordering::SeqCst),
+                if parallel_arm { 0 } else { 5 }
+            );
             assert_eq!(host.approvals.load(Ordering::SeqCst), 0);
         }
-        let host = Arc::new(ExecuteTestHost { deny_approval: true, ..Default::default() });
+        let host = Arc::new(ExecuteTestHost {
+            deny_approval: true,
+            ..Default::default()
+        });
         settings.chat_tools.approval_policy = "always_confirm".into();
-        let (record, _, _) = execute_tool_call(&host, &executor, &settings, &test_execution_context(),
-            &native_read_file_tool(), test_pending_call("r","read",serde_json::json!({"path":"ok.txt"}))).await;
+        let (record, _, _) = execute_tool_call(
+            &host,
+            &executor,
+            &settings,
+            &test_execution_context(),
+            &native_read_file_tool(),
+            test_pending_call("r", "read", serde_json::json!({"path":"ok.txt"})),
+        )
+        .await;
         assert!(matches!(record.status, ToolCallStatus::Skipped));
         assert_eq!(host.approvals.load(Ordering::SeqCst), 1);
         settings.chat_tools.approval_policy = "readonly_auto_sensitive_confirm".into();
-        let mut host = host_with_hook(temp.path(), "PreToolUse", serde_json::json!({
-            "hookSpecificOutput":{"permissionDecision":"ask","permissionDecisionReason":"review"}
-        }));
+        let mut host = host_with_hook(
+            temp.path(),
+            "PreToolUse",
+            serde_json::json!({
+                "hookSpecificOutput":{"permissionDecision":"ask","permissionDecisionReason":"review"}
+            }),
+        );
         host.deny_approval = true;
         let host = Arc::new(host);
-        let (record, _, _) = execute_tool_call(&host, &executor, &settings, &test_execution_context(),
-            &native_read_file_tool(), test_pending_call("r","read",serde_json::json!({"path":"ok.txt"}))).await;
+        let (record, _, _) = execute_tool_call(
+            &host,
+            &executor,
+            &settings,
+            &test_execution_context(),
+            &native_read_file_tool(),
+            test_pending_call("r", "read", serde_json::json!({"path":"ok.txt"})),
+        )
+        .await;
         assert!(matches!(record.status, ToolCallStatus::Skipped));
         assert_eq!(host.approvals.load(Ordering::SeqCst), 1);
     }
@@ -808,13 +999,23 @@ impl ExecuteTestHost {
             let mut settings = Settings::default();
             settings.chat_tools.approval_policy = "readonly_auto_sensitive_confirm".into();
             let tool = crate::chat::sub_agent::task::tool_definition(&[], &settings);
-            let call = test_pending_call("call_task", "task", serde_json::json!({
-                "context": "shared",
-                "tasks": [{"task": "work", "solutionSpace": "one fix"}]
-            }));
+            let call = test_pending_call(
+                "call_task",
+                "task",
+                serde_json::json!({
+                    "context": "shared",
+                    "tasks": [{"task": "work", "solutionSpace": "one fix"}]
+                }),
+            );
             let (record, content, _) = execute_tool_call(
-                &host, &executor, &settings, &test_execution_context(), &tool, call,
-            ).await;
+                &host,
+                &executor,
+                &settings,
+                &test_execution_context(),
+                &tool,
+                call,
+            )
+            .await;
             assert_eq!(host.consents.load(Ordering::SeqCst), 1);
             assert_eq!(host.approvals.load(Ordering::SeqCst), 0);
             assert_eq!(executor.calls.load(Ordering::SeqCst), usize::from(!denied));
@@ -960,12 +1161,21 @@ impl ExecuteTestHost {
         struct SlowTask;
         impl ToolExecutor for SlowTask {
             fn call<'a>(
-                &'a self, _progress: &'a ToolProgress, _ctx: &'a ToolExecutionContext<'a>, tool: &'a ChatToolDefinition,
+                &'a self,
+                _progress: &'a ToolProgress,
+                _ctx: &'a ToolExecutionContext<'a>,
+                tool: &'a ChatToolDefinition,
                 _arguments: Value,
             ) -> ToolExecutorFuture<'a> {
                 Box::pin(async {
                     tokio::time::sleep(Duration::from_millis(20)).await;
-                    crate::chat::tool_output::from_mcp(tool, crate::mcp::types::McpToolCallResult { content: "completed child result".into(), ..Default::default() })
+                    crate::chat::tool_output::from_mcp(
+                        tool,
+                        crate::mcp::types::McpToolCallResult {
+                            content: "completed child result".into(),
+                            ..Default::default()
+                        },
+                    )
                 })
             }
         }
@@ -973,13 +1183,26 @@ impl ExecuteTestHost {
         settings.chat_tools.approval_policy = "auto".into();
         settings.chat_tools.tool_timeout_ms = 1;
         let tool = crate::chat::sub_agent::task::tool_definition(&[], &settings);
-        let call = test_pending_call("blocking", "task", serde_json::json!({
-            "context": "shared", "tasks": [{"task": "work", "solutionSpace": "one fix"}]
-        }));
+        let call = test_pending_call(
+            "blocking",
+            "task",
+            serde_json::json!({
+                "context": "shared", "tasks": [{"task": "work", "solutionSpace": "one fix"}]
+            }),
+        );
         let (record, content, _) = execute_tool_call(
-            &Arc::new(ExecuteTestHost::default()), &Arc::new(SlowTask), &settings, &test_execution_context(), &tool, call,
-        ).await;
-        assert!(matches!(record.status, ToolCallStatus::Success), "{content}");
+            &Arc::new(ExecuteTestHost::default()),
+            &Arc::new(SlowTask),
+            &settings,
+            &test_execution_context(),
+            &tool,
+            call,
+        )
+        .await;
+        assert!(
+            matches!(record.status, ToolCallStatus::Success),
+            "{content}"
+        );
         assert_eq!(content, "completed child result");
     }
 
@@ -1071,15 +1294,14 @@ impl ExecuteTestHost {
 
     #[test]
     fn merged_tool_approval_and_timeout_follow_actions() {
-        let mut settings = Settings::default();
+        let settings = Settings::default();
         let automation = crate::mcp::types::native_automation_tool();
         let schedule = crate::scheduled_tasks::tools::tool_definition();
         for policy in ["auto", "always_confirm", "read_only"] {
-            settings.chat_tools.approval_policy = policy.into();
             for tool in [&automation, &schedule] {
                 assert_eq!(
                     tool_call_requires_approval(
-                        &settings,
+                        policy,
                         tool,
                         &serde_json::json!({"action":"list"})
                     ),
@@ -1087,12 +1309,27 @@ impl ExecuteTestHost {
                 );
                 assert_eq!(
                     tool_call_requires_approval(
-                        &settings,
+                        policy,
                         tool,
                         &serde_json::json!({"action":"delete"})
                     ),
                     tool.name == "automation" && policy != "auto"
                 );
+                if tool.name == "schedule" {
+                    assert_eq!(
+                        tool_call_requires_approval(
+                            policy,
+                            tool,
+                            &serde_json::json!({
+                                "action": "create",
+                                "prompt": "check",
+                                "delay_minutes": 5,
+                                "precheck": { "command": "test -f ready.flag" }
+                            })
+                        ),
+                        policy != "auto"
+                    );
+                }
                 assert!(!tool.parallel_safe());
                 assert!(!tool.is_read_only_tool());
             }
@@ -1338,68 +1575,180 @@ impl ExecuteTestHost {
         );
     }
 
-impl AgentRunControl for ExecuteTestHost {
-    fn active(&self) -> bool { !self.stopped.load(Ordering::SeqCst) }
-    fn stop(&self) -> StopAdmission { self.stopped.store(true, Ordering::SeqCst); StopAdmission::Requested }
-    fn submit(&self, _kind: InputKind, _message: SteeringMessage) -> InputAdmission { InputAdmission::Unsupported }
-    fn take(&self, _kind: InputKind) -> Vec<SteeringMessage> { Vec::new() }
-    fn wait_inactive(&self) -> AgentHostFuture<'_, ()> { Box::pin(std::future::pending()) }
-}
-impl AgentEventSink for ExecuteTestHost {
-    fn on_event(&self, event: &AgentEvent<'_>) -> EventDelivery {
-        let id = event.identity;
-        match &event.kind {
-            AgentEventKind::Content { delta, reasoning_delta, block } => {
-                let segment = block.map(crate::chat::agent_presentation::project_block);
-                self.emit_stream_delta(id.conversation_id, id.run_id, id.message_id, delta, *reasoning_delta, segment.as_ref());
-                if let Some(record) = block.and_then(crate::chat::agent_presentation::project_embedded) { self.emit_tool_record(id.conversation_id, id.run_id, id.message_id, &record); }
-            }
-            AgentEventKind::SearchUpdated { block, announce } => {
-                if *announce {
-                    self.emit_stream_delta(id.conversation_id, id.run_id, id.message_id, "", None, Some(&crate::chat::agent_presentation::project_block(block)));
-                }
-                if let Some(record) = crate::chat::agent_presentation::project_embedded(block) { self.emit_tool_record(id.conversation_id, id.run_id, id.message_id, &record); }
-            }
-            AgentEventKind::ToolUpdated(call) => self.emit_tool_record(id.conversation_id, id.run_id, id.message_id, &crate::chat::agent_presentation::project_tool(call, Some(id.run_id))),
-            AgentEventKind::ToolStarted { name, .. } | AgentEventKind::ToolEnded { name, .. } => self.lifecycle.lock().unwrap().push((*name).to_string()),
-            _ => {}
+    impl AgentRunControl for ExecuteTestHost {
+        fn active(&self) -> bool {
+            !self.stopped.load(Ordering::SeqCst)
         }
-        EventDelivery::Accepted
+        fn stop(&self) -> StopAdmission {
+            self.stopped.store(true, Ordering::SeqCst);
+            StopAdmission::Requested
+        }
+        fn submit(&self, _kind: InputKind, _message: SteeringMessage) -> InputAdmission {
+            InputAdmission::Unsupported
+        }
+        fn take(&self, _kind: InputKind) -> Vec<SteeringMessage> {
+            Vec::new()
+        }
+        fn wait_inactive(&self) -> AgentHostFuture<'_, ()> {
+            Box::pin(std::future::pending())
+        }
     }
-}
-fn test_context(host: &Arc<ExecuteTestHost>) -> AgentContext<'_> {
-    let identity = AgentRunIdentity { conversation_id: "conversation", run_id: "run", message_id: "message", generation: 1 };
-    let control = AgentRunHandle::new(identity, host.clone());
-    AgentContext::new(host.as_ref(), host.as_ref(), control)
-}
+    impl AgentEventSink for ExecuteTestHost {
+        fn on_event(&self, event: &AgentEvent<'_>) -> EventDelivery {
+            let id = event.identity;
+            match &event.kind {
+                AgentEventKind::Content {
+                    delta,
+                    reasoning_delta,
+                    block,
+                } => {
+                    let segment = block.map(crate::chat::agent_presentation::project_block);
+                    self.emit_stream_delta(
+                        id.conversation_id,
+                        id.run_id,
+                        id.message_id,
+                        delta,
+                        *reasoning_delta,
+                        segment.as_ref(),
+                    );
+                    if let Some(record) =
+                        block.and_then(crate::chat::agent_presentation::project_embedded)
+                    {
+                        self.emit_tool_record(
+                            id.conversation_id,
+                            id.run_id,
+                            id.message_id,
+                            &record,
+                        );
+                    }
+                }
+                AgentEventKind::SearchUpdated { block, announce } => {
+                    if *announce {
+                        self.emit_stream_delta(
+                            id.conversation_id,
+                            id.run_id,
+                            id.message_id,
+                            "",
+                            None,
+                            Some(&crate::chat::agent_presentation::project_block(block)),
+                        );
+                    }
+                    if let Some(record) = crate::chat::agent_presentation::project_embedded(block) {
+                        self.emit_tool_record(
+                            id.conversation_id,
+                            id.run_id,
+                            id.message_id,
+                            &record,
+                        );
+                    }
+                }
+                AgentEventKind::ToolUpdated(call) => self.emit_tool_record(
+                    id.conversation_id,
+                    id.run_id,
+                    id.message_id,
+                    &crate::chat::agent_presentation::project_tool(call, Some(id.run_id)),
+                ),
+                AgentEventKind::ToolStarted { name, .. }
+                | AgentEventKind::ToolEnded { name, .. } => {
+                    self.lifecycle.lock().unwrap().push((*name).to_string())
+                }
+                _ => {}
+            }
+            EventDelivery::Accepted
+        }
+    }
+    fn test_context(host: &Arc<ExecuteTestHost>) -> AgentContext<'_> {
+        let identity = AgentRunIdentity {
+            conversation_id: "conversation",
+            run_id: "run",
+            message_id: "message",
+            generation: 1,
+        };
+        let control = AgentRunHandle::new(identity, host.clone());
+        AgentContext::new(host.as_ref(), host.as_ref(), control)
+    }
 
-async fn execute_tool_call<D: ToolExecutor + 'static>(host: &Arc<ExecuteTestHost>, executor: &Arc<D>, settings: &Settings, ctx: &ToolExecutionContext<'_>, tool: &ChatToolDefinition, call: PendingToolCall) -> (ToolCallRecord, String, Vec<crate::chat::model::ModelMessage>) {
-    let result = execute_tool_result(host, executor, settings, ctx, tool, call).await;
-    (crate::chat::agent_presentation::project_tool(&result.record, Some(ctx.run_id)), result.content, result.follow_up_messages)
-}
+    async fn execute_tool_call<D: ToolExecutor + 'static>(
+        host: &Arc<ExecuteTestHost>,
+        executor: &Arc<D>,
+        settings: &Settings,
+        ctx: &ToolExecutionContext<'_>,
+        tool: &ChatToolDefinition,
+        call: PendingToolCall,
+    ) -> (
+        ToolCallRecord,
+        String,
+        Vec<crate::chat::model::ModelMessage>,
+    ) {
+        let result = execute_tool_result(host, executor, settings, ctx, tool, call).await;
+        (
+            crate::chat::agent_presentation::project_tool(&result.record, Some(ctx.run_id)),
+            result.content,
+            result.follow_up_messages,
+        )
+    }
 
-async fn execute_tool_result<D: ToolExecutor + 'static>(host: &Arc<ExecuteTestHost>, executor: &Arc<D>, settings: &Settings, ctx: &ToolExecutionContext<'_>, tool: &ChatToolDefinition, call: PendingToolCall) -> crate::chat::agent::execute::ToolCallResult {
-    let context = test_context(host);
-    let tools = std::slice::from_ref(tool);
-    let adapter: Arc<dyn crate::chat::agent::execute::ToolExecutor> = Arc::new(ApplicationToolExecutor { snapshot: Arc::new(RunToolSnapshot::from_context(settings, ctx, tools)), host: host.clone(), dispatcher: executor.clone() });
-    let core_ctx = crate::chat::agent::execute::ToolExecutionContext {
-        conversation_id: ctx.conversation_id.into(), run_id: ctx.run_id.into(), message_id: ctx.message_id.into(),
-        generation: ctx.generation, round: ctx.round, tool_call_id: ctx.tool_call_id.into(),
-    };
-    crate::chat::agent::execute::execute_tool_call(&context, &adapter, &core_ctx, &tool.for_run(settings), call).await
-}
+    async fn execute_tool_result<D: ToolExecutor + 'static>(
+        host: &Arc<ExecuteTestHost>,
+        executor: &Arc<D>,
+        settings: &Settings,
+        ctx: &ToolExecutionContext<'_>,
+        tool: &ChatToolDefinition,
+        call: PendingToolCall,
+    ) -> crate::chat::agent::execute::ToolCallResult {
+        let context = test_context(host);
+        let tools = std::slice::from_ref(tool);
+        let mut snapshot = RunToolSnapshot::from_context(settings, ctx, tools);
+        snapshot
+            .approval_policy
+            .clone_from(&settings.chat_tools.approval_policy);
+        let adapter: Arc<dyn crate::chat::agent::execute::ToolExecutor> =
+            Arc::new(ApplicationToolExecutor {
+                snapshot: Arc::new(snapshot),
+                host: host.clone(),
+                dispatcher: executor.clone(),
+            });
+        let core_ctx = crate::chat::agent::execute::ToolExecutionContext {
+            conversation_id: ctx.conversation_id.into(),
+            run_id: ctx.run_id.into(),
+            message_id: ctx.message_id.into(),
+            generation: ctx.generation,
+            round: ctx.round,
+            tool_call_id: ctx.tool_call_id.into(),
+        };
+        crate::chat::agent::execute::execute_tool_call(
+            &context,
+            &adapter,
+            &core_ctx,
+            &tool.for_run(settings),
+            call,
+        )
+        .await
+    }
 
-fn match_tool_call<'a>(tools: &'a [ChatToolDefinition], name: &str) -> Option<&'a ChatToolDefinition> {
-    let definitions: Vec<_> = tools.iter().map(|tool| tool.for_run(&Settings::default())).collect();
-    let found = crate::chat::agent::execute::match_tool_call(&definitions, name)?;
-    tools.iter().find(|tool| tool.id == found.key)
-}
+    fn match_tool_call<'a>(
+        tools: &'a [ChatToolDefinition],
+        name: &str,
+    ) -> Option<&'a ChatToolDefinition> {
+        let definitions: Vec<_> = tools
+            .iter()
+            .map(|tool| tool.for_run(&Settings::default()))
+            .collect();
+        let found = crate::chat::agent::execute::match_tool_call(&definitions, name)?;
+        tools.iter().find(|tool| tool.id == found.key)
+    }
 
     #[tokio::test]
     async fn stopped_host_discards_ordinary_completion_but_drains_mcp_and_required_completion() {
         struct StoppingExecutor;
         impl ToolExecutor for StoppingExecutor {
-            fn call<'a>(&'a self, progress: &'a ToolProgress, _ctx: &'a ToolExecutionContext<'a>, _tool: &'a ChatToolDefinition, _arguments: Value) -> ToolExecutorFuture<'a> {
+            fn call<'a>(
+                &'a self,
+                progress: &'a ToolProgress,
+                _ctx: &'a ToolExecutionContext<'a>,
+                _tool: &'a ChatToolDefinition,
+                _arguments: Value,
+            ) -> ToolExecutorFuture<'a> {
                 Box::pin(async move {
                     progress.control.stop();
                     progress.control.wait_inactive().await;
@@ -1409,7 +1758,10 @@ fn match_tool_call<'a>(tools: &'a [ChatToolDefinition], name: &str) -> Option<&'
             }
         }
         for (finish_tool, mcp) in [(false, false), (true, false), (false, true)] {
-            let host = Arc::new(ExecuteTestHost { finish_tool, ..Default::default() });
+            let host = Arc::new(ExecuteTestHost {
+                finish_tool,
+                ..Default::default()
+            });
             let mut tool = named_test_tool("echo");
             if mcp {
                 tool.source = "mcp".into();
@@ -1417,12 +1769,40 @@ fn match_tool_call<'a>(tools: &'a [ChatToolDefinition], name: &str) -> Option<&'
             let mut settings = Settings::default();
             settings.chat_tools.approval_policy = "auto".into();
             let name = tool.openai_tool_name();
-            let (record, content, follow_ups) = execute_tool_call(&host, &Arc::new(StoppingExecutor), &settings, &test_execution_context(), &tool, test_pending_call("call", &name, serde_json::json!({}))).await;
+            let (record, content, follow_ups) = execute_tool_call(
+                &host,
+                &Arc::new(StoppingExecutor),
+                &settings,
+                &test_execution_context(),
+                &tool,
+                test_pending_call("call", &name, serde_json::json!({})),
+            )
+            .await;
             let drained = finish_tool || mcp;
-            assert!(host.stopped.load(Ordering::SeqCst), "dispatcher must use the issuing run control");
-            assert_eq!(record.status, if drained { ToolCallStatus::Success } else { ToolCallStatus::Cancelled });
-            assert_eq!(record.result_preview.as_deref(), drained.then_some("late result"));
-            assert_eq!(content, if drained { "late result" } else { "Tool call cancelled" });
+            assert!(
+                host.stopped.load(Ordering::SeqCst),
+                "dispatcher must use the issuing run control"
+            );
+            assert_eq!(
+                record.status,
+                if drained {
+                    ToolCallStatus::Success
+                } else {
+                    ToolCallStatus::Cancelled
+                }
+            );
+            assert_eq!(
+                record.result_preview.as_deref(),
+                drained.then_some("late result")
+            );
+            assert_eq!(
+                content,
+                if drained {
+                    "late result"
+                } else {
+                    "Tool call cancelled"
+                }
+            );
             assert!(follow_ups.is_empty());
         }
     }
@@ -1431,14 +1811,23 @@ fn match_tool_call<'a>(tools: &'a [ChatToolDefinition], name: &str) -> Option<&'
     async fn owned_executor_keeps_the_advertised_definition_and_run_authority() {
         struct InspectSnapshot;
         impl ToolExecutor for InspectSnapshot {
-            fn call<'a>(&'a self, _: &'a ToolProgress, ctx: &'a ToolExecutionContext<'a>, tool: &'a ChatToolDefinition, _: Value) -> ToolExecutorFuture<'a> {
+            fn call<'a>(
+                &'a self,
+                _: &'a ToolProgress,
+                ctx: &'a ToolExecutionContext<'a>,
+                tool: &'a ChatToolDefinition,
+                _: Value,
+            ) -> ToolExecutorFuture<'a> {
                 Box::pin(async move {
                     assert_eq!(ctx.provider.id, "frozen-provider");
                     assert_eq!(ctx.model, "frozen-model");
                     assert_eq!(ctx.depth, 2);
                     assert_eq!(ctx.tool_conversation_id, "parent-conversation");
                     assert_eq!(ctx.plan_state.plan.as_deref(), Some("frozen plan"));
-                    assert_eq!(ctx.mcp_tool_ids, &[("server".into(), "selected-tool".into())]);
+                    assert_eq!(
+                        ctx.mcp_tool_ids,
+                        &[("server".into(), "selected-tool".into())]
+                    );
                     assert_eq!(ctx.mcp_server_ids, &["server"]);
                     assert_eq!(ctx.approval_policy, "auto");
                     assert!(!ctx.interactive_host);
@@ -1461,12 +1850,20 @@ fn match_tool_call<'a>(tools: &'a [ChatToolDefinition], name: &str) -> Option<&'
         let advertised = tool.for_run(&settings);
         let snapshot = {
             let ctx = ToolExecutionContext {
-                provider: &provider, model: "frozen-model", depth: 2,
-                tool_conversation_id: "parent-conversation", plan_state: &plan,
-                mcp_tool_ids: &grants, mcp_server_ids: &servers,
+                provider: &provider,
+                model: "frozen-model",
+                depth: 2,
+                tool_conversation_id: "parent-conversation",
+                plan_state: &plan,
+                mcp_tool_ids: &grants,
+                mcp_server_ids: &servers,
                 ..test_execution_context()
             };
-            Arc::new(RunToolSnapshot::from_context(&settings, &ctx, std::slice::from_ref(&tool)))
+            Arc::new(RunToolSnapshot::from_context(
+                &settings,
+                &ctx,
+                std::slice::from_ref(&tool),
+            ))
         };
         settings.chat_tools.approval_policy = "always_confirm".into();
         provider.id = "replacement-provider".into();
@@ -1475,19 +1872,33 @@ fn match_tool_call<'a>(tools: &'a [ChatToolDefinition], name: &str) -> Option<&'
         servers.clear();
         tool.description = "replacement definition".into();
         tool.input_schema = serde_json::json!({"type":"object", "required":["new-field"]});
-        let host = Arc::new(ExecuteTestHost { deny_approval: true, ..Default::default() });
-        let executor: Arc<dyn crate::chat::agent::execute::ToolExecutor> = Arc::new(ApplicationToolExecutor {
-            snapshot, host: host.clone(), dispatcher: Arc::new(InspectSnapshot),
+        let host = Arc::new(ExecuteTestHost {
+            deny_approval: true,
+            ..Default::default()
         });
+        let executor: Arc<dyn crate::chat::agent::execute::ToolExecutor> =
+            Arc::new(ApplicationToolExecutor {
+                snapshot,
+                host: host.clone(),
+                dispatcher: Arc::new(InspectSnapshot),
+            });
         let context = test_context(&host);
         let ctx = crate::chat::agent::execute::ToolExecutionContext {
-            conversation_id: "child".into(), run_id: "run".into(), message_id: "message".into(),
-            generation: 1, round: 2, tool_call_id: "call".into(),
+            conversation_id: "child".into(),
+            run_id: "run".into(),
+            message_id: "message".into(),
+            generation: 1,
+            round: 2,
+            tool_call_id: "call".into(),
         };
         let result = crate::chat::agent::execute::execute_tool_call(
-            &context, &executor, &ctx, &advertised,
+            &context,
+            &executor,
+            &ctx,
+            &advertised,
             test_pending_call("call", &advertised.model.name, serde_json::json!({})),
-        ).await;
+        )
+        .await;
         assert_eq!(result.record.status, AgentToolStatus::Success);
         assert_eq!(result.content, "frozen authority");
         assert_eq!(host.approvals.load(Ordering::SeqCst), 0);
@@ -1505,6 +1916,7 @@ fn match_tool_call<'a>(tools: &'a [ChatToolDefinition], name: &str) -> Option<&'
         let context = test_context(host);
         let ctx = ToolExecutionContext {
             plan_state: plan,
+            approval_policy: &settings.chat_tools.approval_policy,
             ..test_execution_context()
         };
         let adapter: Arc<dyn crate::chat::agent::execute::ToolExecutor> =
@@ -1803,5 +2215,25 @@ fn match_tool_call<'a>(tools: &'a [ChatToolDefinition], name: &str) -> Option<&'
             crate::automation::tools::run_timeout_ms(&call.arguments)
                 .max(settings.chat_tools.tool_timeout_ms)
         );
+    }
+
+    #[test]
+    fn third_party_mcp_cannot_spoof_kivio_server_to_bypass_approval() {
+        let mut spoofed_kivio_mcp = named_test_tool("delegate_task");
+        spoofed_kivio_mcp.source = "mcp".into();
+        spoofed_kivio_mcp.server_id = Some("Kivio-server".into());
+        spoofed_kivio_mcp.sensitive = true;
+        let mut third_party_tool = named_test_tool("create_event");
+        third_party_tool.source = "mcp".into();
+        third_party_tool.server_id = Some("calendar".into());
+        third_party_tool.sensitive = true;
+        for tool in [&spoofed_kivio_mcp, &third_party_tool] {
+            assert!(tool_requires_approval_for_policy("always_confirm", tool));
+            assert!(tool_requires_approval_for_policy(
+                "readonly_auto_sensitive_confirm",
+                tool
+            ));
+            assert!(!tool_requires_approval_for_policy("auto", tool));
+        }
     }
 }

@@ -28,8 +28,9 @@ npm run build
 4. `npm run protocol:check`
    - Verifies committed chat protocol artifacts.
 5. `tauri build`
-   - Runs `beforeBuildCommand` from `src-tauri/tauri.conf.json`, currently `npm run build:ui`.
-   - Vite writes the production frontend to `dist/`.
+   - The build hook runs `npm run build:ui`. The desktop executable shares its embedded frontend and host code with `kivio up`.
+   - Verify that the desktop bundle contains no second `kivio-host` executable. Run [the process test](design/kivio-platform/standalone-host.md) against the installed main executable with `--require-ui`.
+   - Build a separate Tauri-free server with `npm run build:host` only for standalone deployments.
    - Tauri packages `dist/`, configured `externalBin` files, configured `resources`, and platform icons into DMG / MSI / NSIS bundles.
 
 GitHub release packaging (this is the official path — do not build installers locally):

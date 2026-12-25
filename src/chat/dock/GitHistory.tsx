@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { GitBranch, Loader2, X } from 'lucide-react'
+import { insertTextIntoComposer } from '../composerInsert'
+import { IconButton } from '../../components/Button'
+import { GitBranch, Loader2, MessageSquarePlus, X } from 'lucide-react'
 import { i18n, type Lang } from '../../components/i18n'
 import { Select } from '../../settings/public/controls'
 import { dockApi } from './api'
@@ -149,6 +151,10 @@ export function GitHistory({ workdir, lang, active, refreshKey }: { workdir: str
         <div className="min-w-0 flex-1"><div className="truncate text-[12px] font-medium" title={selected.subject}>{selected.subject}</div><div className="mt-0.5 truncate text-[10px] text-neutral-500">{selected.shortSha} · {selected.authorName} · {relativeTime(selected.authorDate, lang)}</div>
           {(selected.parents?.length ?? 0) > 1 && <div className="mt-1 text-[10px] text-neutral-500">{zh ? '合并提交 · 相对第一父提交' : 'Merge commit · compared to first parent'}</div>}
         </div>
+        <IconButton size="sm" variant="ghost" label={zh ? '引用提交' : 'Quote commit'}
+          onClick={() => insertTextIntoComposer([workdir, selected.sha, selected.subject].join(' · '))}>
+          <MessageSquarePlus size={13} />
+        </IconButton>
         <button aria-label={zh ? '关闭提交详情' : 'Close commit details'} onClick={() => setSelected(null)} className="rounded p-0.5 text-neutral-500 hover:bg-neutral-500/10"><X size={13} /></button>
       </div>
       {detailError ? <div className="p-2 text-[11px] text-red-500">{detailError}</div> : !detail ? <Loader2 size={14} className="m-3 animate-spin text-neutral-400" /> : <>

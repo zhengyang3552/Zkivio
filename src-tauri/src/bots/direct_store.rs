@@ -8,6 +8,9 @@ use uuid::Uuid;
 use super::{now_secs, BotStore};
 use crate::bots::peer::{MAX_PAIR_WAKEUPS_PER_WINDOW, MAX_PEER_CHAIN_DEPTH, PAIR_WINDOW_SECS};
 
+#[path = "direct_groups.rs"]
+pub(crate) mod groups;
+
 pub(crate) const DIRECT_MESSAGE_PREFIX: &str = "msg_dm_";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -311,6 +314,18 @@ pub(super) fn init_schema(conn: &Connection) -> Result<(), String> {
          );
          CREATE INDEX IF NOT EXISTS idx_bot_dm_outbox_due
              ON bot_dm_outbox(next_attempt_at) WHERE state IN ('pending','waiting_paused');
+         CREATE TABLE IF NOT EXISTS bot_group_posts (
+             post_id TEXT PRIMARY KEY,
+             group_id TEXT NOT NULL,
+             source_bot TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+             source_conversation TEXT NOT NULL,
+             title TEXT NOT NULL,
+             members TEXT NOT NULL,
+             purpose TEXT NOT NULL,
+             signature TEXT NOT NULL,
+             created_at INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_bot_group_owner ON bot_group_posts(source_bot,group_id);
          COMMIT;",
     )
     .map_err(sql_error)
@@ -635,73 +650,101 @@ impl BotStore {
     ) -> Result<DirectMessage, String> {
         validate_operation_key(source.operation_key)?;
         self.with_conn(|conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql_error)?;
-            let (kind, body, fingerprint, causal_message_id) = match &intent {
-                Intent::Send(send, _) => (send.kind, send.body, send_fingerprint(send), send.causal_message_id),
-                Intent::Reply(reply) => (
-                    reply.kind,
-                    reply.body,
-                    sha256_json(&("reply", reply.reply_to, reply.body, reply.kind.as_str())),
-                    reply.causal_message_id,
-                ),
-            };
-            if let Some(message) = operation_result(&tx, source, &fingerprint)? {
-                return Ok(message);
-            }
-            let message_id = format!("{DIRECT_MESSAGE_PREFIX}{}", Uuid::new_v4());
-            let destination = match intent {
-                Intent::Send(send, route) => start_thread(&tx, source, send, &message_id, route)?,
-                Intent::Reply(reply) => reply_destination(&tx, source, reply)?,
-            };
-            let reply_thread_id = destination.reply_to.as_ref().map(|_| destination.thread_id.as_str());
-            let hop = destination.inherited_hop.max(causal_hop(&tx, source, causal_message_id, reply_thread_id)?)
-                + i64::from(!kind.is_silent());
-            let now = now_secs();
-            let (delivery, error) = wake_delivery(&tx, &destination, kind, hop, now)?;
-            let wake_charged = matches!(delivery, DirectDelivery::Pending | DirectDelivery::WaitingPaused);
-            tx.execute(
-                "INSERT INTO bot_dm_messages
-                 (message_id, thread_id, pair_id, reply_to, from_bot_id, to_bot_id, source_conversation_id,
-                  kind, body, created_at, operation_scope_id, operation_key, operation_fingerprint, hop, wake_charged)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-                params![message_id, destination.thread_id, destination.pair_id, destination.reply_to,
-                    source.bot_id, destination.bot_id, source.conversation_id, kind.as_str(), body, now,
-                    source.scope_id, source.operation_key, source.operation_key.map(|_| &fingerprint), hop, wake_charged],
-            )
-            .map_err(sql_error)?;
-            let message = DirectMessage {
-                message_id,
-                thread_id: destination.thread_id,
-                pair_id: destination.pair_id,
-                reply_to: destination.reply_to,
-                from_bot_id: source.bot_id.into(),
-                to_bot_id: destination.bot_id,
-                source_conversation_id: source.conversation_id.into(),
-                target_conversation_id: destination.conversation_id,
-                subject: destination.subject,
-                item_uid: destination.item_uid,
-                body: body.into(),
-                kind,
-                sequence: tx.last_insert_rowid(),
-                created_at: now,
-                delivery,
-                error,
-                binding_version: destination.binding_version,
-                round_finished: false,
-                has_reply: false,
-                can_retry: false,
-            };
-            let prompt = build_prompt(&message)?;
-            tx.execute(
-                "INSERT INTO bot_dm_outbox(message_id, target_conversation_id, binding_version, prompt, state, error)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![message.message_id, message.target_conversation_id, message.binding_version, prompt,
-                    message.delivery.as_str(), message.error],
-            )
-            .map_err(sql_error)?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql_error)?;
+            let message = Self::write_in_transaction(&tx, source, intent, build_prompt)?;
             tx.commit().map_err(sql_error)?;
             Ok(message)
         })
+    }
+
+    // Group posts reuse all direct-mail routing, wake budgets and outbox rules.
+    fn write_in_transaction(
+        tx: &Connection,
+        source: &DirectSource<'_>,
+        intent: Intent<'_>,
+        build_prompt: impl FnOnce(&DirectMessage) -> Result<String, String>,
+    ) -> Result<DirectMessage, String> {
+        let (kind, body, fingerprint, causal_message_id) = match &intent {
+            Intent::Send(send, _) => (
+                send.kind,
+                send.body,
+                send_fingerprint(send),
+                send.causal_message_id,
+            ),
+            Intent::Reply(reply) => (
+                reply.kind,
+                reply.body,
+                sha256_json(&("reply", reply.reply_to, reply.body, reply.kind.as_str())),
+                reply.causal_message_id,
+            ),
+        };
+        if let Some(message) = operation_result(tx, source, &fingerprint)? {
+            return Ok(message);
+        }
+        let message_id = format!("{DIRECT_MESSAGE_PREFIX}{}", Uuid::new_v4());
+        let destination = match intent {
+            Intent::Send(send, route) => start_thread(tx, source, send, &message_id, route)?,
+            Intent::Reply(reply) => reply_destination(tx, source, reply)?,
+        };
+        let reply_thread_id = destination
+            .reply_to
+            .as_ref()
+            .map(|_| destination.thread_id.as_str());
+        let hop = destination.inherited_hop.max(causal_hop(
+            tx,
+            source,
+            causal_message_id,
+            reply_thread_id,
+        )?) + i64::from(!kind.is_silent());
+        let now = now_secs();
+        let (delivery, error) = wake_delivery(tx, &destination, kind, hop, now)?;
+        let wake_charged = matches!(
+            delivery,
+            DirectDelivery::Pending | DirectDelivery::WaitingPaused
+        );
+        tx.execute(
+            "INSERT INTO bot_dm_messages
+             (message_id, thread_id, pair_id, reply_to, from_bot_id, to_bot_id, source_conversation_id,
+              kind, body, created_at, operation_scope_id, operation_key, operation_fingerprint, hop, wake_charged)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            params![message_id, destination.thread_id, destination.pair_id, destination.reply_to,
+                source.bot_id, destination.bot_id, source.conversation_id, kind.as_str(), body, now,
+                source.scope_id, source.operation_key, source.operation_key.map(|_| &fingerprint), hop, wake_charged],
+        )
+        .map_err(sql_error)?;
+        let message = DirectMessage {
+            message_id,
+            thread_id: destination.thread_id,
+            pair_id: destination.pair_id,
+            reply_to: destination.reply_to,
+            from_bot_id: source.bot_id.into(),
+            to_bot_id: destination.bot_id,
+            source_conversation_id: source.conversation_id.into(),
+            target_conversation_id: destination.conversation_id,
+            subject: destination.subject,
+            item_uid: destination.item_uid,
+            body: body.into(),
+            kind,
+            sequence: tx.last_insert_rowid(),
+            created_at: now,
+            delivery,
+            error,
+            binding_version: destination.binding_version,
+            round_finished: false,
+            has_reply: false,
+            can_retry: false,
+        };
+        let prompt = build_prompt(&message)?;
+        tx.execute(
+            "INSERT INTO bot_dm_outbox(message_id, target_conversation_id, binding_version, prompt, state, error)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![message.message_id, message.target_conversation_id, message.binding_version, prompt,
+                message.delivery.as_str(), message.error],
+        )
+        .map_err(sql_error)?;
+        Ok(message)
     }
 
     pub(crate) fn direct_message(&self, id: &str) -> Result<Option<DirectMessage>, String> {

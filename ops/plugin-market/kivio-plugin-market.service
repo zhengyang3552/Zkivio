@@ -1,0 +1,24 @@
+[Unit]
+Description=Verify and mirror the signed Kivio plugin registry
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=kivio-market
+Group=kivio-market
+StateDirectory=kivio-plugin-market
+StateDirectoryMode=0755
+ExecStart=/usr/bin/python3 -I -B /opt/kivio-plugin-market/mirror.py /var/lib/kivio-plugin-market/v1
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+TimeoutStartSec=90
+MemoryMax=160M

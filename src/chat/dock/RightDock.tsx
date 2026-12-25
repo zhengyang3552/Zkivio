@@ -1,19 +1,27 @@
 // Right Dock 容器：tab 条（文件树 / Git / PR / 终端 / 任务）+ 常驻面板 + 左缘拖拽调宽 + 折叠滑出。
 // 宽度通过 CSS 变量 --chat-dock-width 直写（拖拽过程不触发 React 重渲），松手才持久化。
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from 'react'
+import { isEmbeddedDock } from './useDockCapabilities'
 import { createPortal } from 'react-dom'
-import { Activity, Brain, Files, FolderTree, GitBranch, GitPullRequest, House, ListTodo, MessageSquare, Monitor, Plus, Settings2, Smartphone, Terminal, X } from 'lucide-react'
+import { Activity, Brain, Files, FolderTree, GitBranch, GitPullRequest, House, LayoutDashboard, ListTodo, MessageCircleQuestion, MessageSquare, Monitor, Plus, Settings2, Smartphone, Terminal, X } from 'lucide-react'
+import { environmentView, subscribeEnvironmentView } from '../../api/environmentView'
 import { i18n, type Lang } from '../../components/i18n'
 import { IconButton } from '../../components/Button'
 import { notifyError } from '../../components/appNoticeStore'
 import { scheduleIdleTask } from '../idleTask'
 import { FileTreePanel } from './FileTreePanel'
 import { GitPanel } from './GitPanel'
+import { ProjectToolbar } from './ProjectToolbar'
+import { useProjectDevelopment } from '../projectDevelopment'
+import { repositoryLabel, type ProjectRepositories } from './useProjectRepositories'
 import { PullRequestsPanel } from './PullRequestsPanel'
 import { BackgroundTasksPanel } from './BackgroundTasksPanel'
 import { DevicePanel } from './DevicePanel'
+import { useTerminalPreviewUrl } from './terminalPreview'
 import { PreviewPanel } from './PreviewPanel'
+import { SideAskPanel, type DockSideAskRequest } from './SideAskPanel'
 import { BotItemsPanel } from '../bots/BotItemsPanel'
+import { BotPagesPanel } from '../bots/BotPagesPanel'
 import { BotSoulMemoryPanel } from '../bots/BotSoulMemoryPanel'
 import { BotChatsPanel } from '../bots/BotChatsPanel'
 import { BotSettingsPanel } from '../bots/BotSettingsPanel'
@@ -25,9 +33,11 @@ import type { DockSubagent } from './dockPreview'
 
 export type DockTab =
   | 'bot_items'
+  | 'bot_pages'
   | 'bot_memory'
   | 'bot_chats'
   | 'bot_settings'
+  | 'side_ask'
   | 'files'
   | 'git'
   | 'pulls'
@@ -39,6 +49,7 @@ export type DockOpenTabRequest = { tab: DockTab }
 
 const BOT_PILL_TABS = [
   { tab: 'bot_items' as const, icon: House, zh: '主页', en: 'Home' },
+  { tab: 'bot_pages' as const, icon: LayoutDashboard, zh: '看板', en: 'Pages' },
   { tab: 'bot_memory' as const, icon: Brain, zh: '记忆', en: 'Memory' },
   { tab: 'bot_chats' as const, icon: MessageSquare, zh: '聊天', en: 'Chats' },
   { tab: 'files' as const, icon: Files, zh: '文件', en: 'Files' },
@@ -46,12 +57,14 @@ const BOT_PILL_TABS = [
 
 const BOT_DOCK_ENTRIES = [
   { tab: 'bot_items', key: 'i', icon: ListTodo, label: 'dockTabBotItems' },
+  { tab: 'bot_pages', key: 'b', icon: LayoutDashboard, label: 'dockTabBotPages' },
   { tab: 'bot_memory', key: 'm', icon: Brain, label: 'dockTabBotMemory' },
   { tab: 'bot_settings', key: 's', icon: Settings2, label: 'dockTabBotSettings' },
 ] as const
 
 // 启动页入口：单键直达（仅启动页可见时生效，输入框内不拦截）。
 const BASE_DOCK_ENTRIES = [
+  { tab: 'side_ask', key: 'e', icon: MessageCircleQuestion, label: 'dockTabSideAsk' },
   { tab: 'files', key: 'f', icon: FolderTree, label: 'dockTabFiles' },
   { tab: 'git', key: 'g', icon: GitBranch, label: 'dockTabGit' },
   { tab: 'pulls', key: 'p', icon: GitPullRequest, label: 'dockTabPullRequests' },
@@ -90,6 +103,8 @@ type RightDockProps = {
   activeTab: DockTab
   openTabRequest: DockOpenTabRequest | null
   workdir: string
+  projectId?: string | null
+  repositories?: ProjectRepositories
   lang: Lang
   /** 当前对话归属的 Bot id（非 Bot 对话为 null/undefined）。 */
   botId?: string | null
@@ -102,10 +117,15 @@ type RightDockProps = {
   treeExpanded: string[]
   revealRequest: DockRevealRequest
   previewRequest: DockPreviewRequest
+  sideAskRequest?: DockSideAskRequest
+  onSideAskRequestHandled?: (nonce: number) => void
+  sideAskProviderId?: string
+  sideAskModel?: string
   conversationTitle?: string
   subagent?: DockSubagent | null
   onBackFromSubagent?: () => void
   onOpenConversation?: (id: string) => void
+  onSendPrompt?: (prompt: string) => void
   onToggleTab: (tab: DockTab) => void
   onOpenTabRequestHandled: (request: DockOpenTabRequest) => void
   onWidthChange: (width: number) => void
@@ -169,7 +189,13 @@ function BotNeedsYouBadge({ botId }: { botId: string }) {
   )
 }
 
-export const RightDock = memo(function RightDock({
+export const RightDock = memo(function RightDock(props: RightDockProps) {
+  const owner = useSyncExternalStore(subscribeEnvironmentView, environmentView, environmentView)
+  // Even identical paths and conversation IDs can refer to different workspaces.
+  return <WorkspaceDock key={owner.revision} {...props} />
+})
+
+function WorkspaceDock({
   open,
   toolbarInTitlebar = false,
   toolbarHost,
@@ -177,6 +203,8 @@ export const RightDock = memo(function RightDock({
   activeTab,
   openTabRequest,
   workdir,
+  projectId,
+  repositories,
   lang,
   botId,
   onBotUpdated,
@@ -188,9 +216,14 @@ export const RightDock = memo(function RightDock({
   treeExpanded,
   revealRequest,
   previewRequest,
+  sideAskRequest = null,
+  onSideAskRequestHandled,
+  sideAskProviderId = '',
+  sideAskModel = '',
   subagent,
   onBackFromSubagent,
   onOpenConversation,
+  onSendPrompt,
   onToggleTab,
   onOpenTabRequestHandled,
   onWidthChange,
@@ -200,6 +233,14 @@ export const RightDock = memo(function RightDock({
   onRevealInTree,
 }: RightDockProps) {
   const t = i18n[lang]
+  const prefs = useProjectDevelopment(projectId)
+  const repository = repositories?.selected || workdir
+  const suggestedUrl = useTerminalPreviewUrl(repository, conversationId)
+  const originRevision = environmentView().revision
+  const scope = JSON.stringify([originRevision, projectId, conversationId, workdir, repository])
+  const [action, setAction] = useState<{ scope: string; originRevision: number; id: string; name: string; command: string; workdir: string } | null>(null)
+  if (action && action.scope !== scope) setAction(null)
+  const consumeAction = useCallback((id: string) => setAction(current => current?.id === id ? null : current), [])
   const shellRef = useRef<HTMLElement>(null)
   const dragStateRef = useRef<{ startX: number; startWidth: number; width: number; raf: number } | null>(null)
   const stopResizeRef = useRef<(() => void) | null>(null)
@@ -260,9 +301,11 @@ export const RightDock = memo(function RightDock({
     [width, onWidthChange, toolbarHost],
   )
 
+  const local = isEmbeddedDock()
   const dockEntries = useMemo(
-    () => (botId ? [...BOT_DOCK_ENTRIES, ...BASE_DOCK_ENTRIES] : BASE_DOCK_ENTRIES),
-    [botId],
+    () => (botId ? [...BOT_DOCK_ENTRIES, ...BASE_DOCK_ENTRIES] : [...BASE_DOCK_ENTRIES])
+      .filter(entry => local || entry.tab !== 'devices'),
+    [botId, local],
   )
 
   // 启动页：没有已打开面板，或点了 + 时显示；此时所有面板都不算活动。
@@ -278,12 +321,12 @@ export const RightDock = memo(function RightDock({
     lastSeededBotIdRef.current = botId
     setOpenTabs((prev) => {
       const next = [...prev]
-      for (const tab of ['bot_items', 'bot_memory', 'bot_settings'] as const) {
+      for (const tab of ['bot_items', 'bot_pages', 'bot_memory', 'bot_settings'] as const) {
         if (!next.includes(tab)) next.unshift(tab)
       }
-      // 保持顺序：事项 -> 记忆 -> 设置 在最前
-      const botOrder: DockTab[] = ['bot_items', 'bot_memory', 'bot_settings']
-      const rest = next.filter((t) => !botOrder.includes(t))
+      // 保持顺序：事项 -> 看板 -> 记忆 -> 设置 在最前；切入 Bot 页面时不默认展示旁路提问
+      const botOrder: DockTab[] = ['bot_items', 'bot_pages', 'bot_memory', 'bot_settings']
+      const rest = next.filter((t) => !botOrder.includes(t) && t !== 'side_ask')
       return [...botOrder, ...rest]
     })
     setLauncher(false)
@@ -292,7 +335,7 @@ export const RightDock = memo(function RightDock({
     }
   }, [activeTab, botId, onToggleTab])
 
-  const visibleOpenTabs = openTabs.filter((tab) => Boolean(botId) || !tab.startsWith('bot_'))
+  const visibleOpenTabs = openTabs.filter(tab => (local || tab !== 'devices') && (botId || !tab.startsWith('bot_')))
   const effectiveActiveTab: DockTab =
     !botId && activeTab.startsWith('bot_')
       ? (visibleOpenTabs[visibleOpenTabs.length - 1] ?? 'files')
@@ -300,7 +343,7 @@ export const RightDock = memo(function RightDock({
         ? 'bot_items'
         : activeTab
   const showLauncher = !botId && (launcher || visibleOpenTabs.length === 0)
-  const shown = showLauncher ? null : effectiveActiveTab
+  const shown = showLauncher ? null : !local && effectiveActiveTab === 'devices' ? 'files' : effectiveActiveTab
   const filesActive = open && shown === 'files'
   const gitActive = open && shown === 'git'
   const pullsActive = open && shown === 'pulls'
@@ -494,6 +537,15 @@ export const RightDock = memo(function RightDock({
               onOpenSettings={() => chooseEntry('bot_settings')}
             />
           </div>
+          <div className="flex min-h-0 flex-1 flex-col" hidden={shown !== 'bot_pages'}>
+            <BotPagesPanel
+              key={botId}
+              botId={botId}
+              active={open && shown === 'bot_pages'}
+              lang={lang}
+              onSendPrompt={onSendPrompt}
+            />
+          </div>
           <div className="flex min-h-0 flex-1 flex-col" hidden={shown !== 'bot_memory'}>
             <BotSoulMemoryPanel
               botId={botId}
@@ -524,6 +576,12 @@ export const RightDock = memo(function RightDock({
         </>
       )}
 
+      {projectId && workdir && (filesActive || gitActive || pullsActive || terminalActive) &&
+        <ProjectToolbar key={scope} files={filesActive} projectId={projectId} root={workdir} repositories={repositories}
+          prefs={prefs} pending={Boolean(action)} zh={lang === 'zh'} onRun={(name, command) => {
+            setAction({ scope, originRevision, id: crypto.randomUUID(), name, command, workdir: repository })
+            chooseEntry('terminal')
+          }} />}
       {/* 文件 / Git / PR / 终端保留面板；后台任务仅在任务页可见时读取。 */}
       <div className="flex min-h-0 flex-1 flex-col" hidden={shown !== 'files'}>
         <FileTreePanel
@@ -541,14 +599,16 @@ export const RightDock = memo(function RightDock({
         />
       </div>
       <div className="flex min-h-0 flex-1 flex-col" hidden={shown !== 'git'}>
-        <GitPanel workdir={workdir} active={gitActive} lang={lang} onRevealInTree={onRevealInTree} />
+        <GitPanel key={repository} workdir={repository} active={gitActive} lang={lang}
+          onRevealInTree={path => onRevealInTree(repository === workdir ? path : repositoryLabel(workdir, repository).replace(/\\/g, '/') + '/' + path)} />
       </div>
       <div className="flex min-h-0 flex-1 flex-col" hidden={shown !== 'pulls'}>
-        <PullRequestsPanel workdir={workdir} conversationId={conversationId} active={pullsActive} lang={lang} />
+        <PullRequestsPanel key={repository} allowCiBot={!botId} workdir={repository} conversationId={conversationId} active={pullsActive} lang={lang} />
       </div>
       <div className="flex min-h-0 flex-1 flex-col" hidden={shown !== 'terminal'}>
         {terminalMounted && TerminalPanel && (
-          <TerminalPanel workdir={workdir} active={terminalActive} lang={lang} />
+          <TerminalPanel workdir={repository} active={terminalActive} lang={lang} conversationId={conversationId}
+            pendingAction={action?.scope === scope ? action : null} onActionStarted={consumeAction} />
         )}
       </div>
       <div data-task-scroll className="flex min-h-0 flex-1 flex-col overflow-y-auto custom-scrollbar" hidden={shown !== 'tasks'}>
@@ -562,8 +622,21 @@ export const RightDock = memo(function RightDock({
           onOpenConversation={onOpenConversation}
         />}
       </div>
+      {open && shown === 'side_ask' && (
+        <SideAskPanel
+          draftScope={JSON.stringify([projectId, workdir])}
+          active={open && shown === 'side_ask'}
+          lang={lang}
+          conversationId={conversationId}
+          defaultProviderId={sideAskProviderId}
+          defaultModel={sideAskModel}
+          request={sideAskRequest}
+          onRequestHandled={onSideAskRequestHandled}
+          onBack={botId ? () => chooseEntry('bot_items') : undefined}
+        />
+      )}
       {open && shown === 'devices' && <DevicePanel conversationId={conversationId} lang={lang} />}
-      {open && shown === 'preview' && <PreviewPanel conversationId={conversationId} lang={lang} />}
+      {open && shown === 'preview' && <PreviewPanel conversationId={conversationId} lang={lang} workdir={repository} previewUrl={prefs?.previewUrl || suggestedUrl} />}
     </aside>
   )
-})
+}

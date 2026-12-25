@@ -559,7 +559,19 @@ pub fn drain_stderr(child: &mut AgentChild) -> tokio::task::JoinHandle<String> {
 pub fn spawn_stderr_tail(stderr: Option<AgentStderr>) -> tokio::task::JoinHandle<String> {
     tokio::spawn(async move {
         match stderr {
-            Some(stderr) => accumulate_tail(stderr, STDERR_CAP_CHARS).await,
+            Some(stderr) => accumulate_tail(stderr, STDERR_CAP_CHARS, None).await,
+            None => String::new(),
+        }
+    })
+}
+
+pub(crate) fn spawn_live_stderr_tail(
+    stderr: Option<AgentStderr>,
+    tail: std::sync::Arc<parking_lot::Mutex<String>>,
+) -> tokio::task::JoinHandle<String> {
+    tokio::spawn(async move {
+        match stderr {
+            Some(stderr) => accumulate_tail(stderr, STDERR_CAP_CHARS, Some(&tail)).await,
             None => String::new(),
         }
     })
@@ -590,19 +602,62 @@ pub async fn join_stderr_tail(
     }
 }
 
+/// Redact credentials before diagnostics leave the external-agent runtime.
+pub(crate) fn redact_stderr_secrets(raw: &str) -> String {
+    static SECRETS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r#"(?i)"#,
+            r#"https?://(?:accounts\.google\.com/[^\s<>"']*|[^\s<>"']*(?:/pair\#|device[-_/]?(?:auth|login|verify)|[?&](?:token|access_token|user_code|code|state)=)[^\s<>"']*)"#,
+            r#"|\bauthorization["']?[ \t]*:[ \t]*["']?bearer[ \t]+[^\s"',;}\]]+"#,
+            r#"|\bbearer[ \t]+[a-z0-9._~-]{16,}"#,
+            r#"|\bauthorization["']?[ \t]*:[ \t]*["']?basic[ \t]+[a-z0-9+/=]+"#,
+            r#"|\bx-api-key["']?[ \t]*:[ \t]*["']?[^\s"',;}\]]+"#,
+            r#"|\b(?:sk-|ghp_|xox[baprs]-)[a-z0-9_-]+"#,
+            r#"|\bAIza[0-9a-z_-]{20,}\b|\bgithub_pat_[0-9a-z_]+|\bgh[os]_[0-9a-z]+"#,
+            r#"|\b[a-z0-9_]*_API_KEY=[^\s]+"#,
+        )).expect("valid stderr credential patterns")
+    });
+    let validation_url = super::errors::validation_url_in_text(raw);
+    SECRETS
+        .replace_all(raw, |matched: &regex::Captures<'_>| {
+            let value = matched.get(0).expect("complete match").as_str();
+            if validation_url == Some(value.trim_end_matches('.')) {
+                value.to_owned()
+            } else {
+                "[redacted]".to_owned()
+            }
+        })
+        .into_owned()
+}
+
+pub(super) fn redact_stderr_diagnostic(raw: &str) -> String {
+    let sanitized = crate::utils::strip_control_chars(raw);
+    match super::errors::validation_url_in_text(&sanitized) {
+        Some(url) => redact_stderr_secrets(&sanitized.replace(url, "[redacted]")),
+        None => redact_stderr_secrets(&sanitized),
+    }
+}
+
 /// Append a drained stderr tail to an error message when non-empty (for R2 diagnostics).
 pub fn fold_stderr(msg: String, stderr_tail: &str) -> String {
     if stderr_tail.trim().is_empty() {
         msg
     } else {
-        format!("{msg}\nstderr: {}", stderr_tail.trim())
+        format!(
+            "{msg}\nstderr: {}",
+            redact_stderr_secrets(stderr_tail.trim())
+        )
     }
 }
 
 /// Read lines from `reader` until EOF, keeping only the last `cap` characters (char-boundary safe).
 /// Blank lines are dropped. Extracted from the drain tasks so the ring-buffer bound is unit-testable
 /// without spawning a real process.
-async fn accumulate_tail<R: AsyncRead + Unpin>(reader: R, cap: usize) -> String {
+async fn accumulate_tail<R: AsyncRead + Unpin>(
+    reader: R,
+    cap: usize,
+    live: Option<&parking_lot::Mutex<String>>,
+) -> String {
     let mut lines = BufReader::new(reader).lines();
     let mut out = String::new();
     loop {
@@ -619,12 +674,22 @@ async fn accumulate_tail<R: AsyncRead + Unpin>(reader: R, cap: usize) -> String 
         if line.trim().is_empty() {
             continue;
         }
+        let line = redact_stderr_secrets(&line);
         if !out.is_empty() {
             out.push('\n');
         }
         out.push_str(&line);
         if out.chars().count() > cap {
             out = tail_chars(&out, cap);
+        }
+        if let Some(live) = live {
+            let mut live = live.lock();
+            if !live.is_empty() {
+                live.push('\n');
+            }
+            live.push_str(&line);
+            let start = live.ceil_char_boundary(live.len().saturating_sub(4096));
+            live.drain(..start);
         }
     }
     out
@@ -1034,11 +1099,16 @@ fn stream_json_user_content(
     prompt: &str,
     images: &[crate::external_agents::attachments::ImageBlock],
 ) -> serde_json::Value {
-    if prompt.trim_start().starts_with('/') {
-        serde_json::Value::String(prompt.to_string())
-    } else {
-        // Anthropic content array: text block first, then a base64 image block per attached image.
-        let mut content = vec![serde_json::json!({ "type": "text", "text": prompt })];
+    if images.is_empty() {
+        return serde_json::Value::String(prompt.to_string());
+    }
+    let slash = prompt.trim_start().starts_with('/');
+    let text = serde_json::json!({ "type": "text", "text": prompt });
+    let mut content = Vec::with_capacity(images.len() + 1);
+    if !slash {
+        content.push(text.clone());
+    }
+    {
         for img in images {
             content.push(serde_json::json!({
                 "type": "image",
@@ -1049,8 +1119,11 @@ fn stream_json_user_content(
                 },
             }));
         }
-        serde_json::Value::Array(content)
     }
+    if slash {
+        content.push(text);
+    }
+    serde_json::Value::Array(content)
 }
 
 pub fn parse_json_line(line: &str) -> Option<serde_json::Value> {
@@ -1449,10 +1522,7 @@ mod tests {
         let slash = stream_json_user_content("/compact", &[]);
         assert_eq!(slash, serde_json::json!("/compact"));
         let text = stream_json_user_content("hello", &[]);
-        assert_eq!(
-            text,
-            serde_json::json!([{ "type": "text", "text": "hello" }])
-        );
+        assert_eq!(text, serde_json::json!("hello"));
     }
 
     #[test]
@@ -1475,14 +1545,55 @@ mod tests {
     }
 
     #[test]
-    fn stream_json_slash_ignores_images() {
+    fn stream_json_slash_puts_prompt_after_images() {
         let img = crate::external_agents::attachments::ImageBlock {
             data_base64: "AAAA".to_string(),
             mime: "image/png".to_string(),
             path: std::path::PathBuf::from("/tmp/a.png"),
         };
         let content = stream_json_user_content("/compact", std::slice::from_ref(&img));
-        assert_eq!(content, serde_json::json!("/compact"));
+        assert_eq!(content[0]["type"], "image");
+        assert_eq!(content[0]["source"]["data"], "AAAA");
+        assert_eq!(
+            content[1],
+            serde_json::json!({"type":"text","text":"/compact"})
+        );
+    }
+
+    #[test]
+    fn batch_a_stderr_errors_redact_credentials_and_keep_diagnostics() {
+        let stderr = concat!(
+            "HTTP 403\nAuthorization: Bearer test.token\n",
+            "Authorization: Basic dGVzdA==\nx-api-key: opaque-test-key\n",
+            "sk-testsecret ghp_testsecret xoxb-testsecret\n",
+            "https://example.invalid/oauth/authorize?code=abc\n",
+            "https://example.invalid/device/verify\n",
+            "https://example.invalid/pair#secret https://accounts.google.com/verify/secret\n",
+            "AIza12345678901234567890 github_pat_example gho_example ghs_example KIMI_API_KEY=example\n",
+            "bearer token expired\n",
+            "docs https://docs.anthropic.com/en/docs/oauth"
+        );
+        let message = fold_stderr("request failed".into(), stderr);
+        for secret in [
+            "test.token",
+            "dGVzdA==",
+            "opaque-test-key",
+            "testsecret",
+            "code=abc",
+            "/device/verify",
+            "/pair#secret",
+            "accounts.google.com",
+            "AIza12345678901234567890",
+            "github_pat_example",
+            "gho_example",
+            "ghs_example",
+            "KIMI_API_KEY=example",
+        ] {
+            assert!(!message.contains(secret), "{message}");
+        }
+        assert!(message.contains("HTTP 403"));
+        assert!(message.contains("https://docs.anthropic.com/en/docs/oauth"));
+        assert!(message.contains("bearer token expired"));
     }
 
     #[tokio::test]
@@ -1493,7 +1604,7 @@ mod tests {
         for i in 0..200 {
             input.push_str(&format!("line{i}\n"));
         }
-        let tail = accumulate_tail(input.as_bytes(), 8).await;
+        let tail = accumulate_tail(input.as_bytes(), 8, None).await;
         assert!(
             tail.chars().count() <= 8,
             "tail should be capped, got {tail:?}"
@@ -1506,7 +1617,7 @@ mod tests {
 
     #[tokio::test]
     async fn accumulate_tail_drops_blank_lines() {
-        let tail = accumulate_tail("\n\nhello\n\nworld\n".as_bytes(), 8192).await;
+        let tail = accumulate_tail("\n\nhello\n\nworld\n".as_bytes(), 8192, None).await;
         assert_eq!(tail, "hello\nworld");
     }
 
@@ -1701,6 +1812,9 @@ mod probe_tests {
     /// （单测 `probe_*` 只覆盖单个候选的判定，覆盖不到这个遍历行为。）
     #[tokio::test]
     async fn which_all_returns_every_candidate_not_just_the_first() {
+        if !crate::external_agents::in_isolated_cli_test() {
+            return;
+        }
         let f = Fixtures::new("multi");
         // 造两个同名的 fake CLI，分别在两个目录里，都挂进 PATH。
         let dir_a = f.0.join("a");
@@ -1719,8 +1833,6 @@ mod probe_tests {
         );
 
         let found = which_all("kivio-fake-cli").await;
-        std::env::set_var("PATH", original);
-
         assert_eq!(
             found.len(),
             2,
@@ -1733,6 +1845,9 @@ mod probe_tests {
     /// 端到端：靠前的候选是坏 shim 时，`resolve_binary` 必须跳过它选后面那个好的。
     #[tokio::test]
     async fn resolve_binary_skips_a_broken_shim_for_the_working_one() {
+        if !crate::external_agents::in_isolated_cli_test() {
+            return;
+        }
         let f = Fixtures::new("shim");
         let bad_dir = f.0.join("bad");
         let good_dir = f.0.join("good");
@@ -1758,7 +1873,6 @@ mod probe_tests {
         def.fallback_bins = &[];
         let resolved = resolve_binary(&def).await;
 
-        std::env::set_var("PATH", original);
         let _ = std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755));
 
         assert_eq!(

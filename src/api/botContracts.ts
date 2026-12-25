@@ -1,5 +1,5 @@
 import type { AgentRuntimeConfig } from './externalCliSettings'
-import type { ScheduleRule } from './scheduledTaskContracts'
+import type { ScheduleRule, ScheduledTaskPrecheck } from './scheduledTaskContracts'
 
 export interface BotConversationRef {
   id: string
@@ -181,6 +181,13 @@ export type BotAvatar =
   | { kind: 'emoji'; emoji: string }
   | { kind: 'image'; dataUrl: string }
 
+// Paths and blob URLs on a different device are not local resources.
+export function portableBotAvatar(value: unknown): BotAvatar {
+  const avatar = parseBotAvatarValue(value)
+  return avatar && (avatar.kind !== 'image' || avatar.dataUrl.startsWith('data:image/'))
+    ? avatar : { kind: 'mascot', id: 'seahorse' }
+}
+
 export function parseBotAvatarValue(value: unknown): BotAvatar | undefined {
   if (!value) return undefined
   if (typeof value === 'string') {
@@ -258,6 +265,89 @@ export interface BotConnectorSlot {
   requireApprovalForUnknown: boolean
 }
 
+export interface BotExclusiveSkill {
+  id: string
+  name: string
+  description: string
+  path: string
+}
+
+export type BotApprovalPolicyMode =
+  | 'inherit'
+  | 'auto'
+  | 'readonly_auto_sensitive_confirm'
+  | 'always_confirm'
+
+export interface BotToolPolicy {
+  approvalPolicy: BotApprovalPolicyMode
+  allowedTools: string[]
+}
+
+export const DEFAULT_BOT_TOOL_POLICY: BotToolPolicy = {
+  approvalPolicy: 'inherit',
+  allowedTools: [],
+}
+
+export interface BotUsageBucket {
+  inputTokens: number
+  cachedInputTokens: number
+  outputTokens: number
+  totalTokens: number
+  costUsd: number
+  requestCount: number
+  cacheHitRate: number | null
+}
+
+export interface BotUsageReport {
+  botId: string
+  days: number
+  total: BotUsageBucket
+  scheduled: BotUsageBucket
+  interactive: BotUsageBucket
+  routineRunsTotal: number
+  routineRunsFailed: number
+  routineRunsSilent: number
+}
+
+export interface VaultSecretMeta {
+  id: string
+  name: string
+  description: string
+  maskedPreview: string
+  allowedBotIds: string[]
+  createdAt: number
+  updatedAt: number
+}
+
+export interface VaultSecretUpsertInput {
+  id?: string | null
+  name: string
+  value?: string | null
+  description?: string | null
+  allowedBotIds: string[]
+}
+
+export interface BotPageSummary {
+  id: string
+  botId: string
+  slug: string
+  title: string
+  height: number
+  revision: number
+  sourceConversationId?: string | null
+  updatedAt: number
+}
+
+export interface BotPagePreview {
+  id: string
+  url: string
+  slug: string
+  title: string
+  height: number
+  revision: number
+  updatedAt: number
+}
+
 export interface BotSummary {
   id: string
   slug: string
@@ -267,17 +357,21 @@ export interface BotSummary {
   homeConversationId?: string | null
   runtime: BotRuntimeSelection
   inheritGlobalL1: boolean
+  knowledgeBaseIds?: string[]
   paused: boolean
   firstRun: boolean
   templateId?: string | null
   tidyUp: BotTidyUpConfig
   itemsStaleDays: number
   itemsSeenEventId: number
+  toolPolicy?: BotToolPolicy | null
   connector?: BotConnectorSlot | null
   sortOrder: number
   createdAt: number
   updatedAt: number
   homePath: string
+  skillsPath?: string
+  exclusiveSkills?: BotExclusiveSkill[]
   soulSummary?: string | null
   soulSignature?: string
   memorySignature?: string
@@ -367,6 +461,7 @@ export interface BotCreateInput {
   color?: string | null
   runtime?: BotRuntimeSelection | null
   inheritGlobalL1?: boolean
+  knowledgeBaseIds?: string[] | null
   templateId?: string | null
   selectedSkills?: string[] | null
   includeSchedules?: boolean
@@ -378,9 +473,11 @@ export interface BotUpdateInput {
   color?: string
   runtime?: BotRuntimeSelection
   inheritGlobalL1?: boolean
+  knowledgeBaseIds?: string[]
   paused?: boolean
   tidyUp?: BotTidyUpConfig
   itemsStaleDays?: number
+  toolPolicy?: BotToolPolicy
   connector?: BotConnectorSlot | null
 }
 
@@ -399,6 +496,7 @@ export interface BotTemplateSchedule {
   whatLabel: string
   schedule: ScheduleRule
   prompt: string
+  precheck?: ScheduledTaskPrecheck | null
 }
 
 export interface BotTemplate {

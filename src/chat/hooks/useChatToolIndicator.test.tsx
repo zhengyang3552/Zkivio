@@ -229,3 +229,31 @@ describe('useChatToolIndicator: writes', () => {
     expect(onSettingsChange).not.toHaveBeenCalled()
   })
 })
+
+it('changes a project approval override without weakening the global default or another project', async () => {
+  settings.chatTools.approvalPolicy = 'always_confirm'
+  settings.chatTools.projectApprovalPolicies = { shop: 'auto', backoffice: 'always_confirm' }
+  const { result, rerender } = renderHook((projectId: string | null) =>
+    useChatToolIndicator({ onSettingsChange: vi.fn(), projectId }), { initialProps: 'shop' as string | null })
+  await act(async () => result.current.refresh())
+  expect(result.current.approvalPolicy).toBe('auto')
+  await act(async () => result.current.setApprovalPolicy('readonly_auto_sensitive_confirm'))
+  expect(settings.chatTools.projectApprovalPolicies).toEqual({
+    shop: 'readonly_auto_sensitive_confirm', backoffice: 'always_confirm',
+  })
+  rerender(null)
+  expect(result.current.approvalPolicy).toBe('always_confirm')
+  expect(settings.chatTools.approvalPolicy).toBe('always_confirm')
+})
+
+it('retains the last readable policy and scopes the first override even when refresh fails', async () => {
+  settings.chatTools.approvalPolicy = 'always_confirm'
+  const { result } = renderHook(() => useChatToolIndicator({ onSettingsChange: vi.fn(), projectId: 'shop' }))
+  await act(async () => result.current.refresh())
+  mockGet.mockRejectedValueOnce(new Error('offline'))
+  await act(async () => result.current.refresh())
+  expect(result.current.approvalPolicy).toBe('always_confirm')
+  await act(async () => result.current.setApprovalPolicy('auto'))
+  expect(settings.chatTools.approvalPolicy).toBe('always_confirm')
+  expect(settings.chatTools.projectApprovalPolicies).toEqual({ shop: 'auto' })
+})

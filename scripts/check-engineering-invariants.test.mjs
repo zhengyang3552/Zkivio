@@ -5,8 +5,10 @@ import path from 'node:path'
 import test from 'node:test'
 import {
   checkAppStateEncapsulation,
+  checkChatExecutionOwnership,
   checkCssInvariants,
   checkMarkdownLinks,
+  checkNoNewKeyringUsage,
   checkTsMotionAndScrollbarInvariants,
   validateCommitMessage,
 } from './check-engineering-invariants.mjs'
@@ -53,7 +55,7 @@ test('rejects transition-all and hardcoded duration-N in TSX', () => {
   assert.deepEqual(issues.map((i) => i.kind).sort(), ['motion_hardcoded_duration', 'motion_transition_all'])
 })
 
-test('rejects public Mutex/RwLock/Atomic/Map fields on AppState', () => {
+test('rejects public Mutex/RwLock/Atomic/Map fields on AppState and sibling managed states', () => {
   const root = makeTempWorkspace({
     'src-tauri/src/state.rs': [
       'pub struct AppState {',
@@ -61,10 +63,18 @@ test('rejects public Mutex/RwLock/Atomic/Map fields on AppState', () => {
       '    pub leaked_lock: std::sync::Mutex<Vec<String>>,',
       '}',
     ].join('\n'),
+    'src-tauri/src/im/mod.rs': [
+      'pub struct ImGateway {',
+      '    pub leaked_map: std::collections::HashMap<String, String>,',
+      '}',
+    ].join('\n'),
   })
   const issues = checkAppStateEncapsulation(root)
-  assert.equal(issues.length, 1)
-  assert.equal(issues[0].kind, 'app_state_public_primitive')
+  assert.equal(issues.length, 2)
+  assert.deepEqual(
+    issues.map((i) => i.file).sort(),
+    ['src-tauri/src/im/mod.rs', 'src-tauri/src/state.rs'],
+  )
 })
 
 test('checks relative markdown links', () => {
@@ -77,10 +87,37 @@ test('checks relative markdown links', () => {
   assert.equal(issues[0].kind, 'broken_markdown_link')
 })
 
+test('rejects new OS keyring usage outside legacy provider_oauth migration', () => {
+  const root = makeTempWorkspace({
+    'src-tauri/src/provider_oauth.rs': 'fn legacy() { let _ = keyring::Entry::new("svc", "id"); }\n',
+    'src-tauri/src/im/good.rs': '// never use keyring::Entry here\npub fn ok() {}\n',
+    'src-tauri/src/im/bad.rs': 'pub fn save() { let _ = keyring::Entry::new("svc", "id"); }\n',
+    'crates/kivio-agent-sdk/src/bad.rs': 'use keyring::Entry;\n',
+  })
+  const issues = checkNoNewKeyringUsage(root)
+  assert.equal(issues.length, 2)
+  assert.deepEqual(
+    issues.map((i) => i.file).sort(),
+    ['crates/kivio-agent-sdk/src/bad.rs', 'src-tauri/src/im/bad.rs'],
+  )
+})
+
 test('validates commit subject format and external-project mimicry ban', () => {
   assert.deepEqual(validateCommitMessage('feat(chat): preserve scroll anchor when collapsing tool cluster'), [])
   assert.deepEqual(validateCommitMessage('fix(agent): retry Pi CLI reconnect on broken pipe'), [])
   assert.equal(validateCommitMessage('updated chat stuff').length, 1)
   assert.equal(validateCommitMessage('feat(chat): modeled on T3 Code sidebar layout').length, 1)
   assert.equal(validateCommitMessage('refactor(agent): 对齐 OMP 的子代理生命周期').length, 1)
+})
+
+test('CLI adapters may stream progress but Chat owns lifecycle and message commits', () => {
+  const root = makeTempWorkspace({
+    'src-tauri/src/external_agents/run.rs': 'emit_run_event(); // finish_run is owned by Chat\n',
+    'src-tauri/src/external_agents/session/example.rs': 'use crate::chat::protocol::finish_run;\npush_assistant_message();',
+    'src-tauri/src/external_agents/run_regression_tests.rs': 'register_run();',
+    'src-tauri/src/chat/commands/reply.rs': 'ChatReplyGuard::admit();',
+  })
+  const issues = checkChatExecutionOwnership(root)
+  assert.deepEqual(issues.map(({ line }) => line), [1, 2])
+  assert.ok(issues.every(({ kind, file }) => kind === 'chat_turn_ownership' && file.endsWith('session/example.rs')))
 })

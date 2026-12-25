@@ -1,0 +1,24 @@
+handle_path /plugin-market/v1/* {
+	root * /var/lib/kivio-plugin-market/v1
+	@archive path_regexp ^/archives/[0-9a-f]{64}\.zip$
+	handle @archive {
+		header Cache-Control "public, max-age=31536000, immutable"
+		file_server
+	}
+	@icon path_regexp ^/icons/[0-9a-f]{64}\.(png|svg)$
+	handle @icon {
+		header {
+			Cache-Control "public, max-age=31536000, immutable"
+			Content-Security-Policy "default-src 'none'; sandbox; frame-ancestors 'none'"
+			X-Content-Type-Options "nosniff"
+		}
+		file_server
+	}
+	@marketJSON path /index.json /catalog.json
+	handle @marketJSON {
+		header Cache-Control "no-cache"
+		header X-Content-Type-Options "nosniff"
+		file_server
+	}
+	respond 404
+}

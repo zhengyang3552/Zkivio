@@ -63,7 +63,7 @@ pub async fn fetch_web(
     config: &LensWebSearchConfig,
     url: &str,
     retry_attempts: usize,
-    app: Option<&tauri::AppHandle>,
+    app: Option<&crate::host::AppHandle>,
 ) -> Result<WebFetchPage, String> {
     let url = url.trim();
     if url.is_empty() {
@@ -589,7 +589,7 @@ async fn fetch_tinyfish_mcp(
     state: &AppState,
     config: &LensWebSearchConfig,
     url: &str,
-    app: Option<&tauri::AppHandle>,
+    app: Option<&crate::host::AppHandle>,
 ) -> Result<WebFetchPage, String> {
     let base = normalized_base_url(&config.tinyfish_mcp_url, "https://agent.tinyfish.ai/mcp");
     if base.is_empty() {

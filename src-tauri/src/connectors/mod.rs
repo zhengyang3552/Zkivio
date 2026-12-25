@@ -3,15 +3,20 @@
 //! Token 连接沿用设置保存入口；OAuth 在这里负责发现、已注册应用 / DCR、
 //! PKCE、浏览器回调与 token 刷新。没有自动注册的服务须提供自己的应用身份。
 
+#[cfg(any(feature = "desktop", test))]
 mod github_device;
 pub mod oauth;
 
 use std::{collections::HashMap, sync::Mutex};
+#[cfg(feature = "desktop")]
 use tauri::{AppHandle, State};
+#[cfg(feature = "desktop")]
 use tauri_plugin_shell::ShellExt;
 use tokio::sync::watch;
 
+#[cfg(feature = "desktop")]
 use crate::settings::ChatMcpServer;
+#[cfg(feature = "desktop")]
 use crate::state::AppState;
 
 /// One authorization per initiating window. Dropping an operation removes its handle.
@@ -71,6 +76,7 @@ impl Drop for OAuthFlow<'_> {
     }
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub fn connector_oauth_cancel(
     window: tauri::WebviewWindow,
@@ -82,6 +88,7 @@ pub fn connector_oauth_cancel(
 
 /// 内置 OAuth 连接器目录：catalog_id → (展示名, MCP resource URL)。
 /// 与前端 `connectorCatalog.ts` 中 authKind:'oauth' 的项保持一致。
+#[cfg(any(feature = "desktop", test))]
 fn builtin_oauth_url(catalog_id: &str) -> Option<(&'static str, &'static str)> {
     match catalog_id {
         "notion" => Some(("Notion", "https://mcp.notion.com/mcp")),
@@ -97,6 +104,7 @@ fn builtin_oauth_url(catalog_id: &str) -> Option<(&'static str, &'static str)> {
 ///
 /// 不直接写 settings——返回给前端，由前端合并进 `chat_tools.servers` 并保存
 /// （沿用既有「前端改 settings → save_settings」模式）。
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn connector_oauth_connect(
     app: AppHandle,
@@ -169,6 +177,7 @@ pub async fn connector_oauth_connect(
 }
 
 /// 与前端 `slugify` 对齐：转小写、非字母数字折叠为连字符、去首尾连字符；空则 "custom"。
+#[cfg(any(feature = "desktop", test))]
 fn slugify(name: &str) -> String {
     let mut slug = String::new();
     let mut prev_dash = false;

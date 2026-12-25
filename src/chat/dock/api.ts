@@ -1,7 +1,7 @@
 // Right Dock API 调用封装。模式镜像 src/chat/api.ts：
 // Tauri 运行时走 invoke，纯浏览器（npm run dev:ui）返回空树 / not_repo mock，保证预览不炸。
-import { invoke } from '@tauri-apps/api/core'
-import { listen } from '@tauri-apps/api/event'
+import { environmentView } from '../../api/environmentView'
+import { invokeEntity as invoke, listen } from '../../api/environmentIpc'
 import { api } from '../../api/tauri'
 import { isTauriRuntime } from '../utils'
 import {
@@ -71,6 +71,12 @@ const MAX_COMMIT_DIFFS = 24
 const MAX_DIFF_CHARS = 384 * 1024
 
 export const dockApi = {
+  async projectRepositories(workdir: string): Promise<string[]> {
+    if (!isTauriRuntime()) return []
+    const paths = await invoke<unknown>('dock_project_repositories', { workdir })
+    return Array.isArray(paths) ? paths.filter((path): path is string => typeof path === 'string') : []
+  },
+
   async projectIcon(workdir: string): Promise<string | null> {
     if (!isTauriRuntime()) return null
     return invoke<string | null>('dock_project_icon', { workdir })
@@ -162,28 +168,6 @@ export const dockApi = {
     await invoke('dock_workspace_watch_set', { workdirs })
   },
 
-  // ---- 终端面板（PTY 会话）----
-
-  async terminalCreate(workdir: string, cols: number, rows: number): Promise<{ sessionId: string }> {
-    if (!isTauriRuntime()) throw new Error('Terminal requires the desktop app')
-    return invoke<{ sessionId: string }>('dock_terminal_create', { workdir, cols, rows })
-  },
-
-  async terminalWrite(sessionId: string, data: string): Promise<void> {
-    if (!isTauriRuntime()) return
-    await invoke('dock_terminal_write', { sessionId, data })
-  },
-
-  async terminalResize(sessionId: string, cols: number, rows: number): Promise<void> {
-    if (!isTauriRuntime()) return
-    await invoke('dock_terminal_resize', { sessionId, cols, rows })
-  },
-
-  async terminalClose(sessionId: string): Promise<void> {
-    if (!isTauriRuntime()) return
-    await invoke('dock_terminal_close', { sessionId })
-  },
-
   async gitStatus(workdir: string): Promise<GitRepoState> {
     if (!isTauriRuntime()) return MOCK_NOT_REPO
     const raw = await invoke('dock_git_status', { workdir })
@@ -216,7 +200,7 @@ export const dockApi = {
     const read = () => invoke('dock_git_commit_diff', { workdir, commit, path: path ?? null }).then(normalizeGitDiffResult)
     if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)) return read()
 
-    const key = JSON.stringify([workdir, commit, path])
+    const key = JSON.stringify([environmentView().environmentId, workdir, commit, path])
     const hit = commitDiffs.get(key)
     if (hit) {
       commitDiffs.delete(key)
@@ -337,9 +321,14 @@ export const dockApi = {
     return normalizePullRequestList(await invoke('dock_pr_list', { workdir, state, after: after ?? null }))
   },
 
-  async linkedPullRequests(conversationId: string): Promise<LinkedPullRequest[]> {
+  async watchPullRequest(workdir: string, conversationId: string, repository: string, number: number, watching: boolean, ciBotId?: string) {
+    const result = await invoke<{ watching: boolean }>('dock_pr_watch', { workdir, conversationId, repository, number, watching, ciBotId: ciBotId ?? null })
+    return result.watching
+  },
+
+  async linkedPullRequests(conversationId: string, workdir?: string): Promise<LinkedPullRequest[]> {
     if (!isTauriRuntime()) return []
-    return normalizeLinkedPullRequests(await invoke('dock_pr_links', { conversationId }))
+    return normalizeLinkedPullRequests(await invoke('dock_pr_links', { conversationId, workdir: workdir || undefined }))
   },
 
   async onLinkedPullRequestsChanged(handler: (conversationId: string) => void): Promise<() => void> {

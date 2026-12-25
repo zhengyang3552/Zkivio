@@ -60,7 +60,7 @@ export function PluginContents({ packageId, marketplaceId, plugin, version, info
     <section className="kv-market-block"><h2>{text('信息', 'Information')}</h2>
       <dl className="kv-market-info">
         {details?.author && <><dt>{text('开发者', 'Developer')}</dt><dd>{details.author}</dd></>}
-        <dt>{text('版本', 'Version')}</dt><dd>{details?.version ?? version ?? '—'}</dd>
+        <dt>{text('版本', 'Version')}</dt><dd>{(bundledDetails ? version : details?.version ?? version) ?? '—'}</dd>
         {details?.license && <><dt>{text('许可证', 'License')}</dt><dd>{details.license}</dd></>}
         {homepage && <><dt>{text('网站', 'Website')}</dt><dd><Button variant="ghost" size="sm" onClick={() => void api.openExternal(homepage)}>{homepage}<ExternalLink size={13} /></Button></dd></>}
         {information}

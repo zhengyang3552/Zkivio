@@ -9,8 +9,8 @@ use std::{
     time::Duration,
 };
 
+use crate::host::{AppHandle, Emitter, State};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, State};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     sync::{mpsc, oneshot, watch},
@@ -68,12 +68,12 @@ impl Drop for CancelStart {
     }
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn voice_codex_reserve(service: State<'_, VoiceCodexService>) -> Result<String, String> {
     service.reserve()
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn voice_codex_start(
     app: AppHandle,
     service: State<'_, VoiceCodexService>,
@@ -91,7 +91,7 @@ pub(crate) async fn voice_codex_start(
         done: done_rx,
     };
     let service = service.inner().clone();
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         run_session(app, service, slot, controls, started, done).await;
     });
     result
@@ -101,7 +101,7 @@ pub(crate) async fn voice_codex_start(
     Ok(())
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn voice_codex_stop(
     service: State<'_, VoiceCodexService>,
     session_id: String,
@@ -109,7 +109,7 @@ pub(crate) async fn voice_codex_stop(
     service.stop(Some(&session_id)).await
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn voice_codex_mute(
     service: State<'_, VoiceCodexService>,
     session_id: String,

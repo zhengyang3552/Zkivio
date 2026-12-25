@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
+use crate::host::{AppHandle, State};
 use serde_json::Value;
-use tauri::{AppHandle, State};
 
 use crate::chat::agent_preparation as agent_prepare;
 use crate::chat::context_policy::{
@@ -24,7 +24,7 @@ use super::catalog::strip_transcripts_for_frontend;
 use super::image_content_part;
 use super::sanitization::{sanitize_api_message_for_model, sanitize_image_payloads_for_model};
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_get_context_stats(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -109,7 +109,7 @@ async fn persist_context_state(
     }
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_compress_context(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -151,15 +151,11 @@ pub(crate) async fn chat_compress_context(
             "conversation": conversation,
         }));
     }
-    let generation = state.chat_runtime().begin_generation(&conversation_id);
-    let run_id = format!("compact-{}", uuid::Uuid::new_v4());
-    let _generation_guard = super::reply_runtime::ChatReplyGuard::try_new(
-        state.inner(),
-        &conversation_id,
-        &run_id,
-        generation,
-    )
-    .ok_or(super::reply_runtime::CHAT_REPLY_BUSY_ERROR)?;
+    let reply =
+        super::reply_runtime::ChatReplyGuard::admit(state.inner(), &conversation_id, |_| {
+            format!("compact-{}", uuid::Uuid::new_v4())
+        })?;
+    let generation = reply.generation();
     // Reload after admission, then CAS the summary and retained messages as one update.
     conversation = load_conversation(&app, &conversation_id)?;
     let compacted = tokio::select! {
@@ -188,7 +184,7 @@ pub(crate) async fn chat_compress_context(
     .await
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_clear_context(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -411,6 +407,7 @@ pub(in crate::chat) fn apply_run_compaction(
             .iter()
             .any(|old| old.id == boundary.id)
         {
+            state.last_compressed_at = state.last_compressed_at.max(Some(boundary.created_at));
             state.compaction_boundaries.push(boundary);
             state.compression_count = state.compression_count.saturating_add(1);
             added = true;

@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::host::{AppHandle, Manager};
 use serde_json::Value;
-use tauri::{AppHandle, Manager};
 
 use super::{
     executor,
@@ -315,7 +315,7 @@ pub async fn kill(
 pub fn schedule_idle(app: &AppHandle, record: &AgentRecord) {
     let app = app.clone();
     let record = record.clone();
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         tokio::time::sleep(IDLE_TTL).await;
         let state = app.state::<AppState>();
         let current = state.sub_agents.registry.get(&record.root, &record.id);

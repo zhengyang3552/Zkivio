@@ -61,7 +61,7 @@ pub struct SavedAccount {
     plan_enabled: bool,
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn provider_oauth_chatgpt_accounts() -> Result<Vec<SavedAccount>, String> {
     saved_accounts(&credential_root()?)
 }
@@ -168,7 +168,7 @@ struct Attempt {
 
 impl Attempt {
     async fn open(
-        app: &tauri::AppHandle,
+        app: &crate::host::AppHandle,
         host: &str,
         registration: Option<&Registration>,
         client_id: String,
@@ -290,7 +290,7 @@ impl Attempt {
         mut self,
         mut listener: TcpListener,
         proxy_mode: ProviderProxyMode,
-        app: tauri::AppHandle,
+        app: crate::host::AppHandle,
         host: String,
         mut profile: LoginProfile,
     ) -> Result<OAuthConfig, String> {
@@ -445,7 +445,7 @@ impl LoginProfile {
 }
 
 pub(super) async fn start(
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
     credential_id: Option<String>,
     proxy_mode: ProviderProxyMode,
 ) -> Result<Login, String> {

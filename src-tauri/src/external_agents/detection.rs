@@ -1568,6 +1568,8 @@ fn parse_opencode_catalog(stdout: &str) -> Option<ProbeModelsOutput> {
         id: String,
         #[serde(rename = "providerID")]
         provider_id: String,
+        name: Option<String>,
+        limit: Option<serde_json::Value>,
         variants: Vec<Variant>,
     }
     #[derive(Deserialize)]
@@ -1606,10 +1608,22 @@ fn parse_opencode_catalog(stdout: &str) -> Option<ProbeModelsOutput> {
         }
         reasoning_by_model.insert(id.clone(), options);
         models.push(RuntimeModelOption {
-            label: id.clone(),
+            label: model
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .unwrap_or(&id)
+                .to_owned(),
             id,
             capabilities: None,
-            context_window_tokens: None,
+            context_window_tokens: model.limit.and_then(|limit| {
+                ["context", "input"].into_iter().find_map(|key| {
+                    u32::try_from(limit.get(key)?.as_u64()?)
+                        .ok()
+                        .filter(|size| *size > 0)
+                })
+            }),
         });
     }
     (models.len() > 1).then(|| probe_ok(models, None, None, Vec::new(), reasoning_by_model))
@@ -1929,11 +1943,24 @@ mod tests {
     fn opencode_catalog_preserves_model_specific_variants() {
         let probe = parse_opencode_catalog(r#"{"data":[
             {"providerID":"custom","id":"deep/model","variants":[{"id":"low"},{"id":"high"},{"id":"custom-budget"},{"id":"high"},{"id":""}]},
-            {"providerID":"other","id":"deep/model","variants":[{"id":"max"}]},
-            {"providerID":"custom","id":"plain","variants":[]},
+            {"providerID":"other","id":"deep/model","name":"Deep Model","limit":{"input":123456,"context":200000},"variants":[{"id":"max"}]},
+            {"providerID":"custom","id":"plain","limit":{"context":64000},"variants":[]},
             {"providerID":"custom","id":"deep/model","variants":[]}
         ]}"#).unwrap();
         assert_eq!(probe.models.len(), 4);
+        let model = probe
+            .models
+            .iter()
+            .find(|model| model.id == "other/deep/model")
+            .unwrap();
+        assert_eq!(model.label, "Deep Model");
+        assert_eq!(model.context_window_tokens, Some(200000));
+        let plain = probe
+            .models
+            .iter()
+            .find(|model| model.id == "custom/plain")
+            .unwrap();
+        assert_eq!(plain.context_window_tokens, Some(64000));
         let ids = |model: &str| {
             probe.reasoning_by_model[model]
                 .iter()
@@ -1947,6 +1974,17 @@ mod tests {
         assert_eq!(ids("other/deep/model"), ["default", "max"]);
         assert!(ids("custom/plain").is_empty());
         assert!(probe.reasoning_options.is_empty());
+    }
+
+    #[test]
+    fn opencode_catalog_keeps_models_with_non_integer_limits() {
+        let probe = parse_opencode_catalog(r#"{"data":[
+            {"providerID":"custom","id":"one","name":"  Example  ","limit":{"context":1.5,"input":64000},"variants":[]},
+            {"providerID":"custom","id":"two","limit":"unknown","variants":[]}
+        ]}"#).unwrap();
+        assert_eq!(probe.models[1].label, "Example");
+        assert_eq!(probe.models[1].context_window_tokens, Some(64000));
+        assert_eq!(probe.models[2].context_window_tokens, None);
     }
 
     #[test]

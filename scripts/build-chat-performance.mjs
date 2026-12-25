@@ -28,6 +28,7 @@ if (cssOverlay) {
 try {
   await build({
     root,
+    mode: 'chat-performance',
     plugins: [{
       name: 'chat-perf-baseline', enforce: 'pre',
       load(id) {

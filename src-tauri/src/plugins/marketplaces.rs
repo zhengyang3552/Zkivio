@@ -427,17 +427,17 @@ async fn add_or_refresh(
     }
     result
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn plugin_marketplaces_list() -> Result<Vec<Marketplace>, String> {
     let _guard = lock().lock().await;
     Ok(load(&storage()?)?.iter().map(summary).collect())
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn plugin_marketplaces_add(source: String) -> Result<Vec<Marketplace>, String> {
     let _guard = lock().lock().await;
     add_or_refresh(&storage()?, &source, None).await
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn plugin_marketplaces_refresh(id: String) -> Result<Vec<Marketplace>, String> {
     let _guard = lock().lock().await;
     let store = storage()?;
@@ -460,7 +460,7 @@ fn remove(store: &Path, id: &str) -> Result<Vec<Marketplace>, String> {
     }
     Ok(markets.iter().map(summary).collect())
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn plugin_marketplaces_remove(id: String) -> Result<Vec<Marketplace>, String> {
     let _guard = lock().lock().await;
     remove(&storage()?, &id)
@@ -496,7 +496,7 @@ async fn install(store: &Path, id: &str, plugin: &str) -> Result<Package, String
     )
     .await
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn plugin_marketplaces_install(id: String, plugin: String) -> Result<Package, String> {
     let _guard = lock().lock().await;
     install(&storage()?, &id, &plugin).await
@@ -528,7 +528,7 @@ async fn describe(
     packages::details::describe_source(&source, subdirectory.as_deref(), revision.as_deref(), entry)
         .await
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn plugin_marketplaces_describe(
     id: String,
     plugin: String,

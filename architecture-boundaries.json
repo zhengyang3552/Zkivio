@@ -7,6 +7,7 @@
       "paths": [
         "src/App.tsx",
         "src/main.tsx",
+        "src/RemoteWebGate.tsx",
         "src/browserDefaults.ts",
         "src/chat/Chat.tsx"
       ]
@@ -28,6 +29,14 @@
       "purpose": "Settings editing and related user flows",
       "paths": [
         "src/settings/**"
+      ]
+    },
+    {
+      "name": "environment-runtime",
+      "role": "feature",
+      "purpose": "Multi-environment connection runtime, state synchronization, and diagnostics",
+      "paths": [
+        "src/environment-runtime/**"
       ]
     },
     {

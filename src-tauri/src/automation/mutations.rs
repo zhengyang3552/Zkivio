@@ -1,6 +1,8 @@
 //! One write owner for automation storage and its runtime side effects.
 
-use tauri::{AppHandle, Emitter};
+use crate::host::AppHandle;
+#[cfg(feature = "desktop")]
+use crate::host::Emitter;
 
 use super::hotkeys::fingerprint as hotkey_fingerprint;
 use super::runner;
@@ -44,8 +46,11 @@ pub(super) fn set_enabled(app: &AppHandle, id: &str, enabled: bool) -> Result<Au
     Ok(saved)
 }
 
-fn refresh_hotkeys(app: &AppHandle) {
-    if let Err(err) = crate::shortcuts::register_hotkeys(app) {
-        let _ = app.emit("hotkey-warning", err);
+fn refresh_hotkeys(_app: &AppHandle) {
+    #[cfg(feature = "desktop")]
+    if let Ok(desktop) = _app.desktop() {
+        if let Err(err) = crate::shortcuts::register_hotkeys(desktop) {
+            let _ = _app.emit("hotkey-warning", err);
+        }
     }
 }

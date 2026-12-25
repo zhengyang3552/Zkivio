@@ -25,7 +25,7 @@ impl Default for Catalog {
 
 impl Catalog {
     pub fn discover(
-        app: &tauri::AppHandle,
+        app: &crate::host::AppHandle,
         conversation_id: &str,
         paths: &[String],
         cwd: Option<&std::path::Path>,
@@ -69,6 +69,39 @@ pub(crate) struct ResourceSessions {
 }
 
 impl ResourceSessions {
+    pub(crate) async fn skill_registry(
+        &self,
+        app: &crate::host::AppHandle,
+        conversation_id: &str,
+        scan_paths: &[String],
+        cwd: Option<&std::path::Path>,
+        reload: bool,
+    ) -> Result<std::sync::Arc<crate::skills::SkillRegistry>, String> {
+        Ok(self
+            .resource_catalog(app, conversation_id, scan_paths, cwd, reload)
+            .await?
+            .skills
+            .clone())
+    }
+
+    pub(crate) async fn resource_catalog(
+        &self,
+        app: &crate::host::AppHandle,
+        conversation_id: &str,
+        scan_paths: &[String],
+        cwd: Option<&std::path::Path>,
+        reload: bool,
+    ) -> Result<std::sync::Arc<Catalog>, String> {
+        let app = app.clone();
+        let paths = scan_paths.to_vec();
+        let cwd = cwd.map(std::path::Path::to_path_buf);
+        let id = conversation_id.to_owned();
+        self.load(conversation_id, reload, move || {
+            Catalog::discover(&app, &id, &paths, cwd.as_deref())
+        })
+        .await
+    }
+
     pub async fn load(
         &self,
         conversation_id: &str,
@@ -88,7 +121,7 @@ impl ResourceSessions {
                 return Ok(registry.clone());
             }
         }
-        let registry = tauri::async_runtime::spawn_blocking(discover)
+        let registry = crate::host::async_runtime::spawn_blocking(discover)
             .await
             .map_err(|e| format!("Resource discovery failed: {e}"))??;
         if reload && registry.skills.scan_failed {

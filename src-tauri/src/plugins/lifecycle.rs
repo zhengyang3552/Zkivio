@@ -6,7 +6,7 @@
 //! - **关闭**：Skill 退出扫描 + 去提示 + 去 PATH；MCP server enabled=false 并断连
 //! - **卸载**：先走关闭逻辑，再删目录；移除 plugin 名下 MCP 条目
 
-use tauri::{AppHandle, Manager};
+use crate::host::{AppHandle, Manager};
 
 use super::catalog::{catalog_plugin, CatalogPlugin, PLUGIN_CATALOG};
 use super::state::{is_enabled, is_installed, resolve_binary, resolve_binary_for_status};
@@ -190,6 +190,7 @@ pub async fn apply_disable_side_effects(
 
     state.mcp_disconnect_server(&server_id).await;
     // OfficeCLI 等：关掉插件时一并停掉 live preview 进程
+    #[cfg(feature = "desktop")]
     if plugin_id == "officecli" {
         super::preview::stop_all_previews();
     }
@@ -246,7 +247,7 @@ pub fn ensure_officecli_mcp_flush_env(app: &AppHandle, state: &AppState) {
     // 旧 stdio 子进程没有 FLUSH=each；异步断开，下一轮工具调用会按新 env 重建
     let app2 = app.clone();
     let sid = server_id;
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         let state = app2.state::<AppState>();
         state.mcp_disconnect_server(&sid).await;
     });

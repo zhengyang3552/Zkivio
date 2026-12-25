@@ -80,6 +80,20 @@ describe('MessageList opening mask readiness', () => {
     expect(ready).toHaveBeenCalledOnce()
   })
 
+  it('reveals stable rows even while an overscanned page is pending and text is arriving', async () => {
+    const { ready, viewport, row } = await mount()
+    vi.spyOn(viewport, 'getBoundingClientRect').mockReturnValue({ top: 100, bottom: 600, height: 500 } as DOMRect)
+    const page = document.createElement('div')
+    page.setAttribute('data-chat-async-pending', 'true')
+    vi.spyOn(page, 'getBoundingClientRect').mockReturnValue({ top: 650, bottom: 900 } as DOMRect)
+    row.append(page)
+    for (let i = 0; i < 6; i++) {
+      row.append(document.createTextNode('update'))
+      await frame()
+    }
+    expect(ready).toHaveBeenCalledOnce()
+  })
+
   it('waits for image loading and the resulting layout to settle', async () => {
     const { ready, row, move } = await mount()
     const image = document.createElement('img')

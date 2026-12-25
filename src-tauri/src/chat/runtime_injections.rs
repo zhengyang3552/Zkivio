@@ -1,3 +1,4 @@
+use crate::host::{AppHandle, Manager};
 use crate::{
     native_tools::{
         background_registry::{BackgroundCommandRegistry, BackgroundCommandSnapshot},
@@ -14,7 +15,6 @@ use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
 };
-use tauri::{AppHandle, Manager};
 
 pub(crate) mod mcp;
 

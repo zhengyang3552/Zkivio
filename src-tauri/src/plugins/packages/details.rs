@@ -162,7 +162,7 @@ pub(crate) fn describe_bundled(root: &Path) -> Result<Details, String> {
     read(root, false)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn plugin_packages_describe(id: String) -> Result<Details, String> {
     describe_installed(&id)
 }

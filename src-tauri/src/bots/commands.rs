@@ -1,6 +1,6 @@
+use crate::host::{AppHandle, Manager};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tauri::{AppHandle, Manager};
 
 use super::items::{self, SaveBotItemArgs};
 use super::memory;
@@ -8,19 +8,171 @@ use super::templates::builtin_templates;
 use super::tidy_up::{self, TidyUpOutcome};
 use super::types::{
     BotCreateInput, BotHomeDocument, BotItem, BotItemDetail, BotItemQuestion, BotItemStatus,
-    BotMemoryHistoryEntry, BotSummary, BotTemplate, BotUpdateInput, BotsSnapshot,
+    BotMemoryHistoryEntry, BotPagePreview, BotPageSummary, BotSummary, BotTemplate, BotUpdateInput,
+    BotsSnapshot,
 };
 use super::{
     create_bot_and_home_chat, create_bot_topic_conversation, delete_bot_and_cleanup, emit_changed,
     ensure_home_conversation, service, update_bot_and_sync,
 };
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn bots_get_snapshot(app: AppHandle) -> Result<BotsSnapshot, String> {
     service(&app).store.snapshot()
 }
 
-#[tauri::command]
+pub use super::remote::workbench::HostTransferInput;
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn bots_transfer_host(app: AppHandle, input: HostTransferInput) -> Result<Value, String> {
+    super::remote::workbench::execute(&app, input, None).await
+}
+
+// A browser can be paired with both hosts without either host having access
+// to the other. Only the source host can confirm the original return plan.
+// The fingerprint binds both addresses, the exact sent text and both message IDs.
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub fn bots_transfer_return(
+    app: AppHandle,
+    action: String,
+    bot_id: String,
+    home_conversation_id: String,
+    request_id: String,
+    fingerprint: String,
+) -> Result<bool, String> {
+    let bots = service(&app);
+    let bot = bots.store.get_bot(&bot_id)?;
+    if bot.paused || bot.home_conversation_id.as_deref() != Some(&home_conversation_id) {
+        return Err("Bot unavailable or home changed".into());
+    }
+    if uuid::Uuid::parse_str(&request_id).is_err()
+        || fingerprint.len() != 43
+        || !fingerprint
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+    {
+        return Err("Invalid transfer identity".into());
+    }
+    bots.store.with_conn(|conn| {
+        let key = rusqlite::params![request_id, bot_id, home_conversation_id, fingerprint];
+        let matches = "request_id=?1 AND bot_id=?2 AND home=?3 AND fingerprint=?4";
+        match action.as_str() {
+            "prepare" => {
+                conn.execute(
+                    "INSERT INTO bot_transfer_returns(request_id,bot_id,home,fingerprint)
+                     VALUES(?1,?2,?3,?4) ON CONFLICT(request_id) DO NOTHING",
+                    key,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            "check" => {}
+            "finish" => {
+                return conn
+                    .execute(
+                        &format!("DELETE FROM bot_transfer_returns WHERE {matches}"),
+                        key,
+                    )
+                    .map(|_| true)
+                    .map_err(|e| e.to_string());
+            }
+            _ => return Err("Unknown transfer action".into()),
+        }
+        conn.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM bot_transfer_returns WHERE {matches})"),
+            key,
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())
+    })
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn bots_get_usage(
+    app: AppHandle,
+    bot_id: String,
+    days: Option<u32>,
+) -> Result<crate::usage::BotUsageReport, String> {
+    let bot = service(&app).store.get_bot(&bot_id)?;
+    let days = days.unwrap_or(7).clamp(1, 90);
+    let since = super::store::now_secs() - i64::from(days) * 86_400;
+    let mut ids = crate::chat::repository::repository(&app)
+        .bot_conversation_ids(&app, &bot.id, true)
+        .await
+        .map_err(crate::chat::repository::repository_error)?
+        .into_iter()
+        .collect::<std::collections::HashSet<_>>();
+    ids.extend(bot.home_conversation_id);
+    crate::host::async_runtime::spawn_blocking(move || {
+        let scheduler = crate::scheduled_tasks::service(&app);
+        let runs = scheduler.runs_for_conversations(&ids)?;
+        let state = app.state::<crate::state::AppState>();
+        crate::usage::summarize_bot_usage(&state.usage_dir, bot.id, days, since, &ids, &runs)
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub fn bots_list_pages(app: AppHandle, bot_id: String) -> Result<Vec<BotPageSummary>, String> {
+    service(&app).store.list_pages(&bot_id)
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub fn bots_open_page_preview(
+    app: AppHandle,
+    bot_id: String,
+    page_id: String,
+) -> Result<BotPagePreview, String> {
+    let (page, html) = service(&app).store.read_page(&bot_id, &page_id)?;
+    let (id, url) = crate::html_preview::create_rendered_preview(html)?;
+    Ok(BotPagePreview {
+        id,
+        url,
+        slug: page.slug,
+        title: page.title,
+        height: page.height,
+        revision: page.revision,
+        updated_at: page.updated_at,
+    })
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub fn bots_open_page_in_browser(
+    app: AppHandle,
+    bot_id: String,
+    page_id: String,
+    theme_css: String,
+) -> Result<(), String> {
+    let (_, html) = service(&app).store.read_page(&bot_id, &page_id)?;
+    crate::html_preview::open_in_browser(app, &html, &theme_css)
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub fn bots_delete_page(app: AppHandle, bot_id: String, page_id: String) -> Result<(), String> {
+    service(&app).store.delete_page(&bot_id, &page_id)?;
+    emit_changed(&app);
+    Ok(())
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub fn bots_vault_list(app: AppHandle) -> Result<Vec<super::vault::VaultSecretMeta>, String> {
+    super::vault::list(&app)
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub fn bots_vault_upsert(
+    app: AppHandle,
+    input: super::vault::VaultSecretUpsertInput,
+) -> Result<super::vault::VaultSecretMeta, String> {
+    super::vault::save_secret(&app, input)
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub fn bots_vault_delete(app: AppHandle, id: String) -> Result<(), String> {
+    super::vault::delete(&app, &id)
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn bots_get_peer_request(
     app: AppHandle,
     request_id: String,
@@ -32,7 +184,7 @@ use super::store::direct::{
     DirectContact, DirectDelivery, DirectMessage, DirectPage, DirectPageQuery,
 };
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn bot_dm_contacts(
     app: AppHandle,
     bot_id: String,
@@ -40,7 +192,7 @@ pub(crate) fn bot_dm_contacts(
     service(&app).store.direct_contacts(&bot_id)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn bot_dm_receiving_topics(
     app: AppHandle,
     bot_id: String,
@@ -49,7 +201,7 @@ pub(crate) async fn bot_dm_receiving_topics(
     super::routing::list_topics(&app, &bot).await
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn bot_dm_page(
     app: AppHandle,
     bot_id: String,
@@ -81,7 +233,7 @@ fn participant_message(app: &AppHandle, bot_id: &str, id: &str) -> Result<Direct
         .ok_or_else(|| "此 Bot 无法访问该私聊消息".into())
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn bot_dm_retry(
     app: AppHandle,
     bot_id: String,
@@ -102,7 +254,7 @@ pub(crate) async fn bot_dm_retry(
     Ok(())
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn bot_dm_rebind(
     app: AppHandle,
     bot_id: String,
@@ -156,12 +308,12 @@ pub(crate) async fn bot_dm_rebind(
     Ok(())
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn bots_list_templates() -> Vec<BotTemplate> {
     builtin_templates()
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn bots_create(
     app: AppHandle,
     input: BotCreateInput,
@@ -173,7 +325,7 @@ pub async fn bots_create(
     }))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn bots_open_home_chat(
     app: AppHandle,
     bot_id: String,
@@ -184,7 +336,7 @@ pub async fn bots_open_home_chat(
     }))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn bots_create_topic_chat(
     app: AppHandle,
     bot_id: String,
@@ -196,7 +348,7 @@ pub async fn bots_create_topic_chat(
     }))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn bots_update(
     app: AppHandle,
     bot_id: String,
@@ -205,7 +357,7 @@ pub async fn bots_update(
     update_bot_and_sync(&app, &bot_id, patch).await
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn bots_reorder(app: AppHandle, ordered_ids: Vec<String>) -> Result<BotsSnapshot, String> {
     service(&app).store.reorder_bots(&ordered_ids)?;
     let snapshot = service(&app).store.snapshot()?;
@@ -213,7 +365,7 @@ pub fn bots_reorder(app: AppHandle, ordered_ids: Vec<String>) -> Result<BotsSnap
     Ok(snapshot)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn bots_delete(
     app: AppHandle,
     bot_id: String,
@@ -227,7 +379,7 @@ pub async fn bots_delete(
     Ok(serde_json::json!({ "success": true }))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn bots_read_home_doc(
     app: AppHandle,
     bot_id: String,
@@ -240,7 +392,7 @@ pub fn bots_read_home_doc(
     }
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn bots_write_home_doc(
     app: AppHandle,
     bot_id: String,
@@ -268,7 +420,7 @@ pub fn bots_write_home_doc(
     Ok(doc)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn bots_mark_items_seen(
     app: AppHandle,
     bot_id: String,
@@ -304,7 +456,7 @@ pub struct OwnerSaveItemInput {
     pub expected_version: Option<i64>,
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn bots_list_items(
     app: AppHandle,
     bot_id: String,
@@ -321,7 +473,7 @@ pub fn bots_list_items(
     Ok(list)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn bots_get_item_detail(
     app: AppHandle,
     bot_id: String,
@@ -332,7 +484,7 @@ pub fn bots_get_item_detail(
     Ok(detail)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn bots_save_item(
     app: AppHandle,
     bot_id: String,
@@ -365,7 +517,7 @@ pub async fn bots_save_item(
     Ok(item)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn bots_comment_item(
     app: AppHandle,
     bot_id: String,
@@ -391,7 +543,7 @@ pub async fn bots_comment_item(
     Ok(item)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn bots_answer_needs_you(
     app: AppHandle,
     bot_id: String,
@@ -416,7 +568,7 @@ pub async fn bots_answer_needs_you(
     Ok(item)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn bots_list_memory_history(
     app: AppHandle,
     bot_id: String,
@@ -425,7 +577,7 @@ pub fn bots_list_memory_history(
     memory::list_memory_history(&service(&app).store, &bot_id, limit.unwrap_or(50))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn bots_undo_memory_change(
     app: AppHandle,
     bot_id: String,
@@ -451,7 +603,7 @@ pub fn bots_undo_memory_change(
     Ok(doc)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn bots_run_tidy_up_now(app: AppHandle, bot_id: String) -> Result<TidyUpOutcome, String> {
     // tidy-up rebases active turn baselines itself after applying its ops.
     tidy_up::run_tidy_up_now(&app, &bot_id).await

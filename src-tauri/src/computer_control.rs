@@ -1,8 +1,8 @@
 //! Setup only: agents use the installed CLIs through the existing shell + skills.
 use std::{path::Path, process::Stdio, time::Duration};
 
+use crate::host::AppHandle;
 use serde::{Deserialize, Serialize};
-use tauri::AppHandle;
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     sync::Mutex,
@@ -147,13 +147,13 @@ async fn run(
     Ok(out.trim().to_string())
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn computer_control_check(tool: ControlTool) -> Result<String, String> {
     crate::path_env::refresh_path_now();
     run(tool.command(), &["--version"], None, 15).await
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn computer_control_status(
     tool: ControlTool,
     check_updates: Option<bool>,
@@ -207,7 +207,7 @@ fn import_control_skill(app: AppHandle, source: &Path) -> Result<SkillMeta, Stri
     })
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn computer_control_install(
     app: AppHandle,
     tool: ControlTool,
@@ -273,7 +273,7 @@ pub async fn computer_control_install(
     import_control_skill(app, &source)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn computer_control_update(
     app: AppHandle,
     tool: ControlTool,

@@ -1,9 +1,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::host::AppHandle;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::AppHandle;
 
 use crate::chat::Conversation;
 
@@ -28,7 +28,10 @@ pub(crate) struct TaskProgressRecord {
     pub steps: Vec<String>,
 }
 
-fn directory(app: &AppHandle, conversation_id: &str) -> Result<PathBuf, String> {
+fn directory(
+    app: &dyn crate::chat::storage::ChatDataRoot,
+    conversation_id: &str,
+) -> Result<PathBuf, String> {
     Ok(super::registry::artifacts_dir(app, conversation_id)?.join("task-progress"))
 }
 
@@ -48,7 +51,7 @@ fn append_in(dir: &Path, progress: &TaskProgressRecord) -> Result<(), String> {
 }
 
 pub(crate) fn pending(
-    app: &AppHandle,
+    app: &dyn crate::chat::storage::ChatDataRoot,
     conversation_id: &str,
 ) -> Result<Vec<(PathBuf, TaskProgressRecord)>, String> {
     pending_in(&directory(app, conversation_id)?)

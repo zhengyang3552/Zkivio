@@ -687,7 +687,7 @@ fn external_context_segments(usage: &ExternalSessionUsage) -> Vec<ContextUsageSe
 
 /// Use the same cached model discovery as the picker for a missing capacity.
 pub async fn compute_external_context_state_with_probe(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     state: &crate::state::AppState,
     conversation: &Conversation,
     work_dir: &Path,
@@ -723,7 +723,7 @@ pub async fn compute_external_context_state_with_probe(
 }
 
 pub(crate) fn compute_cached_external_context_state(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     conversation: &Conversation,
     compact_usage: Option<&ModelUsage>,
     models: Option<&[RuntimeModelOption]>,
@@ -742,7 +742,7 @@ pub(crate) fn compute_cached_external_context_state(
 }
 
 fn kimi_meter_session(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     conversation: &Conversation,
     agent_id: &str,
     compact_usage: Option<&ModelUsage>,
@@ -854,6 +854,7 @@ mod tests {
             active_skill_id: None,
             run_entry: None,
             stream_outcome: None,
+            external_possibly_sent: None,
             usage,
             anchor_usage: None,
             cache_pair_input: None,

@@ -6,6 +6,7 @@ use std::{
     },
 };
 
+use crate::host::{AppHandle, Manager};
 use kivio_agent_sdk::{
     agent::{
         host::SessionInput, InjectionContext, InjectionError, InjectionKind, InjectionSender,
@@ -14,7 +15,6 @@ use kivio_agent_sdk::{
     mcp::McpResourceUpdateError,
     model::ModelRole,
 };
-use tauri::{AppHandle, Manager};
 
 use crate::{
     mcp::{registry::NativeToolContext, resources::McpResourceConnection},

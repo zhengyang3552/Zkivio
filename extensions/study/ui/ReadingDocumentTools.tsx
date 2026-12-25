@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { save } from '@tauri-apps/plugin-dialog'
+import { save } from '../../../src/api/environmentDialog'
 import { Check, Download, FileDown, Image, Languages, Loader2, Settings2, X } from 'lucide-react'
 import { Button, IconButton } from '../../sdk/ui'
 import { ErrorNotice } from '../../sdk/ui'

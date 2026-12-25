@@ -1,6 +1,8 @@
+import { isEmbeddedDock, useDockCapabilities } from './useDockCapabilities'
 // 文件查看器：文件树点击文件后就地预览（行号 + 轻量语法高亮，@tanstack/react-virtual 虚拟化），
 // 可切换编辑（纯文本 textarea）保存。读取/保存走 dock_fs_read / dock_fs_write。
-import { memo, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { environmentView, subscribeEnvironmentView, type EnvironmentView } from '../../api/environmentView'
 import { ExternalLink, Loader2, Pencil, X } from 'lucide-react'
 import { i18n, type Lang } from '../../components/i18n'
 import { Button, IconButton } from '../../components/Button'
@@ -57,8 +59,22 @@ type FileViewerProps = {
   onClose: () => void
 }
 
-export function FileViewer({ workdir, path, line, requestNonce, readOnly, lang, onClose }: FileViewerProps) {
+// Keep unsaved text in this window only. Never put source files in localStorage.
+type FileDraft = { base: string; text: string }
+const drafts = new Map<string, FileDraft>()
+const savingFiles = new Map<string, Promise<unknown>>()
+
+export function FileViewer(props: FileViewerProps) {
+  const owner = useSyncExternalStore(subscribeEnvironmentView, environmentView, environmentView)
+  const fileKey = JSON.stringify([owner.environmentId, props.workdir, props.path])
+  return <OwnedFileViewer key={JSON.stringify([owner.revision, fileKey, props.readOnly])}
+    {...props} fileKey={fileKey} owner={owner} />
+}
+
+function OwnedFileViewer({ workdir, path, line, requestNonce, readOnly, lang, onClose, fileKey, owner }:
+  FileViewerProps & { fileKey: string; owner: EnvironmentView }) {
   const t = i18n[lang]
+  const { fileWrite } = useDockCapabilities(workdir)
   const [content, setContent] = useState<string | null>(null)
   const [error, setError] = useState('')
   const [mode, setMode] = useState<'view' | 'edit'>('view')
@@ -67,24 +83,32 @@ export function FileViewer({ workdir, path, line, requestNonce, readOnly, lang, 
   const [saveError, setSaveError] = useState('')
   const list = useRef<FixedVirtualListHandle>(null)
 
+  const [conflict, setConflict] = useState(false)
   useEffect(() => {
     let cancelled = false
-    setContent(null)
-    setError('')
-    setMode('view')
-    setSaveError('')
-    dockApi
-      .fsRead(workdir, path)
-      .then((result) => {
-        if (!cancelled) setContent(result.content)
-      })
-      .catch((err) => {
+    void (async () => {
+      // A quick return to the same file may race its previous save.
+      await savingFiles.get(fileKey)?.catch(() => {})
+      if (cancelled || environmentView() !== owner) return
+      try {
+        const result = await dockApi.fsRead(workdir, path)
+        if (cancelled || environmentView() !== owner) return
+        setContent(result.content)
+        const unsaved = drafts.get(fileKey)
+        if (readOnly || !unsaved) return
+        if (unsaved.text === result.content) {
+          drafts.delete(fileKey)
+          return
+        }
+        setDraft(unsaved.text)
+        setConflict(unsaved.base !== result.content)
+        setMode('edit')
+      } catch (err) {
         if (!cancelled) setError(err instanceof Error ? err.message : String(err))
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [workdir, path])
+      }
+    })()
+    return () => { cancelled = true }
+  }, [fileKey, owner, path, readOnly, workdir])
 
   // Escape 关闭（编辑态交给 textarea 自己，避免误丢草稿）。
   useEffect(() => {
@@ -97,15 +121,20 @@ export function FileViewer({ workdir, path, line, requestNonce, readOnly, lang, 
   }, [mode, onClose])
 
   const save = async () => {
+    if (!fileWrite || readOnly || conflict || savingFiles.has(fileKey) || environmentView() !== owner) return
     setSaving(true)
     setSaveError('')
     try {
-      await dockApi.fsWrite(workdir, path, draft)
+      const request = dockApi.fsWrite(workdir, path, draft)
+      savingFiles.set(fileKey, request)
+      await request
+      if (drafts.get(fileKey)?.text === draft) drafts.delete(fileKey)
       setContent(draft)
       setMode('view')
     } catch (err) {
       setSaveError(err instanceof Error ? err.message : String(err))
     } finally {
+      savingFiles.delete(fileKey)
       setSaving(false)
     }
   }
@@ -131,12 +160,12 @@ export function FileViewer({ workdir, path, line, requestNonce, readOnly, lang, 
         ) : (
           <span className="min-w-0 flex-1" />
         )}
-        {mode === 'view' && content !== null && !readOnly && (
+        {mode === 'view' && content !== null && fileWrite && !readOnly && (
           <IconButton label={t.dockViewerEdit} size="sm" variant="ghost" onClick={() => { setDraft(content); setMode('edit') }}>
             <Pencil size={13} />
           </IconButton>
         )}
-        <IconButton
+        {isEmbeddedDock() && <IconButton
           label={t.dockOpen}
           size="sm"
           variant="ghost"
@@ -145,7 +174,7 @@ export function FileViewer({ workdir, path, line, requestNonce, readOnly, lang, 
           })}
         >
           <ExternalLink size={13} />
-        </IconButton>
+        </IconButton>}
         <IconButton label={t.dockViewerClose} size="sm" variant="ghost" onClick={onClose}>
           <X size={13} />
         </IconButton>
@@ -166,20 +195,34 @@ export function FileViewer({ workdir, path, line, requestNonce, readOnly, lang, 
           <textarea
             autoFocus
             value={draft}
-            onChange={(e) => setDraft(e.target.value)}
+            readOnly={saving || !fileWrite || conflict}
+            onChange={(e) => {
+              const text = e.target.value
+              if (text === content) drafts.delete(fileKey)
+              else drafts.set(fileKey, { base: content, text })
+              setDraft(text)
+            }}
             spellCheck={false}
             className="custom-scrollbar min-h-0 flex-1 resize-none bg-transparent px-3 py-2 font-mono text-[12px] leading-5 text-neutral-800 outline-none"
           />
           <div className="flex shrink-0 items-center gap-1.5 border-t border-neutral-200/70 px-2 py-1.5">
+            {conflict && <span className="min-w-0 flex-1 text-xs" role="status">
+              {lang === 'zh' ? '原文件已更改，请复制草稿后取消编辑以查看新版。' : 'File changed. Copy the draft, then cancel to view the latest file.'}
+            </span>}
             {saveError && (
               <span className="min-w-0 flex-1 truncate text-[11px] text-danger" title={saveError}>
                 {saveError}
               </span>
             )}
-            <Button size="sm" variant="ghost" className="ml-auto" disabled={saving} onClick={() => setMode('view')}>
+            <Button size="sm" variant="ghost" className="ml-auto" disabled={saving} onClick={() => {
+              drafts.delete(fileKey)
+              setConflict(false)
+              setSaveError('')
+              setMode('view')
+            }}>
               {t.dockViewerCancel}
             </Button>
-            <Button size="sm" variant="primary" disabled={saving} onClick={() => void save()}>
+            <Button size="sm" variant="primary" disabled={saving || !fileWrite || readOnly || conflict} onClick={() => void save()}>
               {saving ? <Loader2 size={13} className="animate-spin" /> : t.dockViewerSave}
             </Button>
           </div>

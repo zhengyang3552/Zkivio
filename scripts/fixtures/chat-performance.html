@@ -8,7 +8,7 @@ import { flushSync } from 'react-dom';
 import { MessageList } from '/src/chat/MessageList.tsx';
 import { createChatPerformanceFixture, createLongRunningChatFixture } from '/src/chat/performanceFixtures.ts';
 import { createStreamPreviewOwner } from '/src/chat/streamPreviewOwner.ts';
-import { getChatPerfReport, resetChatPerfProbeForTests, onChatPerfProfiler, useChatPerfLongTaskProbe } from '/src/chat/chatPerformanceProbe.ts';
+import { getChatPerfReport, measureChatSurface, resetChatPerfProbeForTests, onChatPerfProfiler, useChatPerfLongTaskProbe } from '/src/chat/chatPerformanceProbe.ts';
 import '/src/styles/app.css';
 import 'streamdown/styles.css';
 
@@ -63,10 +63,6 @@ function Harness() {
       await wait(1200);
       resetChatPerfProbeForTests();
       const durations = [], queued = [];
-      const longTasks = [];
-      const observer = PerformanceObserver.supportedEntryTypes.includes('longtask')
-        ? new PerformanceObserver(list => longTasks.push(...list.getEntries().map(entry => ({durationMs:entry.duration,startTime:entry.startTime})))) : null;
-      observer?.observe({entryTypes:['longtask']});
       for (let index=0; index<20; index++) {
         await wait(140);
         const start = performance.now();
@@ -82,14 +78,16 @@ function Harness() {
         await task;
       }
       await wait(300);
-      observer?.disconnect();
+      // The window may stay mounted unchanged after the warm-up reset.
+      measureChatSurface('message-list-window', document.querySelector('.chat-message-list-inner'), 'F5')();
+      const report = getChatPerfReport();
       return { steps, update, seedMs, mountCommitMs, mountToSecondFrameMs,
         updateMs:summarize(durations), queuedTaskMs:summarize(queued),
         domNodes:document.querySelectorAll('*').length,
         mountedRows:document.querySelectorAll('[data-chat-message-list-item]').length,
         markdownBlocks:document.querySelectorAll('.chat-markdown').length,
         liveBubbleTransform:getComputedStyle(document.querySelector('.chat-motion-bubble-in')).transform,
-        longTaskSupport:Boolean(observer), longTasks, report:getChatPerfReport() };
+        longTaskSupport:report.longTaskSupport === 'supported', longTasks:report.longTasks, report };
     },
     async stream() {
       owner.activate('F4'); owner.begin('F4', 100);

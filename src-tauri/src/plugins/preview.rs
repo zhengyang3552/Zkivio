@@ -19,7 +19,7 @@ use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use tauri::AppHandle;
+use crate::host::AppHandle;
 use tauri_plugin_shell::ShellExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -74,7 +74,7 @@ static RELOAD_TX: Mutex<Option<watch::Sender<u64>>> = Mutex::new(None);
 static SERVER_SHUTDOWN_TX: Mutex<Option<watch::Sender<bool>>> = Mutex::new(None);
 /// Owning handle for the listener accept loop; abort is the final immediate
 /// fallback after broadcasting graceful shutdown to listener + connections.
-static SERVER_TASK: Mutex<Option<tauri::async_runtime::JoinHandle<()>>> = Mutex::new(None);
+static SERVER_TASK: Mutex<Option<crate::host::async_runtime::JoinHandle<()>>> = Mutex::new(None);
 
 /// MCP 工具成功返回后调用：若为 OfficeCLI 文档操作则异步刷新本地 HTML 预览。
 pub fn note_after_officecli_tool(
@@ -84,7 +84,7 @@ pub fn note_after_officecli_tool(
     arguments: &serde_json::Value,
     result: &McpToolCallResult,
 ) -> Option<String> {
-    if result.is_error {
+    if app.desktop().is_err() || result.is_error {
         return None;
     }
     if !is_officecli_mcp_tool(tool) {
@@ -113,7 +113,7 @@ pub fn note_after_officecli_tool(
 
     let app = app.clone();
     let path_for_task = path.clone();
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_millis(PREVIEW_DEBOUNCE_MS)).await;
         {
             let guard = PREVIEW.lock().unwrap_or_else(|e| e.into_inner());
@@ -363,7 +363,7 @@ async fn refresh_html_preview(
             None => path_to_file_url(&published),
         };
         #[allow(deprecated)]
-        let _ = app.shell().open(url.as_str(), None);
+        let _ = app.desktop()?.shell().open(url.as_str(), None);
     }
 
     Ok(())
@@ -419,7 +419,7 @@ async fn ensure_preview_server(generation: Option<u64>) -> Option<u16> {
     }
     preview.server_port = Some(port);
 
-    let server_task = tauri::async_runtime::spawn(async move {
+    let server_task = crate::host::async_runtime::spawn(async move {
         loop {
             tokio::select! {
                 changed = shutdown_rx.changed() => {
@@ -433,7 +433,7 @@ async fn ensure_preview_server(generation: Option<u64>) -> Option<u16> {
                     };
                     let reload_rx = tx.subscribe();
                     let connection_shutdown_rx = shutdown_rx.clone();
-                    tauri::async_runtime::spawn(async move {
+                    crate::host::async_runtime::spawn(async move {
                         let _ = handle_preview_connection(stream, reload_rx, connection_shutdown_rx).await;
                     });
                 }
@@ -686,7 +686,7 @@ async fn finalize_html_preview(out: &Path, generation: u64) -> Result<(), String
         .map_err(|e| format!("read preview html: {e}"))?;
     let stripped = strip_meta_refresh(&html);
     let out = out.to_owned();
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         // Stage the write before taking the generation lock; a new schedule/stop can
         // invalidate us during I/O, but cannot race the final atomic publication.
         let staged = if stripped.len() != html.len() {

@@ -1,9 +1,11 @@
+import { insertTextIntoComposer } from '../composerInsert'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { GitHistory } from './GitHistory'
 import { dockApi } from './api'
 import type { GitLogResult } from '../../api/dockContracts'
 
+vi.mock('../composerInsert', () => ({insertTextIntoComposer: vi.fn()}))
 vi.mock('./workspaceActivity', () => ({ workspaceActivity: { subscribe: () => () => {}, isAvailable: () => true } }))
 vi.mock('./api', () => ({ dockApi: { gitLog: vi.fn(), gitCommitDiff: vi.fn() } }))
 
@@ -21,6 +23,8 @@ describe('Git history interaction', () => {
     expect(file.textContent).toContain('−18')
     expect(screen.getByText('合并提交 · 相对第一父提交')).toBeTruthy()
     expect(dockApi.gitCommitDiff).toHaveBeenCalledTimes(1)
+    fireEvent.click(screen.getByRole('button', {name: '引用提交'}))
+    expect(insertTextIntoComposer).toHaveBeenCalledWith('repo · merge · Merge feature')
     fireEvent.click(file)
     await waitFor(() => expect(dockApi.gitCommitDiff).toHaveBeenLastCalledWith('repo', 'merge', 'app.ts'))
     fireEvent.click(screen.getByRole('button', { name: '关闭提交详情' }))

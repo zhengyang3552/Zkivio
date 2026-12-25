@@ -279,6 +279,7 @@ function SelectMenuPortal({
           >
             <Check className="kv-select-option-check" strokeWidth={2.5} aria-hidden />
             <span className="min-w-0 flex-1 truncate">{opt.label}</span>
+            {opt.trailingIcon}
           </button>
         )
       })}

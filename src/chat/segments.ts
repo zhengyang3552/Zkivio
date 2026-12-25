@@ -180,7 +180,8 @@ const KNOWN_ACP_RUN_TOOLS = new Set([
   'generate_image', 'browser_subagent', 'invoke_subagent', 'start_subagent',
   'update_steps', 'update_focus',
   'ask_question', 'define_subagent', 'manage_subagents', 'send_message',
-  'run_workflow', 'swarm', 'search_marketplace', 'list_plugin_accounts',
+  'run_workflow', 'swarm', 'post_message', 'read_board', 'swarm_wait',
+  'search_marketplace', 'list_plugin_accounts',
   'x_search', 'web_search', 'web_fetch', 'image_gen', 'image_edit', 'video_gen',
   'view_image', 'lsp', 'monitor', 'sleep', 'clock',
   'scheduler_create', 'scheduler_list', 'scheduler_delete',
@@ -227,17 +228,20 @@ export function canonicalToolName(toolCall: ToolCallRecord): string {
     case 'kivio_generate_image': return 'mixer_generate_image'
   }
   const reportedName = toolRecordRawName(toolCall)
-  const parsed = parsedToolArguments(toolCall)
-  const frame = kivio ? null : acpToolFrame(toolCall, parsed)
+  const frame = kivio ? null : acpToolFrame(toolCall)
   const resolved = acpToolAction(frame, reportedName)
     ?? (toolCall.source === 'external_cli' ? acpTitleAction(reportedName) : undefined)
     ?? reportedName
   const raw = resolved.toLowerCase()
   if (toolCall.source === 'native' && (raw === 'native__task' || raw === 'native__wait')) return raw.slice(8)
   if (raw === 'send_message') return 'send_message'
+  if (raw === 'sendmessage') {
+    const args = parsedToolArguments(toolCall)
+    if (args && (args.to || args.recipient || args.summary || args.message)) return 'send_message'
+  }
   const folded = foldToolName(raw)
   if (folded === 'strreplaceeditor') {
-    const command = recordString(parsed?.command)
+    const command = recordString(parsedToolArguments(toolCall)?.command)
     if (command === 'view') return 'read'
     if (command === 'create') return 'write'
     return 'edit'
@@ -246,15 +250,18 @@ export function canonicalToolName(toolCall: ToolCallRecord): string {
   const canonical = TOOL_NAME_ALIASES[folded] ?? raw
   if (toolCall.source === 'external_cli') {
     if (canonical === 'web_search') {
-      const action = recordString(parsed?.action)
+      const action = recordString(parsedToolArguments(toolCall)?.action)
       if (action === 'openPage' || action === 'open_page') return 'web_fetch'
       if (action === 'findInPage' || action === 'find_in_page') return 'web_find_in_page'
     }
     if (canonical === 'bash' || canonical === 'run_command') {
-      const action = codexSingleCommandAction(parsed)
-      if (action?.type === 'read') return 'read'
-      if (action?.type === 'listFiles') return 'list_dir'
-      if (action?.type === 'search') return 'grep'
+      const rawArgs = toolCall.arguments ?? toolCall.args ?? toolCall.input
+      if (typeof rawArgs !== 'string' || rawArgs.includes('commandActions')) {
+        const action = codexSingleCommandAction(parsedToolArguments(toolCall))
+        if (action?.type === 'read') return 'read'
+        if (action?.type === 'listFiles') return 'list_dir'
+        if (action?.type === 'search') return 'grep'
+      }
     }
   }
   return canonical
@@ -595,6 +602,48 @@ export function antigravitySchedule(toolCall: ToolCallRecord): { seconds?: numbe
   }
 }
 
+/** Detect an in-flight non-daemon external CLI command or wait tool so the status line can surface what is running. */
+export function externalBackgroundWaitLabel(toolCall: ToolCallRecord): { kind: 'command' | 'swarm_wait'; summary: string } | null {
+  if (toolCall.source !== 'external_cli' || toolCall.sensitive) return null
+  const canonical = canonicalToolName(toolCall)
+  if (canonical === 'swarm_wait') {
+    return { kind: 'swarm_wait', summary: '' }
+  }
+  const frame = acpToolFrame(toolCall)
+  if (frame?.kind === 'execute') {
+    const input = recordObject(frame.rawInput) ?? recordObject(frame.args)
+    if (input?.IsDaemon === true) return null
+    const summary = recordString(input?.toolSummary).trim()
+      || recordString(input?.description).trim()
+      || (input ? (acpCommand(input)?.trim() ?? '') : '')
+      || recordString(frame.title).trim()
+    return { kind: 'command', summary }
+  }
+  if (canonical === 'bash' || canonical === 'run_command' || canonical === 'shell' || canonical === 'powershell' || canonical === 'monitor' || canonical === 'sleep' || canonical === 'schedule_wakeup') {
+    const args = parsedToolArguments(toolCall)
+    if (args?.IsDaemon === true || args?.is_daemon === true) return null
+    const sleepMs = typeof args?.durationMs === 'number'
+      ? args.durationMs
+      : typeof args?.duration_ms === 'number'
+        ? args.duration_ms
+        : typeof args?.seconds === 'number'
+          ? args.seconds * 1000
+          : undefined
+    const sleepLabel = canonical === 'sleep' && sleepMs && sleepMs > 0
+      ? `${Math.max(1, Math.round(sleepMs / 1000))}s`
+      : ''
+    const summary = recordString(args?.toolSummary).trim()
+      || recordString(args?.description).trim()
+      || recordString(args?.command).trim()
+      || recordString(args?.CommandLine).trim()
+      || recordString(args?.cmd).trim()
+      || recordString(args?.reason).trim()
+      || sleepLabel
+    return summary ? { kind: 'command', summary } : null
+  }
+  return null
+}
+
 export interface DiffStats {
   additions: number
   removals: number
@@ -618,13 +667,32 @@ export function toolCallDiffStats(toolCall: ToolCallRecord): DiffStats | null {
   return stats
 }
 
+function countUnifiedDiffStats(diff: string): DiffStats | null {
+  if (!diff.trim()) return null
+  let additions = 0
+  let removals = 0
+  for (const line of diff.split('\n')) {
+    if (line.startsWith('+++') || line.startsWith('---')) continue
+    if (line.startsWith('+')) additions += 1
+    else if (line.startsWith('-')) removals += 1
+  }
+  return additions || removals ? { additions, removals } : null
+}
+
 function computeToolCallDiffStats(toolCall: ToolCallRecord): DiffStats | null {
   if (!isFileWriteToolName(toolCall) || isOnDemandToolUriCall(toolCall)) return null
   if (normalizeToolCallStatus(toolCall.status) !== 'completed') return null
 
+  const lines = (text: string) => (text ? text.split('\n').length : 0)
   const structured = recordObject(toolCall.structured_content ?? toolCall.structuredContent)
   if (structured && !recordObject(structured.toolDraft)) {
-    const files = Array.isArray(structured.files) ? structured.files.map(recordObject) : []
+    const rawOutput = recordObject(structured.rawOutput)
+    const rawMeta = recordObject(rawOutput?.metadata)
+    const files = Array.isArray(structured.files)
+      ? structured.files.map(recordObject)
+      : Array.isArray(rawMeta?.files)
+        ? rawMeta.files.map(recordObject)
+        : []
     if (typeof structured.additions === 'number' || typeof structured.removals === 'number' || files.length) {
       let additions = typeof structured.additions === 'number' ? structured.additions : 0
       let removals = typeof structured.removals === 'number' ? structured.removals : 0
@@ -634,12 +702,40 @@ function computeToolCallDiffStats(toolCall: ToolCallRecord): DiffStats | null {
           removals += typeof file?.removals === 'number' ? file.removals : 0
         }
       }
-      return { additions, removals }
+      if (additions || removals) return { additions, removals }
+    }
+    const unified = recordString(structured.diff)
+      || recordString(structured.patch)
+      || recordString(rawMeta?.diff)
+      || recordString(rawMeta?.patch)
+    const unifiedStats = countUnifiedDiffStats(unified)
+    if (unifiedStats) return unifiedStats
+
+    const diffBlocks = Array.isArray(structured.diffBlocks)
+      ? structured.diffBlocks
+      : Array.isArray(structured.content)
+        ? structured.content
+        : null
+    if (diffBlocks) {
+      let additions = 0
+      let removals = 0
+      for (const item of diffBlocks) {
+        const block = recordObject(item)
+        if (!block || (block.type && block.type !== 'diff')) continue
+        const patchStats = countUnifiedDiffStats(recordString(block.patch) || recordString(block.diff))
+        if (patchStats) {
+          additions += patchStats.additions
+          removals += patchStats.removals
+        } else {
+          additions += lines(recordString(block.newText) || recordString(block.new_text))
+          removals += lines(recordString(block.oldText) || recordString(block.old_text))
+        }
+      }
+      if (additions || removals) return { additions, removals }
     }
   }
 
   const args = parsedToolArguments(toolCall)
-  const lines = (text: string) => (text ? text.split('\n').length : 0)
   let additions = 0
   let removals = 0
   const edits = Array.isArray(args?.edits) ? args.edits : null
@@ -647,8 +743,18 @@ function computeToolCallDiffStats(toolCall: ToolCallRecord): DiffStats | null {
   if (edits) {
     for (const edit of edits) {
       const pair = recordObject(edit)
-      additions += lines(recordString(pair?.new_string))
-      removals += lines(recordString(pair?.old_string))
+      additions += lines(
+        recordString(pair?.new_string)
+        || recordString(pair?.newString)
+        || recordString(pair?.newText)
+        || recordString(pair?.new_text),
+      )
+      removals += lines(
+        recordString(pair?.old_string)
+        || recordString(pair?.oldString)
+        || recordString(pair?.oldText)
+        || recordString(pair?.old_text),
+      )
     }
   } else if (chunks) {
     for (const chunk of chunks) {
@@ -659,15 +765,36 @@ function computeToolCallDiffStats(toolCall: ToolCallRecord): DiffStats | null {
   } else if (
     recordString(args?.old_string)
     || recordString(args?.new_string)
+    || recordString(args?.oldString)
+    || recordString(args?.newString)
+    || recordString(args?.oldText)
+    || recordString(args?.newText)
     || recordString(args?.old_str)
     || recordString(args?.new_str)
     || recordString(args?.TargetContent)
     || recordString(args?.ReplacementContent)
   ) {
-    additions = lines(recordString(args?.new_string) || recordString(args?.new_str) || recordString(args?.ReplacementContent))
-    removals = lines(recordString(args?.old_string) || recordString(args?.old_str) || recordString(args?.TargetContent))
+    additions = lines(
+      recordString(args?.new_string)
+      || recordString(args?.newString)
+      || recordString(args?.newText)
+      || recordString(args?.new_str)
+      || recordString(args?.ReplacementContent),
+    )
+    removals = lines(
+      recordString(args?.old_string)
+      || recordString(args?.oldString)
+      || recordString(args?.oldText)
+      || recordString(args?.old_str)
+      || recordString(args?.TargetContent),
+    )
   } else {
-    additions = lines(recordString(args?.content) || recordString(args?.text) || recordString(args?.CodeContent))
+    additions = lines(
+      recordString(args?.content)
+      || recordString(args?.text)
+      || recordString(args?.CodeContent)
+      || recordString(args?.new_source),
+    )
   }
   return additions || removals ? { additions, removals } : null
 }
@@ -810,7 +937,8 @@ export function lifecycleSubagentProvider(toolCall: ToolCallRecord, externalAgen
     if (externalAgentId === 'opencode') {
       const opencodeTaskInput = typeof rawInput?.prompt === 'string'
         && (typeof rawInput.subagent_type === 'string' || typeof rawInput.agent === 'string')
-      return args.kind === 'think' && (tool === 'subagent' || tool === 'task' || opencodeTaskInput) ? 'opencode' : null
+      const subagentKind = !args.kind || args.kind === 'think' || args.kind === 'other'
+      return subagentKind && (tool === 'subagent' || tool === 'task' || opencodeTaskInput) ? 'opencode' : null
     }
     if (args.kind === 'think' && tool === 'subagent') return 'opencode'
     if (args.kind && args.kind !== 'think') return null
@@ -858,6 +986,11 @@ function isOnDemandToolUriCall(toolCall: ToolCallRecord): boolean {
   return isOnDemandToolPath(args?.path ?? args?.file_path ?? args?.filePath)
 }
 
+function stripLeadingAtPath(raw: string): string {
+  const trimmed = raw.trim()
+  return trimmed.startsWith('@') && /[\\/]/.test(trimmed.slice(1)) ? trimmed.slice(1) : trimmed
+}
+
 function toolCallPathList(toolCall: ToolCallRecord): string[] {
   const input = toolDisplayArguments(toolCall)
   const args = recordObject(input?.rawInput) ?? input
@@ -865,12 +998,15 @@ function toolCallPathList(toolCall: ToolCallRecord): string[] {
   const extra = args?.paths
   if (Array.isArray(extra)) {
     for (const item of extra) {
-      if (typeof item === 'string' && item.trim() && !isOnDemandToolPath(item)) paths.push(item.trim())
+      if (typeof item === 'string' && item.trim() && !isOnDemandToolPath(item)) {
+        paths.push(stripLeadingAtPath(item))
+      }
     }
   }
   const path = args?.path ?? args?.file_path ?? args?.filePath
-  if (typeof path === 'string' && path.trim() && !isOnDemandToolPath(path) && !paths.includes(path.trim())) {
-    paths.unshift(path.trim())
+  if (typeof path === 'string' && path.trim() && !isOnDemandToolPath(path)) {
+    const clean = stripLeadingAtPath(path)
+    if (!paths.includes(clean)) paths.unshift(clean)
   }
   return paths
 }
@@ -968,6 +1104,12 @@ function segmentDisplayRank(segment: ChatMessageSegment): number {
   return 2
 }
 
+function segmentStepPhaseKey(phase: ChatMessageSegment['phase']): string {
+  return phase === 'plain' || phase === 'synthesis' || phase === 'answer' || phase === 'partial_answer'
+    ? 'answer'
+    : phase
+}
+
 export function compareTimelineSegments(
   a: ChatMessageSegment,
   b: ChatMessageSegment,
@@ -978,7 +1120,7 @@ export function compareTimelineSegments(
     aStepNumber != null &&
     aStepNumber === bStepNumber &&
     (a.round ?? null) === (b.round ?? null) &&
-    a.phase === b.phase
+    segmentStepPhaseKey(a.phase) === segmentStepPhaseKey(b.phase)
   if (sameModelStep) {
     const rankDelta = segmentDisplayRank(a) - segmentDisplayRank(b)
     if (rankDelta !== 0) return rankDelta
@@ -1250,7 +1392,48 @@ const KIVIO_SUBAGENT_ORCHESTRATION_TOOLS = new Set([
   'kivio_submit_output',
 ])
 
+const toolCategoryCache = new WeakMap<ToolCallRecord, {
+  rawName: string
+  source: unknown
+  serverId: unknown
+  serverName: unknown
+  rawArgs: unknown
+  rawStructured: unknown
+  category: ToolGroupCategory
+}>()
+
 function categorizeTool(toolCall: ToolCallRecord): ToolGroupCategory {
+  const rawName = toolRecordRawName(toolCall)
+  const serverId = toolCall.server_id ?? toolCall.serverId
+  const serverName = toolCall.server_name ?? toolCall.serverName
+  const rawArgs = toolCall.arguments ?? toolCall.args ?? toolCall.input
+  const rawStructured = toolCall.structured_content ?? toolCall.structuredContent
+  const cached = toolCategoryCache.get(toolCall)
+  if (
+    cached
+    && cached.rawName === rawName
+    && cached.source === toolCall.source
+    && cached.serverId === serverId
+    && cached.serverName === serverName
+    && cached.rawArgs === rawArgs
+    && cached.rawStructured === rawStructured
+  ) {
+    return cached.category
+  }
+  const category = computeToolCategory(toolCall)
+  toolCategoryCache.set(toolCall, {
+    rawName,
+    source: toolCall.source,
+    serverId,
+    serverName,
+    rawArgs,
+    rawStructured,
+    category,
+  })
+  return category
+}
+
+function computeToolCategory(toolCall: ToolCallRecord): ToolGroupCategory {
   const kivioName = kivioMcpInvocation(toolCall)?.name
   if (kivioName && KIVIO_SUBAGENT_ORCHESTRATION_TOOLS.has(kivioName)) {
     return 'subAgent'

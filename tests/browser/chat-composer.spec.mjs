@@ -436,8 +436,9 @@ test('pastes a selectable attachment at the caret and supports editing on both s
   const fontSize = await composer.evaluate(element => getComputedStyle(element).fontSize)
   await expect(inlinePreview).toHaveCSS('width', fontSize)
   await expect(inlineThumbnail).toBeHidden()
-  const chipBeforePreview = await chip.boundingBox()
+  // The editor inserts the chip before React mounts the attachment row above it.
   await expect.poll(() => page.evaluate(() => typeof window.finishThumbnail)).toBe('function')
+  const chipBeforePreview = await chip.boundingBox()
   await page.evaluate(() => window.finishThumbnail())
   const preview = page.getByRole('button', { name: '预览图片' }).locator('img')
   await expect(preview).toBeVisible()

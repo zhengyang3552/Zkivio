@@ -4,14 +4,20 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 
-use tauri::{AppHandle, Manager, State};
+use crate::host::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{Mutex, RwLock};
+
+mod host;
+use super::storage::ChatDataRoot;
+pub use host::{ConversationHost, FinishSwitch, RepositoryEvent};
 
 use super::{
     AdditionalDirectory, AgentPlanState, AgentRuntimeConfig, AgentTodoState, ChatAssistantSnapshot,
     ChatMessage, Conversation, ConversationContextState, ConversationListItem, ModelRef,
     WebSearchMode,
 };
+
+const CONVERSATIONS_CHANGED_EVENT: &str = "chat-conversations-changed";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConversationRepositoryError {
@@ -52,6 +58,12 @@ impl From<String> for ConversationRepositoryError {
 }
 
 pub type RepositoryResult<T> = Result<T, ConversationRepositoryError>;
+
+#[derive(Clone, Copy)]
+enum WriteKind {
+    Create,
+    Update,
+}
 
 /// Explicit metadata changes. `Option` values mean set/clear, never "ignore";
 /// choosing a variant is what expresses that the field must be changed.
@@ -329,7 +341,7 @@ impl ConversationRepository {
 
     pub async fn pause_unfinished_goals_after_restart(
         &self,
-        app: &AppHandle,
+        app: &impl ConversationHost,
     ) -> RepositoryResult<usize> {
         let result = self.pause_unfinished_goals_after_restart_inner(app).await;
         *self
@@ -341,11 +353,11 @@ impl ConversationRepository {
 
     async fn pause_unfinished_goals_after_restart_inner(
         &self,
-        app: &AppHandle,
+        app: &impl ConversationHost,
     ) -> RepositoryResult<usize> {
         let scan = {
             let _barrier = self.barrier.read().await;
-            let app = app.clone();
+            let app = app.chat_data_root()?;
             Self::spawn_storage(
                 move || super::storage::restart_goal_candidates(&app),
                 "find Goals interrupted by restart",
@@ -356,7 +368,7 @@ impl ConversationRepository {
         if !scan.verified_rows.is_empty() {
             let _barrier = self.barrier.read().await;
             let _index = self.index_lock.lock().await;
-            let handle = app.clone();
+            let handle = app.chat_data_root()?;
             match Self::spawn_storage(
                 move || super::storage::publish_verified_legacy_rows(&handle, scan.verified_rows),
                 "verify legacy conversation index",
@@ -364,7 +376,7 @@ impl ConversationRepository {
             .await
             {
                 Ok(true) => {
-                    let _ = tauri::Emitter::emit(app, "chat-conversations-changed", ());
+                    app.publish(RepositoryEvent::IndexRepaired);
                 }
                 Ok(false) => {}
                 Err(error) => {
@@ -381,7 +393,7 @@ impl ConversationRepository {
             if self.goal_changed_since_start(&id) {
                 continue;
             }
-            let app_for_read = app.clone();
+            let app_for_read = app.chat_data_root()?;
             let id_for_read = id.clone();
             let latest = Self::spawn_storage(
                 move || {
@@ -409,10 +421,10 @@ impl ConversationRepository {
             }
             increment_revision(&mut latest)?;
             latest.updated_at = chrono::Local::now().timestamp();
-            let persisted = self.persist_locked(app, latest).await?;
+            let persisted = self.persist_locked(app, latest, WriteKind::Update).await?;
             // Reads can proceed during the scan. A window that already showed
             // this Goal must observe its recovered state without reopening.
-            super::goal::emit_goal_state(app, &persisted);
+            app.publish(RepositoryEvent::GoalPaused(&persisted));
             changed += 1;
         }
         Ok(changed)
@@ -456,12 +468,12 @@ impl ConversationRepository {
 
     pub(crate) async fn store_html_render(
         &self,
-        app: &AppHandle,
+        app: &dyn ChatDataRoot,
         id: &str,
         attachment_id: &str,
         html: String,
     ) -> RepositoryResult<()> {
-        let app = app.clone();
+        let app = app.chat_data_root()?;
         let conversation_id = id.to_owned();
         let attachment_id = attachment_id.to_owned();
         self.with_conversation_storage(
@@ -480,7 +492,7 @@ impl ConversationRepository {
 
     pub(crate) async fn with_existing_conversation<T>(
         &self,
-        app: &AppHandle,
+        app: &dyn ChatDataRoot,
         id: &str,
         operation: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
@@ -518,11 +530,11 @@ impl ConversationRepository {
         .map_err(repository_error)
     }
 
-    pub async fn get(&self, app: &AppHandle, id: &str) -> RepositoryResult<Conversation> {
+    pub async fn get(&self, app: &dyn ChatDataRoot, id: &str) -> RepositoryResult<Conversation> {
         let _barrier = self.barrier.read().await;
         let lock = self.conversation_lock(id);
         let _conversation = lock.lock().await;
-        let app = app.clone();
+        let app = app.chat_data_root()?;
         let id = id.to_string();
         Self::spawn_storage(
             move || super::storage::load_conversation(&app, &id),
@@ -533,11 +545,15 @@ impl ConversationRepository {
 
     /// The body is authoritative even when a crash interrupted index publication.
     /// Only its small revision header is read and returned.
-    pub async fn revision(&self, app: &AppHandle, id: &str) -> RepositoryResult<Option<u64>> {
+    pub async fn revision(
+        &self,
+        app: &dyn ChatDataRoot,
+        id: &str,
+    ) -> RepositoryResult<Option<u64>> {
         let _barrier = self.barrier.read().await;
         let lock = self.conversation_lock(id);
         let _conversation = lock.lock().await;
-        let app = app.clone();
+        let app = app.chat_data_root()?;
         let id = id.to_string();
         Self::spawn_storage(
             move || {
@@ -562,7 +578,7 @@ impl ConversationRepository {
     /// 这条不变式没变。加锁顺序仍是 barrier → conversation → index，没有新的环。
     pub async fn list(
         &self,
-        app: &AppHandle,
+        app: &dyn ChatDataRoot,
         offset: usize,
         limit: usize,
         folder: Option<String>,
@@ -570,7 +586,7 @@ impl ConversationRepository {
         set_id: Option<String>,
     ) -> RepositoryResult<Vec<ConversationListItem>> {
         let _barrier = self.barrier.read().await;
-        let app_for_read = app.clone();
+        let app_for_read = app.chat_data_root()?;
         let conversations = Self::spawn_storage(
             move || {
                 super::storage::get_conversations(
@@ -591,12 +607,12 @@ impl ConversationRepository {
 
     pub(crate) async fn bot_conversation_ids(
         &self,
-        app: &AppHandle,
+        app: &dyn ChatDataRoot,
         bot_id: &str,
         include_archived: bool,
     ) -> RepositoryResult<Vec<String>> {
         let _barrier = self.barrier.read().await;
-        let app = app.clone();
+        let app = app.chat_data_root()?;
         let bot_id = bot_id.to_owned();
         Self::spawn_storage(
             move || {
@@ -617,20 +633,13 @@ impl ConversationRepository {
 
     pub async fn list_by_ids(
         &self,
-        app: &AppHandle,
+        app: &dyn ChatDataRoot,
         ids: HashSet<String>,
     ) -> RepositoryResult<Vec<ConversationListItem>> {
         let _barrier = self.barrier.read().await;
-        let app_for_read = app.clone();
+        let app_for_read = app.chat_data_root()?;
         let items = Self::spawn_storage(
-            move || {
-                let index = super::storage::load_index_or_scan(&app_for_read)?;
-                Ok(index
-                    .conversations
-                    .into_iter()
-                    .filter(|item| ids.contains(&item.id))
-                    .collect())
-            },
+            move || super::storage::index_rows_by_id(&app_for_read, &ids),
             "read conversation summaries",
         )
         .await?;
@@ -640,7 +649,7 @@ impl ConversationRepository {
 
     pub async fn search(
         &self,
-        app: &AppHandle,
+        app: &dyn ChatDataRoot,
         owner: &str,
         query: &str,
         limit: usize,
@@ -667,7 +676,7 @@ impl ConversationRepository {
             return Ok(Vec::new());
         }
         let _barrier = self.barrier.read().await;
-        let app_for_read = app.clone();
+        let app_for_read = app.chat_data_root()?;
         let query = query.to_string();
         let hits = Self::spawn_storage(
             move || {
@@ -686,7 +695,7 @@ impl ConversationRepository {
     /// 对话库查询（筛选/排序/分页 + total）。共享 barrier，不挡单会话写。
     pub async fn query_library(
         &self,
-        app: &AppHandle,
+        app: &dyn ChatDataRoot,
         query: super::storage::ConversationLibraryQuery,
     ) -> RepositoryResult<super::storage::ConversationLibraryPage> {
         let slot = self
@@ -696,7 +705,7 @@ impl ConversationRepository {
             .await
             .map_err(|e| e.to_string())?;
         let _barrier = self.barrier.read().await;
-        let app_for_read = app.clone();
+        let app_for_read = app.chat_data_root()?;
         let page = Self::spawn_storage(
             move || {
                 let _slot = slot;
@@ -714,7 +723,7 @@ impl ConversationRepository {
         F: FnOnce() -> Result<T, String> + Send + 'static,
         T: Send + 'static,
     {
-        tauri::async_runtime::spawn_blocking(op)
+        tokio::task::spawn_blocking(op)
             .await
             .map_err(|error| {
                 ConversationRepositoryError::Storage(format!("{label} join: {error}"))
@@ -722,12 +731,14 @@ impl ConversationRepository {
             .map_err(Into::into)
     }
 
-    async fn persist_healed_index_if_needed(&self, app: &AppHandle) {
+    async fn persist_healed_index_if_needed(&self, app: &dyn ChatDataRoot) {
         if !super::storage::conversation_index_needs_persist(app) {
             return;
         }
         let _index = self.index_lock.lock().await;
-        let app = app.clone();
+        let Ok(app) = app.chat_data_root() else {
+            return;
+        };
         if let Err(error) = Self::spawn_storage(
             move || super::storage::persist_healed_conversation_index(&app),
             "persist healed conversation index",
@@ -786,13 +797,19 @@ impl ConversationRepository {
         let _index = self.index_lock.lock().await;
         let warnings = super::storage::delete_conversation(app, id)?;
         super::artifacts::forget_conversation(app, id);
+        crate::remote_web::record_shell_conversation_deleted(app, id);
+        let _ = app.emit(CONVERSATIONS_CHANGED_EVENT, ());
         Ok(warnings)
     }
 
     /// Exclusive multi-conversation mutation used by project/set/workspace
     /// migrations. The barrier prevents any keyed operation from interleaving;
     /// the index is written once after all affected conversation files.
-    pub async fn bulk_mutate<F>(&self, app: &AppHandle, mut mutation: F) -> RepositoryResult<usize>
+    pub async fn bulk_mutate<F>(
+        &self,
+        app: &impl ConversationHost,
+        mut mutation: F,
+    ) -> RepositoryResult<usize>
     where
         F: FnMut(&mut Conversation) -> Result<bool, String>,
     {
@@ -814,7 +831,7 @@ impl ConversationRepository {
     /// before the first persisted mutation.
     pub async fn bulk_mutate_loaded<F>(
         &self,
-        app: &AppHandle,
+        app: &impl ConversationHost,
         operation: F,
     ) -> RepositoryResult<usize>
     where
@@ -835,6 +852,7 @@ impl ConversationRepository {
         let changed_ids = operation(&mut conversations)?;
         let changed_ids: std::collections::HashSet<_> = changed_ids.into_iter().collect();
         let mut changed = 0usize;
+        let mut changed_items = Vec::new();
         for mut conversation in conversations {
             if !changed_ids.contains(&conversation.id) {
                 continue;
@@ -843,6 +861,7 @@ impl ConversationRepository {
             conversation.updated_at = chrono::Local::now().timestamp();
             let persisted = super::storage::write_conversation_file(app, conversation)?;
             let item = ConversationListItem::from(&persisted);
+            changed_items.push(item.clone());
             if let Some(position) = index
                 .conversations
                 .iter()
@@ -856,13 +875,14 @@ impl ConversationRepository {
         }
         if changed > 0 {
             super::storage::save_index(app, &index)?;
+            app.publish(RepositoryEvent::BulkUpserted(&changed_items));
         }
         Ok(changed)
     }
 
     pub async fn rewrite_artifact_paths(
         &self,
-        app: &AppHandle,
+        app: &impl ConversationHost,
         id: &str,
         mappings: Vec<(PathBuf, PathBuf)>,
     ) -> RepositoryResult<Conversation> {
@@ -875,7 +895,7 @@ impl ConversationRepository {
         }
         increment_revision(&mut latest)?;
         latest.updated_at = chrono::Local::now().timestamp();
-        self.persist_locked(app, latest).await
+        self.persist_locked(app, latest, WriteKind::Update).await
     }
 
     /// 打开会话：一次读盘。外置旧 artifact 二进制和转录里的图片，再持锁写回
@@ -885,13 +905,13 @@ impl ConversationRepository {
     /// revision 照常推进。无图时直接返回刚读到的会话，不再二次 `get`。
     pub async fn externalize_stored_images(
         &self,
-        app: &AppHandle,
+        app: &impl ConversationHost,
         id: &str,
     ) -> RepositoryResult<Conversation> {
         let _barrier = self.barrier.read().await;
         let lock = self.conversation_lock(id);
         let _conversation = lock.lock().await;
-        let app_for_read = app.clone();
+        let app_for_read = app.chat_data_root()?;
         let id_owned = id.to_string();
         let (mut latest, changed) = Self::spawn_storage(
             move || {
@@ -921,7 +941,7 @@ impl ConversationRepository {
         }
         increment_revision(&mut latest)?;
         // Only a real migration changes revision; already-small previews keep warm-cache validity.
-        self.persist_locked(app, latest).await
+        self.persist_locked(app, latest, WriteKind::Update).await
     }
 
     pub async fn prepare_ordinary_workspace(
@@ -980,7 +1000,7 @@ impl ConversationRepository {
             )? {
                 increment_revision(&mut latest)?;
                 latest.updated_at = chrono::Local::now().timestamp();
-                self.persist_locked(app, latest).await?;
+                self.persist_locked(app, latest, WriteKind::Update).await?;
             }
         }
         Ok(target)
@@ -1025,12 +1045,12 @@ impl ConversationRepository {
 
     pub async fn export_set_backup(
         &self,
-        app: &AppHandle,
+        app: &dyn ChatDataRoot,
         set_id: String,
         path: PathBuf,
     ) -> RepositoryResult<()> {
         let _barrier = self.barrier.write().await;
-        let root = app.path().app_data_dir().map_err(|e| e.to_string())?;
+        let root = app.chat_data_root()?;
         Self::spawn_storage(
             move || super::storage::set_backup::export_in(&root, &set_id, &path),
             "export set backup",
@@ -1040,12 +1060,12 @@ impl ConversationRepository {
 
     pub async fn import_set_backup(
         &self,
-        app: &AppHandle,
+        app: &dyn ChatDataRoot,
         path: PathBuf,
     ) -> RepositoryResult<super::ChatSet> {
         let _barrier = self.barrier.write().await;
         let _index = self.index_lock.lock().await;
-        let root = app.path().app_data_dir().map_err(|e| e.to_string())?;
+        let root = app.chat_data_root()?;
         Self::spawn_storage(
             move || super::storage::set_backup::import_in(&root, &path),
             "import set backup",
@@ -1055,7 +1075,7 @@ impl ConversationRepository {
 
     pub async fn create(
         &self,
-        app: &AppHandle,
+        app: &impl ConversationHost,
         mut conversation: Conversation,
     ) -> RepositoryResult<Conversation> {
         let _barrier = self.barrier.read().await;
@@ -1070,12 +1090,13 @@ impl ConversationRepository {
         }
         conversation.revision = 1;
         self.note_goal_change(&conversation.id, None, conversation.goal_state.as_ref());
-        self.persist_locked(app, conversation).await
+        self.persist_locked(app, conversation, WriteKind::Create)
+            .await
     }
 
     pub async fn mutate<F>(
         &self,
-        app: &AppHandle,
+        app: &impl ConversationHost,
         id: &str,
         mutation: F,
     ) -> RepositoryResult<Conversation>
@@ -1087,7 +1108,7 @@ impl ConversationRepository {
 
     pub async fn mutate_expected<F>(
         &self,
-        app: &AppHandle,
+        app: &impl ConversationHost,
         id: &str,
         expected_revision: Option<u64>,
         mutation: F,
@@ -1106,9 +1127,24 @@ impl ConversationRepository {
     /// A rejected change keeps the current revision and leaves the index untouched.
     pub(crate) async fn mutate_if<F>(
         &self,
-        app: &AppHandle,
+        app: &impl ConversationHost,
         id: &str,
         expected_revision: Option<u64>,
+        mutation: F,
+    ) -> RepositoryResult<Option<Conversation>>
+    where
+        F: FnOnce(&mut Conversation) -> Result<bool, String>,
+    {
+        self.mutate_if_with_updated_at(app, id, expected_revision, None, mutation)
+            .await
+    }
+
+    pub(crate) async fn mutate_if_with_updated_at<F>(
+        &self,
+        app: &impl ConversationHost,
+        id: &str,
+        expected_revision: Option<u64>,
+        updated_at: Option<i64>,
         mutation: F,
     ) -> RepositoryResult<Option<Conversation>>
     where
@@ -1119,17 +1155,13 @@ impl ConversationRepository {
         let _conversation = lock.lock().await;
         // 整文件读取 + 反序列化移去阻塞线程池：多对话并发的工具轮里，这段同步 IO
         // 直接跑在 async worker 上会把还在读 SSE / 发协议事件的 runtime 一起堵住。
-        let mut latest = {
-            let app = app.clone();
-            let id = id.to_string();
-            tauri::async_runtime::spawn_blocking(move || {
-                super::storage::load_conversation(&app, &id)
-            })
-            .await
-            .map_err(|error| {
-                ConversationRepositoryError::Storage(format!("load conversation join: {error}"))
-            })??
-        };
+        let root = app.chat_data_root()?;
+        let conversation_id = id.to_owned();
+        let mut latest = Self::spawn_storage(
+            move || super::storage::load_conversation(&root, &conversation_id),
+            "load conversation",
+        )
+        .await?;
         validate_expected_revision(id, latest.revision, expected_revision)?;
         let previous_goal = self
             .restart_goal_changes
@@ -1144,38 +1176,27 @@ impl ConversationRepository {
         if !mutation(&mut latest)? {
             return Ok(None);
         }
-        let retire_cli = super::agent_handoff::update_selection(
-            app,
-            &mut latest,
-            &previous_runtime,
-            &previous_provider,
-            &previous_model,
-            imported,
-        )?;
+        // Reject overflow before a provider switch can retire a live session.
+        increment_revision(&mut latest)?;
+        let finish_switch = app
+            .prepare_selection(
+                &mut latest,
+                &previous_runtime,
+                &previous_provider,
+                &previous_model,
+                imported,
+            )
+            .await?;
         if let Some(previous_goal) = previous_goal {
             self.note_goal_change(id, previous_goal.as_ref(), latest.goal_state.as_ref());
         }
-        increment_revision(&mut latest)?;
-        latest.updated_at = chrono::Local::now().timestamp();
-        let state = app.try_state::<crate::state::AppState>();
-        let _retirement = if let Some(state) = state.as_ref().filter(|_| retire_cli) {
-            Some(
-                state
-                    .external_live_sessions()
-                    .retire_conversation(id)
-                    .await?,
-            )
-        } else {
-            None
-        };
-        let result = self.persist_locked(app, latest).await;
-        if retire_cli
-            && (result.is_ok()
-                || matches!(&result, Err(ConversationRepositoryError::Committed { .. })))
-        {
-            crate::external_agents::session::clear_history_rewound(app, id);
-            if let Err(message) = crate::external_agents::session::forget_native_session(app, id) {
-                if let Ok(chat) = &result {
+        latest.updated_at = updated_at.unwrap_or_else(|| chrono::Local::now().timestamp());
+        let result = self.persist_locked(app, latest, WriteKind::Update).await;
+        if let Some(finish) = finish_switch {
+            if result.is_ok()
+                || matches!(&result, Err(ConversationRepositoryError::Committed { .. }))
+            {
+                if let (Err(message), Ok(chat)) = (finish(), &result) {
                     return Err(ConversationRepositoryError::Committed {
                         id: id.into(),
                         revision: chat.revision,
@@ -1192,19 +1213,16 @@ impl ConversationRepository {
     /// 发生在阻塞线程池而不是 async worker 上。
     async fn persist_locked(
         &self,
-        app: &AppHandle,
+        app: &impl ConversationHost,
         conversation: Conversation,
+        kind: WriteKind,
     ) -> RepositoryResult<Conversation> {
-        let persisted = {
-            let app = app.clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                super::storage::write_conversation_file(&app, conversation)
-            })
-            .await
-            .map_err(|error| {
-                ConversationRepositoryError::Storage(format!("write conversation join: {error}"))
-            })??
-        };
+        let root = app.chat_data_root()?;
+        let persisted = Self::spawn_storage(
+            move || super::storage::write_conversation_file(&root, conversation),
+            "write conversation",
+        )
+        .await?;
         let _index = self.index_lock.lock().await;
         // 读侧的 `load_index_or_scan` 只读不写（否则会绕开这把锁 lost update），所以残缺索引
         // 的落盘自愈只能在这里发生：这一步既拿到了对账过的索引，末尾的 save_index 又把它写回。
@@ -1216,12 +1234,18 @@ impl ConversationRepository {
             Self::spawn_storage(
                 move || {
                     let mut index = super::storage::load_index_or_scan(&app_for_index)?;
-                    let mut delegation_metadata_changed = None;
+                    let mut delegation_metadata_changed = false;
+                    let catalog_changed;
+                    let is_created;
+                    let shell_item = item.clone();
                     if let Some(position) = index
                         .conversations
                         .iter()
                         .position(|candidate| candidate.id == item.id)
                     {
+                        // A cold index scan can see the body we just created.
+                        // Its presence there must not suppress conversation.created.
+                        is_created = matches!(kind, WriteKind::Create);
                         let current = &index.conversations[position];
                         if current.title != item.title
                             || current.model != item.model
@@ -1231,19 +1255,29 @@ impl ConversationRepository {
                             || current.agent_runtime.external_model
                                 != item.agent_runtime.external_model
                         {
-                            delegation_metadata_changed = Some(item.id.clone());
+                            delegation_metadata_changed = true;
                         }
+                        catalog_changed = is_created
+                            || delegation_metadata_changed
+                            || current.pinned != item.pinned
+                            || current.archived != item.archived
+                            || current.project_id != item.project_id
+                            || current.folder != item.folder
+                            || current.set_id != item.set_id
+                            || current.bot_id != item.bot_id;
                         index.conversations[position] = item;
                     } else {
+                        is_created = true;
+                        catalog_changed = true;
                         index.conversations.insert(0, item);
                     }
                     super::storage::save_index(&app_for_index, &index)?;
-                    if let Some(id) = delegation_metadata_changed {
-                        if let Some(queue) = app_for_index
-                            .try_state::<super::orchestration_queue::OrchestrationQueue>(
-                        ) {
-                            queue.notify_conversation_metadata_changed(&id);
-                        }
+                    if catalog_changed {
+                        app_for_index.publish(RepositoryEvent::Upserted {
+                            item: &shell_item,
+                            created: is_created,
+                            delegation_changed: delegation_metadata_changed,
+                        });
                     }
                     Ok(())
                 },
@@ -1255,7 +1289,7 @@ impl ConversationRepository {
 
     pub async fn append_message(
         &self,
-        app: &AppHandle,
+        app: &impl ConversationHost,
         id: &str,
         message: ChatMessage,
     ) -> RepositoryResult<Conversation> {
@@ -1275,7 +1309,7 @@ impl ConversationRepository {
 
     pub async fn upsert_message(
         &self,
-        app: &AppHandle,
+        app: &impl ConversationHost,
         id: &str,
         message: ChatMessage,
     ) -> RepositoryResult<Conversation> {
@@ -1284,7 +1318,7 @@ impl ConversationRepository {
 
     pub async fn upsert_messages(
         &self,
-        app: &AppHandle,
+        app: &impl ConversationHost,
         id: &str,
         messages: Vec<ChatMessage>,
     ) -> RepositoryResult<Conversation> {
@@ -1294,7 +1328,7 @@ impl ConversationRepository {
 
     pub async fn mutate_messages(
         &self,
-        app: &AppHandle,
+        app: &impl ConversationHost,
         id: &str,
         expected_revision: Option<u64>,
         mutation: MessageMutation,
@@ -1307,7 +1341,7 @@ impl ConversationRepository {
 
     pub async fn update_todo(
         &self,
-        app: &AppHandle,
+        app: &impl ConversationHost,
         id: &str,
         state: AgentTodoState,
     ) -> RepositoryResult<Conversation> {
@@ -1320,7 +1354,7 @@ impl ConversationRepository {
 
     pub async fn update_plan(
         &self,
-        app: &AppHandle,
+        app: &impl ConversationHost,
         id: &str,
         state: AgentPlanState,
     ) -> RepositoryResult<Conversation> {
@@ -1333,7 +1367,7 @@ impl ConversationRepository {
 
     pub async fn update_context(
         &self,
-        app: &AppHandle,
+        app: &impl ConversationHost,
         id: &str,
         expected_revision: u64,
         state: ConversationContextState,
@@ -1345,7 +1379,7 @@ impl ConversationRepository {
         let _barrier = self.barrier.read().await;
         let lock = self.conversation_lock(id);
         let _conversation = lock.lock().await;
-        let app_for_read = app.clone();
+        let app_for_read = app.chat_data_root()?;
         let id_owned = id.to_owned();
         let mut latest = Self::spawn_storage(
             move || super::storage::load_conversation(&app_for_read, &id_owned),
@@ -1354,12 +1388,12 @@ impl ConversationRepository {
         .await?;
         validate_expected_revision(id, latest.revision, Some(expected_revision))?;
         apply_context_state_update(&mut latest, state)?;
-        self.persist_locked(app, latest).await
+        self.persist_locked(app, latest, WriteKind::Update).await
     }
 
     pub async fn update_metadata(
         &self,
-        app: &AppHandle,
+        app: &impl ConversationHost,
         id: &str,
         mutation: ConversationMetadataMutation,
     ) -> RepositoryResult<Conversation> {
@@ -1481,6 +1515,210 @@ mod tests {
             "timestamp": 1
         }))
         .unwrap()
+    }
+
+    #[derive(Clone)]
+    struct TestHost {
+        root: PathBuf,
+        published: Arc<StdMutex<Vec<String>>>,
+    }
+
+    impl ChatDataRoot for TestHost {
+        fn chat_data_root(&self) -> Result<PathBuf, String> {
+            Ok(self.root.clone())
+        }
+    }
+
+    impl ConversationHost for TestHost {
+        async fn prepare_selection<'a>(
+            &'a self,
+            chat: &mut Conversation,
+            previous: &AgentRuntimeConfig,
+            provider: &str,
+            model: &str,
+            imported: bool,
+        ) -> Result<Option<FinishSwitch<'a>>, String> {
+            if chat.agent_runtime.kind != previous.kind
+                || chat.provider_id != provider
+                || chat.model != model
+            {
+                if imported {
+                    return Err("import is locked".into());
+                }
+                let id = chat.id.clone();
+                let expected = chat.provider_id.clone();
+                return Ok(Some(Box::new(move || {
+                    let stored = super::super::storage::load_conversation(self, &id)?;
+                    assert_eq!(stored.provider_id, expected);
+                    Err("injected session cleanup failure".into())
+                })));
+            }
+            Ok(None)
+        }
+
+        fn publish(&self, event: RepositoryEvent<'_>) {
+            match event {
+                RepositoryEvent::Upserted { item, created, .. } => {
+                    self.published.lock().unwrap().push(if created {
+                        format!("created:{}", item.id)
+                    } else {
+                        item.title.clone()
+                    })
+                }
+                RepositoryEvent::GoalPaused(chat) => {
+                    self.published.lock().unwrap().push(chat.id.clone())
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn directory_host_commits_and_reopens_without_a_tauri_runtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = TestHost {
+            root: tmp.path().to_owned(),
+            published: Arc::default(),
+        };
+        let repo = ConversationRepository::default();
+        let initial = repo.create(&host, conversation()).await.unwrap();
+        let id = &initial.id;
+        assert_eq!(initial.revision, 1);
+        assert_eq!(
+            host.published.lock().unwrap().as_slice(),
+            ["created:conv_test"]
+        );
+        assert!(host.root.join("conversations/conv_test.sqlite3").is_file());
+        let (left, right) = tokio::join!(
+            repo.mutate_expected(&host, id, Some(1), |c| {
+                c.title = "left".into();
+                Ok(())
+            }),
+            repo.mutate_expected(&host, id, Some(1), |c| {
+                c.title = "right".into();
+                Ok(())
+            })
+        );
+        let winner = match (left, right) {
+            (Ok(chat), Err(ConversationRepositoryError::Conflict { actual: 2, .. }))
+            | (Err(ConversationRepositoryError::Conflict { actual: 2, .. }), Ok(chat)) => chat,
+            _ => panic!("only one writer may commit revision 2"),
+        };
+        assert_eq!(host.published.lock().unwrap().last(), Some(&winner.title));
+        repo.append_message(&host, id, message("assistant", "draft"))
+            .await
+            .unwrap();
+        repo.upsert_message(&host, id, message("assistant", "done"))
+            .await
+            .unwrap();
+        drop(repo);
+        let reopened = ConversationRepository::default();
+        let chat = reopened.get(&host, id).await.unwrap();
+        assert_eq!(chat.revision, 4);
+        assert_eq!(chat.messages.len(), 1);
+        assert_eq!(chat.messages[0].content, "done");
+        assert_eq!(reopened.revision(&host, id).await.unwrap(), Some(4));
+        let page = reopened
+            .query_library(&host, Default::default())
+            .await
+            .unwrap();
+        assert_eq!(page.total, 1);
+        let index = super::super::storage::load_index(&host).unwrap();
+        assert_eq!(index.conversations[0].revision, Some(4));
+        let summaries = reopened
+            .list_by_ids(&host, HashSet::from([id.clone()]))
+            .await
+            .unwrap();
+        assert_eq!(summaries[0].title, winner.title);
+        assert_eq!(summaries[0].revision, Some(4));
+        assert!(reopened.get(&host, "../conv_test").await.is_err());
+        std::fs::write(
+            host.root
+                .join("external-agent-sessions/imported-conv_test.json"),
+            b"{",
+        )
+        .unwrap();
+        assert!(reopened.get(&host, id).await.unwrap().runtime_locked);
+        assert!(reopened
+            .mutate(&host, id, |c| {
+                c.provider_id = "other".into();
+                Ok(())
+            })
+            .await
+            .is_err());
+        assert_eq!(reopened.revision(&host, id).await.unwrap(), Some(4));
+    }
+
+    #[tokio::test]
+    async fn directory_host_reports_a_committed_switch_if_session_cleanup_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = TestHost {
+            root: tmp.path().to_owned(),
+            published: Arc::default(),
+        };
+        let repo = ConversationRepository::default();
+        let initial = repo.create(&host, conversation()).await.unwrap();
+        let error = repo
+            .mutate(&host, &initial.id, |c| {
+                c.provider_id = "other".into();
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ConversationRepositoryError::Committed {
+            revision: 2, message, ..
+        } if message == "injected session cleanup failure"));
+        let stored = repo.get(&host, &initial.id).await.unwrap();
+        assert_eq!(stored.provider_id, "other");
+        assert_eq!(stored.revision, 2);
+    }
+
+    #[tokio::test]
+    async fn directory_host_pauses_only_goals_from_a_previous_launch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = TestHost {
+            root: tmp.path().to_owned(),
+            published: Arc::default(),
+        };
+        let mut chat = conversation();
+        chat.goal_state = Some(
+            serde_json::from_value(serde_json::json!({
+                "id": "goal", "version": 1, "objective": "finish", "status": "active",
+                "active_run_id": "run", "created_at": 1, "updated_at": 1
+            }))
+            .unwrap(),
+        );
+        let repo = ConversationRepository::default();
+        repo.create(&host, chat).await.unwrap();
+        assert_eq!(
+            repo.pause_unfinished_goals_after_restart(&host)
+                .await
+                .unwrap(),
+            0
+        );
+        drop(repo);
+        let restarted = ConversationRepository::default();
+        assert_eq!(
+            restarted
+                .pause_unfinished_goals_after_restart(&host)
+                .await
+                .unwrap(),
+            1
+        );
+        let paused = restarted.get(&host, "conv_test").await.unwrap();
+        let goal = paused.goal_state.unwrap();
+        assert_eq!(paused.revision, 2);
+        assert_eq!(goal.version, 2);
+        assert_eq!(goal.status, crate::chat::GoalStatus::Paused);
+        assert!(goal.active_run_id.is_none());
+        assert_eq!(host.published.lock().unwrap().last(), Some(&paused.id));
+        assert_eq!(
+            restarted
+                .pause_unfinished_goals_after_restart(&host)
+                .await
+                .unwrap(),
+            0
+        );
     }
 
     #[tokio::test]

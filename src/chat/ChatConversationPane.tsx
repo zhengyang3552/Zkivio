@@ -1,10 +1,13 @@
-import { lazy, memo, Profiler, Suspense, useRef, useState, type ProfilerOnRenderCallback, type ReactNode } from 'react'
+import { environmentView } from '../api/environmentView'
+import { lazy, memo, Profiler, Suspense, useEffect, useRef, useState, type ProfilerOnRenderCallback, type ReactNode } from 'react'
 import { TriangleAlert, X } from 'lucide-react'
 import { BotDirectHistorySurface, BotDirectHistoryTitlebar } from './bots/BotDirectHistory'
 import { ChatImageViewer } from './ChatImageViewer'
 import { ConversationLoadingState } from './ConversationLoadingState'
 import { DelegationOrigin } from './DelegationConversationStatus'
 import { ChatTitlebarActions } from './ChatTitlebarActions'
+import { getSharedEnvironmentRegistry, openEnvironmentRoute } from '../environment-runtime/public/index'
+import { conversationHash } from './chatRoutes'
 import { useConversationTransition } from './conversationTransitionStore'
 import { useStreamCoarse } from './streamingStore'
 import { useBackgroundTaskWait } from './useBackgroundTaskWait'
@@ -21,10 +24,25 @@ import type { ChatHookPayload } from '../api/tauri'
 import type { Lang } from '../components/i18n'
 import { i18n } from '../components/i18n'
 import { VoiceComposerOrb } from './voice/VoiceTrigger'
+import { isRemoteWebSession } from '../api/remoteBridge'
+import { supportsNativeVoiceHelper, useEnvironmentRuntimeSnapshot } from '../environment-runtime/public/index'
+import { ConversationHandoffBanner } from './ThreadHandoffModal'
+import type { Conversation } from './types'
+import { scheduleIdleTask } from './idleTask'
 
-const MessageList = lazy(() => import('./MessageList').then((module) => ({
-  default: module.MessageList,
-})))
+let warmedTimeline: typeof import('./MessageList').MessageList | undefined
+const loadTimeline = () => import('./MessageList').then(module => {
+  warmedTimeline = module.MessageList
+  return { default: module.MessageList }
+})
+const LazyTimeline = lazy(loadTimeline)
+
+function MessageList(props: MessageListProps) {
+  // React.lazy suspends once even when the idle import has already resolved.
+  // Choose once per mount so a completed import can't remount an active list.
+  const [Timeline] = useState(() => warmedTimeline ?? LazyTimeline)
+  return <Timeline {...props} />
+}
 
 function MessageListLoading() {
   return (
@@ -108,6 +126,8 @@ export interface ChatConversationPaneProps {
   messageListProps: MessageListProps
   hookWarning: ChatHookPayload | null
   currentConversationId: string | null
+  currentConversation?: Pick<Conversation, 'id' | 'title' | 'moved_to' | 'movedTo' | 'link_origin' | 'linkOrigin'> | null
+  onReloadConversation?: (conversationId: string) => void
   onDismissHookWarning: () => void
   importedHistoryStale: boolean
   pendingSlot: ReactNode
@@ -149,6 +169,8 @@ export const ChatConversationPane = memo(function ChatConversationPane({
   messageListProps,
   hookWarning,
   currentConversationId,
+  currentConversation = null,
+  onReloadConversation,
   onDismissHookWarning,
   importedHistoryStale,
   pendingSlot,
@@ -166,11 +188,23 @@ export const ChatConversationPane = memo(function ChatConversationPane({
   onRender,
 }: ChatConversationPaneProps) {
   const transition = useConversationTransition()
+  useEffect(() => scheduleIdleTask(() => { void loadTimeline() }, 400), [])
   const [heroComposerEntered, setHeroComposerEntered] = useState(false)
   // 目标会话的数据到达前才遮挡；到达后同一个 MessageList 直接换内容，不再铺底色等排版稳定。
   const awaitingConversation = transition.loading && transition.targetConversationId !== currentConversationId
   const { streaming, streamFrozen } = useStreamCoarse()
   const stopBackgroundWait = useBackgroundTaskWait(streaming || streamFrozen || awaitingConversation ? null : currentConversationId, lang)
+  const runtimeSnapshot = useEnvironmentRuntimeSnapshot()
+  const activeEntry = runtimeSnapshot.entries.find(
+    (entry) => entry.target.environmentId === (environmentView().environmentId || runtimeSnapshot.defaultEnvironmentId),
+  )
+  const canUseNativeVoiceHelper =
+    !isRemoteWebSession() &&
+    supportsNativeVoiceHelper(activeEntry?.target)
+  const isMovedReadOnly = Boolean(currentConversation?.moved_to ?? currentConversation?.movedTo)
+  const effectiveInputBarProps = isMovedReadOnly
+    ? { ...inputBarProps, disabled: true }
+    : inputBarProps
   return (
     <div className="chat-motion-pane-in chat-main-pane relative flex min-w-0 flex-1 flex-col">
       {usesNativeTitlebar && (
@@ -207,6 +241,16 @@ export const ChatConversationPane = memo(function ChatConversationPane({
       <BotDirectHistorySurface>
         <DelegationOrigin conversationId={awaitingConversation ? null : currentConversationId} lang={lang}
           onOpenConversation={messageListProps.onOpenConversation} />
+        <ConversationHandoffBanner
+          conversation={awaitingConversation ? null : currentConversation}
+          lang={lang}
+          onJumpToRemoteThread={(envId, threadId) => {
+            openEnvironmentRoute(getSharedEnvironmentRegistry(), envId, conversationHash(threadId))
+          }}
+          onConversationAdopted={(id) => {
+            onReloadConversation?.(id)
+          }}
+        />
         {showEmptyHero ? (
           <div data-momo-region className="chat-content-inset chat-empty-hero custom-scrollbar flex flex-1 flex-col items-center px-6 pb-10">
             <div className="chat-empty-hero-stack relative z-10 w-full max-w-4xl">
@@ -276,8 +320,10 @@ export const ChatConversationPane = memo(function ChatConversationPane({
 
             {pendingSlot}
 
-            <VoiceComposerOrb lang={lang} conversationId={currentConversationId} />
-            <InputBar {...inputBarProps} goalSlot={goalSlot} onStopBackgroundWait={stopBackgroundWait} />
+            {canUseNativeVoiceHelper && (
+              <VoiceComposerOrb lang={lang} conversationId={currentConversationId} />
+            )}
+            <InputBar {...effectiveInputBarProps} goalSlot={goalSlot} onStopBackgroundWait={stopBackgroundWait} />
           </>
         )}
         {awaitingConversation && <ConversationLoadingState />}

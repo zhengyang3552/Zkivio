@@ -5,6 +5,8 @@
 //! Existing hosts with their own run ownership can use [`agent::run_agent_loop`].
 
 pub mod agent;
+#[cfg(feature = "coding")]
+pub mod coding;
 pub mod context;
 pub mod dsml_tools;
 #[cfg(feature = "mcp")]

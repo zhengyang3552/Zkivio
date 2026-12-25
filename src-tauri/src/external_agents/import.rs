@@ -782,31 +782,39 @@ pub struct ImportRecord {
     pub original_cwd: Option<String>,
 }
 
-fn import_record_path(app: &tauri::AppHandle, conversation_id: &str) -> Result<PathBuf, String> {
-    use tauri::Manager;
-    let base = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("app_data_dir unavailable: {e}"))?
-        .join("external-agent-sessions");
+fn import_record_path(
+    app: &dyn crate::chat::storage::ChatDataRoot,
+    conversation_id: &str,
+) -> Result<PathBuf, String> {
+    crate::chat::storage::validate_conversation_id(conversation_id)?;
+    let base = app.chat_data_root()?.join("external-agent-sessions");
     std::fs::create_dir_all(&base).map_err(|e| format!("create sessions dir: {e}"))?;
     Ok(base.join(format!("imported-{conversation_id}.json")))
 }
 
-pub fn save_import_record(app: &tauri::AppHandle, record: &ImportRecord) -> Result<(), String> {
+pub fn save_import_record(
+    app: &crate::host::AppHandle,
+    record: &ImportRecord,
+) -> Result<(), String> {
     let path = import_record_path(app, &record.conversation_id)?;
     let raw = serde_json::to_string_pretty(record).map_err(|e| e.to_string())?;
     crate::chat::storage::atomic_write(&path, &raw, "import record")
 }
 
-pub(crate) fn has_import_record(app: &tauri::AppHandle, conversation_id: &str) -> bool {
+pub(crate) fn has_import_record(
+    app: &dyn crate::chat::storage::ChatDataRoot,
+    conversation_id: &str,
+) -> bool {
     // A damaged or temporarily unreadable import record still represents a pinned CLI.
     import_record_path(app, conversation_id)
         .and_then(|path| path.try_exists().map_err(|e| e.to_string()))
         .unwrap_or(true)
 }
 
-pub fn load_import_record(app: &tauri::AppHandle, conversation_id: &str) -> Option<ImportRecord> {
+pub fn load_import_record(
+    app: &crate::host::AppHandle,
+    conversation_id: &str,
+) -> Option<ImportRecord> {
     let raw = std::fs::read_to_string(import_record_path(app, conversation_id).ok()?).ok()?;
     serde_json::from_str(&raw).ok()
 }
@@ -829,9 +837,9 @@ pub struct BoundConversation {
 }
 
 pub fn bound_sessions(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
 ) -> std::collections::HashMap<(String, String), BoundConversation> {
-    use tauri::Manager;
+    use crate::host::Manager;
     let Ok(base) = app.path().app_data_dir() else {
         return std::collections::HashMap::new();
     };
@@ -1107,7 +1115,7 @@ async fn list_sessions_for(
 
 /// 列出某个项目下所有可导入的会话（读文件的 + 走 ACP 的），并标出已导入的。
 pub async fn list_importable_for_project(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     project_id: &str,
 ) -> Result<Vec<ImportableSession>, String> {
     let project = crate::chat::storage::find_project_by_id(app, project_id)?;
@@ -1204,7 +1212,7 @@ pub(crate) fn native_session_original_cwd(agent_id: &str, session_id: &str) -> O
     })
 }
 
-pub(crate) fn cleanup_unpublished_conversation(app: &tauri::AppHandle, id: &str) {
+pub(crate) fn cleanup_unpublished_conversation(app: &crate::host::AppHandle, id: &str) {
     let Ok(body) = crate::chat::storage::conversation_file_path(app, id) else {
         return;
     };
@@ -1224,7 +1232,7 @@ pub(crate) fn cleanup_unpublished_conversation(app: &tauri::AppHandle, id: &str)
 }
 
 pub(crate) struct ConversationStaging {
-    pub app: tauri::AppHandle,
+    pub app: crate::host::AppHandle,
     pub id: String,
 }
 impl Drop for ConversationStaging {
@@ -1234,11 +1242,11 @@ impl Drop for ConversationStaging {
 }
 
 fn recover_unpublished_imports(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     agent_id: &str,
     session_id: &str,
 ) -> Result<(), String> {
-    use tauri::Manager;
+    use crate::host::Manager;
     let directory = app
         .path()
         .app_data_dir()
@@ -1266,7 +1274,7 @@ fn recover_unpublished_imports(
 
 /// 导入一条会话，返回新建的对话 id。
 pub async fn import_one_session(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     project_id: &str,
     agent_id: &str,
     session_id: &str,
@@ -1277,7 +1285,7 @@ pub async fn import_one_session(
         agent_id.to_owned(),
         session_id.to_owned(),
     );
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         let lock = import_lock(&agent_id, &session_id);
         let _guard = lock.lock().await;
         import_one_session_owned(&app, &project_id, &agent_id, &session_id).await
@@ -1287,7 +1295,7 @@ pub async fn import_one_session(
 }
 
 async fn import_one_session_owned(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     project_id: &str,
     agent_id: &str,
     session_id: &str,
@@ -1338,7 +1346,7 @@ async fn import_one_session_owned(
 }
 
 async fn existing_import(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     agent_id: &str,
     session_id: &str,
     project_root: &str,
@@ -1363,7 +1371,7 @@ async fn existing_import(
 }
 
 async fn publish_import(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     project_id: &str,
     def: &RuntimeAgentDef,
     selected: &ImportableSession,
@@ -1549,7 +1557,7 @@ async fn publish_import(
 }
 
 pub(super) fn imported_pi_source(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     conversation_id: &str,
     native_id: Option<&str>,
 ) -> Option<PathBuf> {
@@ -1604,7 +1612,7 @@ fn source_title(agent_id: &str, source: Option<&Path>) -> Option<String> {
 ///
 /// 拿不到返回 `None`（codex 的 rollout 没有标题字段；opencode / kimi 的标题在各自的库里，
 /// 取它要么起进程要么读 SQLite，不值得为一个标题付这个代价）。
-pub fn cli_session_title(app: &tauri::AppHandle, conversation_id: &str) -> Option<String> {
+pub fn cli_session_title(app: &crate::host::AppHandle, conversation_id: &str) -> Option<String> {
     let (agent_id, session_id) = binding_for_conversation(app, conversation_id)?;
     let root = crate::chat::storage::load_conversation(app, conversation_id)
         .ok()
@@ -1618,7 +1626,7 @@ pub fn cli_session_title(app: &tauri::AppHandle, conversation_id: &str) -> Optio
 
 /// 从绑定文件里读出这条对话绑着哪个 `(agent_id, session_id)`。
 fn binding_for_conversation(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     conversation_id: &str,
 ) -> Option<(String, String)> {
     bound_sessions(app)
@@ -1628,7 +1636,7 @@ fn binding_for_conversation(
 }
 
 fn write_imported_image(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     conversation_id: &str,
     name: &str,
     data_base64: &str,
@@ -1648,7 +1656,7 @@ fn write_imported_image(
 ///
 /// 只比较**来源文件**的 mtime 与条数。走 ACP 重放的（opencode）没有文件可比，一律返回
 /// `false`——宁可不提示，也不要靠一次昂贵的 ACP 握手去猜，更不要误报。
-pub fn imported_history_is_stale(app: &tauri::AppHandle, conversation_id: &str) -> bool {
+pub fn imported_history_is_stale(app: &crate::host::AppHandle, conversation_id: &str) -> bool {
     let Some(record) = load_import_record(app, conversation_id) else {
         return false;
     };
@@ -2072,6 +2080,6 @@ mod tests {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 #[path = "history_lifecycle_tests.rs"]
 mod history_lifecycle_tests;

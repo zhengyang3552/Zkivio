@@ -4,9 +4,11 @@ import { useModelDatabase } from '../data/useModelDatabase'
 import { forwardRef, useImperativeHandle, useState, useEffect, useCallback, useMemo, useRef, useSyncExternalStore, type ReactNode, type SetStateAction } from 'react'
 import {
   X, RefreshCw,
-  ArrowLeft, Palette, CloudUpload,
+  ArrowLeft, Settings, SwatchBook, Command, Server, Box, SquareTerminal,
+  MessagesSquare, MonitorSmartphone, Layers, Search, Workflow, Plug,
+  Languages, ScanEye, LibraryBig, ChartColumn, CloudUpload, Info,
 } from 'lucide-react'
-import { confirm, open, save } from '@tauri-apps/plugin-dialog'
+import { confirm, open, save } from '../api/environmentDialog'
 import {
   api,
   type Settings as SettingsType,
@@ -32,10 +34,7 @@ import { useSettingsOcrDownloads } from './useSettingsOcrDownloads'
 import { useSettingsPermissions } from './useSettingsPermissions'
 import { applyProviderDraftIntent, type ProviderDraftIntent } from './providerDraftIntents'
 import { i18n, LangContext, type Lang } from '../components/i18n'
-import {
-  GeneralIcon, HotkeysIcon, TranslateIcon, LensIcon, ChatIcon, MemoryIcon, MixerIcon,
-  CliIcon, ComputerIcon, WebSearchIcon, SessionsIcon, UsageIcon, ProvidersIcon, AboutIcon, HooksIcon, PluginIcon,
-} from './NavIcons'
+import { KivioMarkIcon, ComputerIcon } from './NavIcons'
 import { formatHotkeyError, getPlatform } from './utils'
 import { type ProviderPreset } from './providerPresets'
 import { ProviderModelsPicker } from './ProviderModelsPicker'
@@ -78,6 +77,9 @@ import {
   SettingsGroup,
 } from './components'
 import { WebSearchPanel } from './WebSearchPanel'
+import { ImChannelsTab } from './im/ImChannelsTab'
+import { RemoteAccessTab } from './remote/RemoteAccessTab'
+import { KivioLinkEnvironmentsSection } from './remote/KivioLinkEnvironmentsSection'
 
 import type { SettingsTab } from './public/tabs'
 
@@ -215,6 +217,15 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
   const [reloadKey, setReloadKey] = useState(0)
   const readyEmittedRef = useRef(false)
   const toastClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const embeddedNavListRef = useRef<HTMLElement | null>(null)
+
+  useEffect(() => {
+    if (variant !== 'embedded') return
+    const nav = embeddedNavListRef.current
+    if (!nav || window.innerWidth > 767) return
+    const activeItem = nav.querySelector<HTMLElement>('[aria-current="page"]')
+    activeItem?.scrollIntoView({ inline: 'center', block: 'nearest', behavior: 'smooth' })
+  }, [activeTab, variant])
 
   const lang = settings?.settingsLanguage || 'zh'
   const memoryEditor = useSettingsMemoryEditor(undefined, lang, activeTab === 'memory')
@@ -854,52 +865,56 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
     : (lang === 'zh' ? '未配置聊天模型' : 'No chat model configured')
 
   const zh = lang === 'zh'
+  const isRemoteWeb = typeof document !== 'undefined' && document.documentElement.dataset.remoteWeb === '1'
+  const remoteHiddenTabs = new Set(['hotkeys', 'computerControl', 'translate', 'lens', 'backup'])
   // 分组只决定导航里的排列；标签页 id 与各页内容不变。
-  const navGroups = [
+  const allNavGroups = [
     {
       id: 'app',
       label: zh ? '通用' : 'General',
       items: [
-        { id: 'general' as const, label: t.tabGeneral, icon: GeneralIcon },
-        { id: 'themes' as const, label: zh ? '主题' : 'Themes', icon: Palette },
-        { id: 'hotkeys' as const, label: t.tabHotkeys, icon: HotkeysIcon },
+        { id: 'general' as const, label: t.tabGeneral, icon: Settings },
+        { id: 'themes' as const, label: zh ? '主题' : 'Themes', icon: SwatchBook },
+        { id: 'hotkeys' as const, label: t.tabHotkeys, icon: Command },
       ],
     },
     {
       id: 'models',
       label: zh ? '模型' : 'Models',
       items: [
-        { id: 'providers' as const, label: zh ? '供应商' : 'Providers', icon: ProvidersIcon },
-        { id: 'mixer' as const, label: t.tabMixer, icon: MixerIcon },
+        { id: 'providers' as const, label: zh ? '供应商' : 'Providers', icon: Server },
+        { id: 'mixer' as const, label: t.tabMixer, icon: Box },
       ],
     },
     {
       id: 'agent',
       label: 'Agent',
       items: [
-        { id: 'chat' as const, label: t.tabChatClient, icon: ChatIcon },
-        { id: 'externalAgents' as const, label: t.tabExternalAgents, icon: CliIcon },
-        { id: 'memory' as const, label: t.tabMemory, icon: MemoryIcon },
-        { id: 'webSearch' as const, label: t.tabWebSearch, icon: WebSearchIcon },
+        { id: 'chat' as const, label: t.tabChatClient, icon: KivioMarkIcon },
+        { id: 'externalAgents' as const, label: t.tabExternalAgents, icon: SquareTerminal },
+        { id: 'im' as const, label: t.chatNavIm, icon: MessagesSquare },
+        { id: 'remote' as const, label: zh ? '远程访问' : 'Remote Access', icon: MonitorSmartphone },
+        { id: 'memory' as const, label: t.tabMemory, icon: Layers },
+        { id: 'webSearch' as const, label: t.tabWebSearch, icon: Search },
         { id: 'computerControl' as const, label: zh ? '电脑操控' : 'Computer control', icon: ComputerIcon },
-        { id: 'hooks' as const, label: t.tabHooks, icon: HooksIcon },
-        { id: 'plugins' as const, label: t.chatNavPlugins, icon: PluginIcon },
+        { id: 'hooks' as const, label: t.tabHooks, icon: Workflow },
+        { id: 'plugins' as const, label: t.chatNavPlugins, icon: Plug },
       ],
     },
     {
       id: 'screen',
       label: zh ? '屏幕工具' : 'Screen tools',
       items: [
-        { id: 'translate' as const, label: t.tabTranslation, icon: TranslateIcon },
-        { id: 'lens' as const, label: t.lensTabLabel, icon: LensIcon },
+        { id: 'translate' as const, label: t.tabTranslation, icon: Languages },
+        { id: 'lens' as const, label: t.lensTabLabel, icon: ScanEye },
       ],
     },
     {
       id: 'data',
       label: zh ? '数据' : 'Data',
       items: [
-        { id: 'sessions' as const, label: t.tabSessions, icon: SessionsIcon },
-        { id: 'usage' as const, label: zh ? '使用统计' : 'Usage', icon: UsageIcon },
+        { id: 'sessions' as const, label: t.tabSessions, icon: LibraryBig },
+        { id: 'usage' as const, label: zh ? '使用统计' : 'Usage', icon: ChartColumn },
         { id: 'backup' as const, label: zh ? '备份与同步' : 'Backup & sync', icon: CloudUpload },
       ],
     },
@@ -907,10 +922,16 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
       id: 'about',
       label: '',
       items: [
-        { id: 'about' as const, label: zh ? '关于' : 'About', icon: AboutIcon },
+        { id: 'about' as const, label: zh ? '关于' : 'About', icon: Info },
       ],
     },
   ]
+  const navGroups = isRemoteWeb
+    ? allNavGroups
+        .map((group) => ({ ...group, items: group.items.filter((item) => !remoteHiddenTabs.has(item.id)) }))
+        .filter((group) => group.items.length > 0)
+    : allNavGroups
+  const displayTab = isRemoteWeb && remoteHiddenTabs.has(activeTab) ? 'general' : activeTab
   const pageMeta: Record<typeof activeTab, { title: string; subtitle: string; right?: string }> = {
     backup: {
       title: lang === 'zh' ? '备份与同步' : 'Backup & sync',
@@ -964,6 +985,16 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
         ? '本机的外部 CLI 代理：安装更新、供应商、模型与扩展。'
         : 'External CLI agents on this machine: install and update, providers, models, and extensions.',
     },
+    im: {
+      title: t.chatNavIm,
+      subtitle: lang === 'zh'
+        ? '为 Bot 接入飞书、企业微信、微信（个人）、QQ 与 Telegram，集中管理在线状态与陌生人配对。'
+        : 'Connect Feishu, WeCom, WeChat, QQ, and Telegram to your Bots and manage pairing requests.',
+    },
+    remote: {
+      title: zh ? '远程访问' : 'Remote Access',
+      subtitle: '',
+    },
     hooks: {
       title: t.tabHooks,
       subtitle: t.hooksPageSubtitle,
@@ -1010,7 +1041,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
             label={lang === 'zh' ? '返回对话' : 'Back to chat'}
           />
         </nav>
-        <nav className="settings-embedded-nav-list custom-scrollbar">
+        <nav ref={embeddedNavListRef} className="settings-embedded-nav-list custom-scrollbar">
           {navGroups.map((group) => (
             <div key={group.id} className="settings-nav-group" role="group" aria-label={group.label || undefined}>
               {group.label && <div className="settings-nav-group-title">{group.label}</div>}
@@ -1020,7 +1051,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                   <SidebarNavItem
                     key={item.id}
                     onClick={() => selectTab(item.id)}
-                    active={activeTab === item.id}
+                    active={displayTab === item.id}
                     icon={<Icon size={18} strokeWidth={1.75} />}
                     label={item.label}
                   />
@@ -1043,10 +1074,12 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                     key={item.id}
                     type="button"
                     onClick={() => selectTab(item.id)}
-                    className={`kv-nav-item ${activeTab === item.id ? 'active' : ''}`}
+                    title={item.label}
+                    aria-label={item.label}
+                    className={`kv-nav-item ${displayTab === item.id ? 'active' : ''}`}
                     data-tauri-drag-region="false"
                   >
-                    <Icon strokeWidth={1.7} />
+                    <Icon size={16} strokeWidth={1.75} />
                     <span>{item.label}</span>
                   </button>
                 )
@@ -1071,7 +1104,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
             >
               <div className={activeTab === 'usage' ? 'settings-usage-title' : undefined}>
                 <div className={activeTab === 'usage' ? 'usage-header-bar' : 'flex items-center gap-3'}>
-                  <div className="kv-page-title">{pageMeta[activeTab].title}</div>
+                  <div className="kv-page-title">{pageMeta[displayTab].title}</div>
                   {activeTab === 'usage' && (
                     <>
                       <div className="usage-nav-tabs" role="tablist" aria-label={pageMeta.usage.title} data-tauri-drag-region="false">
@@ -1098,25 +1131,25 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                     </>
                   )}
                 </div>
-                {pageMeta[activeTab].subtitle ? (
-                  <div className="kv-page-sub">{pageMeta[activeTab].subtitle}</div>
+                {pageMeta[displayTab].subtitle ? (
+                  <div className="kv-page-sub">{pageMeta[displayTab].subtitle}</div>
                 ) : null}
               </div>
-              {pageMeta[activeTab].right ? <div className="kv-page-header-right">{pageMeta[activeTab].right}</div> : null}
+              {pageMeta[displayTab].right ? <div className="kv-page-header-right">{pageMeta[displayTab].right}</div> : null}
             </header>
           )}
 
           <div
             className={`kv-scroll custom-scrollbar ${variant === 'embedded' ? 'settings-embedded-scroll' : ''}${activeTab === 'sessions' || isPluginsTab ? ' kv-scroll--fill' : ''}${isPluginsTab ? ' kv-scroll--plugins' : ''}`}
           >
-            {activeTab === 'backup' && <BackupSection controller={settingsBackup} lang={lang} />}
+            {!isRemoteWeb && activeTab === 'backup' && <BackupSection controller={settingsBackup} lang={lang} />}
 
             {activeTab === 'themes' && (
               <ThemeTab settings={settings} lang={lang} draft={themeDraft}
                 onDraftChange={setThemeDraft} onCommit={commitThemeSettings} />
             )}
             {/* ===== 基础设置标签页 ===== */}
-            {activeTab === 'general' && (
+            {displayTab === 'general' && (
               <>
                 <AppearanceGroup
                   settings={settings}
@@ -1134,6 +1167,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                   t={t}
                   lang={lang}
                   onUpdateSettings={updateSettings}
+                  hideStartupWindow={isRemoteWeb}
                 />
 
                 <NetworkProxyGroup
@@ -1161,7 +1195,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                   </SettingRow>
                 </SettingsGroup>
 
-                {permissions.status?.platform === 'macos' && (
+                {!isRemoteWeb && permissions.status?.platform === 'macos' && (
                   <PermissionsGroup
                     t={t}
                     permissionStatus={permissions.status}
@@ -1174,7 +1208,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
             )}
 
             {/* ===== 翻译设置标签页 ===== */}
-            {activeTab === 'translate' && (
+            {!isRemoteWeb && activeTab === 'translate' && (
               <>
                 <TranslateTab
                   settings={settings}
@@ -1207,7 +1241,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
             )}
 
             {/* ===== 快捷键标签页：集中所有全局热键 ===== */}
-            {activeTab === 'hotkeys' && (
+            {!isRemoteWeb && activeTab === 'hotkeys' && (
               <HotkeysTab
                 settings={settings}
                 t={t}
@@ -1223,7 +1257,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
             )}
 
             {/* ===== Lens 标签页 ===== */}
-            {activeTab === 'lens' && (
+            {!isRemoteWeb && activeTab === 'lens' && (
               <LensTab
                 settings={settings}
                 t={t}
@@ -1295,7 +1329,15 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
               />
             )}
 
-            {activeTab === 'computerControl' && (
+            {activeTab === 'im' && (
+              <ImChannelsTab lang={lang} />
+            )}
+
+            {activeTab === 'remote' && (
+              isRemoteWeb ? <KivioLinkEnvironmentsSection lang={lang} /> : <RemoteAccessTab lang={lang} />
+            )}
+
+            {!isRemoteWeb && activeTab === 'computerControl' && (
               <ComputerControlTab lang={lang} tools={settings.chatTools} onChange={updateChatTools} />
             )}
 

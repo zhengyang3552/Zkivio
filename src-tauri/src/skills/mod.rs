@@ -1,4 +1,5 @@
 mod discover;
+pub(crate) use discover::ensure_skill_source;
 mod runtime;
 mod types;
 
@@ -25,18 +26,19 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use tauri::{AppHandle, Manager};
+use crate::host::{AppHandle, Manager};
+#[cfg(feature = "desktop")]
 use tauri_plugin_shell::ShellExt;
 
 use crate::state::AppState;
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_skills_list(
     app: AppHandle,
     skill_scan_paths: Option<Vec<String>>,
     project_cwd: Option<String>,
 ) -> SkillListResult {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let paths = skill_scan_paths
             .unwrap_or_else(|| state.settings_read().chat_tools.skill_scan_paths.clone());
@@ -83,13 +85,13 @@ pub async fn chat_skills_list(
     })
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_skills_read(
     app: AppHandle,
     skill_id: String,
     project_cwd: Option<String>,
 ) -> SkillReadResult {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let settings = state.settings_read().chat_tools.clone();
         if let Some(err) =
@@ -127,10 +129,11 @@ pub async fn chat_skills_read(
     })
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 #[allow(deprecated)]
-pub fn chat_skills_open_folder(app: AppHandle) -> SkillOpenFolderResult {
-    match user_skills_dir(&app) {
+pub fn chat_skills_open_folder(app: tauri::AppHandle) -> SkillOpenFolderResult {
+    match user_skills_dir(&app.clone().into()) {
         Ok(dir) => {
             let path = dir.display().to_string();
             if let Err(err) = app.shell().open(&path, None) {
@@ -155,9 +158,9 @@ pub fn chat_skills_open_folder(app: AppHandle) -> SkillOpenFolderResult {
     }
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_skills_import(app: AppHandle, path: String) -> SkillImportResult {
-    tauri::async_runtime::spawn_blocking(move || import_skill(app, path))
+    crate::host::async_runtime::spawn_blocking(move || import_skill(app, path))
         .await
         .unwrap_or_else(|error| SkillImportResult {
             success: false,
@@ -207,9 +210,9 @@ pub(crate) fn import_skill(app: AppHandle, path: String) -> SkillImportResult {
 
 /// 卸载用户技能：先删 `~/.kivio/skills/<id>`，再回退旧 `{app_data}/skills/<id>`。
 /// `~/.agents/skills` 是共享目录，不从这里删。内置与插件技能也无法经此删除。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_skills_uninstall(app: AppHandle, id: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         if id.is_empty() || id.contains('/') || id.contains('\\') || id.contains("..") {
             return Err("invalid skill id".to_string());
         }
@@ -260,7 +263,7 @@ fn normalize_skill_download_url(url: &str) -> String {
 
 /// 技能市场安装：从 ClawHub 下载链 / GitHub 仓库 / 直链 zip 下载 zip 并落盘。
 /// 浏览/搜索/owner 消歧在前端完成，这里只负责下载 + 复用 `install_skill_zip_bytes`。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_skills_install_from_url(app: AppHandle, url: String) -> SkillImportResult {
     match install_skill_from_url(&app, &url).await {
         Ok(meta) => SkillImportResult {

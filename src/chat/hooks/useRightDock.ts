@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { environmentView } from '../../api/environmentView'
+import { isEmbeddedDock } from '../dock/useDockCapabilities'
 import { peekSettings, subscribeSettings } from '../../api/settingsCache'
 import { notifyError } from '../../components/appNoticeStore'
 import { useT } from '../../components/i18n'
@@ -10,9 +12,11 @@ import {
   onDockDiffPreviewRequest,
   onDockMarkdownPreviewRequest,
   onDockPreviewRequest,
+  onDockSideAskRequest,
 } from '../dock/dockPreview'
 import { resolveDockPreviewTarget } from '../dock/dockPreviewTarget'
 import type { DockOpenTabRequest, DockPreviewRequest, DockRevealRequest, DockTab } from '../dock/RightDock'
+import type { DockSideAskRequest } from '../dock/SideAskPanel'
 import {
   getRememberedDockOpen,
   getRememberedDockTab,
@@ -60,7 +64,8 @@ export function useRightDock({
     scope: string
     path: string
   } | null>(null)
-  const scope = JSON.stringify([projectId, agentRuntimeKind, workingRoot])
+  const owner = environmentView()
+  const scope = JSON.stringify([owner.environmentId, owner.revision, projectId, agentRuntimeKind, workingRoot])
   const currentDirectory = directory?.scope === scope && directory.conversationId === conversationId
   const workdir = worktreePath || (currentDirectory ? directory.path : '')
   // 同项目切换时可以保留标题栏的画面；文件树和操作仍等待当前对话的目录。
@@ -71,11 +76,18 @@ export function useRightDock({
   const [treeExpanded, setTreeExpandedState] = useState<string[]>([])
   const [reveal, setReveal] = useState<DockRevealRequest>(null)
   const [preview, setPreview] = useState<DockPreviewRequest>(null)
+  const [sideAsk, setSideAsk] = useState<DockSideAskRequest>(null)
+  const sideAskNonceRef = useRef(0)
+  const openRef = useRef(open)
+  openRef.current = open
+  const tabRef = useRef(tab)
+  tabRef.current = tab
 
-  // 文件树展开状态按 workdir 持久化，workdir 切换时重新载入。
+  const treeKey = owner.environmentId && !owner.primaryLocal ? JSON.stringify([owner.environmentId, workdir]) : workdir
+  // Tree paths are project data. Window width and tab preferences remain local.
   useEffect(() => {
-    setTreeExpandedState(workdir ? getRememberedTreeExpanded(workdir) : [])
-  }, [workdir])
+    setTreeExpandedState(workdir ? getRememberedTreeExpanded(treeKey) : [])
+  }, [treeKey, workdir])
 
   const showTab = useCallback((next: DockTab) => {
     setTabState(next)
@@ -86,16 +98,20 @@ export function useRightDock({
   }, [])
 
   useEffect(() => deviceApi.subscribe(({ conversationId: changed, kind }) => {
-    if (kind === 'opened' && changed === conversationId) showTab('devices')
+    if (isEmbeddedDock() && kind === 'opened' && changed === conversationId) showTab('devices')
   }), [conversationId, showTab])
 
   useTauriEvent(previewApi.subscribe, ({ conversationId: changed, kind }) => {
-    if (kind === 'opened' && changed === conversationId) showTab('preview')
+    if (isEmbeddedDock() && kind === 'opened' && changed === conversationId) showTab('preview')
   }, [conversationId, showTab])
 
   // 按请求对象身份确认，避免旧请求的确认清除更新的请求。
   const onOpenTabRequestHandled = useCallback((request: DockOpenTabRequest) => {
     setOpenTabRequest((current) => current === request ? null : current)
+  }, [])
+
+  const onSideAskRequestHandled = useCallback((nonce: number) => {
+    setSideAsk((current) => (current?.nonce === nonce ? null : current))
   }, [])
 
   const toggle = useCallback(() => {
@@ -131,8 +147,8 @@ export function useRightDock({
 
   const setTreeExpanded = useCallback((paths: string[]) => {
     setTreeExpandedState(paths)
-    if (workdir) rememberTreeExpanded(workdir, paths)
-  }, [workdir])
+    if (workdir) rememberTreeExpanded(treeKey, paths)
+  }, [treeKey, workdir])
 
   /** Git 面板「在文件树中定位」：切到文件 tab 并展开定位。 */
   const revealInTree = useCallback((path: string) => {
@@ -148,6 +164,7 @@ export function useRightDock({
     let pending: (() => void) | undefined
     setPreview(null)
     setReveal(null)
+    setSideAsk(null)
     if (resolving) {
       void dockApi.resolveCwd(conversationId, projectId).catch(() => '').then((resolved) => {
         if (!active) return
@@ -196,6 +213,22 @@ export function useRightDock({
     setPreview((prev) => ({ kind: 'markdown', ...payload, nonce: (prev?.nonce ?? 0) + 1 }))
   }), [showTab])
 
+  // 消息区划词「旁路提问」或快捷键 Cmd/Ctrl+E → 打开右侧栏「旁路提问」页签。
+  useEffect(() => onDockSideAskRequest((payload) => {
+    if (payload.toggleIfActive && !payload.quote && openRef.current && tabRef.current === 'side_ask') {
+      close()
+      return
+    }
+    showTab('side_ask')
+    sideAskNonceRef.current += 1
+    const nextNonce = sideAskNonceRef.current
+    setSideAsk({
+      quote: payload.quote,
+      sourceMessageId: payload.sourceMessageId,
+      nonce: nextNonce,
+    })
+  }), [close, showTab])
+
   /** 文件树「插入 @ 引用」：经 composerInsert 文本信道注入输入框正文。 */
   const insertMention = useCallback((path: string) => {
     insertTextIntoComposer(`${formatComposerFileMention(path)} `)
@@ -214,6 +247,8 @@ export function useRightDock({
     treeExpanded,
     reveal,
     preview,
+    sideAsk,
+    onSideAskRequestHandled,
     toggle,
     close,
     openGit,

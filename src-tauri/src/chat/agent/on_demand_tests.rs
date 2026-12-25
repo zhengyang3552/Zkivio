@@ -55,8 +55,8 @@ async fn on_demand_direct_legacy_call_executes_without_provider_declaration() {
 #[test]
 #[ignore = "requires configured provider; sends only synthetic tool catalog and isolated empty automation list"]
 fn live_on_demand_catalog_then_automation_list() {
-    use tauri::Manager;
-    struct NativeDispatcher(tauri::AppHandle);
+    use crate::host::Manager;
+    struct NativeDispatcher(crate::host::AppHandle);
     impl ToolExecutor for NativeDispatcher {
         fn call<'a>(
             &'a self,
@@ -108,16 +108,9 @@ fn live_on_demand_catalog_then_automation_list() {
     let model = std::env::var("KIVIO_TOOL_LIVE_MODEL").unwrap_or_else(|_| chat.model.clone());
     assert!(provider.authentication_ready());
     let directory = tempfile::tempdir().unwrap();
-    let mut context = tauri::generate_context!();
-    context.config_mut().identifier = directory.path().to_string_lossy().into_owned();
-    context.config_mut().app.windows.clear();
-    let application = tauri::Builder::default()
-        .any_thread()
-        .manage(test_app_state())
-        .build(context)
-        .unwrap();
-    let app = application.handle();
-    tauri::async_runtime::block_on(async {
+    let app = &crate::host::AppHandle::new(directory.path().to_path_buf());
+    app.manage(test_app_state());
+    crate::host::async_runtime::block_on(async {
         let state = app.state::<AppState>();
         crate::settings::update_settings_in_memory(&state, |settings| {
             settings.chat_tools.native_tools.working_directory =

@@ -5,6 +5,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use crate::kivio_link::ownership::HostWritePermit;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
@@ -14,22 +15,41 @@ pub const MAX_RUNS_PER_TASK: usize = 100;
 
 pub struct Store {
     dir: PathBuf,
+    permit: Option<HostWritePermit>,
 }
 
 impl Store {
+    #[cfg(test)]
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+        Self { dir, permit: None }
+    }
+
+    pub(super) fn owned(dir: PathBuf, permit: HostWritePermit) -> Self {
+        Self {
+            dir,
+            permit: Some(permit),
+        }
+    }
+
+    pub(super) fn check_owner(&self) -> Result<(), String> {
+        if let Some(permit) = &self.permit {
+            permit.check()?;
+        }
+        Ok(())
     }
 
     pub fn load_tasks(&self) -> Result<Vec<ScheduledTask>, String> {
+        self.check_owner()?;
         read_list(&self.dir.join("tasks.json"))
     }
 
     pub fn save_tasks(&self, tasks: &[ScheduledTask]) -> Result<(), String> {
+        self.check_owner()?;
         write_json(&self.dir.join("tasks.json"), tasks)
     }
 
     pub fn load_runs(&self, task_id: &str) -> Result<Vec<TaskRun>, String> {
+        self.check_owner()?;
         read_list(&self.runs_path(task_id))
     }
 
@@ -62,16 +82,19 @@ impl Store {
             run.clone()
         };
         runs.truncate(MAX_RUNS_PER_TASK);
-        write_json(&self.runs_path(&run.task_id), &runs)?;
+        self.save_runs(&run.task_id, &runs)?;
         Ok(saved)
     }
 
     pub fn save_runs(&self, task_id: &str, runs: &[TaskRun]) -> Result<(), String> {
+        self.check_owner()?;
         write_json(&self.runs_path(task_id), runs)
     }
 
     pub fn delete_runs(&self, task_id: &str) {
-        let _ = fs::remove_file(self.runs_path(task_id));
+        if self.check_owner().is_ok() {
+            let _ = fs::remove_file(self.runs_path(task_id));
+        }
     }
 
     fn runs_path(&self, task_id: &str) -> PathBuf {
@@ -167,15 +190,14 @@ fn write_unique_backup(path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
 fn can_fold_scheduled_skip(existing: &TaskRun, incoming: &TaskRun) -> bool {
     if existing.status != RunStatus::Skipped
         || incoming.status != RunStatus::Skipped
-        || existing.trigger != RunTrigger::Schedule
-        || incoming.trigger != RunTrigger::Schedule
+        || existing.trigger != incoming.trigger
         || existing.skip_kind != incoming.skip_kind
     {
         return false;
     }
-    match existing.skip_kind {
-        Some(TaskSkipKind::Missed) => true,
-        Some(TaskSkipKind::Precheck) => {
+    match (existing.trigger, existing.skip_kind) {
+        (RunTrigger::Schedule, Some(TaskSkipKind::Missed)) => true,
+        (RunTrigger::Schedule | RunTrigger::FileWatch, Some(TaskSkipKind::Precheck)) => {
             match (&existing.precheck_result, &incoming.precheck_result) {
                 (Some(a), Some(b)) => {
                     a.command == b.command
@@ -185,6 +207,9 @@ fn can_fold_scheduled_skip(existing: &TaskRun, incoming: &TaskRun) -> bool {
                 _ => existing.error == incoming.error,
             }
         }
+        (RunTrigger::Webhook, Some(TaskSkipKind::Filter)) => true,
+        // A quiet model reply still incurred usage and has its own message IDs.
+        (_, Some(TaskSkipKind::NoChange)) => false,
         _ => false,
     }
 }

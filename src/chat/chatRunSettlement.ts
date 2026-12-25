@@ -7,6 +7,7 @@ export interface ChatRunTerminal {
   conversationId: string
   runId?: string | null
   reason?: ChatRunOutcome
+  withdrawn?: boolean
   /** Execution generation captured before asynchronous invoke settlement. */
   turnEpoch?: number
 }
@@ -112,7 +113,7 @@ export function createChatRunSettlement() {
       const pending = deferred.get(conversationId)
       deferred.delete(conversationId)
       const terminal = pending?.token === token ? pending.terminal : null
-      if (ports.recordOutcome) {
+      if (ports.recordOutcome && !terminal?.withdrawn) {
         const outcome = invokeOutcome(persistedConversation, terminal?.reason ?? invocation.groupedOutcome, invocation.fanOut)
         if (outcome) ports.recordOutcome(conversationId, outcome)
       }

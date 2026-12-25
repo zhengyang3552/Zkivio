@@ -156,6 +156,7 @@ export type LinkedPullRequest = {
   title: string
   url: string
   watching: boolean
+  ci?: { botId: string; head: string; phase: string; requestId: string | null }
 }
 
 export type PullRequestItem = {
@@ -248,10 +249,13 @@ function pickStringArray(record: RawRecord, camel: string, snake: string): strin
 export function normalizeLinkedPullRequests(raw: unknown): LinkedPullRequest[] {
   if (!Array.isArray(raw)) return []
   return raw.flatMap((value: unknown) => {
-    const { number, title, url, watching } = asRecord(value)
+    const { number, title, url, watching, ci } = asRecord(value)
+    const { botId, head, phase, requestId } = asRecord(ci)
+    const assignment = typeof botId === 'string' && typeof head === 'string' && typeof phase === 'string'
+      ? { ci: { botId, head, phase, requestId: typeof requestId === 'string' ? requestId : null } } : {}
     return typeof number === 'number' && Number.isSafeInteger(number) && number > 0
       && typeof title === 'string' && typeof url === 'string' && typeof watching === 'boolean'
-      ? [{ number, title, url, watching }]
+      ? [{ number, title, url, watching, ...assignment }]
       : []
   })
 }

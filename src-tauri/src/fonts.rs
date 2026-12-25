@@ -2,7 +2,7 @@
 //! 前端无法枚举（WKWebView 不支持 queryLocalFonts），故走原生：
 //! macOS = CoreText，Windows = GDI，其余平台返回空。复用现有 core-foundation / windows 依赖，不新增。
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn list_system_fonts() -> Vec<String> {
     let mut names = enumerate_system_fonts();
     // 去掉系统隐藏字体（. 前缀，如 .AppleSystemUIFont）；去重 + 不区分大小写排序。

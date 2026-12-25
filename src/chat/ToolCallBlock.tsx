@@ -33,7 +33,15 @@ import { CliIcon, KnowledgeIcon, LensIcon, McpIcon, MediaIcon, MemoryIcon, Mixer
 import { ToolAccessIcon, ToolAgentIcon, ToolArtifactsIcon, ToolAskUserIcon, ToolBatchIcon, ToolBrowserIcon, ToolCodeEvalIcon, ToolCopyIcon, ToolDeleteIcon, ToolEditIcon, ToolFetchIcon, ToolFlowIcon, ToolFolderIcon, ToolFolderPlusIcon, ToolGenericIcon, ToolGlobIcon, ToolGoalIcon, ToolHtmlIcon, ToolImageEditIcon, ToolImageGenIcon, ToolMonitorIcon, ToolMoveIcon, ToolNotifyIcon, ToolOutlineIcon, ToolReadIcon, ToolRouteIcon, ToolSaveIcon, ToolSendIcon, ToolStopIcon, ToolSymbolIcon, ToolTeamIcon, ToolTriggerIcon, ToolWorktreeIcon, ToolWriteIcon } from '../components/ToolActionIcons'
 import { ToolBrandIcon } from '../components/ToolBrandIcon'
 import { api } from '../api/tauri'
+import { notifyError } from '../components/appNoticeStore'
 import { HistoricalToolResult } from './HistoricalToolResult'
+import {
+  compactTaskId,
+  parseAntigravityCommandOutput,
+  sanitizeCommandOutputText,
+  type AntigravityCommandResultView,
+  type CommandCheckStatus,
+} from './antigravityCommandOutput'
 import { useLang, useT, type I18n, type Lang } from '../components/i18n'
 import { automationHash, setHash } from './chatRoutes'
 import { loadAttachmentDataUrl } from './attachmentPreview'
@@ -125,8 +133,13 @@ function toolActionName(toolCall: ToolCallRecord): string {
  *  claude Code 的内置工具用 `file_path`（NotebookEdit 用 `notebook_path`），Kivio 原生工具
  *  用 `path`。只读 `path` 的话，即便工具名归一化对上了，claude 的 Read/Write/Edit 依然拿不到
  *  目标 —— 名字和字段名是两处**各自独立**的错配。 */
+function stripPiAtPrefix(raw: string): string {
+  const trimmed = raw.trim()
+  return trimmed.startsWith('@') && /[\\/]/.test(trimmed.slice(1)) ? trimmed.slice(1) : trimmed
+}
+
 function toolPathArgument(args: Record<string, unknown> | null): string {
-  return firstString(
+  return stripPiAtPrefix(firstString(
     args?.path,
     args?.file_path,
     args?.filePath,
@@ -140,7 +153,7 @@ function toolPathArgument(args: Record<string, unknown> | null): string {
     args?.DirectoryPath,
     args?.dir_path,
     args?.directory,
-  )
+  ))
 }
 
 type ToolGlyphComponent = LucideIcon | ComponentType<{ size?: number; strokeWidth?: number; className?: string; 'data-tool-icon'?: string }>
@@ -162,6 +175,7 @@ function isDirectoryReadToolCall(toolCall: ToolCallRecord): boolean {
   const rawResult = toolCall.result_preview ?? toolCall.resultPreview ?? toolCall.result ?? toolCall.output
   if (typeof rawResult === 'string') {
     if (/^\s*\{[\s\S]{0,240}"entries"\s*:\s*\[/.test(rawResult)) return true
+    if (/<type>\s*directory\s*<\/type>/i.test(rawResult) && /<entries>/i.test(rawResult)) return true
   } else if (Array.isArray(objectValue(rawResult)?.entries)) {
     return true
   }
@@ -289,7 +303,12 @@ function toolGlyph(toolCall: ToolCallRecord): ResolvedToolGlyph | undefined {
       return { Icon: ToolGoalIcon }
     case 'yield':
     case 'send_message':
+    case 'post_message':
       return { Icon: ToolSendIcon }
+    case 'read_board':
+      return { Icon: ToolReadIcon }
+    case 'swarm_wait':
+      return { Icon: ScheduleIcon }
     case 'memory':
     case 'memory_read':
     case 'memory_search':
@@ -496,13 +515,136 @@ function runningPartialOutput(toolCall: ToolCallRecord): string {
 
 function StreamingToolOutput({ output }: { output: string }) {
   const ref = useRef<HTMLPreElement>(null)
+  const cleaned = useMemo(() => sanitizeCommandOutputText(output), [output])
   useLayoutEffect(() => {
     if (ref.current) ref.current.scrollTop = ref.current.scrollHeight
-  }, [output])
+  }, [cleaned])
   return (
     <pre ref={ref} tabIndex={0} className="custom-scrollbar max-h-40 overflow-x-hidden overflow-y-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-[1.5] text-neutral-500">
-      {output}
+      {cleaned}
     </pre>
+  )
+}
+
+const COMMAND_CHECK_TONE: Record<CommandCheckStatus, string> = {
+  passed: 'text-success',
+  failed: 'text-danger',
+  pending: 'text-warning',
+  skipped: 'text-muted-foreground',
+}
+
+function commandCheckLabel(t: I18n, status: CommandCheckStatus): string {
+  switch (status) {
+    case 'passed': return t.prChecksSuccess
+    case 'failed': return t.prChecksFailure
+    case 'pending': return t.prChecksPending
+    case 'skipped': return t.prChecksSkipped
+  }
+}
+
+function AntigravityCommandResult({
+  view,
+  conversationId,
+}: { view: AntigravityCommandResultView; conversationId?: string | null }) {
+  const t = useT()
+  const { imagePath, outputFilePath } = view
+  const openImage = async () => {
+    if (!imagePath) return
+    const name = imagePath.split(/[\\/]/).pop() || imagePath
+    const src = await loadAttachmentDataUrl({ type: 'image', path: imagePath, name }, conversationId)
+      .catch(() => null)
+    if (src) {
+      openChatImageViewer({ src, alt: name, name, path: imagePath, conversationId })
+    } else {
+      await api.openLocalFile(imagePath)
+    }
+  }
+  const hasMeta = Boolean(
+    view.backgroundTask
+    || view.exitCode !== undefined
+    || view.duration
+    || view.truncated
+    || view.earlierTruncated
+    || view.outputFilePath
+    || view.imagePath,
+  )
+  const exitTone = view.exitCode === undefined
+    ? ''
+    : view.exitCode === 0
+      ? 'text-muted-foreground'
+      : 'text-danger font-medium'
+  return (
+    <div className="min-w-0 space-y-1.5">
+      {view.cwd && (
+        <div className="truncate font-mono text-[11px] text-muted-foreground" title={view.cwd}>
+          {view.cwd}
+        </div>
+      )}
+      {hasMeta && (
+        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-muted-foreground">
+          {view.backgroundTask && (
+            <span className="font-mono text-foreground/80" title={view.backgroundTask.fullTaskId}>
+              {t.toolCardBackgroundTask} · {view.backgroundTask.taskId}
+            </span>
+          )}
+          {view.exitCode !== undefined && (
+            <span className={`tabular-nums ${exitTone}`}>
+              {fill(t.toolCardExitCode, 'n', view.exitCode)}
+            </span>
+          )}
+          {view.duration && <span className="tabular-nums">{view.duration}</span>}
+          {view.earlierTruncated && <span>{t.toolCardEarlierTruncated}</span>}
+          {view.truncated && <span>{t.toolCardOutputTruncated}</span>}
+          {outputFilePath && (
+            <Button
+              variant="ghost"
+              size="sm"
+              title={outputFilePath}
+              onClick={() => {
+                if (!requestDockPreview(outputFilePath)) void api.openLocalFile(outputFilePath).catch((error: unknown) => notifyError(String(error)))
+              }}
+            >
+              {view.backgroundTask ? t.toolCardOpenTaskLog : t.toolCardOpenFullOutput}
+            </Button>
+          )}
+          {imagePath && (
+            <Button
+              variant="ghost"
+              size="sm"
+              title={imagePath}
+              onClick={() => void openImage().catch((error: unknown) => notifyError(String(error)))}
+            >
+              {t.toolCardOpenOutputImage}
+            </Button>
+          )}
+        </div>
+      )}
+      {view.checks && view.checks.length > 0 && (
+        <ul className="min-w-0 divide-y divide-border rounded-md border border-border/70 px-2">
+          {view.checks.map((item, index) => (
+            <li key={`${item.name}-${index}`} className="flex min-w-0 items-baseline gap-2 py-1 text-[11px]">
+              <span className="min-w-0 flex-1 break-words text-foreground">{item.name}</span>
+              {item.detail && (
+                <span className="min-w-0 max-w-[40%] truncate font-mono text-muted-foreground" title={item.detail}>
+                  {item.detail}
+                </span>
+              )}
+              <span className={`shrink-0 ${COMMAND_CHECK_TONE[item.status]}`}>
+                {commandCheckLabel(t, item.status)}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+      {view.output && (
+        <pre
+          tabIndex={0}
+          className="custom-scrollbar max-h-56 overflow-auto rounded-md bg-muted px-2 py-1.5 font-mono text-[11px] leading-[1.55] whitespace-pre text-foreground/85"
+        >
+          {view.output}
+        </pre>
+      )}
+    </div>
   )
 }
 
@@ -700,17 +842,73 @@ function upsertLiveNode(
 function normalizeFileMutationFile(value: unknown): FileMutationFile | null {
   const file = objectValue(value)
   if (!file) return null
-  const path = typeof file.path === 'string' ? file.path.trim() : ''
+  const path = firstString(file.path, file.filePath, file.relativePath, file.movePath).trim()
   if (!path) return null
+  const kindObj = objectValue(file.kind)
+  const operation = firstString(file.operation, file.type, typeof file.kind === 'string' ? file.kind : kindObj?.type) || 'edit'
+  const diff = firstString(file.diff, file.patch)
   return {
     path,
-    operation: typeof file.operation === 'string' ? file.operation : 'edit',
+    operation,
     bytesWritten: numberValue(file.bytesWritten),
     bytes_written: numberValue(file.bytes_written),
     additions: numberValue(file.additions),
     removals: numberValue(file.removals),
-    diff: typeof file.diff === 'string' ? file.diff : '',
+    diff,
   }
+}
+
+function countDiffPlusMinus(diff: string): { additions: number; removals: number } {
+  let additions = 0
+  let removals = 0
+  for (const line of diff.split('\n')) {
+    if (line.startsWith('+++') || line.startsWith('---')) continue
+    if (line.startsWith('+')) additions += 1
+    else if (line.startsWith('-')) removals += 1
+  }
+  return { additions, removals }
+}
+
+function acpDiffBlocksToPatch(blocks: unknown[]): { diff: string; files: FileMutationFile[] } {
+  const chunks: string[] = []
+  const files: FileMutationFile[] = []
+  for (const item of blocks) {
+    const block = objectValue(item)
+    if (!block || (block.type && block.type !== 'diff')) continue
+    const path = firstString(block.path, block.filePath).trim()
+    const explicitPatch = firstString(block.patch, block.diff)
+    let blockDiff = explicitPatch
+    if (!blockDiff) {
+      const oldText = stringValue(block.oldText ?? block.old_text)
+      const newText = stringValue(block.newText ?? block.new_text)
+      if (oldText || newText) {
+        const cleanPath = path.replace(/\\/g, '/')
+        const header = cleanPath
+          ? `diff --git a/${cleanPath} b/${cleanPath}\n--- a/${cleanPath}\n+++ b/${cleanPath}\n@@ @@\n`
+          : '@@ @@\n'
+        const removed = oldText ? oldText.split('\n').map((line) => `-${line}`).join('\n') : ''
+        const added = newText ? newText.split('\n').map((line) => `+${line}`).join('\n') : ''
+        blockDiff = `${header}${[removed, added].filter(Boolean).join('\n')}`
+      }
+    } else if (path && !blockDiff.includes('diff --git ')) {
+      const cleanPath = path.replace(/\\/g, '/')
+      blockDiff = `diff --git a/${cleanPath} b/${cleanPath}\n${blockDiff}`
+    }
+    if (blockDiff) {
+      chunks.push(blockDiff)
+      if (path) {
+        const counts = countDiffPlusMinus(blockDiff)
+        files.push({
+          path,
+          operation: 'edit',
+          additions: counts.additions,
+          removals: counts.removals,
+          diff: blockDiff,
+        })
+      }
+    }
+  }
+  return { diff: chunks.join('\n'), files }
 }
 
 // `write`/`edit` are the current Pi-style names. `write_file`/`edit_file` are
@@ -794,49 +992,93 @@ function structuredFileMutation(toolCall: ToolCallRecord): FileMutationStructure
   if (!isFileMutationTool(rawName)) return null
 
   const structured = objectValue(toolCall.structured_content ?? toolCall.structuredContent)
-  if (!structured) return null
-  if (objectValue(structured.toolDraft)) return null
-  const operation = typeof structured.operation === 'string' ? structured.operation : rawName
-  const files = Array.isArray(structured.files)
+  if (structured && objectValue(structured.toolDraft)) return null
+
+  const rawOutput = objectValue(structured?.rawOutput)
+  const rawMeta = objectValue(rawOutput?.metadata)
+  const args = parsedArguments(toolCall)
+  const rawChanges = !structured && Array.isArray(args?.changes) ? args.changes : null
+
+  const diffBlocks = Array.isArray(structured?.diffBlocks)
+    ? structured.diffBlocks
+    : Array.isArray(structured?.content)
+      ? structured.content.filter((item) => objectValue(item)?.type === 'diff')
+      : []
+  const acpDiff = diffBlocks.length > 0 ? acpDiffBlocksToPatch(diffBlocks) : null
+
+  const rawFileSource = Array.isArray(structured?.files)
     ? structured.files
-      .map((file) => normalizeFileMutationFile(file))
-      .filter((file): file is FileMutationFile => Boolean(file))
-    : []
-  const resolvedPath = typeof structured.resolvedPath === 'string'
-    ? structured.resolvedPath
-    : typeof structured.resolved_path === 'string'
-      ? structured.resolved_path
-      : null
+    : Array.isArray(rawMeta?.files)
+      ? rawMeta.files
+      : rawChanges ?? []
+  const normalizedFiles = rawFileSource
+    .map((file) => normalizeFileMutationFile(file))
+    .filter((file): file is FileMutationFile => Boolean(file))
+  const files = normalizedFiles.length > 0 ? normalizedFiles : (acpDiff?.files ?? [])
+
+  const diff = firstString(
+    structured?.diff,
+    structured?.patch,
+    rawMeta?.diff,
+    rawMeta?.patch,
+    acpDiff?.diff,
+  )
+  const resolvedPath = firstString(
+    structured?.resolvedPath,
+    structured?.resolved_path,
+  ) || null
 
   const hasMutationShape = Boolean(
-    typeof structured.ok === 'boolean' ||
-    typeof structured.operation === 'string' ||
-    typeof structured.targetTouched === 'boolean' ||
-    typeof structured.target_touched === 'boolean' ||
+    typeof structured?.ok === 'boolean' ||
+    typeof structured?.operation === 'string' ||
+    typeof structured?.targetTouched === 'boolean' ||
+    typeof structured?.target_touched === 'boolean' ||
     resolvedPath ||
     files.length > 0 ||
-    typeof structured.diff === 'string' ||
-    typeof structured.additions === 'number' ||
-    typeof structured.removals === 'number' ||
-    Array.isArray(structured.warnings) ||
-    Array.isArray(structured.diagnostics),
+    Boolean(diff) ||
+    typeof structured?.additions === 'number' ||
+    typeof structured?.removals === 'number' ||
+    Array.isArray(structured?.warnings) ||
+    Array.isArray(structured?.diagnostics),
   )
   if (!hasMutationShape) return null
+
+  const effectiveResolvedPath = resolvedPath
+    || firstString(structured?.filePath, structured?.file_path)
+    || null
+
+  const operation = typeof structured?.operation === 'string' ? structured.operation : rawName
+  const hasExplicitCounts = typeof structured?.additions === 'number' || typeof structured?.removals === 'number'
+  let additions = numberValue(structured?.additions)
+  let removals = numberValue(structured?.removals)
+  if (!hasExplicitCounts) {
+    if (diff) {
+      const counts = countDiffPlusMinus(diff)
+      additions = counts.additions
+      removals = counts.removals
+    } else if (files.some((file) => (file.additions ?? 0) > 0 || (file.removals ?? 0) > 0)) {
+      additions = files.reduce((sum, file) => sum + (file.additions ?? 0), 0)
+      removals = files.reduce((sum, file) => sum + (file.removals ?? 0), 0)
+    }
+  }
+
   return {
-    ok: typeof structured.ok === 'boolean' ? structured.ok : true,
+    ok: typeof structured?.ok === 'boolean'
+      ? structured.ok
+      : normalizeToolCallStatus(toolCall.status) !== 'error',
     operation,
-    targetTouched: typeof structured.targetTouched === 'boolean' ? structured.targetTouched : undefined,
-    target_touched: typeof structured.target_touched === 'boolean' ? structured.target_touched : undefined,
-    resolvedPath,
-    resolved_path: resolvedPath,
+    targetTouched: typeof structured?.targetTouched === 'boolean' ? structured.targetTouched : undefined,
+    target_touched: typeof structured?.target_touched === 'boolean' ? structured.target_touched : undefined,
+    resolvedPath: effectiveResolvedPath,
+    resolved_path: effectiveResolvedPath,
     files,
-    bytesWritten: numberValue(structured.bytesWritten),
-    bytes_written: numberValue(structured.bytes_written),
-    additions: numberValue(structured.additions),
-    removals: numberValue(structured.removals),
-    diff: typeof structured.diff === 'string' ? structured.diff : '',
-    warnings: stringArrayValue(structured.warnings),
-    diagnostics: Array.isArray(structured.diagnostics) ? structured.diagnostics : [],
+    bytesWritten: numberValue(structured?.bytesWritten),
+    bytes_written: numberValue(structured?.bytes_written),
+    additions,
+    removals,
+    diff,
+    warnings: stringArrayValue(structured?.warnings),
+    diagnostics: Array.isArray(structured?.diagnostics) ? structured.diagnostics : [],
   }
 }
 
@@ -879,7 +1121,10 @@ function argEditPairs(rawName: string, args: Record<string, unknown> | null): Ar
     return edits
       .map((edit) => objectValue(edit))
       .filter((edit): edit is Record<string, unknown> => Boolean(edit))
-      .map((edit) => ({ old: stringValue(edit.old_string), new: stringValue(edit.new_string) }))
+      .map((edit) => ({
+        old: stringValue(edit.old_string) || stringValue(edit.oldString) || stringValue(edit.oldText) || stringValue(edit.old_text),
+        new: stringValue(edit.new_string) || stringValue(edit.newString) || stringValue(edit.newText) || stringValue(edit.new_text),
+      }))
       .filter((pair) => pair.old || pair.new)
   }
   const chunks = Array.isArray(args?.ReplacementChunks) ? args.ReplacementChunks : null
@@ -890,8 +1135,17 @@ function argEditPairs(rawName: string, args: Record<string, unknown> | null): Ar
       .map((chunk) => ({ old: stringValue(chunk.TargetContent), new: stringValue(chunk.ReplacementContent) }))
       .filter((pair) => pair.old || pair.new)
   }
-  const oldString = stringValue(args?.old_string) || stringValue(args?.TargetContent)
-  const newString = stringValue(args?.new_string) || stringValue(args?.ReplacementContent)
+  const oldString = stringValue(args?.old_string)
+    || stringValue(args?.oldString)
+    || stringValue(args?.oldText)
+    || stringValue(args?.old_str)
+    || stringValue(args?.TargetContent)
+  const newString = stringValue(args?.new_string)
+    || stringValue(args?.newString)
+    || stringValue(args?.newText)
+    || stringValue(args?.new_str)
+    || stringValue(args?.ReplacementContent)
+    || stringValue(args?.new_source)
   return oldString || newString ? [{ old: oldString, new: newString }] : []
 }
 
@@ -1197,7 +1451,23 @@ function getToolName(t: I18n, toolCall: ToolCallRecord): string {
   if (raw === 'define_subagent') return 'Define subagent'
   if (raw === 'manage_subagents') return 'Manage subagents'
   if (raw === 'run_workflow') return 'Run workflow'
-  if (raw === 'swarm') return 'Swarm'
+  if (raw === 'swarm') {
+    const action = firstString(parsedArguments(toolCall)?.action).toLowerCase()
+    switch (action) {
+      case 'add': return 'Add swarm worker'
+      case 'kill': return 'Stop swarm worker'
+      case 'status': return 'Check swarm status'
+      case 'models': return 'List swarm models'
+      case 'model': return 'Switch swarm model'
+      case 'title': return 'Set swarm title'
+      case 'channel': return 'Swarm channel'
+      case 'join': return 'Join swarm'
+      default: return 'Swarm'
+    }
+  }
+  if (raw === 'post_message') return 'Post to swarm board'
+  if (raw === 'read_board') return 'Read swarm board'
+  if (raw === 'swarm_wait') return 'Wait for swarm board'
   if (raw === 'search_marketplace') return 'Search marketplace'
   if (raw === 'list_plugin_accounts') return 'Plugin accounts'
   if (raw === 'request_access') return 'Request access'
@@ -1302,22 +1572,42 @@ interface ReadFileView {
   content: string
   /** 后端 ReadFileResult.warnings：续读通知（`[Showing lines … Use offset=N to continue.]`）。 */
   notices: string[]
+  omitLineNumbers?: boolean
 }
 
-/** read 文本结果的结构化内容（就是 ReadFileResult）。图片读取 / 目录清单没有
- *  `content` + `total_lines` 这对字段，返回 null 走通用预览。 */
+function unwrapOpenCodeReadXml(raw: string, startLine = 1): ReadFileView | null {
+  const match = /^\s*<path>[\s\S]*?<\/path>\s*<type>\s*(file|directory)\s*<\/type>\s*<(content|entries)>([\s\S]*?)(?:<\/\2>([\s\S]*))?$/i.exec(raw)
+  if (!match) return null
+  const isDir = match[1].toLowerCase() === 'directory' || match[2].toLowerCase() === 'entries'
+  const body = match[3].replace(/^\n/, '').replace(/\n$/, '')
+  const trailing = (match[4] ?? '').trim()
+  return {
+    startLine: Math.max(1, startLine),
+    content: body,
+    notices: trailing ? [trailing] : [],
+    omitLineNumbers: isDir,
+  }
+}
+
+/** read 文本结果的结构化内容（ReadFileResult 或 OpenCode XML 包装）。 */
 function structuredReadFile(toolCall: ToolCallRecord): ReadFileView | null {
   const rawName = toolRawName(toolCall)
   if (rawName !== 'read' && rawName !== 'read_file') return null
   const structured = objectValue(toolCall.structured_content ?? toolCall.structuredContent)
-  if (!structured || typeof structured.content !== 'string' || typeof structured.total_lines !== 'number') {
-    return null
+  if (structured && typeof structured.content === 'string' && typeof structured.total_lines === 'number') {
+    return {
+      startLine: numberValue(structured.start_line),
+      content: structured.content,
+      notices: stringArrayValue(structured.warnings),
+    }
   }
-  return {
-    startLine: numberValue(structured.start_line),
-    content: structured.content,
-    notices: stringArrayValue(structured.warnings),
+  const rawText = toolCall.result_preview ?? toolCall.resultPreview ?? (typeof toolCall.result === 'string' ? toolCall.result : '')
+  if (typeof rawText === 'string' && rawText.includes('<path>') && rawText.includes('<type>')) {
+    const args = parsedArguments(toolCall)
+    const offset = typeof args?.offset === 'number' && args.offset >= 1 ? Math.floor(args.offset) : 1
+    return unwrapOpenCodeReadXml(rawText, offset)
   }
+  return null
 }
 
 const READ_PREVIEW_MAX_LINES = 12
@@ -1332,7 +1622,7 @@ function formatReadFilePreview(t: I18n, view: ReadFileView): string {
   const parts = shown.map((line, index) => {
     const body =
       line.length > READ_PREVIEW_MAX_LINE_CHARS ? `${line.slice(0, READ_PREVIEW_MAX_LINE_CHARS)}…` : line
-    return `${start + index}  ${body}`
+    return view.omitLineNumbers ? body : `${start + index}  ${body}`
   })
   const hidden = lines.length - shown.length
   if (hidden > 0) parts.push(fill(t.toolCardMoreLines, 'n', hidden))
@@ -1396,6 +1686,7 @@ function getToolTarget(t: I18n, lang: Lang, toolCall: ToolCallRecord): string {
         const commandArgs = shellToolArguments(toolCall, args)
         return compactText(firstString(
           commandArgs?.description,
+          commandArgs?.toolSummary,
           unwrapShellCommand(firstString(commandArgs?.command)),
           commandArgs?.job_id,
           commandArgs?.jobId,
@@ -1454,7 +1745,7 @@ function getToolTarget(t: I18n, lang: Lang, toolCall: ToolCallRecord): string {
       case 'memory_search':
       case 'session_search':
       case 'search_marketplace':
-        return compactText(firstString(args?.query, stringListTarget(args?.queries)), 140)
+        return compactText(firstString(args?.query, args?.pattern, stringListTarget(args?.queries)), 140)
       case 'memory':
         return compactText([firstString(args?.action), firstString(args?.target, args?.key, args?.content)].filter(Boolean).join(' · '), 140)
       case 'memory_read':
@@ -1509,8 +1800,10 @@ function getToolTarget(t: I18n, lang: Lang, toolCall: ToolCallRecord): string {
         return compactText(firstString(args?.chars, args?.input, args?.Input, args?.commandId, args?.CommandId), 120)
       case 'command_status':
         return compactText(firstString(args?.commandId, args?.CommandId), 120)
-      case 'manage_task':
-        return compactText([firstString(args?.action, args?.Action), firstString(args?.taskId, args?.TaskId, args?.session_id, args?.pid)].filter(Boolean).join(' · '), 120)
+      case 'manage_task': {
+        const rawTaskId = firstString(args?.taskId, args?.TaskId, args?.session_id, args?.pid)
+        return compactText([firstString(args?.action, args?.Action), rawTaskId ? compactTaskId(rawTaskId) : ''].filter(Boolean).join(' · '), 120)
+      }
       case 'enter_plan_mode':
       case 'exit_plan_mode':
         return compactText(firstString(args?.reason), 120)
@@ -1578,8 +1871,39 @@ function getToolTarget(t: I18n, lang: Lang, toolCall: ToolCallRecord): string {
       }
       case 'run_workflow':
         return compactText(firstString(args?.Description, args?.description, args?.ScriptPath), 140)
-      case 'swarm':
-        return compactText([firstString(args?.action), firstString(args?.name, args?.title)].filter(Boolean).join(' · '), 120)
+      case 'swarm': {
+        const action = firstString(args?.action).toLowerCase()
+        const handle = firstString(args?.name).replace(/^@/, '')
+        const channel = firstString(args?.channel).replace(/^#/, '')
+        const rawOutput = objectValue(objectValue(toolCall.structured_content ?? toolCall.structuredContent)?.rawOutput)
+        const model = firstString(rawOutput?.model, args?.model)
+        if (action === 'add') {
+          const taskCount = Array.isArray(args?.tasks) ? args.tasks.length : 0
+          const count = Math.max(taskCount, numberValue(args?.n))
+          const who = count > 1
+            ? (handle ? `@${handle}-1..${count}` : `${count} workers`)
+            : (handle ? `@${handle}` : '')
+          return compactText([who, model].filter(Boolean).join(' · '), 120)
+        }
+        if (action === 'kill') return handle ? `@${handle}` : ''
+        if (action === 'model') return compactText([handle ? `@${handle}` : '', model].filter(Boolean).join(' → '), 120)
+        if (action === 'title') return compactText(firstString(args?.title), 120)
+        if (action === 'channel') return compactText([firstString(args?.op), channel ? `#${channel}` : ''].filter(Boolean).join(' · '), 120)
+        if (action === 'join') return compactText(firstString(args?.swarm), 120)
+        return compactText([firstString(args?.action), handle ? `@${handle}` : firstString(args?.title)].filter(Boolean).join(' · '), 120)
+      }
+      case 'post_message': {
+        const channel = firstString(args?.channel).replace(/^#/, '')
+        const tag = channel && channel !== 'main' ? `#${channel}` : ''
+        return compactText([tag, firstString(args?.message, args?.content, args?.body)].filter(Boolean).join(' · '), 120)
+      }
+      case 'read_board': {
+        if (args?.status === true) return 'status'
+        const channel = firstString(args?.channel).replace(/^#/, '')
+        return channel && channel !== 'main' && channel !== '*' ? `#${channel}` : ''
+      }
+      case 'swarm_wait':
+        return compactText(firstString(args?.channel, args?.reason), 120)
       case 'request_access':
       case 'get_access':
         return compactText(firstString(path, args?.reason), 140)
@@ -1663,6 +1987,9 @@ function getArgumentPreview(t: I18n, toolCall: ToolCallRecord): string {
     const commandArgs = shellToolArguments(toolCall, args)
     if (typeof commandArgs?.command === 'string' && commandArgs.command.trim()) {
       const { command, ...options } = commandArgs
+      for (const noiseKey of ['toolSummary', 'WaitMsBeforeAsync', 'NotificationTimeoutSeconds', 'IsDaemon', 'description', 'commandActions']) {
+        delete options[noiseKey]
+      }
       return Object.keys(options).length ? `${command}\n\n${previewValue(options, 800)}` : command
     }
   }
@@ -1980,6 +2307,7 @@ function DefaultToolCallBlock({
   toolCall,
   defaultOpen = false,
   target: automationTarget,
+  conversationId,
   extraDetails,
 }: ToolCallBlockProps & { target?: string; extraDetails?: ReactNode }) {
   const t = useT()
@@ -2022,7 +2350,11 @@ function DefaultToolCallBlock({
     return !fileMutation && isFileMutationTool(name) && onDemandToolUri(toolCall) === null ? argEditPairs(name, args) : []
   }, [mcp, toolCall, fileMutation, args])
   const knowledgeHits = useMemo(() => knowledgeSearchHits(toolCall), [toolCall])
-  const structuredResult = webSources || knowledgeHits || advisor?.advice
+  const commandResult = useMemo(
+    () => (partialOutput ? null : parseAntigravityCommandOutput(toolCall, raw, shellToolArguments(toolCall, args)?.command ?? args?.command)),
+    [partialOutput, toolCall, raw, args],
+  )
+  const structuredResult = webSources || knowledgeHits || advisor?.advice || commandResult
   const readResult = useMemo(
     () => partialOutput || structuredResult ? null : resultPreviewReader(t, toolCall),
     [partialOutput, structuredResult, t, toolCall],
@@ -2138,6 +2470,14 @@ function DefaultToolCallBlock({
                 </div>
               )}
               {advisor?.model && <div className="text-neutral-500">{advisor.model}</div>}
+              {commandResult && (
+                <div>
+                  <div className="text-[11px] font-medium text-neutral-400 dark:text-neutral-500">
+                    {t.toolCardResult}
+                  </div>
+                  <AntigravityCommandResult view={commandResult} conversationId={conversationId} />
+                </div>
+              )}
               {(partialOutput || advisor?.advice || readResult || deferred) && (
                 <div>
                   <div className="text-[11px] font-medium text-neutral-400 dark:text-neutral-500">
@@ -2182,7 +2522,7 @@ function DefaultToolCallBlock({
                   </pre>
                 </div>
               )}
-              {error && (
+              {error && (!commandResult || (error !== commandResult.rawSource.trim() && error !== commandResult.output.trim())) && (
                 <div className="whitespace-pre-wrap break-words text-neutral-500">
                   {compactToolError(error)}
                 </div>

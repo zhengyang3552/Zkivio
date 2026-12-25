@@ -1,4 +1,5 @@
 //! Official model data lifecycle. Downloaded data never shares the user's overlay file.
+use crate::host::Emitter;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::{
@@ -7,7 +8,6 @@ use std::{
     sync::{Arc, OnceLock, RwLock},
     time::Duration,
 };
-use tauri::Emitter;
 
 const BUNDLED: &str = include_str!("../../../src/data/modelDatabase.json");
 const URL: &str = "https://raw.githubusercontent.com/ZMGID/kivio-models/main/v1/modelDatabase.json";
@@ -228,13 +228,13 @@ pub(crate) fn snapshot() -> Arc<Snapshot> {
     store().snapshot()
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn get_model_database() -> Snapshot {
     (*snapshot()).clone()
 }
 
-#[tauri::command]
-pub(crate) async fn update_model_database(app: tauri::AppHandle) -> Result<Snapshot, String> {
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub(crate) async fn update_model_database(app: crate::host::AppHandle) -> Result<Snapshot, String> {
     static UPDATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = UPDATE
         .try_lock()
@@ -266,7 +266,7 @@ pub(crate) async fn update_model_database(app: tauri::AppHandle) -> Result<Snaps
     }
     let text = String::from_utf8(bytes).map_err(|_| "Model database is not UTF-8")?;
     let dir = crate::app_data::app_data_dir().ok_or("Application data directory is unavailable")?;
-    let result = tauri::async_runtime::spawn_blocking(move || store().install(&text, &dir))
+    let result = crate::host::async_runtime::spawn_blocking(move || store().install(&text, &dir))
         .await
         .map_err(|e| e.to_string())??;
     // Readers observe the committed snapshot. An IPC response also refreshes the initiating window.

@@ -13,6 +13,7 @@ pub enum ModelErrorKind {
     Transport,
     ProviderUnavailable,
     EmptyResponse,
+    OutputTruncated,
     TruncationRecoveryFailed,
     Cancelled,
     Other,
@@ -100,6 +101,10 @@ impl ModelError {
         let lower = provider_signal(&error.message, code).to_ascii_lowercase();
         error.retryable_stream = !is_permanent_provider_error(&lower)
             && (is_missing_stream_terminal_error(&lower)
+                || matches!(
+                    code.map(str::to_ascii_lowercase).as_deref(),
+                    Some("error" | "malformed_response" | "malformed_function_call")
+                )
                 || [
                     "server_is_overloaded",
                     "overloaded_error",
@@ -120,6 +125,8 @@ impl ModelError {
                     "upstream request failed",
                     "upstream_stream_read_error",
                     "network_error",
+                    "malformed_response",
+                    "returned an empty response",
                     "stream was interrupted",
                     "stream disconnected before completion",
                     "resource_exhausted",
@@ -258,6 +265,11 @@ fn classify(status: Option<u16>, message: &str) -> ModelErrorKind {
     }
     if trimmed.starts_with("Truncated response recovery failed") {
         return ModelErrorKind::TruncationRecoveryFailed;
+    }
+    if status.is_none()
+        && trimmed.contains(" hit the output token limit before producing a visible response")
+    {
+        return ModelErrorKind::OutputTruncated;
     }
     let lower = trimmed.to_ascii_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|n| lower.contains(n));

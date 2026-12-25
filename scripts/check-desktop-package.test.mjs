@@ -31,6 +31,14 @@ test('all checked-in versions and resource sources agree', () => {
   assert.ok(checkResources(root) > 0)
 })
 
+test('desktop packages reject a second copy of the host', t => {
+  const directory = fixture(t)
+  changeJson(directory, 'src-tauri/tauri.conf.json', config => {
+    config.bundle.externalBin.push('binaries/kivio-host')
+  })
+  assert.throws(() => checkResources(directory), /already contains the host/)
+})
+
 test('macOS bundles request a complete signature', t => {
   const directory = fixture(t)
   changeJson(directory, 'src-tauri/tauri.conf.json', config => {
@@ -73,7 +81,7 @@ test('validates a real macOS signature and rejects tampering or the wrong identi
   assert.throws(() => checkMacApp(app, identifier))
 })
 
-test('desktop CSP permits skill and MCP market APIs in production and development', () => {
+test('desktop CSP permits market APIs and scoped remote host routes in production and development', () => {
   const { app: { security } } = JSON.parse(readFileSync(path.join(root, 'src-tauri/tauri.conf.json'), 'utf8'))
   for (const key of ['csp', 'devCsp']) {
     const connect = security[key].split(';')
@@ -87,7 +95,15 @@ test('desktop CSP permits skill and MCP market APIs in production and developmen
     ]) {
       assert.ok(connect?.includes(origin), `${key} must allow the market API origin ${origin}`)
     }
-    assert.ok(!connect.includes('*') && !connect.includes('https:'), `${key} must not allow arbitrary remote origins`)
+    for (const route of [
+      'http://*:*/api/v1/', 'http://*:*/oauth/token', 'http://*:*/oauth/device',
+      'http://*:*/t/', 'http://*:*/kivio-link/',
+      ...['ws', 'wss'].flatMap(protocol => ['/ws/v1', '/t/', '/kivio-link/'].map(path => protocol + '://*:*' + path)),
+    ]) {
+      assert.ok(connect?.includes(route), `${key} must allow ${route}`)
+    }
+    assert.ok(!connect.some(token => /^(?:\*|(?:https?|wss?):(?:\/\/\*(?::\*)?\/?)?)$/.test(token)),
+      `${key} must not allow arbitrary remote origins`)
   }
 })
 

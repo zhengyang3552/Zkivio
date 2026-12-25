@@ -126,6 +126,12 @@ pub(crate) fn active_overlay_window(app: &AppHandle) -> Option<WebviewWindow> {
 }
 
 fn register_lens_escape_shortcut(app: &AppHandle) {
+    if app
+        .try_state::<tauri_plugin_global_shortcut::GlobalShortcut<tauri::Wry>>()
+        .is_none()
+    {
+        return;
+    }
     let shortcuts = app.global_shortcut();
     if shortcuts.is_registered(LENS_ESCAPE_SHORTCUT) {
         return;
@@ -149,6 +155,12 @@ fn register_lens_escape_shortcut(app: &AppHandle) {
 }
 
 fn unregister_lens_escape_shortcut(app: &AppHandle) {
+    if app
+        .try_state::<tauri_plugin_global_shortcut::GlobalShortcut<tauri::Wry>>()
+        .is_none()
+    {
+        return;
+    }
     let shortcuts = app.global_shortcut();
     if shortcuts.is_registered(LENS_ESCAPE_SHORTCUT) {
         let _ = shortcuts.unregister(LENS_ESCAPE_SHORTCUT);
@@ -1029,7 +1041,7 @@ pub(crate) async fn lens_ask(
                 &plan.query,
                 search_image.as_deref(),
                 retry_attempts,
-                Some(&app),
+                Some(&app.clone().into()),
             )
             .await
             {

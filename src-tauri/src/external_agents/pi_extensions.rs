@@ -606,6 +606,7 @@ fn set_local_enabled_at(
     write_settings(agent_dir, &settings)
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) fn open_path(path: &Path) -> Result<(), String> {
     if !path.exists() {
         return Err("路径不存在".to_string());
@@ -653,12 +654,12 @@ pub(crate) fn open_path(path: &Path) -> Result<(), String> {
     }
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_pi_extensions_inventory() -> Result<PiExtensionInventory, String> {
     inventory_at(&agent_dir()?).await
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn chat_pi_extension_set_enabled(
     kind: String,
     id: String,
@@ -673,7 +674,7 @@ pub fn chat_pi_extension_set_enabled(
     }
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_pi_extension_install(source: String) -> Result<PiExtensionCommandResult, String> {
     let _resource = super::session::live::ResourceLease::pending("pi")?;
     let source = validate_source(&source)?;
@@ -682,7 +683,7 @@ pub async fn chat_pi_extension_install(source: String) -> Result<PiExtensionComm
     Ok(PiExtensionCommandResult { output })
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_pi_extension_update(
     source: Option<String>,
 ) -> Result<PiExtensionCommandResult, String> {
@@ -705,7 +706,7 @@ pub async fn chat_pi_extension_update(
     Ok(PiExtensionCommandResult { output })
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_pi_extension_remove(source: String) -> Result<PiExtensionCommandResult, String> {
     let _resource = super::session::live::ResourceLease::pending("pi")?;
     let source = validate_source(&source)?;
@@ -718,6 +719,7 @@ pub async fn chat_pi_extension_remove(source: String) -> Result<PiExtensionComma
     Ok(PiExtensionCommandResult { output })
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn chat_pi_extension_open(kind: String, id: String) -> Result<(), String> {
     let agent_dir = agent_dir()?;
@@ -746,6 +748,7 @@ pub async fn chat_pi_extension_open(kind: String, id: String) -> Result<(), Stri
     }
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub fn chat_pi_extensions_open_dir() -> Result<(), String> {
     let dir = agent_dir()?.join("extensions");

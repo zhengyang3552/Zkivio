@@ -2,10 +2,12 @@
 //! talking in. Tasks created here are always bound to that conversation, and
 //! the tools only see/modify that conversation's tasks.
 
+use std::path::{Component, Path, PathBuf};
+
+use crate::host::{AppHandle, Manager, Runtime};
 use chrono::{Local, NaiveDateTime, TimeZone};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tauri::{AppHandle, Manager, Runtime};
 
 use crate::chat::commands::send::validate_automation_prompt;
 use crate::mcp::native_registry::NativeToolFuture;
@@ -15,12 +17,12 @@ use crate::state::AppState;
 
 use super::types::{
     RunTrigger, ScheduleRule, ScheduledTask, ScheduledTaskInput, TaskPrecheck, TaskRun, TaskSource,
-    TaskTarget,
+    TaskTarget, WebhookFilter, WebhookFilterOp, DEFAULT_FILE_WATCH_DEBOUNCE_SECS,
 };
 use super::{emit_changed, now_secs, service, start_run, TASK_NOT_BOUND};
 
 pub const TOOL_NAME: &str = "schedule";
-pub(crate) const CLI_INSTRUCTIONS: &str = "For a user's request to schedule future or recurring work in this chat, use Kivio-server's tool_search with query `schedule`, then tool_call with name `schedule` and arguments containing action `create`, the timing and a self-contained prompt. For a daily request without a time, omit time to use 09:00 local. When asked only to schedule, leave the work for the scheduled turn. Confirm creation and the next local run time from the tool result. Read-only, delegated and scheduled turns may only list tasks.";
+pub(crate) const CLI_INSTRUCTIONS: &str = "For a user's request to schedule future/recurring work or event-driven wakeups in this chat, use Kivio-server's tool_search with query `schedule`, then tool_call with name `schedule` and arguments containing action `create`, the trigger (`schedule`) and a self-contained prompt. Prefer event-driven triggers over blind polling: use `kind: \"fileWatch\"` for local file/folder changes, `kind: \"webhook\"` (with optional `filters`) for external callbacks, or attach a `precheck` shell gate on recurring timers so unchanged runs skip at zero token cost. For a daily request without a time, omit time to use 09:00 local. When asked only to schedule, leave the work for the triggered turn. Confirm creation and the next local run time (or event trigger summary) from the tool result. Read-only, delegated and scheduled turns may only list tasks.";
 
 /// Appends the tools unless this conversation is itself running a scheduled
 /// prompt (a scheduled turn must not reschedule itself).
@@ -34,9 +36,13 @@ pub fn append_tools(app: &AppHandle, conversation_id: &str, tools: &mut Vec<Chat
 fn schedule_schema() -> Value {
     json!({
         "type": "object",
-        "description": "When to run. Times are the user's local time.",
+        "description": "When to wake this conversation. Prefer event-driven `fileWatch` or filtered `webhook` (or attach `precheck` to timers) instead of blind recurring polling. Calendar times use the user's local time.",
         "properties": {
-            "kind": { "type": "string", "enum": ["once", "interval", "daily", "weekly", "monthly", "yearly", "cron","webhook"],"description":"A webhook-only task has no timer. Use kivio_schedule_webhook to enable its POST URL." },
+            "kind": {
+                "type": "string",
+                "enum": ["once", "interval", "daily", "weekly", "monthly", "yearly", "cron", "webhook", "fileWatch"],
+                "description": "`fileWatch` wakes directly on OS file/folder changes with zero polling. `webhook` wakes on HTTP POST (use `kivio_schedule_webhook` to issue its URL; add `filters` to ignore noise at zero token cost)."
+            },
             "at": { "type": "string", "description": "once: local date-time `YYYY-MM-DD HH:MM`." },
             "minutes": { "type": "integer", "minimum": 1, "description": "interval: every N minutes." },
             "time": { "type": "string", "description": "daily/weekly/monthly/yearly: local time `HH:MM`. Daily defaults to 09:00 when omitted." },
@@ -44,7 +50,24 @@ fn schedule_schema() -> Value {
             "days": { "type": "array", "items": { "type": "integer", "minimum": 1, "maximum": 31 }, "description": "monthly: days of month; months without that day are skipped." },
             "month": { "type": "integer", "minimum": 1, "maximum": 12, "description": "yearly: month." },
             "day": { "type": "integer", "minimum": 1, "maximum": 31, "description": "yearly: day of month." },
-            "expr": { "type": "string", "description": "cron: five fields `minute hour day-of-month month day-of-week`." }
+            "expr": { "type": "string", "description": "cron: five fields `minute hour day-of-month month day-of-week`." },
+            "path": { "type": "string", "description": "fileWatch: file or directory path to watch (relative paths resolve against the conversation/Bot directory)." },
+            "patterns": { "type": "array", "items": { "type": "string" }, "description": "fileWatch: optional filename/glob filters (e.g. `[\"*.pdf\", \"*.csv\"]`). Empty matches all non-ignored files." },
+            "debounce_seconds": { "type": "integer", "minimum": 1, "maximum": 300, "description": "fileWatch: quiet window in seconds before waking so burst writes coalesce (default 3)." },
+            "recursive": { "type": "boolean", "description": "fileWatch: watch subdirectories recursively (default true)." },
+            "filters": {
+                "type": "array",
+                "description": "webhook: pre-wake filters (all must match before waking the model or consuming rate limit).",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "source": { "type": "string", "description": "`body`, `body.<json.path>`, `headers.<name>`, or `query.<name>`." },
+                        "op": { "type": "string", "enum": ["equals", "notEquals", "contains", "startsWith", "exists"] },
+                        "value": { "type": "string" }
+                    },
+                    "required": ["source", "op"]
+                }
+            }
         },
         "required": ["kind"]
     })
@@ -53,7 +76,7 @@ fn schedule_schema() -> Value {
 pub fn tool_definition() -> ChatToolDefinition {
     ChatToolDefinition {
         id: "native__schedule".into(), name: TOOL_NAME.into(),
-        description: "Schedule future or recurring work and reminders (定时任务) in this conversation. create saves a self-contained prompt and schedule or delay_minutes. When asked only to schedule, leave the work for the scheduled turn and report the returned nextRunAt. list shows this conversation's tasks. update/delete/run_now need id. update patches fields, enabled=false pauses. run_now queues one run without changing the schedule. delete removes run history.".into(),
+        description: "Schedule future/recurring tasks or event-driven direct wakeups (定时与事件唤醒任务) in this conversation. Prefer event-driven `fileWatch` (OS file/folder change wakeup), `webhook` with `filters`, or timers gated by `precheck` (exit 0 wakes AI, non-zero skips at zero token cost) instead of empty polling loops. create saves a self-contained prompt and schedule or delay_minutes. list shows this conversation's tasks. update/delete/run_now need id.".into(),
         source: "native".into(), server_id: None, server_name: Some("Kivio".into()),
         input_schema: json!({
             "type":"object", "properties": {
@@ -71,10 +94,31 @@ pub fn tool_definition() -> ChatToolDefinition {
                     },
                     "required": ["command"]
                 },
-                "id": {"type":"string"}, "enabled": {"type":"boolean"}
+                "id": {"type":"string"}, "enabled": {"type":"boolean"},
+                "thinking_level_override": {"type":"string", "enum":["off","low","medium","high"], "description":"Thinking level for this task only."},
+                "silent_on_no_change": {"type":"boolean", "description":"Ask for NO_CHANGE and retract the turn without notifying if no change is found."}
             }, "required":["action"]
         }),
         sensitive: false, annotations: None, output_schema: None,
+    }
+}
+
+#[derive(Deserialize)]
+struct WebhookFilterArgs {
+    source: String,
+    op: String,
+    #[serde(default)]
+    value: String,
+}
+
+fn parse_webhook_filter_op(raw: &str) -> Result<WebhookFilterOp, String> {
+    match raw.trim() {
+        "equals" | "eq" => Ok(WebhookFilterOp::Equals),
+        "notEquals" | "not_equals" | "neq" => Ok(WebhookFilterOp::NotEquals),
+        "contains" => Ok(WebhookFilterOp::Contains),
+        "startsWith" | "starts_with" => Ok(WebhookFilterOp::StartsWith),
+        "exists" => Ok(WebhookFilterOp::Exists),
+        other => Err(format!("未知的过滤操作符：{other}")),
     }
 }
 
@@ -92,6 +136,16 @@ struct ScheduleArgs {
     month: Option<u8>,
     #[serde(default)]
     day: Option<u8>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    patterns: Option<Vec<String>>,
+    #[serde(default, alias = "debounceSeconds")]
+    debounce_seconds: Option<u32>,
+    #[serde(default)]
+    recursive: Option<bool>,
+    #[serde(default)]
+    filters: Option<Vec<WebhookFilterArgs>>,
 }
 
 #[derive(Deserialize)]
@@ -123,6 +177,8 @@ struct CreateArgs {
     missed_run_grace_minutes: Option<u32>,
     #[serde(default)]
     precheck: Option<PrecheckArgs>,
+    thinking_level_override: Option<String>,
+    silent_on_no_change: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -137,6 +193,8 @@ struct UpdateArgs {
     missed_run_grace_minutes: Option<u32>,
     #[serde(default)]
     precheck: Option<PrecheckArgs>,
+    thinking_level_override: Option<String>,
+    silent_on_no_change: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -161,6 +219,230 @@ enum ScheduleAccess {
     McpWrite,
 }
 
+#[derive(Clone)]
+struct ToolBoundary {
+    base_cwd: PathBuf,
+    allowed_watch_roots: Vec<PathBuf>,
+    allow_precheck: bool,
+}
+
+impl ToolBoundary {
+    #[cfg(test)]
+    fn from_app_settings<R: Runtime>(app: &AppHandle<R>, allow_precheck: bool) -> Self {
+        let configured = app
+            .state::<AppState>()
+            .settings_read()
+            .chat_tools
+            .native_tools
+            .working_directory
+            .clone();
+        let root = crate::native_tools::default_working_directory(&configured)
+            .ok()
+            .or_else(|| {
+                let trimmed = configured.trim();
+                (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+            })
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        Self {
+            base_cwd: root.clone(),
+            allowed_watch_roots: vec![root],
+            allow_precheck,
+        }
+    }
+
+    fn for_conversation(
+        app: &AppHandle,
+        conversation_id: &str,
+        enforce_unrestricted_precheck: bool,
+    ) -> Self {
+        let configured = app
+            .state::<AppState>()
+            .settings_read()
+            .chat_tools
+            .native_tools
+            .working_directory
+            .clone();
+        fn push_root(roots: &mut Vec<PathBuf>, path: PathBuf) {
+            if !path.as_os_str().is_empty() && !roots.contains(&path) {
+                roots.push(path);
+            }
+        }
+        let mut allowed_watch_roots = Vec::new();
+        let mut allow_precheck = !enforce_unrestricted_precheck;
+        if let Ok(conv) = crate::chat::storage::load_conversation(app, conversation_id) {
+            if enforce_unrestricted_precheck {
+                let queue = app.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>();
+                let builtin_unrestricted = crate::chat::orchestration::builtin_approval_policy_for(
+                    app,
+                    queue.as_deref(),
+                    &conv,
+                )
+                .is_ok_and(|policy| policy == "auto");
+                let bot = crate::chat::tool_runtime::BotToolScope::for_conversation(app, &conv);
+                allow_precheck = if conv.agent_runtime.is_external() {
+                    conv.agent_runtime
+                        .external_agent_id
+                        .as_deref()
+                        .and_then(crate::external_agents::registry::get_agent_def)
+                        .is_some_and(|def| {
+                            def.delegation
+                                .authority(conv.agent_runtime.external_sandbox.as_deref())
+                                == crate::external_agents::delegation::Authority::Unrestricted
+                        })
+                        && bot.is_ok_and(|bot| bot.is_none() || builtin_unrestricted)
+                } else {
+                    builtin_unrestricted
+                };
+            }
+            if let Some(worktree) = conv.worktree.as_ref() {
+                push_root(&mut allowed_watch_roots, PathBuf::from(&worktree.path));
+            }
+            if let Some(bot_id) = conv.bot_id.as_deref() {
+                if let Ok(home) = crate::bots::resolve_bot_home(app, bot_id) {
+                    push_root(&mut allowed_watch_roots, home);
+                }
+            }
+            if let Ok(Some(project)) =
+                crate::chat::storage::resolve_conversation_project(app, &conv)
+            {
+                if let Some(root) = project.root_path.as_deref() {
+                    push_root(&mut allowed_watch_roots, PathBuf::from(root));
+                }
+            }
+            if let Some(folder) = conv.folder.as_deref() {
+                push_root(&mut allowed_watch_roots, PathBuf::from(folder));
+            }
+            if let Some(cwd) = conv.external_cwd.as_deref() {
+                push_root(&mut allowed_watch_roots, PathBuf::from(cwd));
+            }
+            for extra in &conv.additional_directories {
+                push_root(&mut allowed_watch_roots, PathBuf::from(&extra.path));
+            }
+        }
+        if allowed_watch_roots.is_empty() {
+            if let Ok(ordinary) =
+                crate::native_tools::ordinary_workspace_directory(&configured, conversation_id)
+            {
+                push_root(&mut allowed_watch_roots, ordinary);
+            } else if let Ok(default_dir) =
+                crate::native_tools::default_working_directory(&configured)
+            {
+                push_root(&mut allowed_watch_roots, default_dir);
+            }
+        }
+        let base_cwd = allowed_watch_roots
+            .first()
+            .cloned()
+            .unwrap_or_else(|| super::resolve_precheck_cwd(app, conversation_id));
+        Self {
+            base_cwd,
+            allowed_watch_roots,
+            allow_precheck,
+        }
+    }
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(
+                    out.components().next_back(),
+                    None | Some(Component::RootDir | Component::Prefix(_) | Component::ParentDir)
+                ) {
+                    out.pop();
+                }
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+fn normalize_path_for_boundary(path: &Path) -> PathBuf {
+    let lexical = lexical_normalize(path);
+    let mut ancestor = lexical.as_path();
+    let mut tail = Vec::new();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(ancestor) {
+            let mut resolved = canon;
+            for segment in tail.into_iter().rev() {
+                resolved.push(segment);
+            }
+            return resolved;
+        }
+        let Some(name) = ancestor.file_name() else {
+            return lexical;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = ancestor.parent() else {
+            return lexical;
+        };
+        ancestor = parent;
+    }
+}
+
+fn path_within_root(target: &Path, root: &Path) -> bool {
+    let target_components: Vec<_> = target.components().collect();
+    let root_components: Vec<_> = root.components().collect();
+    if root_components.is_empty() || target_components.len() < root_components.len() {
+        return false;
+    }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        root_components
+            .iter()
+            .zip(target_components.iter())
+            .all(|(r, t)| {
+                r.as_os_str()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&t.as_os_str().to_string_lossy())
+            })
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        target_components.starts_with(&root_components)
+    }
+}
+
+fn validate_tool_file_watch_path(boundary: &ToolBoundary, raw_path: &str) -> Result<(), String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("fileWatch 需要 path".into());
+    }
+    let resolved = super::watch::resolve_watch_path(&boundary.base_cwd, trimmed);
+    let normalized_target = normalize_path_for_boundary(&resolved);
+    let within_allowed = boundary.allowed_watch_roots.iter().any(|root| {
+        let normalized_root = normalize_path_for_boundary(root);
+        path_within_root(&normalized_target, &normalized_root)
+    });
+    if !within_allowed {
+        return Err(
+            "文件监听路径超出当前对话允许的工作区目录；如需监听工作区外或系统级路径，请在定时任务界面中手动配置。"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+fn validate_tool_precheck(
+    boundary: &ToolBoundary,
+    precheck: Option<&PrecheckArgs>,
+) -> Result<(), String> {
+    let has_command = precheck.is_some_and(|spec| !spec.command.trim().is_empty());
+    if has_command && !boundary.allow_precheck {
+        return Err(
+            "当前会话处于受限审批模式，禁止通过 AI 工具自动配置 Shell 预检命令（precheck）；请在定时任务界面中手动配置，或切换到完全自动授权模式。"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 pub fn handle_conversation_tool_call<'a>(
     app: &'a AppHandle,
     ctx: &'a NativeToolContext,
@@ -173,9 +455,17 @@ pub fn handle_conversation_tool_call<'a>(
         } else {
             ScheduleAccess::NativeWrite
         };
-        let dispatched = dispatch(app, &ctx.conversation_id, access, arguments, |task| {
-            start_run(app, task, RunTrigger::Manual, None)
-        });
+        // Built-in `tool_runtime` gates non-empty `precheck.command` via explicit tool approval
+        // whenever `approval_policy != "auto"`.
+        let boundary = ToolBoundary::for_conversation(app, &ctx.conversation_id, false);
+        let dispatched = dispatch(
+            app,
+            &ctx.conversation_id,
+            access,
+            &boundary,
+            arguments,
+            |task| start_run(app, task, RunTrigger::Manual, None),
+        );
         Ok(match dispatched {
             Ok(value) => result(value, false),
             Err(message) => result(json!({ "error": message }), true),
@@ -197,15 +487,22 @@ pub(crate) fn call_mcp(
     read_only: bool,
     arguments: Value,
 ) -> Result<Value, String> {
-    dispatch_mcp(app, conversation_id, read_only, arguments, |task| {
-        start_run(app, task, RunTrigger::Manual, None)
-    })
+    let boundary = ToolBoundary::for_conversation(app, conversation_id, true);
+    dispatch_mcp(
+        app,
+        conversation_id,
+        read_only,
+        &boundary,
+        arguments,
+        |task| start_run(app, task, RunTrigger::Manual, None),
+    )
 }
 
 fn dispatch_mcp<R: Runtime>(
     app: &AppHandle<R>,
     conversation_id: &str,
     read_only: bool,
+    boundary: &ToolBoundary,
     arguments: Value,
     start: impl FnOnce(ScheduledTask) -> Result<TaskRun, String>,
 ) -> Result<Value, String> {
@@ -217,13 +514,14 @@ fn dispatch_mcp<R: Runtime>(
     } else {
         ScheduleAccess::McpWrite
     };
-    dispatch(app, conversation_id, access, arguments, start)
+    dispatch(app, conversation_id, access, boundary, arguments, start)
 }
 
 fn dispatch<R: Runtime>(
     app: &AppHandle<R>,
     conversation_id: &str,
     access: ScheduleAccess,
+    boundary: &ToolBoundary,
     arguments: Value,
     start: impl FnOnce(ScheduledTask) -> Result<TaskRun, String>,
 ) -> Result<Value, String> {
@@ -254,9 +552,13 @@ fn dispatch<R: Runtime>(
         }
         ScheduleAction::Create(args) => {
             validate_automation_prompt(&args.prompt)?;
+            validate_tool_precheck(boundary, args.precheck.as_ref())?;
             let now = now_secs();
             let schedule = schedule_from(args.schedule, args.delay_minutes, now)?
                 .ok_or("需要提供 schedule 或 delay_minutes")?;
+            if let ScheduleRule::FileWatch { ref path, .. } = schedule {
+                validate_tool_file_watch_path(boundary, path)?;
+            }
             let task = svc.save(
                 ScheduledTaskInput {
                     id: None,
@@ -269,6 +571,10 @@ fn dispatch<R: Runtime>(
                     enabled: Some(true),
                     missed_run_grace_minutes: args.missed_run_grace_minutes,
                     precheck: args.precheck.map(Into::into),
+                    provider_id_override: None,
+                    model_override: None,
+                    thinking_level_override: args.thinking_level_override,
+                    silent_on_no_change: args.silent_on_no_change,
                 },
                 TaskSource::Chat,
                 now,
@@ -282,8 +588,12 @@ fn dispatch<R: Runtime>(
                 .ok()
                 .filter(|task| task.conversation_id == conversation_id)
                 .ok_or(TASK_NOT_BOUND)?;
+            validate_tool_precheck(boundary, args.precheck.as_ref())?;
             let now = now_secs();
             let schedule = schedule_from(args.schedule, args.delay_minutes, now)?;
+            if let Some(ScheduleRule::FileWatch { ref path, .. }) = schedule {
+                validate_tool_file_watch_path(boundary, path)?;
+            }
             let enabled = args.enabled.unwrap_or(task.enabled);
             let prompt = args.prompt.as_deref().unwrap_or(&task.prompt);
             if enabled || args.prompt.is_some() {
@@ -304,6 +614,12 @@ fn dispatch<R: Runtime>(
                         .precheck
                         .map(Into::into)
                         .or_else(|| task.precheck.clone()),
+                    provider_id_override: task.provider_id_override.clone(),
+                    model_override: task.model_override.clone(),
+                    thinking_level_override: args
+                        .thinking_level_override
+                        .or_else(|| task.thinking_level_override.clone()),
+                    silent_on_no_change: args.silent_on_no_change,
                 },
                 task.source,
                 now,
@@ -401,7 +717,25 @@ fn rule_from_args(args: ScheduleArgs) -> Result<ScheduleRule, String> {
                 minute,
             })
         }
-        "webhook" => Ok(ScheduleRule::Webhook),
+        "webhook" => {
+            let mut filters = Vec::new();
+            for item in args.filters.unwrap_or_default() {
+                filters.push(WebhookFilter {
+                    source: item.source,
+                    op: parse_webhook_filter_op(&item.op)?,
+                    value: item.value,
+                });
+            }
+            Ok(ScheduleRule::Webhook { filters })
+        }
+        "fileWatch" | "file_watch" => Ok(ScheduleRule::FileWatch {
+            path: args.path.ok_or("fileWatch 需要 path")?,
+            patterns: args.patterns.unwrap_or_default(),
+            debounce_seconds: args
+                .debounce_seconds
+                .unwrap_or(DEFAULT_FILE_WATCH_DEBOUNCE_SECS),
+            recursive: args.recursive.unwrap_or(true),
+        }),
         "cron" => Ok(ScheduleRule::Cron {
             expr: args.expr.ok_or("cron 需要 expr")?,
         }),
@@ -437,6 +771,10 @@ fn describe(task: &ScheduledTask) -> Value {
         "lastRunStatus": task.last_run_status,
         "missedRunGraceMinutes": task.missed_run_grace_minutes,
         "precheck": task.precheck,
+        "providerIdOverride": task.provider_id_override,
+        "modelOverride": task.model_override,
+        "thinkingLevelOverride": task.thinking_level_override,
+        "silentOnNoChange": task.silent_on_no_change,
         "runCount": task.run_count,
         "lastError": task.last_error,
     })
@@ -457,8 +795,8 @@ mod tests {
     use crate::scheduled_tasks::ScheduledTasks;
     use crate::settings::Settings;
 
-    fn test_app(dir: &std::path::Path, enabled: bool) -> tauri::App<tauri::test::MockRuntime> {
-        let app = tauri::test::mock_app();
+    fn test_app(dir: &std::path::Path, enabled: bool) -> AppHandle {
+        let app = AppHandle::new(dir.to_owned());
         let mut settings = Settings::default();
         settings.chat_tools.native_tools.scheduled_tasks = enabled;
         app.manage(AppState::new_headless(settings, dir.join("usage")));
@@ -467,24 +805,33 @@ mod tests {
     }
 
     fn call_mcp(
-        app: &AppHandle<tauri::test::MockRuntime>,
+        app: &AppHandle,
         conversation_id: &str,
         read_only: bool,
         arguments: Value,
     ) -> Result<Value, String> {
-        dispatch_mcp(app, conversation_id, read_only, arguments, |task| {
-            let (run, _) = service(app).queue_run(&task, RunTrigger::Manual, None, now_secs())?;
-            Ok(run)
-        })
+        let boundary = ToolBoundary::from_app_settings(app, true);
+        dispatch_mcp(
+            app,
+            conversation_id,
+            read_only,
+            &boundary,
+            arguments,
+            |task| {
+                let (run, _) =
+                    service(app).queue_run(&task, RunTrigger::Manual, None, now_secs())?;
+                Ok(run)
+            },
+        )
     }
 
     #[test]
     fn mcp_schedules_respect_the_live_setting() {
         let dir = tempfile::tempdir().unwrap();
         let app = test_app(dir.path(), false);
-        assert!(!mcp_enabled(app.handle()));
+        assert!(!mcp_enabled(&app));
         assert_eq!(
-            call_mcp(app.handle(), "conv", false, json!({ "action": "list" })).unwrap_err(),
+            call_mcp(&app, "conv", false, json!({ "action": "list" })).unwrap_err(),
             "定时任务工具已关闭"
         );
     }
@@ -493,7 +840,7 @@ mod tests {
     fn mcp_schedules_follow_the_caller_and_the_normal_due_path() {
         let dir = tempfile::tempdir().unwrap();
         let app = test_app(dir.path(), true);
-        let app = app.handle();
+        let app = &app;
         let call = |conversation, read_only, args| call_mcp(app, conversation, read_only, args);
         let svc = service(app);
         let create = json!({
@@ -501,11 +848,15 @@ mod tests {
             "name": "Cabinet reminder",
             "prompt": "Check the supply cabinet",
             "delay_minutes": 20,
+            "thinking_level_override": "low",
+            "silent_on_no_change": true,
             "conversationId": "other"
         });
         let created = call("caller", false, create.clone()).unwrap();
         let id = created["created"]["id"].as_str().unwrap();
         assert_eq!(svc.get(id).unwrap().conversation_id, "caller");
+        assert_eq!(created["created"]["thinkingLevelOverride"], "low");
+        assert_eq!(created["created"]["silentOnNoChange"], true);
         assert_eq!(
             call("caller", true, json!({ "action": "list" })).unwrap()["tasks"][0]["id"],
             id
@@ -559,7 +910,7 @@ mod tests {
             .unwrap();
         let other_task = call("caller", false, create.clone()).unwrap();
         let other_task_id = other_task["created"]["id"].as_str().unwrap();
-        assert!(svc.begin_send(&fire.task, &run.id, None));
+        assert!(svc.begin_send(&fire.task, &run.id, "test-reservation", || false));
         assert!(call("caller", false, create)
             .unwrap_err()
             .contains("定时任务触发"));
@@ -581,7 +932,7 @@ mod tests {
     fn daily_request_creates_a_local_schedule_without_starting_a_run() {
         let dir = tempfile::tempdir().unwrap();
         let app = test_app(dir.path(), true);
-        let app = app.handle();
+        let app = &app;
         let created = call_mcp(
             app,
             "caller",
@@ -626,7 +977,7 @@ mod tests {
     fn run_now_records_a_manual_run_without_advancing_the_schedule() {
         let dir = tempfile::tempdir().unwrap();
         let app = test_app(dir.path(), true);
-        let app = app.handle();
+        let app = &app;
         let created = call_mcp(
             app,
             "caller",
@@ -686,12 +1037,14 @@ mod tests {
     fn native_write_validates_automation_prompt_on_create_and_update() {
         let dir = tempfile::tempdir().unwrap();
         let app = test_app(dir.path(), true);
-        let app = app.handle();
+        let app = &app;
+        let boundary = ToolBoundary::from_app_settings(app, true);
         let call_native = |arguments: Value| {
             dispatch(
                 app,
                 "caller",
                 ScheduleAccess::NativeWrite,
+                &boundary,
                 arguments,
                 |task| {
                     let (run, _) =
@@ -750,5 +1103,145 @@ mod tests {
                 minute: 30
             }
         );
+    }
+
+    #[test]
+    fn event_driven_file_watch_and_filtered_webhook_args_map_to_rules() {
+        let watch_rule = rule_from_args(ScheduleArgs {
+            kind: "fileWatch".into(),
+            path: Some("inbox".into()),
+            patterns: Some(vec!["*.csv".into(), "*.xlsx".into()]),
+            debounce_seconds: Some(5),
+            recursive: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            watch_rule,
+            ScheduleRule::FileWatch {
+                path: "inbox".into(),
+                patterns: vec!["*.csv".into(), "*.xlsx".into()],
+                debounce_seconds: 5,
+                recursive: false,
+            }
+        );
+
+        let webhook_rule = rule_from_args(ScheduleArgs {
+            kind: "webhook".into(),
+            filters: Some(vec![
+                WebhookFilterArgs {
+                    source: "headers.x-github-event".into(),
+                    op: "equals".into(),
+                    value: "pull_request".into(),
+                },
+                WebhookFilterArgs {
+                    source: "body.action".into(),
+                    op: "not_equals".into(),
+                    value: "closed".into(),
+                },
+            ]),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            webhook_rule,
+            ScheduleRule::Webhook {
+                filters: vec![
+                    WebhookFilter {
+                        source: "headers.x-github-event".into(),
+                        op: WebhookFilterOp::Equals,
+                        value: "pull_request".into(),
+                    },
+                    WebhookFilter {
+                        source: "body.action".into(),
+                        op: WebhookFilterOp::NotEquals,
+                        value: "closed".into(),
+                    },
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn tool_file_watch_rejects_out_of_workspace_paths_and_allows_workspace_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let inbox = workspace.join("inbox");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&inbox).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let app = test_app(dir.path(), true);
+        let app = &app;
+        let boundary = ToolBoundary {
+            base_cwd: workspace.clone(),
+            allowed_watch_roots: vec![workspace.clone()],
+            allow_precheck: false,
+        };
+
+        // Relative path inside workspace succeeds.
+        let ok = dispatch_mcp(
+            app,
+            "caller",
+            false,
+            &boundary,
+            json!({
+                "action": "create",
+                "prompt": "处理新文件",
+                "schedule": { "kind": "fileWatch", "path": "inbox", "patterns": ["*.csv"] }
+            }),
+            |task| {
+                let (run, _) =
+                    service(app).queue_run(&task, RunTrigger::Manual, None, now_secs())?;
+                Ok(run)
+            },
+        );
+        assert!(ok.is_ok(), "workspace inbox should be allowed: {ok:?}");
+
+        // Out-of-workspace paths (`..`, absolute outside, `/`, `~`) must be rejected.
+        for bad_path in ["../outside", outside.to_str().unwrap(), "/", "~", "~/.ssh"] {
+            let err = dispatch_mcp(
+                app,
+                "caller",
+                false,
+                &boundary,
+                json!({
+                    "action": "create",
+                    "prompt": "处理新文件",
+                    "schedule": { "kind": "fileWatch", "path": bad_path }
+                }),
+                |task| {
+                    let (run, _) =
+                        service(app).queue_run(&task, RunTrigger::Manual, None, now_secs())?;
+                    Ok(run)
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("工作区"),
+                "expected workspace boundary error for {bad_path}, got: {err}"
+            );
+        }
+
+        // Restricted boundary rejects precheck shell command on create.
+        let precheck_err = dispatch_mcp(
+            app,
+            "caller",
+            false,
+            &boundary,
+            json!({
+                "action": "create",
+                "prompt": "检查队列",
+                "schedule": { "kind": "interval", "minutes": 5 },
+                "precheck": { "command": "test -f ready.flag" }
+            }),
+            |task| {
+                let (run, _) =
+                    service(app).queue_run(&task, RunTrigger::Manual, None, now_secs())?;
+                Ok(run)
+            },
+        )
+        .unwrap_err();
+        assert!(precheck_err.contains("precheck"));
     }
 }

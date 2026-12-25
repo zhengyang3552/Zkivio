@@ -1,3 +1,4 @@
+import { environmentView } from '../api/environmentView'
 import { chatApi } from './api'
 import { createChatExecutionOwner, type ExecutionLease, type PreparedRunOutcome } from './chatExecutionOwner'
 import { prepareConversationForSend, type SendPreparationIntent } from './prepareConversationForSend'
@@ -13,6 +14,7 @@ type Persistence = Pick<typeof chatApi, 'createConversation' | 'setAgentRuntime'
 export type SendResult =
   | { kind: 'persisted'; conversation: Conversation; composerAccepted: true }
   | { kind: 'persisted_error'; conversation: Conversation; error: Error; composerAccepted: true }
+  | { kind: 'unconfirmed'; error: Error; composerAccepted: true }
   | { kind: 'not_committed'; error: Error; partialConversation?: Conversation; composerAccepted: false }
 
 /** The view owns route commitment; the send transaction only carries this
@@ -73,8 +75,13 @@ function withComposerResult(outcome: PreparedRunOutcome): SendResult {
 export function createChatSendController({
   executionOwner, previewOwner, persistence, settlementPorts, presentation, now = Date.now,
 }: SendDependencies) {
+  const target = environmentView()
+  const stale = (): SendResult => ({
+    kind: 'not_committed', error: new DOMException('已离开原对话，未继续发送。', 'AbortError'), composerAccepted: false,
+  })
   return {
     async send(intent: SendIntent): Promise<SendResult> {
+      if (target !== environmentView()) return stale()
       const content = intent.content.trim()
       const attachments = intent.attachments
       const startingConversationId = presentation.currentConversationId()
@@ -89,6 +96,10 @@ export function createChatSendController({
         return { kind: 'not_committed', error: new Error('消息为空'), composerAccepted: false }
       }
       const queued = 'queuedConversation' in intent
+      const existing = queued ? intent.queuedConversation :
+        intent.preparation.forceNew && !intent.preparation.override ? null : intent.preparation.conversation
+      const owner = existing?.environmentId ?? existing?.environment_id ?? (!queued ? intent.preparation.groupOwner : null)
+      if (owner && owner !== target.environmentId) return stale()
       const sendTarget = queued
         ? intent.queuedConversation.id
         : intent.preparation.override && intent.preparation.conversation
@@ -103,6 +114,7 @@ export function createChatSendController({
       let lease: ExecutionLease | null = null
       try {
         const policy = queued ? await readQueuedSendSkillPolicy(intent.queuedConversation) : intent
+        if (target !== environmentView()) return stale()
         if (queued && policy.disabledReason) return reject(new Error(policy.disabledReason), sendTarget)
         const prepared = queued
           ? { ok: true, conversation: intent.queuedConversation } as const
@@ -116,6 +128,7 @@ export function createChatSendController({
               presentation.present({ kind: 'updated', conversation })
             }
           }, () => { creation = presentation.beginCreation?.() ?? null })
+        if (target !== environmentView()) return stale()
         if (!prepared.ok) {
           console.error(`Failed to prepare conversation before send (${prepared.stage}):`, prepared.error)
           return reject(prepared.error, prepared.conversation?.id ?? null, prepared.conversation ?? undefined)
@@ -154,13 +167,15 @@ export function createChatSendController({
           botDirectReplyTo: intent.botDirectReplyTo,
         }, {
           ...settlementPorts,
-          onOutcome: (outcome) => presentation.present({ kind: 'outcome', conversationId: conversation.id, outcome }),
+          onOutcome: (outcome) => {
+            if (target === environmentView()) presentation.present({ kind: 'outcome', conversationId: conversation.id, outcome })
+          },
         })
         return withComposerResult(outcome)
       } finally {
         if (lease) await executionOwner.finish(lease, null, settlementPorts)
         executionOwner.abandonSend(claim)
-        presentation.present({ kind: 'settled' })
+        if (target === environmentView()) presentation.present({ kind: 'settled' })
       }
     },
   }

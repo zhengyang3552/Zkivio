@@ -1,13 +1,13 @@
 import { useCallback, useSyncExternalStore } from 'react'
-import { draftKey, getComposerDraft, subscribeComposerDraft } from './composerDraft'
+import { draftKey, getComposerDraft, subscribeComposerDraft, type DraftTarget } from './composerDraft'
 import { findComposerCommands } from './slashCommands'
 import type { ChatMessage, GoalState } from './types'
 
 const goalCommands = [{ slash: '/goal' }]
 
 /** The pending mode is derived from the sendable draft, never a second mode state. */
-export function useGoalDraft(conversationId?: string | null): boolean {
-  const key = draftKey(conversationId)
+export function useGoalDraft(conversationId?: string | null, target?: DraftTarget): boolean {
+  const key = draftKey(conversationId, undefined, target)
   const snapshot = useCallback(
     () => findComposerCommands(getComposerDraft(key)?.input ?? '', goalCommands).length > 0,
     [key],

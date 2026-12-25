@@ -11,9 +11,9 @@
 //! calls are no longer visible (compaction, context clear) or have not happened for
 //! a while (ZCode / Claude Code's 10-step todo reminder).
 
+use crate::host::AppHandle;
 use serde::Deserialize;
 use serde_json::Value;
-use tauri::AppHandle;
 
 use crate::chat::agent::history::RuntimeMessage;
 use crate::chat::model::{MessagePart, ModelRole};
@@ -298,6 +298,35 @@ pub fn handle_conversation_tool_call<'a>(
         );
         Ok(tool_result(&outcome))
     })
+}
+
+/// Apply patches to the latest list under the conversation lock. A stale
+/// snapshot taken by the stream reader cannot supply the base for a patch.
+pub(crate) fn persist_update(
+    app: &AppHandle,
+    conversation_id: &str,
+    update: impl FnOnce(&AgentTodoState) -> Option<AgentTodoState> + Send + 'static,
+) {
+    let app = app.clone();
+    let id = conversation_id.to_owned();
+    crate::host::async_runtime::spawn(async move {
+        match crate::chat::repository::repository(&app)
+            .mutate_if(&app, &id, None, move |conversation| {
+                let Some(next) = update(&conversation.agent_todo_state) else {
+                    return Ok(false);
+                };
+                conversation.agent_todo_state = next;
+                Ok(true)
+            })
+            .await
+        {
+            Ok(Some(saved)) => {
+                emit_chat_todo_state(&app, &id, saved.revision, &saved.agent_todo_state)
+            }
+            Ok(None) => {}
+            Err(error) => eprintln!("Could not persist Chat todo: {error}"),
+        }
+    });
 }
 
 pub fn emit_chat_todo_state(

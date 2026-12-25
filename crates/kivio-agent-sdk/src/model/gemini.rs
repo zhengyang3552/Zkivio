@@ -468,6 +468,14 @@ pub async fn decode_gemini_stream(
                 continue;
             };
             value = unwrap_response(value, response_format);
+            if let Some(error) = gemini_terminal_error(&value) {
+                return Err(error);
+            }
+            if let Some(err) = gemini_error_message(&value) {
+                let code = provider_error_code(&value["error"]);
+                return Err(ModelError::from_provider_stream(code.as_deref(), err));
+            }
+            let chunk_ws = web_search_from_gemini_value(&value);
             if let Some(meta) = value["usageMetadata"].as_object() {
                 // Counts are cumulative snapshots; a later frame can supply just the output fields.
                 usage_metadata.extend(meta.clone());
@@ -478,19 +486,13 @@ pub async fn decode_gemini_stream(
                         output_tokens: next_usage.output_tokens.unwrap_or(0),
                     })?;
                 }
-                if usage_deadline.is_some() && meta.contains_key("totalTokenCount") {
+                if usage_deadline.is_some()
+                    && meta.contains_key("totalTokenCount")
+                    && gemini_response_parts(&value).next().is_none()
+                    && chunk_ws.is_none()
+                {
                     break 'stream;
                 }
-            }
-            if usage_deadline.is_some() {
-                continue;
-            }
-            if let Some(error) = gemini_terminal_error(&value) {
-                return Err(error);
-            }
-            if let Some(err) = gemini_error_message(&value) {
-                let code = provider_error_code(&value["error"]);
-                return Err(ModelError::from_provider_stream(code.as_deref(), err));
             }
             // Keep signed parts in order. Server tools are replay data, never
             // local executable calls; signatures must not move between parts.
@@ -532,7 +534,6 @@ pub async fn decode_gemini_stream(
             }
             // 实时卡（任务 07-23）：grounding 通常在末段到达，实时性打折但答案前定位
             // 收益照拿；仅当本 chunk 真有新数据才发（避免空帧），随后并入累加值。
-            let chunk_ws = web_search_from_gemini_value(&value);
             if let Some(ws) = chunk_ws.as_ref() {
                 if !ws.is_empty() {
                     sink.emit(StreamPart::WebSearch {
@@ -542,7 +543,7 @@ pub async fn decode_gemini_stream(
                 }
             }
             merge_gemini_web_search(&mut web_search, chunk_ws);
-            if finish_reason.is_some() {
+            if finish_reason.is_some() && usage_deadline.is_none() {
                 usage_deadline = Some(tokio::time::Instant::now() + super::sse::USAGE_TAIL_WAIT);
             }
         }
@@ -1317,6 +1318,15 @@ fn gemini_terminal_error(value: &Value) -> Option<ModelError> {
     } else {
         super::ModelErrorKind::Other
     };
+    if matches!(
+        reason.to_ascii_uppercase().as_str(),
+        "MALFORMED_RESPONSE" | "MALFORMED_FUNCTION_CALL"
+    ) {
+        return Some(ModelError::from_provider_stream(
+            Some(reason),
+            format!("Gemini generation stopped: {reason}"),
+        ));
+    }
     let mut error = ModelError::with_kind(format!("Gemini generation stopped: {reason}"), kind);
     error.provider_code = Some(reason.to_string());
     Some(error)
@@ -1580,6 +1590,23 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn total_usage_frame_can_also_carry_the_rest_of_the_reply() {
+        let (_, output) = streamed(
+            vec![
+                serde_json::json!({"candidates":[{"content":{"parts":[{"text":"first"}]},"finishReason":"STOP"}]}),
+                serde_json::json!({
+                    "candidates":[{"content":{"parts":[{"text":" second"}]}}],
+                    "usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":2,"totalTokenCount":5}
+                }),
+            ],
+            GeminiResponseFormat::Native,
+        ).await;
+        let output = output.unwrap();
+        assert_eq!(output.text, "first second");
+        assert_eq!(output.usage.unwrap().total_tokens, Some(5));
     }
 
     #[tokio::test]

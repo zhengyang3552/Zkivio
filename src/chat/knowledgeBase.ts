@@ -1,7 +1,6 @@
 // 知识库（RAG）前端 API：库 CRUD、文档导入/列举/删除、索引进度事件。
 // 后端命令在 src-tauri/src/chat/knowledge_base/。
-import { invoke } from '@tauri-apps/api/core'
-import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+import { invokeEntity as invoke, listen, type UnlistenFn } from '../api/environmentIpc'
 import { isTauriRuntime } from '../api/tauri'
 
 export interface KnowledgeLibrary {
@@ -44,7 +43,8 @@ export interface KbIndexEvent {
 
 export async function kbListLibraries(): Promise<KnowledgeLibrary[]> {
   if (!isTauriRuntime()) return []
-  return invoke<KnowledgeLibrary[]>('kb_list_libraries')
+  const result = await invoke<KnowledgeLibrary[] | null>('kb_list_libraries')
+  return Array.isArray(result) ? result : []
 }
 
 export async function kbCreateLibrary(

@@ -1,6 +1,7 @@
 import { FolderIcon as Folder } from '../components/FileIcon'
 import { useEffect, useState } from 'react'
 
+import { environmentView } from '../api/environmentView'
 import { dockApi } from './dock/api'
 
 // Rows mounting together share the read, and a resolved logo is reused briefly so switching
@@ -10,36 +11,37 @@ const ICON_REUSE_MS = 60_000
 const pendingIcons = new Map<string, Promise<string | null>>()
 const resolvedIcons = new Map<string, { url: string | null; at: number }>()
 
-function readProjectIcon(workdir: string): Promise<string | null> {
-  const cached = resolvedIcons.get(workdir)
+function readProjectIcon(workdir: string, key: string): Promise<string | null> {
+  const cached = resolvedIcons.get(key)
   if (cached && Date.now() - cached.at < ICON_REUSE_MS) return Promise.resolve(cached.url)
-  let request = pendingIcons.get(workdir)
+  let request = pendingIcons.get(key)
   if (!request) {
     request = dockApi.projectIcon(workdir).catch(() => null)
-    pendingIcons.set(workdir, request)
+    pendingIcons.set(key, request)
     void request.then(url => {
-      resolvedIcons.set(workdir, { url, at: Date.now() })
-      pendingIcons.delete(workdir)
+      resolvedIcons.set(key, { url, at: Date.now() })
+      pendingIcons.delete(key)
     })
   }
   return request
 }
 
 export function ProjectIcon({ workdir, color, name }: { workdir?: string | null; color?: string | null; name?: string | null }) {
-  const [loaded, setLoaded] = useState<{ workdir: string; url: string } | null>(() => {
-    const cached = workdir ? resolvedIcons.get(workdir) : undefined
-    return workdir && cached?.url && Date.now() - cached.at < ICON_REUSE_MS ? { workdir, url: cached.url } : null
+  const key = JSON.stringify([environmentView().environmentId, workdir])
+  const [loaded, setLoaded] = useState<{ key: string; url: string } | null>(() => {
+    const cached = workdir ? resolvedIcons.get(key) : undefined
+    return workdir && cached?.url && Date.now() - cached.at < ICON_REUSE_MS ? { key, url: cached.url } : null
   })
   useEffect(() => {
     if (!workdir) return
     let current = true
-    void readProjectIcon(workdir).then(url => {
-      if (current) setLoaded(url ? { workdir, url } : null)
+    void readProjectIcon(workdir, key).then(url => {
+      if (current) setLoaded(url ? { key, url } : null)
     })
     return () => { current = false }
-  }, [workdir])
+  }, [workdir, key])
 
-  return loaded?.workdir === workdir && loaded?.url
+  return loaded?.key === key && loaded?.url
     ? <img src={loaded.url} alt="" className="h-3.5 w-3.5 shrink-0 object-contain" onError={() => setLoaded(null)} />
     : name?.trim()
       ? <ProjectInitial name={name} color={color} />

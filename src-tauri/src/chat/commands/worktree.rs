@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use tauri::{AppHandle, State};
+use crate::host::{AppHandle, State};
 use tokio::time::timeout;
 
 use crate::chat::model_metadata::model_can_generate_images_directly;
@@ -15,11 +15,12 @@ use super::catalog::strip_transcripts_for_frontend;
 
 /// 为还没开始的项目对话创建独立 worktree，此后 agent 在 worktree 里读写。
 /// 发出第一条消息后不能再切换，外部 CLI 绑定的会话也不能改目录。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_create_conversation_worktree(
     app: AppHandle,
     conversation_id: String,
     base_branch: Option<String>,
+    repository: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let conversation = load_conversation(&app, &conversation_id)?;
     ensure_worktree_allowed(&app, &conversation)?;
@@ -31,8 +32,9 @@ pub(crate) async fn chat_create_conversation_worktree(
         .filter(|path| !path.trim().is_empty())
         .ok_or_else(|| format!("项目 {} 没有配置目录。", project.name))?;
     let id = conversation_id.clone();
-    let (path, branch) = tauri::async_runtime::spawn_blocking(move || {
-        crate::dock::git::create_conversation_worktree(&root, &id, base_branch.as_deref())
+    let (path, branch) = crate::host::async_runtime::spawn_blocking(move || {
+        let repo = crate::dock::git::worktree_repository(&root, repository.as_deref())?;
+        crate::dock::git::create_conversation_worktree(&repo, &id, base_branch.as_deref())
     })
     .await
     .map_err(|e| format!("create worktree join: {e}"))??;
@@ -125,7 +127,7 @@ pub(super) fn sanitize_commit_message(raw: &str) -> Option<String> {
 
 /// 用「标题/摘要」默认模型根据暂存区改动写提交信息。模型不可用或失败时返回错误，
 /// 由调用方退回按文件名生成。不改动任何 Git 状态。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_generate_commit_message(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -154,7 +156,7 @@ pub(crate) async fn chat_generate_commit_message(
     if model_can_generate_images_directly(&provider, &model) {
         return Err("生图模型不能写提交信息。".to_string());
     }
-    let context = tauri::async_runtime::spawn_blocking(move || {
+    let context = crate::host::async_runtime::spawn_blocking(move || {
         crate::dock::git::staged_change_context(&workdir)
     })
     .await

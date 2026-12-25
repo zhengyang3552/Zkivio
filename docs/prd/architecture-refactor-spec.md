@@ -156,7 +156,7 @@ P0 保留给经证据确认的全局不可用、严重数据破坏等紧急问�
 
 ## 7. 自动质量门
 
-沿用 `.eslintrc.cjs`、`src-tauri/src/bin/export_chat_protocol.rs`、`src/generated/*` 和 `.github/workflows/ci.yml`。不手工修改生成物来绕过权威定义。
+沿用 `.eslintrc.cjs`、`src-tauri/build_support/export_chat_protocol.rs`、`src/generated/*` 和 `.github/workflows/ci.yml`。不手工修改生成物来绕过权威定义。
 
 1. **依赖方向**：使用能解析实际 TS import/re-export 的检查，覆盖相对路径、别名、type-only 导入、动态字面量导入及 barrel 转发；公共模块不能导入 feature，feature 不能深层穿透其他 feature。构建模块依赖图检测环，组合根公开挂载单独允许。
 2. **渐进基线**：存量违规登记 source、target、原因、目标批次；只允许削减，新增违规必须失败。B5 移除临时例外。检查器使用允许边、禁止边、别名/转发和循环的负向样例证明能拦截。

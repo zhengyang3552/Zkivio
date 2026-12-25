@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core'
+import { invokeEntity as invoke } from './environmentIpc'
 import type { SubagentActivity, SubagentRoster, SubagentSendReceipt, SubagentTranscriptCursor, SubagentTranscriptPage, SubagentView } from '../generated/chatProtocol'
 
 export type { SubagentActivity, SubagentRoster, SubagentTranscriptEntry, SubagentView } from '../generated/chatProtocol'

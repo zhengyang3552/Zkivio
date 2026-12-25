@@ -11,9 +11,14 @@ vi.mock('../../api/pluginPackages', () => ({ packageApi: { describe: vi.fn(), li
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn() }))
 vi.mock('../../api/settingsCache', () => ({ refreshSettings: vi.fn() }))
 vi.mock('../../components/dialogQueue', () => ({ confirmDialog: vi.fn().mockResolvedValue(true) }))
-vi.mock('../../api/market', () => ({
+vi.mock('../../environment-runtime/public/index', () => ({
+  useEnvironmentRuntimeSnapshot: () => ({ entries: [], primaryLocalEnvironmentId: null }),
+  invokeOnEnvironment: vi.fn(),
+}))
+vi.mock('../../api/market', async importOriginal => ({
+  ...await importOriginal<typeof import('../../api/market')>(),
   MARKET_CHANGED_EVENT: 'kivio-market-changed',
-  marketApi: { snapshot: vi.fn(), install: vi.fn(), uninstall: vi.fn(), setEnabled: vi.fn() },
+  marketApi: { refresh: vi.fn(), snapshot: vi.fn(), install: vi.fn(), uninstall: vi.fn(), setEnabled: vi.fn() },
   marketplaceApi: { describe: vi.fn(), list: vi.fn(), add: vi.fn(), refresh: vi.fn(), remove: vi.fn(), install: vi.fn() },
 }))
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(() => Promise.resolve(() => {})) }))
@@ -49,6 +54,7 @@ function imported(id: string, name: string, source: string): PluginPackage {
 beforeEach(() => {
   resetMarketWindow()
   vi.resetAllMocks()
+  vi.mocked(marketApi.refresh).mockRejectedValue(new Error('Offline'))
   vi.mocked(packageApi.describe).mockResolvedValue({ author: null, version: null, homepage: null, license: null, groups: [], diagnostics: [] })
   vi.mocked(marketplaceApi.describe).mockResolvedValue({ author: null, version: null, homepage: null, license: null, groups: [], diagnostics: [] })
   vi.mocked(listen).mockResolvedValue(() => {})

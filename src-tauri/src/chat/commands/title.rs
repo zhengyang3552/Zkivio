@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use tauri::{AppHandle, Manager, State};
+use crate::host::{AppHandle, Manager, State};
 use tokio::time::timeout;
 
 use crate::chat::agent::execute::truncate_chars;
@@ -218,7 +218,7 @@ pub(crate) fn schedule_external_live_title(
     if is_placeholder_title(&sanitized) {
         return;
     }
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         let mut applied_title = None;
         let updated = crate::chat::repository::repository(&app)
             .mutate(&app, &conversation_id, |latest| {
@@ -334,7 +334,7 @@ fn schedule_auto_title_summary_inner(
     assistant_content: String,
     tracked_user_id: Option<String>,
 ) {
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         let conversation_id = conversation.id.clone();
         let outcome = resolve_conversation_title_outcome(
             &settings,
@@ -718,7 +718,7 @@ pub(super) fn apply_fork_title_suffix(title: &str, is_fork: bool) -> String {
 }
 
 /// 按用户请求重新生成对话标题。会覆盖手动重命名；空对话报错。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_regenerate_title(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -878,7 +878,7 @@ mod tests {
             Settings::default(),
             std::env::temp_dir().join(format!("kivio-title-test-usage-{}", uuid::Uuid::new_v4())),
             reqwest::Client::new(),
-            #[cfg(target_os = "macos")]
+            #[cfg(all(feature = "desktop", target_os = "macos"))]
             crate::macos_ocr::MacOcrClient::disabled(),
             offline_models.clone(),
             crate::rapidocr::RapidOcrClient::new(offline_models),
@@ -1047,6 +1047,7 @@ mod tests {
             active_skill_id: None,
             run_entry: None,
             stream_outcome: None,
+            external_possibly_sent: None,
             usage: None,
             anchor_usage: None,
             cache_pair_input: None,

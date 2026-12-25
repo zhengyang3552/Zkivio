@@ -61,6 +61,8 @@ use crate::external_agents::types::{ExternalCliSlashCommand, UnifiedAgentEvent};
 use crate::proc::NoConsoleWindow;
 
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(45);
+/// Long dsh sessions replay history during `session/open(resume=true)` and can exceed 45s.
+const RESUME_OPEN_TIMEOUT: Duration = Duration::from_secs(120);
 const SLASH_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(8);
 const ADAPTER_RETRY_ATTEMPTS: u32 = 20;
 const ADAPTER_RETRY_DELAY: Duration = Duration::from_millis(250);
@@ -129,6 +131,7 @@ struct MapSessionState {
     streamed_usage: bool,
     completed_usage: Option<ModelUsage>,
     step_usage: Option<ModelUsage>,
+    kivio_tools: std::collections::HashSet<String>,
 }
 
 impl MapSessionState {
@@ -608,7 +611,12 @@ impl DshJsonRpcSession {
             write_rpc(&mut stdin, open_id, "session/open", open_params)
                 .await
                 .map_err(|e| format!("{open_error}: {e}"))?;
-            let opened = read_until_response(&mut reader, &mut stdin, open_id, INITIALIZE_TIMEOUT)
+            let open_timeout = if wants_resume {
+                RESUME_OPEN_TIMEOUT
+            } else {
+                INITIALIZE_TIMEOUT
+            };
+            let opened = read_until_response(&mut reader, &mut stdin, open_id, open_timeout)
                 .await
                 .map_err(|e| format!("{open_error}: {e}"))?;
             let resumed = opened
@@ -665,7 +673,10 @@ impl DshJsonRpcSession {
                 next_id: next_rpc_id,
                 route,
                 context_window: None,
-                map_state: MapSessionState::default(),
+                map_state: MapSessionState {
+                    kivio_tools: mcp.map(|cred| cred.tool_names()).unwrap_or_default(),
+                    ..MapSessionState::default()
+                },
                 idle_wake: IdleWakeState::default(),
                 slash_commands,
             }),
@@ -871,6 +882,7 @@ impl DshJsonRpcSession {
                     approvals.as_deref_mut(),
                     &mut pending_asks,
                     &mut pending_user_question_calls,
+                    &self.map_state.kivio_tools,
                 )
                 .await?;
                 continue;
@@ -1269,6 +1281,7 @@ pub fn spawn_dsh_session_actor_with_sink(
                                 idle_approvals.as_mut(),
                                 &mut idle_pending_asks,
                                 &mut idle_pending_user_question_calls,
+                                &session.map_state.kivio_tools,
                             )
                             .await
                             {
@@ -1457,17 +1470,17 @@ fn take_user_question_call(
     questions: &Value,
     request_id: &str,
 ) -> (String, String) {
+    let expected = expected_ask_tool_name(questions);
     let ask_ids = question_ids(Some(questions));
     if !ask_ids.is_empty() {
-        if let Some(index) = pending
-            .iter()
-            .position(|call| !call.question_ids.is_empty() && call.question_ids == ask_ids)
-        {
+        if let Some(index) = pending.iter().position(|call| {
+            call.question_ids == ask_ids
+                && (expected != EXIT_PLAN_MODE_TOOL || names_match(&call.name, expected))
+        }) {
             let call = pending.remove(index).expect("index from position");
             return (call.id, call.name);
         }
     }
-    let expected = expected_ask_tool_name(questions);
     if let Some(index) = pending
         .iter()
         .position(|call| names_match(&call.name, expected))
@@ -1475,8 +1488,10 @@ fn take_user_question_call(
         let call = pending.remove(index).expect("index from position");
         return (call.id, call.name);
     }
-    if let Some(call) = pending.pop_front() {
-        return (call.id, call.name);
+    if expected != EXIT_PLAN_MODE_TOOL {
+        if let Some(call) = pending.pop_front() {
+            return (call.id, call.name);
+        }
     }
     (request_id.to_string(), expected.to_string())
 }
@@ -1578,6 +1593,7 @@ async fn handle_incoming_request(
     approvals: Option<&mut ApprovalBridge>,
     pending_asks: &mut std::collections::HashMap<String, DshInteraction>,
     pending_user_question_calls: &mut VecDeque<PendingUserQuestionCall>,
+    kivio_tools: &std::collections::HashSet<String>,
 ) -> Result<(), String> {
     let Some(id) = rpc_id(value) else {
         return Ok(());
@@ -1601,6 +1617,10 @@ async fn handle_incoming_request(
             )
             .await;
         }
+        let tool_name = tool_name.expect("validated tool name");
+        if crate::app_mcp::is_granted_kivio_mcp_approval_params(params, kivio_tools) {
+            return write_rpc_result(stdin, &id, json!({ "outcome": "allowed-once" })).await;
+        }
         let Some(bridge) = approvals else {
             return write_rpc_result(stdin, &id, json!({ "outcome": "rejected" })).await;
         };
@@ -1618,7 +1638,7 @@ async fn handle_incoming_request(
                     .and_then(Value::as_str)
                     .unwrap_or(&interaction_id)
                     .to_string(),
-                tool_name: tool_name.expect("validated tool name").to_string(),
+                tool_name: tool_name.to_string(),
                 input: params.get("input").unwrap_or(params).clone(),
                 requires_user_interaction: true,
                 requires_manual_approval: true,
@@ -3467,7 +3487,12 @@ mod tests {
         }
         use std::io::BufRead;
         let mut lines = std::io::stdin().lock().lines();
-        for (id, outcome) in [(1, "rejected"), (2, "allowed-once"), (3, "cancelled")] {
+        for (id, outcome) in [
+            (1, "rejected"),
+            (99, "allowed-once"),
+            (2, "allowed-once"),
+            (3, "cancelled"),
+        ] {
             let response: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
             assert_eq!(response["id"], id);
             assert_eq!(response["result"]["outcome"], outcome);
@@ -3498,6 +3523,8 @@ mod tests {
             json!({"jsonrpc":"2.0","id":id,"method":"approval/request",
             "params":{"sessionId":"child-session","toolName":"bash","callId":"call-1","reason":"outside workspace","input":{"command":"pwd"}}})
         };
+        let empty_kivio = std::collections::HashSet::new();
+        let granted_kivio = std::collections::HashSet::from(["delegate_task".to_string()]);
         handle_incoming_request(
             &mut stdin,
             "parent-session",
@@ -3505,6 +3532,31 @@ mod tests {
             None,
             &mut pending,
             &mut questions,
+            &empty_kivio,
+        )
+        .await
+        .unwrap();
+        assert!(pending.is_empty());
+        // Kivio-server MCP tools auto-approve ONLY when injected and granted.
+        let kivio_req = json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "approval/request",
+            "params": {
+                "sessionId": "parent-session",
+                "callId": "kivio-call-1",
+                "toolName": "mcp__Kivio-server__delegate_task",
+                "input": { "agent": "codex", "task": "hi" }
+            }
+        });
+        handle_incoming_request(
+            &mut stdin,
+            "parent-session",
+            &kivio_req,
+            None,
+            &mut pending,
+            &mut questions,
+            &granted_kivio,
         )
         .await
         .unwrap();
@@ -3515,6 +3567,31 @@ mod tests {
             requests,
             decisions,
         };
+        // Uninjected session (`empty_kivio`) must ask the user instead of auto-approving.
+        handle_incoming_request(
+            &mut stdin,
+            "parent-session",
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 98,
+                "method": "approval/request",
+                "params": {
+                    "sessionId": "parent-session",
+                    "callId": "kivio-call-uninjected",
+                    "toolName": "mcp__Kivio-server__delegate_task",
+                    "input": { "agent": "codex", "task": "hi" }
+                }
+            }),
+            Some(&mut bridge),
+            &mut pending,
+            &mut questions,
+            &empty_kivio,
+        )
+        .await
+        .unwrap();
+        let uninjected_ask = asks.try_recv().unwrap();
+        assert_eq!(uninjected_ask.tool_name, "mcp__Kivio-server__delegate_task");
+        pending.remove(&uninjected_ask.interaction_id);
         for id in [2, 3] {
             let frame = request(id);
             assert!(matches!(
@@ -3528,6 +3605,7 @@ mod tests {
                 Some(&mut bridge),
                 &mut pending,
                 &mut questions,
+                &granted_kivio,
             )
             .await
             .unwrap();
@@ -3538,6 +3616,7 @@ mod tests {
                 Some(&mut bridge),
                 &mut pending,
                 &mut questions,
+                &granted_kivio,
             )
             .await
             .unwrap();

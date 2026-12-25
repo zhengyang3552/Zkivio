@@ -4,10 +4,10 @@ mod skill_install;
 #[cfg(test)]
 mod tests;
 
+use crate::host::Manager;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use tauri::Manager;
 
 use crate::mcp::native_registry::{text_tool_result, NativeCallCtx, NativeToolFuture};
 use crate::mcp::types::{ChatToolDefinition, McpToolCallResult};

@@ -4,8 +4,8 @@
 
 use std::time::{Duration, Instant};
 
+use crate::host::{AppHandle, Manager};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Manager};
 
 use crate::mcp::types::McpToolCallResult;
 use crate::native_tools::TOOL_OUTPUT_MAX_BYTES;

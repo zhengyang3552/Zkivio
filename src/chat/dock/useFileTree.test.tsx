@@ -1,10 +1,11 @@
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { selectEnvironmentView } from '../../api/environmentView'
 import type { DockFsListResult } from '../../api/dockContracts'
 import { flattenTreeRows } from './fileTreeModel'
 import { useFileTree } from './useFileTree'
 
-const mocks = vi.hoisted(() => ({ fsList: vi.fn(), fsSearch: vi.fn() }))
+const mocks = vi.hoisted(() => ({ fsList: vi.fn(), fsSearch: vi.fn(), fsDelete: vi.fn(), fsMove: vi.fn() }))
 vi.mock('./api', () => ({ dockApi: mocks }))
 vi.mock('./workspaceActivity', () => ({
   workspaceActivity: { isAvailable: () => true, subscribe: () => () => {} },
@@ -153,4 +154,30 @@ describe('file search request ownership', () => {
       }
     },
   )
+})
+
+describe('file mutation ownership', () => {
+  afterEach(() => selectEnvironmentView('', true))
+  it.each(['device', 'repository', 'unmount'])('stops a pending batch when the %s changes', async change => {
+    selectEnvironmentView('A', true)
+    const { result, rerender, unmount } = renderHook(({ workdir }) => useFileTree({
+      workdir, active: false, showHidden: false, expandedPaths: new Set<string>(),
+    }), { initialProps: { workdir: '/same' } })
+    let release!: () => void
+    mocks.fsDelete.mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve }))
+    const original = result.current
+    const batch = (async () => {
+      await original.deleteEntry('one.txt')
+      await original.deleteEntry('two.txt')
+    })()
+    if (change === 'repository') rerender({ workdir: '/other' })
+    if (change === 'device') act(() => selectEnvironmentView('B'))
+    if (change === 'unmount') unmount()
+    release()
+    await expect(batch).rejects.toMatchObject({ name: 'AbortError' })
+    expect(mocks.fsDelete.mock.calls).toEqual([['/same', 'one.txt']])
+    expect(mocks.fsList).not.toHaveBeenCalled()
+    await expect(original.moveEntry('old.txt', 'dir')).rejects.toMatchObject({ name: 'AbortError' })
+    expect(mocks.fsMove).not.toHaveBeenCalled()
+  })
 })

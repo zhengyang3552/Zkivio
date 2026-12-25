@@ -21,7 +21,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use tauri::{AppHandle, Manager};
+use crate::host::{AppHandle, Manager};
 
 use super::storage::{conversation_file_ids_in_dir, conversations_dir};
 

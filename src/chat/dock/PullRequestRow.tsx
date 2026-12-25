@@ -1,18 +1,23 @@
+import { useDockCapabilities } from './useDockCapabilities'
 // 拉取请求行：两行摘要（标题 / 作者与分支 / 行数色块），点击就地展开详情
 // （操作、检查、审查、描述、文件）。详情首次展开时加载，按 PR 更新时间缓存。
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { Check, Copy, ExternalLink, FileDiff, GitBranch, Loader2, MessageSquare, RefreshCw, TriangleAlert, X } from 'lucide-react'
+import { useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { Bell, Check, Copy, ExternalLink, FileDiff, GitBranch, Loader2, MessageSquare, RefreshCw, TriangleAlert, X } from 'lucide-react'
 import type { I18n, Lang } from '../../components/i18n'
 import { Button } from '../../components/Button'
 import { notifyError } from '../../components/appNoticeStore'
 import { api } from '../../api/tauri'
 import { copyToClipboard } from '../../utils/clipboard'
 import { ChatMarkdown } from '../ChatMarkdown'
+import { environmentView } from '../../api/environmentView'
 import { dockApi } from './api'
 import { relativeTime } from './gitReviewModel'
 import { formatCount } from './pullRequestModel'
 import { Avatar, ChecksIcon, Collapse, DiffBlocks, Highlighted, StateIcon } from './PullRequestParts'
 import type { LinkedPullRequest, PullRequestDetail, PullRequestItem } from '../../api/dockContracts'
+import { insertTextIntoComposer } from '../composerInsert'
+import { CiBotAssignment } from './CiBotAssignment'
+import { PullWatchContext } from './pullWatchContext'
 
 const detailCache = new Map<string, PullRequestDetail>()
 const CHECKS_PREVIEW = 5
@@ -31,10 +36,25 @@ type PullRequestDetailProps = {
 )
 
 export function PullRequestDetailView({ item, workdir, onBranch, t, onCheckedOut, linked }: PullRequestDetailProps) {
+  const { pullRequestWrite } = useDockCapabilities(workdir)
+  const watch = useContext(PullWatchContext)
+  const watching = watch?.watching.has(item.number)
+  const [updatingWatch, setUpdatingWatch] = useState(false)
+  const setWatch = async (enabled: boolean, ciBotId?: string) => {
+    if (!watch || !pullRequestWrite || updatingWatch) return
+    setUpdatingWatch(true)
+    try {
+      await watch.toggle(item.number, enabled, ciBotId)
+    } catch (err) {
+      notifyError(String(err))
+    } finally {
+      setUpdatingWatch(false)
+    }
+  }
   const repositoryItem = linked ? null : item
   const linkedId = linked?.conversationId
   const revision = linked?.revision
-  const cacheKey = repositoryItem ? `${workdir}#${item.number}@${repositoryItem.updatedAt}` : `${linkedId}:${item.url}`
+  const cacheKey = JSON.stringify([environmentView().environmentId, workdir, linkedId, item.url, repositoryItem?.updatedAt, repositoryItem?.checks, repositoryItem?.reviewDecision])
   const [loaded, setLoaded] = useState<{ key: string; detail: PullRequestDetail } | null>(null)
   const [failedKey, setFailedKey] = useState<string | null>(null)
   const [attempt, setAttempt] = useState(0)
@@ -116,9 +136,15 @@ export function PullRequestDetailView({ item, workdir, onBranch, t, onCheckedOut
           {t.prOpenInBrowser}
         </Button>
         {canCheckout && (
-          <Button size="sm" disabled={onBranch || checkingOut} onClick={() => void checkout()}>
+          <Button size="sm" disabled={!pullRequestWrite || onBranch || checkingOut} title={pullRequestWrite ? undefined : t.dockDevelopmentReadOnly} onClick={() => void checkout()}>
             {checkingOut ? <Loader2 size={12} className="animate-spin" /> : onBranch ? <Check size={12} /> : <GitBranch size={12} />}
             {checkingOut ? t.prCheckingOut : onBranch ? t.prOnBranch : t.prCheckout}
+          </Button>
+        )}
+        {watch && (canCheckout || watching) && (
+          <Button size="sm" disabled={!pullRequestWrite || updatingWatch} title={pullRequestWrite ? t.prWatchHint : t.dockDevelopmentReadOnly}
+            onClick={() => void setWatch(!watching)}>
+            <Bell size={12} />{watching ? t.prStopWatch : t.prWatch}
           </Button>
         )}
         <Button size="sm" variant="ghost" onClick={() => void copyToClipboard(item.url).then((ok) => ok && setCopied(true))}>
@@ -127,6 +153,15 @@ export function PullRequestDetailView({ item, workdir, onBranch, t, onCheckedOut
         </Button>
       </div>
 
+      {watch?.allowCiBot && (canCheckout || watching) && (
+        <CiBotAssignment ci={watch.assignments.get(item.number)} t={t} watching={Boolean(watching)}
+          disabled={!pullRequestWrite || updatingWatch} assign={id => void setWatch(true, id || undefined)} />
+      )}
+      {count('failure') > 0 && (
+        <Button size="sm" variant="ghost" onClick={() => insertTextIntoComposer([
+          item.url, ...checks.filter(c => c.status === 'failure').map(c => [c.workflow, c.name, c.url].filter(Boolean).join(' · ')),
+        ].join('\n'))}>{t.prSendFailures}</Button>
+      )}
       {repositoryItem && <div className="chat-pr-chips">
         <span className="chat-pr-chip" title={`${repositoryItem.baseRef} ← ${repositoryItem.headRef}`}>
           <GitBranch size={10} />

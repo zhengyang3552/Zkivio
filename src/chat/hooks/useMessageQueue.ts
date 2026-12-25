@@ -1,4 +1,5 @@
-import { useCallback, useMemo, useRef, useState } from 'react'
+import { environmentView, subscribeEnvironmentView } from '../../api/environmentView'
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { chatApi, normalizeAgentRuntime } from '../api'
 import type { BotDirectReplyQuote } from '../composerDraft'
 import { isCodexGoalControl } from '../externalCliSlashCommands'
@@ -8,6 +9,8 @@ import type { Conversation, PendingAttachment, ContextCompactionResult } from '.
 /** 排队中的一条消息。`id` 一路带到后端并回到插话卡上，用来对账出队。 */
 export interface QueuedMessage {
   kind?: 'compact'
+  /** Switched devices before the delivery result arrived. Restore or remove manually. */
+  needsReview?: boolean
   id: string
   content: string
   attachments: PendingAttachment[]
@@ -44,6 +47,9 @@ interface UseMessageQueueParams {
   onPendingChange?: (conversationId: string, pending: boolean) => void
 }
 
+// A view switch unmounts Chat. Keep unsent entries with their owning environment.
+const pendingByEnvironment = new Map<string, Record<string, QueuedMessage[]>>()
+
 let steerSeq = 0
 function nextQueuedId(): string {
   steerSeq += 1
@@ -57,18 +63,38 @@ function nextQueuedId(): string {
  * （实时事件或落库对账）。收尾一律走 `settleAfterRun`。
  */
 export function useMessageQueue({ onSendMessage, onRestoreToComposer, onPendingChange, onCompactContext }: UseMessageQueueParams) {
-  const [queued, setQueued] = useState<Record<string, QueuedMessage[]>>({})
+  const view = useRef(environmentView()).current
+  const [queued, setQueued] = useState<Record<string, QueuedMessage[]>>(() => pendingByEnvironment.get(view.environmentId) ?? {})
   const queuedRef = useRef(queued)
   /** 每会话只能有一条正在交付；run 收尾会显式转交下一条的交付权。 */
-  const deliveringRef = useRef<Map<string, string>>(new Map())
+  const deliveringRef = useRef<Map<string, QueuedMessage>>(new Map())
   const clearedEpochRef = useRef<Map<string, number>>(new Map())
   const callbacksRef = useRef({ onSendMessage, onRestoreToComposer, onPendingChange, onCompactContext })
   callbacksRef.current = { onSendMessage, onRestoreToComposer, onPendingChange, onCompactContext }
+
+  useLayoutEffect(() => {
+    if (!view.environmentId) return
+    const unsubscribe = subscribeEnvironmentView(() => {
+      unsubscribe()
+      const pending = { ...queuedRef.current }
+      for (const [id, message] of deliveringRef.current) {
+        pending[id] = [{ ...message, needsReview: true }, ...(pending[id] ?? [])]
+      }
+      for (const [id, items] of Object.entries(pending)) {
+        pending[id] = items.map(item => isQueuedSubmitted(item)
+          ? { ...item, steering: false, followingUp: false, needsReview: true }
+          : item)
+      }
+      if (Object.keys(pending).length) pendingByEnvironment.set(view.environmentId, pending)
+    })
+    return unsubscribe
+  }, [view])
 
   const patch = useCallback((
     conversationId: string,
     update: (items: QueuedMessage[]) => QueuedMessage[],
   ) => {
+    if (view !== environmentView()) return
     const previous = queuedRef.current
     const nextItems = update(previous[conversationId] ?? [])
     let next: Record<string, QueuedMessage[]>
@@ -79,13 +105,17 @@ export function useMessageQueue({ onSendMessage, onRestoreToComposer, onPendingC
     } else {
       next = { ...previous, [conversationId]: nextItems }
     }
+    if (view.environmentId) {
+      if (Object.keys(next).length) pendingByEnvironment.set(view.environmentId, next)
+      else pendingByEnvironment.delete(view.environmentId)
+    }
     queuedRef.current = next
     setQueued(next)
     callbacksRef.current.onPendingChange?.(
       conversationId,
       nextItems.some((item) => !isQueuedSubmitted(item)),
     )
-  }, [])
+  }, [view])
 
   const find = (conversationId: string, messageId: string) => (
     (queuedRef.current[conversationId] ?? []).find((item) => item.id === messageId)
@@ -98,6 +128,7 @@ export function useMessageQueue({ onSendMessage, onRestoreToComposer, onPendingC
     prioritize = false,
     botDirectReply?: BotDirectReplyQuote,
   ): QueuedMessage | null => {
+    if (view !== environmentView()) return null
     const trimmed = content.trim()
     if (!trimmed && attachments.length === 0) return null
     const message: QueuedMessage = {
@@ -115,11 +146,11 @@ export function useMessageQueue({ onSendMessage, onRestoreToComposer, onPendingC
       return index < 0 ? [...items, message] : [...items.slice(0, index), message, ...items.slice(index)]
     })
     return message
-  }, [patch])
+  }, [view, patch])
 
   const enqueueCompact = useCallback((conversationId: string) => {
     const id = `compact-${conversationId}`
-    if (deliveringRef.current.get(conversationId) === id
+    if (deliveringRef.current.get(conversationId)?.id === id
       || queuedRef.current[conversationId]?.some((item) => item.kind === 'compact')) return
     patch(conversationId, (items) => [...items, {
       id, kind: 'compact', content: '/compact', attachments: [], steering: false,
@@ -133,14 +164,16 @@ export function useMessageQueue({ onSendMessage, onRestoreToComposer, onPendingC
   }, [patch])
 
   const restoreToComposer = useCallback((conversationId: string, messageId: string) => {
+    if (view !== environmentView()) return
     const message = find(conversationId, messageId)
     if (!message || isQueuedSubmitted(message)) return
     patch(conversationId, (items) => items.filter((item) => item.id !== messageId))
     callbacksRef.current.onRestoreToComposer(message)
-  }, [patch])
+  }, [view, patch])
 
   /** Pi `clear_queue` 退回的原文：出队（含已提交）并写回输入框。 */
   const restoreClearedQueue = useCallback((conversationId: string, texts: string[]) => {
+    if (view !== environmentView()) return
     const trimmed = texts.map((text) => text.trim()).filter(Boolean)
     if (trimmed.length === 0) return
     const pending = new Set(trimmed)
@@ -156,7 +189,7 @@ export function useMessageQueue({ onSendMessage, onRestoreToComposer, onPendingC
       attachments: [],
       steering: false,
     })
-  }, [patch])
+  }, [view, patch])
 
   const clearConversation = useCallback((conversationId: string) => {
     clearedEpochRef.current.set(conversationId, (clearedEpochRef.current.get(conversationId) ?? 0) + 1)
@@ -171,13 +204,14 @@ export function useMessageQueue({ onSendMessage, onRestoreToComposer, onPendingC
    * 运行中不能把 CLI 已接住的那条再发一遍。
    */
   const drain = useCallback(async (conversation: Conversation, messageId?: string): Promise<void> => {
+    if (view !== environmentView()) return
     const conversationId = conversation.id
     if (deliveringRef.current.has(conversationId)) return
     const next = (queuedRef.current[conversationId] ?? [])
-      .find((item) => !isQueuedSubmitted(item) && (!messageId || item.id === messageId))
+      .find((item) => !item.needsReview && !isQueuedSubmitted(item) && (!messageId || item.id === messageId))
     if (!next) return
     const clearedEpoch = clearedEpochRef.current.get(conversationId) ?? 0
-    deliveringRef.current.set(conversationId, next.id)
+    deliveringRef.current.set(conversationId, next)
     patch(conversationId, (items) => items.filter((item) => item.id !== next.id))
     let accepted = false
     try {
@@ -200,21 +234,22 @@ export function useMessageQueue({ onSendMessage, onRestoreToComposer, onPendingC
     } catch (err) {
       console.error('Failed to send a queued message:', err)
     } finally {
-      if (deliveringRef.current.get(conversationId) === next.id) {
+      if (deliveringRef.current.get(conversationId) === next) {
         deliveringRef.current.delete(conversationId)
       }
     }
     if (!accepted && clearedEpoch === (clearedEpochRef.current.get(conversationId) ?? 0)) {
       patch(conversationId, (items) => [next, ...items])
     }
-  }, [patch])
+  }, [view, patch])
 
   const steer = useCallback(async (
     conversationId: string,
     messageId: string,
   ): Promise<boolean> => {
+    if (view !== environmentView()) return false
     const message = find(conversationId, messageId)
-    if (!message || message.kind === 'compact' || message.botDirectReply || isQueuedSubmitted(message)) return false
+    if (!message || message.needsReview || message.kind === 'compact' || message.botDirectReply || isQueuedSubmitted(message)) return false
     patch(conversationId, (items) => items.map((item) => (
       item.id === messageId ? { ...item, steering: true, steerRejected: false } : item
     )))
@@ -236,15 +271,16 @@ export function useMessageQueue({ onSendMessage, onRestoreToComposer, onPendingC
         : item
     )))
     return accepted
-  }, [patch])
+  }, [view, patch])
 
   const followUp = useCallback(async (
     conversation: Conversation,
     messageId: string,
   ): Promise<boolean> => {
+    if (view !== environmentView()) return false
     const conversationId = conversation.id
     const message = find(conversationId, messageId)
-    if (!message || message.kind === 'compact' || message.botDirectReply || isQueuedSubmitted(message)) return false
+    if (!message || message.needsReview || message.kind === 'compact' || message.botDirectReply || isQueuedSubmitted(message)) return false
     patch(conversationId, (items) => items.map((item) => (
       item.id === messageId
         ? { ...item, followingUp: true, followUpRejected: false }
@@ -269,7 +305,7 @@ export function useMessageQueue({ onSendMessage, onRestoreToComposer, onPendingC
     )))
     await drain(conversation)
     return false
-  }, [drain, patch])
+  }, [view, drain, patch])
 
   /** 插话卡到了才出队。找不到则 no-op（卡可能比 ack 先到）。 */
   const confirm = useCallback((conversationId: string, injectionId: string) => {
@@ -295,6 +331,7 @@ export function useMessageQueue({ onSendMessage, onRestoreToComposer, onPendingC
     conversationId: string,
     conversation?: Conversation | null,
   ) => {
+    if (view !== environmentView()) return
     if (!hasQueued(conversationId)) return
     if (conversation) {
       for (const message of conversation.messages ?? []) {
@@ -310,7 +347,7 @@ export function useMessageQueue({ onSendMessage, onRestoreToComposer, onPendingC
       return drain(conversation)
     }
     releaseSubmitted(conversationId)
-  }, [confirm, drain, hasQueued, releaseSubmitted])
+  }, [view, confirm, drain, hasQueued, releaseSubmitted])
 
   const sendWhileRunning = useCallback((
     conversation: Conversation,

@@ -25,7 +25,7 @@ function conversation(id: string): Conversation {
   }
 }
 
-function setup(withWindow = false) {
+function setup(withWindow = false, newDraftTarget?: () => { projectId: string }) {
   let current: Conversation | null = null
   let inFlight = false
   let knownRevision = 0
@@ -54,6 +54,7 @@ function setup(withWindow = false) {
   const pages: ReturnType<typeof deferred<ConversationHistoryPage>>[] = []
   const showHistoryPage = vi.fn((value: Conversation) => { current = value })
   const controller = createChatNavigationController({
+    newDraftTarget,
     currentConversation: () => current,
     currentConversationId: () => current?.id ?? null,
     knownConversationRevision: () => knownRevision,
@@ -259,6 +260,23 @@ describe('chat navigation controller', () => {
       expect(state.showHistoryTarget).toHaveBeenCalledWith(conversation('a'), 'old')
     } finally { log.mockRestore() }
   })
+  it('does not migrate pending attachments to a different project during creation', () => {
+    let projectId = 'alpha'
+    const state = setup(false, () => ({ projectId }))
+    const key = draftKey(null, undefined, { projectId })
+    const scope = beginComposerDraftOperation(key)
+    try {
+      const permit = state.controller.beginConversationCreation()
+      projectId = 'beta'
+      expect(state.controller.commitCreatedConversation(permit, conversation('late-alpha'))).toBe(false)
+      expect(scope.key).toBe(key)
+      projectId = 'alpha'
+      const current = state.controller.beginConversationCreation()
+      expect(state.controller.commitCreatedConversation(current, conversation('new-alpha'))).toBe(true)
+      expect(scope.key).toBe('new-alpha')
+    } finally { scope.release() }
+  })
+
   it('moves the new draft and pending scope only when a creation commits', async () => {
     const state = setup()
     const newKey = draftKey(null)

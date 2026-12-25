@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::chat::types::AgentRuntimeConfig;
-use crate::scheduled_tasks::types::ScheduleRule;
+use crate::scheduled_tasks::types::{ScheduleRule, TaskPrecheck};
 
 pub const BOT_KICKOFF_PREFIX: &str = "[Kivio Bot: first-run setup]";
 
@@ -145,7 +145,7 @@ pub struct BotConnectorSlot {
     #[serde(default)]
     pub enabled: bool,
     pub display_name: String,
-    /// Keyring / system credential store key. Raw secrets never touch `bots.sqlite` or `bot.json`.
+    /// Reference to a credential in the local private JSON credentials directory.
     #[serde(default)]
     pub credential_ref: Option<String>,
     #[serde(default)]
@@ -154,6 +154,37 @@ pub struct BotConnectorSlot {
     pub allowed_senders: Vec<String>,
     #[serde(default = "default_true")]
     pub require_approval_for_unknown: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BotToolPolicy {
+    #[serde(default = "default_bot_approval_policy")]
+    pub approval_policy: String,
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
+}
+
+fn default_bot_approval_policy() -> String {
+    "inherit".into()
+}
+
+impl Default for BotToolPolicy {
+    fn default() -> Self {
+        Self {
+            approval_policy: default_bot_approval_policy(),
+            allowed_tools: Vec::new(),
+        }
+    }
+}
+
+impl BotToolPolicy {
+    pub(crate) fn effective_approval<'a>(&'a self, global: &'a str) -> &'a str {
+        match self.approval_policy.as_str() {
+            "auto" | "readonly_auto_sensitive_confirm" | "always_confirm" => &self.approval_policy,
+            _ => global,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -169,6 +200,8 @@ pub struct Bot {
     #[serde(default = "default_true")]
     pub inherit_global_l1: bool,
     #[serde(default)]
+    pub knowledge_base_ids: Vec<String>,
+    #[serde(default)]
     pub paused: bool,
     #[serde(default = "default_true")]
     pub first_run: bool,
@@ -183,9 +216,20 @@ pub struct Bot {
     #[serde(default)]
     pub connector: Option<BotConnectorSlot>,
     #[serde(default)]
+    pub tool_policy: BotToolPolicy,
+    #[serde(default)]
     pub sort_order: i64,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BotExclusiveSkill {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub path: String,
 }
 
 /// Enriched snapshot entry delivered to Sidebar and RightDock in one O(1) batch.
@@ -195,6 +239,9 @@ pub struct BotSummary {
     #[serde(flatten)]
     pub bot: Bot,
     pub home_path: String,
+    pub skills_path: String,
+    #[serde(default)]
+    pub exclusive_skills: Vec<BotExclusiveSkill>,
     pub soul_summary: Option<String>,
     pub soul_signature: String,
     pub memory_signature: String,
@@ -211,6 +258,13 @@ pub struct BotsSnapshot {
     pub bots: Vec<BotSummary>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountedBotKnowledgeBase {
+    pub id: String,
+    pub name: String,
+    pub doc_count: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct BotCreateInput {
@@ -225,6 +279,8 @@ pub struct BotCreateInput {
     pub runtime: Option<BotRuntimeSelection>,
     #[serde(default)]
     pub inherit_global_l1: Option<bool>,
+    #[serde(default)]
+    pub knowledge_base_ids: Option<Vec<String>>,
     #[serde(default)]
     pub template_id: Option<String>,
     /// Selected skill IDs when instantiating from a template (defaults to all template skills).
@@ -249,6 +305,8 @@ pub struct BotUpdateInput {
     #[serde(default)]
     pub inherit_global_l1: Option<bool>,
     #[serde(default)]
+    pub knowledge_base_ids: Option<Vec<String>>,
+    #[serde(default)]
     pub paused: Option<bool>,
     #[serde(default)]
     pub tidy_up: Option<BotTidyUpConfig>,
@@ -257,6 +315,8 @@ pub struct BotUpdateInput {
     /// `Some(Some(slot))` sets connector, `Some(None)` clears connector, `None` leaves unchanged.
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub connector: Option<Option<BotConnectorSlot>>,
+    #[serde(default)]
+    pub tool_policy: Option<BotToolPolicy>,
 }
 
 fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -294,6 +354,8 @@ pub struct BotTemplateSchedule {
     pub what_label: String,
     pub schedule: ScheduleRule,
     pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precheck: Option<TaskPrecheck>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -542,4 +604,29 @@ mod tests {
             Some(BotItemLinkKind::Automation)
         );
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotPageSummary {
+    pub id: String,
+    pub bot_id: String,
+    pub slug: String,
+    pub title: String,
+    pub height: u32,
+    pub revision: i64,
+    pub source_conversation_id: Option<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotPagePreview {
+    pub id: String,
+    pub url: String,
+    pub slug: String,
+    pub title: String,
+    pub height: u32,
+    pub revision: i64,
+    pub updated_at: i64,
 }

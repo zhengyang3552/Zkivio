@@ -1,8 +1,8 @@
 // Tauri 前端与 Rust 后端的桥接模块
 // 所有 invoke 调用和事件监听都集中在这里，作为前后端的统一接口层
 
-import { Channel, convertFileSrc, invoke } from '@tauri-apps/api/core'
-import { listen } from '@tauri-apps/api/event'
+import { convertFileSrc, invoke, invokeEntity, listen } from './environmentIpc'
+import { Channel } from '@tauri-apps/api/core'
 import { getVersion } from '@tauri-apps/api/app'
 import { getCurrentWindow, LogicalSize } from '@tauri-apps/api/window'
 import type {
@@ -28,6 +28,18 @@ import type {
   ScheduledTasksSnapshot,
 } from './scheduledTaskContracts'
 import type {
+  ImChannelCreateInput,
+  ImChannelSecrets,
+  ImChannelSummary,
+  ImChannelUpdateInput,
+  ImPlatform,
+  ImPlatformOptions,
+  ImQrPollResult,
+  ImQrStartResult,
+  ImSnapshot,
+  ImTestResult,
+} from './imContracts'
+import type {
   BotConversationRef,
   BotCreatedResult,
   BotCreateInput,
@@ -39,13 +51,18 @@ import type {
   BotDirectMessagePage,
   BotDirectMessageQuery,
   BotMemoryHistoryEntry,
+  BotPagePreview,
+  BotPageSummary,
   BotPeerRequestStatus,
   BotsSnapshot,
   BotSummary,
   BotTemplate,
   BotUpdateInput,
+  BotUsageReport,
   OwnerSaveItemInput,
   TidyUpOutcome,
+  VaultSecretMeta,
+  VaultSecretUpsertInput,
 } from './botContracts'
 import type { GoalState } from './goalContracts'
 import type {
@@ -733,6 +750,7 @@ export type ChatToolsConfig = {
   /** MCP 持久连接空闲超时（ms）：会话空闲超过此值后被回收，下次调用透明重连。 */
   mcpIdleTimeoutMs?: number
   approvalPolicy: 'readonly_auto_sensitive_confirm' | 'always_confirm' | 'auto' | string
+  projectApprovalPolicies?: Record<string, string>
   /** Maximum concurrent tasks per spawning session (0 = unlimited; default 32). */
   taskMaxConcurrency?: number
   /** Maximum task nesting depth (negative = unlimited, 0 = no spawning; default 2). */
@@ -1838,7 +1856,7 @@ export function normalizeSettings(settings: Settings): Settings {
   return settings
 }
 
-function normalizeSettingsSnapshot(snapshot: SettingsSnapshot): SettingsSnapshot {
+export function normalizeSettingsSnapshot(snapshot: SettingsSnapshot): SettingsSnapshot {
   return {
     settings: normalizeSettings(snapshot.settings),
     version: snapshot.version,
@@ -1977,7 +1995,7 @@ export const api = {
     isTauriRuntime() ? on<VoiceCodexEvent>('voice-codex-event', listener) : Promise.resolve(() => {}),
   /** 一次状态扫描可选附带行数统计，供同工作目录的 Git 徽标共享。 */
   async dockGitSnapshot(workdir: string, includeDiffStat = false): Promise<GitSnapshot> {
-    const raw = await invoke<{ state: unknown; diffStat?: unknown }>('dock_git_snapshot', { workdir, includeDiffStat })
+    const raw = await invokeEntity<{ state: unknown; diffStat?: unknown }>('dock_git_snapshot', { workdir, includeDiffStat })
     return {
       state: normalizeGitRepoState(raw.state),
       diffStat: raw.diffStat == null ? null : normalizeGitDiffStat(raw.diffStat),
@@ -1999,19 +2017,19 @@ export const api = {
   onDesktopPetEnabledChanged: (listener: (enabled: boolean) => void) =>
     on<boolean>('desktop-pet-enabled-changed', listener),
   // 设置相关
-  getSettings: async () => normalizeSettingsSnapshot(await invoke<SettingsSnapshot>('get_settings')),
+  getSettings: async () => normalizeSettingsSnapshot(await invokeEntity<SettingsSnapshot>('get_settings')),
   onKivioSettingsChanged: (listener: (event: SettingsChangedEvent) => void) =>
     on<SettingsChangedEvent>('kivio-settings-changed', listener),
   // 某模型可选的思考等级列表（用户覆盖 modelOverrides → 模型库 reasoningEfforts → 家族兜底）。
   thinkingCapabilitiesForModel: (model: string, providerId?: string) =>
-    invoke<ThinkingCapabilities>('chat_thinking_capabilities_for_model', { model, providerId }),
+    invokeEntity<ThinkingCapabilities>('chat_thinking_capabilities_for_model', { model, providerId }),
   getDefaultPromptTemplates: () => invoke<DefaultPromptTemplates>('get_default_prompt_templates'),
   listSystemFonts: () => invoke<string[]>('list_system_fonts').catch(() => [] as string[]),
   saveSettings: async (settings: Settings, expectedVersion: SettingsVersion) =>
-    normalizeSettingsSnapshot(await invoke<SettingsSnapshot>('save_settings', { settings, expectedVersion })),
+    normalizeSettingsSnapshot(await invokeEntity<SettingsSnapshot>('save_settings', { settings, expectedVersion })),
   /** 轻量持久化收藏模型；后端返回最终 canonical Settings 供缓存原样采用。 */
   setFavoriteModels: (models: string[]) =>
-    invoke<SettingsSnapshot>('set_favorite_models', { models }).then(normalizeSettingsSnapshot),
+    invokeEntity<SettingsSnapshot>('set_favorite_models', { models }).then(normalizeSettingsSnapshot),
   /** 轻量记录已读的重大版本更新弹窗 ID；后端追加去重并返回最新 canonical Settings。 */
   markReleaseHighlightsSeen: (ids: string[]) =>
     invoke<SettingsSnapshot>('mark_release_highlights_seen', { ids }).then(normalizeSettingsSnapshot),
@@ -2019,7 +2037,7 @@ export const api = {
   setTranslateCardSize: (width: number) =>
     invoke<SettingsSnapshot>('set_translate_card_size', { width }).then(normalizeSettingsSnapshot),
   createHtmlPreview: async (html: string) => {
-    const id = await invoke<string>('create_html_preview', { html })
+    const id = await invokeEntity<string>('create_html_preview', { html })
     return { id, url: convertFileSrc(id, 'kivio-preview') }
   },
   loadMcpAppResource: async (origin: McpAppOrigin) => {
@@ -2033,12 +2051,12 @@ export const api = {
     origin: McpAppOrigin
     toolName: string
     arguments: Record<string, unknown>
-  }) => invoke<unknown>('mcp_app_call_tool', { request }),
+  }) => invokeEntity<unknown>('mcp_app_call_tool', { request }),
   htmlRenderUrl: (conversationId: string, attachmentId: string): string | null => {
     if (!/^conv_[a-zA-Z0-9_-]+$/.test(conversationId) || !/^htmlrender-[0-9a-f-]{36}$/.test(attachmentId)) return null
     return convertFileSrc(`render/${conversationId}/${attachmentId}`, 'kivio-preview')
   },
-  releaseHtmlPreview: (id: string) => invoke<void>('release_html_preview', { id }),
+  releaseHtmlPreview: (id: string) => invokeEntity<void>('release_html_preview', { id }),
   webdavLoad: () => invoke<WebDavConfig>('webdav_load'),
   webdavSave: (input: WebDavConfigInput) => invoke<WebDavConfig>('webdav_save', { input }),
   webdavTest: (input: WebDavConfigInput) => invoke<void>('webdav_test', { input }),
@@ -2101,16 +2119,16 @@ export const api = {
    * 相对路径由后端按会话工作目录解析，故要带 conversationId。扩展名/存在性/逃逸都在后端把关。
    */
   openLocalFile: (href: string, conversationId?: string | null) =>
-    invoke<void>('open_local_file', { href, conversationId: conversationId ?? null }),
+    invokeEntity<void>('open_local_file', { href, conversationId: conversationId ?? null }),
   revealLocalFile: (path: string, conversationId?: string | null) =>
-    invoke<void>('reveal_local_file', { path, conversationId: conversationId ?? null }),
-  openHtmlPreview: (html: string) => invoke<void>('open_html_preview', { html }),
+    invokeEntity<void>('reveal_local_file', { path, conversationId: conversationId ?? null }),
+  openHtmlPreview: (html: string) => invokeEntity<void>('open_html_preview', { html }),
   /** 用系统默认程序打开工具生成的文件。 */
-  openGeneratedArtifact: (path: string) => invoke<void>('chat_open_generated_artifact', { path }),
+  openGeneratedArtifact: (path: string) => invokeEntity<void>('chat_open_generated_artifact', { path }),
   /** 没有本地路径的旧产物：后端写成临时文件再交给默认程序。 */
-  openDataUrlFile: (name: string, dataUrl: string) => invoke<void>('open_data_url_file', { name, dataUrl }),
+  openDataUrlFile: (name: string, dataUrl: string) => invokeEntity<void>('open_data_url_file', { name, dataUrl }),
   openHtmlRender: (conversationId: string, attachmentId: string, themeCss: string) =>
-    invoke<void>('open_html_render', { conversationId, attachmentId, themeCss }),
+    invokeEntity<void>('open_html_render', { conversationId, attachmentId, themeCss }),
 
   // 连接器 OAuth：GitHub 内置设备授权；其他服务使用已注册应用或 DCR + PKCE + loopback。
   // 返回物化好的 ChatMcpServer（不写 settings，由前端合并进 chatTools.servers 并保存）。
@@ -2165,53 +2183,53 @@ export const api = {
   notesDirPath: () => invoke<string>('notes_dir_path'),
 
   /** 扩展 → 自动化。图存在 `{app_data}/automations/`，传输类型归 `src/api/automationContracts.ts`。 */
-  automationList: () => invoke<AutomationMeta[]>('automation_list'),
-  automationGet: (id: string) => invoke<Automation>('automation_get', { id }),
+  automationList: () => invokeEntity<AutomationMeta[]>('automation_list'),
+  automationGet: (id: string) => invokeEntity<Automation>('automation_get', { id }),
   automationSave: (automation: Automation) =>
-    invoke<Automation>('automation_save', { automation }),
-  automationDelete: (id: string) => invoke<void>('automation_delete', { id }),
+    invokeEntity<Automation>('automation_save', { automation }),
+  automationDelete: (id: string) => invokeEntity<void>('automation_delete', { id }),
   automationSetEnabled: (id: string, enabled: boolean) =>
-    invoke<Automation>('automation_set_enabled', { id, enabled }),
+    invokeEntity<Automation>('automation_set_enabled', { id, enabled }),
   automationRun: (id: string, untilNodeId?: string) =>
-    invoke<AutomationRunStarted>('automation_run', { id, untilNodeId: untilNodeId ?? null }),
-  automationCancel: (id: string) => invoke<void>('automation_cancel', { id }),
+    invokeEntity<AutomationRunStarted>('automation_run', { id, untilNodeId: untilNodeId ?? null }),
+  automationCancel: (id: string) => invokeEntity<void>('automation_cancel', { id }),
   automationExport: (id: string, path: string) =>
-    invoke<void>('automation_export', { id, path }),
-  automationImport: (path: string) => invoke<Automation>('automation_import', { path }),
-  automationRunsList: (id: string) => invoke<AutomationRunSummary[]>('automation_runs_list', { id }),
-  chatWorkflowRuns: (conversationId: string) => invoke<{ runs: ThreadWorkflowRun[] }>('chat_workflow_runs', { conversationId }),
+    invokeEntity<void>('automation_export', { id, path }),
+  automationImport: (path: string) => invokeEntity<Automation>('automation_import', { path }),
+  automationRunsList: (id: string) => invokeEntity<AutomationRunSummary[]>('automation_runs_list', { id }),
+  chatWorkflowRuns: (conversationId: string) => invokeEntity<{ runs: ThreadWorkflowRun[] }>('chat_workflow_runs', { conversationId }),
   onThreadWorkflowsChanged: (listener: (conversationId: string) => void) => on<string>('thread-workflows-changed', listener),
-  automationActiveRun: (id: string) => invoke<AutomationRun | null>('automation_active_run', { id }),
-  automationRunGet: (id: string, runId: string) => invoke<AutomationRun>('automation_run_get', { id, runId }),
+  automationActiveRun: (id: string) => invokeEntity<AutomationRun | null>('automation_active_run', { id }),
+  automationRunGet: (id: string, runId: string) => invokeEntity<AutomationRun>('automation_run_get', { id, runId }),
   automationTestNode: (id: string, nodeId: string, input: NodeOutput) =>
-    invoke<AutomationRunStarted>('automation_test_node', { id, nodeId, input }),
+    invokeEntity<AutomationRunStarted>('automation_test_node', { id, nodeId, input }),
   automationValidate: (automation: Automation) =>
-    invoke<ValidationIssue[]>('automation_validate', { automation }),
+    invokeEntity<ValidationIssue[]>('automation_validate', { automation }),
   onAutomationRun: (listener: (payload: AutomationRunEvent) => void) =>
     on<AutomationRunEvent>('automation-run', listener),
   onAutomationChanged: (listener: (payload: AutomationChangedEvent) => void) =>
     on<AutomationChangedEvent>('automation-changed', listener),
 
-  scheduledTasksSnapshot: () => invoke<ScheduledTasksSnapshot>('scheduled_tasks_snapshot'),
+  scheduledTasksSnapshot: () => invokeEntity<ScheduledTasksSnapshot>('scheduled_tasks_snapshot'),
   scheduledTaskSave: (task: ScheduledTaskInput) =>
-    invoke<ScheduledTask>('scheduled_task_save', { task }),
-  scheduledTaskDelete: (id: string) => invoke<void>('scheduled_task_delete', { id }),
+    invokeEntity<ScheduledTask>('scheduled_task_save', { task }),
+  scheduledTaskDelete: (id: string) => invokeEntity<void>('scheduled_task_delete', { id }),
   scheduledTaskSetEnabled: (id: string, enabled: boolean) =>
-    invoke<ScheduledTask>('scheduled_task_set_enabled', { id, enabled }),
-  scheduledTaskRunNow: (id: string) => invoke<ScheduledTaskRun>('scheduled_task_run_now', { id }),
-  scheduledTaskRuns: (id: string) => invoke<ScheduledTaskRun[]>('scheduled_task_runs', { id }),
-  scheduledTaskRunDelete: (taskId: string, runId: string) => invoke<void>('scheduled_task_run_delete', { taskId, runId }),
+    invokeEntity<ScheduledTask>('scheduled_task_set_enabled', { id, enabled }),
+  scheduledTaskRunNow: (id: string) => invokeEntity<ScheduledTaskRun>('scheduled_task_run_now', { id }),
+  scheduledTaskRuns: (id: string) => invokeEntity<ScheduledTaskRun[]>('scheduled_task_runs', { id }),
+  scheduledTaskRunDelete: (taskId: string, runId: string) => invokeEntity<void>('scheduled_task_run_delete', { taskId, runId }),
   scheduledTaskCancelRun: (taskId: string, runId: string) =>
-    invoke<ScheduledTaskRun | null>('scheduled_task_cancel_run', { taskId, runId }),
+    invokeEntity<ScheduledTaskRun | null>('scheduled_task_cancel_run', { taskId, runId }),
   scheduledTasksRunsDashboard: (limit?: number) =>
-    invoke<ScheduledTasksRunsDashboard>('scheduled_tasks_runs_dashboard', { limit }),
+    invokeEntity<ScheduledTasksRunsDashboard>('scheduled_tasks_runs_dashboard', { limit }),
   scheduledTaskWebhookStatus: (id: string) =>
-    invoke<ScheduledTaskWebhookStatus>('scheduled_task_webhook_status', { id }),
+    invokeEntity<ScheduledTaskWebhookStatus>('scheduled_task_webhook_status', { id }),
   scheduledTaskWebhookIssue: (id: string) =>
-    invoke<ScheduledTaskWebhookStatus>('scheduled_task_webhook_issue', { id }),
+    invokeEntity<ScheduledTaskWebhookStatus>('scheduled_task_webhook_issue', { id }),
   scheduledTaskWebhookRevoke: (id: string) =>
-    invoke<boolean>('scheduled_task_webhook_revoke', { id }),
-  scheduledTaskPreview: (schedule: ScheduleRule) => invoke<number[]>('scheduled_task_preview', { schedule }),
+    invokeEntity<boolean>('scheduled_task_webhook_revoke', { id }),
+  scheduledTaskPreview: (schedule: ScheduleRule) => invokeEntity<number[]>('scheduled_task_preview', { schedule }),
   onScheduledTasksChanged: (handler: (payload: ScheduledTasksChangedEvent) => void) =>
     on<ScheduledTasksChangedEvent>('scheduled-tasks-changed', handler),
 
@@ -2219,19 +2237,19 @@ export const api = {
   /** 给当前（chat）窗口上 Mica，返回材质是否真的生效。Win10 没有 Mica 时为 false —— 这条
    *  路走后端而不是 window.setEffects()，因为 tauri 把 apply_mica 的失败静默吞掉了。 */
   chatWindowApplyMica: (dark: boolean): Promise<boolean> =>
-    invoke('chat_window_apply_mica', { dark }),
+    invokeEntity('chat_window_apply_mica', { dark }),
   /** 只同步 macOS 毛玻璃视图，不改变应用或 WebView 的系统主题来源。 */
   chatWindowSetMaterialAppearance: (dark: boolean): Promise<boolean> =>
-    invoke('chat_window_set_material_appearance', { dark }),
+    invokeEntity('chat_window_set_material_appearance', { dark }),
   /** macOS：材质没上时把 NSWindow 设回 opaque，换回合成器的不透明快路径（台前调度不掉帧）。
    *  材质上了必须传 false，否则 Menu 材质被实色背景挡死。非 macOS 是 no-op。 */
   chatWindowSetOpaque: (opaque: boolean): Promise<void> =>
-    invoke('chat_window_set_opaque', { opaque }),
+    invokeEntity('chat_window_set_opaque', { opaque }),
   /** macOS：把交通灯对齐到页面按钮中心，返回校准后的实际位置。 */
   chatTrafficLightCenterY: (centerY: number): Promise<number | null> =>
-    invoke('chat_traffic_light_center_y', { centerY }),
+    invokeEntity('chat_traffic_light_center_y', { centerY }),
   chatReportNotificationView: (route: string, viewing: boolean): Promise<void> =>
-    invoke('chat_report_notification_view', { route, viewing }),
+    invokeEntity('chat_report_notification_view', { route, viewing }),
   resizeWindow: async (width: number, height: number) => {
     const win = getCurrentWindow()
     await win.setSize(new LogicalSize(width, height))
@@ -2263,7 +2281,7 @@ export const api = {
 
   /** 把聊天窗口上次停留的路由交给 Rust 持久化（null = 清除）。 */
   rememberChatLastRoute: async (route: string | null): Promise<void> => {
-    await invoke('chat_remember_last_route', { route })
+    await invokeEntity('chat_remember_last_route', { route })
   },
 
   // 事件监听
@@ -2421,7 +2439,7 @@ export const api = {
     })
   },
   chatSubagentRoles: (conversationId?: string) =>
-    invoke<SubagentRoleSummary[]>('chat_subagent_roles', { conversationId }),
+    invokeEntity<SubagentRoleSummary[]>('chat_subagent_roles', { conversationId }),
   onChatSubagent: (listener: (payload: ChatSubagentPayload) => void) => {
     if (!isTauriRuntime()) return Promise.resolve(() => {})
     return onChatProtocol((event) => {
@@ -2566,7 +2584,7 @@ export const api = {
   },
   chatAckExternalSend: (ownerId: string, requestId: string) =>
     isTauriRuntime()
-      ? invoke<{ success: boolean }>('chat_ack_external_send', { ownerId, requestId })
+      ? invokeEntity<{ success: boolean }>('chat_ack_external_send', { ownerId, requestId })
       : Promise.resolve({ success: true }),
   chatRenewExternalSends: (ownerId: string) =>
     isTauriRuntime()
@@ -2574,7 +2592,7 @@ export const api = {
       : Promise.resolve({ success: true, renewed: 0 }),
   chatReleaseExternalSends: (ownerId: string) =>
     isTauriRuntime()
-      ? invoke<{ success: boolean }>('chat_release_external_sends', { ownerId })
+      ? invokeEntity<{ success: boolean }>('chat_release_external_sends', { ownerId })
       : Promise.resolve({ success: true }),
   chatMcpListTools: (cachedOnly = false) =>
     invoke<{ success: boolean; tools: ChatToolDefinition[]; error?: string | null; discoveryPending?: boolean }>('chat_mcp_list_tools', { cachedOnly }),
@@ -2597,19 +2615,19 @@ export const api = {
       { path },
     ),
   /** 扫描本机已安装 CLI（Claude Code / Codex / OpenCode）的 MCP 配置，按 CLI 分组返回可导入项。 */
-  chatCliImportScan: () => invoke<CliImportScan>('chat_cli_import_scan'),
+  chatCliImportScan: () => invokeEntity<CliImportScan>('chat_cli_import_scan'),
   chatPiAgentDir: () => {
     if (!isTauriRuntime()) return Promise.resolve(null)
-    return invoke<string | null>('chat_external_cli_pi_agent_dir')
+    return invokeEntity<string | null>('chat_external_cli_pi_agent_dir')
   },
   chatMcpServerStatus: (serverId: string) =>
-    invoke<McpServerStatus>('chat_mcp_server_status', { serverId }),
+    invokeEntity<McpServerStatus>('chat_mcp_server_status', { serverId }),
   chatMcpListToolDefs: (serverId: string) =>
     invoke<{ name: string; description: string }[]>('chat_mcp_list_tool_defs', { serverId }),
   /** 后台预热 MCP 连接（fire-and-forget）：不传 = 全部启用的 server；结果走 onMcpServerState 推送。 */
   chatMcpWarmup: (serverIds?: string[]) => {
     if (!isTauriRuntime()) return Promise.resolve()
-    return invoke<void>('chat_mcp_warmup', { serverIds })
+    return invokeEntity<void>('chat_mcp_warmup', { serverIds })
   },
   chatSessionSkills: (conversationId: string, reload = false) =>
     invoke<{ success: boolean; skills: SkillMeta[]; warnings?: string[]; error?: string | null }>(
@@ -2631,7 +2649,7 @@ export const api = {
       { path },
     ),
   /** 卸载个人/导入技能（内置与插件技能不可删）。 */
-  chatSkillsUninstall: (id: string) => invoke<void>('chat_skills_uninstall', { id }),
+  chatSkillsUninstall: (id: string) => invokeEntity<void>('chat_skills_uninstall', { id }),
   /** 技能市场：从 ClawHub 下载链 / GitHub 仓库 / 直链 zip 下载安装。 */
   chatSkillsInstallFromUrl: (url: string) =>
     invoke<{ success: boolean; skill?: SkillMeta | null; error?: string | null }>(
@@ -2644,34 +2662,34 @@ export const api = {
     ),
   /** Background tasks 面板列表（按对话过滤）：内置后台命令 + 外部 CLI 后台任务。 */
   chatListBackgroundTasks: (conversationId: string) =>
-    invoke<BackgroundTaskInfo[]>('chat_list_background_tasks', { conversationId }),
+    invokeEntity<BackgroundTaskInfo[]>('chat_list_background_tasks', { conversationId }),
   chatClearFinishedBackgroundTasks: (conversationId: string) =>
-    invoke<void>('chat_clear_finished_background_tasks', { conversationId }),
+    invokeEntity<void>('chat_clear_finished_background_tasks', { conversationId }),
   chatStopExternalBackgroundTask: (conversationId: string, taskId: string) =>
-    invoke<void>('chat_stop_external_background_task', { conversationId, taskId }),
+    invokeEntity<void>('chat_stop_external_background_task', { conversationId, taskId }),
   chatKillBackgroundCommand: (jobId: string) =>
-    invoke<void>('chat_kill_background_command', { jobId }),
+    invokeEntity<void>('chat_kill_background_command', { jobId }),
   chatMemoryGet: () =>
-    invoke<ChatMemoryState>('chat_memory_get'),
+    invokeEntity<ChatMemoryState>('chat_memory_get'),
   chatMemorySave: (layer: 'l1' | 'l2', content: string, expectedContent: string) =>
-    invoke<ChatMemoryLayerContent>('chat_memory_save', { layer, content, expectedContent }),
+    invokeEntity<ChatMemoryLayerContent>('chat_memory_save', { layer, content, expectedContent }),
   chatMemoryOpenFolder: () =>
     invoke<{ success: boolean; path?: string | null; error?: string | null }>(
       'chat_memory_open_folder',
     ),
   chatSavePastedImage: (name: string, mimeType: string, dataBase64: string) =>
-    invoke<ChatPastedImageResult>('chat_save_pasted_image', { name, mimeType, dataBase64 }),
+    invokeEntity<ChatPastedImageResult>('chat_save_pasted_image', { name, mimeType, dataBase64 }),
   chatSavePastedAttachment: (name: string, dataBase64: string) =>
-    invoke<ChatPastedImageResult>('chat_save_pasted_attachment', { name, dataBase64 }),
+    invokeEntity<ChatPastedImageResult>('chat_save_pasted_attachment', { name, dataBase64 }),
   chatInspectAttachmentPaths: (paths: string[]) =>
     invoke<Array<{ path: string; name: string; type: 'image' | 'file' | 'video' | 'folder'; sizeBytes?: number }>>(
       'chat_inspect_attachment_paths',
       { paths },
     ),
   chatReadClipboardFiles: () =>
-    invoke<ChatClipboardFilesResult>('chat_read_clipboard_files'),
-  chatReadClipboard: () => invoke<ChatClipboardContent>('chat_read_clipboard'),
-  chatWriteClipboardText: (text: string) => invoke<void>('chat_write_clipboard_text', { text }),
+    invokeEntity<ChatClipboardFilesResult>('chat_read_clipboard_files'),
+  chatReadClipboard: () => invokeEntity<ChatClipboardContent>('chat_read_clipboard'),
+  chatWriteClipboardText: (text: string) => invokeEntity<void>('chat_write_clipboard_text', { text }),
   // permissionMode 只有计划批准卡会传（三选一里用户选的那一档），决定批准后把 CLI 切到
   // 哪个权限模式。普通审批传 null。
   chatConfirmToolCall: (
@@ -2680,15 +2698,15 @@ export const api = {
     always = false,
     permissionMode: string | null = null,
   ) =>
-    invoke<void>('chat_confirm_tool_call', { interactionId, approved, always, permissionMode }),
+    invokeEntity<void>('chat_confirm_tool_call', { interactionId, approved, always, permissionMode }),
   chatRespondSessionConsent: (conversationId: string, granted: boolean) =>
-    invoke<void>('chat_respond_session_consent', { conversationId, granted }),
+    invokeEntity<void>('chat_respond_session_consent', { conversationId, granted }),
   chatSubmitUserChoice: (
     interactionId: string,
     answers: Record<string, AskUserAnswer>,
     skipped = false,
   ) =>
-    invoke<void>('chat_submit_user_choice', { interactionId, answers, skipped }),
+    invokeEntity<void>('chat_submit_user_choice', { interactionId, answers, skipped }),
   onChatAssistantsChanged: (listener: (assistantId: string) => void) => {
     if (!isTauriRuntime()) return Promise.resolve(() => {})
     return on<string>('chat-assistants-changed', (payload) => listener(payload))
@@ -2850,49 +2868,49 @@ export const api = {
     on<OfflineModelProgress>('replace-translation-pack-progress', payload => listener(payload)),
 
   // ========== Bots（全能数字员工） ==========
-  botsGetSnapshot: () => invoke<BotsSnapshot>('bots_get_snapshot'),
+  botsGetSnapshot: () => invokeEntity<BotsSnapshot>('bots_get_snapshot'),
   botsGetPeerRequest: (requestId: string) =>
-    invoke<BotPeerRequestStatus | null>('bots_get_peer_request', { requestId }),
+    invokeEntity<BotPeerRequestStatus | null>('bots_get_peer_request', { requestId }),
   onBotPeerChanged: (listener: (requestId: string) => void) =>
     on<string>('bot-peer-changed', listener),
-  botDirectContacts: (botId: string) => invoke<BotDirectContact[]>('bot_dm_contacts', { botId }),
-  botDirectReceivingTopics: (botId: string) => invoke<BotReceivingTopic[]>('bot_dm_receiving_topics', { botId }),
-  botDirectPage: (query: BotDirectMessageQuery) => invoke<BotDirectMessagePage>('bot_dm_page', { ...query }),
-  botDirectRetry: (botId: string, messageId: string) => invoke('bot_dm_retry', { botId, messageId }),
+  botDirectContacts: (botId: string) => invokeEntity<BotDirectContact[]>('bot_dm_contacts', { botId }),
+  botDirectReceivingTopics: (botId: string) => invokeEntity<BotReceivingTopic[]>('bot_dm_receiving_topics', { botId }),
+  botDirectPage: (query: BotDirectMessageQuery) => invokeEntity<BotDirectMessagePage>('bot_dm_page', { ...query }),
+  botDirectRetry: (botId: string, messageId: string) => invokeEntity('bot_dm_retry', { botId, messageId }),
   botDirectRebind: (botId: string, messageId: string, conversationId: string, bindingVersion: number) =>
-    invoke('bot_dm_rebind', { botId, messageId, conversationId, bindingVersion }),
+    invokeEntity('bot_dm_rebind', { botId, messageId, conversationId, bindingVersion }),
   onBotDirectMessageChanged: (listener: (messageId: string) => void) =>
     on<string>('bot-direct-message-changed', listener),
-  botsListTemplates: () => invoke<BotTemplate[]>('bots_list_templates'),
-  botsCreate: (input: BotCreateInput) => invoke<BotCreatedResult>('bots_create', { input }),
+  botsListTemplates: () => invokeEntity<BotTemplate[]>('bots_list_templates'),
+  botsCreate: (input: BotCreateInput) => invokeEntity<BotCreatedResult>('bots_create', { input }),
   botsOpenHomeChat: (botId: string) =>
-    invoke<{ conversation: BotConversationRef }>('bots_open_home_chat', { botId }),
+    invokeEntity<{ conversation: BotConversationRef }>('bots_open_home_chat', { botId }),
   botsCreateTopicChat: (botId: string, title?: string) =>
-    invoke<{ conversation: BotConversationRef }>('bots_create_topic_chat', { botId, title }),
+    invokeEntity<{ conversation: BotConversationRef }>('bots_create_topic_chat', { botId, title }),
   botsUpdate: (botId: string, patch: BotUpdateInput) =>
-    invoke<BotSummary>('bots_update', { botId, patch }),
+    invokeEntity<BotSummary>('bots_update', { botId, patch }),
   botsReorder: (orderedIds: string[]) =>
-    invoke<BotsSnapshot>('bots_reorder', { orderedIds }),
+    invokeEntity<BotsSnapshot>('bots_reorder', { orderedIds }),
   botsDelete: (botId: string) =>
-    invoke<{ success: boolean }>('bots_delete', { botId, deleteHomeFolder: true }),
+    invokeEntity<{ success: boolean }>('bots_delete', { botId, deleteHomeFolder: true }),
   botsReadHomeDoc: (botId: string, fileName: 'SOUL.md' | 'MEMORY.md') =>
-    invoke<BotHomeDocument>('bots_read_home_doc', { botId, fileName }),
+    invokeEntity<BotHomeDocument>('bots_read_home_doc', { botId, fileName }),
   botsWriteHomeDoc: (
     botId: string,
     fileName: 'SOUL.md' | 'MEMORY.md',
     content: string,
     expectedSignature?: string,
-  ) => invoke<BotHomeDocument>('bots_write_home_doc', { botId, fileName, content, expectedSignature }),
+  ) => invokeEntity<BotHomeDocument>('bots_write_home_doc', { botId, fileName, content, expectedSignature }),
   botsMarkItemsSeen: (botId: string, seenEventId?: number) =>
-    invoke<{ success: boolean }>('bots_mark_items_seen', { botId, seenEventId }),
+    invokeEntity<{ success: boolean }>('bots_mark_items_seen', { botId, seenEventId }),
   botsListItems: (botId: string, includeClosed = false) =>
-    invoke<BotItem[]>('bots_list_items', { botId, includeClosed }),
+    invokeEntity<BotItem[]>('bots_list_items', { botId, includeClosed }),
   botsGetItemDetail: (botId: string, number: number) =>
-    invoke<BotItemDetail>('bots_get_item_detail', { botId, number }),
+    invokeEntity<BotItemDetail>('bots_get_item_detail', { botId, number }),
   botsSaveItem: (botId: string, input: OwnerSaveItemInput) =>
-    invoke<BotItem>('bots_save_item', { botId, input }),
+    invokeEntity<BotItem>('bots_save_item', { botId, input }),
   botsCommentItem: (botId: string, number: number, body: string, wakeBot = true, requestId?: string) =>
-    invoke<BotItem>('bots_comment_item', { botId, number, body, wakeBot, requestId }),
+    invokeEntity<BotItem>('bots_comment_item', { botId, number, body, wakeBot, requestId }),
   botsAnswerNeedsYou: (
     botId: string,
     number: number,
@@ -2900,26 +2918,74 @@ export const api = {
     answers: Record<string, string | string[]>,
     note: string | null | undefined,
     requestId: string,
-  ) => invoke<BotItem>('bots_answer_needs_you', { botId, number, expectedVersion, answers, note, requestId }),
+  ) => invokeEntity<BotItem>('bots_answer_needs_you', { botId, number, expectedVersion, answers, note, requestId }),
   botsListMemoryHistory: (botId: string, limit = 50) =>
-    invoke<BotMemoryHistoryEntry[]>('bots_list_memory_history', { botId, limit }),
+    invokeEntity<BotMemoryHistoryEntry[]>('bots_list_memory_history', { botId, limit }),
   botsUndoMemoryChange: (botId: string, historyId: string) =>
-    invoke<BotHomeDocument>('bots_undo_memory_change', { botId, historyId }),
+    invokeEntity<BotHomeDocument>('bots_undo_memory_change', { botId, historyId }),
   botsRunTidyUpNow: (botId: string) =>
-    invoke<TidyUpOutcome>('bots_run_tidy_up_now', { botId }),
-  onBotsChanged: (listener: (snapshot: BotsSnapshot) => void) =>
-    on<BotsSnapshot>('bots-changed', (payload) => listener(payload)),
+    invokeEntity<TidyUpOutcome>('bots_run_tidy_up_now', { botId }),
+  botsGetUsage: (botId: string, days?: number) =>
+    invokeEntity<BotUsageReport>('bots_get_usage', { botId, days }),
+  botsVaultList: () => invokeEntity<VaultSecretMeta[]>('bots_vault_list'),
+  botsVaultUpsert: (input: VaultSecretUpsertInput) =>
+    invokeEntity<VaultSecretMeta>('bots_vault_upsert', { input }),
+  botsVaultDelete: (id: string) => invokeEntity<void>('bots_vault_delete', { id }),
+  botsListPages: (botId: string) => invokeEntity<BotPageSummary[]>('bots_list_pages', { botId }),
+  botsOpenPagePreview: (botId: string, pageId: string) =>
+    invokeEntity<BotPagePreview>('bots_open_page_preview', { botId, pageId }).then(preview => ({
+      ...preview,
+      url: convertFileSrc(preview.id, 'kivio-preview'),
+    })),
+  botsOpenPageInBrowser: (botId: string, pageId: string, themeCss: string) =>
+    invokeEntity<void>('bots_open_page_in_browser', { botId, pageId, themeCss }),
+  botsDeletePage: (botId: string, pageId: string) =>
+    invokeEntity<void>('bots_delete_page', { botId, pageId }),
+  onBotsChanged: (listener: (snapshot: BotsSnapshot | null) => void) =>
+    on<BotsSnapshot | null>('bots-changed', (payload) => listener(payload)),
+
+  // ========== 消息渠道（IM Gateway） ==========
+  imSnapshot: () => invoke<ImSnapshot>('im_snapshot'),
+  imCreateChannel: (input: ImChannelCreateInput) =>
+    invoke<ImChannelSummary>('im_create_channel', { input }),
+  imUpdateChannel: (id: string, patch: ImChannelUpdateInput) =>
+    invoke<ImChannelSummary>('im_update_channel', { id, patch }),
+  imDeleteChannel: (id: string) => invoke<void>('im_delete_channel', { id }),
+  imReconnectChannel: (id: string) => invoke<ImSnapshot>('im_reconnect_channel', { id }),
+  imTestChannel: (args: {
+    channelId?: string
+    platform: ImPlatform
+    secrets?: ImChannelSecrets
+    platformOptions?: ImPlatformOptions
+  }) => invoke<ImTestResult>('im_test_channel', args),
+  imApprovePairing: (code: string) => invoke<ImSnapshot>('im_approve_pairing', { code }),
+  imRejectPairing: (code: string) => invoke<ImSnapshot>('im_reject_pairing', { code }),
+  imRemoveAllowedSender: (channelId: string, senderId: string) =>
+    invoke<ImSnapshot>('im_remove_allowed_sender', { channelId, senderId }),
+  imStartWechatQr: (platformOptions?: ImPlatformOptions) =>
+    invoke<ImQrStartResult>('im_start_wechat_qr', { platformOptions }),
+  imPollWechatQr: (sessionId: string) =>
+    invoke<ImQrPollResult>('im_poll_wechat_qr', { sessionId }),
+  imStartFeishuQr: (platformOptions?: ImPlatformOptions) =>
+    invoke<ImQrStartResult>('im_start_feishu_qr', { platformOptions }),
+  imPollFeishuQr: (sessionId: string) =>
+    invoke<ImQrPollResult>('im_poll_feishu_qr', { sessionId }),
+  imStartQqQr: () => invoke<ImQrStartResult>('im_start_qq_qr'),
+  imPollQqQr: (sessionId: string) =>
+    invoke<ImQrPollResult>('im_poll_qq_qr', { sessionId }),
+  onImChanged: (listener: (snapshot: ImSnapshot) => void) =>
+    on<ImSnapshot>('im-changed', (payload) => listener(payload)),
 
   // ========== 工作区看板（Workspace Board） ==========
-  workspaceBoardSnapshot: () => invoke<WorkspaceBoardSnapshotResponse>('workspace_board_snapshot'),
+  workspaceBoardSnapshot: () => invokeEntity<WorkspaceBoardSnapshotResponse>('workspace_board_snapshot'),
   workspaceBoardProjectGit: (projectId: string) =>
-    invoke<WorkspaceBoardEntry[]>('workspace_board_project_git', { projectId }),
+    invokeEntity<WorkspaceBoardEntry[]>('workspace_board_project_git', { projectId }),
   workspaceBoardUpdateConfig: (patch: WorkspaceBoardConfigPatch) =>
-    invoke<WorkspaceBoardConfig>('workspace_board_update_config', { patch }),
+    invokeEntity<WorkspaceBoardConfig>('workspace_board_update_config', { patch }),
   workspaceBoardUpdateItems: (updates: WorkspaceBoardItemPatch[]) =>
-    invoke<void>('workspace_board_update_items', { updates }),
+    invokeEntity<void>('workspace_board_update_items', { updates }),
   workspaceBoardCreateWorkspace: (input: CreateBoardWorkspaceInput) =>
-    invoke<CreateBoardWorkspaceResult>('workspace_board_create_workspace', { input }),
+    invokeEntity<CreateBoardWorkspaceResult>('workspace_board_create_workspace', { input }),
   onWorkspaceBoardChanged: (listener: (payload: void) => void) =>
     on<void>('workspace-board-changed', payload => listener(payload)),
 }

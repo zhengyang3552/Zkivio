@@ -9,7 +9,7 @@ vi.mock('./api/tauri', () => ({
   api: { translateText: mocks.translate, commitTranslation: mocks.commit, resizeWindow: vi.fn(), focusWindow: vi.fn(), closeTranslatorWindow: mocks.close, resolveTranslationTargetLang: mocks.resolveLang },
 }))
 vi.mock('./api/settingsCache', () => ({
-  getSettingsCached: async () => ({ settingsLanguage: 'zh', translatorModel: 'test-model', targetLang: 'auto' }),
+  getWindowPreferences: async () => ({ settingsLanguage: 'zh', translatorModel: 'test-model', targetLang: 'auto' }),
   updateSettingsCached: mocks.save,
   subscribeSettings: () => () => {},
 }))

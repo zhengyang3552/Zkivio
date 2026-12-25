@@ -81,7 +81,6 @@ fn sub_agent_tools(settings: &Settings, role: &str) -> Vec<ChatToolDefinition> {
             &agents,
             settings,
             definition.spawns.as_deref(),
-            false,
         );
     }
     crate::chat::tool_filter::filter_tools_for_agent(
@@ -165,6 +164,7 @@ const AGENT_TOOLS: &[&str] = &[
     "kivio_thread_send",
     "kivio_thread_wait",
     "kivio_thread_interrupt",
+    "kivio_pending_request",
     "schedule",
 ];
 const GOAL_TOOLS: &[&str] = &[
@@ -283,6 +283,7 @@ fn default_tool_list_baseline() {
                             "kivio_thread_send",
                             "kivio_thread_wait",
                             "kivio_thread_interrupt",
+                            "kivio_pending_request",
                             "schedule",
                         ]
                         .contains(name)

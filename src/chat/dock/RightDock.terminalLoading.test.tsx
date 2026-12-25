@@ -17,12 +17,21 @@ vi.mock('./TerminalPanel', () => {
 })
 vi.mock('./api', () => ({ dockApi: { resolveCwd: vi.fn(async () => '/tmp/project') } }))
 vi.mock('../../api/settingsCache', () => ({ peekSettings: () => null, subscribeSettings: () => () => {} }))
-vi.mock('../../api/tauri', () => ({ api: {
-  chatListBackgroundTasks: vi.fn(async () => []),
-  chatKillBackgroundCommand: vi.fn(),
-  chatStopExternalBackgroundTask: vi.fn(),
-  chatClearFinishedBackgroundTasks: vi.fn(),
-} }))
+vi.mock('../../api/tauri', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../api/tauri')>()
+  return {
+    ...actual,
+    api: {
+      ...actual.api,
+      onThreadWorkflowsChanged: vi.fn(async () => () => {}),
+      onAutomationRun: vi.fn(async () => () => {}),
+      chatListBackgroundTasks: vi.fn(async () => []),
+      chatKillBackgroundCommand: vi.fn(),
+      chatStopExternalBackgroundTask: vi.fn(),
+      chatClearFinishedBackgroundTasks: vi.fn(),
+    },
+  }
+})
 
 function dockProps(overrides: Partial<ComponentProps<typeof RightDock>> = {}): ComponentProps<typeof RightDock> {
   return {

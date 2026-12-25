@@ -250,7 +250,13 @@ fn handoff_message(message: &ChatMessage) -> (String, Option<std::ops::Range<usi
     let preview = truncated.then(|| header.len()..header.len() + entry.len());
     for attachment in &message.attachments {
         handoff_field(&mut entry, "Attachment", &attachment.name, 256);
-        handoff_field(&mut entry, "Attachment path", &attachment.path, 512);
+        if attachment.path.starts_with("memory://") {
+            if let Some(text) = attachment.content.as_deref() {
+                handoff_field(&mut entry, "Attachment text", text, 2_500);
+            }
+        } else {
+            handoff_field(&mut entry, "Attachment path", &attachment.path, 512);
+        }
     }
     if let Some(plan) = &message.agent_plan {
         if let Some(document) = &plan.document {
@@ -328,6 +334,73 @@ pub(crate) fn provider_handoff_block(
 /// A verified native session already contains the first `seen` UI rows. A
 /// compaction summary may repeat those rows, so transfer only unseen visible
 /// turns when extending that session.
+#[derive(Default)]
+pub(super) struct FailedTurnReplay {
+    pub prompt: String,
+    pub images: Vec<super::attachments::ImageBlock>,
+    pub assistant_ids: Vec<String>,
+}
+
+pub(super) fn failed_turn_replay<'a>(
+    turns: impl DoubleEndedIterator<Item = (&'a ChatMessage, &'a str)>,
+    executable: &std::path::Path,
+    attachment_root: Option<&std::path::Path>,
+    accepts_images: bool,
+    whitelist: &[&str],
+) -> FailedTurnReplay {
+    let mut replay = FailedTurnReplay::default();
+    let mut entries = Vec::new();
+    let mut remaining = PROVIDER_HANDOFF_BYTES;
+    for (message, assistant_id) in turns.rev() {
+        let mut message = message.clone();
+        let mut image_paths = Vec::new();
+        message.attachments.retain_mut(|attachment| {
+            if attachment.path.starts_with("memory://") {
+                return true;
+            }
+            let path = std::path::Path::new(&attachment.path);
+            let resolved = if path.is_absolute() {
+                path.to_path_buf()
+            } else if let Some(root) = attachment_root.filter(|_| {
+                path.components().count() == 1
+                    && matches!(
+                        path.components().next(),
+                        Some(std::path::Component::Normal(_))
+                    )
+            }) {
+                root.join(path)
+            } else {
+                return false;
+            };
+            if attachment.attachment_type == "image" {
+                image_paths.push(resolved.clone());
+            }
+            attachment.path = super::wsl::path_for_cli(executable, &resolved)
+                .to_string_lossy()
+                .into_owned();
+            true
+        });
+        let (entry, _) = handoff_message(&message);
+        if entry.len() > remaining {
+            break;
+        }
+        remaining -= entry.len();
+        entries.push(entry);
+        replay.assistant_ids.push(assistant_id.to_owned());
+        if accepts_images {
+            let (images, _) = super::attachments::load_image_blocks(&image_paths, whitelist);
+            replay.images.extend(images);
+        }
+    }
+    if !entries.is_empty() {
+        replay.prompt = format!(
+            "Prior user messages that never reached this native session, in order:{}",
+            entries.into_iter().rev().collect::<String>(),
+        );
+    }
+    replay
+}
+
 pub(crate) fn resume_handoff(
     conversation: &crate::chat::Conversation,
     prefix: &[ChatMessage],

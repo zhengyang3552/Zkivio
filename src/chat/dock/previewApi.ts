@@ -1,5 +1,5 @@
-import { invoke, isTauri } from '@tauri-apps/api/core'
-import { listen } from '@tauri-apps/api/event'
+import { invokeEntity as invoke, listen } from '../../api/environmentIpc'
+import { isTauri } from '@tauri-apps/api/core'
 
 type PreviewChange = { conversationId: string; id: string; kind: 'opened' | 'updated' | 'closed' }
 type PreviewAction = { kind: 'list' } | { kind: 'frame' | 'focus' | 'close'; id: string }
@@ -11,6 +11,17 @@ function control(conversationId: string, action: PreviewAction): Promise<unknown
 }
 
 export const previewApi = {
+  async capture(workdir: string, conversationId: string, url: string) {
+    const frame = await invoke<{ imagePngBase64: string; truncated: boolean; elements: { role: string; name: string }[] }>(
+      'dock_project_preview', { workdir, conversationId, action: { url } },
+    )
+    if (!frame.imagePngBase64?.startsWith('iVBOR') || !Array.isArray(frame.elements)) throw new Error('Invalid project preview')
+    return {
+      src: 'data:image/png;base64,' + frame.imagePngBase64, truncated: frame.truncated,
+      elements: frame.elements.filter(e => e.name && e.role && !['StaticText', 'RootWebArea'].includes(e.role)),
+    }
+  },
+
   async list(conversationId: string): Promise<string[]> {
     if (!isTauri()) return []
     const reply = await control(conversationId, { kind: 'list' })

@@ -1,3 +1,4 @@
+import { executionPreferenceKey } from '../api/environmentView'
 import { concreteCliModelId } from '../api/cliModelId'
 import {
   BUILTIN_AGENT_RUNTIME,
@@ -87,7 +88,7 @@ export function lastRuntimeForAgentFromStore(
 }
 
 function readStoreRaw(): unknown {
-  const raw = window.localStorage.getItem(LAST_AGENT_RUNTIME_KEY)
+  const raw = window.localStorage.getItem(executionPreferenceKey(LAST_AGENT_RUNTIME_KEY))
   if (!raw) return null
   return JSON.parse(raw)
 }
@@ -162,7 +163,7 @@ export function saveLastAgentRuntime(runtime: AgentRuntimeConfig): void {
     if (last.kind === 'external' && last.externalAgentId && snap) {
       byAgent[last.externalAgentId] = snap
     }
-    window.localStorage.setItem(LAST_AGENT_RUNTIME_KEY, JSON.stringify({ ...last, byAgent }))
+    window.localStorage.setItem(executionPreferenceKey(LAST_AGENT_RUNTIME_KEY), JSON.stringify({ ...last, byAgent }))
   } catch {
     /* ignore */
   }

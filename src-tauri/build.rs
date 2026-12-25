@@ -1,3 +1,8 @@
+#[cfg(not(feature = "desktop"))]
+#[path = "src/remote_web/embed.rs"]
+mod embed;
+
+#[cfg(feature = "desktop")]
 #[path = "build_support/resources.rs"]
 mod resources;
 
@@ -76,6 +81,19 @@ fn main() {
     )
     .unwrap();
 
+    #[cfg(feature = "desktop")]
+    build_desktop();
+    #[cfg(not(feature = "desktop"))]
+    {
+        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            println!("cargo:rustc-link-arg=/STACK:8388608");
+        }
+        embed::generate();
+    }
+}
+
+#[cfg(feature = "desktop")]
+fn build_desktop() {
     // tauri-build does not track the ICO used by the Windows resource compiler.
     // Without this, incremental builds can keep the old icon inside the EXE.
     println!("cargo:rerun-if-changed=icons");

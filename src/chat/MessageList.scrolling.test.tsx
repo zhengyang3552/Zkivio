@@ -40,7 +40,9 @@ it('restores a streamed answer by its message identity after switching away', as
   Object.defineProperty(viewport, 'scrollHeight', { configurable: true, value: 5000 })
   Object.defineProperty(viewport, 'clientHeight', { configurable: true, value: 800 })
   fireEvent.wheel(viewport, { deltaY: -100 })
-  viewport.scrollTop = list.getVirtualItems().find(item => item.index === 2)!.start + 10
+  // Newly opened conversations start at the tail; the reader can scroll back
+  // to this answer even when it was outside the initially mounted range.
+  viewport.scrollTop = list.measurementsCache[2].start + 10
   list.scrollOffset = viewport.scrollTop
   const before = viewport.scrollTop
   rerender(<MessageList conversationId="reading-b" messages={[]} />)
@@ -603,4 +605,24 @@ it('does not pull a detached conversation to the bottom when leaving a streaming
   const index = Array.from({ length: list.options.count }, (_, value) => value)
     .find((value) => String(list.options.getItemKey(value)).endsWith(':b-10'))!
   expect(viewport.scrollTop).toBe((list.measurementsCache[index]?.start ?? list.getOffsetForIndex(index, 'start')?.[0])! + 5)
+})
+
+it('gives the sticky live status and queue footer an opaque elevated surface while pinning bottom', async () => {
+  act(() => setCoarse({ streaming: true }))
+  const { container } = render(
+    <MessageList
+      conversationId="sticky-footer-surface"
+      messages={[{ id: 'q-1', role: 'user', content: 'Run long script', timestamp: 1 }]}
+      pendingInjections={[{ id: 'queued-1', content: '是自动回复的吗？', attachments: [], steering: false }]}
+    />,
+  )
+  await act(async () => { await Promise.resolve() })
+  const stickyFooter = container.querySelector<HTMLElement>('[data-chat-message-list-item="tail"] [style*="sticky"]')
+  expect(stickyFooter).not.toBeNull()
+  expect(stickyFooter!.className).toContain('bg-[var(--theme-surface)]')
+  expect(stickyFooter!.className).toContain('z-[1]')
+  expect(stickyFooter).toHaveTextContent('是自动回复的吗？')
+
+  act(() => setCoarse({ streaming: false }))
+  expect(container.querySelector('[data-chat-message-list-item="tail"] [style*="sticky"]')).toBeNull()
 })

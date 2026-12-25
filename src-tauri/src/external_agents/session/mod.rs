@@ -3,10 +3,10 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 
-use tauri::AppHandle;
+use crate::host::AppHandle;
 use uuid::Uuid;
 
-use tauri::Manager;
+use crate::host::Manager;
 
 use crate::external_agents::types::ExternalAgentSession;
 
@@ -45,10 +45,24 @@ fn is_mcp_tool_approval_form(id: &serde_json::Value, params: &serde_json::Value)
         && schema
             .get("properties")
             .and_then(Value::as_object)
-            .is_some_and(|fields| fields.is_empty())
-        && schema
-            .get("required")
-            .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
+            .is_some_and(|fields| {
+                fields.iter().all(|(name, field)| {
+                    matches!(name.as_str(), "persist" | "remember") && field["type"] == "boolean"
+                })
+            })
+        && schema.get("required").is_none_or(|value| {
+            value.as_array().is_some_and(|fields| {
+                fields.iter().all(|field| {
+                    field.as_str().is_some_and(|name| {
+                        matches!(name, "persist" | "remember")
+                            && schema
+                                .get("properties")
+                                .and_then(|properties| properties.get(name))
+                                .is_some()
+                    })
+                })
+            })
+        })
         && schema.keys().all(|key| {
             matches!(
                 key.as_str(),
@@ -61,6 +75,34 @@ fn is_mcp_tool_approval_form(id: &serde_json::Value, params: &serde_json::Value)
                     | "$schema"
             )
         })
+}
+
+fn fill_mcp_tool_approval_result(
+    payload: &mut serde_json::Value,
+    params: &serde_json::Value,
+    always: bool,
+) {
+    for field in ["persist", "remember"] {
+        if params["requestedSchema"]["properties"].get(field).is_some() {
+            payload["content"][field] = always.into();
+        }
+    }
+    if always {
+        let persistence = params.pointer("/_meta/persist").and_then(|declared| {
+            let allows = |option: &str| {
+                declared.as_str() == Some(option)
+                    || declared.as_array().is_some_and(|options| {
+                        options.iter().any(|value| value.as_str() == Some(option))
+                    })
+            };
+            ["always", "session"]
+                .into_iter()
+                .find(|option| allows(option))
+        });
+        if let Some(persistence) = persistence {
+            payload["_meta"]["persist"] = persistence.into();
+        }
+    }
 }
 
 fn sessions_dir(app: &AppHandle) -> Result<PathBuf, String> {

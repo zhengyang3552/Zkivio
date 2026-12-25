@@ -4,6 +4,15 @@ import { draftKey, getComposerDraft, migrateComposerDraft, beginComposerDraftOpe
 const NEW = draftKey(undefined)
 
 describe('composerDraft', () => {
+  it('scopes new chats by device and target kind while preserving existing conversation keys', () => {
+    const a = { environmentId: 'A', revision: 0, primaryLocal: false }
+    const b = { ...a, environmentId: 'B' }
+    const variants = [{}, { projectId: 'same' }, { setId: 'same' }, { botId: 'same' }]
+    const keys = [a, b].flatMap(view => variants.map(target => draftKey(null, view, target)))
+    expect(new Set(keys).size).toBe(8)
+    expect(draftKey('saved', a, variants[1])).toBe(draftKey('saved', a))
+  })
+
   it('新建对话回退到固定 key', () => {
     expect(draftKey(null)).toBe(draftKey(undefined))
     expect(draftKey('c1')).toBe('c1')

@@ -10,6 +10,8 @@
  * 调用方在执行前按需再查一次。
  */
 
+import { environmentView, subscribeEnvironmentView } from '../api/environmentView'
+
 export type ConfirmDialogOptions = {
   title?: string
   message: string
@@ -62,10 +64,23 @@ export function settleDialog(id: number, value: boolean) {
   request.resolve(value)
 }
 
+function cancelPendingDialogs() {
+  if (!queue.length) return
+  const pending = queue
+  queue = []
+  emit()
+  for (const request of pending) request.resolve(false)
+}
+
+subscribeEnvironmentView(cancelPendingDialogs)
+
 export function confirmDialog(options: ConfirmDialogOptions | string): Promise<boolean> {
   const opts = typeof options === 'string' ? { message: options } : options
-  if (hostCount === 0) return Promise.resolve(window.confirm(opts.message))
-  return new Promise((resolve) => enqueue({ id: nextId++, kind: 'confirm', options: opts, resolve }))
+  const view = environmentView()
+  const response = hostCount === 0
+    ? Promise.resolve(window.confirm(opts.message))
+    : new Promise<boolean>((resolve) => enqueue({ id: nextId++, kind: 'confirm', options: opts, resolve }))
+  return response.then(confirmed => confirmed && environmentView() === view)
 }
 
 export function alertDialog(options: AlertDialogOptions | string): Promise<void> {
@@ -83,9 +98,6 @@ export function registerDialogHost(): () => void {
   return () => {
     hostCount -= 1
     if (hostCount > 0) return
-    const pending = queue
-    queue = []
-    emit()
-    for (const request of pending) request.resolve(false)
+    cancelPendingDialogs()
   }
 }

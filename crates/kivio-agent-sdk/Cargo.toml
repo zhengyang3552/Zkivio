@@ -8,9 +8,14 @@ description = "Host-independent agent runtime with Chat, Responses, Anthropic an
 [features]
 default = []
 skills = []
+coding = ["dep:ignore", "dep:regex", "dep:similar", "dep:unicode-normalization", "dep:libc", "tokio/process", "tokio/io-util", "tokio/fs"]
 mcp = ["dep:rmcp", "dep:process-wrap", "dep:base64", "dep:libc", "dep:sha2", "tokio/process", "tokio/io-util"]
 
 [dependencies]
+ignore = { version = "0.4", optional = true }
+regex = { version = "1", optional = true }
+similar = { version = "2.7", default-features = false, optional = true }
+unicode-normalization = { version = "0.1", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = "0.4"
@@ -32,4 +37,5 @@ rmcp = { version = "=3.9.0", default-features = false, optional = true, features
 libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
+tempfile = "3"
 tokio = { version = "1", features = ["io-util", "net"] }

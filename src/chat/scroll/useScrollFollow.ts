@@ -12,6 +12,7 @@ import {
 
 // Share the viewport authority with nested timelines, including multi-answer columns.
 export const ScrollFollowingContext = createContext({
+  viewportRef: null as React.RefObject<HTMLElement> | null,
   following: true,
   isFollowing: (): boolean => true,
   // 流式行每次提交后调用：ResizeObserver 未投递时补一次钉底（见 notifyContentGrowth）。
@@ -387,7 +388,10 @@ export function useScrollFollow(args: UseScrollFollowArgs): {
 
     let arrowUp: { top: number; expires: number } | null = null
     let pointerScrolled = false
-    const handleScroll = () => {
+    // Read native movement before the virtualizer measures newly visible rows
+    // and replaces scrollTop with a compensated offset. WebKit can omit wheel.
+    const handleScroll = (event: Event) => {
+      if (event.target !== viewport) return
       // token **读一次就作废**：一次写入只授权一个 scroll 事件。不作废的话会卡死 ——
       // 「底部」这个数值是稳定的（我们 pin 写 scrollHeight，浏览器 clamp 成 max；
       // 用户把滚动条拖到最底，浏览器写进去的也是同一个 max，逐位相等），于是用户
@@ -540,7 +544,7 @@ export function useScrollFollow(args: UseScrollFollowArgs): {
       }
     }
 
-    viewport.addEventListener('scroll', handleScroll, { passive: true })
+    viewport.addEventListener('scroll', handleScroll, { capture: true, passive: true })
     root.addEventListener('wheel', handleWheel, { passive: true })
     root.addEventListener('touchstart', handleTouchStart, { passive: true })
     root.addEventListener('touchmove', handleTouchMove, { passive: true })
@@ -571,7 +575,7 @@ export function useScrollFollow(args: UseScrollFollowArgs): {
     }
 
     return () => {
-      viewport.removeEventListener('scroll', handleScroll)
+      viewport.removeEventListener('scroll', handleScroll, true)
       root.removeEventListener('wheel', handleWheel)
       root.removeEventListener('touchstart', handleTouchStart)
       root.removeEventListener('touchmove', handleTouchMove)

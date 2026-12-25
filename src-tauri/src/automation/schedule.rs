@@ -4,9 +4,9 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use crate::host::{AppHandle, Manager};
 use chrono::{Datelike, Days, Local, NaiveTime};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager};
 use tokio::sync::Notify;
 
 use super::runner;
@@ -60,7 +60,7 @@ fn save_state(app: &AppHandle, state: &ScheduleStateFile) {
 }
 
 pub fn spawn(app: AppHandle) {
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         loop {
             let sleep_for = if app.try_state::<crate::state::AppState>().is_none() {
                 Duration::from_secs(5)
@@ -153,7 +153,7 @@ fn tick_once(app: &AppHandle) -> Duration {
                 dirty = true;
                 let app = app.clone();
                 let id = spec.id.clone();
-                tauri::async_runtime::spawn(async move {
+                crate::host::async_runtime::spawn(async move {
                     if let Err(err) = runner::enqueue(app, id, RunOrigin::Schedule, None, None) {
                         eprintln!("automation schedule: {err}");
                     }

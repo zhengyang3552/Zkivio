@@ -2,6 +2,7 @@
 //! never rewritten. This module owns admission, process trees, outputs and recovery.
 use super::{directory, document_dir, setup, ReadingDocument, ReadingNote};
 use crate::extension_sdk::{model, AppState, NoConsoleWindow};
+use crate::host::{AppHandle, Manager};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -11,7 +12,6 @@ use std::{
     sync::Mutex,
     time::Duration,
 };
-use tauri::{AppHandle, Manager};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 const BRIDGE: &str = include_str!("translate.py");
@@ -21,7 +21,7 @@ struct Job {
     document_id: String,
     snapshot: Translation,
     cancel: Option<tokio::sync::oneshot::Sender<()>>,
-    task: Option<tauri::async_runtime::JoinHandle<()>>,
+    task: Option<crate::host::async_runtime::JoinHandle<()>>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -160,7 +160,7 @@ fn reader_state(dir: &Path, id: &str) -> Result<ReaderState, String> {
         },
     })
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn reading_view_select(
     app: AppHandle,
     id: String,
@@ -289,23 +289,23 @@ fn versions(dir: &Path, id: &str) -> Result<Vec<ReadingVersion>, String> {
     });
     Ok(result)
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn reading_versions(app: AppHandle, id: String) -> Result<Vec<ReadingVersion>, String> {
     let _lease = crate::extension_sdk::command_lease("study").await?;
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         versions(&document_dir(&directory(&app)?, &id)?, &id)
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn reading_translation_status(app: AppHandle, id: String) -> Result<ReaderState, String> {
     let _lease = crate::extension_sdk::command_lease("study").await?;
     reader_state(&document_dir(&directory(&app)?, &id)?, &id)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn reading_translation_start(
     app: AppHandle,
     id: String,
@@ -372,7 +372,7 @@ pub async fn reading_translation_start(
     });
     let result = state.clone();
     let view_dir = dir.clone();
-    let task = tauri::async_runtime::spawn(async move {
+    let task = crate::host::async_runtime::spawn(async move {
         let output = dir.join("translations").join(&state.run_id);
         let request = json!({"input":dir.join("source.pdf"), "output":output, "sourceLang":source_lang,
             "targetLang":target_lang, "pages":page.map(|p|p.to_string()), "model":model, "providerId":provider_id});
@@ -438,7 +438,7 @@ pub async fn reading_translation_start(
     })
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn reading_translation_cancel(id: String) -> Result<(), String> {
     let _lease = crate::extension_sdk::command_lease("study").await?;
     let mut job = JOB.lock().map_err(|e| e.to_string())?;
@@ -628,7 +628,7 @@ fn notes_markdown(doc: &ReadingDocument, notes: &[ReadingNote], draft: &str) -> 
     }
     text
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn reading_export(
     app: AppHandle,
     id: String,
@@ -691,7 +691,7 @@ pub async fn reading_export(
             (pdf_path(&dir, kind, Some(run))?, Some(run.to_string()))
         };
         certify_output(&dir, &source)?;
-        staged = tauri::async_runtime::spawn_blocking(move || {
+        staged = crate::host::async_runtime::spawn_blocking(move || {
             super::annotations::write_pdf(
                 &source,
                 &mut staged,

@@ -1,8 +1,8 @@
 use std::{collections::HashMap, io::Write, sync::Arc, time::Duration};
 
+use crate::host::{AppHandle, Manager};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
-use tauri::{AppHandle, Manager};
 use tempfile::NamedTempFile;
 
 use crate::chat::{
@@ -151,12 +151,24 @@ impl ClientTool {
             Self::Feedback => "kivio_feedback",
         }
     }
-    pub(super) fn find(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|tool| tool.name() == name)
-    }
-    pub(super) fn definitions(gemini: bool, writable: bool) -> impl Iterator<Item = Value> {
+    fn available(_app: &AppHandle) -> impl Iterator<Item = Self> {
+        #[cfg(feature = "desktop")]
+        let browser = _app.desktop().is_ok();
+        #[cfg(not(feature = "desktop"))]
+        let browser = false;
         Self::ALL
             .into_iter()
+            .filter(move |tool| browser || *tool != Self::Feedback)
+    }
+    pub(super) fn find(app: &AppHandle, name: &str) -> Option<Self> {
+        Self::available(app).find(|tool| tool.name() == name)
+    }
+    pub(super) fn definitions(
+        app: &AppHandle,
+        gemini: bool,
+        writable: bool,
+    ) -> impl Iterator<Item = Value> {
+        Self::available(app)
             .filter(move |tool| {
                 (!gemini || *tool != Self::Ask) && (writable || !tool.requires_write())
             })
@@ -186,7 +198,7 @@ impl ClientTool {
             }
             Self::Secret => ("Request a secret, password, token, API key, or PIN from the user in a masked card instead of asking in chat. Returns a single-use secret_ref for kivio_secret_file, or a temporary file path with delivery=\"file\" (for sudo: sudo -S -p '' <cmd> < \"$file\"). Read only in the command that needs it. Expires after five minutes or on disconnection.", json!({"prompt":{"type":"string","minLength":1,"maxLength":320},"delivery":{"enum":["reference","file"]}}), json!(["prompt"])),
             Self::Redeem => ("Exchange your session's one-use secret reference for its temporary file.", json!({"secret_ref":{"type":"string"}}),json!(["secret_ref"])),
-            Self::Pending => ("List, read, or answer pending questions in an accessible thread. Private inputs and permission requests can only be answered by the user.",json!({"action":{"enum":["list","read","respond"]},"thread_id":{"type":"string"},"id":{"type":"string"},"answers":{"type":"object"}}),json!([])),
+            Self::Pending => return json!({"name":self.name(),"description":crate::chat::orchestration::PENDING_REQUEST_DESCRIPTION,"inputSchema":crate::chat::orchestration::pending_request_schema()}),
             Self::Message => ("Show the user a Markdown message in the current turn.",json!({"message":{"type":"string","minLength":1,"maxLength":16000}}),json!(["message"])),
             Self::Theme => ("Read Kivio themes, select a color theme and appearance, or publish a named custom theme. Each light/dark palette has 17 #rrggbb colors: surface, surfaceSoft, surfaceMuted, surfaceHover, surfaceActive, surfaceTitlebar, border, borderStrong, text, textMuted, textFaint, accent, accentHover, accentSoft, onAccent, danger, dangerSoft.", json!({"appearance":{"type":"string","enum":["light","dark","system"]},"color":{"type":"string","maxLength":64},"read_id":{"type":"string","maxLength":64},"publish":{"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"},"light":{"type":"object"},"dark":{"type":"object"}},"additionalProperties":false,"required":["id","name","light","dark"]}}),json!([])),
             Self::Environment => ("Read the Kivio version, platform, workspace and chat preferences. Set ui_scale, default_language or the built-in agent custom_instructions.",json!({"ui_scale":{"type":"number","minimum":0.8,"maximum":1.4},"default_language":{"type":"string","maxLength":32},"custom_instructions":{"type":"string","maxLength":8192}}), json!([])),
@@ -325,42 +337,7 @@ impl ClientTool {
                 })
             }
             Self::Pending => {
-                let queue = app.state::<crate::chat::orchestration_queue::OrchestrationQueue>();
-                let target = crate::chat::orchestration::accessible_thread(
-                    app,
-                    &queue,
-                    &thread,
-                    args["thread_id"].as_str().unwrap_or(source),
-                )?;
-                let run = state.chat_protocol().single_running_id(&target.id);
-                let action = args["action"].as_str().unwrap_or("list");
-                if action == "respond" {
-                    let run = run.ok_or("No active turn with pending questions")?;
-                    let id = args["id"].as_str().ok_or("id is required")?;
-                    let answers = serde_json::from_value(args["answers"].clone())
-                        .map_err(|e| format!("Invalid answers: {e}"))?;
-                    state.chat_interactions().respond_question(
-                        id,
-                        Some(&run),
-                        ask_user::AskUserResponseResult {
-                            phase: ask_user::ASK_USER_PHASE_ANSWERED.into(),
-                            answers,
-                        },
-                    )?;
-                    resolve_user_prompt(app, &run, id);
-                    return Ok(json!({"answered":id}));
-                }
-                let questions = run
-                    .map(|run| state.chat_interactions().questions_for_run(&run))
-                    .unwrap_or_default();
-                if action == "read" {
-                    let id = args["id"].as_str().ok_or("id is required")?;
-                    return questions
-                        .into_iter()
-                        .find(|q| q["id"] == id)
-                        .ok_or_else(|| "Unknown pending question".into());
-                }
-                Ok(json!({"questions":questions}))
+                crate::chat::orchestration::execute_pending_request(app, source, grant, args)
             }
             Self::Message => {
                 let run = state
@@ -473,6 +450,16 @@ impl Drop for PromptGuard<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_offers_questions_but_cannot_open_a_feedback_draft() {
+        let app = AppHandle::new(std::env::temp_dir());
+        let mut tools = ClientTool::definitions(&app, false, true);
+        assert!(!tools.any(|tool| tool["name"] == "kivio_feedback"));
+        assert!(ClientTool::find(&app, "kivio_feedback").is_none());
+        assert!(ClientTool::find(&app, "kivio_ask_user").is_some());
+    }
+
     #[cfg(windows)]
     #[test]
     fn chat_credential_routes_question_answers_and_keeps_secret_out_of_the_tool_result() {

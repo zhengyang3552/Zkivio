@@ -5,9 +5,9 @@
 //! `gh pr list --json statusCheckRollup` 会拉取每个检查项，几十个 PR 时明显更慢。
 //! 仓库由 gh 按当前目录的远程解析（`{owner}` / `{repo}` 占位符），与 `gh pr` 命令同一口径。
 
+use crate::host::AppHandle;
 use serde::Serialize;
 use serde_json::Value;
-use tauri::AppHandle;
 
 use super::git::{
     ensure_ready_state, git_push_sync, git_status_sync, operation_response, run_gh, trim_output,
@@ -493,23 +493,24 @@ fn pr_list_sync(
     }
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_pr_list(
     workdir: String,
     state: String,
     after: Option<String>,
 ) -> Result<PullRequestList, String> {
-    tauri::async_runtime::spawn_blocking(move || pr_list_sync(&workdir, &state, after))
+    crate::host::async_runtime::spawn_blocking(move || pr_list_sync(&workdir, &state, after))
         .await
         .map_err(|e| format!("dock_pr_list join: {e}"))?
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_pr_links(
     app: AppHandle,
     conversation_id: String,
+    workdir: Option<String>,
 ) -> Result<Vec<LinkedPullRequest>, String> {
-    let (_, links) = load_linked_pull_requests(&app, &conversation_id).await?;
+    let (_, links) = load_linked_pull_requests(&app, &conversation_id, workdir.as_deref()).await?;
     Ok(links)
 }
 
@@ -535,7 +536,7 @@ fn pr_detail_sync(
     Ok(detail_from_view(number, &value))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_pr_detail(
     app: AppHandle,
     workdir: String,
@@ -543,7 +544,8 @@ pub async fn dock_pr_detail(
     conversation_id: Option<String>,
 ) -> Result<PullRequestDetail, String> {
     let (workdir, reference) = if let Some(conversation_id) = conversation_id {
-        let (cwd, links) = load_linked_pull_requests(&app, &conversation_id).await?;
+        let (cwd, links) =
+            load_linked_pull_requests(&app, &conversation_id, Some(&workdir)).await?;
         let link = links
             .into_iter()
             .find(|link| link.number == number)
@@ -552,7 +554,7 @@ pub async fn dock_pr_detail(
     } else {
         (workdir, number.to_string())
     };
-    tauri::async_runtime::spawn_blocking(move || pr_detail_sync(&workdir, number, &reference))
+    crate::host::async_runtime::spawn_blocking(move || pr_detail_sync(&workdir, number, &reference))
         .await
         .map_err(|e| format!("dock_pr_detail join: {e}"))?
 }
@@ -581,12 +583,12 @@ fn pr_checkout_sync(workdir: &str, number: u64) -> Result<GitOperationResponse, 
     operation_response(workdir, result, "已检出 PR 分支。")
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_pr_checkout(
     workdir: String,
     number: u64,
 ) -> Result<GitOperationResponse, String> {
-    tauri::async_runtime::spawn_blocking(move || pr_checkout_sync(&workdir, number))
+    crate::host::async_runtime::spawn_blocking(move || pr_checkout_sync(&workdir, number))
         .await
         .map_err(|e| format!("dock_pr_checkout join: {e}"))?
 }
@@ -648,7 +650,7 @@ fn pr_create_sync(
     Ok(PullRequestCreated { url })
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_pr_create(
     workdir: String,
     title: String,
@@ -656,9 +658,11 @@ pub async fn dock_pr_create(
     base: String,
     draft: bool,
 ) -> Result<PullRequestCreated, String> {
-    tauri::async_runtime::spawn_blocking(move || pr_create_sync(&workdir, title, body, base, draft))
-        .await
-        .map_err(|e| format!("dock_pr_create join: {e}"))?
+    crate::host::async_runtime::spawn_blocking(move || {
+        pr_create_sync(&workdir, title, body, base, draft)
+    })
+    .await
+    .map_err(|e| format!("dock_pr_create join: {e}"))?
 }
 
 #[cfg(test)]

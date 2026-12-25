@@ -2,10 +2,14 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use crate::host::{AppHandle, Manager};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
+#[cfg(feature = "desktop")]
+use tauri::WebviewWindow;
+#[cfg(feature = "desktop")]
+use tauri::{Emitter, Manager as _};
 use ts_rs::TS;
 
 use crate::state::AppState;
@@ -911,6 +915,9 @@ pub enum ChatRunEvent {
     RunCompleted {
         full: String,
         conversation_revision: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        withdrawn: Option<bool>,
     },
     RunFailed {
         error: String,
@@ -1069,6 +1076,7 @@ impl ChatProtocolFilter {
     }
 }
 
+#[cfg(feature = "desktop")]
 pub struct ChatProtocolSubscriber {
     pub filter: ChatProtocolFilter,
     pub channel: tauri::ipc::Channel<ChatProtocolEvent>,
@@ -1080,6 +1088,7 @@ pub struct ChatProtocolSubscriber {
 pub(crate) struct ChatProtocolState {
     hub: Mutex<ChatProtocolHub>,
     wait_changed: tokio::sync::Notify,
+    #[cfg(feature = "desktop")]
     subscribers: Mutex<HashMap<String, ChatProtocolSubscriber>>,
 }
 
@@ -1110,6 +1119,7 @@ impl ChatProtocolState {
         Ok(result)
     }
 
+    #[cfg(feature = "desktop")]
     fn subscribers(&self) -> std::sync::MutexGuard<'_, HashMap<String, ChatProtocolSubscriber>> {
         self.subscribers
             .lock()
@@ -1245,6 +1255,58 @@ impl ChatProtocolState {
         })
     }
 
+    /// Only routing keys leave the run owner. Arguments, answers and tool output stay in the conversation.
+    pub(crate) fn pending_interaction_refs(&self) -> Vec<Value> {
+        use ChatPendingInteractionSnapshot::*;
+        let hub = self.hub();
+        let mut refs = Vec::new();
+        for run in hub.runs.values() {
+            let snapshot = &run.snapshot;
+            if snapshot.status != ChatRunStatus::Running {
+                continue;
+            }
+            for item in &snapshot.pending_interactions {
+                let (kind, id) = match item {
+                    SessionConsentRequested => ("consent", &snapshot.run_id),
+                    ToolApprovalRequested { interaction_id, .. } => ("approval", interaction_id),
+                    UserPromptRequested { interaction_id, .. } => ("input", interaction_id),
+                };
+                refs.push(serde_json::json!({
+                    "conversationId": snapshot.conversation_id, "runId": snapshot.run_id,
+                    "interactionId": id, "kind": kind,
+                }));
+            }
+        }
+        refs
+    }
+
+    pub(crate) fn running_ids(&self) -> Vec<(String, String)> {
+        self.hub()
+            .runs
+            .values()
+            .filter(|run| run.snapshot.status == ChatRunStatus::Running)
+            .map(|run| {
+                (
+                    run.snapshot.conversation_id.clone(),
+                    run.snapshot.run_id.clone(),
+                )
+            })
+            .collect()
+    }
+
+    pub(crate) fn has_pending_interaction(
+        &self,
+        conversation_id: &str,
+        matches: impl Fn(&ChatPendingInteractionSnapshot) -> bool,
+    ) -> bool {
+        self.hub().runs.values().any(|run| {
+            let snapshot = &run.snapshot;
+            snapshot.conversation_id == conversation_id
+                && snapshot.status == ChatRunStatus::Running
+                && snapshot.pending_interactions.iter().any(&matches)
+        })
+    }
+
     pub(crate) async fn wait_for_human_input(&self, thread: &str) {
         loop {
             let changed = self.wait_changed.notified();
@@ -1252,6 +1314,48 @@ impl ChatProtocolState {
             changed.as_mut().enable();
             if self.has_pending_input(thread) {
                 return;
+            }
+            changed.await;
+        }
+    }
+
+    pub(crate) fn run_has_tool(&self, conversation_id: &str, run_id: &str, tool_id: &str) -> bool {
+        let hub = self.hub();
+        hub.runs
+            .get(run_id)
+            .filter(|run| run.snapshot.conversation_id == conversation_id)
+            .is_some_and(|run| run.snapshot.tools.iter().any(|tool| tool.id == tool_id))
+    }
+
+    pub(crate) async fn wait_for_steer_or_run_end(
+        &self,
+        conversation_id: &str,
+        run_id: &str,
+        steer_tool_id: &str,
+    ) -> bool {
+        loop {
+            let changed = self.wait_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let (has_tool, still_running) = {
+                let hub = self.hub();
+                match hub
+                    .runs
+                    .get(run_id)
+                    .filter(|r| r.snapshot.conversation_id == conversation_id)
+                {
+                    Some(run) => (
+                        run.snapshot.tools.iter().any(|t| t.id == steer_tool_id),
+                        run.snapshot.status == ChatRunStatus::Running,
+                    ),
+                    None => (false, false),
+                }
+            };
+            if has_tool {
+                return true;
+            }
+            if !still_running {
+                return false;
             }
             changed.await;
         }
@@ -1288,6 +1392,7 @@ impl ChatProtocolState {
     }
 }
 
+#[cfg(feature = "desktop")]
 pub fn matching_subscriber_labels(
     subscribers: &HashMap<String, ChatProtocolSubscriber>,
     conversation_id: &str,
@@ -1302,6 +1407,7 @@ pub fn matching_subscriber_labels(
     )
 }
 
+#[cfg(any(test, feature = "desktop"))]
 fn labels_matching_filters<'a>(
     entries: impl IntoIterator<Item = (&'a str, &'a ChatProtocolFilter)>,
     conversation_id: &str,
@@ -1318,6 +1424,7 @@ fn labels_matching_filters<'a>(
         .collect()
 }
 
+#[cfg(feature = "desktop")]
 pub fn unsubscribe_label(state: &AppState, label: &str) {
     state.chat_protocol().subscribers().remove(label);
 }
@@ -1526,6 +1633,9 @@ pub enum ChatTerminalSnapshot {
     RunCompleted {
         full: String,
         conversation_revision: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        withdrawn: Option<bool>,
     },
     RunFailed {
         error: String,
@@ -2392,12 +2502,18 @@ pub(super) fn fold_snapshot(
         ChatRunEvent::RunCompleted {
             full,
             conversation_revision,
+            withdrawn,
         } => {
             snapshot.status = ChatRunStatus::Completed;
-            apply_terminal_preview(&mut snapshot.content, full);
+            if *withdrawn == Some(true) {
+                snapshot.content.clear();
+            } else {
+                apply_terminal_preview(&mut snapshot.content, full);
+            }
             snapshot.terminal = Some(ChatTerminalSnapshot::RunCompleted {
                 full: full.clone(),
                 conversation_revision: *conversation_revision,
+                withdrawn: *withdrawn,
             });
             snapshot.pending_interactions.clear();
             snapshot.status_note = None;
@@ -2500,17 +2616,31 @@ fn upsert_segment(
     }
 }
 
-/// 实时协议的唯一出口。生产路径走 Tauri ipc `Channel`(点对点、保序、绕过全局事件总线,
-/// 不再向每个 WebView 广播+反序列化);无人订阅时事件直接丢弃——协议本就为此设计了
-/// sync/replay,前端挂载时 `chat_sync_state` 全量对账补齐。
-/// 多窗口：按 label 分槽，弹出窗只收自己那条对话；仅当该对话已有活着的 `Conversation`
-/// 订阅者时，才跳过主窗 All 的高频事件。按「窗口已打开」跳过会在通道未订上/已死时黑洞。
-/// debug 构建额外广播到全局事件总线,喂 chat probe(probe.rs 靠 `app.listen` 收实时载荷)。
-fn emit_protocol<R: tauri::Runtime>(app: &AppHandle<R>, event: ChatProtocolEvent) {
-    crate::desktop_pet::observe_protocol(app, &event);
+/// Host consumers receive every protocol event, including those produced with
+/// no window attached. Only the desktop build fans out to WebView channels.
+fn emit_protocol<R: crate::host::Runtime>(app: &AppHandle<R>, event: ChatProtocolEvent) {
+    #[cfg(feature = "desktop")]
+    if let Ok(desktop) = app.desktop() {
+        crate::desktop_pet::observe_protocol(desktop, &event);
+    }
+    super::inbox::observe(app, &event);
     crate::chat::turn_diff::observe_protocol(&event);
+    crate::im::observe_protocol(app, &event);
+    crate::remote_web::observe_protocol(app, &event);
+    crate::peer_handoff::observe_protocol(app, &event);
     #[cfg(debug_assertions)]
     notify_protocol_debug_sink(&event);
+    #[cfg(feature = "desktop")]
+    if let Ok(desktop) = app.desktop() {
+        emit_window_protocol(desktop, event);
+    }
+}
+
+#[cfg(feature = "desktop")]
+fn emit_window_protocol<R: crate::host::Runtime>(
+    app: &tauri::AppHandle<R>,
+    event: ChatProtocolEvent,
+) {
     let conversation_id = event.conversation_id().to_string();
     let high_frequency = event.is_high_frequency();
     let state = app.state::<AppState>();
@@ -2571,10 +2701,11 @@ fn emit_protocol<R: tauri::Runtime>(app: &AppHandle<R>, event: ChatProtocolEvent
 /// 弹出窗以窗口 label 为准订自己那条对话（不信任前端漏传 `conversation_id`）。
 /// 其它窗口：`conversation_id` 有值 = 只收该对话；缺省 = 主聊天窗订全部。
 /// 订阅后前端立即对打开的会话跑 `chat_sync_state`,补齐订阅空窗期的事件。
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub fn chat_protocol_subscribe(
     window: WebviewWindow,
-    state: tauri::State<'_, AppState>,
+    state: crate::host::State<'_, AppState>,
     channel: tauri::ipc::Channel<ChatProtocolEvent>,
     conversation_id: Option<String>,
 ) {
@@ -2585,7 +2716,7 @@ pub fn chat_protocol_subscribe(
     );
 }
 
-pub fn register_run<R: tauri::Runtime>(
+pub fn register_run<R: crate::host::Runtime>(
     app: &AppHandle<R>,
     conversation_id: &str,
     run_id: &str,
@@ -2607,7 +2738,7 @@ pub fn register_run<R: tauri::Runtime>(
 
 /// Register a generation only after its recovery projection exists. Other run
 /// registrations announce work whose message was already committed by its owner.
-pub(crate) fn register_reply_run<R: tauri::Runtime>(
+pub(super) fn register_reply_run<R: crate::host::Runtime>(
     app: &AppHandle<R>,
     conversation: &super::Conversation,
     run_id: &str,
@@ -2625,7 +2756,7 @@ pub(crate) fn register_reply_run<R: tauri::Runtime>(
         let app = app.clone();
         let run_id = run_id.to_owned();
         move |error| {
-            tauri::async_runtime::spawn(async move {
+            crate::host::async_runtime::spawn(async move {
                 fail_journalled_run(&app, &run_id, &error);
             });
         }
@@ -2681,7 +2812,7 @@ fn journal_failure_event(run: &RunState) -> ChatRunEvent {
     )
 }
 
-fn fail_journalled_run<R: tauri::Runtime>(app: &AppHandle<R>, run_id: &str, error: &str) {
+fn fail_journalled_run<R: crate::host::Runtime>(app: &AppHandle<R>, run_id: &str, error: &str) {
     eprintln!("Chat run {run_id}: {error}");
     let state = app.state::<AppState>();
     let conversation_id = {
@@ -2784,25 +2915,32 @@ fn split_coalescible_delta(event: ChatRunEvent) -> Result<PendingDelta, ChatRunE
 
 /// 合帧窗口到点后的兜底冲刷：没有后续事件（模型停顿、流已结束但终态还没到）时，
 /// 缓冲里的尾巴也必须在 ~25ms 内上屏。
-fn schedule_delta_flush<R: tauri::Runtime>(app: &AppHandle<R>, run_id: &str) {
+fn schedule_delta_flush<R: crate::host::Runtime>(app: &AppHandle<R>, run_id: &str) {
     let app = app.clone();
     let run_id = run_id.to_string();
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         tokio::time::sleep(DELTA_COALESCE_WINDOW).await;
-        let state = app.state::<AppState>();
-        // emit 必须在锁内：本任务与 emit_run_event 并发时，锁外 emit 会把已按 seq
-        // 入库的事件乱序发出（前端会误判丢事件、白触发一次 sync）。
-        let mut hub = state.chat_protocol().hub();
-        if let Some(run) = hub.runs.get_mut(&run_id) {
-            run.flush_scheduled = false;
-        }
-        if let Some(envelope) = hub.flush_pending_delta(&run_id) {
-            emit_protocol(&app, ChatProtocolEvent::Run(envelope));
-        }
+        let _ = crate::host::async_runtime::spawn_blocking(move || {
+            let state = app.state::<AppState>();
+            // emit 必须在锁内：本任务与 emit_run_event 并发时，锁外 emit 会把已按 seq
+            // 入库的事件乱序发出（前端会误判丢事件、白触发一次 sync）。
+            let mut hub = state.chat_protocol().hub();
+            if let Some(run) = hub.runs.get_mut(&run_id) {
+                run.flush_scheduled = false;
+            }
+            if let Some(envelope) = hub.flush_pending_delta(&run_id) {
+                emit_protocol(&app, ChatProtocolEvent::Run(envelope));
+            }
+        })
+        .await;
     });
 }
 
-pub fn emit_run_event<R: tauri::Runtime>(app: &AppHandle<R>, run_id: &str, event: ChatRunEvent) {
+pub fn emit_run_event<R: crate::host::Runtime>(
+    app: &AppHandle<R>,
+    run_id: &str,
+    event: ChatRunEvent,
+) {
     let state = app.state::<AppState>();
     let wait_changed = event.is_terminal()
         || matches!(
@@ -2810,6 +2948,11 @@ pub fn emit_run_event<R: tauri::Runtime>(app: &AppHandle<R>, run_id: &str, event
             ChatRunEvent::SessionConsentRequested
                 | ChatRunEvent::ToolApprovalRequested { .. }
                 | ChatRunEvent::UserPromptRequested { .. }
+        )
+        || matches!(
+            &event,
+            ChatRunEvent::ToolUpdated { tool }
+                if tool.name == crate::chat::agent_presentation::STEER_TOOL_NAME
         );
     let mut schedule = false;
     {
@@ -2880,7 +3023,7 @@ pub fn emit_run_event_or_live(
             let app = app.clone();
             let conversation_id = conversation_id.to_string();
             let run_id = run_id.to_string();
-            tauri::async_runtime::spawn(async move {
+            crate::host::async_runtime::spawn(async move {
                 if let Err(error) =
                     emit_run_event_or_live_durable(&app, &conversation_id, &run_id, event).await
                 {
@@ -3310,7 +3453,7 @@ pub fn emit_hook_failed(
     }
 }
 
-pub fn finish_run<R: tauri::Runtime>(
+pub fn finish_run<R: crate::host::Runtime>(
     app: &AppHandle<R>,
     run_id: &str,
     reason: &str,
@@ -3330,6 +3473,7 @@ fn terminal_run_event(reason: &str, full: &str, conversation_revision: u64) -> C
         "done" | "completed" | "recovered" => ChatRunEvent::RunCompleted {
             full,
             conversation_revision,
+            withdrawn: None,
         },
         "cancelled" => ChatRunEvent::RunCancelled {
             full,
@@ -3343,14 +3487,14 @@ fn terminal_run_event(reason: &str, full: &str, conversation_revision: u64) -> C
     }
 }
 
-pub struct RegisteredRunGuard<R: tauri::Runtime = tauri::Wry> {
+pub struct RegisteredRunGuard<R: crate::host::Runtime = crate::host::DefaultRuntime> {
     app: AppHandle<R>,
     run_id: String,
     base_revision: u64,
     deferred: bool,
 }
 
-impl<R: tauri::Runtime> RegisteredRunGuard<R> {
+impl<R: crate::host::Runtime> RegisteredRunGuard<R> {
     pub fn new(app: &AppHandle<R>, run_id: &str, base_revision: u64) -> Self {
         Self {
             app: app.clone(),
@@ -3365,7 +3509,7 @@ impl<R: tauri::Runtime> RegisteredRunGuard<R> {
     }
 }
 
-impl<R: tauri::Runtime> Drop for RegisteredRunGuard<R> {
+impl<R: crate::host::Runtime> Drop for RegisteredRunGuard<R> {
     fn drop(&mut self) {
         let already_terminal = self
             .app
@@ -3387,7 +3531,7 @@ impl<R: tauri::Runtime> Drop for RegisteredRunGuard<R> {
     }
 }
 
-pub fn withdraw_tool_approval<R: tauri::Runtime>(app: &AppHandle<R>, interaction_id: &str) {
+pub fn withdraw_tool_approval<R: crate::host::Runtime>(app: &AppHandle<R>, interaction_id: &str) {
     let state = app.state::<AppState>();
     let mut hub = state.chat_protocol().hub();
     let event = hub.withdraw_tool_approval(interaction_id);
@@ -3401,7 +3545,11 @@ pub fn resolve_session_consent(app: &AppHandle, run_id: &str) {
         .chat_protocol()
         .hub()
         .resolve_session_consent(run_id);
-    crate::desktop_pet::resolve_interaction(app, run_id, None);
+    super::inbox::consent_resolved(app, run_id);
+    #[cfg(feature = "desktop")]
+    if let Ok(desktop) = app.desktop() {
+        crate::desktop_pet::resolve_interaction(desktop, run_id, None);
+    }
 }
 
 pub fn resolve_user_prompt(app: &AppHandle, run_id: &str, interaction_id: &str) {
@@ -3412,7 +3560,14 @@ pub fn resolve_user_prompt(app: &AppHandle, run_id: &str, interaction_id: &str) 
             emit_protocol(app, ChatProtocolEvent::Run(event));
         }
     }
-    crate::desktop_pet::resolve_interaction(app, run_id, Some(interaction_id));
+    state.chat_protocol().wait_changed.notify_waiters();
+    if let Some(queue) = app.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>() {
+        queue.on_child_question_resolved(app, interaction_id);
+    }
+    #[cfg(feature = "desktop")]
+    if let Ok(desktop) = app.desktop() {
+        crate::desktop_pet::resolve_interaction(desktop, run_id, Some(interaction_id));
+    }
 }
 
 pub fn emit_conversation_event(
@@ -3433,7 +3588,7 @@ pub fn emit_conversation_event(
     );
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_sync_state(
     app: AppHandle,
     request: ChatSyncRequest,
@@ -3445,7 +3600,7 @@ pub async fn chat_sync_state(
         ));
     }
     let sync_app = app.clone();
-    let (mut result, request) = tauri::async_runtime::spawn_blocking(move || {
+    let (mut result, request) = crate::host::async_runtime::spawn_blocking(move || {
         let result = sync_app.state::<AppState>().chat_protocol().sync(&request);
         result.map(|result| (result, request))
     })
@@ -3539,6 +3694,24 @@ mod tests {
             dispatching_message_id(&messages, "unknown").as_deref(),
             Some("second-message")
         );
+    }
+
+    #[test]
+    fn workbench_only_advertises_unresolved_interactions() {
+        let protocol = ChatProtocolState::default();
+        let mut hub = protocol.hub();
+        hub.register("conv", "run", "msg", 0).unwrap();
+        hub.push("run", ChatRunEvent::SessionConsentRequested)
+            .unwrap();
+        drop(hub);
+        assert_eq!(
+            protocol.pending_interaction_refs(),
+            vec![serde_json::json!({
+                "conversationId": "conv", "runId": "run", "interactionId": "run", "kind": "consent"
+            })]
+        );
+        protocol.hub().resolve_session_consent("run");
+        assert!(protocol.pending_interaction_refs().is_empty());
     }
 
     #[test]
@@ -3823,6 +3996,7 @@ mod tests {
             ChatRunEvent::RunCompleted {
                 full: "done".into(),
                 conversation_revision: 3,
+                withdrawn: None,
             },
         )
         .unwrap();
@@ -3846,6 +4020,7 @@ mod tests {
             ChatRunEvent::RunCompleted {
                 full: "done".into(),
                 conversation_revision: 3,
+                withdrawn: None,
             },
         )
         .unwrap();
@@ -3926,11 +4101,7 @@ mod tests {
     fn journalled_sync_restores_long_answers_and_replays_only_later_commits() {
         use super::super::stream_journal::StreamJournal;
         let dir = tempfile::tempdir().unwrap();
-        let mut context = tauri::test::mock_context(tauri::test::noop_assets());
-        context.config_mut().app.app_directories_override = Some(
-            tauri::utils::config::AppDirectoriesOverride::Root(dir.path().into()),
-        );
-        let app = tauri::test::mock_builder().build(context).unwrap();
+        let app = crate::host::AppHandle::new(dir.path().to_path_buf());
         let conversation = serde_json::from_value(serde_json::json!({
             "id":"conv_sync","title":"sync","model":"test","provider_id":"test",
             "messages":[],"created_at":1,"updated_at":1
@@ -3941,7 +4112,7 @@ mod tests {
         hub.register("conv_sync", "run", "msg_text", 1).unwrap();
         let run = hub.runs.get_mut("run").unwrap();
         let journal =
-            StreamJournal::new(app.handle(), &conversation, run.snapshot.clone(), |_| {}).unwrap();
+            StreamJournal::new(&app, &conversation, run.snapshot.clone(), |_| {}).unwrap();
         run.journal = Some(journal);
         let text = format!("开头{}结尾", "中文".repeat(100_000));
         let segment = Some(text_segment("answer"));
@@ -4155,6 +4326,7 @@ mod tests {
                 ChatRunEvent::RunCompleted {
                     full: String::new(),
                     conversation_revision: 1,
+                    withdrawn: None,
                 },
             )
             .unwrap();
@@ -4180,6 +4352,7 @@ mod tests {
             ChatRunEvent::RunCompleted {
                 full: "done".into(),
                 conversation_revision: 1,
+                withdrawn: None,
             },
         )
         .unwrap();
@@ -4573,6 +4746,7 @@ mod tests {
             ChatRunEvent::RunCompleted {
                 full: String::new(),
                 conversation_revision: 1,
+                withdrawn: None,
             },
         )
         .unwrap();
@@ -4769,6 +4943,7 @@ mod tests {
                 ChatRunEvent::RunCompleted {
                     full: String::new(),
                     conversation_revision: 1,
+                    withdrawn: None,
                 },
             )
             .unwrap();

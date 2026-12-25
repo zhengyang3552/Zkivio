@@ -1,0 +1,194 @@
+name: CI
+
+on:
+  workflow_call:
+    inputs:
+      sha:
+        description: Commit verified and built by the release workflow
+        type: string
+        required: true
+  pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'LICENSE'
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'LICENSE'
+
+permissions:
+  contents: read
+
+jobs:
+  host-core:
+    name: Standalone host core
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.sha || github.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            crates/kivio-host-core -> target
+            crates/kivio-link-server -> target
+      - name: Verify that host services run without desktop libraries
+        working-directory: crates/kivio-host-core
+        run: |
+          tree=$(cargo tree --locked --prefix none --edges normal,build)
+          if grep -E '^(tauri(-[^ ]+)?|wry|gtk|webkit2gtk) v' <<< "$tree"; then
+            echo 'Host core must compile without desktop dependencies.'
+            exit 1
+          fi
+          cargo test --locked
+      - name: Verify Link authentication, tunnels and mobile notifications
+        working-directory: crates/kivio-link-server
+        run: cargo test --locked
+
+  standalone-host:
+    name: Kivio up without a display
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.sha || github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          cache-workspace-crates: false
+      - name: Reject desktop dependencies in the server
+        working-directory: src-tauri
+        run: |
+          tree=$(cargo tree --locked --no-default-features --prefix none --edges normal,build)
+          if grep -E '^(tauri(-[^ ]+)?|wry|gtk|webkit2gtk|keyring|enigo|arboard) v' <<< "$tree"; then
+            echo 'The standalone executable must build without desktop libraries.'
+            exit 1
+          fi
+      - run: npm ci
+      - run: npm run build:host
+      - run: npx --no-install playwright install --with-deps chromium
+      - run: env -u DISPLAY -u WAYLAND_DISPLAY npm run test:host -- src-tauri/target/host/kivio --browser
+
+  frontend-tests:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.sha || github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - id: dependencies
+        run: npm ci
+      - run: npm test
+      - name: Vite and CLI bridge tests
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        run: node --test scripts/vite-watch.test.mjs scripts/pi-mcp.test.mjs scripts/dsh-bridge.test.mjs
+
+  browser-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.sha || github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npx --no-install playwright install --with-deps chromium
+      - run: npm run test:browser
+
+  quality:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.sha || github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm run models:check && node --test scripts/model-database.test.mjs
+      - run: npm run icons:check
+      - run: npm run package:check && npm run test:packaging
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          cache-workspace-crates: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: npm run build:swift
+      - run: npm run lint
+      - run: npm run architecture:check
+      - name: Commit message convention check
+        if: ${{ github.event_name == 'pull_request' }}
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: node scripts/check-engineering-invariants.mjs --commit-msg "$PR_TITLE"
+      - run: npm run typecheck
+      - run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+
+  dependency-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.sha || github.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo install cargo-audit --locked
+      - run: cargo audit --file src-tauri/Cargo.lock
+
+  rust:
+    name: Rust (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.sha || github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          cache-workspace-crates: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: npm run build:word
+      - id: sidecar
+        run: npm run build:swift
+      - name: Rust tests
+        run: |
+          cargo test --locked --config profile.dev.package.kivio.debug=1 --config profile.test.package.kivio.debug=1 --manifest-path src-tauri/Cargo.toml --lib
+          cargo test --locked --config profile.dev.package.kivio.debug=1 --config profile.test.package.kivio.debug=1 --manifest-path src-tauri/Cargo.toml --bins --tests
+      - name: Antigravity recovery across desktop restarts
+        if: ${{ !cancelled() && runner.os == 'macOS' && steps.sidecar.outcome == 'success' }}
+        shell: bash
+        run: |
+          TAURI_CONFIG="$(cat src-tauri/tauri.test.conf.json)" cargo build --locked --config profile.dev.package.kivio.debug=1 --manifest-path src-tauri/Cargo.toml --features desktop --bin kivio
+          python3 scripts/probe-antigravity-recovery.py src-tauri/target/debug/kivio
+      - name: Rust Clippy
+        if: ${{ !cancelled() && steps.sidecar.outcome == 'success' }}
+        run: cargo clippy --locked --config profile.dev.package.kivio.debug=1 --config profile.test.package.kivio.debug=1 --manifest-path src-tauri/Cargo.toml --all-targets

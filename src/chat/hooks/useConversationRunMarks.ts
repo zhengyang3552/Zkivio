@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { environmentView } from '../../api/environmentView'
 import type { ChatRunOutcome } from '../chatRunSettlement'
 import { isChatWindowViewing } from '../notificationView'
 
 export type ConversationRunMark = 'unread' | 'failed'
 
-const storageKey = 'kivio-chat-conversation-run-marks'
+const localKey = 'kivio-chat-conversation-run-marks'
 
-function loadRunMarks(): ReadonlyMap<string, ConversationRunMark> {
+function loadRunMarks(storageKey: string): ReadonlyMap<string, ConversationRunMark> {
   const marks = new Map<string, ConversationRunMark>()
   try {
     const stored: unknown = JSON.parse(localStorage.getItem(storageKey) ?? '{}')
@@ -22,7 +23,11 @@ function loadRunMarks(): ReadonlyMap<string, ConversationRunMark> {
 }
 
 export function useConversationRunMarks(viewedConversationId: string | undefined) {
-  const [marks, setMarks] = useState(loadRunMarks)
+  const [storageKey] = useState(() => {
+    const view = environmentView()
+    return view.primaryLocal ? localKey : localKey + ':' + view.environmentId
+  })
+  const [marks, setMarks] = useState(() => loadRunMarks(storageKey))
   const viewedId = useRef(viewedConversationId)
   const markRead = useCallback(() => {
     const id = viewedId.current
@@ -55,7 +60,7 @@ export function useConversationRunMarks(viewedConversationId: string | undefined
     } catch {
       // Keep the marks usable for this session.
     }
-  }, [marks])
+  }, [marks, storageKey])
 
   const recordOutcome = useCallback((id: string, outcome: ChatRunOutcome) => {
     const mark = outcome === 'error' ? 'failed'

@@ -13,6 +13,8 @@ import {
   Moon,
   Pin,
 } from 'lucide-react'
+import type { DeviceThread } from './useSidebarDevices'
+import { DeviceThreadLink, type NavigateDevice } from './SidebarDevices'
 import type { ChatProject, ChatSet, ConversationListItem } from './types'
 import { i18n, type I18n, type Lang } from '../components/i18n'
 import { AgentIcon } from '../components/AgentIcon'
@@ -140,6 +142,8 @@ type ExitingRow = {
 }
 
 interface ConversationListProps {
+  deviceThreads?: readonly DeviceThread[]
+  onNavigateDevice?: NavigateDevice
   conversations: ConversationListItem[]
   currentConversationId?: string
   generatingConversationIds?: ReadonlySet<string>
@@ -182,6 +186,8 @@ interface ConversationListProps {
 }
 
 export const ConversationList = memo(function ConversationList({
+  deviceThreads,
+  onNavigateDevice,
   conversations,
   currentConversationId,
   generatingConversationIds = new Set(),
@@ -392,7 +398,13 @@ export const ConversationList = memo(function ConversationList({
     void onArchiveConversation(conv.id)
   }
 
-  if (displayedConversations.length === 0) {
+  const timeline = useMemo(() => {
+    if (!deviceThreads?.length) return displayedConversations
+    return [...displayedConversations, ...deviceThreads].sort((a, b) =>
+      Number(!!b.pinned) - Number(!!a.pinned) || b.updated_at - a.updated_at)
+  }, [displayedConversations, deviceThreads])
+
+  if (timeline.length === 0) {
     return null
   }
 
@@ -402,7 +414,24 @@ export const ConversationList = memo(function ConversationList({
         className={cardLayout ? 'space-y-0.5 py-0.5' : compact ? 'py-0.5' : 'space-y-0.5 py-1'}
         data-reorder-scope={reorder?.scopeId}
       >
-        {displayedConversations.map((conv, index) => {
+        {timeline.map((conv, index) => {
+          const pinnedHeader = groupPinned && conv.pinned && index === 0
+          const pinnedDivider = groupPinned && !conv.pinned && index > 0
+            && Boolean(timeline[index - 1]?.pinned)
+
+          const groupMarker = pinnedHeader
+            ? <div className="px-2 pb-0.5 pt-1 text-[11px] font-medium text-neutral-400 dark:text-neutral-500">{t.chatPinnedGroup}</div>
+            : pinnedDivider
+              ? <div className="mx-2 my-1.5 h-px bg-neutral-900/[0.06]" role="separator" />
+              : null
+          if ('thread' in conv) {
+            return onNavigateDevice ? (
+              <Fragment key={conv.key}>
+                {groupMarker}
+                <DeviceThreadLink row={conv} navigate={onNavigateDevice} lang={lang} />
+              </Fragment>
+            ) : null
+          }
           const active = currentConversationId === conv.id
           const waitingKind = waitingConversations?.get(conv.id)
           const waitLabel = waitingKind ? waitingKindLabel(waitingKind, t) : undefined
@@ -485,15 +514,6 @@ export const ConversationList = memo(function ConversationList({
           const showRowTooltip = (e: React.SyntheticEvent<HTMLElement>) => {
             e.currentTarget.title = describeRow()
           }
-          const pinnedHeader = groupPinned && conv.pinned && index === 0
-          const pinnedDivider = groupPinned && !conv.pinned && index > 0
-            && Boolean(displayedConversations[index - 1]?.pinned)
-
-          const groupMarker = pinnedHeader
-            ? <div className="px-2 pb-0.5 pt-1 text-[11px] font-medium text-neutral-400 dark:text-neutral-500">{t.chatPinnedGroup}</div>
-            : pinnedDivider
-              ? <div className="mx-2 my-1.5 h-px bg-neutral-900/[0.06]" role="separator" />
-              : null
           if (isRenaming) {
             return (
             <Fragment key={conv.id}>
@@ -761,7 +781,7 @@ export const ConversationList = memo(function ConversationList({
                     data-no-drag
                     onClick={(e) => {
                       e.stopPropagation()
-                      beginArchive(conv, index)
+                      beginArchive(conv, deviceThreads?.length ? displayedConversations.indexOf(conv) : index)
                     }}
                     className="shrink-0 rounded-md p-0.5 text-neutral-400 hover:bg-neutral-900/[0.06] hover:text-neutral-700"
                     aria-label={t.chatLibArchive}

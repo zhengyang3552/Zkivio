@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react'
+import { environmentView, requireCurrentView, subscribeEnvironmentView } from '../../api/environmentView'
 import { api } from '../../api/tauri'
 import { confirmDialog } from '../../components/dialogQueue'
 import type { BotRuntimeSelection, BotsSnapshot, BotSummary } from '../../api/botContracts'
@@ -67,8 +68,9 @@ export function resolveBotInkColor(color?: string | null, mascotId?: string | nu
 }
 
 type BotLook = Pick<BotSummary, 'avatar' | 'color'>
+type ExistingLook = Pick<BotSummary, 'id' | 'name' | 'avatar'> & { color?: string }
 
-function appearanceKey({ avatar, color }: BotLook): string {
+function appearanceKey({ avatar, color }: Pick<ExistingLook, 'avatar' | 'color'>): string {
   if (avatar.kind === 'image') return 'image:' + avatar.dataUrl
   const mascot = avatar.kind === 'mascot' ? avatar.id : null
   const ink = resolveBotInkColor(color, mascot).toLowerCase().replace(/^#([a-f0-9])([a-f0-9])([a-f0-9])$/, '#$1$1$2$2$3$3')
@@ -77,7 +79,7 @@ function appearanceKey({ avatar, color }: BotLook): string {
   return `mascot:${shape}:${ink}`
 }
 
-export function botUsingLook(bots: readonly BotSummary[], look: BotLook, exceptId?: string) {
+export function botUsingLook<T extends ExistingLook>(bots: readonly T[], look: BotLook, exceptId?: string) {
   const key = appearanceKey(look)
   return bots.find(bot => bot.id !== exceptId && appearanceKey(bot) === key)
 }
@@ -93,7 +95,7 @@ function* availableMascots(occupied: Set<string>): Generator<BotLook, never> {
   }
 }
 
-export function suggestBotLook(bots: readonly BotSummary[], preferred?: BotLook): BotLook {
+export function suggestBotLook(bots: readonly ExistingLook[], preferred?: BotLook): BotLook {
   const occupied = new Set(bots.map(appearanceKey))
   if (preferred && !occupied.has(appearanceKey(preferred))) return preferred
   return availableMascots(occupied).next().value
@@ -149,12 +151,12 @@ export function botErrorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
 
-let currentSnapshot: BotsSnapshot = { bots: [] }
+// An accepted empty list and a host that has not answered yet are distinct.
+const pendingSnapshot: BotsSnapshot = { bots: [] }
+let currentSnapshot = pendingSnapshot
 // 事件订阅只注册一次
 let initialized = false
 let snapshotEpoch = 0
-// 首次快照是否已成功加载；失败后保持 false，让后续订阅能重试（不因一次失败永久不刷新）
-let snapshotReady = false
 let loadingPromise: Promise<BotsSnapshot> | null = null
 let refreshQueued = false
 const listeners = new Set<() => void>()
@@ -191,7 +193,7 @@ export function markBotActivitySeen(botId: string, seenEventId?: number) {
   if (!isTauriRuntime() || typeof api.botsMarkItemsSeen !== 'function') return
   const explicitSeen = seenEventId && seenEventId > 0 ? seenEventId : undefined
   void Promise.resolve(api.botsMarkItemsSeen(botId, explicitSeen)).catch(() => {
-    void refreshBotsSnapshot()
+    void refreshBotsSnapshot().catch(() => {})
   })
 }
 
@@ -203,6 +205,7 @@ export async function refreshBotsSnapshot(): Promise<BotsSnapshot> {
     refreshQueued = true
     return loadingPromise
   }
+  const view = environmentView()
   const runFetch = (): Promise<BotsSnapshot> => {
     refreshQueued = false
     const startEpoch = snapshotEpoch
@@ -214,8 +217,12 @@ export async function refreshBotsSnapshot(): Promise<BotsSnapshot> {
         return currentSnapshot
       })
       .finally(() => {
+        if (view !== environmentView()) return
         if (refreshQueued) {
           loadingPromise = runFetch()
+          // The original callers only await the first read. This follow-up
+          // can be cancelled independently when the user switches hosts.
+          void loadingPromise.catch(() => {})
         } else {
           loadingPromise = null
         }
@@ -228,12 +235,11 @@ export async function refreshBotsSnapshot(): Promise<BotsSnapshot> {
 
 function ensureInitialized() {
   if (!isTauriRuntime()) return
-  if (!snapshotReady) {
+  if (currentSnapshot === pendingSnapshot) {
+    const view = environmentView()
     void refreshBotsSnapshot()
-      .then(() => {
-        snapshotReady = true
-      })
       .catch((err) => {
+        if (view !== environmentView()) return
         // 首次加载失败不能静默：否则侧栏会错误地渲染成「创建第一位数字员工」
         notifyError(botErrorMessage(err))
       })
@@ -244,8 +250,9 @@ function ensureInitialized() {
     void Promise.resolve(
       api.onBotsChanged((snapshot) => {
         if (snapshot && Array.isArray(snapshot.bots)) {
-          snapshotReady = true
           setBotsSnapshotLocal(snapshot)
+        } else if (!snapshot && listeners.size) {
+          void refreshBotsSnapshot().catch(() => {})
         }
       }),
     ).catch((err) => {
@@ -268,15 +275,27 @@ function getSnapshot(): BotsSnapshot {
 
 const pendingRuntimeWrites = new Map<string, { runtime: BotRuntimeSelection; saved: Promise<void> }>()
 
+subscribeEnvironmentView(() => {
+  pendingRuntimeWrites.clear()
+  loadingPromise = null
+  refreshQueued = false
+  snapshotEpoch += 1
+  currentSnapshot = pendingSnapshot
+  emit()
+})
+
 export function usePendingBotRuntime(botId: string): BotRuntimeSelection | undefined {
   const read = () => pendingRuntimeWrites.get(botId)?.runtime
   return useSyncExternalStore(subscribe, read, read)
 }
 
 export async function saveBotRuntime(botId: string, runtime: BotRuntimeSelection) {
+  const view = environmentView()
   const previous = pendingRuntimeWrites.get(botId)
   const saved = (previous?.saved ?? Promise.resolve()).then(async () => {
+    requireCurrentView(view)
     const updated = await api.botsUpdate(botId, { runtime })
+    requireCurrentView(view)
     setBotsSnapshotLocal({
       bots: currentSnapshot.bots.map(bot => bot.id === botId ? { ...bot, runtime: updated.runtime } : bot),
     })
@@ -297,11 +316,18 @@ export function getBotsSnapshotSync(): BotsSnapshot {
   return currentSnapshot
 }
 
+export function isPendingBotsSnapshot(snapshot: BotsSnapshot): boolean {
+  return snapshot === pendingSnapshot
+}
+
 export function useBotsSnapshot(): BotsSnapshot {
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
 }
 
-export async function confirmAndDeleteBot(bot: BotSummary, zh: boolean): Promise<boolean> {
+export async function confirmAndDeleteBot(
+  bot: Pick<BotSummary, 'id' | 'name'>, zh: boolean, remove = () => api.botsDelete(bot.id) as Promise<unknown>,
+): Promise<boolean> {
+  const view = environmentView()
   const confirmed = await confirmDialog({
     message: zh
       ? `永久删除数字员工「${bot.name}」？家目录及其文件、事项和双方私聊窗口中的记录将永久删除。它的工作对话将归档，已写入工作对话的消息会随聊天保留。`
@@ -309,7 +335,8 @@ export async function confirmAndDeleteBot(bot: BotSummary, zh: boolean): Promise
     confirmLabel: zh ? '永久删除' : 'Delete permanently',
     danger: true,
   })
-  if (confirmed) await api.botsDelete(bot.id)
+  if (environmentView() !== view) return false
+  if (confirmed) await remove()
   return confirmed
 }
 

@@ -23,8 +23,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::MutexGuard;
 
+use crate::host::{AppHandle, Manager};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager};
 
 use super::storage::atomic_write;
 

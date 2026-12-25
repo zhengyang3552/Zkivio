@@ -758,16 +758,20 @@ fn serve_mock_response(mut stream: TcpStream, response: MockResponse) {
 /// memory and usage records go to a unique temp dir, so user settings/providers
 /// are never touched.
 pub(crate) fn test_app_state() -> AppState {
-    let offline_models =
-        crate::offline_models::OfflineModelManager::headless(reqwest::Client::new());
+    // MockModelServer listens on loopback. System proxies may intercept even 127.0.0.1.
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("build mock model client");
+    let offline_models = crate::offline_models::OfflineModelManager::headless(http.clone());
     AppState::base(
         Settings::default(),
         std::env::temp_dir().join(format!(
             "kivio-agent-loop-test-usage-{}",
             uuid::Uuid::new_v4()
         )),
-        reqwest::Client::new(),
-        #[cfg(target_os = "macos")]
+        http,
+        #[cfg(all(feature = "desktop", target_os = "macos"))]
         crate::macos_ocr::MacOcrClient::disabled(),
         offline_models.clone(),
         crate::rapidocr::RapidOcrClient::new(offline_models),
@@ -846,6 +850,7 @@ pub(crate) fn test_run_config<'a>(state: &'a AppState, base_url: &str) -> AgentR
             mcp_server_ids: Vec::new(),
             settings: Settings::default(),
             effective_chat_tools: ChatToolsConfig::default(),
+            bot_tools: None,
             language: "zh-CN".to_string(),
             thinking_enabled: false,
             thinking_level: None,
@@ -853,6 +858,7 @@ pub(crate) fn test_run_config<'a>(state: &'a AppState, base_url: &str) -> AgentR
             max_output_tokens: 1024,
             retry_attempts: 1,
             runtime_context: None,
+            bot_turn_context: None,
             request_projection: None,
             provider_tools_fallback_prompt: Default::default(),
             initial_cache_usage: None,
@@ -3466,6 +3472,46 @@ async fn run_loop_empty_planning_response_fails_without_executing_tools() {
     assert_eq!(server.captured_bodies().len(), 2);
     assert!(executor.events().is_empty());
     assert!(host.recorded_persists().is_empty());
+}
+
+#[tokio::test]
+async fn run_loop_thought_only_empty_planning_recovers_via_tool_free_synthesis() {
+    let thought_only_empty = || {
+        MockResponse::Sse(vec![
+            serde_json::json!({
+                "choices": [{"delta": {}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 135, "completion_tokens": 155, "total_tokens": 290}
+            })
+            .to_string(),
+            "[DONE]".into(),
+        ])
+    };
+    let server = MockModelServer::start(vec![
+        MockResponse::Sse(planning_tool_call_sse_events()),
+        thought_only_empty(),
+        thought_only_empty(),
+        final_answer_sse("基于已读取的文件内容，入口结构正常。"),
+    ]);
+    let state = test_app_state();
+    let config = test_run_config(&state, &server.base_url);
+    let host = Arc::new(TestHost::default());
+    let executor = Arc::new(RecordingExecutor::default());
+
+    let result = run_agent_loop(config, &host, &executor).await.expect(
+        "thought-only empty planning after tool calls should recover via tool-free synthesis",
+    );
+
+    assert_eq!(result.content, "基于已读取的文件内容，入口结构正常。");
+    assert!(
+        result.degraded.is_none(),
+        "successful tool-free synthesis recovery must not show an empty_response error card"
+    );
+    assert_eq!(result.tool_records.len(), 1);
+    let bodies = server.captured_bodies();
+    assert_eq!(bodies.len(), 4);
+    let synthesis_body: Value = serde_json::from_str(&bodies[3]).unwrap();
+    assert_eq!(synthesis_body["tool_choice"], "none");
+    assert!(synthesis_body.get("tools").is_none());
 }
 
 /// 内置循环的原生 follow-up：终答时信箱有下一轮消息 ⇒ 吸收终答、注入 `user_follow_up`
@@ -6936,6 +6982,89 @@ async fn truncated_text_at_output_cap_or_without_usage_does_not_retry() {
     }
 }
 
+fn truncated_reasoning_only_response(output_tokens: Option<u64>) -> MockResponse {
+    let mut frame = serde_json::json!({
+        "choices": [{
+            "delta": {"reasoning_content": "looping reasoning without visible text"},
+            "finish_reason": "length"
+        }]
+    });
+    if let Some(tokens) = output_tokens {
+        frame["usage"] = serde_json::json!({
+            "prompt_tokens": 100,
+            "completion_tokens": tokens,
+            "total_tokens": 100 + tokens
+        });
+    }
+    MockResponse::Sse(vec![frame.to_string(), "[DONE]".into()])
+}
+
+#[tokio::test]
+async fn reasoning_only_length_stop_at_output_cap_fails_once_as_output_truncated() {
+    for with_tools in [false, true] {
+        let host = Arc::new(TestHost::default());
+        let server = MockModelServer::start(vec![truncated_reasoning_only_response(Some(1024))]);
+        let state = test_app_state();
+        let mut config = test_run_config(&state, &server.base_url);
+        if !with_tools {
+            config.tools.clear();
+        }
+        let err = run_agent_loop(config, &host, &Arc::new(RecordingExecutor::default()))
+            .await
+            .expect_err("reasoning-only length stop at cap must fail");
+        assert_eq!(
+            server.captured_bodies().len(),
+            1,
+            "with_tools={with_tools} must not burn a second request on length stop"
+        );
+        assert!(
+            err.contains("hit the output token limit before producing a visible response"),
+            "with_tools={with_tools} unexpected error: {err}"
+        );
+        assert!(
+            !host.discarded_attempts.lock().unwrap().is_empty(),
+            "with_tools={with_tools} must withdraw streamed reasoning"
+        );
+    }
+}
+
+#[tokio::test]
+async fn reasoning_only_length_stop_below_output_cap_compacts_and_recovers() {
+    for with_tools in [false, true] {
+        let host = Arc::new(TestHost::default());
+        let server = MockModelServer::start(vec![
+            truncated_reasoning_only_response(Some(16)),
+            MockResponse::Sse(vec![
+                long_summary_sse("REASONING_LENGTH_SUMMARY"),
+                "[DONE]".into(),
+            ]),
+            final_answer_sse("recovered after reasoning length stop"),
+        ]);
+        let state = test_app_state();
+        let mut config = test_run_config(&state, &server.base_url);
+        if !with_tools {
+            config.tools.clear();
+        }
+        for n in 0..6 {
+            config.runtime_messages.push(serde_json::json!({
+                "role": "assistant",
+                "content": format!("historical answer {n} {}", "archived context ".repeat(2000))
+            }));
+            config.runtime_messages.push(serde_json::json!({
+                "role": "user",
+                "content": format!("historical question {n}")
+            }));
+        }
+        let result = run_agent_loop(config, &host, &Arc::new(RecordingExecutor::default()))
+            .await
+            .expect("recoverable reasoning-only length stop should compact and recover");
+        assert_eq!(result.content, "recovered after reasoning length stop");
+        assert!(result.compacted_history.is_some());
+        assert_eq!(server.captured_bodies().len(), 3);
+        assert!(!host.discarded_attempts.lock().unwrap().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn run_loop_compacted_final_preserves_responses_replay() {
     let reasoning = serde_json::json!({
@@ -7328,6 +7457,9 @@ impl<'a> ToolRoundContext<'a> {
             mcp_tool_ids: self.mcp_tool_ids,
             mcp_server_ids: self.mcp_server_ids,
             approval_policy: self.approval_policy,
+            bot_tools: None,
+            vault_environment: &[],
+            vault_redactions: None,
             interactive_host: self.interactive_host,
         }
     }

@@ -1,0 +1,436 @@
+import { createMemoryCredentialVault } from './clientStore'
+import { invokeEnvironmentRpc, type EditorSessionSource } from '../api/remoteBridge'
+import { selectEnvironmentView } from '../api/environmentView'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { EnvironmentAuthorizationService } from './authorization'
+import {
+  getServerClockOffset,
+  observeServerTime,
+  recordServerClock,
+  resetServerClocksForTest,
+  toServerClock,
+} from './clock'
+import type { ConnectionDriver, EnvironmentConnectionLease, RouteCheck, RoutePreflight } from './driver'
+import type { ConnectionCatalogEntry, PreparedConnection } from './model'
+import {
+  CLIENT_PING_FRAME,
+  IdleOnlyClientPingController,
+  openEnvironmentRpcSession,
+  SlidingWindowAckTracker,
+  type EnvironmentRpcSession,
+  type WebSocketLike,
+} from './session'
+import { EnvironmentSupervisor } from './supervisor'
+
+class MockWebSocket implements WebSocketLike {
+  readyState = 0
+  onopen: ((ev: unknown) => void) | null = null
+  onmessage: ((ev: { readonly data: unknown }) => void) | null = null
+  onclose: ((ev: { readonly code?: number; readonly reason?: string }) => void) | null = null
+  onerror: ((ev: unknown) => void) | null = null
+  readonly sent: string[] = []
+
+  open(): void {
+    this.readyState = 1
+    this.onopen?.({})
+  }
+
+  receive(frame: unknown): void {
+    this.onmessage?.({ data: typeof frame === 'string' ? frame : JSON.stringify(frame) })
+  }
+
+  send(data: string): void {
+    this.sent.push(data)
+  }
+
+  close(code = 1000, reason = ''): void {
+    this.readyState = 3
+    this.onclose?.({ code, reason })
+  }
+}
+
+describe('Freeze-Safe Idle Pings, Sliding-Window ACK, Server Clock & 3-Way Mobile Resume Race', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    resetServerClocksForTest()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('IdleOnlyClientPingController NEVER kills a socket after a frozen background timer before sending a Ping', () => {
+    let monoNow = 0
+    let pingsSent = 0
+    let timedOut = 0
+
+    const controller = new IdleOnlyClientPingController({
+      pingIntervalMs: 5_000,
+      pingTimeoutMs: 15_000,
+      now: () => monoNow,
+      sendPing: () => {
+        pingsSent += 1
+      },
+      onPingTimeout: () => {
+        timedOut += 1
+      },
+    })
+
+    controller.start()
+
+    // Simulate mobile app suspension freezing JS timers for 10 full minutes (600,000ms)
+    monoNow = 600_000
+    controller.tick()
+
+    // Must send a Ping first, NEVER immediately time out!
+    expect(pingsSent).toBe(1)
+    expect(timedOut).toBe(0)
+
+    // If server replies within probeReplyWindowMs (5,000ms), socket stays alive and resets ping state
+    monoNow = 602_000
+    controller.recordInbound()
+    monoNow = 606_000
+    controller.tick()
+    expect(timedOut).toBe(0)
+
+    // Now if another Ping is sent at 607_000 and NO reply arrives past timeout window:
+    monoNow = 607_500
+    controller.tick()
+    expect(pingsSent).toBe(2)
+    monoNow = 625_000
+    controller.tick()
+    expect(timedOut).toBe(1)
+    controller.stop()
+  })
+
+  it('SlidingWindowAckTracker batches stream chunk ACKs up to server window (capped at 16)', () => {
+    const tracker = new SlidingWindowAckTracker(32)
+    expect(tracker.getWindowSize()).toBe(16)
+
+    for (let i = 1; i <= 15; i += 1) {
+      expect(tracker.recordInboundChunk('shell-1')).toBe(0)
+    }
+    expect(tracker.recordInboundChunk('shell-1')).toBe(16)
+    expect(tracker.recordInboundChunk('shell-1')).toBe(0)
+  })
+
+  it('calibrates RTT-compensated per-environment server clock and reassembles multi-part WS frames', async () => {
+    recordServerClock('env-clock', {
+      requestedAtMs: 1_000,
+      receivedAtMs: 1_200, // clamped to [1000, 1200] -> 5100 - 1200 = +3900
+      serverTimeMs: 5_100,
+    })
+    expect(getServerClockOffset('env-clock')).toBe(3_900)
+    expect(toServerClock('env-clock', 2_000)).toBe(5_900)
+
+    observeServerTime('env-clock', 12_500, 2_500)
+    expect(getServerClockOffset('env-clock')).toBe(10_000)
+
+    const mockWs = new MockWebSocket()
+    const auth = new EnvironmentAuthorizationService({
+      vault: createMemoryCredentialVault(),
+    })
+    const prepared: PreparedConnection = {
+      environmentId: 'env-ws',
+      label: 'WS Host',
+      target: { kind: 'Direct', environmentId: 'env-ws', label: 'WS Host', connectionId: 'c1' },
+      httpBaseUrl: 'https://host.example.com',
+      socketUrl: 'wss://host.example.com/ws/v1',
+      httpAuthorization: { kind: 'Bearer', token: 'tok-1' },
+    }
+
+    const receivedFrames: Array<Record<string, unknown>> = []
+    const session = openEnvironmentRpcSession({
+      prepared,
+      auth,
+      createWebSocket: () => mockWs,
+    })
+    session.subscribeFrames((f) => receivedFrames.push(f))
+
+    session.sendFrame({ type: 'subscribe_shell', resumeFrom: 5 })
+    session.sendFrame({ type: 'subscribe_shell', resumeFrom: 10 })
+    expect(mockWs.sent).toEqual([])
+    mockWs.open()
+    expect(mockWs.sent.map(s => JSON.parse(s))).toEqual([{ type: 'subscribe_shell', resumeFrom: 10 }])
+    mockWs.receive({
+      type: 'hello',
+      protocolVersion: 1,
+      environmentId: 'env-ws',
+      ackWindow: 4,
+    })
+    const hello = await session.ready
+    expect(hello.environmentId).toBe('env-ws')
+    receivedFrames.length = 0
+
+    // Multi-part frame reassembly (`partId` + `chunk` + `final`)
+    const fullJson = JSON.stringify({ type: 'shell_event', kind: 'cursor', sequence: 42 })
+    mockWs.receive({ _tag: 'FramePart', partId: 'f-1', chunk: fullJson.slice(0, 18), final: false })
+    expect(receivedFrames).toHaveLength(0)
+    mockWs.receive({ _tag: 'FramePart', partId: 'f-1', chunk: fullJson.slice(18), final: true })
+    expect(receivedFrames).toEqual([{ type: 'shell_event', kind: 'cursor', sequence: 42 }])
+
+    // Client probe resolves on Pong
+    const probePromise = session.probe()
+    const lastSent = JSON.parse(mockWs.sent[mockWs.sent.length - 1]!) as { probeId?: string }
+    expect(CLIENT_PING_FRAME).toContain('Ping')
+    mockWs.receive({ _tag: 'Pong', probeId: lastSent.probeId })
+    await probePromise
+    session.close()
+  })
+
+  it('3-way mobile resume race: 0ms live probe win increments confirmedResumes and cancels 150ms replacement dial', async () => {
+    const entry: ConnectionCatalogEntry = {
+      target: { kind: 'Direct', environmentId: 'env-mobile', label: 'Studio', connectionId: 'c1' },
+      profile: {
+        kind: 'DirectProfile',
+        connectionId: 'c1',
+        environmentId: 'env-mobile',
+        label: 'Studio',
+        httpBaseUrl: 'https://studio.ts.net',
+        wsBaseUrl: 'wss://studio.ts.net',
+      },
+      enabled: true,
+    }
+
+    const prepared: PreparedConnection = {
+      environmentId: 'env-mobile',
+      label: 'Studio',
+      target: entry.target,
+      httpBaseUrl: 'https://studio.ts.net',
+      socketUrl: 'wss://studio.ts.net/ws/v1',
+      httpAuthorization: { kind: 'Bearer', token: 'tok' },
+    }
+
+    let probeDelayMs = 30
+    let connectCalls = 0
+
+    const makeSession = (delayGetter: () => number): EnvironmentRpcSession => ({
+      prepared,
+      ready: Promise.resolve({ protocolVersion: 1, environmentId: 'env-mobile' }),
+      closed: new Promise(() => {}),
+      getInboundFrames: () => 10,
+      isAwaitingReply: () => false,
+      updateHttpAuthorization: vi.fn(),
+      probe: vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            setTimeout(resolve, delayGetter())
+          }),
+      ),
+      sendFrame: vi.fn(),
+      subscribeFrames: () => () => {},
+      onEndpointsReported: () => () => {},
+      invokeRpc: vi.fn(async () => ({}) as never),
+      fetchAuthorized: vi.fn(async () => new Response('{}', { status: 200 })),
+      close: vi.fn(),
+    })
+
+    const liveSession = makeSession(() => probeDelayMs)
+    const replacementSession = makeSession(() => 10)
+
+    const driver: ConnectionDriver = {
+      connect: vi.fn(async (_e, reportProgress): Promise<EnvironmentConnectionLease> => {
+        connectCalls += 1
+        const chosenSession = connectCalls === 1 ? liveSession : replacementSession
+        reportProgress({ stage: 'opening', prepared, session: chosenSession })
+        return {
+          prepared,
+          session: chosenSession,
+          cleanup: vi.fn(),
+          refusedRouteIds: [],
+        }
+      }),
+      preflight: vi.fn(async (): Promise<RoutePreflight> => 'ready'),
+      checkHost: vi.fn(async (): Promise<RouteCheck> => 'answered'),
+    }
+
+    const supervisor = new EnvironmentSupervisor({ entry, driver })
+    await vi.advanceTimersByTimeAsync(5)
+    expect(supervisor.getSession()).toBe(liveSession)
+    expect(connectCalls).toBe(1)
+
+    // Case A: Live socket responds in 30ms (< 150ms replacement head-start) -> zero replacement dial!
+    const wakeupFast = supervisor.wakeup('application-active-probe')
+    await vi.advanceTimersByTimeAsync(40)
+    await wakeupFast
+    expect(connectCalls).toBe(1)
+    expect(supervisor.getSession()).toBe(liveSession)
+    expect(supervisor.getState().confirmedResumes).toBe(1)
+
+    // Case B: Half-open TCP socket hangs after sleep (probe takes 10s), replacement dials at 150ms and swaps cleanly with zero flicker!
+    probeDelayMs = 10_000
+    const wakeupFrozen = supervisor.wakeup('application-active-probe')
+    await vi.advanceTimersByTimeAsync(200)
+    await wakeupFrozen
+    expect(connectCalls).toBe(2)
+    expect(supervisor.getSession()).toBe(replacementSession)
+    expect(supervisor.getState().phase).toBe('connected')
+
+    supervisor.dispose()
+  })
+})
+
+describe('mutation receipt recovery', () => {
+  function connect(fetchImpl: typeof fetch, lookup: boolean, ws = new MockWebSocket(), handshake = true) {
+    const session = openEnvironmentRpcSession({
+      prepared: {
+        environmentId: 'env-receipts',
+        label: 'Host',
+        target: { kind: 'Direct', environmentId: 'env-receipts', label: 'Host', connectionId: 'c1' },
+        httpBaseUrl: 'https://host.example.com',
+        socketUrl: 'wss://host.example.com/ws/v1',
+        httpAuthorization: { kind: 'Bearer', token: 'tok-1' },
+        descriptor: {
+          environmentId: 'env-receipts',
+          label: 'Host',
+          serverVersion: 'test',
+          platform: { os: 'linux', arch: 'x64' },
+          capabilities: lookup ? { commandStatusLookup: true } : { commandReceipts: true },
+        },
+      },
+      auth: new EnvironmentAuthorizationService({ vault: createMemoryCredentialVault() }),
+      createWebSocket: () => ws,
+      fetchImpl,
+    })
+    ws.open()
+    if (handshake) ws.receive({ type: 'hello', protocolVersion: 1, environmentId: 'env-receipts' })
+    return session
+  }
+
+  it.each([409, 502])('never reports a lost send with lookup HTTP %i as rejected', async status => {
+    const requests: string[] = []
+    const session = connect(async (_input, init) => {
+      requests.push(JSON.parse(String(init?.body)).cmd)
+      if (requests.length === 1) throw new TypeError('response lost')
+      return Response.json({ error: 'pending' }, { status })
+    }, true)
+    try {
+      await expect(session.invokeRpc('chat_send_message', {}, { commandId: 'one' }))
+        .rejects.toMatchObject({ name: 'UnconfirmedCommandError' })
+      expect(requests).toEqual(['chat_send_message', 'kivio_command_status'])
+    } finally { session.close() }
+  })
+
+  it.each(['disconnect', 'truncated', 'gateway', 'proxy-page'])('queries the same command once after %s', async (failure) => {
+    const requests: unknown[] = []
+    const session = connect(async (_input, init) => {
+      requests.push(JSON.parse(String(init?.body)))
+      if (requests.length === 1) {
+        if (failure === 'disconnect') throw new TypeError('fetch failed')
+        if (failure === 'proxy-page') return new Response('<html>Offline</html>', { headers: { 'Content-Type': 'text/html' } })
+        if (failure === 'gateway') return new Response('', { status: 502 })
+        return new Response('{"id":', { headers: { 'Content-Type': 'application/json' } })
+      }
+      expect(new Headers(init?.headers).has('X-Kivio-Command-Id')).toBe(false)
+      return Response.json({ id: 'created' })
+    }, true)
+    const request = { cmd: 'chat_create_conversation', args: { folder: 'original' }, commandId: 'one' }
+    try {
+      await expect(session.invokeRpc(request.cmd, request.args, { commandId: 'one' })).resolves.toEqual({ id: 'created' })
+      expect(requests).toEqual([request, { cmd: 'kivio_command_status', args: request }])
+    } finally {
+      session.close()
+    }
+  })
+
+  it('never resubmits to an older server when delivery is uncertain', async () => {
+    const fetchImpl = vi.fn(async () => { throw new TypeError('network disconnected') })
+    const session = connect(fetchImpl, false)
+    try {
+      await expect(session.invokeRpc('chat_send_message', {}, { commandId: 'msg' })).rejects.toThrow('待确认')
+      expect(fetchImpl).toHaveBeenCalledTimes(1)
+    } finally {
+      session.close()
+    }
+  })
+  it('sends the resume cursor as a query and keeps authenticated calls on the selected host', async () => {
+    const fetchImpl = vi.fn(async () => Response.json({}))
+    const session = connect(fetchImpl, true)
+    try {
+      await session.fetchAuthorized('/api/v1/shell?resumeFrom=41')
+      expect(fetchImpl).toHaveBeenCalledWith('https://host.example.com/api/v1/shell?resumeFrom=41', expect.anything())
+      await expect(session.fetchAuthorized('https://different.invalid/api/v1/shell')).rejects.toThrow()
+      expect(fetchImpl).toHaveBeenCalledTimes(1)
+    } finally {
+      session.close()
+    }
+  })
+
+  it('does not dispatch after signing if the user switched away and back', async () => {
+    const fetchImpl = vi.fn(async () => Response.json({}))
+    const session = connect(fetchImpl, true)
+    const source: EditorSessionSource = {
+      getEditorOwner: () => 'env-receipts',
+      getEditorSession: () => ({
+        ...session, environmentId: 'env-receipts', httpBaseUrl: session.prepared.httpBaseUrl,
+      }),
+      waitForEditorSession: vi.fn(),
+      resolveAssetUrl: () => null,
+      subscribeEditorSession: vi.fn(),
+    }
+    selectEnvironmentView('env-receipts')
+    try {
+      const pending = invokeEnvironmentRpc(source, 'bots_update', { id: 'same' }, new AbortController().signal)
+      selectEnvironmentView('other')
+      selectEnvironmentView('env-receipts')
+      await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+      expect(fetchImpl).not.toHaveBeenCalled()
+    } finally {
+      session.close()
+      selectEnvironmentView('', true)
+    }
+  })
+
+  it('settles handshake and closure once and cannot dispatch through a retired session', async () => {
+    const fetchImpl = vi.fn(async () => Response.json({}))
+    const session = connect(fetchImpl, true, new MockWebSocket(), false)
+    const onClose = vi.fn()
+    const onFailure = vi.fn()
+    void session.closed.then(onClose)
+    void session.ready.catch(onFailure)
+    session.close()
+    session.close()
+    await Promise.resolve()
+    expect.soft(onClose).toHaveBeenCalledTimes(1)
+    expect.soft(onFailure).toHaveBeenCalledTimes(1)
+    await expect(session.invokeRpc('bots_update', {}, { commandId: 'write' })).rejects.toThrow()
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
+  it('ignores stale probe replies and never confirms a probe with a background ping', async () => {
+    const ws = new MockWebSocket()
+    const session = connect(vi.fn(), false, ws)
+    const canceled = new AbortController()
+    canceled.abort()
+    const probe = session.probe().then(() => true, () => false)
+    const [sent] = ws.sent
+    const observed = vi.fn()
+    void probe.then(observed)
+    ws.receive({ type: 'probe_ack', probeId: 'previous' })
+    ws.receive({ type: 'pong' })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect.soft(observed).not.toHaveBeenCalled()
+    ws.receive({ type: 'probe_ack', probeId: JSON.parse(sent!).probeId })
+    expect(await probe).toBe(true)
+    const aborted = session.probe(canceled.signal)
+    session.close()
+    await expect(aborted).rejects.toMatchObject({ name: 'AbortError' })
+    expect(ws.sent).toHaveLength(1)
+  })
+
+  it('acknowledges a wakeup only when its event arrives after the ancestor backfill', () => {
+    const ws = new MockWebSocket()
+    const session = connect(vi.fn(), false, ws)
+    try {
+      ws.receive({ type: 'shell_ancestor_backfill', sequence: 88, ancestors: [] })
+      expect(ws.sent).toEqual([])
+      ws.receive({ type: 'shell_event', sequence: 88 })
+      expect(ws.sent).toEqual([])
+      session.sendFrame({ type: 'shell_ack', sequence: 88 })
+      expect(ws.sent.map(s => JSON.parse(s))).toMatchObject([{ type: 'shell_ack', sequence: 88 }])
+    } finally {
+      session.close()
+    }
+  })
+})

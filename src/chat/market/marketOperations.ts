@@ -1,7 +1,8 @@
-import { listen } from '@tauri-apps/api/event'
-import { open } from '@tauri-apps/plugin-dialog'
+import { listen } from '../../api/environmentIpc'
+import { open } from '../../api/environmentDialog'
 import { isTauriRuntime } from '../../api/tauri'
-import { MARKET_CHANGED_EVENT, marketApi, marketplaceApi, type Marketplace, type MarketplacePlugin, type MarketPlugin, type MarketSnapshot } from '../../api/market'
+import { MARKET_CHANGED_EVENT, createMarketApi, marketApi, marketplaceApi, type Marketplace, type MarketplacePlugin, type MarketPlugin, type MarketSnapshot } from '../../api/market'
+import { invokeOnEnvironment } from '../../environment-runtime/public/index'
 import { packageApi, type PluginPackage } from '../../api/pluginPackages'
 import { refreshSettings } from '../../api/settingsCache'
 import { createWindowStore } from '../../utils/windowStore'
@@ -36,6 +37,9 @@ export type MarketIntent =
   | { type: 'imported'; kind: ImportKind; plugin: PluginPackage }
 
 type MarketWindowState = {
+  remoteId: string | null
+  checking: boolean
+  checkError: string
   snapshot: MarketSnapshot
   packages: PluginPackage[]
   packageError: string
@@ -56,6 +60,9 @@ function blankImport(): ImportDraft {
 
 function initialWindow(): MarketWindowState {
   return {
+    remoteId: null,
+    checking: false,
+    checkError: '',
     snapshot: EMPTY,
     packages: [],
     packageError: '',
@@ -75,13 +82,16 @@ function initialWindow(): MarketWindowState {
 export const marketWindow = createWindowStore(initialWindow())
 
 const INVENTORY_FRESH_MS = 15_000
+const REGISTRY_FRESH_MS = 15 * 60_000
+const registryFreshUntil = new Map<string | null, number>()
+let catalogApi = marketApi
 let freshUntil = 0
 let inventoryRead: Promise<void> | undefined
 let inventoryListener: Promise<() => void> | undefined
 let catalogVersion = 0
 let packageVersion = 0
 let marketVersion = 0
-/** 只在测试重置时增加。页面离开不改它，进行中的安装仍占住同一把锁。 */
+/** Changing the installation target retires pending reads. Closing the page keeps its locks. */
 let operationEpoch = 0
 const skillsListeners = new Set<() => void>()
 const intentListeners = new Set<(intent: MarketIntent) => void | Promise<void>>()
@@ -94,7 +104,7 @@ function abandoned(epoch: number) {
   return epoch !== operationEpoch
 }
 
-export function resetMarketWindow() {
+function retireInventory() {
   operationEpoch += 1
   void inventoryListener?.then(stop => stop())
   inventoryListener = undefined
@@ -103,9 +113,35 @@ export function resetMarketWindow() {
   catalogVersion += 1
   packageVersion += 1
   marketVersion += 1
+}
+
+export function resetMarketWindow() {
+  retireInventory()
+  catalogApi = marketApi
+  registryFreshUntil.clear()
   skillsListeners.clear()
   intentListeners.clear()
   marketWindow.setState(initialWindow())
+}
+
+export function marketDeviceBusy(current: MarketWindowState) {
+  return current.busyIds.size > 0 || !!current.market.busy || Object.values(current.imports).some(draft => draft.busy)
+}
+
+/** Older hosts only expose read-only catalog RPCs. */
+export function legacyMarketHost({ remoteId, snapshot }: MarketWindowState) {
+  return !!remoteId && !('registry' in snapshot) && snapshot.plugins.some(plugin => plugin.manifest.compatible === undefined)
+}
+
+/** Only public packages travel to another host. Imported sources and filesystem dialogs stay local. */
+export function selectMarketDevice(remoteId: string | null) {
+  const current = marketWindow.getSnapshot()
+  if (remoteId === current.remoteId || marketDeviceBusy(current)) return
+  retireInventory()
+  catalogApi = remoteId
+    ? createMarketApi((cmd, args) => invokeOnEnvironment<MarketSnapshot>(remoteId, cmd, args))
+    : marketApi
+  marketWindow.setState({ ...initialWindow(), remoteId, imports: current.imports, market: current.market })
 }
 
 /** 页面挂载后接收技能刷新，以及仍停在当前对话框或详情上的导航。 */
@@ -114,7 +150,7 @@ export function subscribeMarketWindow(handlers: {
   onIntent: (intent: MarketIntent) => void | Promise<void>
 }): () => void {
   skillsListeners.add(handlers.onSkills)
-  if (isTauriRuntime() && !inventoryListener) {
+  if (isTauriRuntime() && !marketWindow.getSnapshot().remoteId && !inventoryListener) {
     const epoch = operationEpoch
     inventoryListener = listen(MARKET_CHANGED_EVENT, () => {
       if (abandoned(epoch)) return
@@ -211,8 +247,39 @@ export function bumpImportPicker(kind: ImportKind) {
 }
 
 export function ensureMarketInventory() {
-  if (inventoryRead || (inventoryListener && performance.now() < freshUntil)) return
-  void refreshMarketInventory()
+  const epoch = operationEpoch
+  const local = inventoryRead ?? (inventoryListener && performance.now() < freshUntil ? Promise.resolve() : refreshMarketInventory())
+  void local.then(() => {
+    if (!abandoned(epoch)) void checkMarketUpdates()
+  })
+}
+
+/** Read cached inventory first. A failed background request never replaces it or raises a modal. */
+export function checkMarketUpdates(manual = false) {
+  const state = marketWindow.getSnapshot()
+  const { remoteId, checking } = state
+  if (!isTauriRuntime() || checking || legacyMarketHost(state) || (!manual && performance.now() < (registryFreshUntil.get(remoteId) ?? 0))) return
+  const epoch = operationEpoch
+  return marketWindow.run(flight(epoch, 'registry'), async () => {
+    if (abandoned(epoch)) return
+    marketWindow.setState(s => ({ ...s, checking: true, checkError: '' }))
+    try {
+      const before = catalogVersion
+      const next = await catalogApi.refresh()
+      if (abandoned(epoch)) return
+      // A concurrent install may already have returned more recent local state.
+      if (before !== catalogVersion) await (inventoryRead ?? refreshMarketInventory())
+      else applySnapshot(epoch, next)
+      if (!abandoned(epoch)) registryFreshUntil.set(remoteId, performance.now() + REGISTRY_FRESH_MS)
+    } catch (error) {
+      if (abandoned(epoch)) return
+      registryFreshUntil.set(remoteId, performance.now() + 60_000)
+      marketWindow.setState(s => ({ ...s, checkError: actionMessage(error) }))
+      if (manual && !remoteId) await refreshMarketInventory()
+    } finally {
+      if (!abandoned(epoch)) marketWindow.setState(s => ({ ...s, checking: false }))
+    }
+  })
 }
 
 export function refreshMarketInventory(): Promise<void> {
@@ -236,7 +303,8 @@ async function readInventory() {
   const packagesToken = ++packageVersion
   const marketsToken = ++marketVersion
   marketWindow.setState(s => s.loading ? s : { ...s, loading: true })
-  const packagesTask = packageApi.list().then(
+  const remote = marketWindow.getSnapshot().remoteId
+  const packagesTask = remote ? undefined : packageApi.list().then(
     (next) => {
       if (abandoned(epoch) || packagesToken !== packageVersion) return
       marketWindow.setState(s => ({ ...s, packages: next, packageError: '' }))
@@ -246,7 +314,7 @@ async function readInventory() {
       marketWindow.setState(s => ({ ...s, packageError: String(error) }))
     },
   )
-  const marketsTask = marketplaceApi.list().then(
+  const marketsTask = remote ? undefined : marketplaceApi.list().then(
     (next) => {
       if (abandoned(epoch) || marketsToken !== marketVersion) return
       marketWindow.setState(s => ({ ...s, markets: next, marketError: '' }))
@@ -257,7 +325,7 @@ async function readInventory() {
     },
   )
   try {
-    const next = await marketApi.snapshot()
+    const next = await catalogApi.snapshot()
     if (!abandoned(epoch) && catalog === catalogVersion) marketWindow.setState(s => ({ ...s, snapshot: next, loadError: '', loading: false }))
   } catch (error) {
     if (!abandoned(epoch) && catalog === catalogVersion) marketWindow.setState(s => ({ ...s, loadError: String(error), loading: false }))
@@ -307,17 +375,17 @@ function runGuarded(id: string, body: (epoch: number) => Promise<void>) {
   })
 }
 
-export function runCatalogPlugin(plugin: MarketPlugin) {
+export function runCatalogPlugin(plugin: MarketPlugin, action: ReturnType<typeof pluginAction> | 'update' = pluginAction(plugin)) {
   const id = plugin.manifest.id
-  const action = pluginAction(plugin)
   return runGuarded(id, async (epoch) => {
-    if (action === 'install' || action === 'repair') {
-      if (!applySnapshot(epoch, await marketApi.install(id))) return
+    if (action === 'update' || action === 'install' || action === 'repair') {
+      if (plugin.manifest.compatible === false || (action === 'update' && !plugin.local?.updateAvailable)) return
+      if (!applySnapshot(epoch, await catalogApi.install(id))) return
       notifySkills()
       return
     }
     if (action === 'enable-use') {
-      if (!applySnapshot(epoch, await marketApi.setEnabled(id, true))) return
+      if (!applySnapshot(epoch, await catalogApi.setEnabled(id, true))) return
       notifySkills()
     }
     if (abandoned(epoch)) return
@@ -327,14 +395,14 @@ export function runCatalogPlugin(plugin: MarketPlugin) {
 
 export function runSetEnabled(id: string, enabled: boolean) {
   return runGuarded(id, async (epoch) => {
-    if (!applySnapshot(epoch, await marketApi.setEnabled(id, enabled))) return
+    if (!applySnapshot(epoch, await catalogApi.setEnabled(id, enabled))) return
     notifySkills()
   })
 }
 
 export function runUninstall(id: string) {
   return runGuarded(id, async (epoch) => {
-    if (!applySnapshot(epoch, await marketApi.uninstall(id))) return
+    if (!applySnapshot(epoch, await catalogApi.uninstall(id))) return
     notifySkills()
   })
 }

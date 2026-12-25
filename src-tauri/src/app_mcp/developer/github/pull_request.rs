@@ -522,7 +522,7 @@ fn check_head(args: &Value, head: &str, required: bool) -> Result<(), String> {
     }
 }
 
-async fn check_runs(cwd: &Path, repo: &Repository, head: &str) -> Result<Value, String> {
+pub(super) async fn check_runs(cwd: &Path, repo: &Repository, head: &str) -> Result<Value, String> {
     repo.api(
         cwd,
         "GET",
@@ -532,7 +532,7 @@ async fn check_runs(cwd: &Path, repo: &Repository, head: &str) -> Result<Value, 
     .await
 }
 
-fn action_run(repo: &Repository, url: &str) -> Option<u64> {
+pub(super) fn action_run(repo: &Repository, url: &str) -> Option<u64> {
     let parsed = url::Url::parse(url).ok()?;
     let parts = super::github_url_parts(&parsed)?;
     match parts.as_slice() {

@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core'
+import { invoke } from './environmentIpc'
 import type { MediaDeleteResult, MediaJob, MediaRequest } from '../generated/mediaStation'
 export type { MediaJob, MediaRequest, MediaKind } from '../generated/mediaStation'
 

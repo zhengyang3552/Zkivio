@@ -1,7 +1,7 @@
 import { FolderIcon as FolderOpen } from '../components/FileIcon'
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode, type CSSProperties } from 'react'
 import { Download, ExternalLink, Link2, Plus, RefreshCw, Search, Terminal, Trash2, X } from 'lucide-react'
-import { open } from '@tauri-apps/plugin-dialog'
+import { open } from '../api/environmentDialog'
 import { ChatMarkdown } from './ChatMarkdown'
 import {
   api,

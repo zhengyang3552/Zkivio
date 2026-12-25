@@ -4,10 +4,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::host::{AppHandle, Manager};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Manager};
+#[cfg(feature = "desktop")]
 use tauri_plugin_shell::ShellExt;
 
 use crate::mcp::types::McpToolCallResult;
@@ -254,12 +255,12 @@ pub fn l1_prompt_block(app: &AppHandle) -> Result<Option<String>, String> {
     l1_prompt_block_at(&memory_dir(app)?)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn chat_memory_get(app: AppHandle) -> Result<ChatMemoryState, String> {
     read_all(&app)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn chat_memory_save(
     app: AppHandle,
     layer: String,
@@ -274,12 +275,14 @@ pub(crate) fn chat_memory_save(
     )
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 #[allow(deprecated)]
 pub(crate) fn chat_memory_open_folder(app: AppHandle) -> Result<serde_json::Value, String> {
     let dir = memory_dir(&app)?;
     let dir_str = dir.display().to_string();
-    app.shell()
+    app.desktop()?
+        .shell()
         .open(dir_str.clone(), None)
         .map_err(|e| e.to_string())?;
     Ok(serde_json::json!({

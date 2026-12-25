@@ -1,8 +1,26 @@
+// @vitest-environment jsdom
 import { describe, expect, it } from 'vitest'
-import { lastRuntimeForAgentFromStore, parseLastAgentRuntime } from './lastAgentRuntime'
+import { selectEnvironmentView } from '../api/environmentView'
+import { lastRuntimeForAgentFromStore, parseLastAgentRuntime, loadLastAgentRuntime, saveLastAgentRuntime, LAST_AGENT_RUNTIME_KEY } from './lastAgentRuntime'
 import { BUILTIN_AGENT_RUNTIME, CHAT_AGENT_RUNTIME } from './api'
 
 describe('parseLastAgentRuntime', () => {
+  it('keeps CLI choices separate even when both hosts expose the same agent', () => {
+    try {
+      saveLastAgentRuntime({ kind: 'external', externalAgentId: 'codex', externalModel: 'local-model' })
+      selectEnvironmentView('studio')
+      expect(loadLastAgentRuntime()).toBeNull()
+      saveLastAgentRuntime({ kind: 'external', externalAgentId: 'codex', externalModel: 'remote-model' })
+      expect(loadLastAgentRuntime()).toMatchObject({ externalModel: 'remote-model' })
+      selectEnvironmentView('laptop', true)
+      expect(loadLastAgentRuntime()).toMatchObject({ externalModel: 'local-model' })
+    } finally {
+      selectEnvironmentView('', true)
+      localStorage.removeItem(LAST_AGENT_RUNTIME_KEY)
+      localStorage.removeItem(LAST_AGENT_RUNTIME_KEY + ':studio')
+    }
+  })
+
   it('认 builtin / chat', () => {
     expect(parseLastAgentRuntime({ kind: 'builtin' })).toEqual(BUILTIN_AGENT_RUNTIME)
     expect(parseLastAgentRuntime({ kind: 'chat' })).toEqual(CHAT_AGENT_RUNTIME)

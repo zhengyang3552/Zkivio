@@ -1,3 +1,4 @@
+import { executionPreferenceKey } from '../api/environmentView'
 /**
  * 记住用户在顶栏最后一次选的聊天模型，作为新会话/空会话草稿。
  * 以聊天界面的选择为准，不再单独设「Chat 默认模型」。仅前端偏好，存 localStorage。
@@ -13,7 +14,7 @@ export type ChatModelBinding = {
 export function loadLastModel(): ChatModelBinding | null {
   try {
     if (typeof window === 'undefined') return null
-    const raw = window.localStorage.getItem(LAST_MODEL_KEY)
+    const raw = window.localStorage.getItem(executionPreferenceKey(LAST_MODEL_KEY))
     if (!raw) return null
     const value = JSON.parse(raw) as Partial<ChatModelBinding>
     if (
@@ -33,7 +34,7 @@ export function loadLastModel(): ChatModelBinding | null {
 export function saveLastModel(providerId: string, model: string): void {
   try {
     if (typeof window === 'undefined' || !providerId) return
-    window.localStorage.setItem(LAST_MODEL_KEY, JSON.stringify({ providerId, model }))
+    window.localStorage.setItem(executionPreferenceKey(LAST_MODEL_KEY), JSON.stringify({ providerId, model }))
   } catch {
     /* ignore */
   }

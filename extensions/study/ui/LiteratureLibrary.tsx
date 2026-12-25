@@ -1,7 +1,7 @@
 import { FolderIcon as Folder } from '../../sdk/ui'
 import { ErrorNotice, FileIcon, OperationNotice } from '../../sdk/ui'
 import { memo, Fragment, useEffect, useMemo, useRef, useState, type ReactNode, type PointerEvent, type CSSProperties, type MouseEvent } from 'react'
-import { open, save } from '@tauri-apps/plugin-dialog'
+import { open, save } from '../../../src/api/environmentDialog'
 import { BookOpen, FolderPlus, Import, Plus, Search, Star, Trash2, X, ArrowUpDown, RotateCcw, Tag, ChevronRight, ChevronDown, Pencil, MoreHorizontal, SlidersHorizontal, Settings2 } from 'lucide-react'
 import { loadReadingPdf } from './pdfDocument'
 import { StudyIcon } from '../../sdk/ui'

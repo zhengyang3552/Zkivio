@@ -1,21 +1,26 @@
 pub(crate) mod chat_archive;
 pub mod webdav;
 
-#[tauri::command]
-pub(crate) async fn export_chat_backup(app: tauri::AppHandle, path: String) -> Result<(), String> {
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub(crate) async fn export_chat_backup(
+    app: crate::host::AppHandle,
+    path: String,
+) -> Result<(), String> {
     crate::chat::repository::repository(&app)
         .export_chat_backup(&app, path.into())
         .await
         .map_err(crate::chat::repository::repository_error)
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub(crate) async fn restore_chat_backup(
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
     path: String,
     download_id: Option<String>,
 ) -> Result<(), String> {
-    use tauri::Manager;
+    use crate::host::Manager;
+    let desktop = app.desktop()?;
     let _barrier = crate::chat::repository::repository(&app)
         .acquire_backup_barrier()
         .await;
@@ -31,14 +36,14 @@ pub(crate) async fn restore_chat_backup(
     let download = download_id
         .map(|id| webdav::take_download(&id))
         .transpose()?;
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         // Keep the source alive through extraction, then remove it before restart.
         let _download = download;
         chat_archive::prepare(&root, Path::new(&path))
     })
     .await
     .map_err(|e| e.to_string())??;
-    app.restart();
+    desktop.restart();
 }
 
 use std::io::{Read, Write};

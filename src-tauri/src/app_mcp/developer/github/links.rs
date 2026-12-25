@@ -23,6 +23,8 @@ pub(crate) struct LinkedPullRequest {
     pub title: String,
     pub url: String,
     pub watching: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ci: Option<watch::CiStatus>,
 }
 
 fn links_path(state_dir: &Path, conversation: &str, repository: &str) -> PathBuf {
@@ -74,6 +76,7 @@ pub(in crate::app_mcp::developer) fn pull_requests_for_dock(
             title: item["title"].as_str().unwrap_or_default().to_owned(),
             url: repository_url(repository, PULLS, number),
             watching: watching.contains(&number),
+            ci: None,
         })
         .collect())
 }

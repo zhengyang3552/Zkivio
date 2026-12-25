@@ -41,6 +41,7 @@ Use a path dependency from your own project. Adjust the SDK path to your checkou
 | Cargo feature | Scope |
 | --- | --- |
 | Default (empty) | Session, hooks, tools, four providers, context management and snapshots |
+| `coding` | File operations, search, diffs and foreground process execution for authorized hosts |
 | `skills` | Filesystem discovery and read-only activation; no additional feature dependencies |
 | `mcp` | rmcp transports and process dependencies for stdio and Streamable HTTP tools |
 
@@ -151,6 +152,16 @@ Each activation reads the selected file again, applies optional arguments and re
 Hosts with adapted Markdown sources can supply a discovery reader and `SkillBodyReader`. Kivio uses these seams for plugin metadata, body variables and live plugin availability while retaining its existing resource cache and approval flow.
 
 For a complete executable setup, use [the independent Skill consumer](../../tests/fixtures/agent-sdk-consumer/tests/skills.rs): `cargo test --locked --manifest-path tests/fixtures/agent-sdk-consumer/Cargo.toml --test skills`.
+
+## Run a programming task
+
+Enable `coding` to reuse the desktop host's file editing and foreground execution code without Tauri. Enabling this feature does not register or authorize any tool.
+
+- Implement `coding::files::FileWorkspace` to resolve and authorize explicit read and write paths, choose display names, and exclude private paths from traversal. The file functions are synchronous. Run them on a blocking thread for large projects.
+- Pass an approved Tokio command, working directory, optional deadline, output policy and stream filter to `coding::shell::run_foreground`. The caller owns the executable, arguments, environment and permissions. This function does not sandbox the process. Dropping the running future triggers process-group cleanup.
+- `OutputPolicy::Inline` keeps a bounded prefix per stream without creating logs. `KeepLargeLog` retains a private log for oversized output. Supply a filter for any possible secrets before choosing either mode.
+
+Run `cargo test --locked --manifest-path tests/fixtures/agent-sdk-consumer/Cargo.toml --test coding` from the repository root. The fixture runs a failing Rust test, finds and edits the call site, reruns the test, saves the session and rejects an unauthorized edit after reopening.
 
 ## Connect MCP tools
 

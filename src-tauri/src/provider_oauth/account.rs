@@ -41,9 +41,9 @@ fn identity(access: &Value, refresh: &Value) -> AccountIdentity {
         account_id,
     }
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn provider_oauth_account(
-    state: tauri::State<'_, AppState>,
+    state: crate::host::State<'_, AppState>,
     provider: ModelProvider,
 ) -> Result<AccountIdentity, String> {
     let auth = provider

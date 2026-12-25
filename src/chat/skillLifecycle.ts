@@ -1,5 +1,5 @@
 import { homeDir } from '@tauri-apps/api/path'
-import { open } from '@tauri-apps/plugin-dialog'
+import { open } from '../api/environmentDialog'
 import { api, isTauriRuntime, type Settings, type SkillMeta } from '../api/tauri'
 import { updateSettingsCached } from '../api/settingsCache'
 import { confirmDialog } from '../components/dialogQueue'

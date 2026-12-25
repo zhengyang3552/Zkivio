@@ -42,6 +42,10 @@ import { isMac } from './platform'
 import { ProjectIcon } from './ProjectIcon'
 import { HighlightText } from './searchHighlight'
 import { dayBucket, dayBucketLabel, formatCompactAge, shortModelName } from './sessionLibrary/format'
+import { useDeviceSearch } from './useDeviceSearch'
+import type { DeviceDirectory } from './DeviceWorkbenchData'
+import type { NavigateDevice } from './SidebarDevices'
+import { MachineGlyph } from '../components/DeviceGlyph'
 import type { ConversationSelectionScope } from './Sidebar'
 import { SwapTitle } from './SwapTitle'
 import type { ChatProject, ChatSet, ConversationListItem, ConversationSearchHit, ConversationSearchScope } from './types'
@@ -81,6 +85,7 @@ interface ScopePill {
 }
 
 type SelectableSearchItem =
+  | { kind: 'device'; key: string; host: DeviceDirectory; id: string; title: string; snippet?: string }
   | {
       kind: 'bot'
       key: string
@@ -207,6 +212,8 @@ function FooterKeyCap({ children }: { children: React.ReactNode }) {
 }
 
 export interface ConversationSearchDialogProps {
+  devices?: readonly DeviceDirectory[]
+  onNavigateDevice?: NavigateDevice
   conversations: readonly ConversationListItem[]
   currentConversationId?: string
   generatingConversationIds?: ReadonlySet<string>
@@ -230,6 +237,8 @@ export interface ConversationSearchDialogProps {
 }
 
 export function ConversationSearchDialog({
+  devices = [],
+  onNavigateDevice,
   conversations,
   currentConversationId,
   generatingConversationIds = NO_GENERATING_CONVERSATIONS,
@@ -363,6 +372,8 @@ export function ConversationSearchDialog({
     }
   }, [backendScope, normalizedQuery, searchAttempt])
 
+  const otherResults = useDeviceSearch(onNavigateDevice ? devices : [], normalizedQuery, scope, searchAttempt)
+  const incomplete = otherResults.filter(result => result.status !== 'ready')
   const currentBackendResult = backendResult?.query === normalizedQuery
     && backendResult.scope === backendScope
     && backendResult.attempt === searchAttempt
@@ -565,6 +576,17 @@ export function ConversationSearchDialog({
           outSelectable.push(item)
         }
       }
+      for (const { host, hits } of otherResults) {
+        if (!hits.length) continue
+        outEntries.push({ kind: 'section', key: 'device:' + host.environmentId, label: host.label, count: hits.length })
+        for (const hit of hits) {
+          const item: SelectableSearchItem = {
+            kind: 'device', key: 'host:' + encodeURIComponent(JSON.stringify([host.environmentId, hit.id])), host, ...hit,
+          }
+          outEntries.push(item)
+          if (host.online) outSelectable.push(item)
+        }
+      }
       return { entries: outEntries, selectableItems: outSelectable }
     }
 
@@ -622,7 +644,7 @@ export function ConversationSearchDialog({
     }
 
     return { entries: outEntries, selectableItems: outSelectable }
-  }, [isConversationActive, matchingBots, mergedConversations, normalizedQuery, scope, t])
+  }, [isConversationActive, matchingBots, mergedConversations, normalizedQuery, otherResults, scope, t])
 
   const activeIndex = useMemo(() => {
     if (selectableItems.length === 0) return -1
@@ -682,13 +704,17 @@ export function ConversationSearchDialog({
   const activateItem = useCallback(
     (item: SelectableSearchItem | undefined, inPopout = false) => {
       if (!item) return
-      if (item.kind === 'conversation') {
+      if (item.kind === 'device') {
+        if (!item.host.online) return
+        onClose()
+        onNavigateDevice?.({ kind: 'conversation', environmentId: item.host.environmentId, id: item.id })
+      } else if (item.kind === 'conversation') {
         selectConversationItem(item.conversation, inPopout)
       } else {
         void activateBotItem(item.bot, item.homeConversation)
       }
     },
-    [activateBotItem, selectConversationItem],
+    [activateBotItem, selectConversationItem, onClose, onNavigateDevice],
   )
 
   const cycleScope = useCallback(
@@ -957,6 +983,16 @@ export function ConversationSearchDialog({
           </div>
         )}
 
+        {incomplete.length > 0 && (
+          <div role="status" className="flex flex-wrap items-center gap-2 px-4 py-1 text-xs text-muted-foreground">
+            {incomplete.map(({ host, status }) => <span key={host.environmentId}>{host.label} · {
+              status === 'offline' ? t.chatSearchOffline : status === 'failed' ? t.chatSearchIncomplete : t.chatSearchRunning
+            }</span>)}
+            {incomplete.some(r => r.status === 'failed') && (
+              <Button size="sm" variant="ghost" onClick={() => setSearchAttempt(n => n + 1)}>{t.chatRetry}</Button>
+            )}
+          </div>
+        )}
         {/* Result List */}
         <div
           id="kv-conversation-search-listbox"
@@ -966,7 +1002,7 @@ export function ConversationSearchDialog({
           onPointerMove={handleListPointerMove}
           className="custom-scrollbar min-h-0 flex-1 overflow-y-auto px-2 py-2"
         >
-          {selectableItems.length > 0 ? (
+          {entries.length > 0 ? (
             entries.map((entry) => {
               if (entry.kind === 'section') {
                 return (
@@ -989,6 +1025,22 @@ export function ConversationSearchDialog({
 
               const isSelected = activeItem?.key === entry.key
               const shortcutIdx = shortcutIndexByKey.get(entry.key)
+
+              if (entry.kind === 'device') {
+                return (
+                  <div key={entry.key} id={`kv-search-opt-${entry.key}`} data-search-key={entry.key}
+                    role="option" aria-selected={isSelected} aria-disabled={!entry.host.online}
+                    onClick={() => activateItem(entry)}
+                    className={`flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm ${entry.host.online ? 'cursor-pointer hover:bg-muted/60' : 'opacity-60'} ${isSelected ? 'bg-muted' : ''}`}>
+                    <MachineGlyph machine={entry.host.machine} />
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate">{entry.title}</div>
+                      {entry.snippet && <div className="truncate text-xs text-muted-foreground">{entry.snippet}</div>}
+                    </div>
+                    <span className="truncate text-xs text-muted-foreground">{entry.host.label}</span>
+                  </div>
+                )
+              }
 
               if (entry.kind === 'bot') {
                 const { bot, homeConversation } = entry

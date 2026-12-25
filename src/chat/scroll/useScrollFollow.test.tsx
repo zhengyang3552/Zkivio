@@ -188,6 +188,19 @@ describe('useScrollFollow scroll source timing', () => {
     window.getSelection()!.removeAllRanges()
   })
 
+  it('ignores nested scrollers and detects a native upward scroll without a wheel event', () => {
+    const viewport = mount()
+    viewport.scrollTop = 500
+    fireEvent.scroll(viewport)
+    viewport.scrollTop = 200
+    fireEvent.scroll(viewport.firstElementChild!)
+    expect(screen.getByTestId('following')).toHaveTextContent('true')
+    expect(viewport.scrollTop).toBe(200)
+    fireEvent.scroll(viewport)
+    expect(screen.getByTestId('following')).toHaveTextContent('false')
+    expect(screen.getByTestId('show-jump-button')).toHaveTextContent('true')
+  })
+
   it('classifies an ordinary wheel-up as user detach', () => {
     const viewport = mount()
 

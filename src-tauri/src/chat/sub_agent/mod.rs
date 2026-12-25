@@ -1,5 +1,5 @@
 //! OMP-style subagents (ADR-0007, docs/prd/omp-subagents-plan.md).
-//! Behaviour follows oh-my-pi commit 5dec65e; see each module for its source.
+//! Behaviour tracks upstream oh-my-pi (baseline 5dec65e + 2026-12 updates); see ADR-0007.
 //! Identity, run, job, call aggregate and delivery states remain separate.
 
 use serde_json::Value;
@@ -63,7 +63,7 @@ pub(crate) fn session_input(message: RuntimeMessage) -> SessionInput {
 }
 
 pub async fn collect_for_main(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     root: &str,
     run: &str,
     history: &[RuntimeMessage],
@@ -75,7 +75,7 @@ pub async fn collect_for_main(
 
 /// Context handed to `task` / `wait` handlers, dispatched before workspace resolution.
 pub struct SubAgentCallCtx<'a> {
-    pub app: &'a tauri::AppHandle,
+    pub app: &'a crate::host::AppHandle,
     pub state: &'a crate::state::AppState,
     pub native_ctx: &'a crate::mcp::registry::NativeToolContext<'a>,
     pub arguments: &'a Value,
@@ -109,6 +109,10 @@ impl SubAgentManager {
     /// Parent conversation stopped: cancel every job it owns; agents stay registered.
     pub fn stop_conversation(&self, root: &str) {
         self.jobs.cancel_root(root);
+    }
+
+    pub(crate) fn stop_reserved_turn(&self, root: &str, reservation_id: &str) {
+        self.jobs.cancel_jobs(root, Some(reservation_id));
     }
 
     /// Close spawn admission while retaining child identities for cleanup retries.
@@ -171,6 +175,24 @@ impl SubAgentManager {
             state.epoch = state.epoch.wrapping_add(1);
             state.interrupted = true;
             action()
+        })
+    }
+
+    /// Conditional user stops must not interrupt a newer turn or wake its children.
+    pub(crate) fn interrupt_matching_turn<R>(
+        &self,
+        root: &str,
+        cancel: impl FnOnce() -> bool,
+        capture: impl FnOnce() -> R,
+    ) -> Option<R> {
+        self.with_interruption(root, |state| {
+            if !cancel() {
+                return None;
+            }
+            state.epoch = state.epoch.wrapping_add(1);
+            state.interrupted = true;
+            self.stop_conversation(root);
+            Some(capture())
         })
     }
 

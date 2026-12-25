@@ -3,12 +3,17 @@ import { ErrorNotice } from '../../components/AppNotice'
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { ArrowLeft, ChevronRight, ExternalLink, GitBranch, Loader2, MoreHorizontal, Plus, RefreshCw, Settings2 } from 'lucide-react'
 import { api, isTauriRuntime } from '../../api/tauri'
+import { isRemoteWebSession } from '../../api/remoteBridge'
+import { environmentView } from '../../api/environmentView'
+import { useEnvironmentRuntimeSnapshot } from '../../environment-runtime/public/index'
+import { MachineGlyph } from '../../components/DeviceGlyph'
+import { deviceLabels } from '../../components/deviceLabels'
 import type { Marketplace, MarketplacePlugin, MarketPlugin } from '../../api/market'
 import type { PluginPackage } from '../../api/pluginPackages'
 import { Button, IconButton } from '../../components/Button'
 import { confirmDialog } from '../../components/dialogQueue'
 import { useLang } from '../../components/i18n'
-import { SearchInput, Toggle } from '../../settings/public/controls'
+import { SearchInput, Select, Toggle } from '../../settings/public/controls'
 import { DefaultPluginIcon } from '../../settings/public/icons'
 import { useWindowStore } from '../../utils/windowStore'
 import { AddMenuButton, CenterHeader } from './PluginCenterParts'
@@ -17,8 +22,11 @@ import { MarketplaceDialog } from './MarketplaceDialog'
 import { claudeMarketplaceIcon, marketDetailHash, marketHash, marketPluginIdFromHash, pluginAction } from './marketModel'
 import { PluginContents } from './PluginContents'
 import {
+  checkMarketUpdates,
   ensureMarketInventory,
   entryKey,
+  legacyMarketHost,
+  marketDeviceBusy,
   marketWindow,
   packageKey,
   refreshMarketInventory,
@@ -28,6 +36,7 @@ import {
   runSetEnabled,
   runTogglePackage,
   runUninstall,
+  selectMarketDevice,
   subscribeMarketWindow,
   type ImportKind,
   type MarketIntent,
@@ -38,6 +47,8 @@ import './market.css'
 const viewState = { query: '', scroll: 0 }
 /** 分组折叠时露出的条目数（两列各三行）。 */
 const SECTION_PREVIEW = 6
+const CONTRIBUTION_GUIDE = 'https://github.com/kivio-app/kivio-plugins'
+type Scope = 'public' | 'official' | 'community' | 'personal'
 
 export type MarketPageProps = {
   heading?: ReactNode
@@ -65,9 +76,33 @@ export function MarketPage({ onUse, onSkillsChanged, heading, selectedId, onSele
   const zh = useLang() === 'zh'
   const text = (cn: string, en: string) => (zh ? cn : en)
   const [state] = useWindowStore(marketWindow)
-  const { snapshot, packages, packageError, markets, marketError, loading, loadError, busyIds, actionError } = state
+  const { snapshot, packages, packageError, markets, marketError, loading, loadError, busyIds, actionError, remoteId, checking, checkError } = state
   const [marketDialog, setMarketDialog] = useState<'add' | 'manage' | null>(null)
-  const [scope, setScope] = useState<'public' | 'personal'>('public')
+  const [scope, setScope] = useState<Scope>('public')
+  const readOnly = legacyMarketHost(state)
+  const runtime = useEnvironmentRuntimeSnapshot()
+  const devices = runtime.entries.filter(entry => entry.enabled)
+  const deviceName = deviceLabels(devices)
+  const primaryId = runtime.primaryLocalEnvironmentId
+  const targetId = remoteId ?? primaryId
+  const target = devices.find(entry => entry.target.environmentId === targetId)
+  const targetLabel = target ? deviceName(target) : remoteId ?? text('本机', 'This device')
+  const showDevice = devices.length > 1 || !!remoteId
+  const targetMatchesChat = () => targetId ? targetId === environmentView().environmentId : !isRemoteWebSession()
+  const scopes: Scope[] = ['public', 'official', 'community']
+  if (!remoteId) scopes.push('personal')
+  const scopeLabels = { public: text('公开', 'Public'), official: text('官方', 'Official'), community: text('社区', 'Community'), personal: text('个人', 'Personal') }
+  const contribute = () => void api.openExternal(CONTRIBUTION_GUIDE)
+  const refreshLocal = scope === 'personal' || readOnly
+  const registryStatus = () => {
+    if (readOnly) return text('旧版设备 · 只读', 'Older host · Read only')
+    if (checking) return text('正在检查更新…', 'Checking for updates…')
+    if (checkError) return snapshot.plugins.length
+      ? text('检查失败 · 使用本地目录', 'Check failed · Local catalog')
+      : text('检查失败', 'Check failed')
+    if (!snapshot.registry) return text('内置目录', 'Bundled catalog')
+    return text(`市场版本 #${snapshot.registry.sequence}`, `Catalog #${snapshot.registry.sequence}`)
+  }
   const [importKind, setImportKind] = useState<ImportKind | null>(null)
   const [query, setQuery] = useState(viewState.query)
   const [hashSelected, setHashSelected] = useState(marketPluginIdFromHash)
@@ -82,11 +117,11 @@ export function MarketPage({ onUse, onSkillsChanged, heading, selectedId, onSele
     }
     window.location.hash = id ? marketDetailHash(id) : marketHash()
   }
-  const surface = useRef({ marketDialog, importKind, onUse, onSkillsChanged, controlledSelection, selected, onSelectId })
-  surface.current = { marketDialog, importKind, onUse, onSkillsChanged, controlledSelection, selected, onSelectId }
+  const surface = useRef({ marketDialog, importKind, onUse, onSkillsChanged, controlledSelection, selected, onSelectId, targetMatchesChat })
+  surface.current = { marketDialog, importKind, onUse, onSkillsChanged, controlledSelection, selected, onSelectId, targetMatchesChat }
 
   useEffect(() => {
-    const onSkills = () => { surface.current.onSkillsChanged() }
+    const onSkills = () => { if (surface.current.targetMatchesChat()) surface.current.onSkillsChanged() }
     const onIntent = (intent: MarketIntent): void | Promise<void> => {
       const current = surface.current
       const activeId = () => (current.controlledSelection ? current.selected : marketPluginIdFromHash())
@@ -126,19 +161,24 @@ export function MarketPage({ onUse, onSkillsChanged, heading, selectedId, onSele
         navigateTo(null)
         return
       }
-      if (intent.type === 'use-plugin' && activeId() === intent.plugin.manifest.id) {
+      if (intent.type === 'use-plugin' && current.targetMatchesChat() && activeId() === intent.plugin.manifest.id) {
         return current.onUse(intent.plugin)
       }
     }
     return subscribeMarketWindow({ onSkills, onIntent })
-  }, [])
+  }, [remoteId])
 
   useEffect(() => {
+    // A web view has no embedded host. Bind its initial target once, never follow editor navigation.
+    if (isRemoteWebSession() && !remoteId) {
+      selectMarketDevice(environmentView().environmentId || runtime.defaultEnvironmentId)
+      return
+    }
     ensureMarketInventory()
     if (!isTauriRuntime()) return
     window.addEventListener('focus', ensureMarketInventory)
     return () => window.removeEventListener('focus', ensureMarketInventory)
-  }, [])
+  }, [remoteId, runtime.defaultEnvironmentId])
 
   useEffect(() => {
     if (controlledSelection) return
@@ -148,10 +188,13 @@ export function MarketPage({ onUse, onSkillsChanged, heading, selectedId, onSele
   }, [controlledSelection])
   useEffect(() => { viewState.query = query }, [query])
   useEffect(() => {
-    if (!selected && scroller.current) scroller.current.scrollTop = viewState.scroll
+    if (scroller.current) scroller.current.scrollTop = selected ? 0 : viewState.scroll
   }, [selected])
 
   const matches = (plugin: MarketPlugin) => {
+    if (scope === 'community' || scope === 'official') {
+      if ((plugin.manifest.channel ?? 'official') !== scope) return false
+    }
     const q = query.trim().toLowerCase()
     return !q || `${plugin.manifest.name} ${plugin.manifest.summary}`.toLowerCase().includes(q)
   }
@@ -173,9 +216,12 @@ export function MarketPage({ onUse, onSkillsChanged, heading, selectedId, onSele
     for (const [id, items] of buckets) ordered.push({ id, name: id === 'other' ? text('其他', 'Other') : id, items })
     return ordered
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [snapshot, query, zh])
+  }, [snapshot, query, zh, scope])
 
   const chosen = snapshot.plugins.find((p) => p.manifest.id === selected)
+  // Web links can reference a newer release than the device's cached catalog.
+  // Personal imports and third-party entries use namespaced keys.
+  const canRetryCatalog = selected && !selected.includes(':') && !readOnly && isTauriRuntime()
   const chosenPackage = packages.find(p => packageKey(p) === selected)
   const bundledPackageIds = new Set(snapshot.plugins.flatMap(p => p.local?.packageId ? [p.local.packageId] : []))
   const ownPackages = packages.filter(p => !bundledPackageIds.has(p.id))
@@ -202,12 +248,23 @@ export function MarketPage({ onUse, onSkillsChanged, heading, selectedId, onSele
 
   const primaryButton = (plugin: MarketPlugin, variant: 'default' | 'primary' = 'default') => {
     const busy = busyIds.has(plugin.manifest.id)
+    if (plugin.local?.status === 'ready' && !targetMatchesChat()) return null
+    if (plugin.local?.status !== 'ready' && plugin.manifest.compatible === false) return null
     return (
       <Button variant={variant} size="sm" disabled={busy} onClick={() => void runCatalogPlugin(plugin)}>
         {busy && <Loader2 size={14} className="animate-spin" />}
         {actionLabel(pluginAction(plugin))}
       </Button>
     )
+  }
+
+  const updateButton = (plugin: MarketPlugin) => {
+    const busy = busyIds.has(plugin.manifest.id)
+    if (!plugin.local?.updateAvailable || plugin.local.status !== 'ready' || plugin.manifest.compatible === false) return null
+    return <Button size="sm" disabled={busy} title={plugin.manifest.version} onClick={() => void runCatalogPlugin(plugin, 'update')}>
+      {busy && <Loader2 size={14} className="animate-spin" />}
+      {text('更新', 'Update')}
+    </Button>
   }
 
   const statusText = (plugin: MarketPlugin) => {
@@ -256,14 +313,27 @@ export function MarketPage({ onUse, onSkillsChanged, heading, selectedId, onSele
     const ok = await confirmDialog({
       title: text('卸载插件', 'Uninstall plugin'),
       message: text(
-        `卸载「${plugin.manifest.name}」？市场安装的 Skill 会被移除，你自己的文件和外部 CLI 不受影响。`,
-        `Uninstall "${plugin.manifest.name}"? Market-installed skills are removed; your own files and external CLIs are kept.`,
+        `从「${targetLabel}」卸载「${plugin.manifest.name}」？市场安装的 Skill 会被移除，你自己的文件和外部 CLI 不受影响。`,
+        `Uninstall "${plugin.manifest.name}" from "${targetLabel}"? Market-installed skills are removed; your own files and external CLIs are kept.`,
       ),
       confirmLabel: text('卸载', 'Uninstall'),
       danger: true,
     })
-    if (ok) void runUninstall(plugin.manifest.id)
+    if (ok && marketWindow.getSnapshot().remoteId === remoteId) void runUninstall(plugin.manifest.id)
   }
+
+  const sourceUrl = snapshot.registry && chosen
+    ? `${CONTRIBUTION_GUIDE}/tree/${snapshot.registry.commit}/plugins/${chosen.manifest.details ? 'bundled/' : ''}${chosen.manifest.id}`
+    : null
+  const sourceInfo = chosen && <>
+    <dt>{text('来源', 'Source')}</dt><dd>{scopeLabels[chosen.manifest.channel ?? 'official']}</dd>
+    {sourceUrl && <>
+      <dt>{text('源码', 'Source code')}</dt>
+      <dd><Button variant="ghost" size="sm" onClick={() => void api.openExternal(sourceUrl)}>GitHub <ExternalLink size={13} /></Button></dd>
+    </>}
+    {chosen.local?.installedVersion && chosen.local.installedVersion !== chosen.manifest.version && <><dt>{text('已安装版本', 'Installed version')}</dt><dd>{chosen.local.installedVersion}</dd></>}
+    {chosen.manifest.minHostVersion && <><dt>{text('最低要求', 'Requires')}</dt><dd>Kivio {chosen.manifest.minHostVersion}</dd></>}
+  </>
 
   const detail = chosen && (
     <div className="kv-market-detail">
@@ -273,12 +343,13 @@ export function MarketPage({ onUse, onSkillsChanged, heading, selectedId, onSele
         </button>
         <span>/</span>
         <span>{chosen.manifest.name}</span>
+        {showDevice && <span className="kv-market-device-label"><MachineGlyph machine={target?.machine} />{targetLabel}</span>}
       </nav>
       <div className="kv-market-detail-hero">
         <PluginIcon plugin={chosen} size="lg" />
         <header className="kv-market-detail-head">
           <h1>{chosen.manifest.name}</h1>
-          <div className="kv-market-detail-actions">
+          {!readOnly && <div className="kv-market-detail-actions">
             {chosen.local?.status === 'ready' && (
               <label className="kv-market-load">
                 <span>{chosen.local.enabled ? text('已加载', 'Loaded') : text('未加载', 'Not loaded')}</span>
@@ -291,17 +362,26 @@ export function MarketPage({ onUse, onSkillsChanged, heading, selectedId, onSele
               </label>
             )}
             {chosen.local && <Button size="sm" disabled={busyIds.has(chosen.manifest.id)} onClick={() => void uninstall(chosen)}>{text('卸载', 'Uninstall')}</Button>}
+            {updateButton(chosen)}
             {primaryButton(chosen, 'primary')}
-          </div>
+          </div>}
         </header>
         <p className="kv-market-summary">{chosen.manifest.summary}</p>
       </div>
-      {chosen.local?.status === 'failed' && (
+      {readOnly && <p className="kv-market-warning">{text(`请更新「${targetLabel}」上的 Kivio 以管理插件。`, `Update Kivio on ${targetLabel} to manage plugins.`)}</p>}
+      {chosen.manifest.compatible === false && <p className="kv-market-warning">
+        {text(`此版本需要 Kivio ${chosen.manifest.minHostVersion} 或更高版本。请更新「${targetLabel}」上的 Kivio。`,
+          `This version requires Kivio ${chosen.manifest.minHostVersion} or later. Update Kivio on ${targetLabel}.`)}
+      </p>}
+      {chosen.manifest.channel === 'community' && <p className="kv-market-warning">
+        {text('社区插件首次安装后默认停用。启用前请核对下列能力，Hook 脚本和本地 MCP 可在目标设备上运行。', 'Community plugins start disabled. Review capabilities before enabling. Hooks and local MCP servers can run on the target device.')}
+      </p>}
+      {chosen.local?.status === 'failed' && !readOnly && chosen.manifest.compatible !== false && (
         <p className="kv-market-warning">{text('插件组件缺失，点击“重新配置”修复。', 'Some components are missing. Use Repair to restore them.')}</p>
       )}
 
-      {chosen.manifest.details ? <PluginContents bundledDetails={chosen.manifest.details} version={chosen.manifest.revision}
-        information={<><dt>{text('示例', 'Example')}</dt><dd>{chosen.manifest.inputHint}</dd></>} /> : <>
+      {chosen.manifest.details ? <PluginContents bundledDetails={chosen.manifest.details} version={chosen.manifest.version ?? chosen.manifest.details.version ?? chosen.manifest.revision}
+        information={<>{sourceInfo}<dt>{text('示例', 'Example')}</dt><dd>{chosen.manifest.inputHint}</dd></>} /> : <>
       <section className="kv-market-block">
         <h2>{text('技能', 'Skills')} <small>{1 + chosen.manifest.skillIds.length}</small></h2>
         {chosen.manifest.skillIds.map((skill) => (
@@ -329,10 +409,11 @@ export function MarketPage({ onUse, onSkillsChanged, heading, selectedId, onSele
       <section className="kv-market-block">
         <h2>{text('信息', 'Information')}</h2>
         <dl className="kv-market-info">
+          {sourceInfo}
           <dt>{text('示例', 'Example')}</dt><dd>{chosen.manifest.inputHint}</dd>
           <dt>{text('类别', 'Category')}</dt>
           <dd>{chosen.manifest.categoryIds.map((id) => snapshot.categories.find((c) => c.id === id)?.name ?? id).join(' · ')}</dd>
-          <dt>{text('版本', 'Version')}</dt><dd className="kv-market-mono">{chosen.manifest.revision.slice(0, 10)}</dd>
+          <dt>{text('版本', 'Version')}</dt><dd className="kv-market-mono">{chosen.manifest.version ?? chosen.manifest.revision.slice(0, 10)}</dd>
           {chosen.manifest.repository && <>
             <dt>{text('网站', 'Website')}</dt>
             <dd>
@@ -426,8 +507,17 @@ export function MarketPage({ onUse, onSkillsChanged, heading, selectedId, onSele
         {selected ? (
           packageDetail || catalogDetail || detail || (
             <div className="kv-market-empty">
-              <p>{loading ? text('正在读取插件…', 'Loading plugin…') : text('找不到这个插件', 'Plugin not found')}</p>
-              <Button size="sm" onClick={() => { selectPlugin(null) }}>{text('返回插件', 'Back to plugins')}</Button>
+              <p role="status">{loading || (canRetryCatalog && checking)
+                ? text('正在读取插件…', 'Loading plugin…')
+                : canRetryCatalog && checkError
+                  ? text('未能更新插件目录，请检查网络后重试。', 'Could not update the catalog. Check your connection and try again.')
+                  : text('找不到这个插件', 'Plugin not found')}</p>
+              <div className="flex flex-wrap justify-center gap-2">
+                <Button size="sm" onClick={() => { selectPlugin(null) }}>{text('返回插件', 'Back to plugins')}</Button>
+                {canRetryCatalog && <Button size="sm" disabled={loading || checking} onClick={() => void checkMarketUpdates(true)}>
+                  {text('检查更新', 'Check for updates')}
+                </Button>}
+              </div>
             </div>
           )
         ) : (
@@ -437,15 +527,21 @@ export function MarketPage({ onUse, onSkillsChanged, heading, selectedId, onSele
               actions={<>
                 <SearchInput value={query} onChange={setQuery} clearLabel={text('清除搜索', 'Clear search')}
                   placeholder={text('搜索插件', 'Search plugins')} aria-label={text('搜索插件', 'Search plugins')} />
-                <IconButton size="md" variant="ghost" label={text('刷新', 'Refresh')} disabled={loading} onClick={() => void refreshMarketInventory()}>
-                  <RefreshCw size={16} className={loading ? 'animate-spin' : ''} />
+                <IconButton size="md" variant="ghost"
+                  label={refreshLocal ? text('刷新', 'Refresh') : text('检查更新', 'Check for updates')}
+                  disabled={loading || checking || !isTauriRuntime()}
+                  onClick={() => void (refreshLocal ? refreshMarketInventory() : checkMarketUpdates(true))}>
+                  <RefreshCw size={16} className={loading || checking ? 'animate-spin' : ''} />
                 </IconButton>
-                <IconButton size="md" variant="ghost" label={text('管理插件市场', 'Manage marketplaces')} disabled={!isTauriRuntime()} onClick={() => setMarketDialog('manage')}><Settings2 size={16} /></IconButton>
-                <AddMenuButton label={text('添加', 'Add')} disabled={!isTauriRuntime()} items={[
-                  { key: 'marketplace', label: text('添加插件市场', 'Add marketplace'), icon: <Plus size={16} />, onSelect: () => setMarketDialog('add') },
-                  { key: 'local', label: text('从本地目录导入', 'Import from a folder'), icon: <FolderOpen open size={16} />, onSelect: () => setImportKind('local') },
-                  { key: 'git', label: text('从 Git 仓库导入', 'Import from Git'), icon: <GitBranch size={16} />, onSelect: () => setImportKind('git') },
-                ]} />
+                {!remoteId && <>
+                  <IconButton size="md" variant="ghost" label={text('管理插件市场', 'Manage marketplaces')} disabled={!isTauriRuntime()} onClick={() => setMarketDialog('manage')}><Settings2 size={16} /></IconButton>
+                  <AddMenuButton label={text('添加', 'Add')} disabled={!isTauriRuntime()} items={[
+                    { key: 'marketplace', label: text('添加插件市场', 'Add marketplace'), icon: <Plus size={16} />, onSelect: () => setMarketDialog('add') },
+                    { key: 'local', label: text('从本地目录导入', 'Import from a folder'), icon: <FolderOpen open size={16} />, onSelect: () => setImportKind('local') },
+                    { key: 'git', label: text('从 Git 仓库导入', 'Import from Git'), icon: <GitBranch size={16} />, onSelect: () => setImportKind('git') },
+                    { key: 'contribute', label: text('贡献插件', 'Contribute a plugin'), icon: <ExternalLink size={16} />, onSelect: contribute },
+                  ]} />
+                </>}
               </>}
             />
 
@@ -457,6 +553,8 @@ export function MarketPage({ onUse, onSkillsChanged, heading, selectedId, onSele
                   <button type="button" key={plugin.manifest.id} className="kv-market-installed-item" title={plugin.manifest.name} aria-label={plugin.manifest.name}
                     onClick={() => { selectPlugin(plugin.manifest.id) }}>
                     <PluginIcon plugin={plugin} /><span>{plugin.manifest.name}</span>
+                    {plugin.local?.updateAvailable && plugin.manifest.compatible !== false &&
+                      <RefreshCw className="shrink-0" size={12} aria-label={text('有可用更新', 'Update available')} />}
                   </button>
                 ))}
                 {ownPackages.map(plugin => (
@@ -467,17 +565,34 @@ export function MarketPage({ onUse, onSkillsChanged, heading, selectedId, onSele
               </section>
             )}
 
-            <div className="kv-market-scope" role="tablist" aria-label={text('插件范围', 'Plugin scope')} data-tauri-drag-region="false">
-              {(['public', 'personal'] as const).map((value, index) => <button type="button" role="tab" key={value}
-                id={`market-tab-${value}`} aria-controls="market-list" aria-selected={scope === value} tabIndex={scope === value ? 0 : -1}
-                onClick={() => setScope(value)} onKeyDown={e => {
-                  if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End') {
-                    e.preventDefault()
-                    const next = e.key === 'Home' ? 'public' : e.key === 'End' ? 'personal' : index === 0 ? 'personal' : 'public'
-                    setScope(next)
-                    document.getElementById(`market-tab-${next}`)?.focus()
-                  }
-                }}>{value === 'public' ? text('公开', 'Public') : text('个人', 'Personal')}</button>)}
+            <div className="kv-market-filters">
+              <div className="kv-market-scope" role="tablist" aria-label={text('插件范围', 'Plugin scope')} data-tauri-drag-region="false">
+                {scopes.map((value, index) => <button type="button" role="tab" key={value}
+                  id={`market-tab-${value}`} aria-controls="market-list" aria-selected={scope === value} tabIndex={scope === value ? 0 : -1}
+                  onClick={() => setScope(value)} onKeyDown={e => {
+                    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End') {
+                      e.preventDefault()
+                      const next = e.key === 'Home' ? 'public' : e.key === 'End' ? scopes[scopes.length - 1]
+                        : scopes[(index + (e.key === 'ArrowRight' ? 1 : -1) + scopes.length) % scopes.length]
+                      setScope(next)
+                      document.getElementById(`market-tab-${next}`)?.focus()
+                    }
+                  }}>{scopeLabels[value]}</button>)}
+              </div>
+              {showDevice && <div className="max-w-48"><Select
+                size="sm" ariaLabel={text('插件安装设备', 'Plugin device')}
+                value={targetId ?? ''} triggerIcon={<MachineGlyph machine={target?.machine} />} triggerLabel={targetLabel}
+                options={devices.map(entry => ({ value: entry.target.environmentId, label: deviceName(entry) }))}
+                disabled={marketDeviceBusy(state)}
+                onChange={id => {
+                  if (scope === 'personal') setScope('public')
+                  selectMarketDevice(id === primaryId && !isRemoteWebSession() ? null : id)
+                }}
+              /></div>}
+              {scope !== 'personal' && isTauriRuntime() && <span className="kv-market-registry kv-market-muted" aria-live="polite"
+                title={checkError || snapshot.registry?.publishedAt}>
+                {registryStatus()}
+              </span>}
             </div>
 
             {!isTauriRuntime() && <p className="kv-market-muted mb-4">{text('浏览器预览 · 请在 Kivio 桌面端安装和使用插件。', 'Browser preview · Install and use plugins in the Kivio desktop app.')}</p>}
@@ -513,14 +628,22 @@ export function MarketPage({ onUse, onSkillsChanged, heading, selectedId, onSele
               <div className="kv-market-empty">
                 <span className="kv-market-empty-icon" aria-hidden="true"><DefaultPluginIcon size={22} strokeWidth={1.75} /></span>
                 <p>{query.trim() ? text('没有找到相关插件', 'No matching plugins') : text('暂无插件', 'No plugins yet')}</p>
+                {scope === 'community' && !query.trim() && <Button size="sm" onClick={contribute}>
+                  {text('贡献插件', 'Contribute a plugin')} <ExternalLink size={14} />
+                </Button>}
                 {query.trim() && <Button size="sm" onClick={() => setQuery('')}>{text('查看全部', 'Show all')}</Button>}
               </div>
             ) : sections.map((section) => renderSection(section.id, section.name, section.items.map((plugin) => {
               const open = () => { selectPlugin(plugin.manifest.id) }
               const status = statusText(plugin)
               return marketRow(plugin.manifest.id, <PluginIcon plugin={plugin} />, plugin.manifest.name, plugin.manifest.summary, open, <>
-                {status && <span className="kv-market-status">{status}</span>}
-                {plugin.local?.status === 'ready' ? moreButton(plugin.manifest.name, open)
+                {plugin.manifest.channel === 'community' && scope === 'public' && <span className="kv-market-status">{scopeLabels.community}</span>}
+                {status && !plugin.local?.updateAvailable && <span className="kv-market-status">{status}</span>}
+                {readOnly ? moreButton(plugin.manifest.name, open)
+                  : plugin.manifest.compatible === false ? <Button size="sm" onClick={open}>{text('版本要求', 'Requirements')}</Button>
+                  : plugin.local?.status === 'ready' && plugin.local.updateAvailable ? updateButton(plugin)
+                  : plugin.local?.status === 'ready' ? moreButton(plugin.manifest.name, open)
+                  : plugin.manifest.channel === 'community' ? <Button size="sm" onClick={open}>{text('查看', 'Details')}</Button>
                   : pluginAction(plugin) === 'install' ? installButton(busyIds.has(plugin.manifest.id), () => void runCatalogPlugin(plugin))
                   : primaryButton(plugin)}
               </>)

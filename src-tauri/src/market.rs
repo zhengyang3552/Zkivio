@@ -1,4 +1,4 @@
-//! 插件市场：内置清单（`resources/plugins/catalog.json`）里的插件由市场直接安装。
+//! 插件市场：优先使用经签名验证的官方目录，离线首次启动回退到安装包中的清单。
 //!
 //! 新目录的 `bundled` 条目使用原生 Kivio 包，配置与业务 Skills 随包安装，
 //! 组件、命名空间和启停由 `plugins::packages` 统一管理，不绑定主 Skill。
@@ -13,7 +13,9 @@
 //! 安装状态记在 `{app_data}/market/<id>-state.json`；“加载”开关通过
 //! `chatTools.disabledSkillIds` 让这些 Skill 在对话中可见或隐藏。
 mod official;
+mod registry;
 
+use crate::host::{AppHandle, Emitter, Manager, State};
 use crate::state::AppState;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -21,9 +23,9 @@ use std::{
     fs,
     io::Cursor,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
-use tauri::{AppHandle, Emitter, Manager, State};
 
 /// 市场状态变化通知；前端据此刷新本地安装状态。
 const CHANGED_EVENT: &str = "kivio-market-changed";
@@ -31,6 +33,10 @@ const CHANGED_EVENT: &str = "kivio-market-changed";
 #[derive(Clone)]
 struct BuiltIn {
     id: String,
+    channel: String,
+    version: String,
+    min_host_version: String,
+    compatible: bool,
     name: String,
     skill_id: String,
     summary: String,
@@ -50,11 +56,13 @@ struct BuiltIn {
     skip: Vec<String>,
     preset_plugin_id: Option<String>,
     bundled: Option<PathBuf>,
+    registry_source: Option<String>,
     details: Option<crate::plugins::packages::details::Details>,
     official: Option<official::Package>,
 }
 
 struct Catalog {
+    registry: Option<registry::Release>,
     categories: Vec<(String, String)>,
     plugins: Vec<BuiltIn>,
 }
@@ -76,6 +84,9 @@ struct CatalogCategory {
 #[serde(rename_all = "camelCase")]
 struct CatalogPlugin {
     id: String,
+    channel: Option<String>,
+    version: Option<String>,
+    min_host_version: Option<String>,
     name: String,
     #[serde(default)]
     skill_id: String,
@@ -141,12 +152,18 @@ fn catalog_text(dir: &Path, relative: &str) -> Result<String, String> {
 }
 
 fn load_catalog_from(dir: &Path) -> Result<Catalog, String> {
+    load_catalog(dir, None)
+}
+
+fn load_catalog(dir: &Path, registry: Option<registry::Release>) -> Result<Catalog, String> {
     let file: CatalogFile = serde_json::from_str(&catalog_text(dir, "catalog.json")?)
         .map_err(|e| format!("插件目录无效：{e}"))?;
     let mut plugins = Vec::new();
+    let mut ids = std::collections::HashSet::new();
     for plugin in file.plugins {
         let needs_download = !plugin.skills.is_empty() || plugin.unpack == "root";
         if !id_ok(&plugin.id)
+            || !ids.insert(plugin.id.clone())
             || (plugin.unpack != "skills" && plugin.unpack != "root")
             || (needs_download && plugin.repository.is_empty())
             || plugin
@@ -155,6 +172,9 @@ fn load_catalog_from(dir: &Path) -> Result<Catalog, String> {
                 .is_some_and(|id| id != plugin.id || crate::plugins::catalog_plugin(id).is_none())
         {
             return Err(format!("插件目录条目无效：{}", plugin.id));
+        }
+        if registry.is_some() {
+            registry::validate_entry(&plugin)?;
         }
         let bundled = plugin
             .bundled
@@ -190,13 +210,31 @@ fn load_catalog_from(dir: &Path) -> Result<Catalog, String> {
                 ));
             }
         }
+        let version = plugin
+            .version
+            .or_else(|| details.as_ref().and_then(|d| d.version.clone()))
+            .unwrap_or_else(|| "1.0.0".into());
+        let min_host_version = plugin.min_host_version.unwrap_or_else(|| "0.0.0".into());
+        let compatible =
+            registry::version(env!("CARGO_PKG_VERSION"))? >= registry::version(&min_host_version)?;
+        if details
+            .as_ref()
+            .is_some_and(|d| d.version.as_ref() != Some(&version))
+        {
+            return Err(format!("插件目录与包版本不匹配：{}", plugin.id));
+        }
         plugins.push(BuiltIn {
+            version,
+            min_host_version,
+            compatible,
+            channel: plugin.channel.unwrap_or_else(|| "official".into()),
             setup: if bundled.is_some() {
                 String::new()
             } else {
                 catalog_text(dir, &plugin.setup)?
             },
             bundled,
+            registry_source: registry.as_ref().map(|release| release.source(&plugin.id)),
             details,
             official: plugin.official,
             entry: plugin
@@ -223,7 +261,11 @@ fn load_catalog_from(dir: &Path) -> Result<Catalog, String> {
             preset_plugin_id: plugin.preset_plugin_id,
         });
     }
+    if plugins.is_empty() {
+        return Err("插件目录为空".into());
+    }
     Ok(Catalog {
+        registry,
         categories: file
             .categories
             .into_iter()
@@ -247,8 +289,13 @@ fn resources_dir(app: &AppHandle) -> PathBuf {
         .unwrap_or_else(source_resources_dir)
 }
 
-fn load_market_catalog(app: &AppHandle) -> Result<Catalog, String> {
-    load_catalog_from(&resources_dir(app))
+fn load_market_catalog(app: &AppHandle) -> Result<Arc<Catalog>, String> {
+    match registry::cached(&root()?) {
+        Ok(Some(catalog)) => return Ok(catalog),
+        Ok(None) => {}
+        Err(error) => eprintln!("本地插件目录不可用，使用内置目录：{error}"),
+    }
+    load_catalog_from(&resources_dir(app)).map(Arc::new)
 }
 
 // ---------------------------------------------------------------------------
@@ -296,11 +343,10 @@ fn skills_root() -> Result<PathBuf, String> {
 
 fn built_in_ready(item: &BuiltIn, state: &BuiltInState) -> bool {
     if item.bundled.is_some() {
-        return state.revision.as_deref() == Some(item.revision.as_str())
-            && crate::plugins::packages::list()
-                .ok()
-                .and_then(|packages| bundled_installed(item, state, &packages).ok().flatten())
-                .is_some_and(|package| bundled_complete(item, &package));
+        return crate::plugins::packages::list()
+            .ok()
+            .and_then(|packages| bundled_installed(item, state, &packages).ok().flatten())
+            .is_some_and(|package| bundled_ready(item, state, &package));
     }
     let skills_ready = skills_root().is_ok_and(|root| built_in_ready_at(item, state, &root));
     let command_ready = if item.command.is_some() {
@@ -447,6 +493,10 @@ fn built_in_manifest(item: &BuiltIn, installed_id: Option<&str>) -> Value {
     }
     json!({
         "id": item.id,
+        "version": item.version,
+        "channel": item.channel,
+        "minHostVersion": item.min_host_version,
+        "compatible": item.compatible,
         "name": item.name,
         "summary": item.summary,
         "categoryIds": item.category_ids,
@@ -488,7 +538,20 @@ fn built_in_local(
     let skills_enabled = built_in_skill_ids(item)
         .iter()
         .all(|id| !disabled_skill_ids.contains(id));
+    let installed_version = if item.bundled.is_some() {
+        state.revision.as_deref()
+    } else {
+        state.revision.as_ref().map(|_| item.version.as_str())
+    };
+    let update_available = installed_version.is_some_and(|version| {
+        registry::version(version)
+            .ok()
+            .zip(registry::version(&item.version).ok())
+            .is_some_and(|(installed, current)| installed < current)
+    });
     Some(json!({
+        "installedVersion": installed_version,
+        "updateAvailable": update_available,
         "status": if installed { "ready" } else { "failed" },
         "enabled": installed && skills_enabled && preset_active && package_enabled,
         "packageId": if item.bundled.is_some() { state.plugin_id.as_deref() } else { None },
@@ -499,14 +562,15 @@ fn built_in_local(
 fn snapshot_of(catalog: &Catalog, disabled_skill_ids: &[String]) -> Value {
     let packages = crate::plugins::packages::list().unwrap_or_default();
     json!({
+        "registry": catalog.registry,
         "categories": catalog.categories.iter()
             .map(|(id, name)| json!({ "id": id, "name": name }))
             .collect::<Vec<_>>(),
         "plugins": catalog.plugins.iter().map(|item| {
             let state = built_in_state(item);
             let installed = if item.bundled.is_some() {
-                state.revision.as_deref() == Some(item.revision.as_str())
-                    && bundled_installed(item, &state, &packages).ok().flatten().is_some_and(|package| bundled_complete(item, &package))
+                bundled_installed(item, &state, &packages).ok().flatten()
+                    .is_some_and(|package| bundled_ready(item, &state, &package))
             } else { built_in_ready(item, &state) };
             json!({
                 "manifest": built_in_manifest(item, if installed { state.plugin_id.as_deref() } else { None }),
@@ -740,6 +804,23 @@ fn bundled_installed(
     Ok(package)
 }
 
+// A newer listing describes the candidate package, not the components in an older installed copy.
+fn bundled_ready(
+    item: &BuiltIn,
+    state: &BuiltInState,
+    package: &crate::plugins::packages::Package,
+) -> bool {
+    if state.revision != package.version || package.version.is_none() {
+        return false;
+    }
+    if state.revision.as_ref() == Some(&item.version) {
+        return bundled_complete(item, package);
+    }
+    package.name == item.id
+        && package.diagnostics.is_empty()
+        && package.components.get("skills").is_some_and(|n| *n > 0)
+}
+
 fn bundled_complete(item: &BuiltIn, package: &crate::plugins::packages::Package) -> bool {
     let Some(details) = &item.details else {
         return false;
@@ -774,28 +855,27 @@ async fn install_bundled(app: &AppHandle, item: &BuiltIn) -> Result<(), String> 
     };
     let previous = built_in_state(item);
     let old = bundled_installed(item, &previous, &crate::plugins::packages::list()?)?;
+    if let Some(version) = old.as_ref().and_then(|p| p.version.as_deref()) {
+        if registry::version(version)? > registry::version(&item.version)? {
+            return Err("已安装版本高于当前目录版本，不会自动降级".into());
+        }
+    }
     if old.as_ref().is_some_and(|p| bundled_complete(item, p))
         && previous.revision.as_deref() == Some(&item.revision)
     {
-        let package = old.as_ref().unwrap();
-        if !package.enabled {
-            plugin_packages_set_enabled(
-                app.clone(),
-                app.state::<AppState>(),
-                package.id.clone(),
-                true,
-            )
-            .await?;
-        }
         return Ok(());
     }
     let source = item.bundled.as_ref().ok_or("缺少内置插件包")?;
-    let new = import_catalog_package(source, |content, data| async move {
-        if let Some(official) = &item.official {
-            official.prepare(&item.repository, &content, &data).await?;
-        }
-        Ok(())
-    })
+    let new = import_catalog_package(
+        source,
+        item.registry_source.clone(),
+        |content, data| async move {
+            if let Some(official) = &item.official {
+                official.prepare(&item.repository, &content, &data).await?;
+            }
+            Ok(())
+        },
+    )
     .await?;
     let result = async {
         if !bundled_complete(item, &new) {
@@ -810,8 +890,16 @@ async fn install_bundled(app: &AppHandle, item: &BuiltIn) -> Result<(), String> 
             )
             .await?;
         }
-        plugin_packages_set_enabled(app.clone(), app.state::<AppState>(), new.id.clone(), true)
-            .await?;
+        if let Some(old) = &old {
+            crate::plugins::packages::preserve_catalog_data(&old.id, &new.id)?;
+        }
+        if old
+            .as_ref()
+            .map_or(item.channel == "official", |p| p.enabled)
+        {
+            plugin_packages_set_enabled(app.clone(), app.state::<AppState>(), new.id.clone(), true)
+                .await?;
+        }
         save_built_in_state(
             item,
             &BuiltInState {
@@ -908,6 +996,12 @@ async fn set_built_in_enabled(
 }
 
 async fn install_plugin(app: &AppHandle, item: &BuiltIn) -> Result<(), String> {
+    if !item.compatible {
+        return Err(format!(
+            "{} 需要 Kivio {} 或更高版本",
+            item.name, item.min_host_version
+        ));
+    }
     if item.bundled.is_some() {
         return install_bundled(app, item).await;
     }
@@ -1148,28 +1242,58 @@ fn find<'a>(catalog: &'a Catalog, id: &str) -> Result<&'a BuiltIn, String> {
 }
 
 /// 读取清单与本地安装状态。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn market_snapshot(app: AppHandle) -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let disabled = app
             .state::<AppState>()
             .settings_read()
             .chat_tools
             .disabled_skill_ids
             .clone();
-        Ok(snapshot_of(&load_market_catalog(&app)?, &disabled))
+        Ok(snapshot_of(load_market_catalog(&app)?.as_ref(), &disabled))
     })
     .await
     .map_err(|error| format!("market_snapshot failed: {error}"))?
 }
 
-/// 安装或修复插件；已就绪时直接返回。完成后返回最新快照。
-#[tauri::command]
-pub async fn market_install(app: AppHandle, id: String) -> Result<Value, String> {
-    let catalog = load_market_catalog(&app)?;
-    let item = find(&catalog, &id)?;
+/// Only an explicit refresh contacts the registry. Failed downloads never replace the active catalog.
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn market_refresh(app: AppHandle) -> Result<Value, String> {
+    let update = registry::download_release().await?;
     let _guard = mutation_lock().lock().await;
-    let result = install_plugin(&app, item).await;
+    let catalog = crate::host::async_runtime::spawn_blocking(move || update.publish(&root()?))
+        .await
+        .map_err(|error| format!("market_refresh failed: {error}"))??;
+    let _ = app.emit(CHANGED_EVENT, ());
+    Ok(snapshot_of(
+        &catalog,
+        &app.state::<AppState>()
+            .settings_read()
+            .chat_tools
+            .disabled_skill_ids,
+    ))
+}
+
+/// 安装或修复插件；已就绪时直接返回。完成后返回最新快照。
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn market_install(app: AppHandle, id: String) -> Result<Value, String> {
+    let _guard = mutation_lock().lock().await;
+    let catalog = load_market_catalog(&app)?;
+    let mut item = find(&catalog, &id)?.clone();
+    // Cached snapshots contain metadata only. Never install from an old extraction tree.
+    let _stage = if let Some(release) = catalog.registry.as_ref().filter(|_| item.bundled.is_some())
+    {
+        let release = release.clone();
+        let stage = crate::host::async_runtime::spawn_blocking(move || release.extract(&root()?))
+            .await
+            .map_err(|error| format!("market_install failed: {error}"))??;
+        item.bundled = Some(stage.path().join("bundled").join(&item.id));
+        Some(stage)
+    } else {
+        None
+    };
+    let result = install_plugin(&app, &item).await;
     let _ = app.emit(CHANGED_EVENT, ());
     result?;
     Ok(snapshot_of(
@@ -1181,11 +1305,11 @@ pub async fn market_install(app: AppHandle, id: String) -> Result<Value, String>
     ))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn market_uninstall(app: AppHandle, id: String) -> Result<Value, String> {
+    let _guard = mutation_lock().lock().await;
     let catalog = load_market_catalog(&app)?;
     let item = find(&catalog, &id)?;
-    let _guard = mutation_lock().lock().await;
     uninstall_plugin(&app, item).await?;
     let _ = app.emit(CHANGED_EVENT, ());
     Ok(snapshot_of(
@@ -1198,16 +1322,16 @@ pub async fn market_uninstall(app: AppHandle, id: String) -> Result<Value, Strin
 }
 
 /// 切换“加载”：控制插件的 Skill 是否在对话中可用。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn market_set_enabled(
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
     enabled: bool,
 ) -> Result<Value, String> {
+    let _guard = mutation_lock().lock().await;
     let catalog = load_market_catalog(&app)?;
     let item = find(&catalog, &id)?;
-    let _guard = mutation_lock().lock().await;
     set_built_in_enabled(&app, &state, item, enabled).await?;
     let _ = app.emit(CHANGED_EVENT, ());
     Ok(snapshot_of(
@@ -1355,6 +1479,113 @@ mod tests {
             );
             assert!(source.join("skills/setup/SKILL.md").is_file());
         }
+    }
+
+    #[tokio::test]
+    async fn host_update_preserves_data_and_rolls_back_failed_activation() {
+        // Isolate process-wide stores and settings writers from the developer profile.
+        let dir = tempfile::tempdir().unwrap();
+        if std::env::var_os("KIVIO_MARKET_ISOLATED_TEST").is_none() {
+            let subprocess = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "market::tests::host_update_preserves_data_and_rolls_back_failed_activation",
+                    "--nocapture",
+                ])
+                .env("KIVIO_DATA_DIR", dir.path())
+                .env("KIVIO_MARKET_ISOLATED_TEST", "1")
+                .output()
+                .unwrap();
+            assert!(
+                subprocess.status.success()
+                    && String::from_utf8_lossy(&subprocess.stdout).contains("1 passed"),
+                "{:?}",
+                subprocess
+            );
+            return;
+        }
+        crate::app_data::set_app_data_dir_override(dir.path().to_owned());
+        let app = AppHandle::new(dir.path().to_owned());
+        app.manage(AppState::new_headless(
+            Default::default(),
+            dir.path().join("usage"),
+        ));
+        let packages_dir = dir.path().join("packages");
+        let _scope = crate::plugins::packages::TestPackagesRoot::new(&packages_dir);
+        let mut item = catalog()
+            .plugins
+            .into_iter()
+            .find(|p| p.bundled.is_some() && p.official.is_none())
+            .unwrap();
+        install_plugin(&app, &item).await.unwrap();
+        let saved = built_in_state(&item);
+        let old = saved.plugin_id.clone().unwrap();
+        let data = packages_dir.join(&old).join("data");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("user-data"), b"saved").unwrap();
+        let mut candidate = item.clone();
+        let source = dir.path().join("bundled").join(&item.id);
+        let original = item.bundled.as_ref().unwrap();
+        let mut dirs = vec![PathBuf::new()];
+        while let Some(path) = dirs.pop() {
+            fs::create_dir_all(source.join(&path)).unwrap();
+            for entry in fs::read_dir(original.join(&path)).unwrap() {
+                let entry = entry.unwrap();
+                let child = path.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    dirs.push(child);
+                } else {
+                    fs::copy(entry.path(), source.join(child)).unwrap();
+                }
+            }
+        }
+        let manifest = source.join(".kivio-plugin/plugin.json");
+        let mut value: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        value["version"] = json!("10.0.0");
+        fs::write(&manifest, serde_json::to_vec(&value).unwrap()).unwrap();
+        candidate.bundled = Some(source);
+        candidate.version = "10.0.0".into();
+        candidate.revision = candidate.version.clone();
+        candidate.details.as_mut().unwrap().version = Some(candidate.version.clone());
+        assert!(built_in_ready(&candidate, &saved));
+        assert_eq!(
+            built_in_local(&candidate, &saved, true, &[]).unwrap()["updateAvailable"],
+            true
+        );
+
+        crate::chat::storage::fail_write_under_for_test(Some((dir.path(), "market state")));
+        assert!(install_plugin(&app, &candidate).await.is_err());
+        crate::chat::storage::fail_write_under_for_test(None);
+        assert!(crate::plugins::packages::owner_enabled(&old));
+        assert_eq!(built_in_state(&item).plugin_id.as_ref(), Some(&old));
+        assert_eq!(crate::plugins::packages::list().unwrap().len(), 1);
+
+        set_built_in_enabled(&app, &app.state::<AppState>(), &item, false)
+            .await
+            .unwrap();
+        install_plugin(&app, &candidate).await.unwrap();
+        let current = built_in_state(&candidate);
+        assert!(built_in_ready(&candidate, &current));
+        let id = current.plugin_id.unwrap();
+        assert!(!crate::plugins::packages::owner_enabled(&id));
+        assert_eq!(
+            fs::read(packages_dir.join(&id).join("data/user-data")).unwrap(),
+            b"saved"
+        );
+        assert!(!packages_dir.join(&old).exists());
+        assert!(
+            install_plugin(&app, &item).await.is_err(),
+            "downgrade blocked"
+        );
+        uninstall_plugin(&app, &candidate).await.unwrap();
+        item.compatible = false;
+        assert!(install_plugin(&app, &item).await.is_err());
+        item.compatible = true;
+        item.channel = "community".into();
+        install_plugin(&app, &item).await.unwrap();
+        assert!(!crate::plugins::packages::owner_enabled(
+            &built_in_state(&item).plugin_id.unwrap()
+        ));
     }
 
     #[test]

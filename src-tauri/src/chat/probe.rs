@@ -20,8 +20,8 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use crate::host::{AppHandle, Manager};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager};
 
 use crate::chat::types::{AgentRuntimeConfig, ConversationContextState, ToolCallStatus};
 use crate::state::AppState;

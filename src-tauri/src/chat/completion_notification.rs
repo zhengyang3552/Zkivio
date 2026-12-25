@@ -6,7 +6,7 @@ use crate::chat::{ChatMessage, Conversation};
 use crate::state::AppState;
 
 pub(crate) fn notify_reply_completed(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     state: &AppState,
     conversation: &Conversation,
 ) {
@@ -25,6 +25,7 @@ pub(crate) fn notify_reply_completed(
 
     // Never query AppKit / WebKit to decide whether to notify. Even dispatching
     // getters to the main thread couples this optional feature to the UI loop.
+    #[cfg(feature = "desktop")]
     if super::notification_viewing::is_viewing(&conversation.id) {
         return;
     }

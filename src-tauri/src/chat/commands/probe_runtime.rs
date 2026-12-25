@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-use tauri::{AppHandle, Listener, Manager, State};
+use crate::host::{AppHandle, Manager, State};
+#[cfg(feature = "desktop")]
+use tauri::{Listener, Manager as _};
 use uuid::Uuid;
 
 use crate::chat::probe::ProbeRequest;
@@ -28,14 +30,14 @@ pub(crate) struct ProbeRunError {
     pub(crate) error: String,
 }
 
-#[cfg(debug_assertions)]
+#[cfg(feature = "desktop")]
 struct ProbeIpcListener {
-    app: AppHandle,
+    app: tauri::AppHandle,
     id: tauri::EventId,
     pending_conversation: Option<String>,
 }
 
-#[cfg(debug_assertions)]
+#[cfg(feature = "desktop")]
 impl Drop for ProbeIpcListener {
     fn drop(&mut self) {
         self.app.unlisten(self.id);
@@ -51,7 +53,7 @@ impl Drop for ProbeIpcListener {
 }
 
 #[cfg(debug_assertions)]
-struct ProbeCancelTask(tauri::async_runtime::JoinHandle<()>);
+struct ProbeCancelTask(crate::host::async_runtime::JoinHandle<()>);
 
 #[cfg(debug_assertions)]
 impl Drop for ProbeCancelTask {
@@ -99,6 +101,16 @@ pub(crate) async fn run_chat_probe(
         conversation_id,
         error,
     };
+    if req.send_through_ipc {
+        #[cfg(feature = "desktop")]
+        app.desktop()
+            .map_err(|error| fail(resume_id.map(str::to_owned), error))?;
+        #[cfg(not(feature = "desktop"))]
+        return Err(fail(
+            resume_id.map(str::to_owned),
+            "IPC probe requires a desktop WebView".into(),
+        ));
+    }
     if req.switch_agent_runtime.is_some() && (resume_id.is_none() || !req.send_through_ipc) {
         return Err(fail(
             resume_id.map(str::to_string),
@@ -169,6 +181,7 @@ pub(crate) async fn run_chat_probe(
         active_skill_id: None,
         run_entry: None,
         stream_outcome: None,
+        external_possibly_sent: None,
         usage: None,
         anchor_usage: None,
         cache_pair_input: None,
@@ -207,6 +220,7 @@ pub(crate) async fn run_chat_probe(
     });
 
     let gen_result = if req.send_through_ipc {
+        #[cfg(feature = "desktop")]
         send_probe_through_ipc(app, &conversation.id, req)
             .await
             .map_err(&fail)?;
@@ -225,6 +239,7 @@ pub(crate) async fn run_chat_probe(
             None,
             /* probe */ true,
             None,
+            Default::default(),
         )
         .await
         .map(|_| ())
@@ -258,12 +273,13 @@ pub(crate) async fn run_chat_probe(
     })
 }
 
-#[cfg(debug_assertions)]
+#[cfg(feature = "desktop")]
 async fn send_probe_through_ipc(
     app: &AppHandle,
     conversation_id: &str,
     req: &ProbeRequest,
 ) -> Result<(), String> {
+    let app = app.desktop()?;
     let window = app
         .get_webview_window("chat")
         .or_else(|| app.get_webview_window("main"))
@@ -395,7 +411,7 @@ fn schedule_probe_cancel(
 
     let app = app.clone();
     let conversation_id = conversation_id.to_string();
-    ProbeCancelTask(tauri::async_runtime::spawn(async move {
+    ProbeCancelTask(crate::host::async_runtime::spawn(async move {
         let armed = tokio::time::timeout(ARM_TIMEOUT, async {
             loop {
                 let active = app

@@ -1,5 +1,5 @@
+import { invokeEntity as invoke, listen } from './environmentIpc'
 import { concreteCliModelId, isConcreteCliModel } from './cliModelId'
-import { invoke } from '@tauri-apps/api/core'
 import type { ProviderCapabilities } from '../generated/chatProtocol'
 import { isTauriRuntime } from './tauri'
 
@@ -531,7 +531,6 @@ export async function onExternalCliInstallLog(
   handler: (event: ExternalCliInstallLog) => void,
 ): Promise<() => void> {
   if (!isTauriRuntime()) return () => {}
-  const { listen } = await import('@tauri-apps/api/event')
   return listen<ExternalCliInstallLog>(
     'external-cli-install',
     (event) => handler(event.payload),
@@ -542,7 +541,6 @@ export async function onExternalAgentsUpdated(
   handler: (agents: DetectedExternalAgent[]) => void,
 ): Promise<() => void> {
   if (!isTauriRuntime()) return () => {}
-  const { listen } = await import('@tauri-apps/api/event')
   return listen<{ agents: DetectedExternalAgent[] }>(
     'external-agents-updated',
     (event) => handler(event.payload.agents ?? []),
@@ -551,6 +549,5 @@ export async function onExternalAgentsUpdated(
 
 export async function onExternalCliAccountUpdated(handler: (agentId: string) => void): Promise<() => void> {
   if (!isTauriRuntime()) return () => {}
-  const { listen } = await import('@tauri-apps/api/event')
   return listen<string>('external-cli-account-updated', (event) => handler(event.payload))
 }

@@ -1,20 +1,28 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { PullRequestsPanel } from './PullRequestsPanel'
-import { resetPullRequestCache, writeCache } from './pullRequestCache'
+import { cacheKey, resetPullRequestCache, writeCache } from './pullRequestCache'
 import type { PullRequestDetail, PullRequestItem, PullRequestList } from '../../api/dockContracts'
 
 const mocks = vi.hoisted(() => ({
   pullRequests: vi.fn(),
+  linkedPullRequests: vi.fn(),
+  onLinkedPullRequestsChanged: vi.fn(),
+  watchPullRequest: vi.fn(),
   pullRequestDetail: vi.fn(),
   pullRequestCheckout: vi.fn(),
   pullRequestCreate: vi.fn(),
   gitLog: vi.fn(),
   gitBranches: vi.fn(),
   openExternal: vi.fn(),
+  onBotPeerChanged: vi.fn(),
 }))
 vi.mock('./api', () => ({ dockApi: mocks }))
-vi.mock('../../api/tauri', () => ({ api: { openExternal: mocks.openExternal } }))
+vi.mock('../../api/tauri', () => ({ api: { openExternal: mocks.openExternal, onBotPeerChanged: mocks.onBotPeerChanged } }))
+vi.mock('../bots/botsStore', () => ({ useBotsSnapshot: () => ({ bots: [
+  { id: 'ci-worker', name: 'Build helper', paused: false },
+  { id: 'paused', name: 'Busy', paused: true },
+] }) }))
 vi.mock('../ChatMarkdown', () => ({ ChatMarkdown: ({ content }: { content: string }) => <div>{content}</div> }))
 
 function pr(overrides: Partial<PullRequestItem> = {}): PullRequestItem {
@@ -144,7 +152,7 @@ it('shows a dimmed placeholder from other cached states while a state is still l
 
 it('paints the persisted list immediately after a restart and refreshes stale data in the background', async () => {
   const workdir = nextWorkdir()
-  writeCache(`${workdir}\nopen`, list({ totalCount: 1, items: [pr({ title: 'From last session' })] }), Date.now() - 5 * 60_000)
+  writeCache(cacheKey(workdir, 'open'), list({ totalCount: 1, items: [pr({ title: 'From last session' })] }), Date.now() - 5 * 60_000)
   resetPullRequestCache({ keepStorage: true })
   const fresh = deferred<PullRequestList>()
   mocks.pullRequests.mockImplementation((_dir: string, state: string) => (state === 'open' ? fresh.promise : Promise.resolve(list())))
@@ -208,6 +216,50 @@ it('expands a pull request, loads its detail once, and checks it out', async () 
   fireEvent.click(screen.getByRole('button', { name: /Check out/ }))
   await waitFor(() => expect(mocks.pullRequestCheckout).toHaveBeenCalledWith(expect.any(String), 70))
   await waitFor(() => expect(openCalls()).toBe(2))
+})
+
+it('starts and stops the host watch for this conversation and repository', async () => {
+  const workdir = nextWorkdir()
+  const item = pr({ title: 'Track build', number: 70 })
+  mocks.pullRequests.mockResolvedValue(list({ items: [item], totalCount: 1 }))
+  mocks.pullRequestDetail.mockResolvedValue(detail)
+  mocks.onLinkedPullRequestsChanged.mockResolvedValue(() => {})
+  mocks.linkedPullRequests.mockResolvedValueOnce([]).mockResolvedValue([{ ...item, watching: true }])
+  mocks.watchPullRequest.mockResolvedValue(true)
+  render(<PullRequestsPanel workdir={workdir} conversationId="shared" active lang="en" />)
+  fireEvent.click(await screen.findByRole('button', { name: /Track build/ }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Watch until merged' }))
+  expect(mocks.watchPullRequest).toHaveBeenCalledWith(workdir, 'shared', 'o/r', 70, true, undefined)
+  fireEvent.click(await screen.findByRole('button', { name: 'Stop watching' }))
+  expect(mocks.watchPullRequest).toHaveBeenCalledWith(workdir, 'shared', 'o/r', 70, false, undefined)
+})
+
+it('assigns the host bot and distinguishes pending delivery from a returned CI diagnosis', async () => {
+  const workdir = nextWorkdir()
+  const item = pr({ title: 'CI setup', number: 70 })
+  mocks.pullRequests.mockResolvedValue(list({ items: [item], totalCount: 1 }))
+  mocks.pullRequestDetail.mockResolvedValue(detail)
+  mocks.onLinkedPullRequestsChanged.mockResolvedValue(() => {})
+  let changed!: (id: string) => void
+  mocks.onBotPeerChanged.mockImplementation(async listener => { changed = listener; return () => {} })
+  const ci = { botId: 'ci-worker', head: '0123456789abcdef', phase: 'reply_pending', requestId: 'req-1' }
+  mocks.linkedPullRequests.mockResolvedValueOnce([]).mockResolvedValue([{ ...item, watching: true, ci }])
+  mocks.watchPullRequest.mockResolvedValue(true)
+  render(<PullRequestsPanel workdir={workdir} conversationId="shared" active lang="en" />)
+  fireEvent.click(await screen.findByRole('button', { name: /CI setup/ }))
+  fireEvent.click(await screen.findByRole('button', { name: 'On CI failure' }))
+  expect(screen.queryByRole('option', { name: /Busy/ })).toBeNull()
+  fireEvent.click(screen.getByRole('option', { name: 'Build helper' }))
+  expect(mocks.watchPullRequest).toHaveBeenCalledWith(workdir, 'shared', 'o/r', 70, true, 'ci-worker')
+  expect(await screen.findByText(/Returning report/)).toHaveTextContent('01234567')
+  mocks.linkedPullRequests.mockResolvedValue([{ ...item, watching: true, ci: { ...ci, phase: 'completed' } }])
+  act(() => changed('other'))
+  expect(screen.queryByText(/Report delivered/)).toBeNull()
+  act(() => changed('req-1'))
+  await screen.findByText(/Report delivered/)
+  fireEvent.click(screen.getByRole('button', { name: 'On CI failure' }))
+  fireEvent.click(screen.getByRole('option', { name: 'Handle in this chat' }))
+  expect(mocks.watchPullRequest).toHaveBeenLastCalledWith(workdir, 'shared', 'o/r', 70, true, undefined)
 })
 
 it('creates a pull request for the current branch', async () => {

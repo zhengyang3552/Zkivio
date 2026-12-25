@@ -8,7 +8,7 @@ pub use types::{builtin_agent_definitions, AgentDefinition};
 
 use std::path::{Path, PathBuf};
 
-use tauri::{AppHandle, Manager};
+use crate::host::{AppHandle, Manager};
 
 /// User-level agents directory: `<app_data>/agents`. Created on demand.
 pub fn user_agents_dir(app: &AppHandle) -> Result<PathBuf, String> {

@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core'
+import { invoke } from './environmentIpc'
 
 export type PluginPackage = {
   id: string

@@ -1,6 +1,6 @@
+use crate::host::{AppHandle, Manager, State};
 use serde::Deserialize;
 use serde_json::Value;
-use tauri::{AppHandle, Manager, State};
 use uuid::Uuid;
 
 use crate::chat::model::ModelUsage;
@@ -757,13 +757,13 @@ async fn mutate_goal(
     Ok(c)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_get_goal(app: AppHandle, conversation_id: String) -> Result<Value, String> {
     let mut c = crate::chat::storage::load_conversation(&app, &conversation_id)?;
     crate::chat::commands::catalog::strip_transcripts_for_frontend(&mut c);
     Ok(serde_json::json!({"success":true,"goalState":c.goal_state,"conversation":c}))
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_start_goal(
     app: AppHandle,
     conversation_id: String,
@@ -788,7 +788,7 @@ pub async fn chat_start_goal(
     emit_goal_state(&app, &c);
     Ok(response(c))
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_edit_goal(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -823,7 +823,7 @@ pub async fn chat_edit_goal(
     .await?;
     Ok(response(c))
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_pause_goal(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -842,7 +842,7 @@ pub async fn chat_pause_goal(
     .await?;
     Ok(response(c))
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_resume_goal(app: AppHandle, conversation_id: String) -> Result<Value, String> {
     let c = mutate_goal(&app, &conversation_id, |g| {
         if !matches!(g.status, GoalStatus::Completed | GoalStatus::Cancelled) {
@@ -859,7 +859,7 @@ pub async fn chat_resume_goal(app: AppHandle, conversation_id: String) -> Result
     .await?;
     Ok(response(c))
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_cancel_goal(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -876,7 +876,7 @@ pub async fn chat_cancel_goal(
     .await?;
     Ok(response(c))
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn chat_set_goal_user_queue_pending(
     state: State<'_, AppState>,
     conversation_id: String,

@@ -242,6 +242,8 @@ describe('InputBar with real command editor', () => {
     rerender(<InputBar {...props} externalAgentName="claude" projectId="project-a" />)
     expect(cli.list).toHaveBeenCalledWith('claude', null, 'project-a')
     rerender(<InputBar {...props} externalAgentName="claude" projectId="project-b" />)
+    expect(screen.getByRole('textbox')).not.toHaveTextContent('/fixture')
+    paste('/fixture')
     expect(await screen.findByRole('option', { name: /Project B only/ })).toBeInTheDocument()
     await act(async () => finish({ commands: [{ name: 'fixture', slash: '/fixture', description: 'Old catalog' }] }))
     expect(screen.queryByRole('option', { name: /Old catalog/ })).not.toBeInTheDocument()

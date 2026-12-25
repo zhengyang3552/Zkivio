@@ -9,7 +9,7 @@ import { ChevronDown, FileJson, Loader2, Plus, RefreshCw, Search, Terminal, Tras
 import { McpIcon } from '../settings/public/icons'
 import { McpServerIcon } from './McpServerIcon'
 import { useLang, useT } from '../components/i18n'
-import { open } from '@tauri-apps/plugin-dialog'
+import { open } from '../api/environmentDialog'
 import {
   api,
   type ChatMcpServer,

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
+use crate::host::{AppHandle, State};
 use serde_json::Value;
-use tauri::{AppHandle, State};
 use uuid::Uuid;
 
 use crate::chat::model::{
@@ -169,6 +169,41 @@ fn tool_call_meta_from_api_messages(api_messages: &[Value], id: &str) -> (String
     (String::new(), String::new())
 }
 
+/// Finish unanswered questions even when a provider disconnects before its
+/// tool result. Background tasks may still be running after the reply.
+fn settle_question(tool: &mut ToolCallRecord) {
+    use crate::chat::ask_user::{
+        ASK_USER_PHASE_ANSWERED, ASK_USER_PHASE_AWAITING, ASK_USER_PHASE_CANCELLED,
+        ASK_USER_PHASE_SKIPPED, ASK_USER_PHASE_TIMEOUT,
+    };
+    if !matches!(
+        tool.status,
+        ToolCallStatus::Pending | ToolCallStatus::Running | ToolCallStatus::Cancelled
+    ) {
+        return;
+    }
+    let Some(phase) = tool
+        .structured_content
+        .as_mut()
+        .and_then(|value| value.pointer_mut("/askUser/phase"))
+    else {
+        return;
+    };
+    match phase.as_str() {
+        Some(ASK_USER_PHASE_AWAITING) => {
+            *phase = ASK_USER_PHASE_CANCELLED.into();
+            tool.status = ToolCallStatus::Cancelled;
+        }
+        _ if tool.status == ToolCallStatus::Cancelled => {}
+        Some(ASK_USER_PHASE_ANSWERED) => tool.status = ToolCallStatus::Success,
+        Some(ASK_USER_PHASE_SKIPPED | ASK_USER_PHASE_TIMEOUT) => {
+            tool.status = ToolCallStatus::Skipped
+        }
+        Some(ASK_USER_PHASE_CANCELLED) => tool.status = ToolCallStatus::Cancelled,
+        _ => {}
+    }
+}
+
 /// 构造一条 assistant `ChatMessage`（含 segment 归一、model_messages 计算）。
 /// `push_assistant_message`（落盘路径）与多模型臂（返回消息交协调者落盘）共用此函数，
 /// 保证两条路径生成的消息形态一致。`group_meta = Some(..)` 时写入 group_id/provider_id/model。
@@ -192,6 +227,9 @@ pub(crate) fn build_assistant_message(
     // 反向对账:补齐「有工具分段无记录」的孤立调用为中断态记录，避免前端显示
     // 「工具记录缺失」。在 normalize（正向补段）之前跑，使新记录与既有分段自然对上。
     reconcile_orphan_tool_segments(&mut tool_calls, &segments, &api_messages);
+    for tool in &mut tool_calls {
+        settle_question(tool);
+    }
     let segments =
         normalize_assistant_segments(&content, reasoning.as_deref(), &tool_calls, segments);
     let stored_content = content_from_segments(&segments).unwrap_or_else(|| content.clone());
@@ -236,6 +274,7 @@ pub(crate) fn build_assistant_message(
         active_skill_id: active_skill_id.map(|id| id.to_string()),
         run_entry: run_entry.map(str::to_string),
         stream_outcome: stream_outcome.map(str::to_string),
+        external_possibly_sent: None,
         usage,
         anchor_usage,
         cache_pair_input: None,
@@ -278,6 +317,11 @@ pub(super) fn build_error_arm_message(
     )
 }
 
+pub(crate) struct ExternalTurnDelivery<'a> {
+    pub possibly_sent: bool,
+    pub replayed_failures: &'a [String],
+}
+
 pub(crate) async fn push_assistant_message(
     app: &AppHandle,
     state: &State<'_, AppState>,
@@ -303,6 +347,7 @@ pub(crate) async fn push_assistant_message(
     history_attempt: Option<&crate::external_agents::session::HistoryAttempt>,
     history_commit: Option<ReplyHistoryCommit>,
     turn_diff: Option<crate::chat::turn_diff::TurnDiffSummary>,
+    external_delivery: Option<ExternalTurnDelivery<'_>>,
 ) -> Result<(), String> {
     let mut message = build_assistant_message(
         message_id,
@@ -326,6 +371,11 @@ pub(crate) async fn push_assistant_message(
     message.model = Some(conversation.model.clone());
     message.degraded = degraded;
     message.turn_diff = turn_diff;
+    if let Some(delivery) = external_delivery.as_ref() {
+        if message.stream_outcome.as_deref() != Some("completed") {
+            message.external_possibly_sent = Some(delivery.possibly_sent);
+        }
+    }
     if let Some(live) = state
         .chat_runtime()
         .context_measurement(&conversation.id)
@@ -427,6 +477,16 @@ pub(crate) async fn push_assistant_message(
                         content,
                     )],
                 )?;
+            }
+            if let Some(delivery) = external_delivery
+                .as_ref()
+                .filter(|delivery| delivery.possibly_sent)
+            {
+                for old in &mut latest.messages {
+                    if delivery.replayed_failures.contains(&old.id) {
+                        old.external_possibly_sent = Some(true);
+                    }
+                }
             }
             upsert_assistant_message(latest, message);
             if let Some(commit) = history_commit {
@@ -597,6 +657,7 @@ pub(super) fn build_partial_assistant_snapshot(
         active_skill_id: None,
         run_entry: None,
         stream_outcome: Some("interrupted".to_string()),
+        external_possibly_sent: None,
         usage: None,
         anchor_usage: None,
         cache_pair_input: None,
@@ -818,6 +879,195 @@ pub(super) fn plain_text_segment(order: u32, text: &str) -> ChatMessageSegment {
         text: Some(text.to_string()),
         tool_call_id: None,
     }
+}
+
+fn is_cancelled_synthesis_segment_id(id: &str) -> bool {
+    id.strip_prefix("seg_")
+        .and_then(|rest| rest.strip_suffix("_cancelled_synthesis"))
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_markdown_table_separator_line(trimmed: &str) -> bool {
+    let inner = trimmed.trim_matches('|').trim();
+    if inner.is_empty() || !trimmed.contains('|') {
+        return false;
+    }
+    let mut cells = 0usize;
+    for cell in inner.split('|') {
+        let cell = cell.trim();
+        let dashes = cell.trim_matches(':');
+        if dashes.len() < 3 || !dashes.bytes().all(|b| b == b'-') {
+            return false;
+        }
+        cells += 1;
+    }
+    cells >= 2 || (trimmed.starts_with('|') && trimmed.ends_with('|'))
+}
+
+fn is_markdown_list_item_line(trimmed: &str) -> bool {
+    let after_marker = if let Some(first) = trimmed.chars().next() {
+        if matches!(first, '-' | '*' | '+') {
+            Some(&trimmed[first.len_utf8()..])
+        } else {
+            let digits_end = trimmed.find(|c: char| !c.is_ascii_digit()).unwrap_or(0);
+            (digits_end > 0)
+                .then(|| &trimmed[digits_end..])
+                .and_then(|rest| rest.strip_prefix('.').or_else(|| rest.strip_prefix(')')))
+        }
+    } else {
+        None
+    };
+    after_marker.is_some_and(|rest| {
+        rest.chars().next().is_some_and(char::is_whitespace) && !rest.trim().is_empty()
+    })
+}
+
+/// Distinguishes a substantive deliverable (structured Markdown or multi-paragraph
+/// findings) from a brief 1–2 sentence interim handoff while background jobs run.
+pub(crate) fn is_substantive_answer_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.chars().count() >= 360 {
+        return true;
+    }
+    let mut list_items = 0usize;
+    for line in trimmed.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("```") || line.starts_with("~~~") {
+            return true;
+        }
+        let hashes = line.bytes().take_while(|&b| b == b'#').count();
+        if (1..=6).contains(&hashes)
+            && line[hashes..]
+                .chars()
+                .next()
+                .is_some_and(char::is_whitespace)
+            && !line[hashes..].trim().is_empty()
+        {
+            return true;
+        }
+        if is_markdown_table_separator_line(line) {
+            return true;
+        }
+        if is_markdown_list_item_line(line) {
+            list_items += 1;
+            if list_items >= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_user_input_tool_segment(segment: &ChatMessageSegment, tool_calls: &[ToolCallRecord]) -> bool {
+    if segment.kind != ChatMessageSegmentKind::Tool {
+        return false;
+    }
+    let Some(call_id) = segment.tool_call_id.as_deref() else {
+        return false;
+    };
+    tool_calls.iter().any(|record| {
+        record.id == call_id
+            && matches!(
+                record.name.as_str(),
+                crate::chat::agent_presentation::STEER_TOOL_NAME
+                    | crate::chat::agent_presentation::FOLLOW_UP_TOOL_NAME
+            )
+    })
+}
+
+fn is_non_user_process_segment(
+    segment: &ChatMessageSegment,
+    tool_calls: &[ToolCallRecord],
+) -> bool {
+    match segment.kind {
+        ChatMessageSegmentKind::Tool => !is_user_input_tool_segment(segment, tool_calls),
+        ChatMessageSegmentKind::Text => matches!(
+            segment.phase,
+            ChatMessageSegmentPhase::ToolLoop | ChatMessageSegmentPhase::Auxiliary
+        ),
+        ChatMessageSegmentKind::Reasoning | ChatMessageSegmentKind::Subagent(_) => false,
+    }
+}
+
+/// Marks settled top-level body segments as `Answer` so automatic background
+/// continuations only fold brief interim handoffs, never completed answers.
+/// Within each user-input partition (`user_steer` / `user_follow_up`), only
+/// trailing answer text after the last tool/`ToolLoop` segment is promoted so
+/// superseded pre-tool drafts absorbed at `BeforeFinish` still fold into `Worked`.
+pub(crate) fn promote_completed_answer_segments(
+    segments: &mut [ChatMessageSegment],
+    tool_calls: &[ToolCallRecord],
+    content: &str,
+    pending_background_work: bool,
+) -> Vec<ChatMessageSegment> {
+    let mut ordered_indices: Vec<usize> = (0..segments.len()).collect();
+    ordered_indices.sort_by_key(|&index| segments[index].order);
+
+    let mut eligible_indices = Vec::new();
+    let mut partition_start = 0usize;
+    while partition_start <= ordered_indices.len() {
+        let partition_end = ordered_indices[partition_start..]
+            .iter()
+            .position(|&idx| is_user_input_tool_segment(&segments[idx], tool_calls))
+            .map_or(ordered_indices.len(), |offset| partition_start + offset);
+        let slice = &ordered_indices[partition_start..partition_end];
+        let after_process = slice
+            .iter()
+            .rposition(|&idx| is_non_user_process_segment(&segments[idx], tool_calls))
+            .map_or(0, |pos| pos + 1);
+        for &idx in &slice[after_process..] {
+            let segment = &segments[idx];
+            if segment.kind == ChatMessageSegmentKind::Text
+                && matches!(
+                    segment.phase,
+                    ChatMessageSegmentPhase::Plain | ChatMessageSegmentPhase::Synthesis
+                )
+                && segment
+                    .text
+                    .as_deref()
+                    .is_some_and(|t| !t.trim().is_empty())
+                && !is_cancelled_synthesis_segment_id(&segment.id)
+            {
+                eligible_indices.push(idx);
+            }
+        }
+        if partition_end == ordered_indices.len() {
+            break;
+        }
+        partition_start = partition_end + 1;
+    }
+
+    if pending_background_work {
+        let trailing_text: String = eligible_indices
+            .iter()
+            .filter_map(|&idx| segments[idx].text.as_deref().map(str::trim))
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let effective_text = if trailing_text.is_empty() {
+            content
+        } else {
+            trailing_text.as_str()
+        };
+        if !is_substantive_answer_text(effective_text) {
+            return Vec::new();
+        }
+    }
+
+    let mut promoted = Vec::with_capacity(eligible_indices.len());
+    for idx in eligible_indices {
+        segments[idx].phase = ChatMessageSegmentPhase::Answer;
+        let mut meta_only = segments[idx].clone();
+        meta_only.text = None;
+        promoted.push(meta_only);
+    }
+    promoted
 }
 
 pub(super) fn content_from_segments(segments: &[ChatMessageSegment]) -> Option<String> {

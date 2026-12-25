@@ -1,4 +1,4 @@
-use tauri::{AppHandle, Manager};
+use crate::host::{AppHandle, Manager};
 
 use super::types::{
     RunTrigger, ScheduleRule, ScheduledTask, ScheduledTaskInput, ScheduledTasksRunsDashboard,
@@ -6,12 +6,12 @@ use super::types::{
 };
 use super::{emit_changed, now_secs, service, start_run};
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn scheduled_tasks_snapshot(app: AppHandle) -> ScheduledTasksSnapshot {
     service(&app).snapshot()
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn scheduled_task_save(
     app: AppHandle,
     task: ScheduledTaskInput,
@@ -26,14 +26,14 @@ pub async fn scheduled_task_save(
     Ok(saved)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn scheduled_task_delete(app: AppHandle, id: String) -> Result<(), String> {
     service(&app).delete(&id)?;
     emit_changed(&app, &id, None);
     Ok(())
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn scheduled_task_set_enabled(
     app: AppHandle,
     id: String,
@@ -45,18 +45,18 @@ pub fn scheduled_task_set_enabled(
 }
 
 /// Runs the task now without touching its schedule.
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn scheduled_task_run_now(app: AppHandle, id: String) -> Result<TaskRun, String> {
     let task = service(&app).get(&id)?;
     start_run(&app, task, RunTrigger::Manual, None)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn scheduled_task_runs(app: AppHandle, id: String) -> Result<Vec<TaskRun>, String> {
     service(&app).runs(&id)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn scheduled_task_run_delete(
     app: AppHandle,
     task_id: String,
@@ -67,12 +67,12 @@ pub fn scheduled_task_run_delete(
     Ok(())
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn scheduled_task_preview(schedule: ScheduleRule) -> Result<Vec<i64>, String> {
     super::preview(&schedule)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn scheduled_task_cancel_run(
     app: AppHandle,
     task_id: String,
@@ -81,7 +81,7 @@ pub async fn scheduled_task_cancel_run(
     super::cancel_run(&app, &task_id, &run_id).await
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn scheduled_tasks_runs_dashboard(
     app: AppHandle,
     limit: Option<usize>,
@@ -89,7 +89,7 @@ pub fn scheduled_tasks_runs_dashboard(
     service(&app).runs_dashboard(limit.unwrap_or(200), now_secs())
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn scheduled_task_webhook_status(
     app: AppHandle,
     id: String,
@@ -98,7 +98,7 @@ pub fn scheduled_task_webhook_status(
         .schedule_webhook_status(&app, &id)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn scheduled_task_webhook_issue(
     app: AppHandle,
     id: String,
@@ -108,7 +108,7 @@ pub async fn scheduled_task_webhook_issue(
         .await
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn scheduled_task_webhook_revoke(app: AppHandle, id: String) -> Result<bool, String> {
     app.state::<crate::app_mcp::KivioServer>()
         .schedule_webhook_revoke(&app, &id)

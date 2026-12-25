@@ -35,7 +35,7 @@ import { ChatMarkdown } from '../../sdk/chat'
 import { MessageList, type MessageListProps } from '../../sdk/chat'
 import { InputBar, type InputBarProps } from '../../sdk/chat'
 import { insertTextIntoComposer } from '../../sdk/chat'
-import { beginComposerAttachmentOperation, updateComposerDraft, migrateComposerDraft } from '../../sdk/chat'
+import { draftKey, beginComposerAttachmentOperation, updateComposerDraft, migrateComposerDraft } from '../../sdk/chat'
 import * as pdfjs from 'pdfjs-dist'
 import { loadReadingPdf } from './pdfDocument'
 import './pdfTextLayer.css'
@@ -716,8 +716,9 @@ function ReadingWorkspace({
     else setSelection(anchor)
   }
   const composerId = doc.activeConversationId ?? `reading-${doc.id}`
-  const composerRef = useRef(composerId)
-  composerRef.current = composerId
+  const composerKey = draftKey(composerId)
+  const composerRef = useRef(composerKey)
+  composerRef.current = composerKey
   const openSide = (value: typeof side) => {
     setSide(value); setSideOpen(true); setMobile('chat')
   }
@@ -728,7 +729,7 @@ function ReadingWorkspace({
   const capturePage = async (anchor: Anchor = { page, text: '', view: locationView }) => {
     if (!pdf || captureLock.current) return
     captureLock.current = true; setCapturing(true)
-    const scope = beginComposerAttachmentOperation(composerId)
+    const scope = beginComposerAttachmentOperation(composerKey)
     let loading: ReturnType<typeof loadReadingPdf> | undefined
     try {
       // A saved annotation may belong to another translation run. Never crop the visible edition instead.
@@ -756,6 +757,7 @@ function ReadingWorkspace({
       }
       const label = anchor.view?.kind === 'dual' ? '双语对照' : anchor.view ? '译文' : '原文'
       const name = `${doc.name} · ${label}第 ${anchor.page} 页${anchor.rect ? '选区' : ''}.png`
+      if (!alive.current) return
       const saved = await savePastedImage(name, 'image/png', dataUrl.split(',')[1])
       if (!saved.success || !saved.path) throw new Error(saved.error || '无法保存页面图片')
       updateComposerDraft(scope.key, draft => ({ ...draft, attachments: [...draft.attachments, {
@@ -773,7 +775,7 @@ function ReadingWorkspace({
       '公式': '请逐项解释这里的符号、公式含义和推导过程，并说明适用条件。',
     }
     openSide('chat')
-    updateComposerDraft(composerId, draft => ({ ...draft,
+    updateComposerDraft(composerKey, draft => ({ ...draft,
       input: [draft.input, prompts[action]].filter(Boolean).join('\n'),
       quotes: [...draft.quotes, quote(anchor)],
     }))
@@ -837,7 +839,7 @@ function ReadingWorkspace({
   }
   const createConversation = async () => {
     const conversation = await onCreateConversation(`阅读 · ${doc.name}`)
-    if (!doc.activeConversationId)
+    if (alive.current && !doc.activeConversationId)
       migrateComposerDraft(`reading-${doc.id}`, conversation.id)
     await updateReadingDocument(doc.id, (document) => ({
       ...document,
@@ -1506,7 +1508,7 @@ function ReadingWorkspace({
                         <Button size="sm" variant="ghost" disabled={capturing} onClick={() => {
                           if (n.anchor?.mark === 'area') void capturePage(n.anchor)
                           else if (n.anchor) attach('解释', { ...n.anchor, text: n.content })
-                          else { openSide('chat'); updateComposerDraft(composerId, draft => ({ ...draft, quotes: [...draft.quotes, n.content] })) }
+                          else { openSide('chat'); updateComposerDraft(composerKey, draft => ({ ...draft, quotes: [...draft.quotes, n.content] })) }
                         }}><MessageSquare size={14} />交给 AI</Button>
                         {n.anchor?.rect && n.anchor.mark !== 'area' && <Button size="sm" variant="ghost" disabled={capturing} onClick={() => void capturePage(n.anchor!)}><Camera size={14} />截图提问</Button>}
                       </div>

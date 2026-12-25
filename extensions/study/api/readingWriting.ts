@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core'
+import { invoke } from '../../../src/api/environmentIpc'
 export type WordConnection = { running: boolean; installed: boolean; pairingCode: string }
 export const readingWritingApi = {
   status: () => invoke<WordConnection>('reading_word_status'),

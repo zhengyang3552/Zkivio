@@ -65,13 +65,12 @@ pub fn now_ms() -> i64 {
 
 /// `<app_data>/subagents/<root>/`: `<id>.jsonl` transcript and `<id>.md` output.
 /// `root` must be a valid conversation id, so it can never escape `subagents/`.
-pub fn artifacts_dir(app: &tauri::AppHandle, root: &str) -> Result<PathBuf, String> {
-    use tauri::Manager;
+pub fn artifacts_dir(
+    app: &dyn crate::chat::storage::ChatDataRoot,
+    root: &str,
+) -> Result<PathBuf, String> {
     crate::chat::storage::validate_conversation_id(root)?;
-    let base = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("app_data_dir unavailable: {e}"))?;
+    let base = app.chat_data_root()?;
     Ok(base.join("subagents").join(root))
 }
 

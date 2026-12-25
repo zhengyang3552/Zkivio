@@ -2,9 +2,9 @@ use crate::chat::agent::history::RuntimeMessage;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
+use crate::host::{AppHandle, Emitter, Manager};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::watch;
 
 use super::{
@@ -754,7 +754,7 @@ pub(crate) fn schedule_wake(app: &AppHandle, record: &AgentRecord) {
         return;
     };
     let app = app.clone();
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         let result = async {
             if app
                 .state::<AppState>()
@@ -1042,7 +1042,7 @@ pub(crate) fn schedule_restored(
     turn: super::session::SavedTurn,
 ) {
     let app = app.clone();
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         let state = app.state::<AppState>();
         let result = async {
             if *cancel.borrow() {

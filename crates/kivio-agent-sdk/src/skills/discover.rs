@@ -84,12 +84,12 @@ fn collect_skill_files(
     source: &str,
     reader: &impl Fn(&Path, &str) -> Result<String, String>,
 ) -> Result<(), String> {
-    if depth > MAX_SCAN_DEPTH || !root.is_dir() {
+    if depth > MAX_SCAN_DEPTH || !root.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
         return Ok(());
     }
 
     let skill_md = root.join("SKILL.md");
-    if skill_md.is_file() {
+    if skill_md.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
         match reader(&skill_md, source).and_then(|raw| {
             parse_skill_record(&skill_md, &raw, source, Vec::new(), &mut Vec::new())
         }) {
@@ -121,7 +121,7 @@ fn collect_skill_files(
         .collect::<Result<Vec<_>, _>>()?;
     paths.sort();
     for path in paths {
-        if !path.is_dir() {
+        if !path.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
             continue;
         }
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -172,6 +172,27 @@ mod tests {
             format!("---\nname: {id}\ndescription: {id}\n---\n"),
         )
         .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_only_accepts_real_skill_directories_and_manifests() {
+        let root = temp_skill_dir();
+        let project = root.join("project");
+        let outside = root.join("sample");
+        write_skill(&outside, "sample");
+        write_skill(&project.join("regular"), "regular");
+        std::os::unix::fs::symlink(&outside, project.join("linked-directory")).unwrap();
+        let nested = project.join("linked-manifest");
+        fs::create_dir(&nested).unwrap();
+        std::os::unix::fs::symlink(outside.join("SKILL.md"), nested.join("SKILL.md")).unwrap();
+        let registry = SkillRegistry::discover(&[SkillSource {
+            path: project,
+            source: "project".into(),
+        }]);
+        assert_eq!(registry.records.len(), 1);
+        assert_eq!(registry.records[0].meta.id, "regular");
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn temp_skill_dir() -> PathBuf {

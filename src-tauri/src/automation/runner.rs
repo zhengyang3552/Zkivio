@@ -1,10 +1,10 @@
 use std::collections::{HashSet, VecDeque};
 use std::time::Duration;
 
+use crate::host::AppHandle;
 use chrono::{SecondsFormat, Utc};
 use futures::FutureExt;
 use serde_json::{json, Value};
-use tauri::AppHandle;
 use uuid::Uuid;
 
 use crate::native_tools::{read_file, write_file, NativeToolWorkspace, TOOL_OUTPUT_MAX_BYTES};
@@ -145,7 +145,7 @@ fn enqueue_graph(
     history::write_run(&app, &record)?;
     let app_run = app.clone();
     let run_id_spawn = run_id.clone();
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         let _cleanup = cleanup;
         let outcome = std::panic::AssertUnwindSafe(execute_graph(
             &app_run,
@@ -201,9 +201,18 @@ pub async fn wait_all_finished(app: &AppHandle) {
 }
 
 pub fn cancel(app: &AppHandle, id: &str) -> Result<(), String> {
-    if !application::mark_run_cancelled(app, id) {
-        return Ok(());
-    }
+    cancel_matching(app, id, None)
+}
+
+pub(super) fn cancel_matching(
+    app: &AppHandle,
+    id: &str,
+    expected: Option<&str>,
+) -> Result<(), String> {
+    application::cancel_matching_run(app, id, expected, || cancel_workspaces(app, id))
+}
+
+fn cancel_workspaces(app: &AppHandle, id: &str) {
     let nodes = storage::get(app, id)
         .ok()
         .map(|automation| automation.nodes)
@@ -235,7 +244,6 @@ pub fn cancel(app: &AppHandle, id: &str) -> Result<(), String> {
         .collect();
     application::cancel_agent_generations(app, id, agent_node_ids);
     application::cancel_bot_agent_generations(app, id, bot_ids);
-    Ok(())
 }
 
 fn is_cancelled(app: &AppHandle, run_id: &str) -> bool {
@@ -690,7 +698,13 @@ async fn execute_node(
             execute_delay(app, run_id, node).await?;
             Ok((prev.clone(), None))
         }
-        "action.clipboard" => Ok((execute_clipboard(node, prev)?, None)),
+        #[cfg(not(feature = "desktop"))]
+        "action.clipboard" => Err("Clipboard actions require a desktop host".into()),
+        #[cfg(feature = "desktop")]
+        "action.clipboard" => {
+            app.desktop()?;
+            Ok((execute_clipboard(node, prev)?, None))
+        }
         "action.file" => Ok((execute_file(app, automation_id, node, prev)?, None)),
         "action.command" => Ok((
             execute_command(app, automation_id, run_id, node, prev).await?,
@@ -750,6 +764,7 @@ async fn execute_delay(app: &AppHandle, run_id: &str, node: &FlowNode) -> Result
     }
 }
 
+#[cfg(feature = "desktop")]
 fn execute_clipboard(node: &FlowNode, prev: &NodeOutput) -> Result<NodeOutput, String> {
     let clipboard = node.data.get("clipboard").cloned().unwrap_or(Value::Null);
     let op = clipboard
@@ -1278,7 +1293,7 @@ fn compose_agent_spec(automation: &Automation, node: &FlowNode) -> Value {
 }
 
 fn now_iso() -> String {
-    Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
+    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
 fn clip(text: &str, max_bytes: usize) -> String {
@@ -1627,6 +1642,25 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn daemon_rejects_desktop_clipboard_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = AppHandle::new(dir.path().to_owned());
+        let mut read = node("read", "action.clipboard");
+        read.data = json!({"clipboard": {"op": "read"}});
+        let automation = graph(vec![read]);
+        let result = execute_node(
+            &app,
+            &automation,
+            "test",
+            &automation.nodes[0],
+            &NodeOutput::from_text(""),
+            RunOrigin::Manual,
+        )
+        .await;
+        assert!(matches!(result, Err(message) if message.to_ascii_lowercase().contains("desktop")));
     }
 
     #[test]

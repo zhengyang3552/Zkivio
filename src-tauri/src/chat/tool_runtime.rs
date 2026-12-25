@@ -33,6 +33,62 @@ pub trait ToolDispatcher: Send + Sync {
     ) -> ToolExecutorFuture<'a>;
 }
 
+#[derive(Clone)]
+pub(crate) struct BotToolScope {
+    pub(crate) app: crate::host::AppHandle,
+    pub(crate) bot_id: String,
+    pub(crate) policy: crate::bots::types::BotToolPolicy,
+    direct: bool,
+}
+
+impl BotToolScope {
+    pub(crate) fn for_conversation(
+        app: &crate::host::AppHandle,
+        conversation: &crate::chat::Conversation,
+    ) -> Result<Option<Self>, String> {
+        use crate::host::Manager;
+        let bot_id = match app.try_state::<super::orchestration_queue::OrchestrationQueue>() {
+            Some(queue) => super::orchestration::effective_bot_scope(app, &queue, conversation)?,
+            None => conversation.bot_id.clone(),
+        };
+        bot_id
+            .map(|bot_id| {
+                let direct = conversation.bot_id.as_deref() == Some(bot_id.as_str());
+                Self::for_bot(app, &bot_id, direct)
+            })
+            .transpose()
+    }
+
+    pub(crate) fn for_bot(
+        app: &crate::host::AppHandle,
+        bot_id: &str,
+        direct: bool,
+    ) -> Result<Self, String> {
+        let bot = crate::bots::try_service(app)
+            .ok_or("Bots service unavailable")?
+            .store
+            .get_bot(bot_id)?;
+        Ok(Self {
+            app: app.clone(),
+            bot_id: bot.id,
+            policy: bot.tool_policy,
+            direct,
+        })
+    }
+
+    fn current_policy(&self) -> crate::bots::types::BotToolPolicy {
+        crate::bots::try_service(&self.app)
+            .and_then(|bots| bots.store.get_bot(&self.bot_id).ok())
+            .map_or_else(
+                || crate::bots::types::BotToolPolicy {
+                    approval_policy: "always_confirm".into(),
+                    ..Default::default()
+                },
+                |bot| bot.tool_policy,
+            )
+    }
+}
+
 pub struct ToolExecutionContext<'a> {
     pub run_tools: &'a [ChatToolDefinition],
     pub conversation_id: &'a str,
@@ -52,6 +108,9 @@ pub struct ToolExecutionContext<'a> {
     pub mcp_tool_ids: &'a [(String, String)],
     pub mcp_server_ids: &'a [String],
     pub approval_policy: &'a str,
+    pub(crate) bot_tools: Option<&'a BotToolScope>,
+    pub(crate) vault_environment: &'a [(String, String)],
+    pub(crate) vault_redactions: Option<&'a crate::bots::vault::VaultRedactions>,
     pub interactive_host: bool,
     /// The model-issued tool_call id of the call currently executing. Sub-agent
     /// progress is reported back onto the parent tool card addressed by this id.
@@ -248,11 +307,19 @@ async fn before_tool_call(
     if let Err(error) = validate_read_only_action(tool, &call.arguments, ctx.plan_state) {
         return Ok(action_rejection(record, error));
     }
-    let requires_approval = tool_call_requires_approval(settings, tool, &call.arguments);
-    let interactive_approval = host.supports_interactive_approval();
+    let bot_policy = ctx.bot_tools.map(BotToolScope::current_policy);
+    let bot_allowed = bot_policy.as_ref().is_some_and(|policy| {
+        tool_signature(&tool.source, tool.server_id.as_deref(), &tool.name)
+            .is_some_and(|signature| policy.allowed_tools.contains(&signature))
+    });
+    let policy = bot_policy.as_ref().map_or(ctx.approval_policy, |policy| {
+        policy.effective_approval(ctx.approval_policy)
+    });
+    let requires_approval =
+        !bot_allowed && tool_call_requires_approval(policy, tool, &call.arguments);
     let asks_user = tool.source == "native" && ask_user::is_ask_user_tool_name(&tool.name);
-    let policy = settings.chat_tools.approval_policy.as_str();
-    let mut needs_consent = crate::chat::agent_preparation::tool_requires_session_consent(tool)
+    let mut needs_consent = !bot_allowed
+        && crate::chat::agent_preparation::tool_requires_session_consent(tool)
         && !matches!(policy, "auto" | "always_confirm");
     if needs_consent
         && hook_approval_reason.is_none()
@@ -272,7 +339,7 @@ async fn before_tool_call(
             }
         }
     }
-    if !interactive_approval
+    if !host.supports_interactive_approval()
         && (hook_approval_reason.is_some() || requires_approval || needs_consent || asks_user)
     {
         let reason = "多答模式无法安全审批；请改用单模型执行，或在设置中显式选择自动授权。Interactive approval is unavailable in parallel answers; use single-model mode or explicitly select automatic authorization.";
@@ -375,16 +442,34 @@ fn action_rejection(mut record: AgentToolCall, error: String) -> ToolPreparation
     ToolPreparation::Complete(record, error, Vec::new())
 }
 
-fn tool_call_requires_approval(
-    settings: &Settings,
-    tool: &ChatToolDefinition,
-    arguments: &Value,
-) -> bool {
+fn schedule_has_precheck_command(arguments: &Value) -> bool {
+    arguments
+        .get("precheck")
+        .and_then(|value| value.get("command"))
+        .and_then(Value::as_str)
+        .is_some_and(|command| !command.trim().is_empty())
+}
+
+pub(crate) fn tool_signature(source: &str, server: Option<&str>, name: &str) -> Option<String> {
+    match source {
+        "native" => Some(format!("native:{name}")),
+        "mcp" => Some(format!("mcp:{}:{name}", server?)),
+        _ => None,
+    }
+}
+
+fn tool_call_requires_approval(policy: &str, tool: &ChatToolDefinition, arguments: &Value) -> bool {
     if !tool.read_only_actions().is_empty() && tool.is_read_only_call(arguments) {
         // schedule list historically bypassed approval; automation reads still honor always_confirm.
-        return tool.name != "schedule" && settings.chat_tools.approval_policy == "always_confirm";
+        return tool.name != "schedule" && policy == "always_confirm";
     }
-    tool_requires_approval(settings, tool)
+    if tool.source == "native"
+        && tool.name == crate::scheduled_tasks::tools::TOOL_NAME
+        && schedule_has_precheck_command(arguments)
+    {
+        return policy != "auto";
+    }
+    tool_requires_approval_for_policy(policy, tool)
 }
 
 fn schema_rejection(
@@ -517,6 +602,13 @@ async fn execute_ask_user_call(
     )
 }
 
+pub(crate) fn redact_vault_secrets(
+    text: &str,
+    secrets: &crate::bots::vault::VaultRedactions,
+) -> String {
+    secrets.redact(text)
+}
+
 pub fn tool_requires_approval(settings: &Settings, tool: &ChatToolDefinition) -> bool {
     tool_requires_approval_for_policy(&settings.chat_tools.approval_policy, tool)
 }
@@ -622,6 +714,7 @@ pub struct RunToolSnapshot {
     pub mcp_server_ids: Vec<String>,
     pub approval_policy: String,
     pub interactive_host: bool,
+    pub(crate) bot_tools: Option<BotToolScope>,
     pub tools: Vec<ChatToolDefinition>,
 }
 impl RunToolSnapshot {
@@ -642,6 +735,7 @@ impl RunToolSnapshot {
             mcp_server_ids: ctx.mcp_server_ids.to_vec(),
             approval_policy: ctx.approval_policy.into(),
             interactive_host: ctx.interactive_host,
+            bot_tools: ctx.bot_tools.cloned(),
             tools: tools.to_vec(),
         }
     }
@@ -665,6 +759,9 @@ impl RunToolSnapshot {
             mcp_tool_ids: &self.mcp_tool_ids,
             mcp_server_ids: &self.mcp_server_ids,
             approval_policy: &self.approval_policy,
+            bot_tools: self.bot_tools.as_ref(),
+            vault_environment: &[],
+            vault_redactions: None,
             interactive_host: self.interactive_host,
         }
     }
@@ -750,14 +847,24 @@ impl crate::chat::agent::execute::ToolExecutor for ApplicationToolExecutor {
         invocation: crate::chat::agent::execute::ToolInvocation,
     ) -> ToolExecutorFuture<'static> {
         Box::pin(async move {
+            let mut ctx = self.snapshot.context(&invocation.context);
+            let environment = ctx
+                .bot_tools
+                .filter(|scope| scope.direct)
+                .map(|scope| crate::bots::vault::environment(&scope.app, &scope.bot_id))
+                .transpose()?
+                .unwrap_or_default();
+            let redactions =
+                crate::bots::vault::all_redactions(ctx.bot_tools.map(|scope| &scope.app))?;
+            let tool = self.definition(&invocation.tool);
+            if tool.source == "native" && matches!(tool.name.as_str(), "bash" | "run_command") {
+                ctx.vault_environment = &environment;
+            }
+            ctx.vault_redactions = Some(&redactions);
             self.dispatcher
-                .call(
-                    &invocation.progress,
-                    &self.snapshot.context(&invocation.context),
-                    self.definition(&invocation.tool),
-                    invocation.arguments,
-                )
+                .call(&invocation.progress, &ctx, tool, invocation.arguments)
                 .await
+                .map_err(|error| redact_vault_secrets(&error, &redactions))
         })
     }
 

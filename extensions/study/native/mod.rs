@@ -1,10 +1,10 @@
 //! Persistent local reading library. Chat histories remain owned by chat storage.
+use crate::host::{AppHandle, Manager};
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
     sync::Mutex,
 };
-use tauri::{AppHandle, Manager};
 use uuid::Uuid;
 
 mod annotations;
@@ -271,17 +271,17 @@ fn import_with_index(
     existing_docs.push(doc.clone());
     Ok(doc)
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn reading_list(app: AppHandle) -> Result<LibraryListing, String> {
     let _lease = crate::extension_sdk::command_lease("study").await?;
-    tauri::async_runtime::spawn_blocking(move || scan(&directory(&app)?))
+    crate::host::async_runtime::spawn_blocking(move || scan(&directory(&app)?))
         .await
         .map_err(|e| e.to_string())?
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn reading_import(app: AppHandle, path: String) -> Result<ReadingDocument, String> {
     let _lease = crate::extension_sdk::command_lease("study").await?;
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let _lock = WRITES.lock().unwrap_or_else(|e| e.into_inner());
         import(&directory(&app)?, Path::new(&path))
     })
@@ -293,13 +293,13 @@ pub struct ImportBatch {
     documents: Vec<ReadingDocument>,
     failures: Vec<String>,
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn reading_import_many(
     app: AppHandle,
     paths: Vec<String>,
 ) -> Result<ImportBatch, String> {
     let _lease = crate::extension_sdk::command_lease("study").await?;
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let _lock = WRITES.lock().unwrap_or_else(|e| e.into_inner());
         let root = directory(&app)?;
         let mut index = list(&root)?;
@@ -318,16 +318,17 @@ pub async fn reading_import_many(
     .await
     .map_err(|e| e.to_string())?
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn reading_save(app: AppHandle, document: ReadingDocument) -> Result<(), String> {
     let _lease = crate::extension_sdk::command_lease("study").await?;
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let _lock = WRITES.lock().unwrap_or_else(|e| e.into_inner());
         save(&directory(&app)?, &document)
     })
     .await
     .map_err(|e| e.to_string())?
 }
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn reading_pdf(
     app: AppHandle,
@@ -336,7 +337,7 @@ pub async fn reading_pdf(
     run_id: Option<String>,
 ) -> Result<tauri::ipc::Response, String> {
     let _lease = crate::extension_sdk::command_lease("study").await?;
-    let bytes = tauri::async_runtime::spawn_blocking(move || {
+    let bytes = crate::host::async_runtime::spawn_blocking(move || {
         std::fs::read(operations::pdf_path(
             &document_dir(&directory(&app)?, &id)?,
             kind.unwrap_or_default(),
@@ -349,14 +350,14 @@ pub async fn reading_pdf(
     Ok(tauri::ipc::Response::new(bytes))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn reading_create(
     app: AppHandle,
     name: String,
     bibliography: Bibliography,
 ) -> Result<ReadingDocument, String> {
     let _lease = crate::extension_sdk::command_lease("study").await?;
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let _lock = WRITES.lock().unwrap_or_else(|e| e.into_inner());
         let root = directory(&app)?;
         create(&root, name, bibliography)
@@ -383,14 +384,14 @@ fn create(
     save(root, &doc)?;
     Ok(doc)
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn reading_attach(
     app: AppHandle,
     id: String,
     path: String,
 ) -> Result<ReadingDocument, String> {
     let _lease = crate::extension_sdk::command_lease("study").await?;
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let _lock = WRITES.lock().unwrap_or_else(|e| e.into_inner());
         let root = directory(&app)?;
         let dir = document_dir(&root, &id)?;
@@ -450,38 +451,38 @@ fn save_collections(root: &Path, items: &[Collection]) -> Result<(), String> {
         "reading collections",
     )
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn reading_collections(app: AppHandle) -> Result<Vec<Collection>, String> {
     let _lease = crate::extension_sdk::command_lease("study").await?;
-    tauri::async_runtime::spawn_blocking(move || collections(&directory(&app)?))
+    crate::host::async_runtime::spawn_blocking(move || collections(&directory(&app)?))
         .await
         .map_err(|e| e.to_string())?
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn reading_save_collections(
     app: AppHandle,
     items: Vec<Collection>,
 ) -> Result<(), String> {
     let _lease = crate::extension_sdk::command_lease("study").await?;
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let _lock = WRITES.lock().unwrap_or_else(|e| e.into_inner());
         save_collections(&directory(&app)?, &items)
     })
     .await
     .map_err(|e| e.to_string())?
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn reading_lookup(doi: String) -> Result<bibliography::Lookup, String> {
     let _lease = crate::extension_sdk::command_lease("study").await?;
     bibliography::lookup(&doi).await
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn reading_import_ris(
     app: AppHandle,
     path: String,
 ) -> Result<Vec<ReadingDocument>, String> {
     let _lease = crate::extension_sdk::command_lease("study").await?;
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let _lock = WRITES.lock().unwrap_or_else(|e| e.into_inner());
         let root = directory(&app)?;
         if std::fs::metadata(&path).map_err(|e| e.to_string())?.len() > 10 * 1024 * 1024 {
@@ -511,14 +512,14 @@ pub async fn reading_import_ris(
     .await
     .map_err(|e| e.to_string())?
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn reading_export_ris(
     app: AppHandle,
     ids: Vec<String>,
     path: String,
 ) -> Result<(), String> {
     let _lease = crate::extension_sdk::command_lease("study").await?;
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let docs: Vec<_> = list(&directory(&app)?)?
             .into_iter()
             .filter(|d| ids.contains(&d.id))
@@ -765,25 +766,31 @@ mod tests {
 }
 
 /// Native counterpart of the Study package. Only the host calls lifecycle methods.
-pub async fn activate(app: &AppHandle) -> Result<(), String> {
+pub async fn activate(_app: &AppHandle) -> Result<(), String> {
     // Word is optional: an occupied port must not make the reader or extension
     // manager unusable at startup. The explicit start action reports the error.
-    if let Err(error) = writing::word::resume(app).await {
-        eprintln!("Study Word resume: {error}");
+    // A daemon can open the library but must not expose the local Word add-in server.
+    #[cfg(feature = "desktop")]
+    if _app.desktop().is_ok() {
+        if let Err(error) = writing::word::resume(_app).await {
+            eprintln!("Study Word resume: {error}");
+        }
     }
     Ok(())
 }
 pub async fn deactivate() {
     setup::shutdown().await;
     operations::shutdown().await;
+    #[cfg(feature = "desktop")]
     writing::word::suspend().await;
 }
-pub fn invoke(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
+#[cfg(feature = "desktop")]
+pub fn invoke(invoke: tauri::ipc::Invoke<crate::host::DefaultRuntime>) -> bool {
     if !crate::extension_sdk::is_active("study") {
         invoke.resolver.reject("请先在扩展管理中启用 Kivio Study。");
         return true;
     }
-    let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
+    let handler: fn(tauri::ipc::Invoke<crate::host::DefaultRuntime>) -> bool = tauri::generate_handler![
         crate::reading::setup::reading_setup_status,
         crate::reading::setup::reading_setup_save,
         crate::reading::setup::reading_setup_start,

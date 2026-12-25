@@ -1,3 +1,4 @@
+import { useDockCapabilities } from './useDockCapabilities'
 // 当前分支卡片：分支已有 PR 时显示该 PR（可展开）；没有 PR 且不在默认分支时，
 // 就地展开创建表单。提交由后端先推送未推送的提交，再用 gh 创建 PR。
 import { useEffect, useState } from 'react'
@@ -20,6 +21,7 @@ export function PullRequestBranchCard({ list, workdir, lang, t, expanded, onTogg
   onToggle: () => void
   onRefresh: () => void
 }) {
+  const { pullRequestWrite } = useDockCapabilities(workdir)
   const [creating, setCreating] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [title, setTitle] = useState('')
@@ -101,7 +103,7 @@ export function PullRequestBranchCard({ list, workdir, lang, t, expanded, onTogg
           <div className="chat-pr-branch-empty">
             <span className="min-w-0 flex-1">{t.prNoPrForBranch}</span>
             {!creating && (
-              <Button size="sm" variant="primary" onClick={() => setCreating(true)}>
+              <Button size="sm" variant="primary" disabled={!pullRequestWrite} title={pullRequestWrite ? undefined : t.dockDevelopmentReadOnly} onClick={() => setCreating(true)}>
                 <GitPullRequestCreate size={12} />
                 {t.prCreate}
               </Button>
@@ -128,7 +130,7 @@ export function PullRequestBranchCard({ list, workdir, lang, t, expanded, onTogg
               <div className="chat-pr-create-row">
                 <span className="min-w-0 flex-1 text-[11px] text-[var(--text-faint)]">{t.prCreatePushHint}</span>
                 <Button size="sm" variant="ghost" onClick={() => setCreating(false)} disabled={submitting}>{t.prCancel}</Button>
-                <Button size="sm" variant="primary" type="submit" disabled={!title.trim() || !target || submitting}>
+                <Button size="sm" variant="primary" type="submit" disabled={!pullRequestWrite || !title.trim() || !target || submitting}>
                   {submitting && <Loader2 size={12} className="animate-spin" />}
                   {submitting ? t.prCreating : t.prCreateSubmit}
                 </Button>

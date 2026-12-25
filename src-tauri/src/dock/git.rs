@@ -285,7 +285,7 @@ fn git_success(workdir: &str, args: &[&str]) -> Result<GitOutput, String> {
 
 // ---- 仓库定位与状态 ----
 
-fn discover_repo(workdir: &str) -> Result<Option<String>, String> {
+pub(crate) fn discover_repo(workdir: &str) -> Result<Option<String>, String> {
     let trimmed = workdir.trim();
     if trimmed.is_empty() {
         return Ok(None);
@@ -726,13 +726,13 @@ fn git_diff_sync(
     })
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_git_diff(
     workdir: String,
     mode: Option<String>,
     path: Option<String>,
 ) -> Result<GitDiffResponse, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         git_diff_sync(&workdir, mode.as_deref(), path.as_deref())
     })
     .await
@@ -829,13 +829,13 @@ fn git_commit_diff_sync(
     })
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_git_commit_diff(
     workdir: String,
     commit: String,
     path: Option<String>,
 ) -> Result<GitDiffResponse, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         git_commit_diff_sync(&workdir, &commit, path.as_deref())
     })
     .await
@@ -964,14 +964,14 @@ fn git_log_sync(
     Ok(GitLogResponse { commits, has_more })
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_git_log(
     workdir: String,
     limit: Option<usize>,
     skip: Option<usize>,
     all_branches: Option<bool>,
 ) -> Result<GitLogResponse, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         git_log_sync(&workdir, limit, skip, all_branches.unwrap_or(true))
     })
     .await
@@ -1105,15 +1105,15 @@ fn list_remotes(repo_root: &str) -> Result<Vec<String>, String> {
         .collect())
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_git_branches(workdir: String) -> Result<GitBranchesResponse, String> {
-    tauri::async_runtime::spawn_blocking(move || git_branches_sync(&workdir))
+    crate::host::async_runtime::spawn_blocking(move || git_branches_sync(&workdir))
         .await
         .map_err(|e| format!("dock_git_branches join: {e}"))?
 }
 
 pub(crate) async fn worktree_branch_refs(workdir: String) -> Result<GitBranchesResponse, String> {
-    tauri::async_runtime::spawn_blocking(move || git_branch_refs(&workdir, true))
+    crate::host::async_runtime::spawn_blocking(move || git_branch_refs(&workdir, true))
         .await
         .map_err(|error| format!("list worktree branches: {error}"))?
 }
@@ -1159,9 +1159,9 @@ fn validate_branch_name(repo_root: &str, branch: &str) -> Result<String, String>
 
 macro_rules! dock_git_mutation {
     ($name:ident, $sync:ident, ($($arg:ident : $ty:ty),*)) => {
-        #[tauri::command]
+        #[cfg_attr(feature = "desktop", tauri::command)]
         pub async fn $name(workdir: String, $($arg: $ty),*) -> Result<GitOperationResponse, String> {
-            tauri::async_runtime::spawn_blocking(move || $sync(&workdir, $($arg),*))
+            crate::host::async_runtime::spawn_blocking(move || $sync(&workdir, $($arg),*))
                 .await
                 .map_err(|e| format!("{} join: {e}", stringify!($name)))?
         }
@@ -1411,6 +1411,48 @@ dock_git_mutation!(dock_git_pull, git_pull_sync, ());
 
 /// 为对话新建独立 worktree：放在项目旁边的 `<仓库名>-worktrees/` 目录，
 /// 从 `base`（缺省为当前分支）拉出新分支 `kivio/<短 id>`。返回 (路径, 分支)。
+/// Child checkouts must be independent repositories under this exact project.
+/// Never let Git walk up from a missing, moved or linked child to another repo.
+pub(crate) fn worktree_repository(root: &str, repository: Option<&str>) -> Result<String, String> {
+    let Some(relative) = repository else {
+        return Ok(root.to_owned());
+    };
+    let denied = || "请选择项目内的独立 Git 仓库。".to_string();
+    let root = Path::new(root);
+    let path = Path::new(relative);
+    if !root.is_absolute() || !(1..=2).contains(&path.components().count()) {
+        return Err(denied());
+    }
+    let mut child = root.to_path_buf();
+    for part in path.components() {
+        let Component::Normal(name) = part else {
+            return Err(denied());
+        };
+        if name.to_string_lossy().starts_with('.') {
+            return Err(denied());
+        }
+        child.push(name);
+        let meta = fs::symlink_metadata(&child).map_err(|_| denied())?;
+        if !meta.is_dir() || is_link(&meta) {
+            return Err(denied());
+        }
+    }
+    let marker = fs::symlink_metadata(child.join(".git")).map_err(|_| denied())?;
+    if !marker.is_dir() || is_link(&marker) {
+        return Err(denied());
+    }
+    let canonical = child.canonicalize().map_err(|_| denied())?;
+    if !canonical.starts_with(root.canonicalize().map_err(|_| denied())?) {
+        return Err(denied());
+    }
+    let checkout = child.to_str().ok_or_else(denied)?;
+    let actual = discover_repo(checkout)?.ok_or_else(denied)?;
+    if Path::new(&actual).canonicalize().map_err(|_| denied())? != canonical {
+        return Err(denied());
+    }
+    Ok(checkout.to_owned())
+}
+
 pub(crate) fn create_conversation_worktree(
     workdir: &str,
     conversation_id: &str,
@@ -1609,9 +1651,9 @@ fn publish_readiness_sync(workdir: &str) -> GitPublishReadiness {
     }
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_git_publish_readiness(workdir: String) -> Result<GitPublishReadiness, String> {
-    tauri::async_runtime::spawn_blocking(move || Ok(publish_readiness_sync(&workdir)))
+    crate::host::async_runtime::spawn_blocking(move || Ok(publish_readiness_sync(&workdir)))
         .await
         .map_err(|e| format!("dock_git_publish_readiness join: {e}"))?
 }
@@ -1749,7 +1791,7 @@ pub(crate) async fn initialize_managed_project(
     root: std::path::PathBuf,
     name: String,
 ) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         use std::io::Write;
 
         let workdir = root.to_string_lossy();
@@ -1842,9 +1884,9 @@ fn git_diff_stat_for_state(state: &GitRepoState) -> Result<GitDiffStatResponse, 
     })
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_git_diff_stat(workdir: String) -> Result<GitDiffStatResponse, String> {
-    tauri::async_runtime::spawn_blocking(move || git_diff_stat_sync(&workdir))
+    crate::host::async_runtime::spawn_blocking(move || git_diff_stat_sync(&workdir))
         .await
         .map_err(|e| format!("dock_git_diff_stat join: {e}"))?
 }
@@ -1870,12 +1912,12 @@ fn git_snapshot_sync(
     Ok(GitSnapshotResponse { state, diff_stat })
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_git_snapshot(
     workdir: String,
     include_diff_stat: Option<bool>,
 ) -> Result<GitSnapshotResponse, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         git_snapshot_sync(&workdir, include_diff_stat.unwrap_or(false))
     })
     .await
@@ -1887,6 +1929,9 @@ fn git_add_to_gitignore_sync(workdir: &str, path: String) -> Result<GitOperation
     let path = validate_repo_relative_path(&path)?;
     let pattern = format!("/{path}");
     let gitignore_path = Path::new(&state.repo_root).join(".gitignore");
+    if fs::symlink_metadata(&gitignore_path).is_ok_and(|meta| !meta.is_file() || is_link(&meta)) {
+        return Err("不能通过链接修改 .gitignore".into());
+    }
     let mut content = match fs::read_to_string(&gitignore_path) {
         Ok(content) => content,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -1906,7 +1951,22 @@ fn git_add_to_gitignore_sync(workdir: &str, path: String) -> Result<GitOperation
         }
         content.push_str(&pattern);
         content.push('\n');
-        fs::write(&gitignore_path, content)
+        // Open without following a link even if the file changed after the read.
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+        }
+        options
+            .open(&gitignore_path)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, content.as_bytes()))
             .map(|_| GitOutput {
                 stdout: String::new(),
                 stderr: String::new(),
@@ -2089,11 +2149,90 @@ pub(crate) fn refresh_worktree_status(worktree: &mut DiscoveredGitWorktree) -> R
     Ok(())
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_git_status(workdir: String) -> Result<GitRepoState, String> {
-    tauri::async_runtime::spawn_blocking(move || git_status_sync(&workdir))
+    crate::host::async_runtime::spawn_blocking(move || git_status_sync(&workdir))
         .await
         .map_err(|e| format!("dock_git_status join: {e}"))?
+}
+
+fn is_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return true; // junction or other reparse point
+        }
+    }
+    metadata.is_symlink()
+}
+
+/// Probe the project itself, direct children and one level of grouping folders.
+/// A marker is a discovery hint only. Git and RPC access checks still run on use.
+fn project_repositories(workdir: &str) -> Result<Vec<String>, String> {
+    let root = Path::new(workdir);
+    if !root.is_absolute() || !root.is_dir() {
+        return Err("项目目录不可用".into());
+    }
+    let mut repos = Vec::new();
+    let mut pending = std::collections::VecDeque::from([(root.to_path_buf(), 0)]);
+    while let Some((directory, depth)) = pending.pop_front() {
+        let marker = directory.join(".git");
+        let is_repository = fs::symlink_metadata(&marker).is_ok_and(|meta| {
+            !is_link(&meta)
+                && (meta.is_dir()
+                    || (meta.is_file()
+                        && (depth == 0
+                            || (meta.len() < 4096
+                                && fs::read_to_string(&marker).is_ok_and(|reference| {
+                                    reference.replace('\\', "/").contains("/modules/")
+                                })))))
+        });
+        if is_repository {
+            repos.push(directory.to_string_lossy().into_owned());
+            if repos.len() == 128 {
+                break;
+            }
+        }
+        if depth == 2 || (depth == 1 && is_repository) {
+            continue;
+        }
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(e) if depth == 0 => return Err(e.to_string()),
+            Err(_) => continue,
+        };
+        for entry in entries.flatten().take(4096) {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.')
+                || matches!(
+                    name.as_ref(),
+                    "node_modules" | "target" | "dist" | "build" | "vendor"
+                )
+            {
+                continue;
+            }
+            if pending.len() >= 4096 {
+                break;
+            }
+            if entry
+                .metadata()
+                .is_ok_and(|meta| meta.is_dir() && !is_link(&meta))
+            {
+                pending.push_back((entry.path(), depth + 1));
+            }
+        }
+    }
+    repos.sort();
+    Ok(repos)
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn dock_project_repositories(workdir: String) -> Result<Vec<String>, String> {
+    crate::host::async_runtime::spawn_blocking(move || project_repositories(&workdir))
+        .await
+        .map_err(|e| format!("dock_project_repositories join: {e}"))?
 }
 
 #[cfg(test)]
@@ -2269,6 +2408,91 @@ mod tests {
         // 路径穿越被拒绝。
         assert!(build_untracked_file_patch(dir.to_str().unwrap(), "../evil.txt").is_err());
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn project_repositories_discover_independent_roots_without_following_links() {
+        let temp = tempfile::tempdir().expect("temp");
+        let project = temp.path().join("shop");
+        let web = project.join("web");
+        let api = project.join("packages").join("api");
+        let outside = temp.path().join("outside");
+        for repo in [&web, &api, &outside, &project.join("node_modules/nested")] {
+            fs::create_dir_all(repo).unwrap();
+            git_init_sync(repo.to_str().unwrap(), Some("main".into())).unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, project.join("linked")).unwrap();
+        let repos = project_repositories(project.to_str().unwrap()).unwrap();
+        assert_eq!(repos, [api.to_str().unwrap(), web.to_str().unwrap()]);
+        fs::write(web.join("note.txt"), "web only").unwrap();
+        assert!(git_stage_all_sync(web.to_str().unwrap()).unwrap().ok);
+        assert!(git_status_sync(web.to_str().unwrap()).unwrap().entries[0].staged);
+        assert!(git_status_sync(api.to_str().unwrap())
+            .unwrap()
+            .entries
+            .is_empty());
+        #[cfg(unix)]
+        {
+            let target = outside.join("file");
+            fs::write(&target, "safe").unwrap();
+            std::os::unix::fs::symlink(&target, web.join(".gitignore")).unwrap();
+            assert!(git_add_to_gitignore_sync(web.to_str().unwrap(), "note.txt".into()).is_err());
+            assert_eq!(fs::read_to_string(target).unwrap(), "safe");
+        }
+    }
+
+    #[test]
+    fn nested_project_worktree_only_branches_the_selected_repository() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("shop");
+        let root = project.to_str().unwrap();
+        let api = project.join("packages/api");
+        let web = project.join("web");
+        for path in [&api, &web] {
+            fs::create_dir_all(path).unwrap();
+            let dir = path.to_str().unwrap();
+            git_init_sync(dir, Some("main".into())).unwrap();
+            fs::write(
+                path.join("repo.txt"),
+                path.file_name().unwrap().to_string_lossy().as_bytes(),
+            )
+            .unwrap();
+            git_success(dir, &["add", "repo.txt"]).unwrap();
+            git_success(
+                dir,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "-m",
+                    "init",
+                ],
+            )
+            .unwrap();
+        }
+        let selected = worktree_repository(root, Some("packages/api")).unwrap();
+        let (checkout, _) =
+            create_conversation_worktree(&selected, "conv_nested123", None).unwrap();
+        assert_eq!(
+            fs::read_to_string(Path::new(&checkout).join("repo.txt")).unwrap(),
+            "api"
+        );
+        assert_eq!(list_repo_worktrees(&selected).unwrap().len(), 2);
+        assert_eq!(list_repo_worktrees(web.to_str().unwrap()).unwrap().len(), 1);
+        for invalid in ["", "..", "../shop", "packages", "packages/missing", "/web"] {
+            assert!(
+                worktree_repository(root, Some(invalid)).is_err(),
+                "{invalid}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&api, project.join("linked")).unwrap();
+            assert!(worktree_repository(root, Some("linked")).is_err());
+        }
     }
 
     #[test]

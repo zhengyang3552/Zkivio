@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core'
+import { invokeEntity as invoke } from '../api/environmentIpc'
 
 /** Persisted attachments use a bare filename; generated files use absolute paths. */
 export function fileLocationAction(path?: string | null, conversationId?: string | null): (() => Promise<void>) | undefined {

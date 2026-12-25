@@ -6,8 +6,8 @@ use super::{
         SubagentTranscriptPage, SubagentView,
     },
 };
+use crate::host::{AppHandle, Manager};
 use crate::state::AppState;
-use tauri::{AppHandle, Manager};
 
 async fn project(app: &AppHandle, record: AgentRecord) -> Result<SubagentView, String> {
     let mut view = view::project(app, record.clone());
@@ -59,7 +59,7 @@ async fn roster(app: &AppHandle, root: &str) -> Result<SubagentRoster, String> {
     })
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_subagent_snapshot(
     app: AppHandle,
     conversation_id: String,
@@ -67,8 +67,11 @@ pub async fn chat_subagent_snapshot(
     roster(&app, &conversation_id).await
 }
 
-#[tauri::command]
-pub fn chat_subagent_waiting(state: tauri::State<'_, AppState>, conversation_id: String) -> bool {
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub fn chat_subagent_waiting(
+    state: crate::host::State<'_, AppState>,
+    conversation_id: String,
+) -> bool {
     !state.sub_agents.user_interrupted(&conversation_id)
         && !state
             .sub_agents
@@ -77,7 +80,7 @@ pub fn chat_subagent_waiting(state: tauri::State<'_, AppState>, conversation_id:
             .is_empty()
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_subagent_open(
     app: AppHandle,
     conversation_id: String,
@@ -89,7 +92,7 @@ pub async fn chat_subagent_open(
     project(&app, record).await
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_subagent_send(
     app: AppHandle,
     conversation_id: String,
@@ -121,7 +124,7 @@ pub async fn chat_subagent_send(
     })
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_subagent_kill(
     app: AppHandle,
     conversation_id: String,
@@ -135,7 +138,7 @@ pub async fn chat_subagent_kill(
     .await
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_subagent_park(
     app: AppHandle,
     conversation_id: String,
@@ -149,7 +152,7 @@ pub async fn chat_subagent_park(
     .await
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_subagent_transcript(
     app: AppHandle,
     conversation_id: String,
@@ -167,7 +170,7 @@ pub async fn chat_subagent_transcript(
     .await
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_subagent_activity(
     app: AppHandle,
     conversation_id: String,
@@ -185,7 +188,7 @@ pub struct SubagentRoleSummary {
     unsupported: Vec<String>,
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_subagent_roles(
     app: AppHandle,
     conversation_id: Option<String>,
@@ -201,7 +204,7 @@ pub async fn chat_subagent_roles(
             &settings.chat_tools.native_tools.working_directory,
         )?;
         state
-            .chat_runtime()
+            .chat_resources()
             .resource_catalog(
                 &app,
                 &root,
@@ -214,7 +217,7 @@ pub async fn chat_subagent_roles(
             .clone()
     } else {
         let app = app.clone();
-        tauri::async_runtime::spawn_blocking(move || {
+        crate::host::async_runtime::spawn_blocking(move || {
             let plugins = crate::plugins::packages::discover_active()?;
             let user = crate::agents::user_agents_dir(&app)?;
             Ok::<_, String>(crate::agents::load_agent_definitions(

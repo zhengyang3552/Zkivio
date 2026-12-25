@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core'
+import { invoke } from './environmentIpc'
 import type { PluginDetails, PluginPackage } from './pluginPackages'
 
 /** 与 src-tauri/src/market.rs 的快照契约保持一致。 */
@@ -20,12 +20,19 @@ export type MarketManifest = {
   checkCommand: string | null
   repository: string | null
   revision: string
+  /** Absent on hosts that predate the signed registry. */
+  channel?: 'official' | 'community'
+  version?: string
+  minHostVersion?: string
+  compatible?: boolean
 }
 
 export type MarketLocal = {
   packageId?: string | null
   status: 'ready' | 'failed'
   enabled: boolean
+  installedVersion?: string | null
+  updateAvailable?: boolean
   error: string | null
 }
 
@@ -34,16 +41,22 @@ export type MarketPlugin = { manifest: MarketManifest; local: MarketLocal | null
 export type MarketSnapshot = {
   categories: { id: string; name: string }[]
   plugins: MarketPlugin[]
+  registry?: { sequence: number; commit: string; publishedAt: string } | null
 }
 
 export const MARKET_CHANGED_EVENT = 'kivio-market-changed'
 
-export const marketApi = {
-  snapshot: () => invoke<MarketSnapshot>('market_snapshot'),
-  install: (id: string) => invoke<MarketSnapshot>('market_install', { id }),
-  uninstall: (id: string) => invoke<MarketSnapshot>('market_uninstall', { id }),
-  setEnabled: (id: string, enabled: boolean) => invoke<MarketSnapshot>('market_set_enabled', { id, enabled }),
+export function createMarketApi(call: (cmd: string, args?: Record<string, unknown>) => Promise<MarketSnapshot>) {
+  return {
+    snapshot: () => call('market_snapshot'),
+    refresh: () => call('market_refresh'),
+    install: (id: string) => call('market_install', { id }),
+    uninstall: (id: string) => call('market_uninstall', { id }),
+    setEnabled: (id: string, enabled: boolean) => call('market_set_enabled', { id, enabled }),
+  }
 }
+
+export const marketApi = createMarketApi(invoke)
 
 export type MarketplacePlugin = {
   name: string

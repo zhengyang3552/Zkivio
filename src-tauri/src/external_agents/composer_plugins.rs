@@ -6,11 +6,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::host::{AppHandle, State};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use rmcp::model::IconTheme;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tauri::{AppHandle, State};
 
 use crate::external_agents::detection::detect_availability_single;
 use crate::external_agents::registry::get_agent_def;
@@ -1372,7 +1372,7 @@ pub async fn list_external_cli_composer_plugins(
     Ok(items)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_list_composer_plugins(
     app: AppHandle,
     state: State<'_, AppState>,

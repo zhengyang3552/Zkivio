@@ -1,10 +1,14 @@
 use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
+#[cfg(feature = "desktop")]
+use crate::host::Manager;
+use crate::host::{AppHandle, Emitter};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
+#[cfg(feature = "desktop")]
+use tauri::WebviewWindow;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::{mpsc, oneshot, Semaphore},
@@ -12,7 +16,9 @@ use tokio::{
 };
 
 use super::browser::{self, Capture, Cdp, PreviewStep};
-use crate::app_mcp::{KivioServer, ToolOutput};
+#[cfg(feature = "desktop")]
+use crate::app_mcp::KivioServer;
+use crate::app_mcp::ToolOutput;
 
 pub(crate) const NAME: &str = "kivio_preview";
 const DOCK_EVENT: &str = "dock-preview-changed";
@@ -204,6 +210,7 @@ async fn dock_frame<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 }
 
 enum RequestAction {
+    ProjectPage(String),
     Tool(Action),
     Frame,
     Focus,
@@ -241,6 +248,7 @@ pub(crate) struct DockFrame {
     image_png_base64: String,
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub(crate) async fn dock_preview_control(
     app: AppHandle,
@@ -281,6 +289,59 @@ pub(crate) async fn dock_preview_control(
             Ok(DockReply::Done)
         }
     }
+}
+
+/// User-initiated one-shot capture. Run Chromium on the project host so a
+/// loopback URL is always resolved there, including on headless devices.
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub(crate) async fn dock_project_preview(
+    app: AppHandle,
+    workdir: String,
+    conversation_id: String,
+    action: Value,
+) -> Result<Value, String> {
+    let url = action
+        .get("url")
+        .and_then(Value::as_str)
+        .ok_or("Missing preview URL")?;
+    development_url(url)?;
+    let thread = crate::chat::storage::load_conversation(&app, &conversation_id)?;
+    let root = crate::external_agents::workspace::resolve_loaded_cwd(&app, &thread)?
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    let dir = Path::new(&workdir)
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    if thread.archived || !dir.starts_with(root) || !dir.is_dir() {
+        return Err("The preview must belong to the conversation's workspace".into());
+    }
+    capture_project_page(&browser::executable(&app).await?, url).await
+}
+
+async fn capture_project_page(exe: &Path, url: &str) -> Result<Value, String> {
+    let book = PreviewBook::default();
+    let id = book
+        .open_until(
+            exe,
+            "<!doctype html><title>Preview</title>".into(),
+            false,
+            // Startup can block before the request loop first polls its
+            // channel. Retire one-shot browsers within the RPC timeout.
+            Instant::now() + COMMAND_TIMEOUT + Duration::from_secs(1),
+        )
+        .await?;
+    // Dropping this private book also closes its channel on timeout/cancellation.
+    let result = book
+        .send(&id, RequestAction::ProjectPage(url.to_owned()))
+        .await?;
+    let Reply::Snapshot(frame) = result else {
+        return Err("Missing development preview".into());
+    };
+    Ok(json!({
+        "imagePngBase64":frame.png_base64,
+        "elements":frame.accessibility_tree.as_ref().and_then(|tree| tree.get("nodes")),
+        "truncated":frame.content_height > frame.captured_height,
+    }))
 }
 
 fn development_url(value: &str) -> Result<url::Url, String> {
@@ -340,7 +401,8 @@ impl PreviewBook {
         let mut action: Action = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
         let mut missing_images = Vec::new();
         if let Action::Open { html, .. } | Action::Navigate { html, .. } = &mut action {
-            let (prepared, missing) = super::prepare_preview_page(app, source, html).await?;
+            let (prepared, missing) =
+                super::prepare_preview_page(app, source, super::HtmlSource::Inline(html)).await?;
             *html = prepared;
             missing_images = missing;
         }
@@ -457,6 +519,22 @@ impl PreviewBook {
     }
 
     async fn open(&self, exe: &Path, html: String, visible: bool) -> Result<String, String> {
+        self.open_until(
+            exe,
+            html,
+            visible,
+            Instant::now() + Duration::from_secs(900),
+        )
+        .await
+    }
+
+    async fn open_until(
+        &self,
+        exe: &Path,
+        html: String,
+        visible: bool,
+        deadline: Instant,
+    ) -> Result<String, String> {
         let permit = LIVE_SLOTS
             .try_acquire()
             .map_err(|_| "Close another live preview before opening one")?;
@@ -486,7 +564,7 @@ impl PreviewBook {
                 super::COLUMN_WIDTH,
                 true,
                 &[],
-                Instant::now() + Duration::from_secs(900),
+                deadline,
                 Some(LiveSession {
                     requests: rx,
                     visible,
@@ -642,6 +720,12 @@ pub(super) async fn serve<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         );
         let result=timeout(COMMAND_TIMEOUT,async {
             match request.action {
+                RequestAction::ProjectPage(url) => {
+                    cdp.navigate_development_url(&development_url(&url)?).await?;
+                    let mut capture = browser::capture_page(cdp,width,&[]).await?;
+                    capture.accessibility_tree = Some(cdp.accessibility_snapshot().await?);
+                    Ok(Reply::Snapshot(capture))
+                }
                 RequestAction::Frame => dock_frame(cdp).await.map(Reply::Frame),
                 RequestAction::Focus => {
                     cdp.call("Page.bringToFront", json!({}), true).await?;
@@ -715,6 +799,50 @@ pub(super) async fn serve<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn project_preview_is_loopback_only() {
+        for value in [
+            "file:///tmp/x",
+            "https://example.org",
+            "http://localhost.example.org",
+            "http://user:pass@localhost/",
+        ] {
+            assert!(development_url(value).is_err(), "{value}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a local Chromium browser"]
+    async fn project_preview_captures_the_running_server_and_its_controls() {
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = socket.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = socket.accept().await {
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let _ = stream.read(&mut [0; 4096]).await;
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<button>Verify project</button>").await;
+                });
+            }
+        });
+        let capture = capture_project_page(
+            &browser::system_browser().unwrap(),
+            &format!("http://{address}"),
+        )
+        .await
+        .unwrap();
+        server.abort();
+        assert!(capture["imagePngBase64"]
+            .as_str()
+            .unwrap()
+            .starts_with("iVBOR"));
+        assert!(capture["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["role"] == "button" && entry["name"] == "Verify project"));
+    }
+
     #[tokio::test]
     #[ignore = "requires a local Chromium browser"]
     async fn live_preview_retains_state_across_calls_and_records_real_frames() {

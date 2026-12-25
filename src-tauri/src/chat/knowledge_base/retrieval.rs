@@ -13,8 +13,8 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
+use crate::host::AppHandle;
 use serde::Serialize;
-use tauri::AppHandle;
 
 use crate::settings::Settings;
 use crate::state::AppState;

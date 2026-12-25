@@ -1,4 +1,5 @@
-import { Channel, invoke } from '@tauri-apps/api/core'
+import { invokeEntity as invoke, listen, subscribeChatChannel } from './environmentIpc'
+import { environmentView, subscribeEnvironmentView } from './environmentView'
 import { validateEvent, validateSync } from 'virtual:chat-protocol-validators'
 import {
   CHAT_PROTOCOL_VERSION,
@@ -332,23 +333,30 @@ function applySnapshot(snapshot: ChatRunSnapshot) {
   const orderedSegments = [...snapshot.segments].sort((left, right) => left.order - right.order)
   // A CLI can interleave unsegmented text with timeline entries. Restore the
   // aggregate independently when the segments cannot reproduce its prefix.
-  const segmentPrefix = (kind: 'text' | 'reasoning', full: string) => {
-    const text = orderedSegments.filter(segment => segment.kind === kind).map(segment => segment.text ?? '').join('')
-    return !full || full.startsWith(text) ? text : null
+  const segmentPrefixLength = (kind: 'text' | 'reasoning', full: string): number | null => {
+    let offset = 0
+    for (const segment of orderedSegments) {
+      if (segment.kind !== kind) continue
+      const part = segment.text ?? ''
+      if (!part) continue
+      if (full && !full.startsWith(part, offset)) return null
+      offset += part.length
+    }
+    return offset
   }
-  const contentPrefix = segmentPrefix('text', snapshot.content)
-  const reasoningPrefix = segmentPrefix('reasoning', snapshot.reasoning)
+  const contentPrefixLength = segmentPrefixLength('text', snapshot.content)
+  const reasoningPrefixLength = segmentPrefixLength('reasoning', snapshot.reasoning)
   for (const segment of orderedSegments) {
     const text = segment.text ?? ''
     if (segment.kind === 'reasoning') {
-      dispatch(syntheticEnvelope(snapshot, { type: 'reasoning_delta', delta: reasoningPrefix === null ? '' : text, segment }), restored)
+      dispatch(syntheticEnvelope(snapshot, { type: 'reasoning_delta', delta: reasoningPrefixLength === null ? '' : text, segment }), restored)
     } else {
-      const delta = segment.kind === 'text' && contentPrefix !== null ? text : ''
+      const delta = segment.kind === 'text' && contentPrefixLength !== null ? text : ''
       dispatch(syntheticEnvelope(snapshot, { type: 'text_delta', delta, segment }), restored)
     }
   }
-  const reasoning = snapshot.reasoning.slice(reasoningPrefix?.length ?? 0)
-  const content = snapshot.content.slice(contentPrefix?.length ?? 0)
+  const reasoning = snapshot.reasoning.slice(reasoningPrefixLength ?? 0)
+  const content = snapshot.content.slice(contentPrefixLength ?? 0)
   if (reasoning) dispatch(syntheticEnvelope(snapshot, { type: 'reasoning_delta', delta: reasoning, segment: null }), restored)
   if (content) dispatch(syntheticEnvelope(snapshot, { type: 'text_delta', delta: content, segment: null }), restored)
   for (const tool of snapshot.tools) {
@@ -394,9 +402,8 @@ function handleLiveEvent(payload: unknown) {
     reportIssue('version_mismatch')
     return
   }
-  // Ajv 全量校验只在 dev 跑：事件由同进程 Rust 端生成（protocol.rs 是唯一源），
-  // 生产环境每条 live 事件 ~10µs 的 schema 校验是纯税,多对话并发时全落在主线程。
-  // 低频的 sync 快照仍始终校验（syncChatProtocol 里的 validateSync）。
+  // Ajv 全量校验只在 dev 跑：事件与 sync 快照均由同进程 Rust 端生成（protocol.rs 是唯一源），
+  // 生产环境只做顶层结构与语义不变量校验，避免超大快照在主线程上耗费数十毫秒跑递归 schema 校验。
   if (import.meta.env.DEV && !validateEvent(payload)) {
     console.error('Rejected invalid chat protocol event', validateEvent.errors, payload)
     const conversationId = (payload as { conversationId?: unknown }).conversationId
@@ -412,9 +419,9 @@ function hookChannelResetListener() {
   channelResetHooked = true
   // 必须绑当前 WebView：全局 listen 会收到其它窗口的 emit_to（见 App.tsx chat-open-request）。
   void import('@tauri-apps/api/window').then(({ getCurrentWindow }) => (
-    getCurrentWindow().listen(CHAT_PROTOCOL_CHANNEL_RESET_EVENT, () => {
+    listen(CHAT_PROTOCOL_CHANNEL_RESET_EVENT, () => {
       void resubscribeChatProtocol()
-    })
+    }, { target: { kind: 'Window', label: getCurrentWindow().label } })
   )).catch(() => {
     channelResetHooked = false
   })
@@ -433,15 +440,9 @@ function conversationIdsToResync(): string[] {
 
 async function startListener() {
   const generation = ++subscribeGeneration
-  const channel = new Channel<unknown>()
-  channel.onmessage = (payload) => {
+  await subscribeChatChannel(subscribeConversationId, (payload) => {
     if (generation !== subscribeGeneration) return
     handleLiveEvent(payload)
-  }
-  const conversationId = subscribeConversationId
-  await invoke('chat_protocol_subscribe', {
-    channel,
-    conversationId,
   })
   hookChannelResetListener()
   if (generation !== subscribeGeneration) return
@@ -452,8 +453,9 @@ async function ensureListener() {
   // 广播 + 逐 WebView 反序列化。WebView 重载后模块级单例归零，重新订阅即替换
   // 该窗口 label 的槽；弹出窗带 conversationId 只收自己那条对话。
   // 订阅空窗期丢掉的事件由挂载时的 chat_sync_state 对账补齐。
+  const target = environmentView()
   nativeListener ??= startListener().catch((error) => {
-    nativeListener = null
+    if (environmentView() === target) nativeListener = null
     throw error
   })
   await nativeListener
@@ -502,19 +504,32 @@ export function syncChatProtocol(conversationId: string, after?: ChatHistoryCurs
       return inFlight.replay
     }
     // A live gap request may have started without the newly selected window's cursor.
-    return inFlight.replay.then(() => syncChatProtocol(conversationId, after))
+    const target = environmentView()
+    return inFlight.replay.then(() => target === environmentView() ? syncChatProtocol(conversationId, after) : undefined)
   }
   const replay = replayChatProtocol(conversationId, after)
   syncing.set(conversationId, { after, replay })
   return replay
 }
 
+function hasValidSyncShape(value: unknown): value is ChatSyncResult {
+  if (typeof value !== 'object' || value === null) return false
+  const candidate = value as Partial<ChatSyncResult>
+  return (
+    (candidate.conversationRevision === null || typeof candidate.conversationRevision === 'number')
+    && Array.isArray(candidate.missingRunIds)
+    && Array.isArray(candidate.runs)
+  )
+}
+
 async function replayChatProtocol(conversationId: string, after?: ChatHistoryCursor) {
+  const target = environmentView()
   let checkpoint: ChatSyncCheckpoint | undefined
   let acceptedSync = false
   let projectionRecovery: symbol | undefined
   try {
     await ensureListener()
+    if (environmentView() !== target) return
     // 只给还在跑的 run 带 cursor：后端 5 分钟后会剪掉已完成的 run，
     // 再带着它们的 cursor 去 sync 只会被算进 missingRunIds，白触发一次全量 reload。
     // run 的状态本身要留着（快照恢复/去重还要用），所以是不带 cursor，不是删。
@@ -528,6 +543,7 @@ async function replayChatProtocol(conversationId: string, after?: ChatHistoryCur
     const result = await invoke<unknown>('chat_sync_state', {
       request: { protocolVersion: CHAT_PROTOCOL_VERSION, conversationId, cursors, ...(after ? { after } : {}) },
     })
+    if (environmentView() !== target) return
     const resultVersion = typeof result === 'object' && result !== null
       ? (result as { protocolVersion?: unknown }).protocolVersion
       : undefined
@@ -535,13 +551,13 @@ async function replayChatProtocol(conversationId: string, after?: ChatHistoryCur
       reportIssue('version_mismatch')
       return
     }
-    if (!validateSync(result)) {
+    if (!hasValidSyncShape(result) || (import.meta.env.DEV && !validateSync(result))) {
       console.error('Rejected invalid chat protocol sync result', validateSync.errors, result)
       reportIssue('invalid_event')
       retrySync(conversationId)
       return
     }
-    const validated = result as ChatSyncResult
+    const validated = result
     const invalidRun = validated.runs.find((run) => (
       run.kind === 'snapshot'
         ? !isSemanticallyValidSnapshot(conversationId, run.snapshot)
@@ -588,6 +604,7 @@ async function replayChatProtocol(conversationId: string, after?: ChatHistoryCur
       checkpoint = { conversationRevision: validated.conversationRevision, historyReplay: validated.historyReplay }
     }
   } catch (error) {
+    if (environmentView() !== target) return
     if (String(error).toLowerCase().includes('protocol version mismatch')) {
       reportIssue('version_mismatch')
       return
@@ -595,33 +612,45 @@ async function replayChatProtocol(conversationId: string, after?: ChatHistoryCur
     console.error('Failed to synchronize chat protocol state', error)
     retrySync(conversationId)
   } finally {
-    syncing.delete(conversationId)
-    const queued = liveDuringSync.get(conversationId) ?? []
-    liveDuringSync.delete(conversationId)
-    queued.sort((left, right) => left.seq - right.seq)
-    for (const event of queued) applyRunEvent(event)
-    const unresolvedGap = [...runs.values()].some(
-      (state) => state.conversationId === conversationId && state.pending.size > 0 && !state.terminal,
-    )
-    if (unresolvedGap || projectionRecoveries.has(conversationId)) checkpoint = undefined
-    if (acceptedSync && unresolvedGap) retrySync(conversationId)
-    else if (acceptedSync) syncRetryAttempts.delete(conversationId)
-    if (acceptedSync && projectionRecoveries.has(conversationId)) scheduleSync(conversationId)
+    if (target === environmentView()) {
+      syncing.delete(conversationId)
+      const queued = liveDuringSync.get(conversationId) ?? []
+      liveDuringSync.delete(conversationId)
+      queued.sort((left, right) => left.seq - right.seq)
+      for (const event of queued) applyRunEvent(event)
+      const unresolvedGap = [...runs.values()].some(
+        (state) => state.conversationId === conversationId && state.pending.size > 0 && !state.terminal,
+      )
+      if (unresolvedGap || projectionRecoveries.has(conversationId)) checkpoint = undefined
+      if (acceptedSync && unresolvedGap) retrySync(conversationId)
+      else if (acceptedSync) syncRetryAttempts.delete(conversationId)
+      if (acceptedSync && projectionRecoveries.has(conversationId)) scheduleSync(conversationId)
+    }
   }
   return checkpoint
 }
 
+function resetEnvironmentCursors() {
+  runs.clear()
+  syncing.clear()
+  liveDuringSync.clear()
+  conversationRevisions.clear()
+  exclusiveConversationIds.clear()
+  projectionRecoveries.clear()
+  syncRetryAttempts.clear()
+  for (const timer of syncRetryTimers.values()) clearTimeout(timer)
+  syncRetryTimers.clear()
+}
+
+subscribeEnvironmentView(() => {
+  resetEnvironmentCursors()
+  nativeListener = null
+  subscribeGeneration += 1
+})
+
 export const chatProtocolTesting = {
   reset() {
-    runs.clear()
-    syncing.clear()
-    liveDuringSync.clear()
-    conversationRevisions.clear()
-    exclusiveConversationIds.clear()
-    projectionRecoveries.clear()
-    syncRetryAttempts.clear()
-    for (const timer of syncRetryTimers.values()) clearTimeout(timer)
-    syncRetryTimers.clear()
+    resetEnvironmentCursors()
     subscribers.clear()
     issueSubscribers.clear()
     subscribeConversationId = null

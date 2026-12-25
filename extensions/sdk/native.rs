@@ -6,7 +6,9 @@ pub(crate) use crate::chat::storage::{
     load_conversation,
 };
 pub(crate) use crate::chat::{model, ChatMessage};
-pub(crate) use crate::extensions::{command_lease, is_active};
+pub(crate) use crate::extensions::command_lease;
+#[cfg(feature = "desktop")]
+pub(crate) use crate::extensions::is_active;
 pub(crate) use crate::proc::NoConsoleWindow;
 #[cfg(windows)]
 pub(crate) use crate::proc::CREATE_NO_WINDOW;

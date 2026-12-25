@@ -1,1 +1,2 @@
 export { AgentIcon, AutomationIcon, CliIcon, ComposeIcon, DefaultPluginIcon, DefaultSkillIcon, ExtensionsIcon, KnowledgeIcon, LensIcon, McpIcon, MediaIcon, MemoryIcon, MixerIcon, NotesIcon, PluginIcon, ScheduleIcon, SearchNavIcon, SessionsIcon, SkillIcon, StudyIcon, TasksIcon, WebSearchIcon } from '../NavIcons'
+export { ImPlatformGlyph } from '../im/ImPlatformIcon'

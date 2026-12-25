@@ -1,3 +1,4 @@
+import { selectEnvironmentView } from '../api/environmentView'
 import { describe, expect, it, vi } from 'vitest'
 import { createChatSendReservations } from './chatSendReservations'
 import { prepareConversationForSend } from './prepareConversationForSend'
@@ -37,6 +38,25 @@ function intent(overrides: Record<string, unknown> = {}) {
 }
 
 describe('prepare conversation for send', () => {
+  it('stops a compound first send before changing the runtime or worktree on another host', async ({ onTestFinished }) => {
+    onTestFinished(() => selectEnvironmentView('', true))
+    selectEnvironmentView('A')
+    const persistence = {
+      createConversation: vi.fn().mockResolvedValue(conversation('shared')),
+      setAgentRuntime: vi.fn(), updateConversation: vi.fn(), createConversationWorktree: vi.fn(),
+    }
+    const progress = vi.fn()
+    const result = prepareConversationForSend(intent({
+      projectId: 'p1', draft: { ...intent().draft, worktree: true },
+    }), persistence, progress)
+    selectEnvironmentView('B')
+    await expect(result).resolves.toMatchObject({ ok: false, stage: 'create' })
+    expect(progress).not.toHaveBeenCalled()
+    expect(persistence.createConversationWorktree).not.toHaveBeenCalled()
+    expect(persistence.updateConversation).not.toHaveBeenCalled()
+    expect(persistence.setAgentRuntime).not.toHaveBeenCalled()
+  })
+
   it('creates the chosen worktree for a new project chat before the first message', async () => {
     const created = conversation('new-wt')
     const withWorktree = { ...created, worktree: { path: '/repo-worktrees/kivio-wt', branch: 'kivio/wt' } }
@@ -51,6 +71,32 @@ describe('prepare conversation for send', () => {
     }), persistence, vi.fn())
     expect(createConversationWorktree).toHaveBeenCalledWith('new-wt')
     expect(result).toEqual({ ok: true, conversation: withWorktree, created: true })
+  })
+
+  it('pins the chosen nested repository to the first send and delegates path validation to the host', async () => {
+    const created = conversation('nested')
+    const createConversationWorktree = vi.fn().mockResolvedValue(created)
+    const result = await prepareConversationForSend(intent({
+      projectId: 'shop', draft: { ...intent().draft, knowledgeBaseIds: [], worktree: true, repository: 'packages/api' },
+    }), {
+      createConversation: vi.fn().mockResolvedValue(created), setAgentRuntime: vi.fn(),
+      updateConversation: vi.fn(), createConversationWorktree,
+    }, vi.fn())
+    expect(result.ok).toBe(true)
+    expect(createConversationWorktree).toHaveBeenCalledWith('nested', null, 'packages/api')
+  })
+
+  it('never applies the previous project repository to a conversation that has moved', async () => {
+    const created = { ...conversation('moved'), project_id: 'new-project' }
+    const createConversationWorktree = vi.fn()
+    const result = await prepareConversationForSend(intent({
+      projectId: 'old-project', draft: { ...intent().draft, worktree: true, repository: 'api' },
+    }), {
+      createConversation: vi.fn().mockResolvedValue(created), setAgentRuntime: vi.fn(),
+      updateConversation: vi.fn(), createConversationWorktree,
+    }, vi.fn())
+    expect(result).toMatchObject({ ok: false, stage: 'worktree' })
+    expect(createConversationWorktree).not.toHaveBeenCalled()
   })
 
   it('keeps the draft when worktree creation fails and skips it outside projects', async () => {

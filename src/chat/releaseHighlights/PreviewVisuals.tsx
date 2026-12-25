@@ -1,7 +1,7 @@
 import type { Lang } from '../../components/i18n'
 import { getMomoGeometry } from '../bots/botAvatarUtils'
 
-function RealMomoGlyph({
+export function RealMomoGlyph({
   mascotId,
   toneClass,
   className = '',

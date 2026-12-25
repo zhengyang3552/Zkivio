@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core'
+import { invoke } from '../../../src/api/environmentIpc'
 
 export type StudySetupProgress = {
   component: 'pdf2zh' | 'pandoc'

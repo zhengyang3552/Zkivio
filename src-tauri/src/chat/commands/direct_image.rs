@@ -1,6 +1,6 @@
 use std::{path::PathBuf, time::Instant};
 
-use tauri::{AppHandle, State};
+use crate::host::{AppHandle, State};
 
 use crate::chat::agent::execute::truncate_chars;
 use crate::mcp::types::ChatToolArtifact;
@@ -116,6 +116,7 @@ pub(super) async fn complete_direct_image_generation_reply(
                 None,
                 None,
                 // 直出图路径不经 agent 循环，没有降级兜底。
+                None,
                 None,
                 None,
                 None,

@@ -1,7 +1,7 @@
 import { ErrorNotice } from '../components/AppNotice'
 import { useModelDatabase } from '../data/useModelDatabase'
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
-import { open, save } from '@tauri-apps/plugin-dialog'
+import { open, save } from '../api/environmentDialog'
 import { createWindowStore, useWindowStore } from '../utils/windowStore'
 import { Check, Circle, Film, ImagePlus, Images, Info, LoaderCircle, Play, RefreshCw, Sparkles, Timer, Trash2, X } from 'lucide-react'
 import { mediaStationApi, type MediaJob, type MediaKind, type MediaRequest } from '../api/mediaStation'

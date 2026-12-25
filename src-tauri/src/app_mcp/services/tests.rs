@@ -314,7 +314,7 @@ fn installed_cli_saves_kivio_image_in_its_reply() {
     with_acp_peer("kivio-image", |app, dir| {
         app.manage(OrchestrationQueue::load(&dir.join("queue")).unwrap());
         configure_installed_clis(app, &[&agent]);
-        tauri::async_runtime::block_on(async {
+        crate::host::async_runtime::block_on(async {
             let host = configure_services(app).await;
             let source = "conv_installed_cli_image";
             let mut chat = conversation(source);

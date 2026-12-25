@@ -1,8 +1,12 @@
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
+use tauri::WebviewWindow;
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::chat::protocol;
 use crate::state::AppState;
+
+#[derive(Default)]
+pub(crate) struct PopoutCreation(tokio::sync::Mutex<()>);
 use crate::windows;
 
 pub const POPOUT_LABEL_PREFIX: &str = "chat-popout-";
@@ -134,7 +138,7 @@ fn reveal_popout(app: &AppHandle, window: &WebviewWindow) {
 /// `WebviewWindowBuilder::build()` 会和 WebView2 的 `WebMessageReceived`
 /// 死锁：前端 `invoke` 永不返回，聊天窗整窗卡住、点击像没反应。
 /// 见 `tauri::WebviewWindowBuilder` Known issues / wry#583。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_open_conversation_popout(
     app: AppHandle,
     conversation_id: String,
@@ -142,8 +146,8 @@ pub async fn chat_open_conversation_popout(
     if !valid_popout_conversation_id(&conversation_id) {
         return Err(format!("Invalid conversation id: {conversation_id}"));
     }
-    let state = app.state::<AppState>();
-    let _create_guard = state.chat_runtime().lock_popout_creation().await;
+    let creation = app.state::<PopoutCreation>();
+    let _create_guard = creation.0.lock().await;
     let label = popout_label(&conversation_id);
     if let Some(window) = app.get_webview_window(&label) {
         reveal_popout(&app, &window);
@@ -166,7 +170,7 @@ pub async fn chat_open_conversation_popout(
 
 /// 把已打开的弹出窗提到前台。同样走 async：`show`/`set_focus` 在 Windows
 /// 上也不该从同步 IPC 回调里调。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_focus_conversation_popout(
     app: AppHandle,
     conversation_id: String,
@@ -180,7 +184,7 @@ pub async fn chat_focus_conversation_popout(
 
 /// 关掉独立窗口，把对话收回主聊天。`destroy` 走 async，避免 Windows 上
 /// 同步 IPC 里动 WebView 窗口卡住（同 open/focus）。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_close_conversation_popout(
     app: AppHandle,
     conversation_id: String,
@@ -194,8 +198,8 @@ pub async fn chat_close_conversation_popout(
     Ok(())
 }
 
-#[tauri::command]
-pub fn chat_list_conversation_popouts(app: AppHandle) -> Vec<String> {
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn chat_list_conversation_popouts(app: AppHandle) -> Vec<String> {
     list_popout_conversation_ids(&app)
 }
 

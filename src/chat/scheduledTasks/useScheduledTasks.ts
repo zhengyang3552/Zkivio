@@ -1,4 +1,5 @@
 import { useEffect, useState, useSyncExternalStore } from 'react'
+import { subscribeEnvironmentView } from '../../api/environmentView'
 import { api } from '../../api/tauri'
 import type { ScheduledTask, ScheduledTaskRun, ScheduledTasksChangedEvent } from '../../api/scheduledTaskContracts'
 
@@ -208,10 +209,28 @@ const noopUnsubscribe = () => {}
 const noopSubscribe = () => noopUnsubscribe
 const pendingHistories = new Map<string, Promise<ScheduledTaskRun[]>>()
 
+subscribeEnvironmentView(() => {
+  mutation += 1
+  pendingHistories.clear()
+  runsByTask.clear()
+  settledRuns.clear()
+  publish({ tasks: null, error: '', revision: view.revision + 1, liveRuns: new Map() })
+  if (started) {
+    generation += 1
+    loading = false
+    refreshPending = false
+    stopListening?.()
+    stopListening = undefined
+    void boot(generation)
+  }
+})
+
 function readRunHistory(taskId: string) {
   const pending = pendingHistories.get(taskId)
   if (pending) return pending
-  const request = api.scheduledTaskRuns(taskId).finally(() => pendingHistories.delete(taskId))
+  const request = api.scheduledTaskRuns(taskId).finally(() => {
+    if (pendingHistories.get(taskId) === request) pendingHistories.delete(taskId)
+  })
   pendingHistories.set(taskId, request)
   return request
 }

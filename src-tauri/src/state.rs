@@ -9,7 +9,7 @@ use std::{
 
 use reqwest::Client;
 
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop", target_os = "macos"))]
 use crate::macos_ocr::MacOcrClient;
 use crate::mcp::types::McpTool;
 use crate::offline_models::OfflineModelManager;
@@ -34,15 +34,17 @@ pub struct AppState {
     /// writers. Lightweight writers advance `settings_revision`, so the full save still detects
     /// them at its final CAS commit.
     settings_persistence: crate::settings::SettingsPersistenceGate,
+    #[cfg(feature = "desktop")]
     lens_runtime: crate::lens::LensRuntimeState,
     /// macOS：打开浮窗前记下的前台 App PID（0 = 无 / 前台就是 Kivio 自己），关闭浮窗时据此把
     /// 前台交还给原来的 App，避免 Kivio 变成"前台却无窗口"而触发 RunEvent::Reopen 误开 Chat。
     /// lens（含截图/选词翻译）与输入翻译是各自独立、可同时存在的浮窗，各占一个槽，避免相互覆盖。
     /// 详见 spec/backend/window-lifecycle.md。
-    #[cfg(target_os = "macos")]
+    #[cfg(all(feature = "desktop", target_os = "macos"))]
     frontmost_apps: crate::window_focus::FrontmostAppState,
     /// Chat 运行、输入信箱与创建协调；索引由 chat 领域私有持有。
     chat_runtime: std::sync::Arc<crate::chat::runtime_state::ChatRuntimeState>,
+    chat_resources: crate::chat::resources::ResourceSessions,
     /// Sequenced replay hub and live IPC subscribers share one protocol owner.
     chat_protocol: crate::chat::protocol::ChatProtocolState,
     /// Chat 审批、会话授权与 ask-user 的瞬态状态。领域句柄私有持有所有 map/lock，
@@ -67,7 +69,7 @@ pub struct AppState {
     /// 跟随全局代理的共享客户端，经 `http()` 取用；代理设置变更后自动重建。
     pub(crate) http: crate::network_proxy::SharedHttp,
     /// macOS Apple Vision OCR sidecar 客户端。只有系统 OCR 路径会拉起。
-    #[cfg(target_os = "macos")]
+    #[cfg(all(feature = "desktop", target_os = "macos"))]
     pub macos_ocr: std::sync::Arc<MacOcrClient>,
     /// RapidOCR 与替换翻译共用的离线模型清单、下载器和 ONNX Runtime 生命周期。
     pub offline_models: std::sync::Arc<OfflineModelManager>,
@@ -94,13 +96,15 @@ pub struct AppState {
     native_diagnostics: crate::external_agents::diagnostics::NativeDiagnostics,
     /// 自动化运行生命周期的领域句柄；内部索引与转换只由 automation 模块拥有。
     pub(crate) automation_runs: crate::automation::AutomationRunState,
+    /// 旁路提问流式请求的取消注册表。
+    side_ask: crate::chat::commands::side_ask::SideAskState,
 }
 
 impl AppState {
     pub(crate) async fn begin_settings_save(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.settings_persistence.begin_full_save().await
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(all(feature = "desktop", target_os = "macos"))]
     pub(crate) fn frontmost_apps(&self) -> &crate::window_focus::FrontmostAppState {
         &self.frontmost_apps
     }
@@ -160,6 +164,10 @@ impl AppState {
         &self.chat_runtime
     }
 
+    pub(crate) fn chat_resources(&self) -> &crate::chat::resources::ResourceSessions {
+        &self.chat_resources
+    }
+
     pub(crate) fn chat_protocol(&self) -> &crate::chat::protocol::ChatProtocolState {
         &self.chat_protocol
     }
@@ -168,6 +176,10 @@ impl AppState {
         &self,
     ) -> &crate::chat::interaction_state::ChatInteractionState {
         &self.chat_interactions
+    }
+
+    pub(crate) fn side_ask(&self) -> &crate::chat::commands::side_ask::SideAskState {
+        &self.side_ask
     }
 
     pub(crate) fn external_live_sessions(
@@ -183,7 +195,9 @@ impl AppState {
         settings: Settings,
         usage_dir: PathBuf,
         http: impl Into<crate::network_proxy::SharedHttp>,
-        #[cfg(target_os = "macos")] macos_ocr: std::sync::Arc<MacOcrClient>,
+        #[cfg(all(feature = "desktop", target_os = "macos"))] macos_ocr: std::sync::Arc<
+            MacOcrClient,
+        >,
         offline_models: std::sync::Arc<OfflineModelManager>,
         rapidocr: std::sync::Arc<RapidOcrClient>,
     ) -> Self {
@@ -200,12 +214,14 @@ impl AppState {
             settings_epoch: uuid::Uuid::new_v4().to_string(),
             settings_revision: AtomicU64::new(0),
             settings_persistence: crate::settings::SettingsPersistenceGate::default(),
+            #[cfg(feature = "desktop")]
             lens_runtime: crate::lens::LensRuntimeState::default(),
-            #[cfg(target_os = "macos")]
+            #[cfg(all(feature = "desktop", target_os = "macos"))]
             frontmost_apps: crate::window_focus::FrontmostAppState::default(),
             chat_runtime: std::sync::Arc::new(
                 crate::chat::runtime_state::ChatRuntimeState::default(),
             ),
+            chat_resources: crate::chat::resources::ResourceSessions::default(),
             chat_protocol: crate::chat::protocol::ChatProtocolState::default(),
             chat_interactions: crate::chat::interaction_state::ChatInteractionState::default(),
             external_discovery:
@@ -221,7 +237,7 @@ impl AppState {
             usage_ledger: Default::default(),
             note_catalog: Default::default(),
             http: http.into(),
-            #[cfg(target_os = "macos")]
+            #[cfg(all(feature = "desktop", target_os = "macos"))]
             macos_ocr,
             offline_models,
             rapidocr,
@@ -236,6 +252,7 @@ impl AppState {
             request_debug,
             native_diagnostics,
             automation_runs: crate::automation::AutomationRunState::default(),
+            side_ask: crate::chat::commands::side_ask::SideAskState::default(),
         }
     }
 
@@ -251,7 +268,7 @@ impl AppState {
             settings,
             usage_dir,
             crate::api::shared_http_client(),
-            #[cfg(target_os = "macos")]
+            #[cfg(all(feature = "desktop", target_os = "macos"))]
             MacOcrClient::headless(),
             offline_models.clone(),
             RapidOcrClient::headless(offline_models),
@@ -350,6 +367,7 @@ impl AppState {
         self.settings_read().chat_tools.request_debug_enabled
     }
     /// Lens 领域句柄。字段保持私有；调用方只能通过领域操作推进状态。
+    #[cfg(feature = "desktop")]
     pub(crate) fn lens(&self) -> &crate::lens::LensRuntimeState {
         &self.lens_runtime
     }
@@ -380,6 +398,7 @@ impl AppState {
         self.sub_agents.forget_conversation(conversation_id);
         for owner in owners {
             self.chat_runtime.forget_conversation(&owner);
+            self.chat_resources.forget(&owner);
             self.chat_interactions.forget_conversation(&owner);
         }
         Ok(())
@@ -415,7 +434,7 @@ impl AppState {
 
     pub async fn mcp_get_or_connect(
         &self,
-        sink: Option<&tauri::AppHandle>,
+        sink: Option<&crate::host::AppHandle>,
         server: &crate::settings::ChatMcpServer,
     ) -> Result<Arc<tokio::sync::Mutex<crate::mcp::manager::McpSession>>, String> {
         self.mcp_manager().mcp_get_or_connect(sink, server).await
@@ -423,7 +442,7 @@ impl AppState {
 
     pub async fn mcp_call_tool(
         &self,
-        sink: Option<&tauri::AppHandle>,
+        sink: Option<&crate::host::AppHandle>,
         server: &crate::settings::ChatMcpServer,
         name: &str,
         arguments: serde_json::Value,
@@ -436,7 +455,7 @@ impl AppState {
 
     pub async fn mcp_list_tools(
         &self,
-        sink: Option<&tauri::AppHandle>,
+        sink: Option<&crate::host::AppHandle>,
         server: &crate::settings::ChatMcpServer,
     ) -> Result<Vec<McpTool>, String> {
         self.mcp_manager().mcp_list_tools(sink, server).await
@@ -467,7 +486,7 @@ impl AppState {
         self.mcp_manager().mcp_server_state(server_id).await
     }
 
-    pub async fn mcp_reload_server(&self, sink: Option<&tauri::AppHandle>, server_id: &str) {
+    pub async fn mcp_reload_server(&self, sink: Option<&crate::host::AppHandle>, server_id: &str) {
         self.mcp_manager().mcp_reload_server(sink, server_id).await;
     }
 
@@ -481,7 +500,7 @@ impl AppState {
         self.mcp_manager().mcp_reap_idle(idle_timeout).await
     }
 
-    pub async fn mcp_keepalive_http(&self, sink: Option<&tauri::AppHandle>) {
+    pub async fn mcp_keepalive_http(&self, sink: Option<&crate::host::AppHandle>) {
         self.mcp_manager().mcp_keepalive_http(sink).await;
     }
 
@@ -563,7 +582,7 @@ impl AppState {
 impl crate::mcp::McpSettingsPersistence for AppState {
     fn store_refreshed_server(
         &self,
-        sink: Option<&tauri::AppHandle>,
+        sink: Option<&crate::host::AppHandle>,
         server: &crate::settings::ChatMcpServer,
     ) {
         let Some(app) = sink else {
@@ -598,7 +617,7 @@ pub(crate) fn test_app_state() -> AppState {
         Settings::default(),
         std::env::temp_dir().join(format!("kivio-test-usage-{}", uuid::Uuid::new_v4())),
         Client::new(),
-        #[cfg(target_os = "macos")]
+        #[cfg(all(feature = "desktop", target_os = "macos"))]
         MacOcrClient::disabled(),
         offline_models.clone(),
         RapidOcrClient::new(offline_models),

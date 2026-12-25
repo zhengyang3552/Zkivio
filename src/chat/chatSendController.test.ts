@@ -48,6 +48,23 @@ function harness(
 }
 
 describe('chat send controller', () => {
+  it('refuses a foreign project, conversation or queued item before reserving a send', async () => {
+    const persistence = {
+      createConversation: vi.fn(), setAgentRuntime: vi.fn(), updateConversation: vi.fn(), sendMessage: vi.fn(),
+    }
+    const { controller, events } = harness(persistence)
+    const foreign = conversation('a', { environmentId: 'other-device' })
+    const message = { content: 'hello', attachments: [], attachmentSkillId: null, disabledReason: '' }
+    const rejected = { kind: 'not_committed', error: { name: 'AbortError' }, composerAccepted: false }
+    await expect(controller.send({
+      ...message, preparation: { ...preparation(null), groupOwner: 'other-device', projectId: 'shared' },
+    })).resolves.toMatchObject(rejected)
+    await expect(controller.send({ ...message, preparation: preparation(foreign) })).resolves.toMatchObject(rejected)
+    await expect(controller.send({ ...message, queuedConversation: foreign })).resolves.toMatchObject(rejected)
+    for (const command of Object.values(persistence)) expect(command).not.toHaveBeenCalled()
+    expect(events).toEqual([])
+  })
+
   it.each(['enabled', 'disabled', 'missing tools'] as const)(
     'uses the saved target conversation and its %s skill policy for queued text',
     async (status) => {

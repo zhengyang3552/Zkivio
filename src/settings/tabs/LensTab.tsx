@@ -1,4 +1,4 @@
-import { open } from '@tauri-apps/plugin-dialog'
+import { open } from '../../api/environmentDialog'
 import { Toggle, Select, Input, SettingRow, SettingsGroup } from '../components'
 import { Button } from '../../components/Button'
 import { notifyError } from '../../components/appNoticeStore'

@@ -1,4 +1,5 @@
 import { createChatHistoryReader } from '../chatHistoryReader'
+import { updateProjectApproval } from '../projectApproval'
 import { DEFAULT_APPROVAL_POLICY } from '../approvalPolicies'
 import { mergeConversationMetadata } from '../conversationHistoryWindow'
 import { readingWindowAnchor } from '../chatReadingPosition'
@@ -49,6 +50,9 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
   const [historyError, setHistoryError] = useState<string | null>(null)
   const [focusMessageId, setFocusMessageId] = useState<string | null>(null)
   const [hookWarning, setHookWarning] = useState<ChatHookPayload | null>(null)
+  const [projectPolicies, setProjectPolicies] = useState<Record<string, string>>({})
+  const projectId = (conversation?.bot_id ?? conversation?.botId) ? null : conversation?.project_id ?? conversation?.projectId
+  const projectPolicy = projectId ? projectPolicies[projectId] : undefined
   const [approvalPolicy, setApprovalPolicy] = useState<string>(DEFAULT_APPROVAL_POLICY)
 
   const conversationIdRef = useRef(conversationId)
@@ -118,6 +122,7 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
     void getSettingsCached().then((settings) => {
       if (!cancelled && settings.chatTools?.approvalPolicy) {
         setApprovalPolicy(settings.chatTools.approvalPolicy)
+        setProjectPolicies(settings.chatTools.projectApprovalPolicies ?? {})
       }
     }).catch(() => {})
     return () => {
@@ -450,6 +455,15 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
   }, [conversation, handleRuntimeChange])
 
   const handleApprovalPolicyChange = useCallback(async (nextApprovalPolicy: string) => {
+    if (projectId) {
+      try {
+        const saved = await updateSettingsCached(settings => updateProjectApproval(settings, projectId, nextApprovalPolicy))
+        setProjectPolicies(saved.chatTools.projectApprovalPolicies ?? {})
+      } catch (err) {
+        notifyError(err instanceof Error ? err.message : String(err))
+      }
+      return
+    }
     const previous = approvalPolicy
     setApprovalPolicy(nextApprovalPolicy)
     try {
@@ -465,7 +479,7 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
       setApprovalPolicy(previous)
       notifyError(err instanceof Error ? err.message : String(err))
     }
-  }, [approvalPolicy])
+  }, [approvalPolicy, projectId])
 
   const pendingUserPromptRecord = pendingUserPrompt ? userPromptEventToRecord(pendingUserPrompt) : null
   const runtime = normalizeAgentRuntime(conversation)
@@ -567,7 +581,7 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
     externalAgent,
     usesChatRuntime,
     usesExternalRuntime,
-    approvalPolicy,
+    approvalPolicy: projectPolicy ?? approvalPolicy,
     workdir,
     inputBarProps,
     projectName,

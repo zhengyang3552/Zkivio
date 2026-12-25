@@ -1,7 +1,8 @@
+import { environmentView, type EnvironmentView } from '../api/environmentView'
+import { entityInvokeFor, invokeEntity, listen, type UnlistenFn } from '../api/environmentIpc'
 import { sessionTokenUsage } from './sessionTokenUsage'
 import { bundledExperts } from './bundledExperts'
 // Chat API 调用封装
-import { invoke } from '@tauri-apps/api/core'
 import { isPlaceholderTitle, optimisticConversationTitle } from './conversationTitle'
 import { estimateTokens } from '../utils/tokens'
 import { isTauriRuntime } from './utils'
@@ -41,6 +42,43 @@ export type { AgentRuntimeConfig }
 type CompressContextResponse =
   | { status: 'completed'; contextState: ConversationContextState; conversation: Conversation }
   | { status: 'skipped'; message: string }
+export interface SideAskTurnInput {
+  role: 'user' | 'assistant'
+  content: string
+  quotedText?: string
+}
+
+export interface SideAskStreamRequest {
+  requestId: string
+  conversationId?: string | null
+  includeConversationContext?: boolean
+  sourceMessageId?: string | null
+  providerId?: string | null
+  model?: string | null
+  messages: SideAskTurnInput[]
+}
+
+export interface SideAskStreamResult {
+  requestId: string
+  reason: 'done' | 'cancelled' | 'error' | string
+  content: string
+  reasoning: string
+  providerId: string
+  model: string
+}
+
+export interface SideAskStreamEvent {
+  requestId: string
+  kind: 'delta' | 'reasoning' | 'done'
+  delta?: string
+  reason?: 'done' | 'cancelled' | 'error' | string
+  full?: string
+  reasoning?: string
+  error?: string
+  providerId?: string
+  model?: string
+}
+
 export interface ConversationBranch {
   id: string
   label: string
@@ -64,11 +102,6 @@ function historyMessages(conversationId: string, messages: ChatMessage[], hashes
   })
 }
 
-async function invokeGoalMutation(command: string, conversationId: string, extra: Record<string, unknown> = {}): Promise<Conversation> {
-  const result = await invoke<{ success: boolean; conversation?: Conversation; error?: string }>(command, { conversationId, ...extra })
-  if (!result.success || !result.conversation) throw new Error(result.error || 'Goal update failed')
-  return result.conversation
-}
 
 function mockGoalStatus(conversationId: string, status: GoalState['status']): Conversation {
   const conversations = loadMockConversations()
@@ -1234,7 +1267,23 @@ export interface SidebarConversations {
   delegatedParents: Record<string, ConversationListItem>
 }
 
-export const chatApi = {
+// Capture the editor lease once. Cross-device summaries use targetedCommand
+// instead. The owner comes from the authenticated endpoint, never the payload.
+export function chatApiFor(view?: EnvironmentView) {
+  const invoke = view ? entityInvokeFor(view) : invokeEntity
+  function owned<T extends object>(item: T): T {
+    const environmentId = (view ?? environmentView()).environmentId
+    if (!environmentId) return item
+    return { ...item, environmentId, ...('environment_id' in item ? { environment_id: environmentId } : {}) }
+  }
+
+  async function invokeGoalMutation(command: string, conversationId: string, extra: Record<string, unknown> = {}): Promise<Conversation> {
+    const result = await invoke<{ success: boolean; conversation?: Conversation; error?: string }>(command, { conversationId, ...extra })
+    if (!result.success || !result.conversation) throw new Error(result.error || 'Goal update failed')
+    return owned(result.conversation)
+  }
+
+  return {
   async getSidebarConversations(): Promise<SidebarConversations> {
     const limit = 80
     if (!isTauriRuntime()) {
@@ -1245,7 +1294,10 @@ export const chatApi = {
       { offset: 0, limit, sidebar: true },
     )
     if (!result.success) throw new Error('Failed to get sidebar conversations')
-    return { conversations: result.conversations, delegatedParents: result.delegatedParents ?? {} }
+    return {
+      conversations: result.conversations.map(owned),
+      delegatedParents: Object.fromEntries(Object.entries(result.delegatedParents ?? {}).map(([id, row]) => [id, owned(row)])),
+    }
   },
 
   async getBotConversations(botId: string): Promise<ConversationListItem[]> {
@@ -1259,7 +1311,7 @@ export const chatApi = {
       'chat_get_conversations', { offset: 0, limit: Number.MAX_SAFE_INTEGER, botId },
     )
     if (!result.success) throw new Error('Failed to get bot conversations')
-    return result.conversations
+    return result.conversations.map(owned)
   },
 
   // 获取对话列表
@@ -1278,12 +1330,12 @@ export const chatApi = {
     if (!result.success) {
       throw new Error('Failed to get conversations')
     }
-    return result.conversations
+    return result.conversations.map(owned)
   },
 
   async getConversationSummaries(ids: string[]): Promise<ConversationListItem[]> {
     if (!ids.length) return []
-    if (isTauriRuntime()) return invoke<ConversationListItem[]>('chat_get_conversation_summaries', { ids })
+    if (isTauriRuntime()) return (await invoke<ConversationListItem[]>('chat_get_conversation_summaries', { ids })).map(owned)
     const wanted = new Set(ids)
     return loadMockConversations().filter(item => wanted.has(item.id)).map(toListItem)
   },
@@ -1297,7 +1349,7 @@ export const chatApi = {
       'chat_search_conversations',
       { query: trimmed, limit, scope }
     )
-    return result.success ? result.conversations : []
+    return result.success ? result.conversations.map(owned) : []
   },
 
   /** 对话库统一查询（筛选 / 排序 / 分页 + total） */
@@ -1325,7 +1377,7 @@ export const chatApi = {
       },
     )
     if (!result.success) throw new Error('Failed to query conversations')
-    return { items: result.items ?? [], total: result.total ?? 0 }
+    return { items: (result.items ?? []).map(owned), total: result.total ?? 0 }
   },
 
   async bulkUpdateConversations(
@@ -1376,7 +1428,7 @@ export const chatApi = {
     if (!result.success) {
       throw new Error('Failed to get conversation')
     }
-    return result.conversation
+    return owned(result.conversation)
   },
 
   async getConversationWindow(
@@ -1412,7 +1464,7 @@ export const chatApi = {
       detail: `${conversationId}:snapshotOpen=${result.read_ms.toFixed(1)}ms:prepare=${result.prepare_ms.toFixed(1)}ms:transport=${Math.max(0, performance.now() - started - result.read_ms - result.prepare_ms).toFixed(1)}ms`,
     })
     return {
-      ...result.conversation,
+      ...owned(result.conversation),
       messages: historyMessages(conversationId, result.conversation.messages, result.deferred_tool_results),
       history_gap: result.history_gap,
       history_start: result.history_start,
@@ -1499,7 +1551,7 @@ export const chatApi = {
     if (!result.success) {
       throw new Error('Failed to create conversation')
     }
-    return result.conversation
+    return owned(result.conversation)
   },
 
   // 用预置的多轮历史 + 截图创建一个新会话（不触发回复）。Lens「在 AI 客户端继续」交接使用。
@@ -1518,7 +1570,7 @@ export const chatApi = {
     if (!result.success) {
       throw new Error('Failed to import external conversation')
     }
-    return result.conversation
+    return owned(result.conversation)
   },
 
   // 创建「对话搭建专家」会话(瞬态搭建助手,只暴露 save_assistant 工具)
@@ -1538,7 +1590,7 @@ export const chatApi = {
     if (!result.success) {
       throw new Error('Failed to create builder conversation')
     }
-    return result.conversation
+    return owned(result.conversation)
   },
 
   async getProjects(): Promise<ChatProject[]> {
@@ -1549,7 +1601,7 @@ export const chatApi = {
     if (!result.success) {
       throw new Error('Failed to get projects')
     }
-    return result.projects
+    return result.projects.map(owned)
   },
 
   async getSets(): Promise<ChatSet[]> {
@@ -1558,7 +1610,7 @@ export const chatApi = {
     if (!result.success) {
       throw new Error('Failed to get sets')
     }
-    return result.sets
+    return result.sets.map(owned)
   },
 
   /** 侧栏手动顺序：只发 id 顺序，后端 load→重排→存，不覆盖其它字段（docs/adr/0004）。 */
@@ -1571,7 +1623,7 @@ export const chatApi = {
     if (!result.success) {
       throw new Error('Failed to reorder projects')
     }
-    return result.projects
+    return result.projects.map(owned)
   },
 
   async reorderSets(ids: string[]): Promise<ChatSet[]> {
@@ -1582,7 +1634,7 @@ export const chatApi = {
     if (!result.success) {
       throw new Error('Failed to reorder sets')
     }
-    return result.sets
+    return result.sets.map(owned)
   },
 
   /** 集/项目里对话的钉住位置（group_id → 钉子表）。见 chat/conversationPins.ts。 */
@@ -1613,7 +1665,7 @@ export const chatApi = {
     if (!result.success) {
       throw new Error('Failed to create set')
     }
-    return result.set
+    return owned(result.set)
   },
 
   async updateSet(
@@ -1642,7 +1694,7 @@ export const chatApi = {
     if (!result.success) {
       throw new Error('Failed to update set')
     }
-    return result.set
+    return owned(result.set)
   },
 
   async deleteSet(setId: string): Promise<void> {
@@ -1674,7 +1726,7 @@ export const chatApi = {
     if (!result.success) {
       throw new Error('Failed to create project')
     }
-    return result.project
+    return owned(result.project)
   },
 
   /** 克隆 Git 仓库到 `parentDir/name` 并登记为项目；`url` 也接受 GitHub 的 owner/repo。 */
@@ -1684,7 +1736,7 @@ export const chatApi = {
       'chat_clone_project',
       { url, parentDir, name },
     )
-    return result.project
+    return owned(result.project)
   },
 
   async updateProject(
@@ -1711,7 +1763,7 @@ export const chatApi = {
     if (!result.success) {
       throw new Error('Failed to update project')
     }
-    return result.project
+    return owned(result.project)
   },
 
   async deleteProject(projectId: string): Promise<void> {
@@ -1830,7 +1882,7 @@ export const chatApi = {
       }
       throw error
     }
-    return result.conversation
+    return owned(result.conversation)
   },
 
   /**
@@ -1905,14 +1957,14 @@ export const chatApi = {
   },
 
   // 更新对话
-  async createConversationWorktree(conversationId: string, baseBranch?: string | null): Promise<Conversation> {
+  async createConversationWorktree(conversationId: string, baseBranch?: string | null, repository?: string): Promise<Conversation> {
     if (!isTauriRuntime()) throw new Error('Worktree requires the desktop app')
     const result = await invoke<{ success: boolean; conversation: Conversation }>(
       'chat_create_conversation_worktree',
-      { conversationId, baseBranch: baseBranch ?? null },
+      { conversationId, baseBranch: baseBranch ?? null, repository },
     )
     if (!result.success) throw new Error('Failed to create worktree')
-    return result.conversation
+    return owned(result.conversation)
   },
 
   /** 用标题摘要模型按暂存区改动写提交信息；失败时调用方退回按文件名生成。 */
@@ -1978,7 +2030,7 @@ export const chatApi = {
     if (!result.success) {
       throw new Error('Failed to update conversation')
     }
-    return result.conversation
+    return owned(result.conversation)
   },
 
   async regenerateConversationTitle(conversationId: string): Promise<Conversation> {
@@ -1990,7 +2042,7 @@ export const chatApi = {
     if (!result.success) {
       throw new Error('Failed to regenerate conversation title')
     }
-    return result.conversation
+    return owned(result.conversation)
   },
 
   async optimizePrompt(text: string, conversationId?: string | null): Promise<string> {
@@ -1998,6 +2050,36 @@ export const chatApi = {
     return invoke<string>('chat_optimize_prompt', {
       text,
       conversationId: conversationId ?? null,
+    })
+  },
+
+  async sideAskStream(request: SideAskStreamRequest): Promise<SideAskStreamResult> {
+    if (!isTauriRuntime()) {
+      const last = [...request.messages].reverse().find((m) => m.role === 'user')
+      const content = last?.quotedText
+        ? `（预览模式）针对引用内容「${last.quotedText.slice(0, 60)}」的回答：${last.content || '这是一段预览回复。'}`
+        : `（预览模式）${last?.content || '这是一段预览回复。'}`
+      return {
+        requestId: request.requestId,
+        reason: 'done',
+        content,
+        reasoning: '',
+        providerId: request.providerId ?? 'preview',
+        model: request.model ?? 'preview',
+      }
+    }
+    return invoke<SideAskStreamResult>('chat_side_ask_stream', { request })
+  },
+
+  async cancelSideAsk(requestId: string): Promise<boolean> {
+    if (!isTauriRuntime()) return false
+    return invoke<boolean>('chat_side_ask_cancel', { requestId })
+  },
+
+  async onSideAskStream(cb: (event: SideAskStreamEvent) => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {}
+    return listen<SideAskStreamEvent>('chat-side-ask-stream', (event) => {
+      cb(event.payload)
     })
   },
 
@@ -2019,7 +2101,7 @@ export const chatApi = {
       throw new Error(result.error || 'Failed to update message')
     }
     if (result.warning) notifyError(result.warning)
-    return result.conversation
+    return owned(result.conversation)
   },
 
   async deleteMessage(conversationId: string, messageId: string): Promise<Conversation> {
@@ -2036,7 +2118,7 @@ export const chatApi = {
       throw new Error(result.error || 'Failed to delete message')
     }
     if (result.warning) notifyError(result.warning)
-    return result.conversation
+    return owned(result.conversation)
   },
 
   // 多模型一问多答（任务 06-30）：设置某多答组的「选中条」（续聊以它为准，决策 D5）。
@@ -2058,7 +2140,7 @@ export const chatApi = {
       throw new Error(result.error || 'Failed to set group selection')
     }
     if (result.warning) notifyError(result.warning)
-    return result.conversation
+    return owned(result.conversation)
   },
 
   async getBranches(conversationId: string): Promise<ConversationBranch[]> {
@@ -2077,7 +2159,7 @@ export const chatApi = {
     )
     if (!result.success || !result.conversation) throw new Error(result.error || 'Failed to switch branch')
     if (result.warning) notifyError(result.warning)
-    return result.conversation
+    return owned(result.conversation)
   },
 
   async regenerateMessage(conversationId: string, messageId: string, newContent?: string): Promise<Conversation> {
@@ -2094,7 +2176,7 @@ export const chatApi = {
       throw new Error(result.error || 'Failed to regenerate message')
     }
     if (result.warning) notifyError(result.warning)
-    return result.conversation
+    return owned(result.conversation)
   },
 
   async replyWithModel(
@@ -2123,7 +2205,7 @@ export const chatApi = {
       throw new Error(result.error || 'Failed to reply with model')
     }
     if (result.warning) notifyError(result.warning)
-    return result.conversation
+    return owned(result.conversation)
   },
 
   // 一键 rewind：删掉该用户提问及其之后的消息，返回新会话、原文和附件供输入框恢复。
@@ -2164,7 +2246,7 @@ export const chatApi = {
       throw new Error(result.error || 'Failed to fork conversation')
     }
     if (result.warning) notifyError(result.warning)
-    return result.conversation
+    return owned(result.conversation)
   },
 
   async getContextStats(conversationId: string): Promise<{ contextState: ConversationContextState }> {
@@ -2223,7 +2305,7 @@ export const chatApi = {
     if (!result.success || !result.conversation) {
       throw new Error(result.error || 'Failed to set plan mode')
     }
-    return result.conversation
+    return owned(result.conversation)
   },
 
   async startGoal(conversationId: string, objective: string): Promise<Conversation> {
@@ -2258,7 +2340,7 @@ export const chatApi = {
     if (!result.success || !result.conversation) {
       throw new Error(result.error || 'Failed to execute plan')
     }
-    return result.conversation
+    return owned(result.conversation)
   },
 
   async cancelStream(conversationId: string, scope?: 'backgroundWait'): Promise<void> {
@@ -2341,7 +2423,7 @@ export const chatApi = {
     if (!result.success) {
       throw new Error('Failed to set agent runtime')
     }
-    return result.conversation
+    return owned(result.conversation)
   },
 
   // ── 从本地 CLI 导入对话 ───────────────────────────────────────────────────
@@ -2378,23 +2460,29 @@ export const chatApi = {
     return id && id.trim() ? id : null
   },
 
+  // Native popout URLs only carry a local conversation ID. Never reuse that
+  // namespace for a remote conversation, even if both IDs happen to match.
   async openConversationPopout(conversationId: string): Promise<void> {
+    if (!(view ?? environmentView()).primaryLocal) throw new DOMException('Local conversations only', 'NotSupportedError')
     if (!isTauriRuntime()) return
     await invoke<void>('chat_open_conversation_popout', { conversationId })
   },
 
   async focusConversationPopout(conversationId: string): Promise<boolean> {
-    if (!isTauriRuntime()) return false
+    if (!(view ?? environmentView()).primaryLocal || !isTauriRuntime()) return false
     return invoke<boolean>('chat_focus_conversation_popout', { conversationId })
   },
 
   async closeConversationPopout(conversationId: string): Promise<void> {
-    if (!isTauriRuntime()) return
+    if (!(view ?? environmentView()).primaryLocal || !isTauriRuntime()) return
     await invoke<void>('chat_close_conversation_popout', { conversationId })
   },
 
   async listConversationPopouts(): Promise<string[]> {
-    if (!isTauriRuntime()) return []
+    if (!(view ?? environmentView()).primaryLocal || !isTauriRuntime()) return []
     return invoke<string[]>('chat_list_conversation_popouts')
   },
+  }
 }
+
+export const chatApi = chatApiFor()

@@ -1,4 +1,4 @@
-import { save } from '@tauri-apps/plugin-dialog'
+import { save } from '../api/environmentDialog'
 import { chatApi } from './api'
 import { conversationMarkdownFilename } from './conversationExport'
 import { createWindowStore } from '../utils/windowStore'

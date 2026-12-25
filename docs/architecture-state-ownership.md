@@ -24,7 +24,8 @@
 
 | 状态组 | 当前 owner | 调用与生命周期约束 | 批次 |
 |---|---|---|---|
-| Chat generation、active replies、steering/follow-up/goal-user-queue、创建会话与 popout 协调 | `chat::runtime_state::ChatRuntimeState` | 每 run 自然结束与全对话取消不同；send 检查与占位保持同一原子区间；无裸索引外泄 | R3-A |
+| 桌面弹窗创建、会话资源缓存 | `chat::popout::PopoutCreation`、`chat::resources::ResourceSessions` | 只有桌面入口注册窗口锁。删除会话会释放资源缓存，插件变化会触发失效 | R3-A |
+| Chat generation、active replies、steering/follow-up/goal-user-queue、创建会话 | `kivio_host_core::turns::ChatRuntimeState` | 每 run 自然结束与全对话取消不同；send 检查与占位保持同一原子区间；无裸索引外泄 | R3-A |
 | Chat protocol replay、subscribers | `chat::protocol::ChatProtocolState` | 保留 replay/cursor/事件归属；协议转换与窗口 channel 生命周期由 owner 管理 | R3-A |
 | live external sessions | `external_agents::session::live::LiveSessionRegistry` | 控制通道与会话复用/移除归 owner；不跨 await 持同步锁；退出先 drain，发送 Close 与等 actor 关闭共用 1.5s 超时，超时按 PID 杀进程树；进程回收不抹持久会话绑定 | R3-B |
 | Lens → Chat pending external sends | `chat::external_send::ChatExternalSendMailbox` | enqueue / failed-open rollback / claim / renew / release / ack；同进程内至少一次交接，前端发送状态机按 request ID 去重；不保证跨进程恢复或恰好一次 | R3-B、R4 |
@@ -33,6 +34,10 @@
 | MCP 会话与 schema 快照 | `mcp::McpRuntimeState` | session actor 及缓存生命周期仍由 MCP 管理；现有 session 句柄是领域 Interface | 前序批次，R3 保持 |
 | 自动化执行 | `automation::AutomationRunState` | 句柄内部字段私有；运行转换与取消由 automation 管理 | 前序批次，R3 保持 |
 | 定时任务 | `scheduled_tasks::ScheduledTasks`（与 AppState 并列 manage） | 任务、运行记录、排队集合均私有；调度、手动运行、对话工具都走它的方法 | 新增 |
+| 数字员工（Bots） | `bots::Bots`（与 AppState 并列 manage） | 持有 `bots.sqlite`、Bot 家目录（`SOUL.md` / `MEMORY.md` / 专属技能 / 知识库挂载 / 交付事项）与 Bot 间私聊往来；对外暴露领域服务方法 | 新增 |
+| 消息渠道（IM） | `im::ImGateway`（与 AppState 并列 manage） | 持有 `im/im.sqlite`、本机私有凭据目录 `im/credentials/`（严禁系统钥匙串）、13 平台适配器生命周期、`ImActiveTurns` 与入站去抖器；按 `generation` 隔离迟到事件与重连 | 新增 |
+| 远程网页控制面（Remote Web） | `remote_web::RemoteWebGateway`（与 AppState 并列 manage） | 持有本机私有认证文件 `remote_web/auth.json`、配置 `remote_web/config.json`、配对码、设备会话与 HTTP/WS 服务生命周期；持久化锁与内存认证锁分离，不阻塞 Tokio 工作线程 | 新增 |
+| 旁路提问（Side Ask） | `chat::commands::side_ask::SideAskState`（`AppState` 私有字段） | 持有活动旁路流式请求的 `CancellationToken` 与身份句柄；纯内存瞬态，不污染主对话持久消息 | 新增 |
 | settings 值、epoch/revision、直连 HTTP OnceLock | `AppState` 私有设置/CAS 与客户端构造实现 | `settings_read` 只读 guard；写入经版本校验的行为入口；无外部裸 mutable 字段 | 已封装，保持 |
 | `macos_ocr`、`offline_models`、`rapidocr`、`sub_agents` | 既有 OCR/model manager / `SubAgentManager` | 暴露的是封装了内部状态的领域句柄；不因本次整理另建可变副本 | 保留 |
 | `usage_dir`、`http` | 应用组合资源 | 路径与 HTTP Client 依赖，非可任意写入的同步原语或领域索引 | 保留 |

@@ -313,7 +313,7 @@ pub async fn search_web(
     query: &str,
     image: Option<&std::path::Path>,
     retry_attempts: usize,
-    app: Option<&tauri::AppHandle>,
+    app: Option<&crate::host::AppHandle>,
 ) -> Result<Vec<WebSearchResult>, String> {
     let query = query.trim();
     if let Some(image) = image {
@@ -932,7 +932,7 @@ async fn search_tinyfish_mcp(
     state: &AppState,
     config: &LensWebSearchConfig,
     query: &str,
-    app: Option<&tauri::AppHandle>,
+    app: Option<&crate::host::AppHandle>,
 ) -> Result<Vec<WebSearchResult>, String> {
     let base = normalized_base_url(&config.tinyfish_mcp_url, "https://agent.tinyfish.ai/mcp");
     if base.is_empty() {

@@ -3,8 +3,8 @@
 //! 点「安装」会执行 catalog 里对应平台的 GitHub README 命令（允许名单，不是用户输入）。
 //! Skill 已在 `~/.agents/skills` 时不必再拷贝。
 
+use crate::host::{AppHandle, Manager};
 use serde::Serialize;
-use tauri::{AppHandle, Manager};
 
 use super::catalog::{catalog_plugin, CatalogPlugin, OFFICECLI_DOMAIN_SKILLS, PLUGIN_CATALOG};
 use super::lifecycle::{
@@ -615,6 +615,7 @@ pub async fn uninstall_plugin(
     refresh_process_path_for_detection();
     let resolved = resolve_binary(id);
     if id == "officecli" {
+        #[cfg(feature = "desktop")]
         crate::plugins::stop_all_previews();
         kill_named_processes("officecli");
         std::thread::sleep(std::time::Duration::from_millis(300));
@@ -965,7 +966,7 @@ fn spawn_official_skill_sync(plugin_id: &str) {
         return;
     }
     let plugin_id = catalog.id;
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         let result = ensure_official_skills(catalog, &bin).await;
         release_official_skill_sync(plugin_id);
         if let Err(err) = result {
@@ -1026,7 +1027,7 @@ async fn ensure_official_skills(catalog: &CatalogPlugin, binary: &Path) -> Resul
 
 fn spawn_plugin_mcp_warmup(app: &AppHandle, server_id: String) {
     let app = app.clone();
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         let state = app.state::<AppState>();
         let server = {
             let settings = state.settings_read();

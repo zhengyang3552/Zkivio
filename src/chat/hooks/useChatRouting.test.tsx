@@ -66,6 +66,18 @@ describe('useChatRouting 挂载即解析', () => {
     expect(onViewChange).toHaveBeenCalledWith('settings')
   })
 
+  it('opens the marketplace detail on cold launch and when another plugin link arrives', () => {
+    const { result, onLoadConversation, onViewChange } = setup('#chat/settings?tab=plugins&pluginId=github')
+    expect(result.current.routing.settingsRoute).toEqual({ tab: 'plugins', pluginId: 'github' })
+    act(() => {
+      window.location.hash = '#chat/settings?tab=plugins&pluginId=google-workspace'
+      window.dispatchEvent(new HashChangeEvent('hashchange'))
+    })
+    expect(result.current.routing.settingsRoute).toEqual({ tab: 'plugins', pluginId: 'google-workspace' })
+    expect(onViewChange).toHaveBeenLastCalledWith('settings')
+    expect(onLoadConversation).not.toHaveBeenCalled()
+  })
+
   it('空会话路由触发 reset 而非 load', () => {
     const { onViewChange, onResetConversation, onLoadConversation } = setup('#chat')
     expect(onViewChange).toHaveBeenCalledWith('conversation')

@@ -33,6 +33,7 @@ import { i18n, LangContext } from '../components/i18n'
 import { ReasoningPreviewContext } from './reasoningPreview'
 import { mergeSubagentProgress } from './streamApply'
 import { onDockDiffPreviewRequest, onDockPreviewRequest } from './dock/dockPreview'
+import { onChatImageViewerOpen, type ChatImageViewerItem } from './imageViewer'
 
 function buildToolCall(overrides: Partial<ToolCallRecord> = {}): ToolCallRecord {
   return {
@@ -2135,6 +2136,433 @@ describe('ToolCallBlock', () => {
       expect(screen.getByText(target)).toBeVisible()
       expect(container.querySelector(icon)).toBeVisible()
       expect(container).not.toHaveTextContent('secret-should-not-show')
+    })
+
+    it('adapts Antigravity native run_command CI output, spinner cleanup, and truncated log links', async () => {
+      const user = userEvent.setup()
+      const openedPaths: string[] = []
+      const unlisten = onDockPreviewRequest((path) => {
+        openedPaths.push(path)
+        return true
+      })
+      try {
+        const frame = {
+          sessionUpdate: 'tool_call',
+          name: 'run_command',
+          kind: 'execute',
+          title: 'gh run view 48740289610 --json jobs',
+          rawInput: {
+            CommandLine: 'gh run view 48740289610 --json jobs',
+            WaitMsBeforeAsync: 5000,
+            NotificationTimeoutSeconds: 60,
+            toolSummary: 'Check CI run 48740289610 jobs status',
+          },
+          rawOutput: { exit_code: 0 },
+        }
+        const preview = [
+          "The tool's output was truncated due to being too long. You can find the full output in a file at file:///Users/zmair/.gemini/antigravity-cli/brain/demo/.system_generated/steps/304/output.txt.",
+          '',
+          'Here is a preview with the middle of the output truncated:',
+          'Duration: 19s',
+          'Command exited with code 0.',
+          '',
+          'Command output:',
+          '\r\r⣾\r\r⣽\r\r⣻\r149830584227 browser-tests: completed/success',
+          '149830584502 Rust (windows-latest): completed / failure | Run cargo test',
+        ].join('\n')
+        const { container } = render(
+          <LangContext.Provider value="zh">
+            <ToolCallBlock
+              defaultOpen
+              toolCall={buildToolCall({
+                toolName: frame.title,
+                source: 'external_cli',
+                status: 'success',
+                arguments: frame,
+                structured_content: frame,
+                result_preview: preview,
+              })}
+            />
+          </LangContext.Provider>,
+        )
+        expect(screen.getByText('Check CI run 48740289610 jobs status')).toBeVisible()
+        expect(container).not.toHaveTextContent('WaitMsBeforeAsync')
+        expect(container).not.toHaveTextContent('NotificationTimeoutSeconds')
+        expect(container).not.toHaveTextContent('⣾')
+        expect(screen.getByText('退出码 0')).toBeVisible()
+        expect(screen.getByText('19s')).toBeVisible()
+        expect(screen.getByText('输出已截断')).toBeVisible()
+        expect(screen.getByText('browser-tests')).toBeVisible()
+        expect(screen.getByText('Rust (windows-latest)')).toBeVisible()
+        expect(screen.getByText('Run cargo test')).toBeVisible()
+        const pre = container.querySelector('pre.custom-scrollbar')
+        expect(pre?.textContent).toContain('149830584227 browser-tests: completed/success')
+        await user.click(screen.getByRole('button', { name: '查看完整输出' }))
+        expect(openedPaths).toEqual([
+          '/Users/zmair/.gemini/antigravity-cli/brain/demo/.system_generated/steps/304/output.txt',
+        ])
+      } finally {
+        unlisten()
+      }
+    })
+
+    it('adapts Antigravity background task command output and compact manage_task IDs', async () => {
+      const user = userEvent.setup()
+      const openedPaths: string[] = []
+      const unlisten = onDockPreviewRequest((path) => {
+        openedPaths.push(path)
+        return true
+      })
+      try {
+        const bgFrame = {
+          sessionUpdate: 'tool_call',
+          name: 'run_command',
+          kind: 'execute',
+          title: 'gh run watch 48740289610 --exit-status --compact',
+          rawInput: {
+            CommandLine: 'gh run watch 48740289610 --exit-status --compact',
+            WaitMsBeforeAsync: 5000,
+            toolSummary: 'Watch main CI run 48740289610',
+          },
+        }
+        const bgPreview = [
+          'Created At: 2026-12-11T15:55:22+08:00',
+          'Tool is running as a background task with task id: 613bd736-f29f-4198-8b63-b8e31af2aa8d/task-400',
+          'Task Description: gh run watch 48740289610 --exit-status --compact',
+          'Task logs are available at: file:///Users/zmair/.gemini/antigravity-cli/brain/613bd736-f29f-4198-8b63-b8e31af2aa8d/.system_generated/tasks/task-400.log',
+          'Log output:',
+          'Watching CI run 48740289610',
+        ].join('\n')
+        const { unmount } = render(
+          <LangContext.Provider value="zh">
+            <ToolCallBlock
+              defaultOpen
+              toolCall={buildToolCall({
+                toolName: bgFrame.title,
+                source: 'external_cli',
+                status: 'success',
+                arguments: bgFrame,
+                structured_content: bgFrame,
+                result_preview: bgPreview,
+              })}
+            />
+          </LangContext.Provider>,
+        )
+        expect(screen.getByText('后台任务 · task-400')).toBeVisible()
+        expect(screen.getByText('Watching CI run 48740289610')).toBeVisible()
+        await user.click(screen.getByRole('button', { name: '查看任务日志' }))
+        expect(openedPaths).toEqual([
+          '/Users/zmair/.gemini/antigravity-cli/brain/613bd736-f29f-4198-8b63-b8e31af2aa8d/.system_generated/tasks/task-400.log',
+        ])
+        unmount()
+
+        const manageFrame = {
+          sessionUpdate: 'tool_call',
+          title: 'Run manage_task',
+          kind: 'other',
+          rawInput: {
+            Action: 'status',
+            TaskId: '613bd736-f29f-4198-8b63-b8e31af2aa8d/task-400',
+          },
+        }
+        render(
+          <ToolCallBlock
+            toolCall={buildToolCall({
+              toolName: 'Run manage_task',
+              source: 'external_cli',
+              arguments: manageFrame,
+              structured_content: manageFrame,
+            })}
+          />,
+        )
+        expect(screen.getByText('status · task-400')).toBeVisible()
+      } finally {
+        unlisten()
+      }
+    })
+
+    it('adapts Antigravity Swarm tools and command cwd, imagePath, and tail-truncated output', async () => {
+      const user = userEvent.setup()
+      const images: ChatImageViewerItem[] = []
+      const unlisten = onChatImageViewerOpen(image => images.push(image))
+      try {
+        const swarmCases = [
+          {
+            title: 'Run swarm',
+            rawInput: { action: 'add', name: 'reviewer', tasks: ['a', 'b'], model: 'gemini-4-neon' },
+            label: 'Add swarm worker',
+            target: '@reviewer-1..2 · gemini-4-neon',
+          },
+          {
+            title: 'Run post_message',
+            rawInput: { channel: '#ci', message: 'All Rust tests green' },
+            label: 'Post to swarm board',
+            target: '#ci · All Rust tests green',
+          },
+          {
+            title: 'Run read_board',
+            rawInput: { status: true },
+            label: 'Read swarm board',
+            target: 'status',
+          },
+          {
+            title: 'Run swarm_wait',
+            rawInput: { channel: '#ci' },
+            label: 'Wait for swarm board',
+            target: '#ci',
+          },
+        ]
+        for (const item of swarmCases) {
+          const frame = { sessionUpdate: 'tool_call', title: item.title, kind: 'other', rawInput: item.rawInput }
+          const { unmount } = render(
+            <ToolCallBlock
+              toolCall={buildToolCall({
+                toolName: item.title,
+                source: 'external_cli',
+                arguments: frame,
+                structured_content: frame,
+              })}
+            />,
+          )
+          expect(screen.getByText(item.label, { exact: true })).toBeVisible()
+          expect(screen.getByText(item.target)).toBeVisible()
+          unmount()
+        }
+
+        const cmdFrame = {
+          sessionUpdate: 'tool_call',
+          name: 'run_command',
+          kind: 'execute',
+          title: 'cargo test',
+          rawInput: {
+            CommandLine: 'cargo test',
+            WorkingDirectory: '/repo/src-tauri',
+            toolSummary: 'Run Rust suite',
+          },
+          rawOutput: {
+            exit_code: 1,
+            imagePath: '/tmp/screenshot.png',
+          },
+        }
+        render(
+          <LangContext.Provider value="zh">
+            <ToolCallBlock
+              defaultOpen
+              conversationId="conv-image"
+              toolCall={buildToolCall({
+                toolName: cmdFrame.title,
+                source: 'external_cli',
+                status: 'error',
+                arguments: cmdFrame,
+                structured_content: cmdFrame,
+                result_preview: 'Duration: 12s\nCommand exited with code 1.\n\nCommand output:\n[Earlier output truncated]\nFAILED test_auth',
+              })}
+            />
+          </LangContext.Provider>,
+        )
+        expect(screen.getByText('/repo/src-tauri')).toBeVisible()
+        expect(screen.getByText('已省略前段输出')).toBeVisible()
+        expect(screen.getByText('FAILED test_auth')).toBeVisible()
+        await user.click(screen.getByRole('button', { name: '查看输出图片' }))
+        expect(images).toEqual([expect.objectContaining({
+          src: PNG,
+          path: '/tmp/screenshot.png',
+          conversationId: 'conv-image',
+        })])
+      } finally {
+        unlisten()
+      }
+    })
+
+    it('does not misclassify Markdown bullet lists in gh pr view as pending CI checks', () => {
+      const prFrame = {
+        sessionUpdate: 'tool_call',
+        name: 'run_command',
+        kind: 'execute',
+        title: 'gh pr view 42',
+        rawInput: {
+          CommandLine: 'gh pr view 42',
+          toolSummary: 'Inspect PR 42',
+        },
+        rawOutput: { exit_code: 0 },
+      }
+      render(
+        <LangContext.Provider value="zh">
+          <ToolCallBlock
+            defaultOpen
+            toolCall={buildToolCall({
+              toolName: prFrame.title,
+              source: 'external_cli',
+              status: 'success',
+              arguments: prFrame,
+              structured_content: prFrame,
+              result_preview: [
+                'Command exited with code 0.',
+                '',
+                'Command output:',
+                'title:\tFix login crash',
+                '* Fix login crash on empty token',
+                '* Update unit tests',
+              ].join('\n'),
+            })}
+          />
+        </LangContext.Provider>,
+      )
+      expect(screen.queryByText(/项待完成/)).not.toBeInTheDocument()
+      expect(screen.getByText(/Fix login crash on empty token/)).toBeVisible()
+    })
+
+    it('renders Codex/Pi/OpenCode command exit codes, ANSI-cleaned streaming, unified diffs, and OpenCode read XML cleanly', () => {
+      // 1. Codex/Pi command with structured exitCode renders monospace output & exit badge
+      const { unmount: unmountCmd } = render(
+        <LangContext.Provider value="zh">
+          <ToolCallBlock
+            defaultOpen
+            toolCall={buildToolCall({
+              toolName: 'Bash',
+              source: 'external_cli',
+              status: 'error',
+              arguments: {
+                command: 'cargo test',
+                commandActions: [{ type: 'unknown', command: 'cargo test' }, { type: 'unknown', command: 'echo done' }],
+              },
+              structured_content: { exitCode: 101 },
+              result_preview: 'running 2 tests\ntest auth ... FAILED\nfailures:\n    auth',
+            })}
+          />
+        </LangContext.Provider>,
+      )
+      expect(screen.getByText('退出码 101')).toBeVisible()
+      expect(screen.getByText(/test auth \.\.\. FAILED/)).toBeVisible()
+      expect(screen.queryByText(/commandActions/)).not.toBeInTheDocument()
+      unmountCmd()
+
+      // 2. StreamingToolOutput strips raw ANSI and CR redraw noise
+      const { unmount: unmountStream } = render(
+        <ToolCallBlock
+          defaultOpen
+          toolCall={buildToolCall({
+            toolName: 'Bash',
+            source: 'external_cli',
+            status: 'running',
+            arguments: { command: 'npm run build' },
+            result_preview: '\u001b[32mBuilding\u001b[0m\rDone compiling',
+          })}
+        />,
+      )
+      expect(screen.getByText('Done compiling')).toBeVisible()
+      unmountStream()
+
+      // 3. Pi edit (oldText/newText + structured diff) & OpenCode edit (oldString/newString) render +N -N
+      const { unmount: unmountPiEdit } = render(
+        <ToolCallBlock
+          defaultOpen
+          toolCall={buildToolCall({
+            toolName: 'edit',
+            source: 'external_cli',
+            status: 'completed',
+            arguments: { path: '@src/main.ts', edits: [{ oldText: 'old()', newText: 'newA()\nnewB()' }] },
+            structured_content: { diff: '--- a/src/main.ts\n+++ b/src/main.ts\n@@ -1 +1,2 @@\n-old()\n+newA()\n+newB()' },
+          })}
+        />,
+      )
+      expect(screen.getAllByText('+2')[0]).toBeVisible()
+      expect(screen.getAllByText('-1')[0]).toBeVisible()
+      unmountPiEdit()
+
+      // 4. OpenCode read XML envelope unwraps cleanly & recognizes directory reads
+      const { unmount: unmountOcRead } = render(
+        <ToolCallBlock
+          defaultOpen
+          toolCall={buildToolCall({
+            toolName: 'read',
+            source: 'external_cli',
+            status: 'completed',
+            arguments: { filePath: '/repo/src/index.ts' },
+            result_preview: '<path>/repo/src/index.ts</path>\n<type>file</type>\n<content>export const x = 1\nexport const y = 2</content>\n(End of file)',
+          })}
+        />,
+      )
+      expect(screen.queryByText(/<path>/)).not.toBeInTheDocument()
+      expect(screen.getByText(/export const x = 1/)).toBeVisible()
+      expect(screen.getByText(/\(End of file\)/)).toBeVisible()
+      unmountOcRead()
+
+      // 5. Claude SendMessage with recipient/summary renders Send message target
+      render(
+        <ToolCallBlock
+          toolCall={buildToolCall({
+            toolName: 'SendMessage',
+            source: 'external_cli',
+            status: 'completed',
+            arguments: { to: 'reviewer', summary: 'Check auth diff' },
+          })}
+        />,
+      )
+      expect(screen.getByText('Send message')).toBeVisible()
+      expect(screen.getByText(/reviewer · Check auth diff/)).toBeVisible()
+    })
+
+    it('keeps Claude Write/failed Edit arg-diff fallback and unwraps truncated OpenCode read XML cleanly', () => {
+      // 1. Failed Claude Edit whose structured_content is only raw ToolUse input `{ file_path }`
+      //    must NOT be treated as an applied structuredFileMutation.
+      const { unmount: unmountFailed } = render(
+        <LangContext.Provider value="zh">
+          <ToolCallBlock
+            defaultOpen
+            toolCall={buildToolCall({
+              toolName: 'Edit',
+              source: 'external_cli',
+              status: 'error',
+              arguments: { file_path: '/repo/src/a.ts', old_string: 'old()', new_string: 'new()' },
+              structured_content: { file_path: '/repo/src/a.ts', old_string: 'old()', new_string: 'new()' },
+              error: 'old_string not found',
+            })}
+          />
+        </LangContext.Provider>,
+      )
+      expect(screen.queryByText(/已应用/)).not.toBeInTheDocument()
+      expect(screen.getByText(/old_string not found/)).toBeVisible()
+      unmountFailed()
+
+      // 2. Truncated OpenCode read XML (closing </content> cut off at 800 chars) still strips XML tags
+      const { unmount: unmountTrunc } = render(
+        <ToolCallBlock
+          defaultOpen
+          toolCall={buildToolCall({
+            toolName: 'read',
+            source: 'external_cli',
+            status: 'completed',
+            arguments: { filePath: '/repo/src/big.ts', offset: 10 },
+            result_preview: '<path>/repo/src/big.ts</path>\n<type>file</type>\n<content>const a = 1\nconst b = 2…',
+          })}
+        />,
+      )
+      expect(screen.queryByText(/<path>/)).not.toBeInTheDocument()
+      expect(screen.getByText(/10\s+const a = 1/)).toBeVisible()
+      unmountTrunc()
+
+      // 3. Multi-file ACP diffBlocks render separate files cleanly
+      render(
+        <ToolCallBlock
+          defaultOpen
+          toolCall={buildToolCall({
+            toolName: 'edit_file',
+            source: 'external_cli',
+            status: 'completed',
+            structured_content: {
+              sessionUpdate: 'tool_call_update',
+              kind: 'edit',
+              diffBlocks: [
+                { type: 'diff', path: 'src/a.ts', oldText: 'a1', newText: 'a2' },
+                { type: 'diff', path: 'src/b.ts', oldText: 'b1', newText: 'b2\nb3' },
+              ],
+            },
+          })}
+        />,
+      )
+      expect(screen.getAllByText('+3')[0]).toBeVisible()
+      expect(screen.getAllByText('-2')[0]).toBeVisible()
     })
   })
 })

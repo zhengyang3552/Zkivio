@@ -5,10 +5,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::host::{AppHandle, Emitter};
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Emitter};
 use tokio::sync::Mutex;
 
 use crate::settings::{ChatMcpServer, Settings};
@@ -479,7 +479,7 @@ impl<'a> McpManager<'a> {
         name: &str,
         arguments: Value,
         control: Option<&AgentRunHandle>,
-        progress: Option<&crate::chat::agent::execute::ToolProgress>,
+        on_progress: Option<&(dyn Fn(String) + Sync)>,
     ) -> Result<McpToolCallResult, String> {
         if control.is_some_and(|control| !control.active()) {
             return Err("MCP tool call cancelled before dispatch".into());
@@ -516,12 +516,6 @@ impl<'a> McpManager<'a> {
             return Err("MCP transport unavailable".to_string());
         };
 
-        let report = |output| {
-            if let Some(progress) = progress {
-                progress.report_output(output);
-            }
-        };
-        let on_progress = progress.map(|_| &report as &(dyn Fn(String) + Sync));
         let deadline = Instant::now() + timeout_dur;
         let first = service
             .call_tool_with_progress(

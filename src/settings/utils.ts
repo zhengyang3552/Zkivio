@@ -5,6 +5,7 @@ import { i18n, type Lang } from '../components/i18n'
 export type Platform = 'macos' | 'windows' | 'linux'
 
 export type SelectOption = {
+  trailingIcon?: React.ReactNode
   value: string
   label: string
   title?: string

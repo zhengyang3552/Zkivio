@@ -1,7 +1,7 @@
 use std::future::Future;
 
+use crate::host::{AppHandle, Emitter, Manager};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Manager};
 
 use super::orchestration::LaunchRoute;
 use crate::chat::commands::send::{send_user_message_when_idle, QueuedSendOutcome};
@@ -241,8 +241,17 @@ fn answer_for_message(conversation: &Conversation, user_id: &str) -> Result<Stri
 
 async fn send_and_answer(app: &AppHandle, id: &str, request: String) -> Result<String, String> {
     let (sender, receiver) = tokio::sync::watch::channel(false);
-    let outcome =
-        send_user_message_when_idle(app, id, request, receiver, &|| true, &|| {}, &|| {}).await;
+    let outcome = send_user_message_when_idle(
+        app,
+        id,
+        request,
+        Default::default(),
+        receiver,
+        &|_| true,
+        &|| {},
+        &|| {},
+    )
+    .await;
     drop(sender);
     let user_id = match outcome? {
         QueuedSendOutcome::Sent {

@@ -1,4 +1,5 @@
 //! Local-only Word task pane. No remote library access, no document write endpoints.
+use crate::host::{AppHandle, Manager};
 use axum::{
     extract::State,
     http::{HeaderMap, StatusCode, Uri},
@@ -12,7 +13,6 @@ use std::{
     sync::{Arc, OnceLock},
     time::Duration,
 };
-use tauri::{AppHandle, Manager};
 use tokio::sync::Mutex;
 
 const PORT: u16 = if crate::app_data::is_dev() {
@@ -108,7 +108,9 @@ async fn library(State(server): State<Server>, headers: HeaderMap) -> Response {
         )
             .into_response();
     }
-    match tauri::async_runtime::spawn_blocking(move || super::references(&server.library)).await {
+    match crate::host::async_runtime::spawn_blocking(move || super::references(&server.library))
+        .await
+    {
         Ok(Ok(items)) => ([("Cache-Control", "no-store")], Json(items)).into_response(),
         _ => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -224,7 +226,7 @@ async fn start(app: &AppHandle) -> Result<(), String> {
     });
     Ok(())
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn reading_word_status(app: AppHandle) -> Result<Status, String> {
     let _lease = crate::extension_sdk::command_lease("study").await?;
     status(app).await
@@ -239,7 +241,7 @@ async fn status(app: AppHandle) -> Result<Status, String> {
         pairing_code: active.map(|r| r.token.clone()).unwrap_or_default(),
     })
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn reading_word_start(app: AppHandle) -> Result<Status, String> {
     let _lease = crate::extension_sdk::command_lease("study").await?;
     start_and_remember(&app).await?;
@@ -249,7 +251,7 @@ async fn start_and_remember(app: &AppHandle) -> Result<(), String> {
     start(app).await?;
     std::fs::write(root(app)?.join("enabled"), "1").map_err(|e| e.to_string())
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn reading_word_stop(app: AppHandle) -> Result<Status, String> {
     let _lease = crate::extension_sdk::command_lease("study").await?;
     let dir = root(&app)?;
@@ -295,7 +297,7 @@ fn manifest() -> String {
 </OfficeApp>"#
     )
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn reading_word_install(app: AppHandle) -> Result<Status, String> {
     let _lease = crate::extension_sdk::command_lease("study").await?;
     install(&app, true).await?;

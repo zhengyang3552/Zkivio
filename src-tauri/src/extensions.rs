@@ -1,8 +1,8 @@
 //! Bundled extension lifecycle owner. Preferences alone never authorize a command:
 //! the live state is published only after activation and persistence both succeed.
+use crate::host::{AppHandle, Emitter, Manager};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, sync::OnceLock};
-use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{Mutex, RwLock, RwLockReadGuard};
 
 static CHANGE: Mutex<()> = Mutex::const_new(());
@@ -71,13 +71,13 @@ async fn initialize(app: &AppHandle) -> Result<(), String> {
     let _ = READY.set(());
     Ok(())
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn extensions_list(app: AppHandle) -> Result<Vec<String>, String> {
     let _change = CHANGE.lock().await;
     initialize(&app).await?;
     Ok(ACTIVE.read().await.iter().cloned().collect())
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn extensions_set_enabled(
     app: AppHandle,
     id: String,
@@ -119,7 +119,7 @@ pub async fn extensions_set_enabled(
     Ok(result)
 }
 pub fn resume(app: AppHandle) {
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         if let Err(e) = extensions_list(app).await {
             eprintln!("Extensions: {e}");
         }
@@ -137,6 +137,7 @@ pub async fn shutdown() {
 pub fn owns_command(command: &str) -> bool {
     command.starts_with("reading_")
 }
-pub fn invoke(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
+#[cfg(feature = "desktop")]
+pub fn invoke(invoke: tauri::ipc::Invoke<crate::host::DefaultRuntime>) -> bool {
     crate::reading::invoke(invoke)
 }

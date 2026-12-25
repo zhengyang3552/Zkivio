@@ -12,8 +12,9 @@ use uuid::Uuid;
 
 use super::templates::find_template;
 use super::types::{
-    Bot, BotAvatar, BotConnectorSlot, BotCreateInput, BotHomeDocument, BotRuntimeSelection,
-    BotSummary, BotTemplate, BotTidyUpConfig, BotUpdateInput, BotsSnapshot,
+    Bot, BotAvatar, BotConnectorSlot, BotCreateInput, BotExclusiveSkill, BotHomeDocument,
+    BotPageSummary, BotRuntimeSelection, BotSummary, BotTemplate, BotTidyUpConfig, BotUpdateInput,
+    BotsSnapshot,
 };
 
 #[path = "direct_store.rs"]
@@ -37,6 +38,7 @@ struct BotHotCache {
     by_id: HashMap<String, usize>,
     files: HashMap<(String, &'static str), CachedHomeFile>,
     verified_owners: HashMap<String, (u128, String)>,
+    exclusive_skills: HashMap<String, (String, Vec<BotExclusiveSkill>)>,
 }
 
 impl BotHotCache {
@@ -45,6 +47,8 @@ impl BotHotCache {
         self.files
             .retain(|(id, _), _| valid_ids.contains(id.as_str()));
         self.verified_owners
+            .retain(|id, _| valid_ids.contains(id.as_str()));
+        self.exclusive_skills
             .retain(|id, _| valid_ids.contains(id.as_str()));
         self.by_id = bots
             .iter()
@@ -66,6 +70,7 @@ pub struct BotStore {
     root: PathBuf,
     db: Mutex<Connection>,
     cache: RwLock<BotHotCache>,
+    managed_files_lock: Mutex<()>,
 }
 
 impl BotStore {
@@ -94,6 +99,7 @@ impl BotStore {
             root,
             db: Mutex::new(conn),
             cache: RwLock::new(hot),
+            managed_files_lock: Mutex::new(()),
         };
         // Ensure managed files exist for every registered bot without blocking on errors.
         for bot in store.list_bots() {
@@ -217,6 +223,8 @@ impl BotStore {
         let mut summaries = Vec::with_capacity(bots.len());
         for bot in bots {
             let home_path = self.bot_home_dir(&bot);
+            let skills_path = home_path.join("skills");
+            let (_, exclusive_skills, _) = self.read_exclusive_skills_cached(&bot);
             let soul_entry = self
                 .read_cached_entry(&bot, "SOUL.md", || default_blank_soul(&bot.name))
                 .ok();
@@ -235,6 +243,8 @@ impl BotStore {
             let unseen_item_activity = max_event_id > bot.items_seen_event_id;
             summaries.push(BotSummary {
                 home_path: home_path.to_string_lossy().into_owned(),
+                skills_path: skills_path.to_string_lossy().into_owned(),
+                exclusive_skills,
                 soul_summary,
                 soul_signature,
                 memory_signature,
@@ -247,6 +257,70 @@ impl BotStore {
             });
         }
         Ok(BotsSnapshot { bots: summaries })
+    }
+
+    /// Returns `(fingerprint, skills, changed_from_previous_cache)` using O(1) directory mtime/len stats,
+    /// re-reading `SKILL.md` files and re-syncing `AGENTS.md` only when `<home>/skills/*/SKILL.md` changed.
+    pub fn read_exclusive_skills_cached(
+        &self,
+        bot: &Bot,
+    ) -> (String, Vec<BotExclusiveSkill>, bool) {
+        let home_dir = self.bot_home_dir(bot);
+        let paths = list_home_skill_paths(&home_dir);
+        let mut hasher = Sha256::new();
+        for (id, md_path) in &paths {
+            let (mtime_ns, len) = fs::symlink_metadata(md_path)
+                .ok()
+                .filter(|meta| meta.is_file())
+                .map(|meta| {
+                    let ns = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    (ns, meta.len())
+                })
+                .unwrap_or((0, 0));
+            hasher.update(id.as_bytes());
+            hasher.update(b":");
+            hasher.update(mtime_ns.to_le_bytes());
+            hasher.update(len.to_le_bytes());
+            hasher.update(b"\n");
+        }
+        let fingerprint = hex_prefix(&hasher.finalize(), 12);
+
+        let had_previous = {
+            let cache = self.cache.read();
+            if let Some((cached_fp, cached_skills)) = cache.exclusive_skills.get(&bot.id) {
+                if cached_fp == &fingerprint {
+                    return (fingerprint, cached_skills.clone(), false);
+                }
+                true
+            } else {
+                false
+            }
+        };
+
+        let parsed = parse_home_exclusive_skills(&paths);
+        self.cache
+            .write()
+            .exclusive_skills
+            .insert(bot.id.clone(), (fingerprint.clone(), parsed.clone()));
+        if had_previous && home_dir.exists() {
+            let _ = self.sync_managed_home_files_latest(&bot.id);
+        }
+        (fingerprint, parsed, had_previous)
+    }
+
+    fn sync_managed_home_files_latest(&self, bot_id: &str) -> Result<(), String> {
+        let _guard = self.managed_files_lock.lock();
+        let latest = self.get_bot(bot_id)?;
+        let home_dir = self.bot_home_dir(&latest);
+        if home_dir.exists() {
+            sync_managed_home_files(&home_dir, &latest)?;
+        }
+        Ok(())
     }
 
     pub fn validate_new_bot_name(&self, raw: &str) -> Result<String, String> {
@@ -281,6 +355,8 @@ impl BotStore {
             .map(str::to_string);
         let runtime = input.runtime.unwrap_or_default();
         let inherit_global_l1 = input.inherit_global_l1.unwrap_or(true);
+        let knowledge_base_ids =
+            normalize_knowledge_base_ids(input.knowledge_base_ids.as_deref().unwrap_or(&[]));
 
         // Step 1: Reserve unique name, atomically claim an exclusive home directory, and insert inside DB lock
         // so concurrent `create_bot` calls can never collide or delete another Bot's directory on rollback.
@@ -319,6 +395,7 @@ impl BotStore {
             // ADR-0004: newly created bots go to the very top of the manual order.
             let min_order = existing.iter().map(|b| b.sort_order).min().unwrap_or(1);
             let bot = Bot {
+                tool_policy: Default::default(),
                 id: bot_id.clone(),
                 slug,
                 name: name.clone(),
@@ -327,6 +404,7 @@ impl BotStore {
                 home_conversation_id: None,
                 runtime,
                 inherit_global_l1,
+                knowledge_base_ids,
                 paused: false,
                 first_run: true,
                 template_id: template.as_ref().map(|t| t.id.clone()),
@@ -475,6 +553,9 @@ impl BotStore {
             if let Some(inherit_l1) = patch.inherit_global_l1 {
                 bot.inherit_global_l1 = inherit_l1;
             }
+            if let Some(ref kb_ids) = patch.knowledge_base_ids {
+                bot.knowledge_base_ids = normalize_knowledge_base_ids(kb_ids);
+            }
             if let Some(paused) = patch.paused {
                 bot.paused = paused;
             }
@@ -483,6 +564,12 @@ impl BotStore {
             }
             if let Some(stale_days) = patch.items_stale_days {
                 bot.items_stale_days = stale_days.min(90);
+            }
+            if let Some(policy) = patch.tool_policy {
+                if !matches!(policy.approval_policy.as_str(), "inherit" | "auto" | "readonly_auto_sensitive_confirm" | "always_confirm") {
+                    return Err("无效的 Bot 工具审批策略".into());
+                }
+                bot.tool_policy = policy;
             }
             if let Some(connector_opt) = patch.connector {
                 bot.connector = connector_opt;
@@ -496,11 +583,24 @@ impl BotStore {
             Ok(bot)
         })?;
 
-        let home_dir = self.bot_home_dir(&updated);
-        if home_dir.exists() {
-            sync_managed_home_files(&home_dir, &updated)?;
-        }
+        self.sync_managed_home_files_latest(&updated.id)?;
         Ok(updated)
+    }
+
+    pub(crate) fn allow_tool(&self, bot_id: &str, signature: String) -> Result<bool, String> {
+        self.with_conn(|conn| {
+            let mut bot = self.get_bot(bot_id)?;
+            if bot.tool_policy.allowed_tools.contains(&signature) {
+                return Ok(false);
+            }
+            bot.tool_policy.allowed_tools.push(signature);
+            bot.updated_at = now_secs();
+            update_bot_row(conn, &bot)?;
+            self.cache
+                .write()
+                .rebuild_from(load_all_bots_from_conn(conn)?);
+            Ok(true)
+        })
     }
 
     pub(super) fn pending_runtime_owner(
@@ -610,6 +710,111 @@ impl BotStore {
         Ok(bot)
     }
 
+    pub(crate) fn list_pages(&self, bot_id: &str) -> Result<Vec<BotPageSummary>, String> {
+        self.with_conn(|conn| {
+            let bot = self.get_bot(bot_id)?;
+            let mut stmt = conn
+                .prepare_cached(&format!(
+                    "{PAGE_SELECT} WHERE bot_id = ?1 ORDER BY updated_at DESC, slug"
+                ))
+                .map_err(page_db_error)?;
+            let rows = stmt
+                .query_map([&bot.id], read_page_row)
+                .map_err(page_db_error)?;
+            rows.collect::<Result<_, _>>().map_err(page_db_error)
+        })
+    }
+
+    pub(crate) fn save_page(
+        &self,
+        bot_id: &str,
+        slug: &str,
+        title: &str,
+        height: u32,
+        conversation_id: &str,
+        html: &str,
+    ) -> Result<BotPageSummary, String> {
+        validate_page_slug(slug)?;
+        self.with_conn(|conn| {
+            let bot = self.get_bot(bot_id)?;
+            let path = self.page_path(&bot, slug, true)?;
+            let previous = read_page_file(&path)?;
+            let tx = conn.transaction().map_err(page_db_error)?;
+            let updated_at = now_secs();
+            tx.execute(
+                "INSERT INTO bot_pages (id, bot_id, slug, title, height, source_conversation_id, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT (bot_id, slug) DO UPDATE SET title = excluded.title,
+                    height = excluded.height, source_conversation_id = excluded.source_conversation_id,
+                    updated_at = excluded.updated_at, revision = bot_pages.revision + 1",
+                params![format!("page:{}", Uuid::new_v4()), bot.id, slug, title, height, conversation_id, updated_at],
+            ).map_err(page_db_error)?;
+            let page = find_page(&tx, &bot.id, slug)?;
+            write_page_file(&path, html)?;
+            if let Err(error) = tx.commit() {
+                return Err(page_commit_error(error, &path, previous));
+            }
+            Ok(page)
+        })
+    }
+
+    pub(crate) fn read_page(
+        &self,
+        bot_id: &str,
+        page_id: &str,
+    ) -> Result<(BotPageSummary, String), String> {
+        self.with_conn(|conn| {
+            let bot = self.get_bot(bot_id)?;
+            let page = find_page(conn, &bot.id, page_id)?;
+            let path = self.page_path(&bot, &page.slug, false)?;
+            let html = read_page_file(&path)?.ok_or("常驻看板 HTML 文件不存在")?;
+            Ok((page, html))
+        })
+    }
+
+    pub(crate) fn delete_page(&self, bot_id: &str, page_id: &str) -> Result<(), String> {
+        self.with_conn(|conn| {
+            let bot = self.get_bot(bot_id)?;
+            let tx = conn.transaction().map_err(page_db_error)?;
+            let page = find_page(&tx, &bot.id, page_id)?;
+            let path = self.page_path(&bot, &page.slug, false)?;
+            let previous = read_page_file(&path)?;
+            tx.execute("DELETE FROM bot_pages WHERE id = ?1", [&page.id])
+                .map_err(page_db_error)?;
+            if previous.is_some() {
+                fs::remove_file(&path).map_err(|err| format!("删除常驻看板文件失败：{err}"))?;
+            }
+            tx.commit()
+                .map_err(|error| page_commit_error(error, &path, previous))
+        })
+    }
+
+    fn page_path(&self, bot: &Bot, slug: &str, create: bool) -> Result<PathBuf, String> {
+        validate_page_slug(slug)?;
+        if !is_safe_slug(&bot.slug) {
+            return Err("非法 Bot 家目录标识".into());
+        }
+        let home = self.bot_home_dir(bot);
+        if !home.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+            return Err("Bot 家目录不存在或不安全".into());
+        }
+        verify_home_ownership_strict(&home, &bot.id)?;
+        let pages = home.join("pages");
+        if create {
+            match fs::create_dir(&pages) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(format!("创建常驻看板目录失败：{err}")),
+            }
+        }
+        match pages.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => {}
+            Err(err) if !create && err.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err("常驻看板目录不安全".into()),
+        }
+        Ok(pages.join(format!("{slug}.html")))
+    }
+
     // ===== Fast mtime-cached Home Document Reads & CAS Writes =====
 
     pub fn read_soul_document(&self, bot_id: &str) -> Result<BotHomeDocument, String> {
@@ -682,7 +887,16 @@ impl BotStore {
         let home = self.bot_home_dir(bot);
         self.verify_home_ownership_cached(&home, &bot.id)?;
         let path = home.join(file_name);
-        let meta = fs::metadata(&path).ok();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("拒绝读取符号链接 {file_name}"));
+                }
+                Some(meta)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(format!("读取 {file_name} 元数据失败: {err}")),
+        };
         let (mtime_ns, len) = meta
             .as_ref()
             .map(|m| {
@@ -785,6 +999,117 @@ impl BotStore {
 }
 
 // ===== Pure Helpers, Schema & File Initialization =====
+
+const PAGE_SELECT: &str = "SELECT id, bot_id, slug, title, height, revision,
+    source_conversation_id, updated_at FROM bot_pages";
+
+pub(crate) fn validate_page_slug(slug: &str) -> Result<(), String> {
+    let mut bytes = slug.bytes();
+    if slug.len() <= 64
+        && bytes
+            .next()
+            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        && bytes.all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+        })
+    {
+        Ok(())
+    } else {
+        Err("page_id must match ^[a-z0-9][a-z0-9_-]{0,63}$".into())
+    }
+}
+
+fn find_page(conn: &Connection, bot_id: &str, page_id: &str) -> Result<BotPageSummary, String> {
+    conn.query_row(
+        &format!("{PAGE_SELECT} WHERE bot_id = ?1 AND (slug = ?2 OR id = ?2)"),
+        [bot_id, page_id],
+        read_page_row,
+    )
+    .optional()
+    .map_err(page_db_error)?
+    .ok_or_else(|| "Bot 常驻看板不存在".into())
+}
+
+fn read_page_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotPageSummary> {
+    Ok(BotPageSummary {
+        id: row.get(0)?,
+        bot_id: row.get(1)?,
+        slug: row.get(2)?,
+        title: row.get(3)?,
+        height: row.get(4)?,
+        revision: row.get(5)?,
+        source_conversation_id: row.get(6)?,
+        updated_at: row.get(7)?,
+    })
+}
+
+fn page_db_error(err: rusqlite::Error) -> String {
+    format!("访问 Bot 常驻看板记录失败：{err}")
+}
+
+fn read_page_file(path: &Path) -> Result<Option<String>, String> {
+    use std::io::Read;
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Err("常驻看板文件不安全".into()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("检查常驻看板文件失败：{err}")),
+    }
+    let file = options
+        .open(path)
+        .map_err(|err| format!("打开常驻看板失败：{err}"))?;
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return Err("常驻看板文件不安全".into());
+    }
+    let mut html = String::new();
+    let limit = crate::html_render::MAX_PAGE_BYTES;
+    file.take(limit as u64 + 1)
+        .read_to_string(&mut html)
+        .map_err(|err| format!("读取常驻看板失败：{err}"))?;
+    if html.len() > limit {
+        return Err("常驻看板 HTML 超出大小限制".into());
+    }
+    Ok(Some(html))
+}
+
+fn write_page_file(path: &Path, html: &str) -> Result<(), String> {
+    let mut staged = tempfile::NamedTempFile::new_in(path.parent().expect("page directory"))
+        .map_err(|err| format!("创建常驻看板临时文件失败：{err}"))?;
+    staged
+        .write_all(html.as_bytes())
+        .and_then(|()| staged.as_file().sync_all())
+        .map_err(|err| format!("写入常驻看板失败：{err}"))?;
+    staged
+        .persist(path)
+        .map_err(|err| format!("保存常驻看板失败：{err}"))?;
+    Ok(())
+}
+
+fn page_commit_error(err: rusqlite::Error, path: &Path, previous: Option<String>) -> String {
+    let rollback = match previous {
+        Some(html) => write_page_file(path, &html),
+        None => match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.to_string()),
+        },
+    };
+    match rollback {
+        Ok(()) => page_db_error(err),
+        Err(restore_error) => format!(
+            "{}，恢复常驻看板文件失败：{restore_error}",
+            page_db_error(err)
+        ),
+    }
+}
 
 pub fn compute_text_signature(text: &str) -> String {
     let mut hasher = Sha256::new();
@@ -1212,6 +1537,12 @@ pub(crate) fn atomic_write_text(path: &Path, content: &str) -> Result<(), String
 
 pub fn list_home_skill_paths(home_dir: &Path) -> Vec<(String, PathBuf)> {
     let skills_root = home_dir.join("skills");
+    if !skills_root
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_dir())
+    {
+        return Vec::new();
+    }
     let Ok(entries) = fs::read_dir(&skills_root) else {
         return Vec::new();
     };
@@ -1228,7 +1559,7 @@ pub fn list_home_skill_paths(home_dir: &Path) -> Vec<(String, PathBuf)> {
             continue;
         }
         let md = entry.path().join("SKILL.md");
-        if md.is_file() {
+        if fs::symlink_metadata(&md).is_ok_and(|m| m.is_file()) {
             found.push((id, md));
         }
     }
@@ -1236,18 +1567,110 @@ pub fn list_home_skill_paths(home_dir: &Path) -> Vec<(String, PathBuf)> {
     found
 }
 
+pub(crate) fn normalize_knowledge_base_ids(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw {
+        let trimmed = item.trim();
+        if trimmed.is_empty() || trimmed.len() > 128 {
+            continue;
+        }
+        if !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_string());
+            if out.len() >= 64 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn truncate_skill_desc(raw: &str, max_chars: usize) -> String {
+    let clean: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = clean.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn parse_one_exclusive_skill(id: &str, md_path: &Path) -> BotExclusiveSkill {
+    let path_str = md_path.to_string_lossy().into_owned();
+    let raw = fs::read_to_string(md_path).unwrap_or_default();
+    if let Ok(detail) =
+        crate::skills::parse_skill_markdown(&raw, "project", Some(path_str.clone()), Vec::new())
+    {
+        let name = if detail.meta.name.trim().is_empty() {
+            id.to_string()
+        } else {
+            detail.meta.name.trim().to_string()
+        };
+        let description = truncate_skill_desc(&detail.meta.description, 140);
+        return BotExclusiveSkill {
+            id: id.to_string(),
+            name,
+            description,
+            path: path_str,
+        };
+    }
+    let fallback_desc = raw
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#') && *line != "---")
+        .map(|line| truncate_skill_desc(line, 140))
+        .unwrap_or_default();
+    BotExclusiveSkill {
+        id: id.to_string(),
+        name: id.to_string(),
+        description: fallback_desc,
+        path: path_str,
+    }
+}
+
+pub fn parse_home_exclusive_skills(paths: &[(String, PathBuf)]) -> Vec<BotExclusiveSkill> {
+    paths
+        .iter()
+        .map(|(id, path)| parse_one_exclusive_skill(id, path))
+        .collect()
+}
+
+pub fn list_home_exclusive_skills(home_dir: &Path) -> Vec<BotExclusiveSkill> {
+    let paths = list_home_skill_paths(home_dir);
+    parse_home_exclusive_skills(&paths)
+}
+
 fn build_managed_agents_md(home_dir: &Path, bot: &Bot) -> String {
-    let skill_items = list_home_skill_paths(home_dir);
+    let skill_items = list_home_exclusive_skills(home_dir);
     let skills_bullet = if skill_items.is_empty() {
-        String::new()
+        "- `skills/<skill-id>/SKILL.md` 是你的专属技能目录（仅你独享，日常按需读取）：`SOUL.md` 保持精炼只写核心定位与边界红线，可反复复用的专项工作流、长步骤 SOP 或配套脚本请沉淀为 `skills/<skill-id>/SKILL.md`（顶部带 `name` 与一句话触发 `description` 的 YAML frontmatter）。\n".to_string()
     } else {
         let refs: Vec<String> = skill_items
             .iter()
-            .map(|(id, _)| format!("`skills/{id}/SKILL.md`"))
+            .map(|s| {
+                if s.description.is_empty() {
+                    format!("`skills/{}/SKILL.md`", s.id)
+                } else {
+                    format!("`skills/{}/SKILL.md`（{}）", s.id, s.description)
+                }
+            })
             .collect();
         format!(
-            "- 家目录预置了你的专属技能（{}）：遇到对应任务时先读取该 `SKILL.md` 再按步骤执行。\n",
-            refs.join("、")
+            "- 家目录 `skills/` 已配备你的专属技能（{}）：遇到对应任务时先读取该 `SKILL.md` 按步骤执行；新增可复用长流程 SOP 也请沉淀到 `skills/<skill-id>/SKILL.md`，避免堆进 `SOUL.md`。\n",
+            refs.join("；")
+        )
+    };
+    let kb_bullet = if bot.knowledge_base_ids.is_empty() {
+        String::new()
+    } else {
+        let ids: Vec<String> = bot
+            .knowledge_base_ids
+            .iter()
+            .map(|id| format!("`{id}`"))
+            .collect();
+        format!(
+            "- 已为你挂载专属知识库（{}）：回答相关问题时优先调用知识库检索工具（内置 `knowledge_search` 或 `Kivio-server` 的 `kivio_knowledge_search`），并原样保留 `[kb:…]` 引用标记。\n",
+            ids.join("、")
         )
     };
     format!(
@@ -1255,7 +1678,9 @@ fn build_managed_agents_md(home_dir: &Path, bot: &Bot) -> String {
          你是 {name}，运行在 Kivio 中的常驻全能数字员工，当前目录是你的专属家目录。\n\n\
          - `SOUL.md` 定义你的职责、工作方式以及边界与禁忌；除非主人明确要求调整（或处于首轮建档引导），不要随意改写。\n\
          - `MEMORY.md` 是你的常驻长期记忆：每行一条带 `YYYY-MM-DD` 日期的关键事实，最新在前；长篇专题细节放入 `memory/<topic>.md`。\n\
+         - **文件归属边界（家目录 · 项目 · 临时工作空间）**：属于你自身跨任务长期复用的参考资料、持续积累的资料库、自用脚本与模板统一放在家目录内（如 `references/` 或自建子目录）；收到位于通用临时工作空间（如 `~/Kivio/workspace`）或临时目录且需长期复用的参考材料时，先拷入家目录再引用，严禁在 `SOUL.md`、`MEMORY.md` 或定时任务中依赖通用临时工作空间路径。具体业务项目的源码与项目文档留在原项目目录（不搬回家目录）；一次性查看的外部草稿或临时测试产物原地处理/用完即清，不往家目录囤积。\n\
          {skills_bullet}\
+         {kb_bullet}\
          - 删除或替换 `MEMORY.md` 中的旧行时，必须先调用 `bot_memory_forget` 登记要移除的原句；未经登记直接删除的行会在回合结束时被自动还原。严禁把任何密钥、Token 或密码写入记忆。\n\n\
          *(本文件与 `CLAUDE.md`、`bot.json` 由 Kivio 自动维护，手动编辑会被覆盖。)*\n",
         name = bot.name
@@ -1265,6 +1690,9 @@ fn build_managed_agents_md(home_dir: &Path, bot: &Bot) -> String {
 fn sync_managed_home_files(home_dir: &Path, bot: &Bot) -> Result<(), String> {
     verify_home_ownership(home_dir, &bot.id)?;
     fs::create_dir_all(home_dir.join("memory")).map_err(|e| format!("create memory dir: {e}"))?;
+    fs::create_dir_all(home_dir.join("skills")).map_err(|e| format!("create skills dir: {e}"))?;
+    fs::create_dir_all(home_dir.join("references"))
+        .map_err(|e| format!("create references dir: {e}"))?;
     let bot_json = serde_json::to_string_pretty(&serde_json::json!({
         "id": bot.id,
         "name": bot.name,
@@ -1290,6 +1718,8 @@ fn initialize_bot_home_directory(
     verify_home_ownership(home_dir, &bot.id)?;
     fs::create_dir_all(home_dir.join("memory"))
         .map_err(|e| format!("create bot home memory dir: {e}"))?;
+    fs::create_dir_all(home_dir.join("inbox"))
+        .map_err(|e| format!("create bot home inbox dir: {e}"))?;
     sync_managed_home_files(home_dir, bot)?;
 
     let soul_path = home_dir.join("SOUL.md");
@@ -1347,6 +1777,7 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             home_conversation_id  TEXT,
             runtime_json          TEXT NOT NULL,
             inherit_global_l1     INTEGER NOT NULL DEFAULT 1,
+            knowledge_base_ids_json TEXT NOT NULL DEFAULT '[]',
             paused                INTEGER NOT NULL DEFAULT 0,
             first_run             INTEGER NOT NULL DEFAULT 1,
             template_id           TEXT,
@@ -1354,12 +1785,25 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             items_stale_days      INTEGER NOT NULL DEFAULT 5,
             items_seen_event_id   INTEGER NOT NULL DEFAULT 0,
             connector_json        TEXT,
+            tool_policy_json      TEXT,
             sort_order            INTEGER NOT NULL DEFAULT 0,
             created_at            INTEGER NOT NULL,
             updated_at            INTEGER NOT NULL
         );
         CREATE UNIQUE INDEX IF NOT EXISTS idx_bots_name_nocase
             ON bots(name COLLATE NOCASE);
+
+        CREATE TABLE IF NOT EXISTS bot_pages (
+            id TEXT PRIMARY KEY,
+            bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+            slug TEXT NOT NULL,
+            title TEXT NOT NULL,
+            height INTEGER NOT NULL,
+            revision INTEGER NOT NULL DEFAULT 1,
+            source_conversation_id TEXT,
+            updated_at INTEGER NOT NULL,
+            UNIQUE(bot_id, slug)
+        );
 
         CREATE TABLE IF NOT EXISTS bot_pending_runtime (
             bot_id           TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
@@ -1430,6 +1874,8 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         CREATE INDEX IF NOT EXISTS idx_bot_requests_pair
             ON bot_requests(from_bot_id, to_bot_id, created_at DESC);
 
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_ci_event
+            ON bot_requests(send_key) WHERE send_key GLOB 'ci:*';
         CREATE VIEW IF NOT EXISTS bot_work_requests AS
             SELECT * FROM bot_requests WHERE from_bot_id IS NULL AND root_key GLOB 'work_request_*';
 
@@ -1449,6 +1895,75 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         CREATE INDEX IF NOT EXISTS idx_bot_peer_mail_pending
             ON bot_peer_mail(next_attempt_at) WHERE delivery IN ('pending','queued','running');
 
+        CREATE TABLE IF NOT EXISTS bot_transfer_returns (
+            request_id TEXT PRIMARY KEY,
+            bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+            home TEXT NOT NULL,
+            fingerprint TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS bot_remote_receipts (
+            operation TEXT PRIMARY KEY,
+            fingerprint TEXT NOT NULL,
+            environment TEXT NOT NULL,
+            linked_at TEXT NOT NULL,
+            conversation TEXT NOT NULL,
+            bot TEXT NOT NULL,
+            phase TEXT NOT NULL,
+            next_check INTEGER NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        DROP INDEX IF EXISTS idx_bot_remote_pending;
+        DROP INDEX IF EXISTS idx_bot_remote_poll;
+        CREATE INDEX IF NOT EXISTS idx_bot_remote_active
+            ON bot_remote_receipts(next_check) WHERE phase IN ('ready','pending','accepted','queued','failed_queued');
+        CREATE TABLE IF NOT EXISTS bot_workbench_transfers (
+            request_id TEXT PRIMARY KEY,
+            operation TEXT NOT NULL UNIQUE REFERENCES bot_remote_receipts(operation) ON DELETE CASCADE,
+            target_bot TEXT NOT NULL,
+            target_home TEXT NOT NULL,
+            purpose TEXT NOT NULL,
+            original_body TEXT
+        );
+        CREATE TABLE IF NOT EXISTS bot_transfer_routes (
+            operation TEXT PRIMARY KEY REFERENCES bot_remote_receipts(operation) ON DELETE CASCADE,
+            origin TEXT NOT NULL,
+            target_key_hash TEXT NOT NULL,
+            binding TEXT NOT NULL,
+            session_id TEXT,
+            expires_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS bot_transfer_grants (
+            operation TEXT PRIMARY KEY,
+            binding TEXT NOT NULL,
+            source_environment TEXT NOT NULL,
+            source_key_hash TEXT NOT NULL,
+            target_bot TEXT NOT NULL,
+            target_home TEXT NOT NULL,
+            purpose TEXT NOT NULL,
+            session_id TEXT,
+            expires_at INTEGER NOT NULL,
+            original_body TEXT,
+            closed_reason TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_transfer_grants_expiry ON bot_transfer_grants(expires_at);
+        CREATE TRIGGER IF NOT EXISTS forget_workbench_transfer_text
+        AFTER UPDATE OF phase ON bot_remote_receipts
+        WHEN NEW.phase IN ('delivered','failed','revoked','detached','unconfirmed')
+        BEGIN
+            UPDATE bot_workbench_transfers SET original_body=NULL WHERE operation=NEW.operation;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS forget_workbench_route
+        AFTER UPDATE OF phase ON bot_remote_receipts
+        WHEN NEW.phase IN ('delivered','failed','revoked','detached','unconfirmed')
+        BEGIN
+            DELETE FROM bot_transfer_routes WHERE operation=NEW.operation;
+        END;
+        DELETE FROM bot_transfer_routes
+        WHERE operation IN (SELECT operation FROM bot_remote_receipts
+            WHERE phase IN ('delivered','failed','revoked','detached','unconfirmed'));
+
         CREATE TABLE IF NOT EXISTS bot_memory_history (
             id               TEXT PRIMARY KEY,
             bot_id           TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
@@ -1464,6 +1979,36 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             ON bot_memory_history(bot_id, created_at DESC);",
     )
     .map_err(|e| format!("initialize bots.sqlite schema: {e}"))?;
+
+    for (table, column, migration) in [
+        (
+            "bot_transfer_grants",
+            "closed_reason",
+            "ALTER TABLE bot_transfer_grants ADD COLUMN closed_reason TEXT",
+        ),
+        (
+            "bots",
+            "knowledge_base_ids_json",
+            "ALTER TABLE bots ADD COLUMN knowledge_base_ids_json TEXT NOT NULL DEFAULT '[]'",
+        ),
+        (
+            "bots",
+            "tool_policy_json",
+            "ALTER TABLE bots ADD COLUMN tool_policy_json TEXT",
+        ),
+    ] {
+        let found: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+                [table, column],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("inspect bots schema: {e}"))?;
+        if !found {
+            conn.execute(migration, [])
+                .map_err(|e| format!("migrate {table} {column} column: {e}"))?;
+        }
+    }
 
     let links_sql: Option<String> = conn
         .query_row(
@@ -1511,14 +2056,16 @@ fn insert_bot_row(conn: &Connection, bot: &Bot) -> Result<(), String> {
         .map(serde_json::to_string)
         .transpose()
         .map_err(|e| format!("serialize connector: {e}"))?;
+    let kb_ids_json = serde_json::to_string(&bot.knowledge_base_ids)
+        .map_err(|e| format!("serialize knowledge_base_ids: {e}"))?;
 
     conn.execute(
         "INSERT INTO bots (
             id, slug, name, avatar_json, color, home_conversation_id, runtime_json,
-            inherit_global_l1, paused, first_run, template_id, tidy_up_json,
+            inherit_global_l1, knowledge_base_ids_json, paused, first_run, template_id, tidy_up_json,
             items_stale_days, items_seen_event_id, connector_json, sort_order,
-            created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+            created_at, updated_at, tool_policy_json
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
         params![
             bot.id,
             bot.slug,
@@ -1528,6 +2075,7 @@ fn insert_bot_row(conn: &Connection, bot: &Bot) -> Result<(), String> {
             bot.home_conversation_id,
             runtime_json,
             i64::from(bot.inherit_global_l1),
+            kb_ids_json,
             i64::from(bot.paused),
             i64::from(bot.first_run),
             bot.template_id,
@@ -1538,6 +2086,7 @@ fn insert_bot_row(conn: &Connection, bot: &Bot) -> Result<(), String> {
             bot.sort_order,
             bot.created_at,
             bot.updated_at,
+            serde_json::to_string(&bot.tool_policy).map_err(|e| e.to_string())?,
         ],
     )
     .map_err(|e| format!("insert bot row: {e}"))?;
@@ -1557,6 +2106,8 @@ fn update_bot_row(conn: &Connection, bot: &Bot) -> Result<(), String> {
         .map(serde_json::to_string)
         .transpose()
         .map_err(|e| format!("serialize connector: {e}"))?;
+    let kb_ids_json = serde_json::to_string(&bot.knowledge_base_ids)
+        .map_err(|e| format!("serialize knowledge_base_ids: {e}"))?;
 
     conn.execute(
         "UPDATE bots SET
@@ -1566,14 +2117,16 @@ fn update_bot_row(conn: &Connection, bot: &Bot) -> Result<(), String> {
             home_conversation_id = ?4,
             runtime_json = ?5,
             inherit_global_l1 = ?6,
-            paused = ?7,
-            first_run = ?8,
-            tidy_up_json = ?9,
-            items_stale_days = ?10,
-            items_seen_event_id = ?11,
-            connector_json = ?12,
-            updated_at = ?13
-         WHERE id = ?14",
+            knowledge_base_ids_json = ?7,
+            paused = ?8,
+            first_run = ?9,
+            tidy_up_json = ?10,
+            items_stale_days = ?11,
+            items_seen_event_id = ?12,
+            connector_json = ?13,
+            updated_at = ?14,
+            tool_policy_json = ?15
+         WHERE id = ?16",
         params![
             bot.name,
             avatar_json,
@@ -1581,6 +2134,7 @@ fn update_bot_row(conn: &Connection, bot: &Bot) -> Result<(), String> {
             bot.home_conversation_id,
             runtime_json,
             i64::from(bot.inherit_global_l1),
+            kb_ids_json,
             i64::from(bot.paused),
             i64::from(bot.first_run),
             tidy_up_json,
@@ -1588,6 +2142,7 @@ fn update_bot_row(conn: &Connection, bot: &Bot) -> Result<(), String> {
             bot.items_seen_event_id,
             connector_json,
             bot.updated_at,
+            serde_json::to_string(&bot.tool_policy).map_err(|e| e.to_string())?,
             bot.id,
         ],
     )
@@ -1601,7 +2156,7 @@ fn load_all_bots_from_conn(conn: &Connection) -> Result<Vec<Bot>, String> {
             "SELECT id, slug, name, avatar_json, color, home_conversation_id, runtime_json,
                     inherit_global_l1, paused, first_run, template_id, tidy_up_json,
                     items_stale_days, items_seen_event_id, connector_json, sort_order,
-                    created_at, updated_at
+                    created_at, updated_at, knowledge_base_ids_json, tool_policy_json
              FROM bots
              ORDER BY sort_order ASC, created_at DESC",
         )
@@ -1612,6 +2167,7 @@ fn load_all_bots_from_conn(conn: &Connection) -> Result<Vec<Bot>, String> {
             let runtime_raw: String = row.get(6)?;
             let tidy_raw: String = row.get(11)?;
             let connector_raw: Option<String> = row.get(14)?;
+            let kb_ids_raw: Option<String> = row.get(18).ok();
 
             let avatar: BotAvatar = serde_json::from_str(&avatar_raw).unwrap_or_default();
             let runtime: BotRuntimeSelection =
@@ -1620,6 +2176,11 @@ fn load_all_bots_from_conn(conn: &Connection) -> Result<Vec<Bot>, String> {
             let connector: Option<BotConnectorSlot> = connector_raw
                 .as_deref()
                 .and_then(|s| serde_json::from_str(s).ok());
+            let knowledge_base_ids: Vec<String> = kb_ids_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+                .map(|ids| normalize_knowledge_base_ids(&ids))
+                .unwrap_or_default();
 
             let raw_slug: String = row.get(1)?;
             let slug = if is_safe_slug(&raw_slug) {
@@ -1637,6 +2198,7 @@ fn load_all_bots_from_conn(conn: &Connection) -> Result<Vec<Bot>, String> {
                 home_conversation_id: row.get(5)?,
                 runtime,
                 inherit_global_l1: row.get::<_, i64>(7)? != 0,
+                knowledge_base_ids,
                 paused: row.get::<_, i64>(8)? != 0,
                 first_run: row.get::<_, i64>(9)? != 0,
                 template_id: row.get(10)?,
@@ -1644,6 +2206,10 @@ fn load_all_bots_from_conn(conn: &Connection) -> Result<Vec<Bot>, String> {
                 items_stale_days: row.get::<_, i64>(12)?.max(0) as u32,
                 items_seen_event_id: row.get(13)?,
                 connector,
+                tool_policy: row
+                    .get::<_, Option<String>>(19)?
+                    .and_then(|raw| serde_json::from_str(&raw).ok())
+                    .unwrap_or_default(),
                 sort_order: row.get(15)?,
                 created_at: row.get(16)?,
                 updated_at: row.get(17)?,
@@ -1679,6 +2245,151 @@ pub(crate) fn now_secs() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_pages_are_bot_scoped_versioned_and_cascade_on_delete() {
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::open(dir.path().into()).unwrap();
+        let make_bot = |name: &str| {
+            store
+                .create_bot(BotCreateInput {
+                    name: name.into(),
+                    ..Default::default()
+                })
+                .unwrap()
+                .0
+        };
+        let bot = make_bot("Publisher");
+        let other = make_bot("Other Publisher");
+        let path = store.bot_home_dir(&bot).join("pages/overview.html");
+        let page = store
+            .save_page(&bot.id, "overview", "Overview", 420, "conv-1", "<p>v1</p>")
+            .unwrap();
+        assert_eq!(page.revision, 1);
+        let updated = store
+            .save_page(
+                &bot.id,
+                "overview",
+                "Daily overview",
+                520,
+                "conv-2",
+                "<p>v2</p>",
+            )
+            .unwrap();
+        assert_eq!(updated.id, page.id);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "<p>v2</p>");
+        assert_eq!(
+            serde_json::to_value(&updated).unwrap(),
+            json!({
+                "id": page.id, "botId": bot.id, "slug": "overview", "title": "Daily overview",
+                "height": 520, "revision": 2, "sourceConversationId": "conv-2",
+                "updatedAt": updated.updated_at,
+            })
+        );
+        assert!(store.read_page(&other.id, &page.id).is_err());
+        assert!(store.delete_page(&other.id, &page.id).is_err());
+        for slug in [
+            "",
+            "../escape",
+            "deep/path",
+            "a\\escape",
+            "Upper",
+            " leading",
+            "a.html",
+            "_a",
+            &"a".repeat(65),
+        ] {
+            assert!(
+                store
+                    .save_page(&bot.id, slug, "Rejected", 420, "conv-1", "outside")
+                    .is_err(),
+                "{slug:?}"
+            );
+        }
+        assert!(!path
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("escape.html")
+            .exists());
+        drop(store);
+        let reopened = BotStore::open(dir.path().into()).unwrap();
+        assert_eq!(reopened.list_pages(&bot.id).unwrap(), [updated.clone()]);
+        assert_eq!(
+            reopened.read_page(&bot.id, &page.id).unwrap(),
+            (updated, "<p>v2</p>".into())
+        );
+        reopened.delete_page(&bot.id, "overview").unwrap();
+        assert!(!path.exists());
+        assert!(reopened.list_pages(&bot.id).unwrap().is_empty());
+        reopened
+            .save_page(&bot.id, "daily", "Daily", 420, "conv-1", "<p>daily</p>")
+            .unwrap();
+        reopened.delete_bot(&bot.id).unwrap();
+        reopened
+            .with_conn(|conn| {
+                let count: i64 = conn
+                    .query_row(
+                        "SELECT count(*) FROM bot_pages WHERE bot_id = ?1",
+                        [&bot.id],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(count, 0);
+                Ok(())
+            })
+            .unwrap();
+        assert!(!path.parent().unwrap().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn named_pages_reject_symlink_directories_and_foreign_homes() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::open(dir.path().join("bots")).unwrap();
+        let (bot, _) = store
+            .create_bot(BotCreateInput {
+                name: "Publisher".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let home = store.bot_home_dir(&bot);
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("overview.html"), "<p>outside</p>").unwrap();
+        store
+            .save_page(&bot.id, "overview", "Safe", 420, "conv", "<p>safe</p>")
+            .unwrap();
+        fs::remove_dir_all(home.join("pages")).unwrap();
+        symlink(&outside, home.join("pages")).unwrap();
+        assert!(store
+            .save_page(&bot.id, "overview", "Unsafe", 420, "conv", "<p>bad</p>")
+            .is_err());
+        assert!(store.read_page(&bot.id, "overview").is_err());
+        assert!(store.delete_page(&bot.id, "overview").is_err());
+        assert_eq!(
+            fs::read_to_string(outside.join("overview.html")).unwrap(),
+            "<p>outside</p>"
+        );
+        fs::remove_file(home.join("pages")).unwrap();
+        fs::write(home.join("bot.json"), r#"{"id":"another-bot"}"#).unwrap();
+        assert!(store
+            .save_page(
+                &bot.id,
+                "overview",
+                "Wrong owner",
+                420,
+                "conv",
+                "<p>bad</p>"
+            )
+            .is_err());
+        assert!(!home.join("pages").exists());
+    }
 
     #[test]
     fn bot_runtime_switch_keeps_unapplied_topics_across_restart() {
@@ -1893,5 +2604,207 @@ mod tests {
         reopened.delete_bot(&bot.id).unwrap();
         assert!(reopened.get_bot(&bot.id).is_err());
         assert!(!reopened.has_retired_home(&bot.id));
+    }
+
+    #[test]
+    fn bot_knowledge_bases_persist_normalize_sync_agents_md_and_migrate_legacy_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("bots");
+        fs::create_dir_all(&root).unwrap();
+
+        // Simulate legacy bots.sqlite created before `knowledge_base_ids_json` existed.
+        {
+            let conn = Connection::open(root.join("bots.sqlite")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE bots (
+                    id                    TEXT PRIMARY KEY,
+                    slug                  TEXT NOT NULL UNIQUE,
+                    name                  TEXT NOT NULL,
+                    avatar_json           TEXT NOT NULL,
+                    color                 TEXT NOT NULL,
+                    home_conversation_id  TEXT,
+                    runtime_json          TEXT NOT NULL,
+                    inherit_global_l1     INTEGER NOT NULL DEFAULT 1,
+                    paused                INTEGER NOT NULL DEFAULT 0,
+                    first_run             INTEGER NOT NULL DEFAULT 1,
+                    template_id           TEXT,
+                    tidy_up_json          TEXT NOT NULL,
+                    items_stale_days      INTEGER NOT NULL DEFAULT 5,
+                    items_seen_event_id   INTEGER NOT NULL DEFAULT 0,
+                    connector_json        TEXT,
+                    sort_order            INTEGER NOT NULL DEFAULT 0,
+                    created_at            INTEGER NOT NULL,
+                    updated_at            INTEGER NOT NULL
+                );
+                INSERT INTO bots VALUES (
+                    'bot_legacy', 'legacy', '旧版员工', '{\"kind\":\"mascot\",\"id\":\"seahorse\"}',
+                    '#1d6bf0', NULL, '{\"followDefault\":true,\"agentRuntime\":{\"kind\":\"builtin\"}}',
+                    1, 0, 0, NULL, '{\"enabled\":true,\"every\":\"night\"}', 5, 0, NULL, 0, 1, 1
+                );",
+            )
+            .unwrap();
+        }
+
+        let store = BotStore::open(root.clone()).unwrap();
+        let legacy = store.get_bot("bot_legacy").unwrap();
+        assert!(legacy.knowledge_base_ids.is_empty());
+        assert_eq!(
+            legacy.tool_policy,
+            crate::bots::types::BotToolPolicy::default()
+        );
+
+        let (bot, _) = store
+            .create_bot(BotCreateInput {
+                name: "知识顾问".into(),
+                knowledge_base_ids: Some(vec![
+                    " kb_docs ".into(),
+                    "kb_faq".into(),
+                    "kb_docs".into(),
+                    "   ".into(),
+                ]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(bot.knowledge_base_ids, vec!["kb_docs", "kb_faq"]);
+
+        let home = store.bot_home_dir(&bot);
+        assert!(home.join("skills").is_dir());
+        assert!(home.join("references").is_dir());
+        let agents_md = fs::read_to_string(home.join("AGENTS.md")).unwrap();
+        assert!(agents_md.contains("skills/<skill-id>/SKILL.md"));
+        assert!(agents_md.contains("references/"));
+        assert!(agents_md.contains("`kb_docs`、`kb_faq`"));
+        assert!(agents_md.contains("kivio_knowledge_search"));
+
+        // Prime cache with 0 exclusive skills, then drop a new SKILL.md into <home>/skills/ and verify
+        // snapshot() parses frontmatter description AND automatically refreshes managed AGENTS.md!
+        let snap0 = store.snapshot().unwrap();
+        let sum0 = snap0.bots.iter().find(|s| s.bot.id == bot.id).unwrap();
+        assert!(sum0.exclusive_skills.is_empty());
+
+        let new_skill_md = home.join("skills/landing-audit/SKILL.md");
+        atomic_write_text(
+            &new_skill_md,
+            "---\nname: landing-audit\ndescription: 审查品牌落地页的视觉字阶、对比度与动效节奏\n---\n\n# Steps\n1. Check contrast.\n",
+        )
+        .unwrap();
+        let snap1 = store.snapshot().unwrap();
+        let sum1 = snap1.bots.iter().find(|s| s.bot.id == bot.id).unwrap();
+        assert_eq!(sum1.exclusive_skills.len(), 1);
+        assert_eq!(sum1.exclusive_skills[0].id, "landing-audit");
+        assert_eq!(
+            sum1.exclusive_skills[0].description,
+            "审查品牌落地页的视觉字阶、对比度与动效节奏"
+        );
+        let refreshed_agents_md = fs::read_to_string(home.join("AGENTS.md")).unwrap();
+        assert!(refreshed_agents_md.contains("skills/landing-audit/SKILL.md"));
+        assert!(refreshed_agents_md.contains("审查品牌落地页的视觉字阶、对比度与动效节奏"));
+
+        let updated = store
+            .update_bot(
+                &bot.id,
+                BotUpdateInput {
+                    knowledge_base_ids: Some(vec!["kb_ops".into()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.knowledge_base_ids, vec!["kb_ops"]);
+        let updated_agents_md = fs::read_to_string(home.join("AGENTS.md")).unwrap();
+        assert!(updated_agents_md.contains("`kb_ops`"));
+        assert!(!updated_agents_md.contains("`kb_docs`"));
+
+        drop(store);
+        let reopened = BotStore::open(root).unwrap();
+        assert_eq!(
+            reopened.get_bot(&bot.id).unwrap().knowledge_base_ids,
+            vec!["kb_ops"]
+        );
+    }
+
+    #[test]
+    fn bot_tool_policy_updates_and_approved_signatures_survive_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let store = BotStore::open(root.path().to_path_buf()).unwrap();
+        let create = |name: &str| {
+            store
+                .create_bot(BotCreateInput {
+                    name: name.into(),
+                    ..Default::default()
+                })
+                .unwrap()
+                .0
+        };
+        let owner = create("操作者");
+        let peer = create("旁观者");
+        // Old rows can retain the former switch without losing their explicit policy.
+        let policy: crate::bots::types::BotToolPolicy = serde_json::from_value(serde_json::json!({
+            "approvalPolicy": "always_confirm",
+            "gateIrreversibleActions": true,
+            "allowedTools": ["native:write"]
+        }))
+        .unwrap();
+        store
+            .update_bot(
+                &owner.id,
+                BotUpdateInput {
+                    tool_policy: Some(policy.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let signature = "mcp:service:edit_draft";
+        assert!(store.allow_tool(&owner.id, signature.into()).unwrap());
+        assert!(!store.allow_tool(&owner.id, signature.into()).unwrap());
+        drop(store);
+        let reopened = BotStore::open(root.path().to_path_buf()).unwrap();
+        let actual = reopened.get_bot(&owner.id).unwrap().tool_policy;
+        assert_eq!(actual.approval_policy, policy.approval_policy);
+        assert_eq!(actual.allowed_tools, vec!["native:write", signature]);
+        assert!(reopened
+            .get_bot(&peer.id)
+            .unwrap()
+            .tool_policy
+            .allowed_tools
+            .is_empty());
+        assert_eq!(
+            serde_json::to_value(actual).unwrap(),
+            serde_json::json!({
+                "approvalPolicy":"always_confirm",
+                "allowedTools":["native:write",signature]
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bot_home_files_and_exclusive_skills_reject_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside_secret = dir.path().join("outside-secret.txt");
+        fs::write(&outside_secret, "TOP_SECRET_DATA").unwrap();
+
+        let store = BotStore::open(dir.path().join("bots")).unwrap();
+        let (bot, _) = store
+            .create_bot(BotCreateInput {
+                name: "SymlinkGuard".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let home = store.bot_home_dir(&bot);
+
+        // Symlinked SKILL.md must be ignored by `list_home_skill_paths`.
+        let skill_dir = home.join("skills/evil-link");
+        fs::create_dir_all(&skill_dir).unwrap();
+        symlink(&outside_secret, skill_dir.join("SKILL.md")).unwrap();
+        assert!(list_home_skill_paths(&home).is_empty());
+
+        // Symlinked SOUL.md / MEMORY.md must be rejected by `read_cached_entry`.
+        let memory_path = home.join("MEMORY.md");
+        let _ = fs::remove_file(&memory_path);
+        symlink(&outside_secret, &memory_path).unwrap();
+        store.invalidate_file_cache(&bot.id, "MEMORY.md");
+        assert!(store.read_memory_document(&bot.id).is_err());
     }
 }

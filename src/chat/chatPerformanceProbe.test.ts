@@ -1,3 +1,5 @@
+// @vitest-environment jsdom
+import { renderHook } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   getChatPerfReport,
@@ -5,6 +7,7 @@ import {
   recordChatPerfLongTask,
   recordChatPerfSample,
   resetChatPerfProbeForTests,
+  useChatPerfLongTaskProbe,
 } from './chatPerformanceProbe'
 
 describe('chat performance browser report', () => {
@@ -12,6 +15,7 @@ describe('chat performance browser report', () => {
     vi.useRealTimers()
     resetChatPerfProbeForTests()
     vi.restoreAllMocks()
+    vi.unstubAllGlobals()
     delete (globalThis as { __KIVIO_CHAT_PERF__?: boolean }).__KIVIO_CHAT_PERF__
   })
 
@@ -66,6 +70,20 @@ describe('chat performance browser report', () => {
     resetChatPerfProbeForTests()
     expect(getChatPerfReport().samples).toHaveLength(0)
     expect(getChatPerfReport().longTasks).toHaveLength(0)
+  })
+
+  it('retains the mounted observer capability when clearing warm-up samples', () => {
+    vi.stubGlobal('__KIVIO_CHAT_PERF__', true)
+    vi.stubGlobal('PerformanceObserver', class {
+      static supportedEntryTypes = ['longtask']
+      observe = vi.fn()
+      disconnect = vi.fn()
+    })
+    const { unmount } = renderHook(useChatPerfLongTaskProbe)
+    expect(getChatPerfReport().longTaskSupport).toBe('supported')
+    resetChatPerfProbeForTests()
+    expect(getChatPerfReport().longTaskSupport).toBe('supported')
+    unmount()
   })
 
   it('keeps profiler totals after the console window is flushed', () => {

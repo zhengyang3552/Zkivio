@@ -100,7 +100,7 @@ pub(super) async fn install(dir: &Path) -> Result<(), String> {
         "pandoc-install"
     });
     let destination = pending.clone();
-    tauri::async_runtime::spawn_blocking(move || extract(bytes, &destination))
+    crate::host::async_runtime::spawn_blocking(move || extract(bytes, &destination))
         .await
         .map_err(|e| e.to_string())??;
     progress("verify", 3);

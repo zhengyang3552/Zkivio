@@ -3,7 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use tauri::{AppHandle, Manager};
+use crate::host::{AppHandle, Manager};
 
 use super::{
     parse::parse_skill_record,
@@ -72,7 +72,11 @@ fn project_skill_dirs_inner(cwd: &Path, skip: &[PathBuf]) -> Vec<PathBuf> {
     for _ in 0..MAX_PROJECT_WALK {
         if current.join("bot.json").is_file() {
             let bot_skills = current.join("skills");
-            if bot_skills.is_dir() && !is_skipped(&bot_skills, skip) {
+            if bot_skills
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.is_dir())
+                && !is_skipped(&bot_skills, skip)
+            {
                 out.push(bot_skills);
             }
         }
@@ -245,10 +249,42 @@ fn build_registry_from_roots(roots: Vec<SkillScanRoot>) -> SkillRegistry {
     SkillRegistry::discover_with_reader(&roots, read_raw)
 }
 
+pub(crate) fn ensure_skill_source(path: &Path) -> Result<(), String> {
+    if !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+        return Err(format!(
+            "Skill {} is no longer a regular file",
+            path.display()
+        ));
+    }
+    let Some(parent) = path
+        .parent()
+        .filter(|dir| dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()))
+    else {
+        return Err("Skill directory must not be a symbolic link".into());
+    };
+    if let Some(bot_skills) = parent.ancestors().find(|directory| {
+        directory.file_name().is_some_and(|name| name == "skills")
+            && directory
+                .parent()
+                .is_some_and(|home| home.join("bot.json").is_file())
+    }) {
+        if parent
+            .ancestors()
+            .take_while(|part| *part != bot_skills)
+            .chain(std::iter::once(bot_skills))
+            .any(|part| !part.symlink_metadata().is_ok_and(|meta| meta.is_dir()))
+        {
+            return Err("Bot skill must stay in its original directory".into());
+        }
+    }
+    Ok(())
+}
+
 fn read_raw(path: &Path, source: &str) -> Result<String, String> {
     if source == "plugin" {
         crate::plugins::packages::component_markdown(path)
     } else {
+        ensure_skill_source(path)?;
         fs::read_to_string(path)
             .map_err(|error| format!("Read skill {} failed: {error}", path.display()))
     }

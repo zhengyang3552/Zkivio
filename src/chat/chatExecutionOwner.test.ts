@@ -311,6 +311,29 @@ describe('chat execution owner', () => {
       .toMatchObject({ kind: 'pending' })
   })
 
+  it('reads the exact admitted user message on a lost acknowledgement without resending', async () => {
+    const error = Object.assign(new Error('unknown'), { name: 'UnconfirmedCommandError' })
+    const sendMessage = vi.fn().mockRejectedValue(error)
+    const getConversationWindow = vi.fn(async (id: string, anchor?: string) => ({
+      ...conversation(id), messages: [{ id: anchor!, role: 'user' as const, content: 'hello', timestamp: 1 }],
+    }))
+    const owner = createChatExecutionOwner(undefined, { sendMessage, getConversationWindow })
+    const lease = owner.begin({ conversationId: 'a', kind: 'send', startedAt: 100,
+      optimistic: { content: 'hello', attachments: [] } })!
+    const result = await owner.submitPreparedRun({ lease, content: 'hello', attachments: [], attachmentSkillId: null }, portsWithOutcome())
+    expect(result.kind).toBe('persisted')
+    expect(sendMessage).toHaveBeenCalledTimes(1)
+    expect(getConversationWindow).toHaveBeenCalledWith('a', sendMessage.mock.calls[0][5])
+  })
+
+  it('keeps an ambiguous write distinct from a definite rejection', async () => {
+    const error = Object.assign(new Error('unknown'), { name: 'UnconfirmedCommandError' })
+    const owner = createChatExecutionOwner(undefined, { sendMessage: vi.fn().mockRejectedValue(error) })
+    const lease = owner.begin({ conversationId: 'a', kind: 'send', startedAt: 100 })!
+    const result = await owner.submitPreparedRun({ lease, content: 'hello', attachments: [], attachmentSkillId: null }, portsWithOutcome())
+    expect(result.kind).toBe('unconfirmed')
+  })
+
   it('distinguishes a failed assistant run that kept the user message from an uncommitted send', async () => {
     const kept = conversation('a')
     kept.messages = [{ id: 'user-1', role: 'user', content: 'hello', timestamp: 1 }]

@@ -89,7 +89,7 @@ impl VideoTool {
 
     pub async fn call(
         &mut self,
-        app: &tauri::AppHandle,
+        app: &crate::host::AppHandle,
         state: &AppState,
         ctx: &super::tool_runtime::ToolExecutionContext<'_>,
         arguments: &Value,

@@ -46,9 +46,11 @@ declare global {
   }
 }
 
-function probeEnabled(): boolean {
+const NOOP = () => {}
+
+export function isChatPerfProbeEnabled(): boolean {
   if (enabledCache !== null) return enabledCache
-  if (!import.meta.env.DEV) {
+  if (!import.meta.env.DEV && import.meta.env.MODE !== 'chat-performance') {
     enabledCache = false
     return false
   }
@@ -57,12 +59,20 @@ function probeEnabled(): boolean {
     enabledCache = globalFlag
     return globalFlag
   }
-  try {
-    enabledCache = window.localStorage.getItem('kivio.debug.chatPerf') !== '0'
-  } catch {
+  if (import.meta.env.MODE === 'test') {
     enabledCache = true
+    return true
+  }
+  try {
+    enabledCache = window.localStorage.getItem('kivio.debug.chatPerf') === '1'
+  } catch {
+    enabledCache = false
   }
   return enabledCache
+}
+
+function probeEnabled(): boolean {
+  return isChatPerfProbeEnabled()
 }
 
 function formatDetail(detail: unknown): string {
@@ -141,9 +151,10 @@ export function measureChatSurface(
   root: Element | null,
   detail?: string,
 ): () => void {
+  if (!probeEnabled()) return NOOP
   const startedAt = typeof performance === 'undefined' ? 0 : performance.now()
   return () => {
-    if (startedAt === 0) return
+    if (startedAt === 0 || !probeEnabled()) return
     recordChatPerfSample({
       name,
       durationMs: performance.now() - startedAt,
@@ -160,7 +171,8 @@ export function resetChatPerfProbeForTests(): void {
   windowSamples.length = 0
   reportSamples.length = 0
   longTaskSamples.length = 0
-  longTaskSupport = 'unknown'
+  // Clearing warm-up samples does not remount the browser observer.
+  if (flushTimer !== null) window.clearTimeout(flushTimer)
   flushTimer = null
   enabledCache = null
 }
@@ -223,7 +235,7 @@ export function useChatPerfRenderProbe(name: string, detail?: unknown) {
 export function useChatPerfLongTaskProbe() {
   useEffect(() => {
     if (!probeEnabled()) return
-    if (typeof PerformanceObserver === 'undefined') {
+    if (typeof PerformanceObserver === 'undefined' || !PerformanceObserver.supportedEntryTypes?.includes('longtask')) {
       longTaskSupport = 'unsupported'
       return
     }

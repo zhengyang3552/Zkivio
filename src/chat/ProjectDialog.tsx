@@ -1,6 +1,6 @@
 import { FolderIcon } from '../components/FileIcon'
 import { useEffect, useId, useRef, useState } from 'react'
-import { open } from '@tauri-apps/plugin-dialog'
+import { open } from '../api/environmentDialog'
 import { FolderPlus, X } from 'lucide-react'
 import { Button, IconButton } from '../components/Button'
 import { FieldBlock, Input } from '../settings/public/controls'

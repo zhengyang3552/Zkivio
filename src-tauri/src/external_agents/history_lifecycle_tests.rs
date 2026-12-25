@@ -3,10 +3,10 @@ use crate::chat::repository::repository;
 use crate::chat::types::{AgentRuntimeConfig, ExternalHistoryMethod, ExternalHistoryTransition};
 use crate::chat::{ChatMessage, Conversation};
 use crate::external_agents::session::{begin_history_delivery, settle_history_delivery};
-use tauri::Manager;
+use crate::host::Manager;
 
 async fn import_prepared(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     project_id: &str,
     def: &RuntimeAgentDef,
     session_id: &str,
@@ -57,7 +57,7 @@ fn history() -> Vec<crate::external_agents::import_history::ImportedMessage> {
 }
 
 async fn save_answer(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     conversation: &mut Conversation,
     id: &str,
     outcome: &str,
@@ -87,12 +87,13 @@ async fn save_answer(
         Some(attempt),
         None,
         None,
+        None,
     )
     .await
 }
 
 async fn dispatch(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     conversation: &Conversation,
     generation: u64,
     native: &str,
@@ -176,16 +177,9 @@ fn external_history_publication_and_recovery_on_real_files() {
     let data = directory.path().join("data");
     let workspace = directory.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
-    let mut context = tauri::generate_context!();
-    context.config_mut().identifier = data.to_string_lossy().into_owned();
-    context.config_mut().app.windows.clear();
-    let application = tauri::Builder::default()
-        .any_thread()
-        .manage(crate::state::test_app_state())
-        .manage(crate::chat::repository::ConversationRepository::default())
-        .build(context)
-        .unwrap();
-    let app = application.handle();
+    let app = &crate::host::AppHandle::new(data.clone());
+    app.manage(crate::state::test_app_state());
+    app.manage(crate::chat::repository::ConversationRepository::default());
     assert_eq!(app.path().app_data_dir().unwrap(), data);
     let root = workspace.to_string_lossy().into_owned();
     crate::chat::storage::create_project(
@@ -208,7 +202,7 @@ fn external_history_publication_and_recovery_on_real_files() {
         }
     }
     let _reset = ResetFailures;
-    tauri::async_runtime::block_on(async {
+    crate::host::async_runtime::block_on(async {
         let def = get_agent_def("claude").unwrap();
         for label in ["import record", "external agent session", "conversation"] {
             crate::chat::storage::fail_write_under_for_test(Some((&data, label)));

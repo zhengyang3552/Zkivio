@@ -1,9 +1,12 @@
-use tauri::AppHandle;
+#[cfg(feature = "desktop")]
+use crate::host::AppHandle;
 
+#[cfg(feature = "desktop")]
 use super::storage;
 
 /// Enabled automations that have a non-empty hotkey accelerator.
 /// `shortcuts.rs` registers them after the built-in app hotkeys.
+#[cfg(feature = "desktop")]
 pub fn enabled_bindings(app: &AppHandle) -> Vec<(String, String)> {
     let Ok(metas) = storage::list(app) else {
         return Vec::new();

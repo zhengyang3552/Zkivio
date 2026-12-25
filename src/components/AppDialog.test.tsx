@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
+import { selectEnvironmentView } from '../api/environmentView'
 import { AppDialogHost } from './AppDialog'
 import { alertDialog, confirmDialog } from './dialogQueue'
 
@@ -24,6 +25,17 @@ function clickAndClose(button: HTMLElement) {
 }
 
 describe('AppDialogHost', () => {
+  it('cancels all confirmations on a device change even if the host stays mounted', async ({ onTestFinished }) => {
+    onTestFinished(() => selectEnvironmentView('', true))
+    selectEnvironmentView('A')
+    render(<AppDialogHost />)
+    const responses: Promise<boolean>[] = []
+    act(() => { responses.push(confirmDialog('Delete Bot?'), confirmDialog('Delete task?')) })
+    act(() => selectEnvironmentView('B'))
+    await expect(Promise.all(responses)).resolves.toEqual([false, false])
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+  })
+
   it('resolves true on confirm and false on cancel', async () => {
     render(<AppDialogHost />)
     let answer: Promise<boolean> = Promise.resolve(false)

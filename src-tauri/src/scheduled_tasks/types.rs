@@ -1,10 +1,60 @@
 use serde::{Deserialize, Serialize};
 
+/// Operator for a pre-wake webhook filter evaluated before any LLM turn or rate-limit window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WebhookFilterOp {
+    Equals,
+    NotEquals,
+    Contains,
+    StartsWith,
+    Exists,
+}
+
+/// Declarative filter evaluated against an inbound webhook request before waking the model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebhookFilter {
+    /// `"body"`, `"body.<json.path>"`, `"headers.<name>"`, or `"query.<name>"`.
+    pub source: String,
+    pub op: WebhookFilterOp,
+    #[serde(default)]
+    pub value: String,
+}
+
+pub const DEFAULT_FILE_WATCH_DEBOUNCE_SECS: u32 = 3;
+pub const MAX_FILE_WATCH_DEBOUNCE_SECS: u32 = 300;
+pub const MAX_FILE_WATCH_PATTERNS: usize = 24;
+pub const MAX_WEBHOOK_FILTERS: usize = 16;
+
+fn default_file_watch_debounce_secs() -> u32 {
+    DEFAULT_FILE_WATCH_DEBOUNCE_SECS
+}
+
+fn default_true() -> bool {
+    true
+}
+
 /// When a task fires. Times are interpreted in the machine's local time zone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum ScheduleRule {
-    Webhook,
+    #[serde(rename_all = "camelCase")]
+    Webhook {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        filters: Vec<WebhookFilter>,
+    },
+    /// OS-native filesystem event trigger (zero-polling direct wakeup).
+    #[serde(rename_all = "camelCase")]
+    FileWatch {
+        path: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        patterns: Vec<String>,
+        #[serde(default = "default_file_watch_debounce_secs")]
+        debounce_seconds: u32,
+        #[serde(default = "default_true")]
+        recursive: bool,
+    },
     /// Fire once at a unix timestamp (seconds).
     Once {
         at: i64,
@@ -43,6 +93,18 @@ pub enum ScheduleRule {
     Cron {
         expr: String,
     },
+}
+
+impl ScheduleRule {
+    pub fn is_event_driven(&self) -> bool {
+        matches!(self, Self::Webhook { .. } | Self::FileWatch { .. })
+    }
+
+    pub fn webhook() -> Self {
+        Self::Webhook {
+            filters: Vec::new(),
+        }
+    }
 }
 
 /// Where a task's prompts go, as requested by the editor. A saved task always
@@ -148,6 +210,14 @@ pub struct ScheduledTask {
     #[serde(default)]
     pub precheck: Option<TaskPrecheck>,
     #[serde(default)]
+    pub provider_id_override: Option<String>,
+    #[serde(default)]
+    pub model_override: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_thinking_override")]
+    pub thinking_level_override: Option<String>,
+    #[serde(default)]
+    pub silent_on_no_change: bool,
+    #[serde(default)]
     pub usage_summary: TaskUsageSummary,
     pub source: TaskSource,
     pub created_at: i64,
@@ -180,6 +250,29 @@ pub struct ScheduledTaskInput {
     pub missed_run_grace_minutes: Option<u32>,
     #[serde(default)]
     pub precheck: Option<TaskPrecheck>,
+    #[serde(default)]
+    pub provider_id_override: Option<String>,
+    #[serde(default)]
+    pub model_override: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_thinking_override")]
+    pub thinking_level_override: Option<String>,
+    #[serde(default)]
+    pub silent_on_no_change: Option<bool>,
+}
+
+pub(super) fn normalize_thinking_override(value: &str) -> Option<String> {
+    match value.trim() {
+        level @ ("off" | "low" | "medium" | "high") => Some(level.to_owned()),
+        _ => None,
+    }
+}
+
+fn deserialize_thinking_override<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?
+        .as_deref()
+        .and_then(normalize_thinking_override))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,6 +281,7 @@ pub enum RunTrigger {
     Schedule,
     Manual,
     Webhook,
+    FileWatch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,7 +292,7 @@ pub enum RunStatus {
     Running,
     Succeeded,
     Failed,
-    /// Not sent (missed, precheck failed, duplicate queue, or cancelled before sending).
+    /// Delivery was skipped or a completed silent check reported no change.
     Skipped,
     /// The app exited or the reply was interrupted after delivery.
     Interrupted,
@@ -215,6 +309,8 @@ impl RunStatus {
 pub enum TaskSkipKind {
     Missed,
     Precheck,
+    Filter,
+    NoChange,
     DuplicateQueued,
     Cancelled,
 }

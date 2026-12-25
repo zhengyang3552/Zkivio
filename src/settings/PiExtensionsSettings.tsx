@@ -3,7 +3,7 @@ import { ErrorNotice } from '../components/AppNotice'
 import { FileIcon } from '../components/FileIcon'
 import { useEffect, useMemo, useRef } from 'react'
 import { ArrowLeft, Download, Package, RefreshCw, Search, Trash2 } from 'lucide-react'
-import { open } from '@tauri-apps/plugin-dialog'
+import { open } from '../api/environmentDialog'
 import {
   externalCliSettingsApi as piExtensionsSettingsApi,
   type PiExtensionPackage,
